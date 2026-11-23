@@ -5,13 +5,26 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 
+from avui.core import Visibility
 from avui.layout import Length
 from avui.widget import WidgetConfig
-from avui.widgets import AgentComposer, AgentComposerConfig, Label, ListSelectionMode, ListView, Stack, TextView, TextWrap
+from avui.widgets import (
+    AgentComposer,
+    AgentComposerConfig,
+    Label,
+    ListSelectionMode,
+    ListView,
+    Stack,
+    TextView,
+    TextWrap,
+)
 
 from wairu.sessions.session_history import SessionSelection, browse_sessions, show_session
 
 _PAGE_SIZE = 12
+_TRANSCRIPT_SIZE = 4
+_BROWSER_HINT = "Enter opens · Right reads transcript · Tab to search · Esc back"
+_BROWSER_TRACKS = [Length.cells(1), Length.fill(), Length.cells(5), Length.cells(1), Length.cells(3)]
 
 
 class _SessionList(ListView):
@@ -54,6 +67,10 @@ class SessionBrowser(Stack):
         self.rows = {}
         self.task = None
         self.key_handler = None
+        self.transcript = None
+        self.transcript_first = None
+        self.transcript_index = 0
+        self.transcript_cursors = []
         self.heading = Label("")
         self.detail = TextView(WidgetConfig("session-history-detail", focusable=True, tab_index=2))
         self.detail.set_wrap(TextWrap.WORD)
@@ -61,9 +78,9 @@ class SessionBrowser(Stack):
                                     AgentComposerConfig(persist_history=False))
         self.search.set_submission_handler(self._search)
         self.list = _SessionList(self._activate, self._preview)
-        self.hint = Label("Enter opens · Tab to search · Esc back")
+        self.hint = Label(_BROWSER_HINT)
         super().__init__(self.heading, self.list, self.detail, self.hint, self.search, id="session-history")
-        self.set_tracks([Length.cells(1), Length.fill(), Length.cells(5), Length.cells(1), Length.cells(3)])
+        self.set_tracks(_BROWSER_TRACKS)
         self._display()
 
     def on_mount(self):
@@ -79,11 +96,23 @@ class SessionBrowser(Stack):
         super().on_unmount()
 
     def _key(self, context):
-        if context.event.payload.get("key") == "Esc":
-            context.mark_handled()
-            context.prevent_default()
-            context.stop_propagation()
-            self.close()
+        key = context.event.payload.get("key")
+        if key == "Esc":
+            self._exit_transcript() if self.transcript is not None else self.close()
+        elif self.transcript is not None and key in {"Left", "Right", "Enter"}:
+            if key == "Enter":
+                self._start(self._select, self.transcript["session_id"])
+            else:
+                index = self.transcript_index + (1 if key == "Left" else -1)
+                if 0 <= index < len(self.transcript_cursors):
+                    self._start(self._read_transcript, self.transcript["session_id"], index)
+        elif key == "Right" and self.tree.focused_widget is self.list and (row := self.rows.get(self.list.cursor_key)):
+            self._start(self._read_transcript, row["session_id"], 0)
+        else:
+            return
+        context.mark_handled()
+        context.prevent_default()
+        context.stop_propagation()
 
     def _display(self):
         page = self.pages[self.index]
@@ -100,7 +129,7 @@ class SessionBrowser(Stack):
         self.list.model.replace_all(rows)
         self.list.move_cursor_edge(False)
         self._preview(self.list.cursor_key)
-        self.hint.set_text("Enter opens · Tab to search · Esc back")
+        self.hint.set_text(_BROWSER_HINT)
 
     def _preview(self, key):
         if row := self.rows.get(key):
@@ -161,3 +190,56 @@ class SessionBrowser(Stack):
     async def _select(self, session_id):
         current = await asyncio.to_thread(show_session, self.journal, self.workspace, session_id, limit=0)
         self.reopen(SessionSelection(session_id, current["resume_turn_id"]))
+
+    async def _read_transcript(self, session_id, index):
+        if self.transcript is not None and index == 0:
+            page = self.transcript_first
+        else:
+            cursor = self.transcript_cursors[index] if index else None
+            page = await asyncio.to_thread(show_session, self.journal, self.workspace, session_id,
+                                           limit=_TRANSCRIPT_SIZE, cursor=cursor)
+        if self.transcript is None:
+            self.transcript_first, self.transcript_cursors = page, [None]
+            self.list.set_visibility(Visibility.HIDDEN)
+            self.search.set_visibility(Visibility.HIDDEN)
+            self.set_tracks([Length.cells(1), Length.cells(0), Length.fill(), Length.cells(1), Length.cells(0)])
+            self.tree.focus_manager.request_focus(self.detail, "session-transcript")
+        self.transcript, self.transcript_index = page, index
+        if (cursor := page["next_cursor"]) and index + 1 == len(self.transcript_cursors):
+            self.transcript_cursors.append(cursor)
+        self.heading.set_text(f"Transcript · {page['title']} · page {index + 1}")
+        self.detail.set_text("\n\n".join(self._turn_text(turn) for turn in page["turns"]) or "No settled turns.")
+        self.detail.scroll_to_line(0)
+        keys = []
+        if cursor:
+            keys.append("Left older")
+        if index:
+            keys.append("Right newer")
+        self.hint.set_text(" · ".join([*keys, "Enter reopens", "Esc sessions"]))
+
+    @staticmethod
+    def _turn_text(turn):
+        prompt, response = turn["prompt"] or "", turn["response"] or ""
+        if (turn["prompt_chars"] or 0) > len(prompt):
+            prompt += "… [excerpt]"
+        if (turn["response_chars"] or 0) > len(response):
+            response += "… [excerpt]"
+        shown = [f"{turn['settled_at'][:10]} · You", prompt]
+        shown.extend(f"Steer · {row['text']}" for row in turn.get("steering", ()))
+        if response:
+            shown.extend(["Wairu", response])
+        return "\n".join(shown)
+
+    def _exit_transcript(self):
+        if self.task is not None and not self.task.done():
+            self.task.cancel()
+        self.transcript = self.transcript_first = None
+        self.transcript_cursors = []
+        self.list.set_visibility(Visibility.VISIBLE)
+        self.search.set_visibility(Visibility.VISIBLE)
+        self.set_tracks(_BROWSER_TRACKS)
+        heading = "Workspace sessions" + (f" · {self.query}" if self.query else "")
+        self.heading.set_text(f"{heading} · page {self.index + 1}")
+        self._preview(self.list.cursor_key)
+        self.hint.set_text(_BROWSER_HINT)
+        self.tree.focus_manager.request_focus(self.list, "history-results")

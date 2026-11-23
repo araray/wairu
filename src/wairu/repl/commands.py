@@ -489,10 +489,12 @@ class REPLCommandHandler:
             console.print("\n[bold]Conversation History:[/bold]")
             for i, turn in enumerate(transcript[-20:], 1):
                 role = str(turn.get("role", "?"))
+                if turn.get("kind") == "steering":
+                    role = "steering"
                 content = " ".join(str(turn.get("content", "")).split())
                 if len(content) > 120:
                     content = content[:117] + "..."
-                style = "cyan" if role == "user" else "green"
+                style = "cyan" if role in {"user", "steering"} else "green"
                 console.print(f"  {i}. [{style}]{role}[/{style}]: {escape(content)}")
             console.print()
             return True

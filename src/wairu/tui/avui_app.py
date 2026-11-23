@@ -148,6 +148,22 @@ class WairuAvui:
     def attached_prompt(self, text: str) -> None:
         self._append(TranscriptRole.USER, text)
 
+    def recorded_steering(self, row: dict) -> None:
+        self._append_transcript_row(row)
+
+    def _append_transcript_row(self, row: dict) -> None:
+        role = row.get("role")
+        if role not in ("user", "assistant"):
+            return
+        try:
+            timestamp = max(0, int(datetime.fromisoformat(row.get("timestamp")).timestamp() * 1000))
+        except (TypeError, ValueError, OSError, OverflowError):
+            timestamp = time.time_ns() // 1_000_000
+        text = str(row.get("content", ""))
+        if row.get("kind") == "steering":
+            text = f"Steer · {text}"
+        self.model.append_block(TranscriptRole(role), text, timestamp)
+
     def recorded_turn_cancelled(self) -> None:
         self.foreground_job_id = None
         self._settle_stream(TranscriptStatus.CANCELLED)
@@ -961,12 +977,7 @@ class WairuAvui:
 
     async def run(self):
         for row in self.session.get_transcript():
-            if row.get("role") in ("user", "assistant"):
-                try:
-                    timestamp = max(0, int(datetime.fromisoformat(row.get("timestamp")).timestamp() * 1000))
-                except (TypeError, ValueError, OSError, OverflowError):
-                    timestamp = time.time_ns() // 1_000_000
-                self.model.append_block(TranscriptRole(row["role"]), str(row.get("content", "")), timestamp)
+            self._append_transcript_row(row)
         self.session.attach_ui(self)
         follow_retries = asyncio.create_task(self._follow_retry_requests())
         follow_prompts = asyncio.create_task(self._follow_attached_prompts())

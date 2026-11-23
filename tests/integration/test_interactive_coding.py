@@ -1521,6 +1521,8 @@ def test_attached_steering_pins_a_natural_stop_continuation_across_owner_death(w
                 _command(["turn", "retry-provider", turn.id, "--at", str(turn.tail)])
                 result = _complete(workspace, [*profile, "--resume-turn", turn.id])
                 assert "Applied both corrections." in " ".join(result.split()), result
+                visible = " ".join(result.split())
+                assert visible.index(FIRST_STEER) < visible.index(SECOND_STEER) < visible.index("Applied both corrections.")
 
                 async def receipts():
                     async with ready_socket(listener, endpoint, workspace) as client:
@@ -1539,6 +1541,19 @@ def test_attached_steering_pins_a_natural_stop_continuation_across_owner_death(w
     saved = (workspace / "sessions/owner.json").read_text()
     assert FIRST_STEER not in saved and SECOND_STEER not in saved
     assert not (observer / ".local/share/wairu/journal").exists()
+    transcript = _command(["session", "show", "owner"])
+    [settled] = transcript["turns"]
+    assert [entry["text"] for entry in settled["steering"]] == [FIRST_STEER, SECOND_STEER]
+    launch = """import sys
+from pathlib import Path
+from threading import Event
+from tests.integration.test_interactive_coding import _interactive_host
+_interactive_host(Path.cwd(), sys.argv[1:], None, Event(), None, False, terminal=True)
+"""
+    run_terminal_case([sys.executable, "-c", launch, *profile, "--tui-backend", "avui"],
+                      {**os.environ, "TERM": "xterm-256color"}, [(SECOND_STEER.encode(), b"/quit")],
+                      cwd=workspace, dimensions=(30, 105))
+    assert (workspace / "requests").read_text().splitlines() == ["after archive", FIRST_STEER, SECOND_STEER]
 
 
 def test_attached_steering_preserves_an_exact_pending_patch_approval(workspace, monkeypatch):

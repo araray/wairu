@@ -18,6 +18,15 @@ def _row(role: str, content: str, timestamp) -> dict:
             "timestamp": timestamp.isoformat() if hasattr(timestamp, "isoformat") else timestamp}
 
 
+def steering_row(message: dict, turn_id: str) -> dict:
+    return {**_row("user", message["text"], message["timestamp"]),
+            "kind": "steering", "turn_id": turn_id, "command_id": message["command_id"]}
+
+
+def count_prompts(rows) -> int:
+    return sum(row["role"] == "user" and row.get("kind") != "steering" for row in rows)
+
+
 def _visible_messages(messages: Iterable, continuations: set[str]):
     # Recognize a complete native tool group, including imported or forked
     # histories whose original operator receipts are not in this workspace.
@@ -92,6 +101,7 @@ def project_transcript(messages: list, ranges: Iterable[dict], *, storage: str |
         rows.extend(_visible_messages(messages[previous:start], continuations))
         prompt = background_answer_text(turn["prompt"]) if turn["background"] else turn["prompt"]
         rows.append(_row("user", prompt, turn["asked_at"]))
+        rows.extend(steering_row(message, turn["turn_id"]) for message in turn.get("steering", ()))
         if turn["response"]:
             rows.append(_row("assistant", turn["response"], turn["answered_at"]))
         previous = end

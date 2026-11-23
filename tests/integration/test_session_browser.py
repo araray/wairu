@@ -17,6 +17,8 @@ def test_avui_reopens_settled_history_and_pending_approval_in_place(tmp_path, mo
     from replacement_interactive import Peer
 
     import wairu
+    from tests.unit.test_session_history import add_turn
+    from wairu.sessions.journal import SessionJournal
 
     workspace = tmp_path / "checkout"
     workspace.mkdir()
@@ -90,12 +92,30 @@ def test_avui_reopens_settled_history_and_pending_approval_in_place(tmp_path, mo
         foreign = tmp_path / "other-checkout"
         foreign.mkdir()
         assert cli("list", cwd=foreign)["sessions"] == []
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        oldest_page, newest_page = "MAPLE_SAVED_FIRST_PAGE", "ORCHID_RECORDED_PAGE_TAIL"
+        for i in range(6):
+            answer = oldest_page if i == 1 else newest_page if i == 5 else f"Transcript answer {i}"
+            add_turn(journal, "paged", f"Transcript question {i}", answer, workspace=str(workspace))
+        pinned_page = cli("show", "paged", "--limit", "4")
+        older = cli("show", "paged", "--cursor", pinned_page["next_cursor"])
+        assert pinned_page["turns"][-1]["response"] == newest_page and older["turns"][-1]["response"] == oldest_page
         original_requests = len(script.requests)
 
         with Peer([*launch, "starter"], env, workspace, 100, tmp_path / "browser.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/sessions\r")
             peer.terminal(b"Workspace sessions")
+            peer.terminal(b"Tab to search")
+            peer.send(b"\x1b[C")
+            peer.terminal(newest_page.encode())
+            peer.terminal(b"Left older")
+            peer.send(b"\x1b[D")
+            peer.terminal(oldest_page.encode())
+            peer.terminal(b"Right newer")
+            peer.send(b"\x1b[C")
+            peer.terminal(newest_page.encode())
+            peer.send(b"\x1b")
             peer.terminal(b"Tab to search")
             peer.send(b"\t\t")
             peer.send(marker.encode() + b"\r")
@@ -110,6 +130,7 @@ def test_avui_reopens_settled_history_and_pending_approval_in_place(tmp_path, mo
             peer.send(b"/sessions\r")
             peer.terminal(b"Workspace sessions")
             peer.terminal(b"Tab to search")
+            peer.send(b"\x1b[B")
             peer.send(b"\x1b[B")
             peer.terminal(b"review \xc2\xb7 ")
             peer.send(b"\r")

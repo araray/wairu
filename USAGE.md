@@ -140,9 +140,10 @@ the original command with its cursor.
 #### Find and reopen a recorded conversation
 
 In AVUI, enter `/sessions` to browse this checkout, or `/sessions TEXT` to
-search. Use the arrow keys to preview a result, Tab to change the query, and
-Enter to reopen the selected conversation. If it has an unfinished turn,
-Wairu opens that turn at its saved recovery point.
+search. Highlight a conversation and press Right to read its saved transcript.
+Left goes to older turns and Right goes back toward the newest. Use Up and
+Down to scroll the text, Esc to return to the list, or Enter to reopen. If the
+conversation has an unfinished turn, Wairu opens its saved recovery point.
 
 ```sh
 wairu session list --limit 20
@@ -155,6 +156,9 @@ Search matches settled user and assistant text. Each result includes the
 latest match and the current `resume_turn_id`. `--since` includes that UTC
 date and `--before` excludes it. Pass `next_cursor` back to `list` or `search`
 with the same filters to see older results from the same snapshot.
+`wairu session show SESSION --cursor TOKEN` uses the `next_cursor` returned by
+the previous transcript page. Transcript pages include delivered steering in
+the original turn. Longer prompts and replies are marked as excerpts in AVUI.
 
 #### Fork a conversation at a settled turn
 

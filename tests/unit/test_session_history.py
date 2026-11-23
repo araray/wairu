@@ -4,6 +4,7 @@ import pytest
 
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.session_history import browse_sessions, show_session
+from wairu.sessions.turn_steering import bind_steering, queue_steering
 
 
 def add_turn(journal, parent, prompt, response=None, *, workspace="/repo", archived=False):
@@ -58,3 +59,55 @@ def test_pagination_holds_the_same_heads_after_a_new_turn_settles(tmp_path):
     for workspace, query in (("/repo", "other"), ("/other", "kiwi")):
         with pytest.raises(ValueError, match="Invalid history cursor"):
             browse_sessions(journal, workspace, query=query, cursor=cursor)
+
+
+def test_transcript_pages_preserve_the_original_parent_head_and_order(tmp_path):
+    journal = SessionJournal(tmp_path)
+    turns = [add_turn(journal, "parent", f"Prompt {i}", f"Reply {i}") for i in range(30)]
+    add_turn(journal, "parent", "Uncertain output", archived=True)
+    pending = add_turn(journal, "parent", "Not settled at the snapshot")
+    add_turn(journal, "foreign", "Foreign conversation", "Separate", workspace="/other")
+    page = show_session(journal, "/repo", "parent", limit=4)
+    first_cursor = page["next_cursor"]
+    assert page["resume_turn_id"] == pending and page["settled_turns"] == 30
+    seen = [turn["turn_id"] for turn in reversed(page["turns"])]
+    journal.append(stream=pending, workspace="/repo", parent="parent", category="coding", expected_tail=1,
+                   command="close", kind="turn.closed", body={"response": "Late answer"})
+    latest = add_turn(journal, "parent", "Latest", "A later reply")
+    while cursor := page["next_cursor"]:
+        page = show_session(journal, "/repo", "parent", limit=4, cursor=cursor)
+        assert page["resume_turn_id"] == pending and page["settled_turns"] == 30
+        seen.extend(turn["turn_id"] for turn in reversed(page["turns"]))
+    assert seen == list(reversed(turns))
+    assert show_session(journal, "/repo", "parent")["resume_turn_id"] == latest
+    with pytest.raises(ValueError, match="Invalid history cursor"):
+        show_session(journal, "/other", "parent", cursor=first_cursor)
+    with pytest.raises(ValueError, match="Invalid history cursor"):
+        show_session(journal, "/repo", "different", cursor=first_cursor)
+
+
+def test_transcript_includes_only_steering_bound_to_a_settled_attempt(tmp_path):
+    from types import SimpleNamespace
+
+    journal = SessionJournal(tmp_path)
+    turn_id = uuid4().hex
+    scope = {"stream": turn_id, "workspace": "/repo", "parent": "parent", "category": "coding"}
+    journal.append(**scope, expected_tail=0, command="open", kind="turn.opened", body={
+        "parent_session": "parent", "display_prompt": "Operator prompt", "attached_steering": True,
+    })
+    steer = {"command_id": uuid4().hex, "text": "Keep the successful result"}
+    queue_steering(journal, "/repo", turn_id, steer["command_id"], 1, steer["text"])
+    tail = SimpleNamespace(workspace="/repo", id=turn_id, tail=1)
+    journal.append(**scope, expected_tail=1, command="started", kind="attempt.started", body={"step": 0, "steering": [steer]},
+                   before_insert=lambda db: bind_steering(db, tail, 0, [steer]))
+    unconfirmed = {"command_id": uuid4().hex, "text": "Provider never settled this step"}
+    queue_steering(journal, "/repo", turn_id, unconfirmed["command_id"], 2, unconfirmed["text"])
+    tail.tail = 2
+    journal.append(**scope, expected_tail=2, command="unsent", kind="attempt.started", body={"step": 1, "steering": [unconfirmed]},
+                   before_insert=lambda db: bind_steering(db, tail, 1, [unconfirmed]))
+    journal.append(**scope, expected_tail=3, command="retried", kind="attempt.started", body={"step": 0, "steering": [steer]})
+    journal.append(**scope, expected_tail=4, command="settled", kind="attempt.settled", body={"step": 0})
+    journal.append(**scope, expected_tail=5, command="closed", kind="turn.closed", body={"response": "Finished"})
+    [record] = show_session(journal, "/repo", "parent")["turns"]
+    [delivery] = record["steering"]
+    assert delivery == steer | {"timestamp": journal.events("/repo", "coding", turn_id, after=4, limit=1)[0]["at"]}

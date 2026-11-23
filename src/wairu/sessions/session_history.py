@@ -12,6 +12,7 @@ from datetime import date
 from wairu.sessions.conversation_index import INTERACTIVE_TURN
 from wairu.sessions.journal import UninitializedJournal, contract_digest
 from wairu.sessions.session_forks import FORK_CATEGORY
+from wairu.sessions.turn_steering import delivered_steering
 
 _VISIBLE = "'turn.opened','turn.closed','turn.archived'"
 _SCOPED = f"""
@@ -100,6 +101,16 @@ _SEARCH = """
 _LIST = """
     SELECT *,position AS sort_position FROM summaries WHERE position<:after
     AND updated_at>=:since AND updated_at<:before ORDER BY sort_position DESC LIMIT :limit
+"""
+_PARENT_SNAPSHOT = f"""
+    SELECT * FROM (
+        SELECT e.rowid AS position,e.stream,e.seq,e.digest FROM (SELECT s.id {_SCOPED} AND s.parent=:parent) scoped
+        JOIN events e ON e.stream=scoped.id AND e.kind IN ({_VISIBLE})
+        UNION ALL
+        SELECT e.rowid AS position,e.stream,e.seq,e.digest FROM streams s
+        JOIN events e ON e.stream=s.id AND e.kind='fork.completed'
+        WHERE s.workspace=:workspace AND s.parent=:parent AND s.category='{FORK_CATEGORY}'
+    )
 """
 _CURSOR_FIELDS = {"version", "scope", "through", "digest", "after"}
 _CONTROL = re.compile(r"[\x00-\x08\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
@@ -229,25 +240,48 @@ def browse_sessions(journal, workspace: str, *, query: str | None = None, role: 
     return {"sessions": [_summary(row) for row in rows[:limit]], "next_cursor": next_cursor}
 
 
-def show_session(journal, workspace: str, parent: str, *, limit: int = 8) -> dict:
-    """Inspect a parent and its exact current reopen target within this workspace."""
+def show_session(journal, workspace: str, parent: str, *, limit: int = 8, cursor: str | None = None) -> dict:
+    """Read the newest settled turns or an older page at the original snapshot."""
     if type(limit) is not int or not 0 <= limit <= 50:
         raise ValueError("History detail limit must be between 0 and 50")
-    args = {"workspace": workspace, "parent": parent, "through": 2**63 - 1, "limit": limit}
+    if cursor is not None and not limit:
+        raise ValueError("A transcript cursor requires a positive page size")
+    args = {"workspace": workspace, "parent": parent}
+    scope = contract_digest({**args, "view": "settled-transcript"})
+    pinned = _cursor_data(cursor, scope) if cursor is not None else None
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
+            if pinned:
+                snapshot = db.execute(f"{_PARENT_SNAPSHOT} WHERE position=:pin", {**args, "pin": pinned["through"]}).fetchone()
+                if snapshot is None or _snapshot_digest(snapshot) != pinned["digest"]:
+                    raise ValueError("History changed. Open the latest transcript again.")
+            else:
+                snapshot = db.execute(f"{_PARENT_SNAPSHOT} ORDER BY position DESC LIMIT 1", args).fetchone()
+            if snapshot is None:
+                raise ValueError("Unknown recorded session in this workspace")
+            through = snapshot["position"]
+            args.update(through=through, after=pinned["after"] if pinned else through + 1, limit=limit + 1)
             summary = db.execute(_TURNS + "SELECT * FROM summaries", args).fetchone()
             if summary is not None:
                 rows = db.execute(_TURNS + """
-                    SELECT turns.id AS turn_id,turns.at AS settled_at,
+                    SELECT turns.id AS turn_id,turns.at AS settled_at,turns.position AS position,
                            substr(json_extract(question.body,'$.display_prompt'),1,4000) AS prompt,
-                           substr(json_extract(reply.body,'$.response'),1,4000) AS response
+                           substr(json_extract(reply.body,'$.response'),1,4000) AS response,
+                           length(json_extract(question.body,'$.display_prompt')) AS prompt_chars,
+                           length(json_extract(reply.body,'$.response')) AS response_chars
                     FROM turns JOIN events question ON question.rowid=turns.start
                     JOIN events reply ON reply.rowid=turns.position
-                    WHERE state='settled' ORDER BY position DESC LIMIT :limit
+                    WHERE state='settled' AND turns.position<:after ORDER BY turns.position DESC LIMIT :limit
                 """, args).fetchall() if limit else ()
-                return {**_summary(summary), "turns": [dict(row) for row in reversed(rows)]}
+                selected = [dict(row) for row in reversed(rows[:limit])]
+                steering = delivered_steering(db, workspace, [row["turn_id"] for row in selected])
+                next_cursor = _encode_cursor(scope, snapshot, rows[limit - 1]["position"]) if len(rows) > limit else None
+                for row in selected:
+                    row.pop("position")
+                    if messages := steering.get(row["turn_id"]):
+                        row["steering"] = messages
+                return {**_summary(summary), "turns": selected, "next_cursor": next_cursor}
     except (FileNotFoundError, UninitializedJournal):
         pass
     raise ValueError("Unknown recorded session in this workspace")
@@ -257,8 +291,9 @@ def recorded_transcript_ranges(journal, workspace: str, parent: str, session_id:
     """Find closed operator turns with saved native reply boundaries in this store."""
     try:
         with journal.transaction() as db:
+            db.execute("BEGIN")
             rows = db.execute(f"""
-                SELECT opening.at AS asked_at, closing.at AS answered_at,
+                SELECT s.id AS turn_id, opening.at AS asked_at, closing.at AS answered_at,
                        json_extract(opening.body,'$.history.count') AS start,
                        json_extract(opening.body,'$.display_prompt') AS prompt,
                        json_type(opening.body,'$.background_reply') IS NOT NULL AS background,
@@ -281,6 +316,11 @@ def recorded_transcript_ranges(journal, workspace: str, parent: str, session_id:
                     AND json_type(attempt.body,'$.fork_boundary')='object'
                 ORDER BY opening.rowid
             """, (workspace, parent, session_id, session_id))
-            return [dict(row) for row in rows]
+            ranges = [dict(row) for row in rows]
+            steering = delivered_steering(db, workspace, [row["turn_id"] for row in ranges])
+            for turn in ranges:
+                if messages := steering.get(turn["turn_id"]):
+                    turn["steering"] = messages
+            return ranges
     except (FileNotFoundError, UninitializedJournal):
         return []

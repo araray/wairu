@@ -48,9 +48,12 @@ def search(
 
 
 @app.command("show")
-def show(session_id: str, limit: int = typer.Option(8, min=0, max=50)) -> None:
-    """Show recent settled turns and the current resume turn ID."""
-    _history(show_session, session_id, limit=limit)
+def show(
+    session_id: str, limit: int = typer.Option(8, min=0, max=50),
+    cursor: str | None = typer.Option(None, help="Read the older transcript page using next_cursor."),
+) -> None:
+    """Show settled turns and the resume turn ID at the transcript snapshot."""
+    _history(show_session, session_id, limit=limit, cursor=cursor)
 
 
 def _run(ctx: typer.Context, operation: Callable[..., Awaitable[dict]], *args) -> dict:

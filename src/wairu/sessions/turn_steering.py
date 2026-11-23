@@ -1,5 +1,7 @@
 """Ordered, revision-bound operator guidance for recorded interactive turns."""
 
+import json
+
 from wairu.sessions.journal import CoordinatorBusy, JournalConflict
 from wairu.sessions.turn_cancellation import require_no_cancel
 
@@ -112,6 +114,33 @@ def steering_status(db, workspace, turn, command):
     if row := _row(db, workspace, turn, command):
         return _receipt(db, row)
     return None
+
+
+def delivered_steering(db, workspace, turns):
+    """Return operator text whose original selection reached a settled model step."""
+    if not turns or not _installed(db):
+        return {}
+    rows = db.execute("""
+        SELECT m.turn_id,m.command_id,m.text,settled.at AS timestamp
+        FROM coding_turn_steering m JOIN events entered ON entered.stream=m.turn_id AND entered.seq=m.attempt_seq
+        JOIN events settled ON settled.stream=m.turn_id AND settled.seq=(
+            SELECT e.seq FROM events e WHERE e.stream=m.turn_id AND e.seq>m.attempt_seq
+            AND e.kind IN ('attempt.settled','attempt.reconciled') AND json_extract(e.body,'$.step')=m.step
+            ORDER BY e.seq LIMIT 1
+        )
+        JOIN events closed ON closed.stream=m.turn_id AND closed.kind='turn.closed' AND settled.seq<closed.seq
+        WHERE m.workspace=? AND m.turn_id IN (SELECT value FROM json_each(?))
+          AND entered.kind='attempt.started' AND json_extract(entered.body,'$.step')=m.step
+          AND EXISTS (SELECT 1 FROM json_each(entered.body,'$.steering') item
+                      WHERE json_extract(item.value,'$.command_id')=m.command_id
+                        AND json_extract(item.value,'$.text')=m.text)
+        ORDER BY m.turn_id,m.position
+    """, (workspace, json.dumps(turns)))
+    delivered = {}
+    for row in rows:
+        entry = dict(row)
+        delivered.setdefault(entry.pop("turn_id"), []).append(entry)
+    return delivered
 
 
 def _queued(db, workspace, turn):

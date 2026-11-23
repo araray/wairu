@@ -398,7 +398,9 @@ class REPLSession:
 
                 prompt = background_answer_text(prompt)
             self._record_turn("user", prompt)
-            self._turn_count = sum(row["role"] == "user" for row in self._transcript)
+            from wairu.repl.transcript import count_prompts
+
+            self._turn_count = count_prompts(self._transcript)
 
         # Initialize plugins + tool dispatcher (enables tool calling in REPL)
         await self._init_plugins_and_dispatcher()
@@ -1026,7 +1028,33 @@ class REPLSession:
         )
         if request is not None:
             await self._finish_attached_cancel(receipts, request)
+        elif receipts.closed and receipts.steering_steps:
+            await self._record_delivered_steering(receipts)
         return response
+
+    async def _record_delivered_steering(self, receipts: CodingReceipts) -> None:
+        from wairu.repl.transcript import steering_row
+        from wairu.sessions.turn_steering import delivered_steering
+
+        def read():
+            with receipts.journal.transaction() as db:
+                return delivered_steering(db, receipts.workspace, [receipts.id]).get(receipts.id, ())
+
+        try:
+            messages = await asyncio.to_thread(read)
+        except (OSError, sqlite3.Error) as exc:
+            logger.debug("Could not load delivered steering for %s: %s", receipts.id, exc)
+            return
+        known = {row["command_id"] for row in self._transcript if row.get("turn_id") == receipts.id}
+        for message in messages:
+            if message["command_id"] in known:
+                continue
+            row = steering_row(message, receipts.id)
+            self._transcript.append(row)
+            if callback := getattr(self._ui, "recorded_steering", None):
+                callback(row)
+            elif self._ui is None:
+                self._recorded_notice(f"Steer · {escape(row['content'])}")
 
     async def _finish_attached_cancel(self, receipts, request):
         from wairu.sessions.coding_archive import complete_archive
@@ -1179,6 +1207,8 @@ class REPLSession:
                     if recorder:
                         recorder.receipt("turn.replayed", receipts.tail)
                     response = receipts.closed["response"]
+                    if receipts.steering_steps:
+                        await self._record_delivered_steering(receipts)
                 else:
                     if scope := receipts.opened.get("swarm_scope"):
                         if self._swarm is None:
@@ -2908,7 +2938,7 @@ class REPLSession:
     async def _rebuild_transcript_from_llmcore(self, *, limit: int | None = None) -> None:
         """Reopen the display transcript without changing the model history."""
         from wairu.integrations.grimoire_runtime import bundled_runtime
-        from wairu.repl.transcript import project_transcript
+        from wairu.repl.transcript import count_prompts, project_transcript
         from wairu.sessions.session_history import recorded_transcript_ranges
 
         self._transcript = []
@@ -2942,7 +2972,7 @@ class REPLSession:
         )
 
         if self._transcript:
-            self._turn_count = sum(row["role"] == "user" for row in self._transcript)
+            self._turn_count = count_prompts(self._transcript)
             logger.info(
                 "Restored %d transcript message(s) from llmcore session %s",
                 len(self._transcript),
