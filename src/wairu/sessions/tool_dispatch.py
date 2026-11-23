@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     from wairu.sessions.undo import UndoManager
 
 from wairu.plugins.line_reader import compact_line_page
+from wairu.plugins.mcp_bridge import MCPToolSource
 from wairu.sessions import correlation
 from wairu.sessions.coding_receipts import (
     EDITOR_HANDOFF_DIFF_LIMIT,
@@ -414,10 +415,14 @@ def _historical_coding_catalogs(advertised, system_prompt, job_wait):
 
 
 def _runtime_tool_contract(definitions: list[Any]) -> list[tuple]:
-    return sorted(
-        [(td.name, td.parameters, str(td.risk_level), td.requires_approval) for td in definitions],
-        key=lambda item: item[0],
-    )
+    contracts = []
+    for td in definitions:
+        fields = (td.name, td.parameters, str(td.risk_level), td.requires_approval)
+        mcp_contract = getattr(getattr(td, "handler", None), "mcp_contract", None)
+        if isinstance(mcp_contract, str):
+            fields = (*fields, mcp_contract)
+        contracts.append(fields)
+    return sorted(contracts, key=lambda item: item[0])
 
 
 def _is_builtin_shell(tool) -> bool:
@@ -3288,6 +3293,19 @@ class ToolDispatcher:
                 )
                 continue
 
+            if isinstance(tool_source, MCPToolSource):
+                try:
+                    await tool_source.require_current(tool_def)
+                except LookupError as exc:
+                    if recorder:
+                        recorder.tool_event("call.blocked", ref)
+                    await self._emit_tool_activity(call["name"], call["arguments"], "error")
+                    round_results.append({
+                        "tool_name": call["name"], "call_id": call["id"], "success": False,
+                        "result": None, "error": str(exc),
+                    })
+                    continue
+
             execution_arguments = call["arguments"]
             expected_post = None
             preview = None
@@ -3558,7 +3576,7 @@ class ToolDispatcher:
                     exec_result = await execute_tool(tool_def, execution_arguments)
                 finally:
                     job_wait_steering.reset(token)
-            elif tool_source is None:
+            elif tool_source is None or isinstance(tool_source, MCPToolSource):
                 exec_result = await execute_tool(
                     tool_def,
                     execution_arguments,

@@ -4516,6 +4516,11 @@ Configured servers' tools appear on the agent tool bus (REPL and fly) as
 risk; list tools in `allow` to auto-approve them. Servers connect lazily; a
 server that fails to start is skipped with a warning.
 
+When a connected server announces a tool change, the next turn picks up the
+updated list. Wairu checks the tool's advertised definition before asking for
+approval and again before dispatch. If the definition changes while a turn
+is open, start a new turn to use the current one.
+
 ```bash
 wairu mcp list                                   # configured servers + status
 wairu mcp add semantiscan semantiscan-mcp --allow search    # stdio subprocess

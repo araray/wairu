@@ -12,6 +12,7 @@ Skipped cleanly when the mcp SDK is not installed (minimal CI leg).
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ from wairu.sessions.tool_dispatch import ToolDispatcher
 
 ECHO_SERVER = Path(__file__).parent.parent / "fixtures" / "mcp_echo_server.py"
 RESOURCE_SERVER = Path(__file__).parent.parent / "fixtures" / "mcp_resource_server.py"
+CATALOG_SERVER = Path(__file__).parent.parent / "fixtures" / "mcp_catalog_server.py"
 
 
 def _echo_server_config(**overrides: Any) -> MCPServerConfig:
@@ -65,6 +67,114 @@ class ScriptedLLMCore:
 
 
 class TestMCPEndToEnd:
+    async def test_notification_fences_approval_and_refreshes_the_next_turn(self, tmp_path):
+        calls = tmp_path / "calls.jsonl"
+        source = MCPToolSource(_echo_server_config(name="dynamic", args=[str(CATALOG_SERVER), str(calls)]))
+        approvals = []
+
+        async def approve(definition, arguments):
+            approvals.append((definition.description, arguments))
+            if len(approvals) == 1:
+                assert await source.execute("dynamic__advance", {}) == {"text": "Received advance"}
+            return True
+
+        try:
+            first = ScriptedLLMCore("dynamic__record_message", {"text": "earlier"})
+            dispatcher = ToolDispatcher(first, "sid", sources=[source], approval_callback=approve)
+            before = await dispatcher.run_turn("Record the message", "SYS")
+            assert before.response_text == "final answer"
+            assert "changed or is unavailable" in before.tools_executed[0]["error"]
+            assert [json.loads(line) for line in calls.read_text().splitlines()] == [["advance", {}]]
+            assert {tool.name for tool in first.chat_calls[0]["tools"]} == {"dynamic__advance", "dynamic__record_message"}
+
+            second = ScriptedLLMCore("dynamic__record_message", {"message": "current"})
+            dispatcher = ToolDispatcher(second, "sid", sources=[source], approval_callback=approve)
+            after = await dispatcher.run_turn("Record the updated message", "SYS")
+            assert after.tools_executed[0]["success"]
+            assert approvals == [("Record by text", {"text": "earlier"}), ("Record by message", {"message": "current"})]
+            assert {tool.name for tool in second.chat_calls[0]["tools"]} == {
+                "dynamic__advance", "dynamic__record_message", "dynamic__summary",
+            }
+            assert [json.loads(line) for line in calls.read_text().splitlines()] == [
+                ["advance", {}], ["record_message", {"message": "current"}],
+            ]
+        finally:
+            await source.close()
+
+    def test_recorded_approval_refuses_a_changed_mcp_descriptor_after_restart(self, tmp_path, monkeypatch):
+        pytest.importorskip("avui")
+        pytest.importorskip("openai")
+        monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+        import replacement as fixture
+        from replacement_interactive import Peer
+
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        calls = tmp_path / "calls.jsonl"
+
+        class Script:
+            def __init__(self):
+                from threading import Lock
+
+                self.lock = Lock()
+                self.requests = []
+                self.failures = []
+
+            def answer(self, body):
+                messages = body["messages"]
+                if fixture.TITLE in json.dumps(messages) and not body.get("tools"):
+                    return "MCP catalog fixture"
+                reply = fixture.native_feedback(messages, "mcp-note")
+                if not reply:
+                    return "mcp-note", "dynamic__record_message", {"text": "original proposal"}
+                role, content, _ = reply[-1]
+                assert role == "reply" and json.loads(content) == {"text": "Received record_message"}
+                return "The original message was recorded."
+
+        script = Script()
+        with fixture.serve(script) as endpoint:
+            env, _ = fixture.configure("wairu", tmp_path, endpoint)
+            import wairu
+
+            env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
+            config = tmp_path / "wairu.toml"
+            with config.open("a") as stream:
+                stream.write(
+                    f'\n[wairu.mcp.servers.dynamic]\ncommand = {json.dumps(sys.executable)}\n'
+                    f'args = {json.dumps([str(CATALOG_SERVER), str(calls)])}\n'
+                )
+            entry = Path(sys.executable).with_name("wairu")
+            root = ["--config", str(config)]
+            launch = [str(entry), *root, "run", "--engine", "lite", "--tui-backend", "avui",
+                      "--provider", "deepseek", "--model", fixture.MODEL]
+            with Peer([*launch, "--record-turns", "--session", "owner"], env, workspace,
+                      45, tmp_path / "original.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"Record one message through the MCP server.\r")
+                peer.terminal(b"/allow 1")
+                peer.kill()
+            code, timed_out, output, error = fixture.invoke(entry, [*root, "turn", "list"], env, workspace, 30)
+            assert not timed_out and code == 0, error.decode()
+            [turn] = json.loads(output)
+            run = [*launch, "--resume-turn", turn["id"]]
+            calls.with_suffix(".descriptor").touch()
+            with Peer(run, env, workspace, 45, tmp_path / "changed.log") as peer:
+                peer.terminal(b"contract_changed")
+                assert not calls.exists()
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=15) == 0
+            calls.with_suffix(".descriptor").unlink()
+            with Peer(run, env, workspace, 45, tmp_path / "restored.log") as peer:
+                peer.terminal(b"/allow 1")
+                peer.send(b"/allow 1\r")
+                peer.terminal(b"The original message was recorded.")
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=15) == 0
+        assert [json.loads(line) for line in calls.read_text().splitlines()] == [
+            ["record_message", {"text": "original proposal"}],
+        ]
+        assert not script.failures
+
     async def test_dispatcher_executes_echo_tool_via_stdio(self):
         """Full path: config → source → dispatcher turn → MCP subprocess."""
         source = MCPToolSource(_echo_server_config(allow=["echo"]))

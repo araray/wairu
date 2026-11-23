@@ -60,12 +60,16 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
+from concurrent.futures import CancelledError as WorkerCancelled
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable
 
 from wairu.plugins.base import ToolDefinition
+from wairu.sessions.journal import contract_digest
 
 if TYPE_CHECKING:
     import concurrent.futures
@@ -77,6 +81,9 @@ TOOL_NAME_SEPARATOR = "__"
 
 # Seconds to wait for a server to spawn + initialize + list tools.
 DEFAULT_CONNECT_TIMEOUT = 15.0
+MAX_TOOL_PAGES = 32
+MAX_SERVER_TOOLS = 512
+CATALOG_RETRY_DELAY = 1.0
 
 # Supported client transports.
 TRANSPORTS = ("stdio", "sse", "http")
@@ -395,7 +402,7 @@ def mcp_tool_to_definition(
 
     schema = getattr(mcp_tool, "inputSchema", None)
     parameters: dict[str, Any] = (
-        dict(schema) if isinstance(schema, dict) else {"type": "object", "properties": {}}
+        deepcopy(schema) if isinstance(schema, dict) else {"type": "object", "properties": {}}
     )
 
     description = getattr(mcp_tool, "description", None) or ""
@@ -528,6 +535,13 @@ def read_result_to_value(result: Any, uri: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _CatalogTool:
+    definition: ToolDefinition
+    contract: str
+    remote_name: str | None  # None denotes the synthetic resource reader.
+
+
 class MCPToolSource:
     """A :class:`~wairu.plugins.sources.ToolSource` backed by one MCP server.
 
@@ -552,7 +566,11 @@ class MCPToolSource:
         self._server = server
         self.name = f"mcp:{server.name}"
         self._connect_timeout = connect_timeout
-        self._definitions: list[ToolDefinition] = []
+        self._catalog: dict[str, _CatalogTool] = {}
+        self._catalog_version = 0
+        self._listed_version = -1
+        self._list_retry_at = 0.0
+        self._listing_lock: asyncio.Lock | None = None
         # Qualified name of the synthetic resource-read tool (added only when
         # ``expose_resources`` is set and the server offers resources).
         self._resource_tool_name = (
@@ -573,6 +591,10 @@ class MCPToolSource:
         # ClientSession scopes have fully unwound (subprocess terminated).
         self._task_done = threading.Event()
         self._connect_error: Exception | None = None
+        self._server_binding = contract_digest({
+            "name": server.name, "transport": server.transport, "command": server.command,
+            "args": list(server.args), "url": server.url,
+        })
 
     @property
     def server(self) -> MCPServerConfig:
@@ -593,8 +615,20 @@ class MCPToolSource:
             The mapped definitions, or ``[]`` when the server is
             unavailable (failed to start, SDK missing, or closed).
         """
-        self._ensure_connected()
-        return list(self._definitions)
+        if not self._ensure_connected() or (loop := self._loop) is None:
+            return []
+        if self._listed_version != self._catalog_version:
+            future = asyncio.run_coroutine_threadsafe(self._refresh_catalog(), loop)
+            try:
+                catalog = future.result(timeout=self._connect_timeout)
+            except (TimeoutError, WorkerCancelled):
+                # A slow catalog must only affect this source. A later list
+                # or call can adopt the result of the pending refresh.
+                return []
+        else:
+            catalog = self._catalog
+        # Catalog policy stamping mutates ToolDefinitions in place.
+        return [deepcopy(tool.definition) for tool in catalog.values()]
 
     async def execute(self, tool_name: str, arguments: dict[str, Any]) -> Any:
         """Execute ``<server>__<tool>`` via the MCP session's ``call_tool``.
@@ -610,6 +644,9 @@ class MCPToolSource:
             LookupError: If the server is unavailable or does not offer the
                 tool.
         """
+        return await self._execute(tool_name, arguments)
+
+    async def _execute(self, tool_name, arguments, *, contract=None):
         # _ensure_connected blocks (subprocess spawn / handshake); keep the
         # event loop responsive by running it on a thread.
         connected = await asyncio.to_thread(self._ensure_connected)
@@ -618,25 +655,12 @@ class MCPToolSource:
                 f"MCP server {self._server.name!r} is unavailable "
                 f"(cannot execute {tool_name!r})"
             )
-        if not any(td.name == tool_name for td in self._definitions):
-            raise LookupError(
-                f"Tool {tool_name!r} not found on MCP server {self._server.name!r}"
-            )
-
         loop = self._loop
         if loop is None or self._session is None:
             raise LookupError(f"MCP server {self._server.name!r} connection was lost")
 
-        # The synthetic resource-read tool routes to read_resource, not call_tool.
-        if tool_name == self._resource_tool_name:
-            uri = str((arguments or {}).get("uri", ""))
-            future = asyncio.run_coroutine_threadsafe(self._read_resource_coro(uri), loop)
-            return await asyncio.wrap_future(future)
-
-        prefix = f"{self._server.name}{TOOL_NAME_SEPARATOR}"
-        remote_name = tool_name[len(prefix):] if tool_name.startswith(prefix) else tool_name
         future = asyncio.run_coroutine_threadsafe(
-            self._call_tool(remote_name, dict(arguments or {})), loop
+            self._invoke_current(tool_name, dict(arguments or {}), contract), loop
         )
         return await asyncio.wrap_future(future)
 
@@ -690,7 +714,7 @@ class MCPToolSource:
             logger.info(
                 "MCP server %r connected: %d tool(s) available",
                 self._server.name,
-                len(self._definitions),
+                len(self._catalog),
             )
             return True
 
@@ -743,31 +767,16 @@ class MCPToolSource:
         readiness, then parks on a close event until :meth:`close`.
         """
         self._close_event = asyncio.Event()
+        self._listing_lock = asyncio.Lock()
         try:
             async with self._build_transport(sdk) as streams:
                 # stdio/sse yield (read, write); streamable-http yields a
                 # third get-session-id callback we don't need.
                 read_stream, write_stream = streams[0], streams[1]
-                async with sdk.ClientSession(read_stream, write_stream) as session:
+                async with sdk.ClientSession(read_stream, write_stream, message_handler=self._catalog_notification) as session:
                     await session.initialize()
-                    listing = await session.list_tools()
-                    definitions = [
-                        mcp_tool_to_definition(
-                            self._server,
-                            t,
-                            self._make_handler(
-                                f"{self._server.name}{TOOL_NAME_SEPARATOR}{t.name}"
-                            ),
-                        )
-                        for t in (getattr(listing, "tools", None) or [])
-                    ]
                     self._session = session
-                    if self._server.expose_resources:
-                        self._resources = await self._list_resources_coro()
-                        resource_tool = self._build_resource_tool(definitions)
-                        if resource_tool is not None:
-                            definitions.append(resource_tool)
-                    self._definitions = definitions
+                    await self._refresh_catalog(initial=True)
                     self._ready.set()
                     await self._close_event.wait()
         except Exception as e:
@@ -778,16 +787,108 @@ class MCPToolSource:
                 logger.debug("MCP server %r session ended: %s", self._server.name, e)
         finally:
             self._session = None
+            self._catalog = {}
+            self._catalog_version += 1
             self._ready.set()
             self._task_done.set()
 
-    def _make_handler(self, qualified_name: str) -> Callable[..., Any]:
-        """Bind a fallback async handler routing through :meth:`execute`."""
+    async def _catalog_notification(self, notification):
+        # The SDK receives replies and notifications on the same loop. Mark
+        # the catalog dirty here and let the next listing or call refresh it.
+        method = getattr(getattr(notification, "root", None), "method", None)
+        if method == "notifications/tools/list_changed" or (
+            self._server.expose_resources and method == "notifications/resources/list_changed"
+        ):
+            self._catalog_version += 1
+
+    async def _refresh_catalog(self, *, initial=False):
+        if self._session is None or self._listing_lock is None:
+            return {}
+        async with self._listing_lock:
+            if self._listed_version == self._catalog_version:
+                return self._catalog
+            if time.monotonic() < self._list_retry_at:
+                return {}
+            try:
+                async with asyncio.timeout(self._connect_timeout):
+                    for _ in range(2):
+                        version = self._catalog_version
+                        catalog = await self._list_catalog()
+                        if version == self._catalog_version:
+                            self._catalog = catalog
+                            self._listed_version = version
+                            return catalog
+                    raise ValueError("Catalog changed during discovery")
+            except Exception:
+                if initial:
+                    raise
+                self._list_retry_at = time.monotonic() + CATALOG_RETRY_DELAY
+                logger.warning("MCP server %r catalog refresh failed — its tools are temporarily unavailable",
+                               self._server.name)
+                return {}
+
+    async def _list_catalog(self):
+        session = self._session
+        catalog = {}
+        cursor = None
+        seen = set()
+        for _ in range(MAX_TOOL_PAGES):
+            page = await session.list_tools(cursor=cursor) if cursor else await session.list_tools()
+            for tool in page.tools:
+                name = f"{self._server.name}{TOOL_NAME_SEPARATOR}{tool.name}"
+                if name in catalog or len(catalog) >= MAX_SERVER_TOOLS:
+                    raise ValueError("MCP tool catalog contains a duplicate or exceeds the tool limit")
+                describe = getattr(tool, "model_dump", None)
+                descriptor = describe(mode="json") if callable(describe) else vars(tool)
+                contract = contract_digest({"server": self._server_binding, "tool": descriptor})
+                definition = mcp_tool_to_definition(self._server, tool, self._make_handler(name, contract))
+                catalog[name] = _CatalogTool(definition, contract, tool.name)
+            cursor = getattr(page, "nextCursor", None)
+            if not cursor:
+                break
+            if cursor in seen:
+                raise ValueError("MCP tool catalog cursor repeated")
+            seen.add(cursor)
+        else:
+            raise ValueError("MCP tool catalog exceeds the page limit")
+        if self._server.expose_resources:
+            self._resources = await self._list_resources_coro()
+            if self._resources and self._resource_tool_name not in catalog:
+                contract = contract_digest({"server": self._server_binding, "resources": self._resources})
+                definition = self._build_resource_tool(contract)
+                catalog[self._resource_tool_name] = _CatalogTool(definition, contract, None)
+        return catalog
+
+    def _make_handler(self, qualified_name: str, contract: str) -> Callable[..., Any]:
+        """Bind the advertised tool contract to its execution."""
 
         async def _handler(**kwargs: Any) -> Any:
-            return await self.execute(qualified_name, kwargs)
+            return await self._execute(qualified_name, kwargs, contract=contract)
 
+        _handler.mcp_contract = contract
         return _handler
+
+    async def _resolve_current(self, tool_name, contract):
+        catalog = await self._refresh_catalog()
+        tool = catalog.get(tool_name)
+        if contract is not None and (tool is None or tool.contract != contract):
+            raise LookupError(f"MCP tool {tool_name!r} changed or is unavailable. Start a new turn to refresh its definition.")
+        if tool is None:
+            raise LookupError(f"Tool {tool_name!r} not found on MCP server {self._server.name!r}")
+        return tool
+
+    async def require_current(self, definition: ToolDefinition) -> None:
+        """Check the advertised contract before asking for approval."""
+        contract = getattr(definition.handler, "mcp_contract", None)
+        tool = await self._run_on_worker(lambda: self._resolve_current(definition.name, contract))
+        if tool is None:
+            raise LookupError(f"MCP server {self._server.name!r} is unavailable")
+
+    async def _invoke_current(self, tool_name, arguments, contract):
+        tool = await self._resolve_current(tool_name, contract)
+        if tool.remote_name is None:
+            return await self._read_resource_coro(str(arguments.get("uri", "")))
+        return await self._call_tool(tool.remote_name, arguments)
 
     async def _call_tool(self, remote_name: str, arguments: dict[str, Any]) -> Any:
         """Run one ``call_tool`` on the worker loop and map its result."""
@@ -799,23 +900,8 @@ class MCPToolSource:
 
     # -- Resources / prompts (optional consumption) --------------------------
 
-    def _build_resource_tool(self, existing: list[ToolDefinition]) -> ToolDefinition | None:
-        """Build the synthetic ``<server>__read_resource`` tool, or ``None``.
-
-        Returns ``None`` when the server offered no resources, or when a real
-        tool already occupies the synthetic tool's qualified name (the real
-        tool wins).
-        """
-        if not self._resources:
-            return None
-        if any(td.name == self._resource_tool_name for td in existing):
-            logger.debug(
-                "MCP server %r has a real tool named %r — skipping synthetic "
-                "resource tool",
-                self._server.name,
-                RESOURCE_TOOL_NAME,
-            )
-            return None
+    def _build_resource_tool(self, contract: str) -> ToolDefinition:
+        """Build the synthetic ``<server>__read_resource`` tool."""
         return ToolDefinition(
             name=self._resource_tool_name,
             description=(
@@ -833,7 +919,7 @@ class MCPToolSource:
                 },
                 "required": ["uri"],
             },
-            handler=self._make_handler(self._resource_tool_name),
+            handler=self._make_handler(self._resource_tool_name, contract),
             requires_approval=False,
             risk_level="low",
             idempotent=True,
@@ -943,7 +1029,7 @@ class MCPToolSource:
             was_connected = self._state == "connected"
             self._state = "closed"
             self._stop_worker()
-            self._definitions = []
+            self._catalog = {}
             self._resources = []
         if was_connected:
             logger.info("MCP server %r disconnected", self._server.name)
@@ -1010,7 +1096,7 @@ class MCPToolSource:
         return (
             f"<MCPToolSource server={self._server.name!r} "
             f"transport={self._server.transport!r} state={self._state!r} "
-            f"tools={len(self._definitions)}>"
+            f"tools={len(self._catalog)}>"
         )
 
 

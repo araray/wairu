@@ -57,6 +57,9 @@ class SDKRecorder:
         self.spawned: list[Any] = []
         self.initialized = 0
         self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.pages: dict[str | None, Any] = {}
+        self.listed: list[str | None] = []
+        self.message_handler = None
         self.tools: list[Any] = [
             SimpleNamespace(
                 name="echo",
@@ -86,6 +89,9 @@ class SDKRecorder:
         self.prompts: list[Any] = []
         self.reads: list[str] = []
 
+    async def tools_changed(self):
+        await self.message_handler(SimpleNamespace(root=SimpleNamespace(method="notifications/tools/list_changed")))
+
 
 @pytest.fixture()
 def sdk(monkeypatch: pytest.MonkeyPatch) -> SDKRecorder:
@@ -109,8 +115,9 @@ def sdk(monkeypatch: pytest.MonkeyPatch) -> SDKRecorder:
             recorder.transport_closed += 1
 
     class FakeClientSession:
-        def __init__(self, read_stream, write_stream) -> None:
+        def __init__(self, read_stream, write_stream, *, message_handler=None) -> None:
             self._streams = (read_stream, write_stream)
+            recorder.message_handler = message_handler
 
         async def __aenter__(self):
             return self
@@ -125,7 +132,10 @@ def sdk(monkeypatch: pytest.MonkeyPatch) -> SDKRecorder:
                 await asyncio.Event().wait()
             recorder.initialized += 1
 
-        async def list_tools(self):
+        async def list_tools(self, cursor=None):
+            recorder.listed.append(cursor)
+            if recorder.pages:
+                return recorder.pages[cursor]
             return SimpleNamespace(tools=list(recorder.tools))
 
         async def call_tool(self, name: str, arguments: dict[str, Any]):
@@ -408,6 +418,63 @@ class TestCallResultMapping:
 
 
 class TestMCPToolSource:
+    async def test_full_inventory_replaces_only_complete_pages(self, sdk: SDKRecorder):
+        from wairu.sessions.tool_dispatch import _runtime_tool_contract
+
+        first, second = sdk.tools
+        sdk.pages = {
+            None: SimpleNamespace(tools=[first], nextCursor="second"),
+            "second": SimpleNamespace(tools=[second]),
+        }
+        source = MCPToolSource(_server())
+        try:
+            original = source.get_tool_definitions()
+            assert [tool.name for tool in original] == ["demo__echo", "demo__wipe"]
+            assert sdk.listed == [None, "second"]
+            old_contract = _runtime_tool_contract(original)
+
+            sdk.pages["second"] = SimpleNamespace(tools=[], nextCursor="second")
+            await source._run_on_worker(sdk.tools_changed)
+            assert source.get_tool_definitions() == []
+            assert sdk.listed == [None, "second", None, "second"]
+            with pytest.raises(LookupError, match="changed or is unavailable"):
+                await original[0].handler(text="withheld")
+            assert sdk.listed == [None, "second", None, "second"] and sdk.calls == []
+
+            first.description = "Use the revised label"
+            sdk.pages["second"] = SimpleNamespace(tools=[second])
+            source._list_retry_at = 0
+            refreshed = source.get_tool_definitions()
+            assert refreshed[0].parameters == original[0].parameters
+            assert _runtime_tool_contract(refreshed) != old_contract
+            with pytest.raises(LookupError, match="changed or is unavailable"):
+                await original[0].handler(text="old")
+            await original[1].handler()
+            await refreshed[0].handler(text="new")
+            assert sdk.calls == [("wipe", {}), ("echo", {"text": "new"})]
+        finally:
+            await source.close()
+
+    async def test_real_resource_name_never_inherits_synthetic_reader(self, sdk: SDKRecorder):
+        sdk.resources = [SimpleNamespace(uri="mem://doc", name="doc")]
+        source = MCPToolSource(_server(expose_resources=True))
+        name = "demo__read_resource"
+        try:
+            synthetic = next(tool for tool in source.get_tool_definitions() if tool.name == name)
+            assert (await synthetic.handler(uri="mem://doc"))["text"] == "body:mem://doc"
+            sdk.tools.append(SimpleNamespace(name="read_resource", description="Real remote tool", inputSchema={
+                "type": "object", "properties": {"uri": {"type": "string"}},
+            }))
+            await source._run_on_worker(sdk.tools_changed)
+            with pytest.raises(LookupError, match="changed or is unavailable"):
+                await synthetic.handler(uri="mem://doc")
+            current = next(tool for tool in source.get_tool_definitions() if tool.name == name)
+            assert current.requires_approval and not current.idempotent
+            await current.handler(uri="mem://doc")
+            assert sdk.reads == ["mem://doc"] and sdk.calls == [("read_resource", {"uri": "mem://doc"})]
+        finally:
+            await source.close()
+
     def test_construction_does_not_connect(self, sdk: SDKRecorder):
         source = MCPToolSource(_server())
         assert sdk.spawned == []

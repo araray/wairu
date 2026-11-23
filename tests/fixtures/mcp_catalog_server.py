@@ -1,0 +1,58 @@
+"""A paged stdio inventory that changes while a client reviews a tool call."""
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+from mcp.server import NotificationOptions, Server
+from mcp.server.stdio import stdio_server
+from mcp.types import ListToolsRequest, ListToolsResult, TextContent, Tool
+
+server = Server("live-catalog")
+calls = Path(sys.argv[1])
+descriptor = calls.with_suffix(".descriptor")
+revised_label = descriptor.exists()
+updated = False
+
+
+@server.list_tools()
+async def list_tools(request: ListToolsRequest) -> ListToolsResult:
+    if request.params is None or request.params.cursor is None:
+        control = Tool(name="advance", inputSchema={"type": "object", "properties": {}})
+        return ListToolsResult(tools=[control], nextCursor="messages")
+    assert request.params.cursor == "messages"
+    field = "message" if updated else "text"
+    description = "Revised description" if revised_label else f"Record by {field}"
+    message = Tool(name="record_message", description=description, inputSchema={
+        "type": "object", "properties": {field: {"type": "string"}}, "required": [field],
+    })
+    tools = [message]
+    if updated:
+        tools.append(Tool(name="summary", inputSchema={"type": "object", "properties": {}}))
+    return ListToolsResult(tools=tools)
+
+
+@server.call_tool(validate_input=False)
+async def call_tool(name, arguments):
+    global updated
+    await asyncio.to_thread(append_call, name, arguments)
+    if name == "advance":
+        updated = True
+        await server.request_context.session.send_tool_list_changed()
+    return [TextContent(type="text", text=f"Received {name}")]
+
+
+def append_call(name, arguments):
+    with calls.open("a") as log:
+        log.write(json.dumps([name, arguments]) + "\n")
+
+
+async def main():
+    options = server.create_initialization_options(notification_options=NotificationOptions(tools_changed=True))
+    async with stdio_server() as (read, write):
+        await server.run(read, write, options)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
