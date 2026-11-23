@@ -1581,7 +1581,7 @@ async def test_competing_claims_use_the_same_grants_after_keyboard_selection_and
     withheld.update(entry_status="withdrawn", claim_status="withdrawn")
     opened = []
 
-    def load(council_id, against, allow_source, number, replace, *, recorded_only, against_index):
+    def load(council_id, against, allow_source, number, replace, *, recorded_only, against_index, config_path, stop):
         opened.append(tuple(allow_source))
         return {
             "round": 1, "seal_seq": 9, "rows": [git, indexed if "index:rules.md" in allow_source else withheld],
