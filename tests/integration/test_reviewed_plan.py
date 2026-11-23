@@ -208,6 +208,7 @@ def test_review_an_existing_plan_from_an_avui_terminal(plan_host):
         "--tui-backend", "avui", "--provider", "deepseek", "--model", transport.MODEL,
     ]
     journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    criteria = [{"id": "compile", "description": "The updated file compiles.", "checks": ["syntax"]}]
 
     def answer(body):
         if transport.TITLE in json.dumps(body["messages"]) and not body.get("tools"):
@@ -216,7 +217,7 @@ def test_review_an_existing_plan_from_an_avui_terminal(plan_host):
         if "submit_plan" not in names or "patch_file" in names:
             raise ValueError(f"Unexpected terminal planning catalog: {names}")
         if not transport.native_feedback(body["messages"], "terminal-draft"):
-            return "terminal-draft", "submit_plan", {"markdown": DRAFT}
+            return "terminal-draft", "submit_plan", {"markdown": DRAFT, "criteria": criteria}
         return "The terminal draft is ready."
 
     model.answer = answer
@@ -228,7 +229,7 @@ def test_review_an_existing_plan_from_an_avui_terminal(plan_host):
         terminal.send(b"Plan the work.\r")
         terminal.terminal(b"The terminal draft is ready.")
         review = read_plan(journal, str(workspace), "terminal-plan")
-        assert review["state"] == "review"
+        assert review["state"] == "review" and review["criteria"] == criteria
         terminal.send(b"/quit\r")
         assert terminal.process.wait(timeout=12) == 0
 
@@ -236,9 +237,12 @@ def test_review_an_existing_plan_from_an_avui_terminal(plan_host):
         terminal.terminal(b"Enter sends")
         terminal.send(b"/plan show\r")
         terminal.terminal(b"Change answer.py and run its checks.")
+        terminal.terminal(b"Acceptance criteria")
+        terminal.terminal(b"checks syntax")
         terminal.send(f"/plan accept {review['revision']} {review['digest']}\r".encode())
         terminal.terminal(b"Plan accepted")
         terminal.send(b"/quit\r")
         assert terminal.process.wait(timeout=12) == 0
     accepted = read_plan(journal, str(workspace), "terminal-plan")
     assert accepted["digest"] == review["digest"] and accepted["state"] == "accepted"
+    assert accepted["criteria"] == criteria
