@@ -907,10 +907,19 @@ route when both fields are omitted. Use `--budget ID` for guarded streaming or
 for a `pool:NAME` route. The unbudgeted path uses persistent llmcore storage for
 native recovery.
 
+To use a [named roster](#reuse-named-swarm-workers), set `"preset": "audit"`
+in the manifest or pass `--preset audit` on the command line. Use `worker` for
+one profile across all fresh items or `member_workers` for one name per item,
+such as `["regression", "recovery"]`. Omitting both uses the preset default.
+`audit@SHA256` selects an inspected preset revision. A named roster supplies
+the model and role fields for each item.
+
 Supply `--request-id UUID` if you want repeat invocation to return the same
-batch from the journal. A different manifest under that ID fails. For recovery,
-inspect the current `generation` and select unfinished members explicitly or
-use `--failed`. `--retry-unknown` authorizes a retry when a previous request
+batch from the journal. A different manifest or preset selector under that ID
+fails. `swarm resume` reads the admitted workers from the journal, including
+when the preset catalog has changed. Inspect the current `generation` and
+select unfinished members explicitly or use `--failed`. `--retry-unknown`
+authorizes a retry when a previous request
 may already have reached the provider. A new assignment for an existing worker
 uses `resume_agent_ids` in a fresh manifest. Copy the `agent_id` from a prior
 operator batch in the same workspace and reuse its budget if it had one.

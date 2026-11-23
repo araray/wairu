@@ -20,7 +20,8 @@ ROLE = "wairu/subagents/roles/regression"
 
 
 class DirectReviews:
-    def __init__(self):
+    def __init__(self, named):
+        self.named = named
         self.lock = threading.Lock()
         self.requests = []
         self.failures = []
@@ -34,6 +35,9 @@ class DirectReviews:
         if not tools <= {"list_dir", "grep", "glob", "read_file", "read_file_lines"}:
             raise ValueError(f"Unexpected direct swarm tool catalog {tools}")
         assignment = next(row["content"] for row in messages if row["role"] == "user").removeprefix("Task: ")
+        route = "/plain/v1/chat/completions" if self.named and assignment == "Inspect beta.txt for review." else "/v1/chat/completions"
+        if self.requests[-1]["path"] != route:
+            raise ValueError("A worker was sent to the wrong native endpoint")
         system = next(row["content"] for row in messages if row["role"] == "system")
         if ("Trace the changed behavior" in system) != (assignment == "Inspect alpha.txt for review."):
             raise ValueError("Unexpected role assigned to a worker")
@@ -67,8 +71,9 @@ class DirectReviews:
         return f"Verified {name}. GOAL_COMPLETE"
 
 
-@pytest.mark.parametrize("guarded", [False, True], ids=["buffered", "guarded"])
-def test_operator_swarm_reuses_submission_and_recovers_only_the_selected_worker(tmp_path, monkeypatch, guarded):
+@pytest.mark.parametrize(("guarded", "named"), [(False, False), (True, False), (False, True), (True, True)],
+                         ids=["buffered", "guarded", "preset-buffered", "preset-guarded"])
+def test_operator_swarm_reuses_submission_and_recovers_only_the_selected_worker(tmp_path, monkeypatch, guarded, named):
     pytest.importorskip("openai")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     import replacement as fixture
@@ -82,16 +87,14 @@ def test_operator_swarm_reuses_submission_and_recovers_only_the_selected_worker(
         "description": "Direct review",
         "prompt_template": "Inspect {{item}} for review.",
         "items": ["alpha.txt", "beta.txt"],
-        "model": f"deepseek/{fixture.MODEL}",
-        "member_roles": [ROLE, None],
     }
-    manifest.write_text(json.dumps(spec))
-    script = DirectReviews()
+    script = DirectReviews(named)
     with fixture.serve(script) as endpoint:
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
         env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
-        prefix = ["-c", "from wairu.cli.main import main; main()", "--config", str(tmp_path / "wairu.toml"), "swarm"]
+        config = tmp_path / "wairu.toml"
+        prefix = ["-c", "from wairu.cli.main import main; main()", "--config", str(config), "swarm"]
 
         def cli(*args, ok=True, cwd=workspace):
             code, expired, output, error = fixture.invoke(sys.executable, [*prefix, *args], env, cwd, 35)
@@ -104,7 +107,7 @@ def test_operator_swarm_reuses_submission_and_recovers_only_the_selected_worker(
         assert "Duplicate swarm manifest key" in cli("run", "--manifest", str(duplicate), ok=False)
         assert not script.requests and cli("list") == []
 
-        options = ()
+        options, selector = (), None
         if guarded:
             code, expired, output, error = fixture.invoke(
                 sys.executable, [*prefix[:-1], "budget", "create", "--usd", "1", "--max-output-tokens", "320"],
@@ -112,7 +115,34 @@ def test_operator_swarm_reuses_submission_and_recovers_only_the_selected_worker(
             )
             assert code == 0 and not expired, error.decode(errors="replace")
             options = ("--budget", json.loads(output)["budget_id"])
-        launch = ("run", "--manifest", str(manifest), "--request-id", REQUEST_ID, *options)
+        preset_option = ()
+        if named:
+            no_preset = config.read_text() + (
+                f'\n[providers.review-plain]\ntype="deepseek"\napi_key="{fixture.KEY}"\n'
+                f'base_url="{endpoint}/plain/v1"\ndefault_model="{fixture.MODEL}"\nthinking="disabled"\n'
+            )
+            regression = (
+                f'[wairu.swarm.presets.audit.workers.regression]\nroute="deepseek/{fixture.MODEL}"\nrole="{ROLE}"\n'
+            )
+            plain = f'[wairu.swarm.presets.audit.workers.plain]\nroute="review-plain/{fixture.MODEL}"\n'
+            roster = plain + regression if guarded else regression + plain
+            config.write_text(no_preset + '\n[wairu.swarm.presets.audit]\ndefault="regression"\n' + roster)
+            [preset] = cli("presets", "audit")
+            selector = f"audit@{preset['sha256']}"
+            spec["member_workers"] = ["regression", "plain"]
+            if guarded:
+                spec["preset"] = selector
+            else:
+                preset_option = ("--preset", selector)
+                manifest.write_text(json.dumps(spec))
+                assert "Named workers require a swarm preset" in cli("run", "--manifest", str(manifest), ok=False)
+            manifest.write_text(json.dumps({**spec, "model": f"deepseek/{fixture.MODEL}"}))
+            assert "explicit model and role fields" in cli("run", "--manifest", str(manifest), *preset_option, ok=False)
+            assert not script.requests and cli("list") == []
+        else:
+            spec.update(model=f"deepseek/{fixture.MODEL}", member_roles=[ROLE, None])
+        manifest.write_text(json.dumps(spec))
+        launch = ("run", "--manifest", str(manifest), "--request-id", REQUEST_ID, *preset_option, *options)
         with subprocess.Popen([sys.executable, *prefix, *launch], cwd=workspace, env=env, start_new_session=True,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
             try:
@@ -139,6 +169,21 @@ def test_operator_swarm_reuses_submission_and_recovers_only_the_selected_worker(
                 script.release.set()
             assert process.returncode == -signal.SIGKILL, error.decode(errors="replace")
 
+        if named:
+            config.write_text(no_preset)
+            manifest.write_text(json.dumps({**spec, "preset": selector}))
+            readback = cli("run", "--manifest", str(manifest), "--request-id", REQUEST_ID, *options)
+            assert readback["submission_reused"] and readback["worker_preset"] == preset
+            assert [row["worker_profile"] for row in readback["members"]] == ["regression", "plain"]
+            if guarded:
+                config.write_text(no_preset.replace("/plain/v1", "/changed/v1"))
+                assert "admitted worker destination changed" in cli(
+                    "resume", batch, "--generation", "1", "--member", "2", "--retry-unknown", ok=False,
+                )
+                assert cli("status", batch)["generation"] == 1
+                config.write_text(no_preset)
+            assert len(script.requests) == before
+
         manifest.write_text(json.dumps({**spec, "items": ["beta.txt", "alpha.txt"]}))
         assert "different swarm submission" in cli(*launch, ok=False)
         assert "Stale generation" in cli("resume", batch, "--generation", "2", "--member", "2", ok=False)
@@ -149,6 +194,8 @@ def test_operator_swarm_reuses_submission_and_recovers_only_the_selected_worker(
         assert after["generation"] == 2 and after["state"] == "completed"
         assert after["members"][0] == first["members"][0]
         assert after["members"][1]["result"]["summary"] == "Verified beta.txt."
+        if named:
+            assert after["worker_preset"] == preset and after["members"][1]["worker_profile"] == "plain"
         assert len(script.requests) == before + 1 and len(set(script.beta_deliveries)) == 1
 
         alpha = after["members"][0]["agent_id"]

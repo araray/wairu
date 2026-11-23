@@ -687,7 +687,12 @@ class LocalSwarm:
             raise ValueError(
                 "The original configured route now resolves to a different provider or instance"
             )
-        return route if isinstance(route, MemberRoute) and route.destination_revision else resolved
+        if isinstance(route, MemberRoute) and route.destination_revision:
+            destination = resolved.destination_revision or checked_destination(self.dispatcher._llmcore, route.target)
+            if destination != route.destination_revision:
+                raise ValueError("The admitted worker destination changed")
+            return route
+        return resolved
 
     async def _continuations(self, receipt, requests, policy, budget_id, scoped):
         sources, routes, items, packets = [], [], [], []

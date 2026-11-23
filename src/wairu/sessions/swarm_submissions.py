@@ -16,7 +16,9 @@ from wairu.sessions.swarm_routes import manifest_routes, pool_grant, split_route
 _FIELDS = {
     "description", "prompt_template", "items", "resume_agent_ids",
     "model", "member_models", "role", "member_roles",
+    "preset", "worker", "member_workers",
 }
+_EXPLICIT_CHOICES = {"model", "member_models", "role", "member_roles"}
 _MAX_MANIFEST = 1024 * 1024
 _READERS = {"list_dir", "glob", "grep", "read_file_lines", "read_file"}
 
@@ -34,7 +36,7 @@ def _nonfinite(value):
     raise ValueError(f"Invalid JSON value {value} in swarm manifest")
 
 
-def read_submission(path: Path) -> dict:
+def read_submission(path: Path, *, preset: str | None = None) -> dict:
     from wairu.plugins.swarm import _review_inputs
 
     with path.open("rb") as stream:
@@ -46,14 +48,24 @@ def read_submission(path: Path) -> dict:
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ValueError("Use a UTF-8 JSON swarm manifest") from exc
     if not isinstance(args, dict) or args.keys() - _FIELDS:
-        raise ValueError("Swarm manifest fields are description, prompt_template, items, resume_agent_ids, "
-                         "model, member_models, role and member_roles")
+        raise ValueError("Use a JSON object with supported swarm manifest fields: " + ", ".join(sorted(_FIELDS)))
+    if "preset" in args and (not isinstance(args["preset"], str) or not args["preset"].strip()):
+        raise ValueError("preset must be a nonempty swarm preset selector")
+    if preset is not None:
+        if "preset" in args and args["preset"] != preset:
+            raise ValueError("The manifest preset differs from --preset")
+        args["preset"] = preset
+    if "preset" in args:
+        if args.keys() & _EXPLICIT_CHOICES:
+            raise ValueError("Choose a swarm preset or explicit model and role fields")
+    elif args.keys() & {"worker", "member_workers"}:
+        raise ValueError("Named workers require a swarm preset")
     items, _, instructions = _review_inputs(
         args.get("description"), args.get("prompt_template"), args.get("items", []), args.get("resume_agent_ids", {}),
     )
     if "resume_agent_ids" in args:
         args["resume_agent_ids"] = instructions
-    for common, per_member in (("model", "member_models"), ("role", "member_roles")):
+    for common, per_member in (("model", "member_models"), ("role", "member_roles"), ("worker", "member_workers")):
         if not args.keys() & {common, per_member}:
             continue
         if not items or (common in args and per_member in args):
@@ -179,7 +191,7 @@ def _workspace_readers(config, workspace):
     return sorted(roots)
 
 
-async def operator_swarm(client, journal, workspace, config, runtime, *, routes, budget, roles):
+async def operator_swarm(client, journal, workspace, config, runtime, *, routes, budget, roles, worker_preset=None):
     from wairu.plugins.builtin.files import FilesPlugin
     from wairu.plugins.builtin.shell import ShellPlugin
     from wairu.plugins.builtin.subagents import SubagentsPlugin
@@ -205,7 +217,7 @@ async def operator_swarm(client, journal, workspace, config, runtime, *, routes,
     swarm = LocalSwarm(dispatcher, workers, journal=journal, runtime=runtime,
                        worker_compaction_config=settings.get("swarm_compaction", {}))
     await asyncio.to_thread(swarm.set_enabled, True, budget_id=budget, routes=routes, roles=roles,
-                            guarded_streams=budget is not None)
+                            guarded_streams=budget is not None, worker_preset=worker_preset)
     return swarm
 
 
