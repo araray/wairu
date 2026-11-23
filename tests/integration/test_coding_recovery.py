@@ -65,12 +65,13 @@ def file_feedback_fixture(case, append_line):
     async def respond(*, context, tools, **kwargs):
         append_line("requests", "request")
         feedback = [m for m in context if m.role == "tool"]
+        source = next((m for m in reversed(context) if m.tool_calls), None)
         if not feedback:
             calls = [proposal("page", {"path": "wide.txt", "offset": 2, "column_offset": 3, "limit": 2})]
             if case == "mixed":
                 calls.append(proposal("sibling", {"path": "answer.py"}))
-        elif len([m for m in context if m.tool_calls]) == 1:
-            source = next(m for m in context if m.tool_calls)
+        # A small context can drop the earlier exchange after the continuation settles.
+        elif "expected_revision" not in json.loads(source.tool_calls[0]["function"]["arguments"]):
             assert [call["id"] for call in source.tool_calls] == [m.tool_call_id for m in feedback]
             page = json.loads(feedback[0].content)
             assert page["compacted"] and page["lines"] == ["2|" + WIDE_ROW[3:513]]
