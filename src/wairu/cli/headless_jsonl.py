@@ -11,7 +11,12 @@ from contextlib import contextmanager, redirect_stdout, suppress
 from wairu.sessions.coding_program_contract import EXIT_PROGRAM_APPROVAL_REQUIRED
 from wairu.sessions.live_response import VisibleResponse
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE
-from wairu.sessions.tool_outcomes import EXIT_TOOL_REJECTED, EXIT_TOOL_STALLED, detached_shell_summary, tool_outcome_ok
+from wairu.sessions.tool_outcomes import (
+    EXIT_TOOL_REJECTED,
+    EXIT_TOOL_STALLED,
+    detached_shell_summary,
+    tool_outcome_ok,
+)
 
 logger = logging.getLogger(__name__)
 

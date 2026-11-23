@@ -9,7 +9,12 @@ from wairu.sessions.conversation_index import (
     conversation_positions,
     conversation_tail,
 )
-from wairu.sessions.tool_outcomes import TOOL_REJECTED, TOOL_STALLED, shell_detached, tool_outcome_ok
+from wairu.sessions.tool_outcomes import (
+    TOOL_REJECTED,
+    TOOL_STALLED,
+    shell_detached,
+    tool_outcome_ok,
+)
 from wairu.sessions.turn_steering import delivered_steering
 
 TEXT_RANGE_LIMIT = 64 * 1024

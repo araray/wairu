@@ -2953,8 +2953,10 @@ class ToolDispatcher:
                             **({"recorded_tool_stream": True} if completion and completion.get("tool_stream") else {}),
                             **({"single_attempt": True} if owner_retry or streaming else {}),
                         )
-                    if (worker_turn and not worker_turn.worker.guarded or
-                            self._tool_proposal_validator is not None and not streaming):
+                    if (
+                        (worker_turn and not worker_turn.worker.guarded)
+                        or (self._tool_proposal_validator is not None and not streaming)
+                    ):
                         saved = await self._lookup_saved_completion(receipts)
                         if not saved or saved[1].assistant.content != answer:
                             raise UnsettledTurn("provider_outcome_unknown", "The buffered reply lacks a matching receipt")
