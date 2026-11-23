@@ -62,6 +62,10 @@ def _run_acp():
     cuts = {"background-admitted", "submission-admitted", "provider-feedback", "response-saved/1",
             "shell-before-receipt", "fork", "model"}
     reached = ReachedBoundary() if crash in cuts else Event()
+    if Path("earlier-editor-catalog").exists():
+        from wairu.sessions.tool_dispatch import ToolDispatcher
+
+        ToolDispatcher.editor_patch_admission = lambda self, workspace: None
     _interactive_host(Path.cwd(), command, crash, reached, None, False, terminal=True)
 
 
@@ -137,6 +141,36 @@ class EditHandoffClient(EditorClient):
         if self.hold_handoff:
             await self.verify.wait()
         return {"outcome": {"outcome": "selected", "optionId": self.acknowledge}}
+
+
+class PatchHandoffClient(EditorClient):
+    def __init__(self, workspace, *, hold_handoff=False):
+        super().__init__(workspace)
+        self.hold_handoff = hold_handoff
+        self.buffers = {}
+        self.handoffs = []
+        self.handoff_ready = asyncio.Event()
+        self.verify = asyncio.Event()
+
+    async def request_permission(self, session_id, tool_call, options, **kwargs):
+        if options[0].option_id != "verify-saved":
+            return await super().request_permission(session_id, tool_call, options, **kwargs)
+        self.handoffs.append(tool_call)
+        assert tool_call.title == "Verify the saved patch"
+        self.handoff_ready.set()
+        if self.hold_handoff:
+            await self.verify.wait()
+        return {"outcome": {"outcome": "selected", "optionId": "verify-saved"}}
+
+    async def read_text_file(self, session_id, path, **kwargs):
+        self.buffer_reads.append(path)
+        assert Path(path).is_relative_to(self.workspace)
+        if path in self.buffers:
+            return {"content": self.buffers[path]}
+        try:
+            return {"content": (await asyncio.to_thread(Path(path).read_bytes)).decode()}
+        except FileNotFoundError as exc:
+            raise acp.RequestError.resource_not_found(path) from exc
 
 
 def _connection(workspace, client, *arguments):
@@ -278,8 +312,107 @@ async def test_editor_dirty_buffer_is_checked_even_after_other_client_approves(w
     assert "Save the editor buffer" in _messages(client, "agent_message_chunk")
 
 
+@pytest.mark.parametrize("dirty", [False, True], ids=["clean", "second-buffer-dirty"])
+async def test_acp_grouped_patch_compares_every_buffer_before_local_writes(workspace, dirty):
+    from wairu.plugins.text_edits import byte_revision
+
+    first, second = workspace / "answer.py", workspace / "sibling.txt"
+    second.write_bytes(b"old\r\n")
+    patch = {"files": [{"path": target.name, "expected_revision": byte_revision(target.read_bytes()),
+                        "edits": [{"old": old, "new": new}]} for target, old, new in (
+                            (first, "value = 1", "value = 2"), (second, "old", "new"),
+                        )], "states": ["after", "after"]}
+    client = PatchHandoffClient(workspace)
+    if dirty:
+        client.buffers[str(second)] = "unsaved operator draft\r\n"
+        patch["error"] = "Editor buffer differs from the approved file"
+    (workspace / "patch-group.json").write_text(json.dumps(patch))
+    async with _connection(workspace, client) as (connection, _):
+        session_id = await _new(connection, workspace)
+        assert (await _prompt(connection, session_id, PROMPT)).stop_reason == "end_turn"
+    assert client.buffer_reads == [str(first), str(second)] and not client.handoffs
+    [review] = client.permissions
+    assert review.title == "patch_files" and review.kind == "edit"
+    assert [location.path for location in review.locations] == [str(first), str(second)]
+    assert "+value = 2" in review.content[0].content.text and "+new" in review.content[0].content.text
+    turn = _turn(workspace, session_id)
+    assert turn.opened["editor_patch"] == "buffer" and turn.approvals["0/batch"]["approved"]
+    assert bool(turn.effects) is not dirty
+    assert first.read_bytes() == (b"value = 1\n" if dirty else b"value = 2\n")
+    assert second.read_bytes() == (b"old\r\n" if dirty else b"new\r\n")
+
+
+async def test_acp_reopens_one_grouped_handoff_until_every_saved_file_matches(workspace):
+    from wairu.plugins.text_edits import byte_revision
+    from wairu.sessions.patch_undo import PatchUndo
+
+    source, moved, obsolete = (workspace / name for name in ("answer.py", "moved.py", "obsolete.txt"))
+    source.chmod(0o751)
+    obsolete.write_text("obsolete\n")
+    spec = {"files": [
+        {"path": source.name, "expected_revision": byte_revision(source.read_bytes()), "move_to": moved.name,
+         "edits": [{"old": "value = 1", "new": "value = 2"}]},
+        {"path": obsolete.name, "expected_revision": byte_revision(obsolete.read_bytes()), "delete": True},
+    ], "states": ["after"] * 3, "handoff": True}
+    (workspace / "patch-group.json").write_text(json.dumps(spec))
+    (workspace / "traces").mkdir()
+    client = PatchHandoffClient(workspace, hold_handoff=True)
+    async with _connection(workspace, client, "--edit-handoff", "--trace-dir=traces") as (connection, _):
+        session_id = await _new(connection, workspace)
+        prompt = asyncio.create_task(_prompt(connection, session_id, PROMPT))
+        await asyncio.wait_for(client.handoff_ready.wait(), timeout=15)
+        try:
+            assert source.read_bytes() == b"value = 1\n" and obsolete.exists() and not moved.exists()
+            moved.write_bytes(b"value = 2\n")
+            moved.chmod(0o640)
+            source.unlink()
+        finally:
+            client.verify.set()
+        parked = await prompt
+    assert parked.field_meta["wairu.dev/editorHandoff"] == "editor_handoff_unverified"
+    turn = _turn(workspace, session_id)
+    assert turn.opened["editor_patch"] == "handoff" and not turn.results
+    [review] = client.permissions
+    [offer] = client.handoffs
+    assert offer.tool_call_id == review.tool_call_id
+    assert [location.path for location in offer.locations] == [str(moved), str(source), str(obsolete)]
+    assert "Move answer.py to moved.py" in review.content[0].content.text
+    assert len(turn.approvals) == len(turn.effects) == 1
+    assert (workspace / "requests").read_text().splitlines() == ["request"]
+    with pytest.raises(sqlite3.IntegrityError, match="Recorded editor patches require a compatible owner"):
+        turn.journal.append(stream=turn.id, workspace=turn.workspace, parent=turn.parent, category=turn.category,
+                            expected_tail=turn.tail, command="earlier-editor-result", kind="tool.result",
+                            body={"editor_edit_handoff": 1, "call_id": "batch"})
+
+    obsolete.unlink()
+    resumed = PatchHandoffClient(workspace)
+    async with _connection(workspace, resumed, "--trace-dir=traces") as (connection, _):
+        await _initialize(connection)
+        await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        unsafe_mode = await _prompt(connection, session_id, "resume")
+        assert unsafe_mode.field_meta["wairu.dev/editorHandoff"] == "editor_handoff_unverified"
+        assert moved.stat().st_mode & 0o777 == 0o640
+        moved.chmod(0o751)
+        settled = await _prompt(connection, session_id, "resume")
+        assert settled.field_meta["wairu.dev/turnId"] == turn.id
+    turn.load()
+    assert len(turn.approvals) == len(turn.effects) == len(turn.results) == 1
+    assert all(update.field_meta == offer.field_meta and update.tool_call_id == offer.tool_call_id for update in resumed.handoffs)
+    assert not resumed.permissions and len(resumed.handoffs) == 2
+    assert turn.results["0/batch"]["result"]["result"]["handoff"] == "editor_acknowledged"
+    assert PatchUndo(turn.journal, workspace).latest() is None
+    trace_dir = workspace / "traces"
+    captures = [trace_dir / reply.field_meta["wairu.dev/trace"]["file"] for reply in (parked, unsafe_mode, settled)]
+    timeline = inspect_timeline(captures, journal=turn.journal, workspace=str(workspace))
+    assert all(not capture["unavailable_links"] for capture in timeline["captures"])
+    assert "Editor acknowledged the saved patch" in format_timeline(timeline)
+    assert all(str(workspace) not in capture.read_text() and "obsolete.txt" not in capture.read_text() for capture in captures)
+
+
 async def test_acp_handoff_requires_the_saved_revision_even_when_a_companion_approves(workspace):
     (workspace / "acp-edit-handoff").touch()
+    earlier_catalog = workspace / "earlier-editor-catalog"
+    earlier_catalog.touch()
     trace_dir = workspace / "traces"
     trace_dir.mkdir()
     client = EditHandoffClient(workspace, hold=True, hold_handoff=True)
@@ -308,6 +441,7 @@ async def test_acp_handoff_requires_the_saved_revision_even_when_a_companion_app
         assert "Send `resume`" in _messages(client, "agent_message_chunk")
     turn.load()
     assert turn.opened["editor_edit_handoff"] == 1
+    assert "editor_patch" not in turn.opened
     assert not turn.closed and "1/patch_file" not in turn.results
     assert turn.effects["1/patch_file"]["proof"]["editor_handoff"]["request_id"] == request["request_id"]
     assert turn.status()["calls"][1]["editor_handoff"] == {
@@ -317,6 +451,7 @@ async def test_acp_handoff_requires_the_saved_revision_even_when_a_companion_app
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
 
+    earlier_catalog.unlink()
     target.write_text("value = 2\n")
     resumed = EditHandoffClient(workspace)
     async with _connection(workspace, resumed, "--trace-dir=traces", "--trace-context") as (connection, _):

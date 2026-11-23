@@ -24,10 +24,11 @@ PATCH_OBSERVED = "patch_images_observed"
 
 
 class BatchPatch:
-    def __init__(self, files, workspace: Path, *, legacy: bool = False):
+    def __init__(self, files, workspace: Path, *, legacy: bool = False, workspace_only: bool = False):
         self.files = files
         self.workspace = workspace
         self.legacy = legacy
+        self.workspace_only = workspace_only
 
     @property
     def worker_checkout(self):
@@ -35,7 +36,7 @@ class BatchPatch:
 
     def resolve(self, path: str, *, write: bool) -> Path:
         target = self.files._resolve(path, write=write)
-        if not self.files.allowed_dirs and not target.is_relative_to(self.workspace):
+        if (self.workspace_only or not self.files.allowed_dirs) and not target.is_relative_to(self.workspace):
             raise PermissionError(f"Patch target outside this workspace: {path}")
         return target
 
@@ -109,6 +110,12 @@ class BatchPatch:
         return {"status": "stopped", "files": files, "recovery": "observed",
                 "error": "The interrupted patch did not reach every approved post-image"}
 
+    def confirm_scope(self, files: list[dict]) -> bool:
+        return all(self.resolve(file["path"], write=True) == Path(file["path"]) for file in files)
+
+    def confirm_saved(self, files: list[dict]) -> bool:
+        return all(file["state"] == "after" for file in inspect_patch_files(files, None, self._inspect_path))
+
     def _inspect_path(self, path: str, *, write: bool) -> Path:
         if checkout := self.worker_checkout:
             # A process cut directly after link() can leave its own stage attached.
@@ -130,14 +137,18 @@ def _mode(value) -> bool:
 
 
 def valid_patch_proof(value) -> bool:
-    if (not isinstance(value, dict) or set(value) != {"files", "token"}
-            or not isinstance(value["token"], str) or not re.fullmatch(r"[a-f0-9]{32}", value["token"])
-            or not isinstance(value["files"], list) or not 1 <= len(value["files"]) <= MAX_FILES):
+    return (isinstance(value, dict) and set(value) == {"files", "token"}
+            and isinstance(value["token"], str) and bool(re.fullmatch(r"[a-f0-9]{32}", value["token"]))
+            and valid_patch_manifest(value["files"]))
+
+
+def valid_patch_manifest(files) -> bool:
+    if not isinstance(files, list) or not 1 <= len(files) <= MAX_FILES:
         return False
     paths = set()
     pending_destination = None
     required = {"path", "before", "after", "mode"}
-    for row in value["files"]:
+    for row in files:
         if (not isinstance(row, dict) or not required <= set(row) <= required | {"post_mode", "move_to"}
                 or not isinstance(row["path"], str) or not Path(row["path"]).is_absolute() or row["path"] in paths
                 or not _image_revision(row["before"]) or not _image_revision(row["after"]) or row["before"] == row["after"]):

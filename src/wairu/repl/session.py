@@ -951,6 +951,7 @@ class REPLSession:
             if version := self._interactive_question_version(planning):
                 questions = {"interactive_questions": True, "question_version": version}
             editor_guard = getattr(self._ui, "requires_editor_buffer_check", False) is True
+            editor_patch = self._tool_dispatcher.editor_patch_admission(receipts.workspace) if editor_guard and not planning else None
             program_profile = None if planning else await self._tool_dispatcher.program_admission(receipts.workspace)
             task_policy = None if planning else self._tool_dispatcher.recorded_task_policy()
             await receipts.open_interactive(
@@ -967,6 +968,7 @@ class REPLSession:
                    and self._tool_dispatcher.supports_attached_steering() else {}),
                 **questions,
                 **({"editor_buffer_guard": True} if editor_guard else {}),
+                **({"editor_patch": editor_patch} if editor_patch else {}),
                 **({"editor_edit_handoff": EDITOR_HANDOFF_VERSION}
                    if getattr(self._ui, "requires_editor_edit_handoff", False) is True else {}),
                 **({"compaction": compaction} if compaction else {}),

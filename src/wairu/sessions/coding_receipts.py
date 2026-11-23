@@ -31,7 +31,7 @@ from wairu.sessions.journal import (
     contract_digest,
 )
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, mutation_target_path
-from wairu.sessions.batch_patch import PATCH_FILES, valid_patch_proof
+from wairu.sessions.batch_patch import PATCH_FILES, valid_patch_manifest, valid_patch_proof
 from wairu.sessions.process_jobs import (
     FOREGROUND_TOOL,
     MAX_JOB_WAIT_SECONDS,
@@ -265,11 +265,21 @@ def editor_handoff_result(call_id, tool, request, offer, confirmed):
     result = {"call_id": call_id, "tool_name": tool, "success": confirmed}
     if not confirmed:
         return {**result, "result": None, "error": "The editor declined to acknowledge the reviewed edit"}
+    if tool == PATCH_FILES:
+        return {**result, "result": {"status": "applied", "handoff": "editor_acknowledged",
+                                    "files": [{**file, "state": "after"} for file in offer["files"]]}}
     file = request["file"]
     payload = {"path": file["path"], "revision": file["after"], "handoff": "editor_acknowledged"}
     if tool == "edit_file":
         payload["failed"] = offer["failed_edits"]
     return {**result, "result": payload}
+
+
+def valid_editor_patch_offer(offer, approval):
+    return (isinstance(offer, dict) and set(offer) == {"request_id", "files"}
+            and isinstance(approval, dict) and approval.get("approved") is True
+            and isinstance(offer["request_id"], str) and offer["request_id"] == approval.get("request_id")
+            and valid_patch_manifest(offer["files"]) and approval.get("files") == offer["files"])
 
 
 class CodingReceipts(JournalWriter):
@@ -278,7 +288,13 @@ class CodingReceipts(JournalWriter):
     stream_category = "coding"
 
     def allows_patch_targets(self, files: list[dict]) -> bool:
-        return self.stream_category == "coding"
+        if self.stream_category != "coding":
+            return False
+        if not self.opened.get("editor_buffer_guard"):
+            return True
+        return self.opened.get("editor_patch") in ("buffer", "handoff") and all(
+            (path := Path(file["path"])).is_relative_to(self.workspace) and ".." not in path.parts for file in files
+        )
 
     def __init__(
         self, journal: SessionJournal, workspace: str, stream: str | None = None, *, parent: str = "",
@@ -342,6 +358,8 @@ class CodingReceipts(JournalWriter):
             version = body.get("editor_edit_handoff")
             if version != self.opened.get("editor_edit_handoff") or (version is not None and type(version) is not int):
                 raise ValueError("Recorded editor edit policy changed")
+            if body.get("editor_patch") != self.opened.get("editor_patch"):
+                raise ValueError("Recorded editor patch policy changed")
         if kind not in {"recovery.blocked", "archive.requested", "turn.archived"}:
             self.blocked = None
         if kind == "turn.opened":
@@ -523,6 +541,11 @@ class CodingReceipts(JournalWriter):
                 or type(body["editor_edit_handoff"]) is not int or body["editor_edit_handoff"] != EDITOR_HANDOFF_VERSION
             ):
                 raise ValueError("Invalid recorded editor handoff policy")
+            if "editor_patch" in body and (
+                body.get("editor_buffer_guard") is not True
+                or body["editor_patch"] != ("handoff" if body.get("editor_edit_handoff") else "buffer")
+            ):
+                raise ValueError("Invalid recorded editor patch policy")
             if {"interactive_questions", "question_version"} & body.keys() and (
                 version not in _INTERACTIVE_VERSIONS or body.get("interactive_questions") is not True
                 or ("question_version" in body and (
@@ -870,7 +893,7 @@ class CodingReceipts(JournalWriter):
                 approval = self.approvals.get(key) or {}
                 calls = self.steps.get(body.get("step"), {}).get("calls", ())
                 if (
-                    not self.step_scoped or key in self.effects
+                    not self.step_scoped or key in self.effects or self.opened.get("editor_edit_handoff")
                     or set(proof) != {"patch_files"} or not valid_patch_proof(patch)
                     or not self.allows_patch_targets(patch["files"])
                     or approval.get("approved") is not True or approval.get("files") != patch["files"]
@@ -884,13 +907,23 @@ class CodingReceipts(JournalWriter):
             if isinstance(proof, dict) and "editor_handoff" in proof:
                 offer = proof["editor_handoff"]
                 file = request.get("file") or {}
+                approval = self.approvals.get(key)
                 if (
                     not self.opened.get("editor_edit_handoff") or key in self.effects or key in self.results
                     or set(proof) != {"editor_handoff"} or not isinstance(offer, dict)
-                    or set(offer) != {"request_id", "failed_edits"} or offer["request_id"] != request.get("request_id")
-                    or self.approvals.get(key, {}).get("approved") is not True
-                    or request.get("tool") not in MUTATING_FILE_TOOLS or not isinstance(request.get("diff"), str)
+                    or offer.get("request_id") != request.get("request_id")
+                    or not approval or approval.get("approved") is not True or not isinstance(request.get("diff"), str)
                     or len(request["diff"].encode()) > EDITOR_HANDOFF_DIFF_LIMIT
+                ):
+                    raise ValueError("Invalid recorded editor handoff")
+                if request.get("tool") == PATCH_FILES:
+                    calls = self.steps.get(body.get("step"), {}).get("calls", ())
+                    if (self.opened.get("editor_patch") != "handoff" or not valid_editor_patch_offer(offer, approval)
+                        or offer["files"] != request.get("files") or not self.allows_patch_targets(offer["files"])
+                        or len(calls) != 1 or calls[0]["id"] != body["call_id"] or calls[0]["name"] != PATCH_FILES):
+                        raise ValueError("Invalid recorded editor patch handoff")
+                elif (
+                    set(offer) != {"request_id", "failed_edits"} or request.get("tool") not in MUTATING_FILE_TOOLS
                     or not isinstance(file, dict) or not isinstance(file.get("path"), str) or not Path(file["path"]).is_absolute()
                     or not isinstance(file.get("after"), str) or not file["after"].startswith("sha256:")
                     or not _valid_digest(file["after"][len("sha256:"):])
@@ -1231,6 +1264,8 @@ class CodingReceipts(JournalWriter):
             body["editor_buffer_guard"] = True
         if self.opened.get("editor_edit_handoff") and kind in _EDITOR_HANDOFF_EVENTS:
             body["editor_edit_handoff"] = EDITOR_HANDOFF_VERSION
+        if self.opened.get("editor_patch") and kind in _EDITOR_HANDOFF_EVENTS:
+            body["editor_patch"] = self.opened["editor_patch"]
         if self.interactive and kind in PROTECTED_ADMISSIONS:
             prior = before_insert
 
@@ -1358,6 +1393,18 @@ class CodingReceipts(JournalWriter):
                      AND EXISTS (SELECT 1 FROM events WHERE stream=NEW.stream AND seq=1
                                  AND json_extract(body,'$.editor_edit_handoff')=1)
                     BEGIN SELECT RAISE(ABORT,'Recorded editor handoff requires a compatible owner'); END
+                """)
+            if body.get("editor_patch"):
+                db.execute("""
+                    CREATE TRIGGER IF NOT EXISTS protect_editor_patch BEFORE INSERT ON events
+                    WHEN NEW.kind IN ('attempt.started','effect.started','tool.result','turn.closed')
+                     AND EXISTS (SELECT 1 FROM events WHERE stream=NEW.stream AND seq=1
+                                 AND json_extract(body,'$.editor_patch') IS NOT NULL
+                                 AND (NEW.kind='tool.result' OR json_type(NEW.body,'$.editor_buffer_guard')='true')
+                                 AND (json_extract(body,'$.editor_edit_handoff') IS NULL OR
+                                      json_extract(NEW.body,'$.editor_edit_handoff')=1)
+                                 AND json_extract(body,'$.editor_patch') IS NOT json_extract(NEW.body,'$.editor_patch'))
+                    BEGIN SELECT RAISE(ABORT,'Recorded editor patches require a compatible owner'); END
                 """)
 
         await self.add(

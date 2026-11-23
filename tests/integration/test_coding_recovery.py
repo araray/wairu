@@ -130,9 +130,13 @@ def batch_patch_fixture(spec, append_line):
         assert feedback[-1].tool_call_id == "batch"
         if spec.get("denied"):
             assert "denied" in feedback[-1].content
+        elif error := spec.get("error"):
+            assert error in feedback[-1].content
         else:
             observed = json.loads(feedback[-1].content)
             assert [row["state"] for row in observed["files"]] == spec["states"]
+            if spec.get("handoff"):
+                assert observed["handoff"] == "editor_acknowledged"
         return {"message": {"role": "assistant", "content": "Reported the patch outcomes."}}
 
     return respond

@@ -4027,7 +4027,8 @@ proposal. For targeted file edits, Wairu compares the editor's current text
 with the approved disk revision before starting the effect. Save or
 reconcile an unsaved conflicting buffer before retrying. This check requires
 the editor's `fs.readTextFile` capability. Wairu uses its local revision-checked
-file tools for writes.
+file tools for writes. For `patch_files`, one permission shows every affected
+path. A conflict in any buffer stops the whole patch before installation.
 
 Reopening an existing recorded session replays its committed history. If the
 old process left a turn pending, send `resume` in that session. Cancel uses
@@ -4106,7 +4107,13 @@ diff and tool identity. The edit belongs to the editor's undo history.
 
 Use an editor that advertises ACP file reads and a profile without pre-tool
 or post-tool hooks. The mode covers the native `patch_file`, `edit_file`
-and `write_file` tools. Shell commands still use their own approval flow.
+and `write_file` tools. A `patch_files` handoff shows one diff and every
+affected path, including both ends of moves. Apply and save the whole patch,
+then choose **Verify saved patch**. Wairu checks every buffer and saved file,
+including intended absences and permission bits. For a removal, the editor's
+file-read response needs to report the path as missing. After an incomplete
+save or a reconnect, `resume` reopens the same reviewed patch. Shell commands
+still use their own approval flow.
 
 #### Answer a recorded question from the editor
 

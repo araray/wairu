@@ -504,10 +504,12 @@ def _historical_coding_catalogs(advertised, system_prompt, job_wait):
         catalogs.append((without_wait, prior_prompt))
         yield without_wait, prior_prompt
     for active, prompt in tuple(catalogs):
-        without_patch = [td for td in active if (patch := bound_patch(td)) is None or patch.worker_checkout is not None]
+        without_patch = [td for td in active if (patch := bound_patch(td)) is None
+                         or patch.worker_checkout is not None or patch.workspace_only]
         if len(without_patch) != len(active):
-            legacy_patch = [BatchPatch(patch.files, patch.workspace, legacy=True).definition()
-                            if (patch := bound_patch(td)) and patch.worker_checkout is None else td for td in active]
+            legacy_patch = [BatchPatch(patch.files, patch.workspace, legacy=True, workspace_only=patch.workspace_only).definition()
+                            if (patch := bound_patch(td)) and patch.worker_checkout is None and not patch.workspace_only
+                            else td for td in active]
             catalogs.append((legacy_patch, prompt))
             yield legacy_patch, prompt
             catalogs.append((without_patch, prompt))
@@ -1644,19 +1646,20 @@ class ToolDispatcher:
         catalog = AgentSkills.discover(workspace, skilldocs=skilldocs)
         return catalog if catalog.visible(model=True) else None
 
-    def _patch_tool(self, entries, workspace):
+    def _patch_tool(self, entries, workspace, *, editor_mode=None):
         if not self.coding_loop or not self._retains_tool_requests() or any(td.name == PATCH_FILES for td, _ in entries):
             return None
-        if patch := self._local_patch_binding(entries, workspace):
+        if patch := self._local_patch_binding(entries, workspace, editor_mode=editor_mode):
             return patch.definition()
         return None
 
-    def _local_patch_binding(self, entries, workspace):
+    def _local_patch_binding(self, entries, workspace, *, editor_mode=None):
         from wairu.plugins.builtin.files import FilesPlugin
 
-        if (self.editor_buffer_check is not None or self.editor_handoff is not None or not self._is_tool_allowed(PATCH_FILES)
-                or not self._is_tool_allowed("edit_file")
+        if (not self._is_tool_allowed(PATCH_FILES) or not self._is_tool_allowed("edit_file")
                 or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))):
+            return None
+        if editor_mode is None and (self.editor_buffer_check is not None or self.editor_handoff is not None):
             return None
         edit, source = self._resolve_tool("edit_file", entries)
         if source is not None or not local_edit(edit):
@@ -1664,7 +1667,18 @@ class ToolDispatcher:
         files = edit.handler.__self__
         if type(files) is not FilesPlugin or getattr(files, "worker_checkout", None):
             return None
-        return BatchPatch(files, Path(workspace))
+        return BatchPatch(files, Path(workspace), workspace_only=editor_mode is not None)
+
+    def _editor_patch_mode(self):
+        if callable(getattr(self.program_editor, "check_editor_patch", None)):
+            return self.program_editor.program_editor_mode
+        return None
+
+    def editor_patch_admission(self, workspace):
+        mode = self._editor_patch_mode()
+        if mode in ("buffer", "handoff") and self._patch_tool(self.list_tool_entries(), workspace, editor_mode=mode):
+            return mode
+        return None
 
     async def undo_last(self):
         patch = self._local_patch_binding(self._aggregate_tools(local_only=True), self._undo_manager.workspace)
@@ -1717,7 +1731,7 @@ class ToolDispatcher:
                 entries.append((RecordedOutputReader.tool_definition(RecordedOutputReader.read), None))
             if self._program_config is not None:
                 omissions.append("The program tool requires sandbox admission at send time")
-            if (patch := self._patch_tool(entries, workspace)) is not None:
+            if (patch := self._patch_tool(entries, workspace, editor_mode=self._editor_patch_mode())) is not None:
                 entries.append((patch, None))
         deferred = self._deferred_catalog(entries, max_tool_rounds=5)
         definitions = [td for td, _ in entries if td is plan_tool or self._is_tool_allowed(td.name)]
@@ -1943,9 +1957,16 @@ class ToolDispatcher:
             if host is None or await enroll_program_profile(host) != profile:
                 raise UnsettledTurn("contract_changed", "The recorded program sandbox or native binding policy changed")
             tool_entries.append((program_definition(profile["bindings"]), CodingProgram(host, self.program_editor)))
-        if (receipts and receipts.step_scoped and receipts.stream_category == "coding" and not planning
-                and not receipts.opened.get("editor_buffer_guard") and not receipts.opened.get("editor_edit_handoff")):
-            if (patch := self._patch_tool(tool_entries, receipts.workspace)) is not None:
+        editor_mode = receipts.opened.get("editor_patch") if receipts else None
+        if receipts and receipts.step_scoped and receipts.stream_category == "coding" and not planning:
+            patch = None
+            if editor_mode:
+                patch = self._patch_tool(tool_entries, receipts.workspace, editor_mode=editor_mode)
+                if patch is None:
+                    raise UnsettledTurn("contract_changed", "Restore the admitted built-in editor patch tool")
+            elif not receipts.opened.get("editor_buffer_guard"):
+                patch = self._patch_tool(tool_entries, receipts.workspace)
+            if patch is not None:
                 tool_entries.append((patch, None))
         reader, reader_source = self._resolve_tool("read_file_lines", tool_entries)
         trusted_file_reader = reader_source is None and _is_builtin_file_reader(reader)
@@ -3624,6 +3645,10 @@ class ToolDispatcher:
             preview = None
             batch = bound_patch(tool_def)
             plan = token = None
+            editor_mode = receipts.opened.get("editor_patch") if receipts else None
+            if batch is not None and editor_mode and editor_mode != self._editor_patch_mode():
+                state = "editor_handoff_pending" if editor_mode == "handoff" else "editor_buffer_unavailable"
+                raise UnsettledTurn(state, "Resume the recorded patch with an ACP editor that supports file reads")
             if getattr(tool_def, "requires_approval", False):
                 if batch is not None:
                     try:
@@ -3710,7 +3735,14 @@ class ToolDispatcher:
                     )
                     continue
 
-            handoff = receipts and receipts.opened.get("editor_edit_handoff") and call["name"] in MUTATING_FILE_TOOLS
+            handoff = receipts and receipts.opened.get("editor_edit_handoff") and (
+                call["name"] in MUTATING_FILE_TOOLS or (batch is not None and editor_mode == "handoff")
+            )
+            if batch is not None and editor_mode == "buffer":
+                if problem := await self.program_editor.check_editor_patch(preview.files, "before"):
+                    round_results.append({"tool_name": PATCH_FILES, "call_id": call["id"], "success": False,
+                                          "result": None, "error": problem})
+                    continue
             if not handoff and receipts and receipts.interactive and call["name"] in MUTATING_FILE_TOOLS and (
                 receipts.opened.get("editor_buffer_guard") or self.editor_buffer_check is not None
             ):
@@ -3739,7 +3771,8 @@ class ToolDispatcher:
             handler_owner = getattr(getattr(tool_def, "handler", None), "__self__", None)
             has_tool_hooks = self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool)
             if handoff:
-                if tool_source is not None or not local_edit(tool_def) or not preview or not expected_post or has_tool_hooks:
+                if (tool_source is not None or not preview or has_tool_hooks
+                        or (batch is None and (not local_edit(tool_def) or not expected_post))):
                     round_results.append({
                         "tool_name": call["name"], "call_id": call["id"], "success": False, "result": None,
                         "error": "Editor handoff requires an exact local file preview and a profile without tool hooks",
@@ -3755,7 +3788,8 @@ class ToolDispatcher:
                     raise UnsettledTurn("editor_handoff_pending", "Resume the reviewed edit from an ACP editor")
                 key = receipts.call_key(step, call["id"])
                 request = receipts.requests[key]
-                offer = {"request_id": request["request_id"], "failed_edits": preview.failed_edits or 0}
+                offer = {"request_id": request["request_id"],
+                         **({"files": preview.files} if batch is not None else {"failed_edits": preview.failed_edits or 0})}
                 await receipts.add_call("effect.started", step, call["id"], call_id=call["id"],
                                         proof={"editor_handoff": offer})
                 if recorder:
@@ -3980,6 +4014,18 @@ class ToolDispatcher:
         if self.editor_handoff is None:
             raise UnsettledTurn("editor_handoff_pending", "Resume the reviewed edit from an ACP editor")
         request = receipts.requests[receipts.call_key(step, call["id"])]
+        if call["name"] == PATCH_FILES:
+            patch = bound_patch(definition)
+            try:
+                scoped = patch is not None and await asyncio.to_thread(patch.confirm_scope, offer["files"])
+            except (OSError, ValueError, RuntimeError):
+                scoped = False
+            if not scoped:
+                raise UnsettledTurn("editor_handoff_changed", "The approved patch paths changed or left the editor workspace")
+            confirmed = await self.editor_handoff(request)
+            if confirmed and not await asyncio.to_thread(patch.confirm_saved, offer["files"]):
+                raise UnsettledTurn("editor_handoff_unverified", "The saved patch paths or permissions differ from the reviewed images")
+            return editor_handoff_result(call["id"], call["name"], request, offer, confirmed)
         target = mutation_target_path(call["name"], call["arguments"], definition=definition) if local_edit(definition) else None
         if target != request["file"]["path"]:
             raise UnsettledTurn("editor_handoff_changed", "The approved editor edit target is no longer in scope")

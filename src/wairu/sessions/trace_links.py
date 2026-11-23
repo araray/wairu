@@ -6,7 +6,7 @@ import sqlite3
 from pathlib import Path
 
 from wairu.sessions.batch_patch import PATCH_FILES, PATCH_OBSERVED
-from wairu.sessions.coding_receipts import editor_handoff_result
+from wairu.sessions.coding_receipts import editor_handoff_result, valid_editor_patch_offer
 from wairu.sessions.journal import SessionJournal, default_journal
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS
 from wairu.sessions.process_jobs import WAIT_JOBS
@@ -163,6 +163,8 @@ def verify_effect_link(event, link):
             raise ValueError("Tool link does not match the editor handoff acknowledgment")
         if not confirmed:
             detail["disposition"] = "Editor declined the reviewed edit"
+        elif name == PATCH_FILES:
+            detail["disposition"] = "Editor acknowledged the saved patch"
         elif offer["failed_edits"]:
             detail["disposition"] = "Editor acknowledged a partial edit"
         else:
@@ -199,6 +201,10 @@ def _editor_handoff(name, effect, approval):
     if not isinstance(proof, dict) or "editor_handoff" not in proof:
         return None
     offer = proof["editor_handoff"]
+    if name == PATCH_FILES:
+        if set(proof) != {"editor_handoff"} or not valid_editor_patch_offer(offer, approval):
+            raise ValueError("Tool link does not identify the approved editor patch")
+        return offer
     file = approval.get("file") if approval else None
     if (
         name not in MUTATING_FILE_TOOLS or set(proof) != {"editor_handoff"}

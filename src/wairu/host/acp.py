@@ -50,6 +50,7 @@ from wairu.host.acp_questions import (
 )
 from wairu.host.protocol import HostError
 from wairu.host.service import HostService
+from wairu.plugins.patch_files import MAX_BYTES, PATCH_FILES
 from wairu.plugins.text_edits import byte_revision, file_revision
 from wairu.repl.session import REPLSession
 from wairu.sessions.background_questions import background_answer_text, next_background_followup
@@ -120,7 +121,7 @@ def _tool_id(turn, step, wire_id):
 
 
 def _tool_kind(name):
-    if name in ("patch_file", "edit_file", "write_file"):
+    if name in ("patch_file", "edit_file", "write_file", PATCH_FILES):
         return "edit"
     if name == "run_command":
         return "execute"
@@ -308,9 +309,14 @@ class EditorTurn:
 
     async def _permission(self, identifier, definition, arguments, preview, *, meta=None):
         await self.sync_tools()
-        details = json.dumps(arguments, ensure_ascii=False, indent=2)
-        if preview and preview.diff:
-            details += "\n" + preview.diff
+        if getattr(preview, "files", None):
+            details = preview.diff
+            locations = [ToolCallLocation(path=file["path"]) for file in preview.files]
+        else:
+            details = json.dumps(arguments, ensure_ascii=False, indent=2)
+            if preview and preview.diff:
+                details += "\n" + preview.diff
+            locations = [ToolCallLocation(path=preview.path)] if preview else None
         if preview and self.receipts.opened.get("editor_edit_handoff"):
             details += "\n\nReview the proposed change. Wairu will ask you to apply and save it after approval."
         if len(details.encode()) > _REVIEW_BYTES:
@@ -319,7 +325,7 @@ class EditorTurn:
             self.session_id,
             ToolCallUpdate(tool_call_id=identifier, title=definition.name, kind=_tool_kind(definition.name),
                            content=_text_content(details),
-                           locations=[ToolCallLocation(path=preview.path)] if preview else None, field_meta=meta),
+                           locations=locations, field_meta=meta),
             [PermissionOption(option_id="allow-once", kind="allow_once", name="Allow once"),
              PermissionOption(option_id="reject-once", kind="reject_once", name="Reject once")],
         )
@@ -380,6 +386,16 @@ class EditorTurn:
     async def check_editor_buffer(self, preview):
         return await self._compare_editor_file(preview.path, preview.revision)
 
+    async def check_editor_patch(self, files, image):
+        try:
+            async with asyncio.timeout(15):
+                for file in files:
+                    if problem := await self._compare_editor_file(file["path"], file[image], check_disk=False):
+                        return f"{Path(file['path']).name}: {problem}"
+        except TimeoutError:
+            return "Editor buffer verification for the patch timed out"
+        return None
+
     async def read_navigation_buffer(self, path: Path) -> str:
         if not self.read_buffer or not path.is_absolute() or not path.is_relative_to(self.workspace):
             raise ValueError("Editor buffer access is unavailable for this path")
@@ -389,7 +405,7 @@ class EditorTurn:
             raise ValueError("Editor declined the document read") from exc
         return response.content
 
-    async def _compare_editor_file(self, target, revision):
+    async def _compare_editor_file(self, target, revision, *, check_disk=True):
         path = Path(target)
         if not path.is_relative_to(self.workspace):
             return "Editor edit target is outside the ACP workspace"
@@ -398,28 +414,41 @@ class EditorTurn:
         try:
             response = await asyncio.wait_for(self.connection.read_text_file(self.session_id, target), timeout=10)
         except RequestError as exc:
-            if exc.code == -32002 and revision == "absent" and await asyncio.to_thread(file_revision, path) == "absent":
+            if exc.code == -32002 and revision == "absent" and (
+                not check_disk or await asyncio.to_thread(file_revision, path) == "absent"
+            ):
                 return None
             return "Editor could not verify the approved file revision"
         except TimeoutError:
             return "Editor buffer check timed out"
-        if byte_revision(response.content.encode()) != revision:
+        try:
+            observed = (None if not check_disk and len(response.content) > MAX_BYTES
+                        else byte_revision(response.content.encode()))
+        except UnicodeError:
+            return "Editor buffer has no exact UTF-8 representation"
+        if observed != revision:
             return "Editor buffer differs from the approved file. Save or reconcile it before retrying the edit."
-        if await asyncio.to_thread(file_revision, path) != revision:
+        if check_disk and await asyncio.to_thread(file_revision, path) != revision:
             return "Workspace file changed after approval"
         return None
 
     async def confirm_editor_edit(self, request):
         if not self.read_buffer:
             raise UnsettledTurn("editor_handoff_pending", "Reopen this turn in an editor with ACP file-read support.")
-        file = request["file"]
+        files = request.get("files")
+        targets = files or [request["file"]]
         identifier = _tool_id(request["turn_id"], request["step"], request["call_id"])
-        details = ("Apply the reviewed change in the editor and save the file, then choose Verify saved edit. "
-                   "Keep any unsaved draft while reviewing the change.\n\n" + request["diff"])
+        subject = "patch" if files else "edit"
+        details = (f"Apply the reviewed {subject} in the editor, save the files, then choose Verify saved {subject}. "
+                   f"Keep any unsaved draft while reviewing the change.\n\n{request['diff']}")
         if len(details.encode()) > _REVIEW_BYTES:
             raise UnsettledTurn("editor_handoff_pending", "The reviewed diff exceeds the editor handoff limit.")
         await self.sync_tools()
-        meta = {"requestId": request["request_id"], "before": file["before"], "after": file["after"]}
+        meta = {"requestId": request["request_id"]}
+        if files:
+            meta["files"] = files
+        else:
+            meta.update(before=targets[0]["before"], after=targets[0]["after"])
         if "workflow_id" in request:
             meta.update(
                 workflowId=request["workflow_id"], step=request["workflow_step"],
@@ -427,18 +456,23 @@ class EditorTurn:
             )
         decision = await self.connection.request_permission(
             self.session_id,
-            ToolCallUpdate(tool_call_id=identifier, title="Verify the saved edit", kind="edit",
-                           content=_text_content(details), locations=[ToolCallLocation(path=file["path"])],
+            ToolCallUpdate(tool_call_id=identifier, title=f"Verify the saved {subject}", kind="edit",
+                           content=_text_content(details), locations=[ToolCallLocation(path=file["path"]) for file in targets],
                            field_meta={"wairu.dev/editorHandoff": meta}),
-            [PermissionOption(option_id="verify-saved", kind="allow_once", name="Verify saved edit"),
-             PermissionOption(option_id="skip-edit", kind="reject_once", name="Skip this edit")],
+            [PermissionOption(option_id="verify-saved", kind="allow_once", name=f"Verify saved {subject}"),
+             PermissionOption(option_id="skip-edit", kind="reject_once", name=f"Skip this {subject}")],
         )
         if decision.outcome.outcome != "selected":
             raise UnsettledTurn("editor_handoff_pending", "Reopen the handoff after saving the reviewed edit.")
         if decision.outcome.option_id == "skip-edit":
             return False
         if decision.outcome.option_id != "verify-saved":
-            raise UnsettledTurn("editor_handoff_pending", "Choose Verify saved edit after saving the reviewed file.")
+            raise UnsettledTurn("editor_handoff_pending", f"Choose Verify saved {subject} after saving the reviewed change.")
+        if files:
+            if problem := await self.check_editor_patch(files, "after"):
+                raise UnsettledTurn("editor_handoff_unverified", f"{problem} The handoff still needs every reviewed file state.")
+            return True
+        file = targets[0]
         try:
             resolved = await asyncio.to_thread(Path(file["path"]).resolve)
         except (OSError, RuntimeError):
@@ -1087,8 +1121,8 @@ class WairuAcp:
                 await asyncio.to_thread(receipt.load)
                 bridge.receipts = receipt
             opening = receipt.opened if receipt else {}
-            if receipt and receipt.program_editor_mode:
-                bridge.requires_editor_edit_handoff = receipt.program_editor_mode == "handoff"
+            if receipt and (editor_mode := opening.get("editor_patch") or receipt.program_editor_mode):
+                bridge.requires_editor_edit_handoff = editor_mode == "handoff"
             session = REPLSession(config_path=self.config, session_id=session_id, engine="lite", record_turns=True,
                                   resume_turn=receipt, provider=opening.get("provider"), model=opening.get("model"),
                                   persona=opening.get("persona"), router_enabled=False if receipt and receipt.pool else None,
