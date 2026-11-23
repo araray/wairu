@@ -130,6 +130,14 @@ def queued_steering(receipts):
         return _queued(db, receipts.workspace, receipts.id)
 
 
+def has_queued_steering(receipts):
+    with receipts.journal.transaction() as db:
+        return db.execute(
+            "SELECT 1 FROM coding_turn_steering WHERE workspace=? AND turn_id=? AND attempt_seq IS NULL LIMIT 1",
+            (receipts.workspace, receipts.id),
+        ).fetchone() is not None
+
+
 def bind_steering(db, receipts, step, selected):
     if selected != _queued(db, receipts.workspace, receipts.id):
         raise SteeringAdvanced("Operator steering advanced before dispatch")

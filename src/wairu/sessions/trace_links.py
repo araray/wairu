@@ -8,6 +8,7 @@ from pathlib import Path
 from wairu.sessions.coding_receipts import editor_handoff_result
 from wairu.sessions.journal import SessionJournal, default_journal
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS
+from wairu.sessions.process_jobs import WAIT_JOBS
 from wairu.sessions.tool_outcomes import shell_detached, tool_effect_ok
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 
@@ -164,6 +165,8 @@ def verify_effect_link(event, link):
         else:
             detail["disposition"] = "Editor acknowledged the saved revision"
     payload = result.get("result")
+    if name == WAIT_JOBS and isinstance(payload, dict) and payload.get("interrupted") == "steering":
+        detail["disposition"] = "Job wait interrupted by steering"
     if shell_detached(name, result):
         detail.update(disposition="Shell detached", job_id=payload["job_id"])
         if reason := payload.get("detach_reason"):

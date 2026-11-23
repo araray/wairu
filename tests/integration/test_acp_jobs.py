@@ -5,14 +5,18 @@ import json
 import os
 import time
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
 from tests.integration.test_acp_recorded import EditorClient, _initialize, _new, _prompt, _turn, acp
 from tests.integration.test_process_jobs import PYTHON, settled, until
 from tests.integration.test_reviewed_plan import plan_host as plan_host
+from wairu.host.service import HostService
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, ProcessJobs
+from wairu.sessions.trace import inspect_trace
+from wairu.sessions.trace_links import inspect_effect_link
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
 
@@ -63,15 +67,22 @@ from wairu.plugins.builtin import jobs
 from wairu.sessions.coding_receipts import CodingReceipts
 original_wait = jobs.wait_for_jobs
 original_add = CodingReceipts.add_call
-async def observe(jobs, job_ids, wait_seconds, *, mode):
+async def observe(jobs, job_ids, wait_seconds, *, mode, steering_pending=None):
     Path('observed-wait-seconds').write_text(str(wait_seconds))
-    return await original_wait(jobs, job_ids, wait_seconds, mode=mode)
+    return await original_wait(jobs, job_ids, wait_seconds, mode=mode, steering_pending=steering_pending)
 async def reached(self, kind, step, wire_id, **body):
     await original_add(self, kind, step, wire_id, **body)
-    if kind == 'effect.started' and wire_id == 'first-wait':
+    if wire_id != 'first-wait':
+        return
+    cut = os.environ.get('WAIRU_TEST_WAIT_CUT')
+    if kind == 'effect.started':
         Path('wait-admitted').touch()
-        if os.environ.get('WAIRU_TEST_WAIT_CUT') == '1':
+        if cut == '1':
             await asyncio.Event().wait()
+    if kind == 'tool.result' and cut == 'after-result':
+        assert body['result']['result']['interrupted'] == 'steering'
+        Path('wait-result').touch()
+        await asyncio.Event().wait()
 jobs.wait_for_jobs = observe
 CodingReceipts.add_call = reached
 main()
@@ -273,3 +284,99 @@ async def test_native_wait_respects_scope_and_deadline(plan_host, action):
         await asyncio.to_thread(fast_release.touch)
     results = await asyncio.gather(*(asyncio.to_thread(settled, jobs, job) for job in (slow, fast)))
     assert [row["returncode"] for row in results] == [0, 7]
+
+
+@pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
+@pytest.mark.parametrize("restart", [False, True], ids=["live", "after-wait-result"])
+async def test_attached_steering_interrupts_only_the_native_wait(plan_host, restart):
+    workspace, connect, model, transport, command, env = plan_host
+    profile = Path(command[-1])
+    config = await asyncio.to_thread(profile.read_text)
+    config = config.replace("[wairu.protocol]\n", "[wairu.protocol]\naccept_attached_prompts=true\n", 1)
+    await asyncio.to_thread(profile.write_text, config + "\n[wairu.plugins.jobs]\nenabled=true\n")
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    host = HostService(journal, str(workspace))
+    release = workspace / "release"
+    traces = workspace / "traces"
+    await asyncio.to_thread(traces.mkdir)
+    guidance = "Leave the build running and tell me its current state."
+    observed = []
+
+    def answer(body):
+        messages = body["messages"]
+        if transport.TITLE in json.dumps(messages) and not body.get("tools"):
+            return "Steer a waiting build"
+        if exchange := transport.native_feedback(messages, "first-wait"):
+            feedback = [message for message in messages if message["role"] == "tool"]
+            assert [message["tool_call_id"] for message in feedback] == ["first-wait", "sibling"]
+            report = json.loads(exchange[1][1])
+            assert report["interrupted"] == "steering" and not report["timed_out"]
+            [row] = report["jobs"]
+            assert row["id"] == job and row["state"] in ACTIVE_JOB_STATES and row["returncode"] is None
+            assert sum(json.dumps(message).count(guidance) for message in messages) == 1
+            observed.append(report)
+            return "The build is still running."
+        return [("first-wait", "wait_jobs", {"job_ids": [job]}), ("sibling", "list_jobs", {})]
+
+    model.answer = answer
+    editor = EditorClient(workspace)
+    entry = acp.spawn_agent_process(
+        editor, PYTHON, "-c", _WAIT_PROBE, *command[1:], "acp", "--trace-dir", str(traces), cwd=workspace,
+        env={**env, "WAIRU_TEST_WAIT_CUT": "after-result" if restart else "0"}, use_unstable_protocol=True,
+    )
+    try:
+        async with entry as (connection, process):
+            session = await _new(connection, workspace)
+            jobs = ProcessJobs(journal, workspace, session)
+            code = "import time\nfrom pathlib import Path\nwhile not Path('release').exists(): time.sleep(.025)"
+            job = (await asyncio.to_thread(jobs.start, [PYTHON, "-c", code]))["job_id"]
+            work = asyncio.create_task(_prompt(connection, session, "Wait for my build."))
+            try:
+                async with asyncio.timeout(15):
+                    while not (workspace / "observed-wait-seconds").exists():
+                        assert not work.done(), work.result()
+                        await asyncio.sleep(0.025)
+                original = await asyncio.to_thread(_turn, workspace, session)
+                assert original.attached_steering and not original.results
+                identity = {"turn_id": original.id, "command_id": uuid4().hex}
+                receipt = await asyncio.to_thread(host.call, "turn.steer", {**identity, "at": original.tail, "text": guidance})
+                assert receipt["state"] == "queued"
+                if restart:
+                    await asyncio.to_thread(until, (workspace / "wait-result").exists)
+                    partial = await asyncio.to_thread(_turn, workspace, session)
+                    assert list(partial.results) == [original.call_key(0, "first-wait")] and not observed
+                    process.kill()
+                    await process.wait()
+                else:
+                    assert (await work).stop_reason == "end_turn"
+            finally:
+                if not work.done():
+                    work.cancel()
+                await asyncio.gather(work, return_exceptions=True)
+
+        if restart:
+            resumed = EditorClient(workspace)
+            async with connect(resumed) as (connection, _):
+                await _initialize(connection)
+                await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+                assert (await _prompt(connection, session, "resume")).stop_reason == "end_turn"
+            assert not resumed.permissions
+        [report] = observed
+        committed = await asyncio.to_thread(_turn, workspace, session)
+        key = committed.call_key(0, "first-wait")
+        assert committed.effect_sequences[key] == original.effect_sequences[key]
+        assert committed.results[key]["result"]["result"] == report
+        if restart:
+            assert committed.result_sequences[key] == partial.result_sequences[key]
+        else:
+            [capture] = traces.glob("*.jsonl")
+            trace = await asyncio.to_thread(inspect_trace, capture)
+            [link] = [link for link in trace["effect_links"] if link["journal_seq"] == committed.result_sequences[key]]
+            detail = await asyncio.to_thread(inspect_effect_link, journal, str(workspace), committed.id, link)
+            assert detail["disposition"] == "Job wait interrupted by steering"
+        delivered = await asyncio.to_thread(host.call, "turn.steer.status", identity)
+        assert delivered["state"] == "delivered" and delivered["step"] == 1
+        assert (await asyncio.to_thread(jobs.inspect, job))["state"] in ACTIVE_JOB_STATES
+    finally:
+        await asyncio.to_thread(release.touch)
+    assert (await asyncio.to_thread(settled, jobs, job))["returncode"] == 0

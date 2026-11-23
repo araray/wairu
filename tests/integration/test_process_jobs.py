@@ -195,6 +195,12 @@ async def test_wait_for_named_jobs_and_page_committed_outcomes(tmp_path):
         assert not first["timed_out"] and [row["id"] for row in first["jobs"]] == [slow, fast]
         assert first["jobs"][1]["returncode"] == 7
         assert (await wait_for_jobs(jobs, [slow, fast], 0.05))["timed_out"]
+        observed_exit = await wait_for_jobs(jobs, [slow, fast], 8, mode="any", steering_pending=lambda: True)
+        assert not observed_exit["timed_out"] and "interrupted" not in observed_exit
+        assert observed_exit["jobs"][1]["returncode"] == 7
+        interrupted = await wait_for_jobs(jobs, [slow, fast], 8, steering_pending=lambda: True)
+        assert interrupted["interrupted"] == "steering" and not interrupted["timed_out"]
+        assert interrupted["jobs"][0]["state"] in ACTIVE
         with pytest.raises(JobError, match="in this scope"):
             await wait_for_jobs(jobs, [fast, foreign], 0)
         await asyncio.to_thread(settled, other, foreign)

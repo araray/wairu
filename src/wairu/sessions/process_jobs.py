@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import Thread
@@ -463,7 +464,7 @@ async def wait_for_job_output(jobs, job_id, stream, offset, limit, wait_seconds)
         await asyncio.sleep(min(0.1, remaining))
 
 
-async def wait_for_jobs(jobs, job_ids, wait_seconds, *, mode="all"):
+async def wait_for_jobs(jobs, job_ids, wait_seconds, *, mode="all", steering_pending: Callable[[], bool] | None = None):
     if (not isinstance(job_ids, list) or not 1 <= len(job_ids) <= MAX_ACTIVE
             or any(not isinstance(job_id, str) or not _ID.fullmatch(job_id) for job_id in job_ids)
             or len(set(job_ids)) != len(job_ids)):
@@ -481,6 +482,8 @@ async def wait_for_jobs(jobs, job_ids, wait_seconds, *, mode="all"):
             return {"jobs": rows, "timed_out": False}
         if (remaining := deadline - loop.time()) <= 0:
             return {"jobs": rows, "timed_out": True}
+        if steering_pending is not None and await asyncio.to_thread(steering_pending):
+            return {"jobs": rows, "timed_out": False, "interrupted": "steering"}
         await asyncio.sleep(min(0.1, remaining))
 
 

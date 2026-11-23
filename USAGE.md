@@ -1625,7 +1625,8 @@ to a specific conversation, pass `--session CONVERSATION_ID` on launch.
 Ask Wairu to wait for all or any of up to four job IDs. Its `wait_jobs` tool
 returns their states and exit codes in the requested order. The wait lasts up
 to ten seconds. The jobs keep running if the wait expires or you cancel the
-turn.
+turn. With attached steering enabled, `/steer TEXT` also releases the wait
+and carries your instruction into the next model step.
 
 In AVUI, `/jobs follow JOB_ID` opens live stdout. Add `stderr` to follow
 diagnostics. Press Esc to return to chat. The same command works when you

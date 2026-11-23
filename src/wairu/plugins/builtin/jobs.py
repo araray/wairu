@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Callable
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Literal
@@ -19,6 +20,7 @@ from wairu.sessions.process_jobs import (
 )
 
 job_binding: ContextVar[str | None] = ContextVar("background_job_binding", default=None)
+job_wait_steering: ContextVar[Callable[[], bool] | None] = ContextVar("job_wait_steering", default=None)
 
 
 class ProcessJobsPlugin(WairuPlugin):
@@ -75,7 +77,7 @@ class ProcessJobsPlugin(WairuPlugin):
         if jobs is None:
             return {"error": "No active job scope"}
         try:
-            return await wait_for_jobs(jobs, job_ids, wait_seconds, mode=mode)
+            return await wait_for_jobs(jobs, job_ids, wait_seconds, mode=mode, steering_pending=job_wait_steering.get())
         except JobError as exc:
             return {"error": str(exc)}
 

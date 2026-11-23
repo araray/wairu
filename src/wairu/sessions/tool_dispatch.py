@@ -120,6 +120,7 @@ from wairu.sessions.turn_steering import (
     MAX_STEERS_PER_TURN,
     SteeringAdvanced,
     bind_steering,
+    has_queued_steering,
     queued_steering,
     with_steering_guidance,
 )
@@ -3549,6 +3550,14 @@ class ToolDispatcher:
                     tool_def, execution_arguments, receipts, tool_retry,
                     step=step, call_id=call["id"], checkpoint=not (self._hooks and self._hooks.has_post_tool),
                 )
+            elif job_wait_until is not None and receipts.attached_steering:
+                from wairu.plugins.builtin.jobs import job_wait_steering
+
+                token = job_wait_steering.set(lambda: has_queued_steering(receipts))
+                try:
+                    exec_result = await execute_tool(tool_def, execution_arguments)
+                finally:
+                    job_wait_steering.reset(token)
             elif tool_source is None:
                 exec_result = await execute_tool(
                     tool_def,
