@@ -439,6 +439,11 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Unsupported budgeted interactive receipt")
             if "output_reader" in body and body["output_reader"] != OUTPUT_READER_VERSION:
                 raise ValueError("Unsupported recorded tool output reader")
+            if "headless_mcp" in body and (
+                body["headless_mcp"] is not True
+                or self.stream_category != "coding" or self.parent or body.get("parent_session")
+            ):
+                raise ValueError("Invalid recorded headless MCP profile")
             worker_context = self.stream_category == "swarm-turn" and "compaction" in body
             if worker_context:
                 from wairu.sessions.swarm_compaction import validate_worker_compaction_policy

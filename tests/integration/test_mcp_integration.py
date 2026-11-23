@@ -322,6 +322,144 @@ class TestMCPEndToEnd:
         ]
         assert not script.failures
 
+    def test_headless_mcp_approval_and_recorded_resume(self, tmp_path, monkeypatch):
+        pytest.importorskip("openai")
+        monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+        import replacement as fixture
+
+        import wairu
+
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        calls = tmp_path / "calls.jsonl"
+        pid_file = calls.with_suffix(".pid")
+        descriptor = calls.with_suffix(".descriptor")
+        remote_tool = "dynamic__record_message"
+
+        class Script:
+            def __init__(self):
+                from threading import Lock
+
+                self.lock = Lock()
+                self.requests = []
+                self.failures = []
+
+            def answer(self, body):
+                messages = body["messages"]
+                if fixture.TITLE in json.dumps(messages) and not body.get("tools"):
+                    return "Headless MCP fixture"
+                reply = fixture.native_feedback(messages, "mcp-note")
+                if reply:
+                    role, content, _ = reply[-1]
+                    assert role == "reply"
+                    if content.startswith("Error: Tool execution denied"):
+                        return "Approval was required."
+                    assert json.loads(content) == {"text": "Received record_message"}
+                    return "The message was recorded."
+                tools = {tool["function"]["name"] for tool in body.get("tools", ())}
+                search = fixture.native_feedback(messages, "mcp-search")
+                if not search:
+                    assert "find_tools" in tools
+                    assert not any(name.startswith("dynamic__") for name in tools)
+                    return "mcp-search", "find_tools", {"query": remote_tool}
+                assert [match["name"] for match in json.loads(search[-1][1])["matches"]] == [remote_tool]
+                assert tools.intersection({"dynamic__advance", "dynamic__disconnect", remote_tool}) == {remote_tool}
+                return "mcp-note", remote_tool, {"text": "headless proposal"}
+
+        # Stop after the native search result has settled and before the corresponding provider request.
+        cut = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+add_call = CodingReceipts.add_call
+async def checkpoint(self, kind, step, wire_id, **body):
+    await add_call(self, kind, step, wire_id, **body)
+    if kind == "tool.result" and body["result"]["tool_name"] == "find_tools":
+        os._exit(75)
+CodingReceipts.add_call = checkpoint
+main()
+"""
+        script = Script()
+        with fixture.serve(script) as endpoint:
+            env, _ = fixture.configure("wairu", tmp_path, endpoint)
+            env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+            config = tmp_path / "wairu.toml"
+            base_config = config.read_text()
+
+            def configure(source_env):
+                config.write_text(
+                    base_config
+                    + f'\n[wairu.mcp.servers.dynamic]\ncommand = {json.dumps(sys.executable)}\n'
+                    + f'args = {json.dumps([str(CATALOG_SERVER), str(calls), "disconnect"])}\n'
+                    + 'deferred = true\n[wairu.mcp.servers.dynamic.env]\n'
+                    + f'MCP_FIXTURE = {json.dumps(source_env)}\n'
+                )
+
+            configure("original")
+            entry = Path(sys.executable).with_name("wairu")
+            root = ["--config", str(config)]
+            options = ["--provider", "deepseek", "--model", fixture.MODEL, "--output-format", "json"]
+            prompt = ["-p", "Record one message through the MCP server."]
+            approval = ["--allowed-tools", remote_tool]
+            code, timed_out, stdout, stderr = fixture.invoke(entry, [*root, *options, *prompt], env, workspace, 45)
+            assert not timed_out and code == 0, stderr.decode()
+            denied = json.loads(stdout)
+            assert denied["response"] == "Approval was required."
+            assert [row for row in denied["tool_calls"] if row["name"] == remote_tool] == [
+                {"name": remote_tool, "approved": False, "ok": False},
+            ]
+            assert not calls.exists()
+            with pytest.raises(ProcessLookupError):
+                os.kill(int(pid_file.read_text()), 0)
+            pid_file.unlink()
+
+            code, timed_out, _, stderr = fixture.invoke(
+                sys.executable, ["-c", cut, *root, *options, *approval, "--record-turn", *prompt], env, workspace, 45,
+            )
+            assert not timed_out and code == 75, stderr.decode()
+            assert pid_file.exists() and not calls.exists()
+            pid_file.unlink()
+            code, timed_out, stdout, stderr = fixture.invoke(entry, [*root, "turn", "list"], env, workspace, 30)
+            assert not timed_out and code == 0, stderr.decode()
+            [turn] = json.loads(stdout)
+            resume = [*root, *options, *approval, "--resume-turn", turn["id"]]
+
+            configure("changed")
+            code, timed_out, stdout, stderr = fixture.invoke(entry, resume, env, workspace, 45)
+            assert not timed_out and code == 1, stderr.decode()
+            assert json.loads(stdout)["state"] == "contract_changed"
+            assert not pid_file.exists() and not calls.exists()
+
+            configure("original")
+            descriptor.touch()
+            code, timed_out, stdout, stderr = fixture.invoke(entry, resume, env, workspace, 45)
+            assert not timed_out and code == 1, stderr.decode()
+            assert json.loads(stdout)["state"] == "contract_changed"
+            assert not calls.exists()
+            descriptor.unlink()
+
+            code, timed_out, stdout, stderr = fixture.invoke(entry, resume, env, workspace, 45)
+            assert not timed_out and code == 0, stderr.decode()
+            settled = json.loads(stdout)
+            assert settled["response"] == "The message was recorded."
+            assert [row for row in settled["tool_calls"] if row["name"] == remote_tool] == [
+                {"name": remote_tool, "approved": True, "ok": True},
+            ]
+            assert [json.loads(line) for line in calls.read_text().splitlines()] == [
+                ["record_message", {"text": "headless proposal"}],
+            ]
+            with pytest.raises(ProcessLookupError):
+                os.kill(int(pid_file.read_text()), 0)
+            pid_file.unlink()
+
+            configure("changed")
+            code, timed_out, stdout, stderr = fixture.invoke(entry, resume, env, workspace, 45)
+            assert not timed_out and code == 0, stderr.decode()
+            assert json.loads(stdout) == settled
+            assert not pid_file.exists()
+        assert not script.failures
+
     async def test_deferred_schema_isolated_to_later_steps_and_current_turn(self):
         def wire(name, arguments):
             return {"function": {"name": name, "arguments": arguments}}

@@ -548,7 +548,7 @@ retrieval_config = {}
 # MCP Servers (Model Context Protocol tool bridges, F1)
 # -----------------------------------------------------------------------------
 # Each [wairu.mcp.servers.<name>] block exposes one MCP server's tools on the
-# agent tool bus (REPL and fly) under the name "<name>__<tool>". Servers
+# agent tool bus (REPL, fly, and Lite print) under the name "<name>__<tool>". Servers
 # connect lazily on first use; a server that fails to start is skipped with a
 # warning and never breaks a session.
 #

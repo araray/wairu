@@ -427,6 +427,13 @@ def test_jsonl_resumes_an_edit_started_in_legacy_output_mode(workspace):
     turn = interrupted(workspace, "patch_file")
     previous_tail = turn.tail
     initial_effects = turn.effect_sequences.copy()
+    assert "headless_mcp" not in turn.opened
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write(
+            '[wairu.mcp.servers.newly_configured]\n'
+            f'command = {json.dumps(sys.executable)}\n'
+            "args = ['-c', \"from pathlib import Path; Path('mcp-started').touch()\"]\n"
+        )
     entry = """
 from pathlib import Path
 from tests.integration.test_coding_recovery import install_coding_provider
@@ -441,6 +448,7 @@ main()
         cwd=workspace, capture_output=True, check=True, timeout=30,
     )
     frames = [json.loads(line) for line in completed.stdout.splitlines()]
+    assert not (workspace / "mcp-started").exists()
     assert all(frame["replayed"] is (frame["at"] <= previous_tail) for frame in frames if "at" in frame)
     assert frames[-1]["result"]["response"] == "Verified the edit."
     assert frames[-1]["replayed"] is False

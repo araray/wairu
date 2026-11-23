@@ -40,10 +40,12 @@ import sys
 import uuid
 from collections.abc import Callable
 from contextlib import nullcontext
+from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+from wairu.plugins.mcp_bridge import build_mcp_sources, load_mcp_config
 from wairu.sessions.approval_policy import build_approval_callback, parse_allowed_tools
 from wairu.sessions.coding_pool import bind_coding_pool
 from wairu.sessions.coding_program_contract import (
@@ -76,6 +78,7 @@ from wairu.sessions.trace import TraceRecorder
 
 if TYPE_CHECKING:
     from wairu.cli.headless_jsonl import HeadlessJsonl
+    from wairu.plugins.mcp_bridge import MCPToolSource
 
 logger = logging.getLogger(__name__)
 
@@ -315,9 +318,33 @@ def print_command(
                 trace_file, turn_id=receipts.id if receipts else None, provider_attempts=True,
                 trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
             )
-        binding = (
-            contract_digest(
-                {
+        with receipts.coordinate() if receipts else nullcontext():
+            if receipts and resume_turn is not None:
+                receipts.load()
+                if receipts.interactive:
+                    raise ValueError("Resume an interactive turn with wairu run --resume-turn ID")
+                if response_schema is not None and (
+                    not receipts.response_schema or response_schema.digest != receipts.response_schema.digest
+                ):
+                    raise UnsettledTurn("contract_changed", "Resume with the recorded response schema")
+                response_schema = receipts.response_schema
+                if stream:
+                    for event in receipts.journal.replay(receipts.workspace, receipts.category, receipts.id):
+                        stream.receipt(receipts.id, event["kind"], event["body"], event["seq"], replayed=True)
+                if receipts.closed is not None:
+                    if recorder:
+                        recorder.receipt("turn.replayed", receipts.tail)
+                    if stream:
+                        stream.replayed = True
+                    exit_code = _emit_headless(receipts.closed, output_format, stream)
+                    return exit_code
+            # Old recorded print turns opened with the builtin catalog only.
+            # Resolve configured sources for fresh turns and for their own resumes.
+            mcp_sources = []
+            if effective_engine != "darwin" and (resume_turn is None or receipts.opened.get("headless_mcp")):
+                mcp_sources = build_mcp_sources(load_mcp_config(config))
+            if receipts:
+                binding = contract_digest({
                     "provider": effective_provider,
                     "model": effective_model,
                     "tool_role": tool_role,
@@ -328,32 +355,9 @@ def print_command(
                     "allowed_tools": sorted(parse_allowed_tools(allowed_tools)),
                     "permission_mode": permission_mode,
                     "persona_allow": persona_tool_allow,
-                }
-            )
-            if receipts
-            else ""
-        )
-        with receipts.coordinate() if receipts else nullcontext():
-            if receipts:
+                    **({"mcp_sources": [asdict(source.server) for source in mcp_sources]} if mcp_sources else {}),
+                })
                 if resume_turn is not None:
-                    receipts.load()
-                    if receipts.interactive:
-                        raise ValueError("Resume an interactive turn with wairu run --resume-turn ID")
-                    if response_schema is not None and (
-                        not receipts.response_schema or response_schema.digest != receipts.response_schema.digest
-                    ):
-                        raise UnsettledTurn("contract_changed", "Resume with the recorded response schema")
-                    response_schema = receipts.response_schema
-                    if stream:
-                        for event in receipts.journal.replay(receipts.workspace, receipts.category, receipts.id):
-                            stream.receipt(receipts.id, event["kind"], event["body"], event["seq"], replayed=True)
-                    if receipts.closed is not None:
-                        if recorder:
-                            recorder.receipt("turn.replayed", receipts.tail)
-                        if stream:
-                            stream.replayed = True
-                        exit_code = _emit_headless(receipts.closed, output_format, stream)
-                        return exit_code
                     if receipts.opened["binding"] != binding:
                         raise UnsettledTurn(
                             "contract_changed",
@@ -385,6 +389,7 @@ def print_command(
                             **({"pool_name": pool} if pool is not None else {}),
                             **({"response_schema": response_schema.record} if response_schema else {}),
                             **({"output_reader": OUTPUT_READER_VERSION} if CODING_RECEIPT_VERSION > 1 else {}),
+                            **({"headless_mcp": True} if mcp_sources else {}),
                             prompt=resolved_prompt,
                             attachments=attachments,
                             binding=binding,
@@ -414,6 +419,7 @@ def print_command(
                     darwin_config=darwin_section,
                     grimoire_config=grimoire_section,
                     persona_tool_allow=persona_tool_allow,
+                    mcp_sources=mcp_sources,
                     **({"program_config": early_config} if program_opt_in else {}),
                 )
             )
@@ -481,6 +487,7 @@ async def _run_headless(
     stream: HeadlessJsonl | None = None,
     response_schema: ResponseSchema | None = None,
     program_config: dict | None = None,
+    mcp_sources: list[MCPToolSource] | None = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = f"headless-{receipts.id if receipts else uuid.uuid4().hex[:8]}"
@@ -565,6 +572,7 @@ async def _run_headless(
             provider=provider,
             model=model,
             tools=tools,
+            sources=mcp_sources,
             approval_callback=approval_callback,
             # Single-turn mode: feed denials back so the model can still
             # produce a final answer within this turn (REPL semantics).
@@ -652,6 +660,8 @@ async def _run_headless(
         print(answer["response"])
         return EXIT_OK
     finally:
+        if mcp_sources:
+            await asyncio.gather(*(source.close() for source in mcp_sources), return_exceptions=True)
         if registry is not None:
             try:
                 await registry.notify_session_end(session_id)

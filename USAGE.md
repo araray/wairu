@@ -4511,10 +4511,19 @@ Wairu is both an MCP **client** (it consumes other servers' tools) and an MCP
 
 ### Client — consume MCP servers
 
-Configured servers' tools appear on the agent tool bus (REPL and fly) as
+Configured servers' tools appear in REPL, fly, and Lite print as
 `<name>__<tool>`. Every MCP tool defaults to `requires_approval = true` / high
 risk; list tools in `allow` to auto-approve them. Servers connect lazily; a
 server that fails to start is skipped with a warning.
+
+In scripts, approve a gated tool by its qualified name.
+
+```bash
+wairu -p "Search the project notes" --allowed-tools semantiscan__search
+```
+
+Recorded print turns resume with their original MCP configuration and tool
+definitions. Reopening a completed turn returns its saved answer.
 
 When a connected server announces a tool change, the next turn picks up the
 updated list. Wairu checks the tool's advertised definition before asking for
