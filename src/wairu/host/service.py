@@ -69,12 +69,12 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "question.background.list", "question.background.page", "question.background.read",
          "swarm.list", "swarm.tree", "swarm.read", "swarm.retry.status",
          "swarm.address", "swarm.steer.status", "swarm.wake.status", "swarm.wake.history", "swarm.peer_authority.preview",
-         "swarm.view", "swarm.view.page")
+         "swarm.view", "swarm.view.page", "swarm.board.view", "swarm.board.history", "swarm.board.timeline", "swarm.board.page")
 _CONTROL = ("turn.submit", "turn.cancel", "turn.steer", "interaction.decide", "question.answer", "question.form.answer",
             "question.background.answer", "question.background.withdraw", "turn.provider_retry.authorize", "turn.archive",
             "swarm.stop", "swarm.retry", "swarm.steer", "swarm.wake",
             "swarm.steer.member", "swarm.peers.revoke", "swarm.peer_group.revoke", "swarm.peer_wake.revoke",
-            "swarm.peer_authority.apply", "workflow.approval.decide")
+            "swarm.peer_authority.apply", "workflow.approval.decide", "swarm.board.decide")
 _MAX_CURSOR = 2**63 - 1
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _STEP = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}(?::[1-9][0-9]?)?")
@@ -434,6 +434,12 @@ class HostService:
                 return self._open_view("swarm", project_swarm_view(
                     batch, read_swarm_roster(self.journal, self.workspace, batch),
                 ))
+            case "swarm.board.view" | "swarm.board.history" | "swarm.board.timeline" | "swarm.board.decide":
+                return self._swarm_board(method.rpartition(".")[2], params)
+            case "swarm.board.page":
+                require_fields(params, ("snapshot_id", "offset"))
+                snapshot = _stream_id(params["snapshot_id"], "snapshot_id")
+                return self._view_page("swarm board", snapshot, _number(params["offset"], "offset", 0, MAX_VIEW_BYTES))
             case "swarm.view.page" | "workflow.view.page":
                 require_fields(params, ("snapshot_id", "offset"))
                 snapshot = _stream_id(params["snapshot_id"], "snapshot_id")
@@ -530,6 +536,36 @@ class HostService:
     def _scope(self, category, stream):
         with self.journal.transaction() as db:
             return self._scope_in(db, category, stream)
+
+    def _swarm_board(self, action, params):
+        from wairu.sessions.swarm_task_views import task_history, task_worker_timeline
+        from wairu.sessions.swarm_tasks import read_board, update_task
+
+        extra, optional = {
+            "view": ((), ()), "history": (("task_id",), ("before", "through")),
+            "timeline": (("task_id", "sequence"), ()), "decide": (("task_id", "revision", "action", "reason"), ()),
+        }[action]
+        require_fields(params, ("board_id", "parent", *extra), optional)
+        parent = params["parent"]
+        if not isinstance(parent, str) or not parent.strip():
+            raise HostError("invalid_params", "Supply the recorded parent conversation ID")
+        scope = self.journal, self.workspace, parent, _stream_id(params["board_id"], "board_id")
+        key = params.get("task_id")
+        if extra and (not isinstance(key, str) or not 1 <= len(key) <= 64):
+            raise HostError("invalid_params", "Supply the recorded task ID")
+        if action == "view":
+            result = read_board(*scope)
+        elif action == "history":
+            cursor = {name: _number(params[name], name, 1) for name in optional if name in params}
+            result = task_history(*scope, key, **cursor)
+        elif action == "timeline":
+            result = task_worker_timeline(*scope, key, _number(params["sequence"], "sequence", 1))
+        else:
+            if params["action"] not in ("accept", "return", "release"):
+                raise HostError("invalid_params", "Choose accept, return or release")
+            return update_task(*scope, key, _number(params["revision"], "revision", 1), params["action"],
+                               reason=params["reason"])
+        return self._open_view("swarm board", result)
 
     def _parent(self, anchor):
         with self.journal.transaction() as db:

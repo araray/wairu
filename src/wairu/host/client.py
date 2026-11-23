@@ -357,6 +357,11 @@ class HostClient:
         """Read one immutable presentation across bounded frames on this pipe."""
         return await self._read_view("swarm.view", "swarm.view.page", batch_id=batch_id)
 
+    async def swarm_board_view(self, view: str, **scope) -> dict[str, Any]:
+        if view not in {"view", "history", "timeline"}:
+            raise ValueError("Unknown task board view")
+        return await self._read_view(f"swarm.board.{view}", "swarm.board.page", **scope)
+
     async def workflow_view(self, run_id: str) -> dict[str, Any]:
         """Read the committed graph and current admitted child progress."""
         run = UUID(run_id).hex

@@ -165,7 +165,7 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
                 number, report, marks, entries, receipts, input_origin=trace_inputs, input_delivery=delivery,
             )
             summaries.append({**summary, "worker": scope, "batch_start_sequence": start["sequence"]})
-        events.extend({**entry, "member": ordinal, "origin": origin, "iteration": iteration}
+        events.extend({**entry, "member": ordinal, "origin": origin, "iteration": iteration, "turn_id": stream}
                       for entry in entries.values())
     if captures:
         raise ValueError("Worker capture has no matching turn in this swarm selection")
