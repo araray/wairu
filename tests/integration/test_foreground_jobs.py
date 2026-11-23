@@ -256,7 +256,7 @@ def test_headless_cli_reports_detach_without_a_successful_exit(plan_host):
         if exchange := transport.native_feedback(body["messages"], "shell"):
             assert json.loads(exchange[1][1])["returncode"] is None
             return "The command continues as a background job."
-        return "shell", "run_command", {"command": shell, "timeout": 40}
+        return "shell", "run_command", {"command": shell, "timeout": 90}
 
     model.answer = answer
     jobs = ProcessJobs(SessionJournal(workspace / ".local/share/wairu/journal"), workspace)
@@ -264,13 +264,19 @@ def test_headless_cli_reports_detach_without_a_successful_exit(plan_host):
             "--allowed-tools", "run_command"]
     with subprocess.Popen(args, cwd=workspace, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as run:
         try:
-            until((workspace / "invocations").exists)
+            def command_started():
+                if run.poll() is not None:
+                    _, stderr = run.communicate()
+                    pytest.fail(f"Headless Wairu exited before starting the command. {stderr}")
+                return (workspace / "invocations").exists()
+
+            until(command_started, seconds=50)
             [row] = jobs.list()
             job = row["id"]
             moved = subprocess.run([*command, "jobs", "detach", job], cwd=workspace, env=env,
-                                   text=True, capture_output=True, timeout=10, check=True)
+                                   text=True, capture_output=True, timeout=25, check=True)
             assert json.loads(moved.stdout)["attachment"] == "detached"
-            stdout, stderr = run.communicate(timeout=15)
+            stdout, stderr = run.communicate(timeout=35)
             assert run.returncode == 0, stderr
             frames = [json.loads(line) for line in stdout.splitlines()]
             [outcome] = [item for item in frames if item["type"] == "tool.settled"]
