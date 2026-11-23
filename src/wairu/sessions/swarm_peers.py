@@ -12,7 +12,9 @@ from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_inbox import _active, _scope, validate_message_text
 from wairu.sessions.swarm_peer_groups import (
+    SENDER_LIMIT,
     admit_cross_peer,
+    admit_peer_broadcast,
     discover_peer_workers,
     peer_group_active,
 )
@@ -87,7 +89,8 @@ class PeerMessenger:
 
     name = "swarm-peers"
 
-    def __init__(self, inbox, grant, enabled, *, group=None, worker_id=None, group_enabled=None, on_wake=None):
+    def __init__(self, inbox, grant, enabled, *, group=None, worker_id=None, group_enabled=None, on_wake=None,
+                 broadcast=False):
         self.inbox = inbox
         self.grant = grant
         self.enabled = enabled
@@ -95,6 +98,7 @@ class PeerMessenger:
         self.worker_id = worker_id
         self.group_enabled = group_enabled
         self.on_wake = on_wake
+        self.broadcast_enabled = broadcast
         self.last_receipt = None
         self.tool = ToolDefinition(
             name="send_peer_message",
@@ -132,6 +136,26 @@ class PeerMessenger:
             },
             handler=self.execute,
         )
+        cross_fields = self.cross_tool.parameters["properties"]
+        self.broadcast_tool = ToolDefinition(
+            name="broadcast_worker_observation",
+            description="Send one observation to selected linked reviewers in other batches. Copy distinct recipient "
+            "records from list_peer_workers. Each result reports its queue admission or why it was skipped.",
+            parameters={
+                "type": "object", "additionalProperties": False, "required": ["recipients", "text"],
+                "properties": {
+                    "text": cross_fields["text"],
+                    "recipients": {"type": "array", "minItems": 1, "maxItems": SENDER_LIMIT, "items": {
+                        "type": "object", "additionalProperties": False,
+                        "required": ["worker_id", "target", "generation"], "properties": {
+                            "worker_id": cross_fields["worker"], "target": cross_fields["target"],
+                            "generation": cross_fields["generation"],
+                        },
+                    }},
+                },
+            },
+            handler=self.execute,
+        )
         self.parked_tool = ToolDefinition(
             name="list_parked_peer_workers",
             description="Inspect parked reviewers that an explicit owner grant allows this worker to wake.",
@@ -145,8 +169,16 @@ class PeerMessenger:
             handler=self.execute,
         )
         self.tool_names = {tool.name for tool in (
-            self.tool, self.discover_tool, self.cross_tool, self.parked_tool, self.wake_tool,
+            self.tool, self.discover_tool, self.cross_tool, self.broadcast_tool, self.parked_tool, self.wake_tool,
         )}
+
+    def _group_tools(self):
+        tools = [self.discover_tool, self.cross_tool]
+        if self.broadcast_enabled:
+            tools.append(self.broadcast_tool)
+        if self.on_wake:
+            tools.extend((self.parked_tool, self.wake_tool))
+        return tools
 
     def get_tool_definitions(self):
         worker = self.inbox
@@ -158,18 +190,14 @@ class PeerMessenger:
         if self.group and self.group_enabled() and peer_group_active(
             worker.journal, worker.workspace, worker.parent, self.group,
         ):
-            tools.extend((self.discover_tool, self.cross_tool))
-            if self.on_wake:
-                tools.extend((self.parked_tool, self.wake_tool))
+            tools.extend(self._group_tools())
         return tools
 
     def admitted_tool_definitions(self):
         """Describe the original schemas for verifying a saved guarded proposal."""
         tools = [self.tool] if self.grant else []
         if self.group:
-            tools.extend((self.discover_tool, self.cross_tool))
-            if self.on_wake:
-                tools.extend((self.parked_tool, self.wake_tool))
+            tools.extend(self._group_tools())
         return tools
 
     async def execute(self, tool_name, arguments):
@@ -178,13 +206,14 @@ class PeerMessenger:
     async def send(self, client, session_id, wire_id, arguments, *, expected_request_id=None, tool_name=None, guarded=None):
         tool_name = tool_name or self.tool.name
         discovery = tool_name in {self.discover_tool.name, self.parked_tool.name}
+        broadcast = tool_name == self.broadcast_tool.name
         if tool_name == self.tool.name:
             if not self.grant or set(arguments) != {"member", "generation", "text"}:
                 raise ValueError("Peer messages require exactly member, generation and text")
             member = arguments["member"]
             if type(member) is not int or member < 1:
                 raise ValueError("Peer member must be a positive integer")
-        elif tool_name in {self.discover_tool.name, self.cross_tool.name, self.parked_tool.name, self.wake_tool.name}:
+        elif broadcast or tool_name in {self.discover_tool.name, self.cross_tool.name, self.parked_tool.name, self.wake_tool.name}:
             if not self.group or not expected_request_id:
                 raise ValueError("Cross-batch peers require a bound group and native request")
             if tool_name in {self.parked_tool.name, self.wake_tool.name} and not self.on_wake:
@@ -192,6 +221,9 @@ class PeerMessenger:
             if discovery:
                 if arguments:
                     raise ValueError("Peer discovery takes no arguments")
+            elif broadcast:
+                if not self.broadcast_enabled:
+                    raise ValueError("This batch lacks peer broadcast authority")
             else:
                 if set(arguments) != {"worker", "target", "generation", "text"}:
                     raise ValueError("Use the worker, target and generation from peer discovery")
@@ -199,7 +231,7 @@ class PeerMessenger:
                 member_ref(arguments["target"])
         else:
             raise ValueError("Unknown peer tool")
-        if not discovery:
+        if not (discovery or broadcast):
             generation, text = arguments["generation"], arguments["text"]
             validate_message_text(text)
             if type(generation) is not int or generation < 1:
@@ -235,6 +267,14 @@ class PeerMessenger:
             )
             self.last_receipt = f"wake request {receipt['id']}"
             self.on_wake()
+            return receipt
+        if broadcast:
+            receipt = await asyncio.to_thread(
+                admit_peer_broadcast, self.inbox, self.group, self.worker_id,
+                request.id, wire_id, arguments, self.group_enabled, guarded=guarded,
+            )
+            if any(result["state"] == "queued" for result in receipt["recipients"]):
+                self.last_receipt = f"peer broadcast {receipt['broadcast_id']}"
             return receipt
         if tool_name == self.cross_tool.name:
             receipt = await asyncio.to_thread(

@@ -13,39 +13,89 @@ from wairu.sessions.swarm_control import request_member_stop
 from wairu.sessions.swarm_peer_groups import (
     PENDING_LIMIT,
     admit_cross_peer,
+    admit_peer_broadcast,
     create_peer_group,
     discover_peer_workers,
     link_peer_workers,
     revoke_peer_group,
 )
-from wairu.sessions.swarm_peers import PeerMessenger
+from wairu.sessions.swarm_peers import GuardedPeerInvocation, PeerMessenger
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 from wairu.subagents import SubagentResult
 
 
-async def controlled_workers(tmp_path):
+async def controlled_workers(tmp_path, *, broadcast=False):
     journal = SessionJournal(tmp_path)
     workspace, parent = "project", "owner"
     group = create_peer_group(journal, workspace, parent)
     batches = [SwarmReceipts(journal, workspace, parent) for _ in range(2)]
+    marker = {"peer_broadcast": 1} if broadcast else {}
     for batch in batches:
         await batch.record("open", "batch.opened", {
             "version": 1, "description": "review", "session_id": parent, "items": ["one", "two"],
             "steering": 1, "member_control": 1, "peer_group": group,
-            "generation_deadline": time.time() + 300,
+            "generation_deadline": time.time() + 300, **marker,
         })
     sending, receiving = batches
     receiving.generation = 2
     await receiving.record("resume", "batch.resumed", {
-        "ordinals": [1], "steering": 1, "member_control": 1, "peer_group": group,
-        "generation_deadline": time.time() + 300,
+        "ordinals": [1, 2] if broadcast else [1], "steering": 1, "member_control": 1, "peer_group": group,
+        "generation_deadline": time.time() + 300, **marker,
     })
     await sending.member_event(1, None)
     await receiving.member_event(1, None)
+    if broadcast:
+        await receiving.member_event(2, None)
     sender = SimpleNamespace(
         journal=journal, workspace=workspace, parent=parent, batch=sending.id, member=1, generation=1,
     )
     return journal, group, sender, receiving
+
+
+async def test_peer_broadcast_charges_only_linked_inboxes_and_replays_after_revocation(tmp_path):
+    journal, group, source, receiving = await controlled_workers(tmp_path, broadcast=True)
+    worker = f"{source.batch}/1"
+    first, second = (f"{receiving.id}/{member}" for member in (1, 2))
+    for recipient in (first, second):
+        link_peer_workers(journal, source.workspace, source.parent, group, worker, recipient)
+    one = {"worker": first, "target": first, "generation": 2, "text": "Earlier observation"}
+    for call in range(PENDING_LIMIT):
+        admit_cross_peer(source, group, worker, "assistant", str(call), one, lambda: True)
+    foreign = "a" * 32 + "/1"
+    arguments = {"recipients": [{"worker_id": target, "target": target, "generation": 2}
+                                for target in (second, first, foreign)], "text": "Shared evidence"}
+    checked = []
+
+    def require_spend(db):
+        assert db.in_transaction
+        checked.append(True)
+
+    def send(call, args=arguments):
+        return admit_peer_broadcast(source, group, worker, "assistant", call, args, lambda: True,
+                                    guarded=GuardedPeerInvocation(1, require_spend, {}))
+
+    repeated = {**arguments, "recipients": [arguments["recipients"][0]] * 2}
+    with pytest.raises(ValueError, match="distinct"):
+        send("malformed", repeated)
+    assert not checked
+    receipt, duplicate = await asyncio.gather(asyncio.to_thread(send, "shared"), asyncio.to_thread(send, "shared"))
+    assert receipt == duplicate and len(checked) == 2
+    accepted, saturated, denied = receipt["recipients"]
+    assert accepted["worker_id"] == second and accepted["state"] == "queued"
+    assert saturated["state"] == "skipped" and "quota" in saturated["reason"]
+    assert denied["state"] == "skipped" and "directed grant" in denied["reason"]
+    revoke_peer_group(journal, source.workspace, source.parent, group)
+    assert send("shared") == receipt
+    with pytest.raises(JournalConflict, match="Conflicting replay"):
+        send("shared", {**arguments, "text": "Changed"})
+    with pytest.raises(ValueError, match="revoked"):
+        send("new")
+    roster = read_swarm(journal, source.workspace, receiving.id)
+    assert [len(row["messages"]) for row in roster["members"]] == [PENDING_LIMIT, 1]
+    assert roster["members"][1]["messages"][0]["sequence"] == accepted["sequence"]
+    receiving.generation = 3
+    with pytest.raises(sqlite3.IntegrityError, match="original peer broadcast catalog"):
+        await receiving.record("resume", "batch.resumed", {"ordinals": [2], "steering": 1, "peer_group": group})
 
 
 async def test_cross_peer_uses_directed_scope_and_independent_generations(tmp_path):

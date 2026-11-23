@@ -17,7 +17,7 @@ from wairu.sessions.swarm_history import (
     fork_worker,
     verify_review_prefix,
 )
-from wairu.sessions.swarm_peer_groups import has_cross_peer_messages
+from wairu.sessions.swarm_peer_groups import has_cross_peer_messages, has_peer_broadcast_links
 from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.swarm_wake import has_wakes
 
@@ -148,8 +148,10 @@ def read_message(
     with journal.transaction() as db:
         _scope(db, workspace, parent, batch)
         fields, join = _cross_peer_fields(db)
+        broadcast_fields, broadcast_join = _broadcast_fields(db)
         row = db.execute(
-            f"SELECT m.*{fields} FROM swarm_messages m {join} WHERE m.batch=? AND m.message_id=?",
+            f"SELECT m.*{fields}{broadcast_fields} FROM swarm_messages m {join} {broadcast_join} "
+            "WHERE m.batch=? AND m.message_id=?",
             (batch, message_id),
         ).fetchone()
         if row is None:
@@ -161,6 +163,7 @@ def read_message(
             "generation": row["origin"],
             "message_id": row["message_id"],
             "text": row["text"],
+            **_broadcast_ref(row),
             **message_source(row),
         }
 
@@ -188,6 +191,16 @@ def _cross_peer_fields(db):
     )
 
 
+def _broadcast_fields(db):
+    if has_peer_broadcast_links(db):
+        return ",b.broadcast_id", "LEFT JOIN swarm_peer_broadcast_links b ON b.message=m.seq"
+    return "", ""
+
+
+def _broadcast_ref(row):
+    return {"broadcast_id": row["broadcast_id"]} if "broadcast_id" in row.keys() and row["broadcast_id"] else {}
+
+
 def has_addressed_messages(db):
     return db.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='swarm_addressed_messages'"
@@ -205,15 +218,17 @@ def message_receipts(journal: SessionJournal, workspace: str, batch: str) -> dic
         address_fields = "a.worker,a.client_id" if addressed else "NULL AS worker,NULL AS client_id"
         address_join = "LEFT JOIN swarm_addressed_messages a ON a.message=m.seq" if addressed else ""
         cross_fields, cross_join = _cross_peer_fields(db)
+        broadcast_fields, broadcast_join = _broadcast_fields(db)
         wakes = has_wakes(db)
         wake_fields = ",w.id AS wake_id,w.client_id AS wake_client" if wakes else ""
         wake_join = "LEFT JOIN swarm_wakes w ON w.message=m.seq" if wakes else ""
         rows = db.execute(
             f"""SELECT {sender} AS peer_sender,m.seq,m.member,m.origin,m.message_id,d.generation,d.delivered,
-            {address_fields},json_extract(d.checkpoint,'$.budget_denied') AS budget_denied{cross_fields}{wake_fields}
+            {address_fields},json_extract(d.checkpoint,'$.budget_denied') AS budget_denied
+            {cross_fields}{wake_fields}{broadcast_fields}
             FROM swarm_messages m
             JOIN streams s ON s.id=m.batch LEFT JOIN swarm_deliveries d ON d.message=m.seq
-            {address_join} {cross_join} {wake_join}
+            {address_join} {cross_join} {wake_join} {broadcast_join}
             WHERE m.batch=? AND s.workspace=? AND s.category='swarm' ORDER BY m.seq,d.generation""",
             (batch, workspace),
         )
@@ -233,6 +248,7 @@ def message_receipts(journal: SessionJournal, workspace: str, batch: str) -> dic
                            if cross_fields and row["recipient_worker"] else {}),
                         **({"wake_id": row["wake_id"], "client_message_id": row["wake_client"]}
                            if wakes and row["wake_id"] else {}),
+                        **_broadcast_ref(row),
                         **message_source(row),
                         "attempts": [],
                         "state": "queued",
@@ -260,13 +276,14 @@ def outgoing_peer_receipts(journal, workspace, parent, batch):
         wake_fields = (",w.id AS wake_id,w.sequence AS wake_sequence,w.source AS wake_origin,"
                        "w.member AS wake_member,w.generation AS wake_generation" if wakes else "")
         wake_join = "LEFT JOIN swarm_wakes w ON w.message=m.seq" if wakes else ""
+        broadcast_fields, broadcast_join = _broadcast_fields(db)
         rows = db.execute(
             f"""SELECT p.sender_member,p.sender_generation,p.recipient_worker,p.group_id,
                m.seq,m.batch,m.member,m.origin,m.message_id,
                EXISTS(SELECT 1 FROM swarm_deliveries x WHERE x.message=m.seq AND x.delivered=1) AS delivered,
-               d.generation AS attempted,json_extract(d.checkpoint,'$.budget_denied') AS budget_denied{wake_fields}
+               d.generation AS attempted,json_extract(d.checkpoint,'$.budget_denied') AS budget_denied{wake_fields}{broadcast_fields}
                FROM swarm_cross_peer_messages p JOIN swarm_messages m ON m.seq=p.message
-               {wake_join}
+               {wake_join} {broadcast_join}
                JOIN streams s ON s.id=p.sender_batch
                LEFT JOIN swarm_deliveries d ON d.message=m.seq AND d.generation=(
                    SELECT MAX(x.generation) FROM swarm_deliveries x WHERE x.message=m.seq)
@@ -291,6 +308,7 @@ def outgoing_peer_receipts(journal, workspace, parent, batch):
                 "generation": row["sender_generation"], "target_generation": row["origin"],
                 "group_id": row["group_id"], "sequence": row["seq"], "message_id": row["message_id"],
                 "state": state,
+                **_broadcast_ref(row),
                 **({"wake_id": row["wake_id"], "wake_sequence": row["wake_sequence"],
                     "wake_origin": f"{row['wake_origin']}/{row['wake_member']}",
                     "wake_origin_generation": row["wake_generation"]}

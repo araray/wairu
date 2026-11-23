@@ -3,15 +3,29 @@
 import asyncio
 import json
 import time
+from types import SimpleNamespace
 
+import pytest
 from typer.testing import CliRunner
 
+from tests.integration.test_shared_spending import (
+    DEEP,
+    _create_llmcore,
+    create,
+    make_guarded_swarm,
+    routes,  # noqa: F401 - pinned_routes dependency
+)
+from tests.integration.test_shared_spending import pinned_routes as _pinned_routes
 from tests.integration.test_swarm_continuation_recovery import open_swarm
 from tests.integration.test_swarm_steering import require_steering
 from wairu.cli.main import app
 from wairu.sessions.journal import default_journal
+from wairu.sessions.swarm_broadcast import read_broadcast
+from wairu.sessions.swarm_peer_groups import create_peer_group, link_peer_workers, revoke_peer_group
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 from wairu.subagents import SubagentResult
+
+pinned_routes = _pinned_routes
 
 
 async def test_native_cross_group_observation_reaches_receiver_after_its_tool_result(tmp_path, monkeypatch):
@@ -123,3 +137,161 @@ async def test_native_cross_group_observation_reaches_receiver_after_its_tool_re
             await asyncio.gather(task, return_exceptions=True)
         await send_client.close()
         await recv_client.close()
+
+
+@pytest.mark.parametrize("guarded", [False, True], ids=["buffered", "guarded-replay"])
+async def test_native_peer_broadcast_reaches_two_separate_batches(tmp_path, monkeypatch, request, guarded):
+    require_steering()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    path = tmp_path / "contract.txt"
+    path.write_text("Current contract\n")
+    journal, workspace = default_journal(), str(tmp_path)
+    group = create_peer_group(journal, workspace, "parent")
+    observation = "The revised contract changes the input column."
+    done = {"content": "Reviewed. GOAL_COMPLETE", "model": "review"}
+    clients, tasks, targets, deliveries, receipts = [], [], [], [], []
+    lost = []
+    receiver_started = [asyncio.Event(), asyncio.Event()]
+    release = [asyncio.Event(), asyncio.Event()]
+    sender_started, linked = asyncio.Event(), asyncio.Event()
+
+    def native(name, wire, arguments):
+        return {"content": "", "model": "review", "message": {"content": "", "tool_calls": [{
+            "id": wire, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)},
+        }]}}
+
+    def receiver(index):
+        async def generate(*, context, **kwargs):
+            last = context[-1].content
+            if last.endswith("Review target"):
+                receiver_started[index].set()
+                await release[index].wait()
+                return native("read_file_lines", "current", {"path": str(path)})
+            if observation in last:
+                request, result, user = context[-3:]
+                assert request.tool_calls[0]["id"] == result.tool_call_id == "current"
+                assert "Current contract" in result.content
+                deliveries.append((index, json.loads(user.content.split("evidence):\n", 1)[1])))
+            return done
+
+        return generate
+
+    async def sender(*, context, tools, **kwargs):
+        if context[-1].content.endswith("Review sender"):
+            assert "broadcast_worker_observation" in {tool.name for tool in tools}
+            sender_started.set()
+            await linked.wait()
+            return native("list_peer_workers", "find", {})
+        feedback = next((m for m in reversed(context) if m.role == "tool"), None)
+        if feedback and feedback.tool_call_id == "find":
+            addresses = json.loads(feedback.content)["recipients"]
+            assert {row["worker_id"] for row in addresses} == set(targets)
+            by_worker = {row["worker_id"]: row for row in addresses}
+            return native("broadcast_worker_observation", "send", {
+                "recipients": [by_worker[worker] for worker in reversed(targets)], "text": observation,
+            })
+        if feedback and feedback.tool_call_id == "send":
+            receipts.append(json.loads(feedback.content))
+        return done
+
+    async def launch(description, generate, item):
+        client, swarm = await open_swarm(tmp_path, generate_override=generate)
+        clients.append(client)
+        swarm.journal = journal
+        swarm.set_enabled(True, peer_group=group)
+        task = asyncio.create_task(swarm.run(description, "Review {{item}}", [item, "sibling"]))
+        tasks.append(task)
+        return swarm, task
+
+    async def start_guarded_sender():
+        from wairu.sessions.swarm_peers import PeerMessenger
+
+        config, calls = request.getfixturevalue("pinned_routes")
+        calls.stream_workers = True
+
+        async def respond(body, default):
+            assert body["stream"]
+            result = await sender(
+                context=[SimpleNamespace(**message) for message in body["messages"]],
+                tools=[SimpleNamespace(name=tool["function"]["name"]) for tool in body.get("tools", ())],
+            )
+            return {"role": "assistant", **result.get("message", {"content": result["content"]})}
+
+        real_send = PeerMessenger.send
+
+        async def lose_result(messenger, *args, **kwargs):
+            receipt = await real_send(messenger, *args, **kwargs)
+            if kwargs.get("tool_name") == "broadcast_worker_observation" and messenger.inbox.generation == 1:
+                assert kwargs["guarded"].spend["attempt"]
+                lost.append(receipt)
+                raise OSError("The committed broadcast result was lost")
+            return receipt
+
+        monkeypatch.setattr(PeerMessenger, "send", lose_result)
+        calls.scripted_reply = respond
+        client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+        clients.append(client)
+        budget = create("0.0003")
+        swarm = await make_guarded_swarm(config, client, journal, budget, "parent", "deepseek")
+        swarm.dispatcher.coding_loop = True
+        swarm.set_enabled(True, peer_group=group, budget_id=budget, routes=[DEEP], guarded_streams=True)
+        task = asyncio.create_task(swarm.run("source", "Review {{item}}", ["sender", "sibling"], model=DEEP))
+        tasks.append(task)
+        return swarm, task, calls
+
+    try:
+        for index in range(2):
+            swarm, _ = await launch(f"receiver-{index}", receiver(index), "target")
+            await asyncio.wait_for(receiver_started[index].wait(), 12)
+            targets.append(f"{swarm._active_batch[0].id}/1")
+        if guarded:
+            publisher, publishing, calls = await start_guarded_sender()
+        else:
+            publisher, publishing = await launch("source", sender, "sender")
+        await asyncio.wait_for(sender_started.wait(), 12)
+        source = publisher._active_batch[0].id
+        worker = f"{source}/1"
+        for target in targets:
+            await asyncio.to_thread(link_peer_workers, journal, workspace, "parent", group, worker, target)
+        linked.set()
+        outcome = await asyncio.wait_for(publishing, 12)
+        if guarded:
+            assert not outcome["ok"] and "outcome_unknown" in outcome["members"][0]["error"]
+            assert len(lost) == 1 and not receipts
+            await asyncio.to_thread(revoke_peer_group, journal, workspace, "parent", group)
+            previous_calls = len(calls)
+            resumed = await publisher.resume(source, members=[1])
+            assert resumed["ok"], resumed
+            assert len(calls) == previous_calls + 1 and receipts == lost
+        else:
+            assert outcome["ok"], outcome
+        [ack] = receipts
+        assert [row["worker_id"] for row in ack["recipients"]] == list(reversed(targets))
+        assert [row["state"] for row in ack["recipients"]] == ["queued", "queued"]
+        release[0].set()
+        assert (await asyncio.wait_for(tasks[0], 12))["ok"]
+        partial = read_swarm(journal, workspace, source)["members"][0]["sent_messages"]
+        assert [row["state"] for row in partial] == ["queued", "delivered"]
+        status = read_broadcast(journal, workspace, "parent", source, ack["broadcast_id"])
+        assert [row["state"] for row in status["recipients"]] == ["queued", "delivered"]
+        with pytest.raises(ValueError, match="Unknown broadcast"):
+            read_broadcast(journal, workspace, "parent", targets[0].split("/")[0], ack["broadcast_id"])
+        release[1].set()
+        assert (await asyncio.wait_for(tasks[1], 12))["ok"]
+        final = read_swarm(journal, workspace, source)["members"][0]["sent_messages"]
+        assert [row["state"] for row in final] == ["delivered", "delivered"]
+        assert {row["broadcast_id"] for row in final} == {ack["broadcast_id"]}
+        for worker_id in targets:
+            incoming, = read_swarm(journal, workspace, worker_id.split("/")[0])["members"][0]["messages"]
+            assert incoming["broadcast_id"] == ack["broadcast_id"]
+        assert [index for index, _ in deliveries] == [0, 1]
+        assert all(envelope["worker_id"] == worker and envelope["observation"] == observation for _, envelope in deliveries)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for client in clients:
+            await client.close()

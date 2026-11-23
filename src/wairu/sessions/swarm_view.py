@@ -130,6 +130,8 @@ def _summary(record: dict) -> str:
             lines.append(f"Sent {msg['sequence']} to {target} · {msg['state']}")
         if msg.get("batch_id"):
             lines.append(f"Target {msg['batch_id']}/{msg['member']} · generation {msg['target_generation']}")
+        if broadcast := msg.get("broadcast_id"):
+            lines.append(f"Peer broadcast {broadcast}")
     for msg in record.get("messages", []):
         attempts = ", ".join(f"g{a['generation']} {a['state']}" for a in msg["attempts"])
         source = msg.get("source")
@@ -141,6 +143,8 @@ def _summary(record: dict) -> str:
             lines.append(f"Addressed {msg['worker_id']} at {msg['target']}")
         if "wake_id" in msg:
             lines.append(f"Wake request {msg['wake_id']}")
+        if broadcast := msg.get("broadcast_id"):
+            lines.append(f"Peer broadcast {broadcast}")
         if source and source.get("batch_id"):
             lines.append(f"Sender {source['batch_id']}/{source['member']} · generation {source['generation']}")
     lines.extend(text[:2000] for text in (result.get("summary"), result.get("error")) if text)

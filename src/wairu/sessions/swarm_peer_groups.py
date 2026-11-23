@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from uuid import UUID, uuid4
 
 from wairu.sessions.journal import JournalConflict, contract_digest
@@ -9,6 +10,23 @@ from wairu.sessions.swarm_continuations import member_ref, stable_worker_head
 
 SENDER_LIMIT = 128
 PENDING_LIMIT = 8
+PEER_BROADCAST_VERSION = 1
+
+
+def bind_peer_broadcast(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS swarm_peer_broadcasts (
+        invocation TEXT PRIMARY KEY, digest TEXT NOT NULL, receipt TEXT NOT NULL
+    ) WITHOUT ROWID""")
+    db.execute("""CREATE TABLE IF NOT EXISTS swarm_peer_broadcast_links (
+        message INTEGER PRIMARY KEY REFERENCES swarm_messages(seq),
+        broadcast_id TEXT NOT NULL REFERENCES swarm_peer_broadcasts(invocation)
+    )""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS require_swarm_peer_broadcast BEFORE INSERT ON events
+        WHEN NEW.kind='batch.resumed' AND EXISTS(
+          SELECT 1 FROM events e WHERE e.stream=NEW.stream AND e.kind='batch.opened'
+          AND json_extract(e.body,'$.peer_broadcast')=1
+          AND json_extract(e.body,'$.peer_broadcast') IS NOT json_extract(NEW.body,'$.peer_broadcast'))
+        BEGIN SELECT RAISE(ABORT,'This batch requires its original peer broadcast catalog'); END""")
 
 
 def _initialize(db):
@@ -39,6 +57,12 @@ def _initialize(db):
 def has_cross_peer_messages(db):
     return db.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='swarm_cross_peer_messages'"
+    ).fetchone() is not None
+
+
+def has_peer_broadcast_links(db):
+    return db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='swarm_peer_broadcast_links'"
     ).fetchone() is not None
 
 
@@ -181,33 +205,83 @@ def discover_peer_workers(source, group, worker, *, guarded=None):
         return {"group_id": group, "recipients": recipients}
 
 
-def admit_cross_peer(source, group, worker, request_id, wire_id, arguments, enabled, *, guarded=None):
-    recipient, target, generation, text = (
-        arguments[key] for key in ("worker", "target", "generation", "text")
-    )
-    identity = contract_digest({
+def _invocation(source, group, worker, request_id, wire_id, guarded):
+    return contract_digest({
         "group": group, "worker": worker, "batch": source.batch, "member": source.member,
         "generation": guarded.generation if guarded else source.generation, "request": request_id, "call": wire_id,
     })
+
+
+def _require_live_sender(db, source, group, worker, enabled):
+    _group(db, source.workspace, source.parent, group, active=True)
+    if not enabled():
+        raise ValueError("Peer group is inactive in this coordinator")
+    _sender_head(db, source, group, worker)
+
+
+def _require_link(db, group, sender, recipient):
+    if not db.execute(
+        "SELECT 1 FROM swarm_peer_links WHERE group_id=? AND sender=? AND recipient=?", (group, sender, recipient),
+    ).fetchone():
+        raise ValueError("Peer recipient is outside the directed grant")
+
+
+def _queue_cross_peer(db, source, group, worker, arguments, identity, digest, text):
+    recipient, target, generation = (arguments[key] for key in ("worker", "target", "generation"))
+    _require_link(db, group, worker, recipient)
+    batch, member, admission = _enrolled_head(db, source.workspace, source.parent, group, recipient)
+    if batch == source.batch:
+        raise ValueError("Cross-batch delivery requires a worker in another batch")
+    if (f"{batch}/{member}", admission["generation"]) != (target, generation):
+        raise JournalConflict(f"Stale peer target. Current target {batch}/{member} generation {admission['generation']}")
+    _live(db, batch, member, generation, admission)
+    sent = db.execute(
+        """SELECT COUNT(*) FROM swarm_cross_peer_messages
+           WHERE sender_batch=? AND sender_generation=? AND sender_member=?""",
+        (source.batch, source.generation, source.member),
+    ).fetchone()[0]
+    pending = db.execute(
+        """SELECT COUNT(*) FROM swarm_cross_peer_messages p JOIN swarm_messages m ON m.seq=p.message
+           WHERE m.batch=? AND m.member=? AND m.origin=?
+           AND NOT EXISTS(SELECT 1 FROM swarm_deliveries d WHERE d.message=m.seq AND d.delivered=1)""",
+        (batch, member, generation),
+    ).fetchone()[0]
+    if sent >= SENDER_LIMIT or pending >= PENDING_LIMIT:
+        raise ValueError("Cross-batch peer quota reached")
+    seq = db.execute(
+        "INSERT INTO swarm_messages(batch,member,origin,message_id,text) VALUES(?,?,?,?,?)",
+        (batch, member, generation, f"cross-peer:{identity}", text),
+    ).lastrowid
+    db.execute(
+        "INSERT INTO swarm_cross_peer_messages VALUES(?,?,?,?,?,?,?,?,?)",
+        (seq, group, identity, digest, worker, source.batch, source.member, source.generation, recipient),
+    )
+    return {"batch": batch, "member": member, "origin": generation, "seq": seq}
+
+
+def _sender(source, worker, guarded):
+    return {"worker_id": worker, "batch_id": source.batch, "member": source.member,
+            "generation": guarded.generation if guarded else source.generation}
+
+
+def _acceptance(row, recipient, identity):
+    batch, member = row["batch"], row["member"]
+    return {
+        "batch_id": batch, "member": member, "generation": row["origin"], "sequence": row["seq"],
+        "message_id": f"cross-peer:{identity}", "worker_id": recipient, "target": f"{batch}/{member}",
+    }
+
+
+def admit_cross_peer(source, group, worker, request_id, wire_id, arguments, enabled, *, guarded=None):
+    recipient, text = arguments["worker"], arguments["text"]
+    identity = _invocation(source, group, worker, request_id, wire_id, guarded)
     digest = contract_digest(arguments)
-    message_id = f"cross-peer:{identity}"
-
-    def require_live_grant(db):
-        _group(db, source.workspace, source.parent, group, active=True)
-        if not enabled():
-            raise ValueError("Peer group is inactive in this coordinator")
-        _sender_head(db, source, group, worker)
-        if not db.execute(
-            "SELECT 1 FROM swarm_peer_links WHERE group_id=? AND sender=? AND recipient=?",
-            (group, worker, recipient),
-        ).fetchone():
-            raise ValueError("Peer recipient is outside the directed grant")
-
     with source.journal.transaction(write=True) as db:
         if guarded:
             guarded.require_spend(db)
         else:
-            require_live_grant(db)
+            _require_live_sender(db, source, group, worker, enabled)
+            _require_link(db, group, worker, recipient)
         prior = db.execute(
             """SELECT p.digest,m.seq,m.batch,m.member,m.origin FROM swarm_cross_peer_messages p
                JOIN swarm_messages m ON m.seq=p.message WHERE p.invocation=?""",
@@ -216,45 +290,76 @@ def admit_cross_peer(source, group, worker, request_id, wire_id, arguments, enab
         if prior:
             if prior["digest"] != digest:
                 raise JournalConflict("Conflicting replay of a cross-batch peer invocation")
-            seq, batch, member, generation = (prior[k] for k in ("seq", "batch", "member", "origin"))
+            row = prior
         else:
             if guarded:
                 if guarded.generation != source.generation:
                     raise ValueError("The cross-batch send belongs to an earlier generation")
-                require_live_grant(db)
-            batch, member, admission = _enrolled_head(db, source.workspace, source.parent, group, recipient)
-            if batch == source.batch:
-                raise ValueError("Cross-batch delivery requires a worker in another batch")
-            if (f"{batch}/{member}", admission["generation"]) != (target, generation):
-                raise JournalConflict(
-                    f"Stale peer target. Current target {batch}/{member} generation {admission['generation']}"
-                )
-            _live(db, batch, member, generation, admission)
-            sent = db.execute(
-                """SELECT COUNT(*) FROM swarm_cross_peer_messages
-                   WHERE sender_batch=? AND sender_generation=? AND sender_member=?""",
-                (source.batch, source.generation, source.member),
-            ).fetchone()[0]
-            pending = db.execute(
-                """SELECT COUNT(*) FROM swarm_cross_peer_messages p
-                   JOIN swarm_messages m ON m.seq=p.message
-                   WHERE m.batch=? AND m.member=? AND m.origin=?
-                   AND NOT EXISTS(SELECT 1 FROM swarm_deliveries d WHERE d.message=m.seq AND d.delivered=1)""",
-                (batch, member, generation),
-            ).fetchone()[0]
-            if sent >= SENDER_LIMIT or pending >= PENDING_LIMIT:
-                raise ValueError("Cross-batch peer quota reached")
-            seq = db.execute(
-                "INSERT INTO swarm_messages(batch,member,origin,message_id,text) VALUES(?,?,?,?,?)",
-                (batch, member, generation, message_id, text),
-            ).lastrowid
-            db.execute(
-                "INSERT INTO swarm_cross_peer_messages VALUES(?,?,?,?,?,?,?,?,?)",
-                (seq, group, identity, digest, worker, source.batch, source.member, source.generation, recipient),
-            )
-    return {
-        "batch_id": batch, "member": member, "generation": generation, "sequence": seq,
-        "message_id": message_id, "worker_id": recipient, "target": f"{batch}/{member}",
-        "sender": {"worker_id": worker, "batch_id": source.batch,
-                   "member": source.member, "generation": guarded.generation if guarded else source.generation},
-    }
+                _require_live_sender(db, source, group, worker, enabled)
+            row = _queue_cross_peer(db, source, group, worker, arguments, identity, digest, text)
+    return {**_acceptance(row, recipient, identity), "sender": _sender(source, worker, guarded)}
+
+
+def _broadcast_recipients(arguments):
+    from wairu.sessions.swarm_inbox import validate_message_text
+
+    if set(arguments) != {"recipients", "text"}:
+        raise ValueError("Specify recipients from peer discovery and one observation")
+    recipients = arguments["recipients"]
+    if not isinstance(recipients, list) or not 1 <= len(recipients) <= SENDER_LIMIT:
+        raise ValueError(f"Choose between 1 and {SENDER_LIMIT} distinct peer recipients")
+    workers = set()
+    for item in recipients:
+        if not isinstance(item, dict) or set(item) != {"worker_id", "target", "generation"}:
+            raise ValueError("Use each peer's worker_id, target and generation from discovery")
+        if type(item["generation"]) is not int or item["generation"] < 1:
+            raise ValueError("Peer generation must be a positive integer")
+        member_ref(item["worker_id"])
+        member_ref(item["target"])
+        if item["worker_id"] in workers:
+            raise ValueError("Each broadcast recipient must be distinct")
+        workers.add(item["worker_id"])
+    validate_message_text(arguments["text"])
+    return recipients
+
+
+def admit_peer_broadcast(source, group, worker, request_id, wire_id, arguments, enabled, *, guarded=None):
+    from wairu.sessions.swarm_inbox import _scope
+
+    recipients = _broadcast_recipients(arguments)
+    identity = _invocation(source, group, worker, request_id, wire_id, guarded)
+    digest = contract_digest(arguments)
+    with source.journal.transaction(write=True) as db:
+        admission = _scope(db, source.workspace, source.parent, source.batch)
+        if admission.get("peer_broadcast") != PEER_BROADCAST_VERSION or admission.get("peer_group") != group:
+            raise ValueError("This batch did not admit the peer broadcast tool")
+        if guarded:
+            guarded.require_spend(db)
+        else:
+            _require_live_sender(db, source, group, worker, enabled)
+        saved = db.execute("SELECT digest,receipt FROM swarm_peer_broadcasts WHERE invocation=?", (identity,)).fetchone()
+        if saved:
+            if saved["digest"] != digest:
+                raise JournalConflict("Conflicting replay of a peer broadcast")
+            return json.loads(saved["receipt"])
+        if guarded:
+            if guarded.generation != source.generation:
+                raise ValueError("The peer broadcast belongs to an earlier generation")
+            _require_live_sender(db, source, group, worker, enabled)
+        results = []
+        for target in recipients:
+            recipient = target["worker_id"]
+            child = contract_digest({"broadcast": identity, "worker": recipient})
+            try:
+                accepted = _queue_cross_peer(db, source, group, worker, {**target, "worker": recipient},
+                                             child, digest, arguments["text"])
+            except ValueError as exc:
+                results.append({"worker_id": recipient, "target": target["target"], "generation": target["generation"],
+                                "state": "skipped", "reason": str(exc)})
+            else:
+                results.append({**_acceptance(accepted, recipient, child), "state": "queued"})
+        receipt = {"broadcast_id": identity, "sender": _sender(source, worker, guarded), "recipients": results}
+        db.execute("INSERT INTO swarm_peer_broadcasts VALUES(?,?,?)", (identity, digest, json.dumps(receipt)))
+        db.executemany("INSERT INTO swarm_peer_broadcast_links VALUES(?,?)",
+                       [(row["sequence"], identity) for row in results if row["state"] == "queued"])
+        return receipt

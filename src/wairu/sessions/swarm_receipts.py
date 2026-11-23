@@ -14,7 +14,12 @@ from wairu.sessions.swarm_control import ensure_stop_table, member_stops
 from wairu.sessions.swarm_inbox import enable_inbox, message_receipts, outgoing_peer_receipts
 from wairu.sessions.swarm_nested import nested_binding, nested_parent_start
 from wairu.sessions.swarm_parent import require_parent_effect
-from wairu.sessions.swarm_peer_groups import bind_peer_group, peer_group_active
+from wairu.sessions.swarm_peer_groups import (
+    PEER_BROADCAST_VERSION,
+    bind_peer_broadcast,
+    bind_peer_group,
+    peer_group_active,
+)
 from wairu.sessions.swarm_peer_wakes import (
     BUFFERED_WAKE_TOOLS,
     GUARDED_WAKE_TOOLS,
@@ -35,7 +40,12 @@ from wairu.sessions.swarm_streams import (
     RecordedWorker,
 )
 from wairu.sessions.swarm_wake import admit_wake
-from wairu.sessions.swarm_worktrees import member_worktrees, reserve_worktrees, worker_settlement, worktree_progress
+from wairu.sessions.swarm_worktrees import (
+    member_worktrees,
+    reserve_worktrees,
+    worker_settlement,
+    worktree_progress,
+)
 from wairu.subagents import SubagentResult
 
 
@@ -164,6 +174,8 @@ class SwarmReceipts(JournalWriter):
                     BEGIN SELECT RAISE(ABORT,'This batch requires the original task board'); END""")
             if kind == "batch.opened" and "peer_wake_tools" in body:
                 require_wake_tools_on_resume(db)
+            if kind == "batch.opened" and _broadcast_protocol(body):
+                bind_peer_broadcast(db)
             if kind == "batch.opened" and body.get("steering") == 1:
                 enable_inbox(db)
                 if "guarded_inputs" in body:
@@ -341,6 +353,15 @@ def _wake_tool_protocol(body: dict[str, Any]) -> int | None:
     return mode
 
 
+def _broadcast_protocol(body: dict[str, Any]) -> int | None:
+    version = body.get("peer_broadcast")
+    if "peer_broadcast" in body and (
+        type(version) is not int or version != PEER_BROADCAST_VERSION or not body.get("peer_group")
+    ):
+        raise ValueError("Peer broadcasts require a bound group and the original catalog version")
+    return version
+
+
 def _pool_attempts(journal, budget, batch, members, routes):
     recent = {ordinal: deque(maxlen=16) for ordinal, route in enumerate(routes, 1) if isinstance(route, CodingPool)}
     counts = dict.fromkeys(recent, 0)
@@ -385,6 +406,7 @@ def read_swarm(
     guarded_peers = _guarded_peer_protocol(opened)
     guarded_wake = _guarded_wake_protocol(opened)
     native_wakes = _wake_tool_protocol(opened)
+    peer_broadcast = _broadcast_protocol(opened)
     board = opened.get("task_board")
     if transport is not None and transport != GUARDED_WORKER_TRANSPORT:
         raise ValueError("Unsupported swarm worker transport")
@@ -438,6 +460,7 @@ def read_swarm(
                 or body.get("guarded_peer_effects") != guarded_peers
                 or body.get("guarded_wake_inputs") != guarded_wake
                 or body.get("peer_wake_tools") != native_wakes
+                or body.get("peer_broadcast") != peer_broadcast
                 or body.get("pool_binding") != pool_binding
                 or body.get("worktree_binding") != opened.get("worktree_binding")
                 or body.get("worker_checkpoint") != (checkpoint or {}).get("version")
@@ -563,6 +586,7 @@ def read_swarm(
         **({"guarded_inputs": guarded_inputs} if guarded_inputs else {}),
         **({"guarded_peer_effects": guarded_peers} if guarded_peers else {}),
         **({"guarded_wake_inputs": guarded_wake} if guarded_wake else {}),
+        **({"peer_broadcast": peer_broadcast} if peer_broadcast else {}),
         **({"wake_request": opened["wake_request"]} if "wake_request" in opened else {}),
         **({"peer_group": opened["peer_group"], "peer_group_revoked": not peer_group_active(
             journal, workspace, opened["session_id"], opened["peer_group"]

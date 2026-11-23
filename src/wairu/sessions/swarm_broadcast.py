@@ -1,4 +1,4 @@
-"""Publish one operator instruction to the admitted members of a swarm generation."""
+"""Publish operator instructions and read operator and peer broadcast receipts."""
 
 import json
 from uuid import uuid4
@@ -11,11 +11,25 @@ from wairu.sessions.swarm_inbox import (
     validate_message_id,
     validate_message_text,
 )
+from wairu.sessions.swarm_peer_groups import has_peer_broadcast_links
 
 
 def _receipt(db, batch, broadcast_id):
     if db.execute("SELECT 1 FROM sqlite_schema WHERE name='swarm_broadcasts' AND type='table'").fetchone():
         return db.execute("SELECT digest,receipt FROM swarm_broadcasts WHERE batch=? AND id=?", (batch, broadcast_id)).fetchone()
+    return None
+
+
+def _peer_receipt(db, batch, broadcast_id):
+    if not has_peer_broadcast_links(db):
+        return None
+    row = db.execute(
+        "SELECT receipt FROM swarm_peer_broadcasts WHERE invocation=? AND json_extract(receipt,'$.sender.batch_id')=?",
+        (broadcast_id, batch),
+    ).fetchone()
+    if row:
+        receipt = json.loads(row["receipt"])
+        return {**receipt, "batch_id": batch, "generation": receipt["sender"]["generation"]}
     return None
 
 
@@ -58,9 +72,9 @@ def read_broadcast(journal, workspace, parent, batch, broadcast_id):
         db.execute("BEGIN")
         admission = _scope(db, workspace, parent, batch)
         saved = _receipt(db, batch, broadcast_id)
-        if saved is None:
+        receipt = json.loads(saved["receipt"]) if saved else _peer_receipt(db, batch, broadcast_id)
+        if receipt is None:
             raise ValueError("Unknown broadcast in this swarm")
-        receipt = json.loads(saved["receipt"])
         for recipient in receipt["recipients"]:
             if recipient["state"] == "skipped":
                 continue
@@ -77,7 +91,10 @@ def read_broadcast(journal, workspace, parent, batch, broadcast_id):
                     recipient["state"] = "budget_denied" if attempt["denied"] else "unconfirmed"
             else:
                 try:
-                    _active(db, batch, recipient["member"], receipt["generation"], admission)
+                    target = recipient.get("batch_id", batch)
+                    generation = recipient.get("generation", receipt["generation"])
+                    target_admission = admission if target == batch else _scope(db, workspace, parent, target)
+                    _active(db, target, recipient["member"], generation, target_admission)
                 except ValueError:
                     recipient["state"] = "parked"
         return receipt

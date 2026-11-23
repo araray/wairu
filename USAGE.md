@@ -1077,6 +1077,11 @@ from queued to delivered independently. Repeating the original broadcast with
 the same ID returns its original receipt, even after the swarm moves to a new
 generation.
 
+In a new batch enrolled in a directed peer group, a reviewer can use
+`broadcast_worker_observation` with several addresses from `list_peer_workers`.
+Use the same `broadcast-status` command with the sender batch and its broadcast
+ID to see which recipients queued the finding and which were skipped.
+
 ### Steer a reviewer by its stable worker ID
 
 Copy the reviewer's `agent_id` and parent session from the swarm roster. A

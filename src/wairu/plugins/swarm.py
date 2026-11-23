@@ -35,7 +35,7 @@ from wairu.sessions.swarm_nested import (
     validate_nested_depth,
     validate_nested_limit,
 )
-from wairu.sessions.swarm_peer_groups import read_peer_group, revoke_peer_group
+from wairu.sessions.swarm_peer_groups import PEER_BROADCAST_VERSION, read_peer_group, revoke_peer_group
 from wairu.sessions.swarm_peer_wakes import BUFFERED_WAKE_TOOLS, GUARDED_WAKE_TOOLS, next_peer_wake, revoke_peer_wake
 from wairu.sessions.swarm_peers import PeerMessenger, peer_grant, revoke_peers
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
@@ -1010,7 +1010,7 @@ class LocalSwarm:
                     raise ValueError("Worker wakes require native steering support")
                 inboxes = self._worker_inboxes(
                     receipt, ordinals, policy, routes, sources, history, budget_id, peers, group,
-                    wake=bool(_wake_request), native_wakes=bool(wake_tools),
+                    wake=bool(_wake_request), native_wakes=bool(wake_tools), broadcast=bool(group),
                 ) if steering else None
                 route_records = [route.record() if route else None for route in routes]
                 nested = {}
@@ -1047,6 +1047,7 @@ class LocalSwarm:
                         **({"steering": 1} if steering else {}),
                         **({"peer_messages": peers} if peers else {}),
                         **({"peer_group": group} if group else {}),
+                        **({"peer_broadcast": PEER_BROADCAST_VERSION} if group else {}),
                         **({"task_board": self.task_board} if self.task_board else {}),
                         **({"peer_wake_tools": wake_tools} if wake_tools else {}),
                         **({"wake_request": _wake_request} if _wake_request else {}),
@@ -1361,10 +1362,11 @@ class LocalSwarm:
                 inboxes = None
                 wake = manifest.get("wake_request")
                 wake_tools = manifest.get("peer_wake_tools")
+                broadcast = manifest.get("peer_broadcast")
                 if steering:
                     inboxes = self._worker_inboxes(receipt, ordinals, policy, routes, selected_sources,
                                                   manifest.get("fork"), budget_id, peers, group,
-                                                  wake=bool(wake), native_wakes=bool(wake_tools))
+                                                  wake=bool(wake), native_wakes=bool(wake_tools), broadcast=bool(broadcast))
                     if not (guarded or checkpoint or attached):
                         for inbox in inboxes:
                             await self.plugin.prepare_steering_retry(inbox)
@@ -1379,6 +1381,7 @@ class LocalSwarm:
                             **({"steering": 1} if steering else {}),
                             **({"peer_messages": peers} if peers else {}),
                             **({"peer_group": group} if group else {}),
+                            **({"peer_broadcast": broadcast} if broadcast else {}),
                             **({"task_board": task_board} if task_board else {}),
                             **({"peer_wake_tools": wake_tools} if wake_tools else {}),
                             **({"wake_request": wake, "wake_protocol": 1} if wake else {}),
@@ -1593,7 +1596,7 @@ class LocalSwarm:
 
     def _worker_inboxes(
         self, receipt, ordinals, policy, routes, sources, history, budget_id, peers=None, group=None,
-        *, wake=False, native_wakes=False,
+        *, wake=False, native_wakes=False, broadcast=False,
     ):
         def active():
             return (self.enabled and self.dispatcher.session_id == receipt.parent
@@ -1623,6 +1626,7 @@ class LocalSwarm:
                     worker_id=source["agent_id"] if source else f"{receipt.id}/{ordinal}",
                     group_enabled=lambda: active() and self.peer_group == group,
                     on_wake=self.start_peer_wakes if native_wakes else None,
+                    broadcast=broadcast,
                 )
             inboxes.append(inbox)
         return inboxes
