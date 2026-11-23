@@ -40,6 +40,30 @@ def show(board: str, parent: str = typer.Option(...)) -> None:
 
 
 @app.command()
+def attach(
+    board: str,
+    parent: str = typer.Option(...),
+    socket_path: Path | None = typer.Option(None, "--socket", help="Use a shared local Wairu host."),
+) -> None:
+    """Open the AVUI dependency graph, task history and review controls."""
+    import asyncio
+
+    from wairu.host.swarm_board_access import LocalBoardAccess, SocketBoardAccess
+
+    try:
+        from wairu.tui.swarm_board import inspect_board
+    except ImportError as exc:
+        raise typer.BadParameter("Task board attach requires AVUI with its Python agent widgets") from exc
+    try:
+        workspace = str(Path.cwd().resolve())
+        access = (LocalBoardAccess(default_journal(), workspace, parent, board) if socket_path is None
+                  else SocketBoardAccess(socket_path, workspace, parent, board))
+        asyncio.run(inspect_board(access))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+@app.command()
 def history(
     board: str,
     parent: str = typer.Option(...),

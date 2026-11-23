@@ -84,6 +84,7 @@ class WairuAvui:
         self.evidence = None
         self.trace_browser = None
         self.question_inbox = None
+        self.swarm_board = None
         self.turn: asyncio.Task | None = None
         self.inspection: asyncio.Task | None = None
         self.member_actions: set[asyncio.Task] = set()
@@ -163,6 +164,8 @@ class WairuAvui:
         self.status.set_text(prompt)
         if self.question_inbox:
             self.question_inbox.attention.set_text("Current turn needs approval · F8 returns to chat")
+        if self.swarm_board:
+            self.swarm_board.attention.set_text("Chat needs approval · Esc returns to chat")
         details = json.dumps(arguments, ensure_ascii=False, indent=2, default=str)
         diff = getattr(getattr(context, "preview", None), "diff", None)
         self._append(TranscriptRole.SYSTEM, f"{prompt}\n{details}" + (f"\n{diff}" if diff else ""))
@@ -173,6 +176,8 @@ class WairuAvui:
             self.status.set_text("Decision closed")
             if self.question_inbox:
                 self.question_inbox.attention.set_text("")
+            if self.swarm_board:
+                self.swarm_board.attention.set_text("")
 
     async def prompt_question(self, question: dict) -> dict:
         self._settle_stream(TranscriptStatus.COMPLETE)
@@ -190,6 +195,8 @@ class WairuAvui:
         self.status.set_text("Waiting for a question answer")
         if self.question_inbox:
             self.question_inbox.attention.set_text("Current turn is waiting for an answer · F8 returns to chat")
+        if self.swarm_board:
+            self.swarm_board.attention.set_text("Chat needs an answer · Esc returns to chat")
         try:
             return await future
         finally:
@@ -204,6 +211,8 @@ class WairuAvui:
             self.status.set_text("Question closed")
             if self.question_inbox:
                 self.question_inbox.attention.set_text("")
+            if self.swarm_board:
+                self.swarm_board.attention.set_text("")
 
     def submit(self, draft: str, done: Callable[[bool, str], None]) -> None:
         command = draft.strip()
@@ -363,7 +372,8 @@ class WairuAvui:
         self.surface.set_tracks([Length.fill()])
 
     def _inspection_open(self):
-        return any(view is not None for view in (self.picker, self.evidence, self.trace_browser, self.question_inbox))
+        return any(view is not None for view in (self.picker, self.evidence, self.trace_browser, self.question_inbox,
+                                                self.swarm_board))
 
     def _background_enabled(self):
         return getattr(self.session, "accepts_background_replies", False) is True
@@ -605,13 +615,35 @@ class WairuAvui:
             )
 
     async def _inspect_swarm_board(self, arguments) -> None:
+        from wairu.host.swarm_board_access import LocalBoardAccess
+        from wairu.tui.swarm_board import SwarmBoardView
+
         swarm = getattr(self.session, "_swarm", None)
         try:
             if not swarm or len(arguments) != 1:
                 raise ValueError("Use /swarm board ID in a Lite session")
-            self._append(TranscriptRole.SYSTEM, await swarm.board_status_text(arguments[0]))
-        except Exception as exc:
+            access = LocalBoardAccess(swarm.journal, str(Path.cwd().resolve()), swarm.dispatcher.session_id, arguments[0])
+            board = SwarmBoardView(access, self._close_swarm_board)
+            board.show(await access.snapshot())
+            self._mount_view(board, board.graph)
+            self.swarm_board = board
+            if self.pending is not None:
+                board.attention.set_text("Chat needs approval · Esc returns to chat")
+            elif self.pending_question is not None:
+                board.attention.set_text("Chat needs an answer · Esc returns to chat")
+            board.start()
+        except (ValueError, OSError, sqlite3.Error) as exc:
             self._append(TranscriptRole.SYSTEM, str(exc), TranscriptStatus.FAILED)
+
+    def _close_swarm_board(self):
+        if self.swarm_board is not None and self.inspection is not None and self.inspection.done():
+            self.inspection = asyncio.create_task(self._finish_swarm_board(self.swarm_board))
+
+    async def _finish_swarm_board(self, board):
+        await board.shutdown()
+        if self.swarm_board is board and self.surface.tree is not None:
+            self.swarm_board = None
+            self._unmount_view(board)
 
     async def _council(self, command: str, picker=None) -> None:
         from wairu.cli.commands.council import council_command
@@ -836,6 +868,8 @@ class WairuAvui:
             if self.inspection is not None:
                 self.inspection.cancel()
                 await asyncio.gather(self.inspection, return_exceptions=True)
+            if self.swarm_board is not None:
+                await self.swarm_board.shutdown()
             if self.member_actions:
                 await asyncio.gather(*self.member_actions, return_exceptions=True)
             self.session.attach_ui(None)

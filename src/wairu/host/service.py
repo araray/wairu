@@ -542,7 +542,7 @@ class HostService:
         from wairu.sessions.swarm_tasks import read_board, update_task
 
         extra, optional = {
-            "view": ((), ()), "history": (("task_id",), ("before", "through")),
+            "view": ((), ("if_at",)), "history": (("task_id",), ("before", "through")),
             "timeline": (("task_id", "sequence"), ()), "decide": (("task_id", "revision", "action", "reason"), ()),
         }[action]
         require_fields(params, ("board_id", "parent", *extra), optional)
@@ -554,7 +554,8 @@ class HostService:
         if extra and (not isinstance(key, str) or not 1 <= len(key) <= 64):
             raise HostError("invalid_params", "Supply the recorded task ID")
         if action == "view":
-            result = read_board(*scope)
+            revision = _number(params["if_at"], "if_at", 1) if "if_at" in params else None
+            result = read_board(*scope, if_at=revision)
         elif action == "history":
             cursor = {name: _number(params[name], name, 1) for name in optional if name in params}
             result = task_history(*scope, key, **cursor)

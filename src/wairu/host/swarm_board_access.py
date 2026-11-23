@@ -14,8 +14,8 @@ class LocalBoardAccess:
     def __init__(self, journal, workspace, parent, board):
         self.scope = journal, workspace, parent, board
 
-    async def snapshot(self):
-        return await asyncio.to_thread(read_board, *self.scope)
+    async def snapshot(self, *, if_at=None):
+        return await asyncio.to_thread(read_board, *self.scope, if_at=if_at)
 
     async def history(self, task, *, before=None, through=None):
         return await asyncio.to_thread(task_history, *self.scope, task, before=before, through=through)
@@ -45,8 +45,8 @@ class SocketBoardAccess:
             self.read_only = "swarm.board.decide" not in client.hello["capabilities"]
             return result
 
-    async def snapshot(self):
-        return await self._read("view")
+    async def snapshot(self, *, if_at=None):
+        return await self._read("view", **({"if_at": if_at} if if_at is not None else {}))
 
     async def history(self, task, *, before=None, through=None):
         return await self._read("history", task_id=task, **({"before": before} if before is not None else {}),

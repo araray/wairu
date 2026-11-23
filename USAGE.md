@@ -839,11 +839,20 @@ Ask the coordinator to start a swarm and have workers use `team_task_list`
 and `team_task_update`. Workers claim ready tasks by revision and submit
 reports for review. If a worker recovers, it adopts its original claim at the
 new generation before submitting. A newer claim or task revision fences old
-updates. Use `/swarm board BOARD_ID` in AVUI while a batch is running.
+updates. Use `/swarm board BOARD_ID` in AVUI while a batch is running, or
+attach from a second terminal with `wairu swarm board attach "$board" --parent "$session"`.
+Add `--socket PATH` to use an owner-private Wairu companion host.
 
-From a second terminal, inspect the task report and accept its submitted
-revision to unlock its dependents. Use `return` with a reason to send it back
-to the ready queue. Each update requires the task's current revision.
+The graph displays prerequisite edges, readiness and task revisions. Use
+**Enter** to inspect a task, **l** to browse its original revisions and **w**
+on a worker event to open the matching native result. Press **a** on a
+submitted report and enter `/accept REASON` or `/return REASON`. On a claimed
+task, the review offers `/release REASON`. Each decision uses the revision
+shown when you opened the review. If another client advances the task,
+reopen the current report before deciding. **Esc** backs out one view.
+
+You can also review from the CLI. Accepting the submitted revision unlocks
+its dependents. Use `return` with a reason to send it back to the ready queue.
 
 ```sh
 wairu swarm board show "$board" --parent "$session"

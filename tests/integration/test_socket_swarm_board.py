@@ -51,3 +51,5 @@ async def test_read_only_board_reconnects_to_the_same_history_cursor(tmp_path):
                 assert [entry["task"]["revision"] for entry in older["entries"]] == [3, 2, 1]
                 snapshot = await access.snapshot()
                 assert snapshot["at"] == first["through"] + 1 and snapshot["tasks"][-1]["ready"]
+                unchanged = await access.snapshot(if_at=snapshot["at"])
+                assert unchanged["unchanged"] and "tasks" not in unchanged

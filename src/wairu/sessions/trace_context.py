@@ -9,6 +9,7 @@ from collections import Counter, defaultdict, deque
 PUBLIC_TOOLS = frozenset({
     "read_file", "read_file_lines", "write_file", "patch_file", "edit_file", "list_dir", "glob", "grep",
     "run_command", "search_code", "index_code", "get_context", "task", "batch_task", "agent_swarm", "delegate_review",
+    "team_task_list", "team_task_update",
 })
 _ROLES = frozenset({"system", "developer", "user", "assistant", "tool", "other"})
 _BUDGET_LABELS = {

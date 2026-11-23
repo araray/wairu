@@ -30,8 +30,8 @@ def read_browser_snapshot(path: Path) -> dict:
 
 
 class TraceEntryList(ListView):
-    def __init__(self, activate, pin=None):
-        super().__init__(WidgetConfig("trace-entries", tab_index=1))
+    def __init__(self, activate, pin=None, *, identifier="trace-entries"):
+        super().__init__(WidgetConfig(identifier, tab_index=1))
         self.set_selection_mode(ListSelectionMode.NONE)
         self.activate = activate
         self.pin = pin

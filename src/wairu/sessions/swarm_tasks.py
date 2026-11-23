@@ -87,10 +87,12 @@ def _project(tasks, task):
     return {**task, "blocked_by": blockers, "ready": task["state"] == "pending" and not blockers}
 
 
-def read_board(journal, workspace, parent, board):
+def read_board(journal, workspace, parent, board, *, if_at=None):
     with journal.transaction() as db:
         db.execute("BEGIN")
         head = _board_in(db, workspace, parent, board)
+        if if_at == head["at"]:
+            return {**head, "unchanged": True}
         tasks = _tasks_in(db, board)
         return {**head, "tasks": [_project(tasks, task) for task in tasks.values()]}
 

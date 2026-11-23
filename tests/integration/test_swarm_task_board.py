@@ -1,16 +1,23 @@
 """The elected task claim and its native feedback survive a coordinator kill."""
 
+import fcntl
 import json
 import shlex
+import socket
+import struct
 import sys
+import termios
 import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from subprocess import run
+from tempfile import TemporaryDirectory
 
 import pytest
 
 import wairu
+from tests.integration.test_companion_socket import local_host
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_tasks import read_board
@@ -174,20 +181,65 @@ def test_shared_task_claim_survives_parent_process_loss(tmp_path, monkeypatch):
             peer.terminal(b"Swarm tasks")
             peer.terminal(b"r4")
             peer.terminal(b"submitted")
+            peer.send(b"l")
+            peer.terminal(b"research history")
+            peer.send(b"w")
+            peer.terminal(b"Swarm timeline")
+            peer.terminal(b"team_task_update")
+            peer.send(b"\x1b")
+            peer.terminal(b"research history")
+            peer.send(b"\x1b")
+            peer.terminal(b"Swarm tasks")
+            peer.send(b"a")
+            peer.terminal(b"Review research")
+            peer.terminal(b"Reviewed both paths.")
+
+            with ExitStack() as attach:
+                transport = []
+                environment = env
+                if hasattr(socket, "SO_PEERCRED"):
+                    directory = attach.enter_context(TemporaryDirectory(prefix="wairu-board-"))
+                    path = Path(directory) / "host.sock"
+                    host = attach.enter_context(local_host(workspace, tmp_path / "home", path, command=[entry, *config, "host"]))
+                    deadline = time.monotonic() + 15
+                    while not path.is_socket():
+                        assert host.poll() is None and time.monotonic() < deadline
+                        time.sleep(0.025)
+                    transport = ["--socket", str(path)]
+                    observed_home = tmp_path / "observer"
+                    observed_home.mkdir()
+                    environment = {**env, "HOME": str(observed_home)}
+                other = attach.enter_context(Peer([entry, *config, "swarm", "board", "attach", board, *options, *transport],
+                                                 environment, workspace, 35, tmp_path / "review.log"))
+                fcntl.ioctl(other.output, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+                other.terminal(b"Swarm tasks")
+                other.send(b"a")
+                other.terminal(b"Review research")
+                other.send(b"/accept Need no additional changes.\r")
+                other.terminal(b"Decision recorded")
+                other.send(b"\x1b")
+                assert other.process.wait(timeout=10) == 0
+                if transport:
+                    assert not (Path(environment["HOME"]) / ".local/share/wairu/journal").exists()
+
+            peer.send(b"/accept This offer is older.\r")
+            markers = {b"Task changed", b"r1 ready"}
+            markers.remove(peer.terminal(*markers))
+            peer.terminal(*markers)
+            peer.send(b"\x1b")
+            peer.terminal(b"The swarm submitted its report.")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
 
         final = cli("swarm", "board", "show", board, *options)
         report, dependent = final["tasks"]
-        assert report["revision"] == 4 and report["state"] == "submitted"
-        assert report["submission"]["report"] == "Reviewed both paths." and not dependent["ready"]
+        assert report["revision"] == 5 and report["state"] == "completed"
+        assert report["submission"]["report"] == "Reviewed both paths." and dependent["ready"]
+        assert report["decision"] == {"action": "accept", "reason": "Need no additional changes."}
         assert len(adopted) == 1 and not script.failures
         assert report["owner"]["worker_id"] == owner["worker_id"] and report["owner"]["generation"] == 2
         result = cli("swarm", "board", "update", board, "research", "3", "accept", "--reason", "Checked.", *options, ok=False)
-        assert "revision 4" in result
-        cli("swarm", "board", "update", board, "research", "4", "accept", "--reason", "Checked.", *options)
-        final = cli("swarm", "board", "show", board, *options)
-        assert final["tasks"][1]["ready"] and final["tasks"][0]["state"] == "completed"
+        assert "revision 5" in result
         timeline = cli("swarm", "timeline", owner["batch"])
         assert timeline["batch_id"] == owner["batch"]
         history = cli("swarm", "board", "history", board, "--after", "3", "--limit", "4", *options)

@@ -25,9 +25,10 @@ _PAGE_SIZE = 256
 
 
 class TraceTimelineView(Stack):
-    def __init__(self, report, close):
+    def __init__(self, report, close, *, selected=None, return_label="Return to chat"):
         self.report = report
         self.close = close
+        self.return_label = return_label
         self.start = 0
         self.swarm = report["schema"] == "wairu.swarm.timeline.v1"
         self.lineage = report["schema"] == "wairu.swarm.lineage.v1"
@@ -54,11 +55,15 @@ class TraceTimelineView(Stack):
             Label(title), self.selection, Label("↑↓ Choose · Enter inspect · Tab read · Esc close"),
             self.details, id="trace-timeline",
         )
-        self._populate()
-        selected = 0
         if self.swarm_tree:
             selected = next(i for i, node in enumerate(report["nodes"]) if node["batch_id"] == report["selected_batch"])
-            self.selection.move_cursor(selected)
+        selected = selected or 0
+        if not 0 <= selected < self.count:
+            selected = 0
+        self.start = selected // _PAGE_SIZE * _PAGE_SIZE
+        self._populate()
+        if selected and selected != self.start:
+            self.selection.move_cursor(selected - self.start)
         self.activate(selected)
 
     def on_mount(self):
@@ -102,7 +107,7 @@ class TraceTimelineView(Stack):
             rows.append({"id": index, "label": self._text(index).partition("\n")[0]})
         if end < self.count:
             rows.append({"id": "next", "label": "Next entries"})
-        rows.append({"id": "close", "label": "Return to chat"})
+        rows.append({"id": "close", "label": self.return_label})
         self.selection.model.replace_all(rows)
         self.selection.move_cursor_edge(False)
         if self.start:
