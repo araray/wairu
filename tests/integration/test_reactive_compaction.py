@@ -224,11 +224,12 @@ def test_restart_reuses_the_saved_retry_after_a_process_kill(routes, monkeypatch
     rejected_wire = routes[0].parent / "rejected-wire.json"
 
     async def stop_after_preparation(self, command, kind, body, **kwargs):
-        await record(self, command, kind, body, **kwargs)
+        sequence = await record(self, command, kind, body, **kwargs)
         if kind == "context.retry.prepared":
             rejected_wire.write_text(json.dumps(_tool_projection(calls[-1][1])))
             reached.set()
             await asyncio.Event().wait()
+        return sequence
 
     monkeypatch.setattr(JournalWriter, "record", stop_after_preparation)
     host = context.Process(target=run, args=(start,))

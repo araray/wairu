@@ -197,10 +197,11 @@ def test_restart_reuses_cut_sealed_before_the_turn_could_bind_it(routes, monkeyp
     record = JournalWriter.record
 
     async def stop_after_commit(self, command, kind, body, **kwargs):
-        await record(self, command, kind, body, **kwargs)
+        sequence = await record(self, command, kind, body, **kwargs)
         if kind == KIND and body.get("automatic"):
             reached.set()
             await asyncio.Event().wait()
+        return sequence
 
     monkeypatch.setattr(JournalWriter, "record", stop_after_commit)
     host = context.Process(target=run, args=(start,))
