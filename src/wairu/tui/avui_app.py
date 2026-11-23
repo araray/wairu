@@ -393,6 +393,8 @@ class WairuAvui:
             self.inspection = asyncio.create_task(self._open_session_browser(query))
         elif command in ("/council", "/council pick"):
             self.turn = asyncio.create_task(self._open_picker())
+        elif command.split(maxsplit=1)[:1] == ["/context"]:
+            self.turn = asyncio.create_task(self._process(draft))
         elif command:
             self._append(TranscriptRole.USER, draft)
             self.turn = asyncio.create_task(self._process(draft))

@@ -21,7 +21,7 @@ from wairu.sessions.handoff_summary import (
     resolve_summary_route,
     summary_request,
 )
-from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
+from wairu.sessions.journal import JournalConflict, JournalWriter, UninitializedJournal, contract_digest
 
 CATEGORY = "coding-context"
 KIND = "context.compacted"
@@ -230,6 +230,23 @@ def _handoff(body):
     from llmcore.context import HistoryHandoff
 
     return HistoryHandoff(tuple(body["source_ids"]), body["source_digest"], body["text"])
+
+
+def preview_handoff(client, journal, workspace, parent, session_id):
+    """Read the latest published handoff for validation against the preview history."""
+    try:
+        with journal.transaction() as db:
+            _, body = _event(db, workspace, parent, session_id)
+    except (FileNotFoundError, UninitializedJournal):
+        return None
+    if body is None:
+        return None
+    if (
+        body.get("source_session") != session_id or body.get("policy") != POLICY
+        or body.get("storage") != storage_binding(client)
+    ):
+        raise ValueError("The saved handoff or session store changed")
+    return _handoff(body)
 
 
 async def attached_handoff(client, turn, session_id):

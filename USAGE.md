@@ -1859,6 +1859,10 @@ that arrived after a pause, and the receipts that match a round's seal.
 Carried seats point to their source seal. Use `/trace timeline FILE [FILE ...]`
 in AVUI to inspect the same entries while a turn waits for approval.
 
+### Inspect context before sending
+
+In the Lite REPL or AVUI, use `/context DRAFT` to see the opening request's selected route, context budget, message sources and active tools. `/context --text DRAFT` adds bounded excerpts. The preview uses local estimates and leaves the session and staged attachments in place. It reports cold MCP catalogs and any enabled features that need send-time work, such as memory recall or automatic compaction. Use `/context` on its own for the last interaction in the current process.
+
 ### Compare prepared context
 
 To compare the prepared inputs of two provider attempts, opt in when recording.

@@ -1412,6 +1412,7 @@ class ToolDispatcher:
 
     def _aggregate_tools(
         self, *, guarded_peers: bool = False, local_only: bool = False,
+        preview_omissions: list[str] | None = None,
     ) -> list[tuple[Any, Optional["ToolSource"]]]:
         """Aggregate tool definitions from the direct list and all sources.
 
@@ -1428,7 +1429,8 @@ class ToolDispatcher:
             collision the first definition wins; shadowed definitions are
             dropped with a single warning per (source, tool-name) pair.
         """
-        if self._rune_catalog is not None:
+        preview = preview_omissions is not None
+        if self._rune_catalog is not None and not preview:
             try:
                 self._rune_catalog.apply_catalog_policy(self._tools)
             except Exception as e:
@@ -1441,14 +1443,30 @@ class ToolDispatcher:
         for source in self._sources:
             label = getattr(source, "name", None) or type(source).__name__
             try:
-                definitions = (
-                    source.admitted_tool_definitions() if guarded_peers and isinstance(source, PeerMessenger)
-                    else source.get_tool_definitions()
-                )
+                if preview:
+                    from wairu.plugins.grimoire_runes import RuneToolSource
+                    from wairu.plugins.sources import RegistryToolSource
+                    from wairu.plugins.swarm import LocalSwarm
+
+                    definitions = None
+                    if isinstance(source, MCPToolSource):
+                        definitions = source.cached_tool_definitions()
+                    elif type(source) in (RuneToolSource, RegistryToolSource, LocalSwarm):
+                        definitions = source.get_tool_definitions()
+                    if definitions is None:
+                        preview_omissions.append(f"Tool source {label} has no current local catalog")
+                        continue
+                elif guarded_peers and isinstance(source, PeerMessenger):
+                    definitions = source.admitted_tool_definitions()
+                else:
+                    definitions = source.get_tool_definitions()
             except Exception as e:
+                if preview:
+                    preview_omissions.append(f"Tool source {label} could not be inspected locally")
+                    continue
                 logger.warning("Tool source %s failed to list tools: %s", label, e)
                 continue
-            if self._rune_catalog is not None and definitions:
+            if self._rune_catalog is not None and definitions and not preview:
                 try:
                     definitions = self._rune_catalog.sync(label, definitions)
                 except Exception as e:
@@ -1456,7 +1474,7 @@ class ToolDispatcher:
             for td in definitions:
                 if td.name in seen:
                     key = f"{label}:{td.name}"
-                    if key not in self._collision_warned:
+                    if not preview and key not in self._collision_warned:
                         self._collision_warned.add(key)
                         logger.warning(
                             "Tool name collision: %r from source %s is shadowed by an "
@@ -1492,7 +1510,13 @@ class ToolDispatcher:
         return None, None
 
     def _output_reader(self, receipts: CodingReceipts | None, entries: list) -> RecordedOutputReader | None:
-        if not receipts or not receipts.output_reader_enabled or not self._retains_tool_requests():
+        if not receipts or not receipts.output_reader_enabled:
+            return None
+        allowed = self._output_reader_guard(entries)
+        return RecordedOutputReader(receipts, allowed) if allowed else None
+
+    def _output_reader_guard(self, entries: list) -> Callable[[], bool] | None:
+        if not self._retains_tool_requests():
             return None
         if any(tool.name == OUTPUT_READER_TOOL for tool, _ in entries):
             return None
@@ -1508,7 +1532,77 @@ class ToolDispatcher:
                 and next((tool for tool in self._tools if tool.name == "run_command"), None) is shell
             )
 
-        return RecordedOutputReader(receipts, allowed) if allowed() else None
+        return allowed if allowed() else None
+
+    def _local_skill_catalog(self, entries, workspace, skilldocs):
+        if not self._local_skills or not self._is_tool_allowed(SKILL_TOOL):
+            return None
+        if any(td.name == SKILL_TOOL for td, _ in entries):
+            return None
+        catalog = AgentSkills.discover(workspace, skilldocs=skilldocs)
+        return catalog if catalog.visible(model=True) else None
+
+    def _deferred_catalog(self, entries, max_tool_rounds):
+        if not self.coding_loop or max_tool_rounds <= 1 or not self._is_tool_allowed(FIND_TOOLS):
+            return None
+        if any(td.name == FIND_TOOLS for td, _ in entries):
+            return None
+        candidates = [
+            td for td, source in entries
+            if isinstance(source, MCPToolSource) and source.deferred and self._is_tool_allowed(td.name)
+        ]
+        return DeferredTools(candidates, self._is_tool_allowed) if candidates else None
+
+    async def preview_context(
+        self, message, system_prompt, *, workspace, recorded, planning, questions, swarm_scope,
+        provider, model, attachments, handoff, guidance, omissions,
+    ):
+        """Build the opening Lite request with a local, inspection-only catalog."""
+        from wairu.sessions.session_plans import CRITERIA_PLAN_TURN_VERSION, plan_proposal_tool, trusted_plan_read
+        from wairu.sessions.session_tasks import TASK_READ, TASK_WRITE
+
+        preview = getattr(self._llmcore, "preview_context_for_chat", None)
+        if not _accepts_kwarg(preview, "local_only") or self._context_window is not None:
+            raise ValueError("Draft preview requires llmcore local context preparation and native history")
+        entries = await asyncio.to_thread(
+            self._aggregate_tools, local_only=bool(planning), preview_omissions=omissions,
+        )
+        plan_tool = None
+        if planning:
+            if not self.supports_planning():
+                raise ValueError("Planning requires native tool feedback from the configured route")
+            plan_tool = plan_proposal_tool(CRITERIA_PLAN_TURN_VERSION)
+            entries = [(td, source) for td, source in entries if trusted_plan_read(td)]
+            entries.append((plan_tool, None))
+        else:
+            skills = await asyncio.to_thread(self._local_skill_catalog, entries, workspace, self._skilldocs)
+            if skills:
+                entries.append((skills.definition(), None))
+            if swarm_scope and (version := swarm_scope.get("task_proposals")):
+                entries.extend((td, None) for td in lead_tools(version))
+            if recorded and self.recorded_task_policy(entries):
+                tasks = {td.name: td for td in (TASK_READ, TASK_WRITE)}
+                entries = [(tasks.get(td.name, td) if source is None else td, source) for td, source in entries]
+        entries.extend((td, None) for td in questions)
+        if recorded and not planning:
+            if self._output_reader_guard(entries):
+                entries.append((RecordedOutputReader.tool_definition(RecordedOutputReader.read), None))
+            if self._program_config is not None:
+                omissions.append("The program tool requires sandbox admission at send time")
+        deferred = self._deferred_catalog(entries, max_tool_rounds=5)
+        definitions = [td for td, _ in entries if td is plan_tool or self._is_tool_allowed(td.name)]
+        if deferred:
+            definitions = [td for td in definitions if td.name not in deferred.definitions]
+            definitions.append(deferred.definition())
+        details = await preview(
+            current_user_query=message, session_id=self._session_id,
+            system_message=None if self.system_message_sent else system_prompt,
+            provider_name=provider or self._provider, model_name=model or self._model,
+            local_only=True, tools=convert_tools_to_llmcore(definitions),
+            extra_messages=self._build_attachment_messages(attachments),
+            history_handoff=handoff, request_guidance=guidance,
+        )
+        return details, [td.name for td in definitions]
 
     async def _program_host(self, workspace, entries):
         mode = getattr(self.program_editor, "program_editor_mode", None)
@@ -1670,17 +1764,11 @@ class ToolDispatcher:
             tool_entries.append((plan_tool, None))
         skills = None
         skilldocs = self._skilldocs if not receipts or receipts.opened.get("local_skills") == GRIMOIRE_SKILLDOC_PROFILE else None
-        if (
-            self._local_skills and not planning and not worker_turn
-            and (receipts is None or receipts.opened.get("local_skills"))
-            and self._is_tool_allowed(SKILL_TOOL)
-            and not any(td.name == SKILL_TOOL for td, _ in tool_entries)
-        ):
-            catalog = await asyncio.to_thread(
-                AgentSkills.discover, Path(receipts.workspace) if receipts else Path.cwd(), skilldocs=skilldocs,
+        if self._local_skills and not planning and not worker_turn and (receipts is None or receipts.opened.get("local_skills")):
+            skills = await asyncio.to_thread(
+                self._local_skill_catalog, tool_entries, Path(receipts.workspace) if receipts else Path.cwd(), skilldocs,
             )
-            if catalog.visible(model=True):
-                skills = catalog
+            if skills:
                 tool_entries.append((skills.definition(), None))
         if worker_turn and worker_turn.worker.task_board:
             names = {tool.name for tool in BOARD_TOOLS}
@@ -1733,28 +1821,18 @@ class ToolDispatcher:
         # real definition and is blocked with a typed error there, not merely
         # reported as "unknown".
         advertised = [td for td, _src in tool_entries if self._is_tool_allowed(td.name) or td is plan_tool]
-        deferred = None
-        if (
-            self.coding_loop and max_tool_rounds > 1 and self._is_tool_allowed(FIND_TOOLS)
-            and all(td.name != FIND_TOOLS for td, _ in tool_entries)
-        ):
-            candidates = [
-                td for td, source in tool_entries
-                if isinstance(source, MCPToolSource) and source.deferred and self._is_tool_allowed(td.name)
-            ]
-            if candidates:
-                deferred = DeferredTools(candidates, self._is_tool_allowed)
-                search = deferred.definition()
-                tool_entries.append((search, None))
-                advertised.append(search)
-                if receipts:
-                    # The latest saved proposal still has to pass preflight with
-                    # its original catalog. Only earlier results can activate tools.
-                    for step in range(max(receipts.steps, default=0)):
-                        deferred.observe(
-                            receipts.results[receipts.call_key(step, call["id"])]["result"]
-                            for call in receipts.steps[step]["calls"]
-                        )
+        deferred = self._deferred_catalog(tool_entries, max_tool_rounds)
+        if deferred:
+            search = deferred.definition()
+            tool_entries.append((search, None))
+            advertised.append(search)
+            if receipts:
+                # Only results from earlier proposals can activate tools before replay.
+                for step in range(max(receipts.steps, default=0)):
+                    deferred.observe(
+                        receipts.results[receipts.call_key(step, call["id"])]["result"]
+                        for call in receipts.steps[step]["calls"]
+                    )
 
         def active_catalog(definitions):
             if deferred:

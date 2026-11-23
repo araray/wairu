@@ -1766,6 +1766,10 @@ class RecordedOutputReader:
         self.allowed = allowed
 
     def definition(self) -> ToolDefinition:
+        return self.tool_definition(self.read)
+
+    @staticmethod
+    def tool_definition(handler: Callable[..., Any]) -> ToolDefinition:
         return ToolDefinition(
             name=OUTPUT_READER_TOOL,
             description="Read verified bytes from a settled shell output artifact in the current turn.",
@@ -1779,7 +1783,7 @@ class RecordedOutputReader:
                 "required": ["artifact_id"],
                 "additionalProperties": False,
             },
-            handler=self.read,
+            handler=handler,
             idempotent=True,
         )
 

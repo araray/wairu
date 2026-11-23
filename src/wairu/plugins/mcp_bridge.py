@@ -642,6 +642,16 @@ class MCPToolSource:
 
     # -- ToolSource protocol -------------------------------------------------
 
+    def cached_tool_definitions(self) -> list[ToolDefinition] | None:
+        """Read a complete current catalog without connecting or refreshing it."""
+        epoch, version, catalog = self._epoch, self._listed_version, self._catalog
+        if not self.catalog_ready or version != self._catalog_version:
+            return None
+        definitions = [deepcopy(tool.definition) for tool in catalog.values()]
+        if not self.catalog_ready or epoch != self._epoch or version != self._catalog_version:
+            return None
+        return definitions
+
     def get_tool_definitions(self) -> list[ToolDefinition]:
         """List this server's tools, connecting lazily on first use.
 

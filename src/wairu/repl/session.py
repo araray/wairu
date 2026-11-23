@@ -798,10 +798,95 @@ class REPLSession:
         project = self._wairu_config_section("project")
         return self._record_coding_turns and project.get("enabled", True) and project.get("scoped_instructions") is True
 
+    def _interactive_question_version(self, planning):
+        from wairu.sessions.user_questions import BACKGROUND_QUESTION_VERSION, QUESTION_FORM_VERSION
+
+        if (self.accepts_background_replies or self._wairu_config_section("protocol").get("interactive_questions") is True
+                ) and self._tool_dispatcher.supports_interactive_questions():
+            return BACKGROUND_QUESTION_VERSION if self.accepts_background_replies and not planning else QUESTION_FORM_VERSION
+        return None
+
+    @staticmethod
+    def _with_plan(prompt, plan, planning):
+        if planning:
+            return f"{planning_instruction(plan)}\n\nUser request:\n{prompt}"
+        if accepted := plan.get("execution"):
+            return f"Accepted plan revision {accepted['revision']}\n\n{plan_document(plan)}\n\nUser request:\n{prompt}"
+        return prompt
+
+    async def inspect_context(self, arguments: str) -> str:
+        from wairu.repl.context_view import format_context
+
+        draft = arguments.strip()
+        if not draft:
+            get_last = getattr(self._llmcore, "get_last_interaction_context_info", None)
+            details = get_last(self.llmcore_session_id) if get_last is not None else None
+            if details is None:
+                return "No context from a completed interaction in this process. Use /context DRAFT to preview."
+            return format_context(details.model_dump())
+        show_text = draft.split(maxsplit=1)[0] == "--text"
+        if show_text:
+            draft = draft[len("--text"):].lstrip()
+            if not draft:
+                raise ValueError("Use /context --text DRAFT")
+        if self.active_engine != "lite" or self._tool_dispatcher is None:
+            raise ValueError("Draft context preview requires the Lite dispatcher")
+        if self.recorded_pool_name:
+            raise ValueError("Draft preview requires a single route. The recorded pool chooses a member at send time.")
+        if pending := await self._pending_recorded_turn():
+            raise ValueError(f"Resume the pending turn with wairu run --resume-turn {pending}")
+        if (archive := await self._find_archive_binding()) and archive["destination_session"] != self.llmcore_session_id:
+            raise ValueError("Reopen this session to inspect context on its archived continuation")
+
+        workspace = Path.cwd().resolve()
+        omissions = []
+        guidance = handoff = planning = swarm_scope = None
+        questions = ()
+        message = self._with_pending_persona(draft)
+        if self._record_coding_turns:
+            from wairu.sessions.automatic_compaction import compaction_policy
+            from wairu.sessions.coding_handoff import preview_handoff
+            from wairu.sessions.user_questions import (
+                BACKGROUND_QUESTION_TOOL, BACKGROUND_QUESTION_VERSION, QUESTION_FORM_TOOL, QUESTION_TOOL,
+            )
+
+            plan = await self._session_plan(execution=True)
+            planning = plan_pin(plan)
+            message = self._with_plan(message, plan, planning)
+            handoff = await asyncio.to_thread(
+                preview_handoff, self._llmcore, default_journal(), str(workspace), self.session_id, self.llmcore_session_id,
+            )
+            if self._scoped_recorded_instructions():
+                from wairu.workspace_instructions import capture_workspace_instructions
+
+                guidance = (await asyncio.to_thread(capture_workspace_instructions, workspace))["text"] or None
+            if version := self._interactive_question_version(planning):
+                questions = (QUESTION_TOOL, QUESTION_FORM_TOOL)
+                if version == BACKGROUND_QUESTION_VERSION:
+                    questions += (BACKGROUND_QUESTION_TOOL,)
+            if self._swarm is not None and not planning:
+                swarm_scope = self._swarm.recorded_scope()
+            if compaction_policy(self._wairu_config_section("compaction")):
+                omissions.append("Automatic compaction runs at send time. Published handoffs are included here.")
+            if self._recorded_budget is not None:
+                omissions.append("The recorded spend cap can reduce the context window at send time.")
+        if self._pending_attachments:
+            omissions.append("Staged image positions are included. Image token costs require provider accounting.")
+        if self._wairu_config_section("memory").get("long_term"):
+            omissions.append("Long-term memory recall runs at send time.")
+        route = self._maybe_route(draft, announce=False)
+        details, tools = await self._tool_dispatcher.preview_context(
+            message, self._build_repl_system_prompt(), workspace=workspace,
+            recorded=self._record_coding_turns, planning=planning, questions=questions,
+            swarm_scope=swarm_scope, attachments=self._pending_attachments, handoff=handoff,
+            guidance=guidance, omissions=omissions,
+            provider=route.provider if route else None, model=route.model if route else None,
+        )
+        return format_context(details, tools=tools, omissions=omissions, show_text=show_text)
+
     async def _open_recorded_turn(self, display_prompt, prompt, system_prompt, options, *, submission=None):
         from wairu.sessions.automatic_compaction import compaction_policy
         from wairu.sessions.coding_receipts import EDITOR_HANDOFF_VERSION
-        from wairu.sessions.user_questions import BACKGROUND_QUESTION_VERSION, QUESTION_FORM_VERSION
 
         receipts = CodingReceipts(
             default_journal(), str(Path.cwd().resolve()), parent=self.session_id,
@@ -811,14 +896,11 @@ class REPLSession:
             plan = await self._session_plan(execution=True)
             planning = plan_pin(plan)
             accepted = plan.get("execution")
-            if planning:
-                if not self._tool_dispatcher.supports_planning():
-                    raise UnsettledTurn(
-                        "planning_unavailable", "Planning requires native tool feedback from the configured llmcore route",
-                    )
-                prompt = f"{planning_instruction(plan)}\n\nUser request:\n{prompt}"
-            elif accepted:
-                prompt = f"Accepted plan revision {accepted['revision']}\n\n{plan_document(plan)}\n\nUser request:\n{prompt}"
+            if planning and not self._tool_dispatcher.supports_planning():
+                raise UnsettledTurn(
+                    "planning_unavailable", "Planning requires native tool feedback from the configured llmcore route",
+                )
+            prompt = self._with_plan(prompt, plan, planning)
             compaction = compaction_policy(self._wairu_config_section("compaction"))
             swarm_scope = self._swarm.recorded_scope() if self._swarm is not None and not planning else None
             spending = None
@@ -862,11 +944,8 @@ class REPLSession:
                 self._llmcore, self.llmcore_session_id, allow_empty=True, for_archive=True,
             )
             questions = {}
-            background = self.accepts_background_replies and not planning
-            if (self.accepts_background_replies or self._wairu_config_section("protocol").get("interactive_questions") is True
-                    ) and self._tool_dispatcher.supports_interactive_questions():
-                questions = {"interactive_questions": True,
-                             "question_version": BACKGROUND_QUESTION_VERSION if background else QUESTION_FORM_VERSION}
+            if version := self._interactive_question_version(planning):
+                questions = {"interactive_questions": True, "question_version": version}
             editor_guard = getattr(self._ui, "requires_editor_buffer_check", False) is True
             program_profile = None if planning else await self._tool_dispatcher.program_admission(receipts.workspace)
             task_policy = None if planning else self._tool_dispatcher.recorded_task_policy()
@@ -1175,11 +1254,8 @@ class REPLSession:
                 # prompt only goes out on the first chat of a session (P5), so
                 # a mid-session /persona switch must ride the user message to
                 # reach the model.  Delivered exactly once per switch.
+                message = self._with_pending_persona(message)
                 if self._active_persona is not None and self._persona_overlay_pending:
-                    if getattr(self._tool_dispatcher, "system_message_sent", False):
-                        section = self._persona_prompt_section()
-                        if section:
-                            message = f"{section}\n\n{message}"
                     if submission is None:
                         self._persona_overlay_pending = False
                 system_prompt = self._build_repl_system_prompt(memory_block=memory_block)
@@ -2321,7 +2397,14 @@ class REPLSession:
             logger.debug(f"Persona overlay render skipped: {e}")
             return ""
 
-    def _maybe_route(self, message: str) -> Optional[Any]:
+    def _with_pending_persona(self, message):
+        if (self._persona_overlay_pending and self._active_persona is not None
+                and getattr(self._tool_dispatcher, "system_message_sent", False)):
+            if section := self._persona_prompt_section():
+                return f"{section}\n\n{message}"
+        return message
+
+    def _maybe_route(self, message: str, *, announce: bool = True) -> Optional[Any]:
         """Route one turn via the F5 smart router (``None`` = default model).
 
         Returns a :class:`~wairu.router.RouteDecision` only when the router
@@ -2340,7 +2423,8 @@ class REPLSession:
             return None
         if (decision.provider, decision.model) == (self.provider, self.model):
             return None  # already on the tier's model — nothing to do
-        console.print(f"[dim]{decision.note}[/dim]")
+        if announce:
+            console.print(f"[dim]{decision.note}[/dim]")
         return decision
 
     def _build_project_context_block(self) -> str:

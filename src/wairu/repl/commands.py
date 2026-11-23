@@ -972,6 +972,17 @@ class REPLCommandHandler:
             console.print(str(exc), markup=False, highlight=False)
         return True
 
+    @command("context", help="Show last context or preview a draft with /context [--text] DRAFT")
+    async def _cmd_context(self, args: str) -> bool:
+        from llmcore.exceptions import LLMCoreError
+
+        try:
+            message = await self.session.inspect_context(args)
+        except (LLMCoreError, OSError, ValueError, sqlite3.Error) as exc:
+            message = str(exc)
+        console.print(message, markup=False, highlight=False)
+        return True
+
     @command("plan", help="Review a recorded session plan with /plan on, show, accept or revise")
     async def _cmd_plan(self, args: str) -> bool:
         try:
