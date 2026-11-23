@@ -1,8 +1,12 @@
 """Persisted route contracts survive upgrades and reject ambiguous history forks."""
 
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 import pytest
 
-from wairu.sessions.swarm_routes import MemberRoute, manifest_routes
+from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError, manifest_routes
+from wairu.sessions.tool_dispatch import ToolDispatcher
 
 
 def test_historical_swarm_route_receipts():
@@ -35,3 +39,20 @@ def test_inherited_routes_require_one_matching_configured_parent():
     ]:
         with pytest.raises(ValueError):
             manifest_routes({**opened, **changed})
+
+
+@pytest.mark.parametrize(("adapter", "instance", "accepted"), [
+    ("deepseek", "review-fast", True), ("another", "review-fast", False), ("deepseek", "review-slow", False),
+])
+async def test_buffered_worker_checks_the_serving_adapter_and_configured_instance(adapter, instance, accepted):
+    usage = SimpleNamespace(provider=instance, adapter_provider=adapter, configured_instance=instance, model="m")
+    client = SimpleNamespace(chat_with_usage=AsyncMock(return_value=("review complete", usage)))
+    dispatcher = ToolDispatcher(client, "worker", member_route=MemberRoute("review-fast/m", "deepseek", "review-fast"))
+    if accepted:
+        assert await dispatcher._send_chat_request({"message": "Review the parser"}) == "review complete"
+        assert dispatcher.last_service == {
+            "provider": "review-fast", "adapter_provider": "deepseek", "configured_instance": "review-fast", "model": "m",
+        }
+    else:
+        with pytest.raises(RouteEvidenceError, match="pinned route"):
+            await dispatcher._send_chat_request({"message": "Review the parser"})

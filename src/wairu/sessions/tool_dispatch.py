@@ -4926,7 +4926,8 @@ class ToolDispatcher:
             if route:
                 service = self.last_service or {}
                 if (
-                    (service.get("provider"), service.get("model")) != (route.provider, route.model)
+                    (service.get("adapter_provider", service.get("provider")), service.get("model"))
+                    != (route.provider, route.model)
                     or (route.instance and service.get("configured_instance") != route.instance)
                 ):
                     raise RouteEvidenceError("Completion did not confirm the pinned route")
@@ -5062,7 +5063,8 @@ class ToolDispatcher:
             key: value for key in ("provider", "model", "reported_model", "configured_instance")
             if isinstance(value := getattr(usage, key, None), str) and value
         }
-        if self._coding_pool and isinstance(adapter := getattr(usage, "adapter_provider", None), str) and adapter:
+        if ((self._coding_pool or self._member_route)
+                and isinstance(adapter := getattr(usage, "adapter_provider", None), str) and adapter):
             self.last_service["adapter_provider"] = adapter
         prompt = getattr(usage, "prompt_tokens", None)
         completion = getattr(usage, "completion_tokens", None)
