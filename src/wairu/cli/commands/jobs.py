@@ -9,6 +9,7 @@ import typer
 
 from wairu.sessions.journal import default_journal
 from wairu.sessions.process_jobs import (
+    MAX_JOB_WAIT_SECONDS,
     PAGE_BYTES,
     JobError,
     ProcessJobs,
@@ -94,7 +95,7 @@ def detach_job(job_id: str, session: str | None = typer.Option(None, "--session"
 @jobs_app.command("wait")
 def wait_jobs(
     job_ids: list[str] = typer.Argument(),
-    seconds: float = typer.Option(10.0, "--wait", min=0, max=10),
+    seconds: float = typer.Option(float(MAX_JOB_WAIT_SECONDS), "--wait", min=0, max=MAX_JOB_WAIT_SECONDS),
     any_job: bool = typer.Option(False, "--any", help="Return after the first named job settles."),
     session: str | None = typer.Option(None, "--session"),
 ):

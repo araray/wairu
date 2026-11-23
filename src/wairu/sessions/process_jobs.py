@@ -19,12 +19,14 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal
 
 START_JOB = "start_job"
+WAIT_JOBS = "wait_jobs"
 FOREGROUND_TOOL = "run_command"
 STREAMS = {"stdout": 1, "stderr": 2}
 RETAIN_BYTES = 512 * 1024
 PAGE_BYTES = 32 * 1024
 START_GRACE = 10
 MAX_ACTIVE = 4
+MAX_JOB_WAIT_SECONDS = 10
 COMPLETION_LIMIT = 24
 ACTIVE_JOB_STATES = frozenset(("queued", "running", "stopping"))
 _ID = re.compile(r"[a-f0-9]{32}")
@@ -466,8 +468,8 @@ async def wait_for_jobs(jobs, job_ids, wait_seconds, *, mode="all"):
             or any(not isinstance(job_id, str) or not _ID.fullmatch(job_id) for job_id in job_ids)
             or len(set(job_ids)) != len(job_ids)):
         raise JobError(f"Supply one to {MAX_ACTIVE} distinct local job IDs")
-    if type(wait_seconds) not in (int, float) or not 0 <= wait_seconds <= 10:
-        raise JobError("Wait must be between 0 and 10 seconds")
+    if not valid_job_wait_seconds(wait_seconds):
+        raise JobError(f"Wait must be between 0 and {MAX_JOB_WAIT_SECONDS} seconds")
     if mode not in ("all", "any"):
         raise JobError("Wait for all or any named jobs")
     settled = all if mode == "all" else any
@@ -480,3 +482,7 @@ async def wait_for_jobs(jobs, job_ids, wait_seconds, *, mode="all"):
         if (remaining := deadline - loop.time()) <= 0:
             return {"jobs": rows, "timed_out": True}
         await asyncio.sleep(min(0.1, remaining))
+
+
+def valid_job_wait_seconds(value):
+    return type(value) in (int, float) and 0 <= value <= MAX_JOB_WAIT_SECONDS

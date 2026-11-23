@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.integration.test_reviewed_plan import plan_host as plan_host
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.process_jobs import (
     PAGE_BYTES,
@@ -208,3 +209,38 @@ async def test_wait_for_named_jobs_and_page_committed_outcomes(tmp_path):
     assert (await asyncio.to_thread(other.completions, 0))["through"] == 1
     with pytest.raises(JobCursorError):
         await asyncio.to_thread(other.completions, 2)
+
+
+@pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
+def test_headless_coding_waits_for_two_jobs_it_started(plan_host):
+    workspace, _, model, transport, command, env = plan_host
+    profile = Path(command[-1])
+    profile.write_text(profile.read_text() + "\n[wairu.plugins.jobs]\nenabled=true\n")
+    admissions = []
+
+    def answer(body):
+        messages = body["messages"]
+        if exchange := transport.native_feedback(messages, "wait"):
+            result = json.loads(exchange[1][1])
+            assert not result["timed_out"]
+            assert [row["id"] for row in result["jobs"]] == [job["job_id"] for job in admissions]
+            assert [row["returncode"] for row in result["jobs"]] == [0, 4]
+            return "The first check passed and the second exited with code 4."
+        if transport.native_feedback(messages, "first"):
+            for wire in ("first", "second"):
+                admissions.append(json.loads(transport.native_feedback(messages, wire)[1][1]))
+            return "wait", "wait_jobs", {"job_ids": [job["job_id"] for job in admissions]}
+        return [
+            (name, "start_job", {"argv": [PYTHON, "-c", f"raise SystemExit({code})"], "label": name})
+            for name, code in (("first", 0), ("second", 4))
+        ]
+
+    model.answer = answer
+    result = subprocess.run(
+        [*command, "-p", "Run and wait for both checks.", "--engine", "lite", "--record-turn", "--output-format", "json",
+         "--allowed-tools", "start_job,wait_jobs"],
+        cwd=workspace, env=env, text=True, capture_output=True, timeout=55, check=True,
+    )
+    response = json.loads(result.stdout)
+    assert response["response"] == "The first check passed and the second exited with code 4."
+    assert [job["owner"] for job in admissions] == [f"headless-{response['turn_id']}"] * 2

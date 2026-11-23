@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from base64 import b64encode
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
@@ -30,7 +31,14 @@ from wairu.sessions.journal import (
     contract_digest,
 )
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, mutation_target_path
-from wairu.sessions.process_jobs import FOREGROUND_TOOL, START_JOB, recorded_job_id
+from wairu.sessions.process_jobs import (
+    FOREGROUND_TOOL,
+    MAX_JOB_WAIT_SECONDS,
+    START_JOB,
+    WAIT_JOBS,
+    recorded_job_id,
+    valid_job_wait_seconds,
+)
 from wairu.sessions.response_schema import AnswerCheck, ResponseSchema
 from wairu.sessions.session_plans import (
     CRITERIA_PLAN_TURN_VERSION,
@@ -892,6 +900,17 @@ class CodingReceipts(JournalWriter):
                                for call in self.steps.get(step, {}).get("calls", ()))
                 ):
                     raise ValueError("Invalid recorded local read binding")
+            if isinstance(proof, dict) and "job_wait_until" in proof:
+                wait = next((call for call in self.steps.get(body.get("step"), {}).get("calls", ())
+                             if call["id"] == body["call_id"] and call["name"] == WAIT_JOBS), None)
+                deadline = proof["job_wait_until"]
+                if (
+                    not self.step_scoped or self.stream_category != "coding" or self.planning or key in self.effects
+                    or set(proof) != {"job_wait_until"} or type(deadline) is not float or not math.isfinite(deadline)
+                    or deadline <= 0 or wait is None
+                    or not valid_job_wait_seconds(wait["arguments"].get("wait_seconds", MAX_JOB_WAIT_SECONDS))
+                ):
+                    raise ValueError("Invalid recorded job wait binding")
             self.effects[key] = body
             self.effect_sequences[key] = sequence
         elif kind == "tool.result":

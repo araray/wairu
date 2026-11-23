@@ -41,6 +41,7 @@ import inspect
 import json
 import logging
 import sqlite3
+import time
 import uuid
 from collections.abc import Iterable
 from contextlib import aclosing, contextmanager, nullcontext
@@ -92,6 +93,7 @@ from wairu.sessions.mutation_preview import (
     compute_mutation_preview,
     mutation_target_path,
 )
+from wairu.sessions.process_jobs import MAX_JOB_WAIT_SECONDS, START_JOB, WAIT_JOBS, valid_job_wait_seconds
 from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.response_schema import AnswerCheck, ResponseSchema
 from wairu.sessions.spending import BudgetGuard, require_guarded_chat
@@ -390,6 +392,26 @@ def _historical_file_catalogs(definitions: list[Any]) -> tuple[list[Any], list[A
     return _catalog_before_character_cap(definitions), _catalog_before_column_reads(definitions)
 
 
+def _historical_coding_catalogs(advertised, system_prompt, job_wait):
+    from wairu.plugins.registry import format_tool_for_prompt
+
+    catalogs = [(advertised, system_prompt)]
+    if job_wait is not None:
+        # Older jobs-enabled turns have neither the schema nor its rendered prompt line.
+        without_wait = [definition for definition in advertised if definition is not job_wait]
+        before, line, after = system_prompt.rpartition("\n" + format_tool_for_prompt(job_wait))
+        prior_prompt = before + after if line else system_prompt
+        catalogs.append((without_wait, prior_prompt))
+        yield without_wait, prior_prompt
+    for active, prompt in catalogs:
+        for prior in _historical_file_catalogs(active):
+            prior_prompt = prompt
+            for current, older in zip(active, prior, strict=True):
+                if older is not current:
+                    prior_prompt = prior_prompt.replace(format_tool_for_prompt(current), format_tool_for_prompt(older))
+            yield prior, prior_prompt
+
+
 def _runtime_tool_contract(definitions: list[Any]) -> list[tuple]:
     return sorted(
         [(td.name, td.parameters, str(td.risk_level), td.requires_approval) for td in definitions],
@@ -417,16 +439,22 @@ def _is_builtin_file_reader(tool) -> bool:
     )
 
 
-def _recorded_job_store(definition, receipts):
+def _native_job_plugin(definition, method):
     from wairu.plugins.builtin.jobs import ProcessJobsPlugin
 
     handler = getattr(definition, "handler", None)
     plugin = getattr(handler, "__self__", None)
-    if (not receipts.step_scoped or receipts.stream_category != "coding"
-            or type(plugin) is not ProcessJobsPlugin or getattr(handler, "__func__", None) is not ProcessJobsPlugin.start_job
-            or not plugin.enabled or getattr(definition, "execution_target", None) != "local"):
+    if (type(plugin) is ProcessJobsPlugin and getattr(handler, "__func__", None) is getattr(ProcessJobsPlugin, method)
+            and plugin.enabled and getattr(definition, "execution_target", None) == "local"):
+        return plugin
+    return None
+
+
+def _recorded_job_store(definition, receipts, method=START_JOB):
+    if not receipts.step_scoped or receipts.stream_category != "coding" or receipts.planning:
         return None
-    jobs = plugin.jobs
+    plugin = _native_job_plugin(definition, method)
+    jobs = plugin.jobs if plugin else None
     owner = receipts.parent or f"headless-{receipts.id}"
     if jobs and jobs.workspace == receipts.workspace and jobs.owner == owner:
         return jobs
@@ -1615,6 +1643,9 @@ class ToolDispatcher:
             self._aggregate_tools, **({"guarded_peers": True} if guarded_peers else {}),
             **({"local_only": True} if planning else {}),
         )
+        job_wait, job_wait_source = self._resolve_tool(WAIT_JOBS, tool_entries)
+        if job_wait_source is not None or _native_job_plugin(job_wait, WAIT_JOBS) is None:
+            job_wait = None
         if planning:
             tool_entries = [(td, source) for td, source in tool_entries if trusted_plan_read(td)]
             tool_entries.append((plan_tool, None))
@@ -1742,32 +1773,30 @@ class ToolDispatcher:
                     runtime["budgeted_route"] = self._member_route.record()
                 legacy_digest = contract_digest(runtime)
             runtime_digest = contract_digest(runtime)
+            previous_attempt = recovered[0] if recovered else receipts.provider_attempt
+            previous_completion = (previous_attempt or {}).get("completion") or {}
+            expected_runtime = (
+                receipts.steps[max(receipts.steps)]["runtime"] if receipts.steps else
+                previous_completion.get("runtime")
+            )
+            if expected_runtime and expected_runtime not in (runtime_digest, legacy_digest):
+                for prior, prior_prompt in _historical_coding_catalogs(advertised, system_prompt, job_wait):
+                    prior_contract = {**runtime, "system": prior_prompt, "tools": _runtime_tool_contract(prior)}
+                    prior_digest = contract_digest(prior_contract)
+                    prior_contract.pop("retain_tool_requests", None)
+                    if expected_runtime in (prior_digest, contract_digest(prior_contract)):
+                        system_prompt = prior_prompt
+                        runtime_digest = prior_digest
+                        if llmcore_tools:
+                            llmcore_tools = convert_tools_to_llmcore(prior)
+                        break
+                else:
+                    raise UnsettledTurn(
+                        "contract_changed", "The coding model, tool catalog, prompt or feedback protocol changed"
+                    )
             if receipts.steps:
                 start = max(receipts.steps)
                 cached = receipts.steps[start]
-                if cached["runtime"] not in (runtime_digest, legacy_digest):
-                    from wairu.plugins.registry import format_tool_for_prompt
-
-                    for prior in _historical_file_catalogs(advertised):
-                        prior_prompt = system_prompt
-                        for active, older in zip(advertised, prior, strict=True):
-                            if older is not active:
-                                prior_prompt = prior_prompt.replace(
-                                    format_tool_for_prompt(active), format_tool_for_prompt(older)
-                                )
-                        prior_contract = {**runtime, "system": prior_prompt, "tools": _runtime_tool_contract(prior)}
-                        prior_digest = contract_digest(prior_contract)
-                        prior_contract.pop("retain_tool_requests", None)
-                        if cached["runtime"] in (prior_digest, contract_digest(prior_contract)):
-                            system_prompt = prior_prompt
-                            runtime_digest = prior_digest
-                            if llmcore_tools:
-                                llmcore_tools = convert_tools_to_llmcore(prior)
-                            break
-                    else:
-                        raise UnsettledTurn(
-                            "contract_changed", "The coding model, tool catalog, prompt or feedback protocol changed"
-                        )
                 if (cached["calls"] or worker_turn or receipts.attached_steering) and not recovered:
                     if await self._history_digest() != cached["history"]:
                         raise UnsettledTurn("history_changed", "The saved llmcore history changed")
@@ -2711,6 +2740,16 @@ class ToolDispatcher:
             and trusted_plan_read(definition)
         )
 
+    def _job_wait_eligible(self, definition, source, receipts):
+        if (
+            definition is None or source is not None or definition.requires_approval or not definition.idempotent
+            or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
+        ):
+            return False
+        jobs = _recorded_job_store(definition, receipts, WAIT_JOBS)
+        recorded_store = receipts.journal.path.parent / "process-jobs" / receipts.journal.path.name
+        return jobs is not None and jobs.journal.path == recorded_store
+
     async def _run_tool_step(
         self, calls, entries, *, receipts, step, moderation_reason, swarm_retry, question_prompt,
         advertised_names, tools_executed, pending_approvals,
@@ -2978,12 +3017,18 @@ class ToolDispatcher:
                 raise UnsettledTurn("contract_changed", "Guarded peer tools require their admitted execution policy")
             result = await self._recorded_peer_call(receipts, step, call, source)
             executed.append(result)
-        elif ((receipts.effects.get(key) or {}).get("proof") or {}).get("local_read") is True:
+        elif (read_proof := (receipts.effects.get(key) or {}).get("proof") or {}) and (
+            read_proof.get("local_read") is True or "job_wait_until" in read_proof
+        ):
+            trusted_read = (
+                self._job_wait_eligible(definition, source, receipts) if "job_wait_until" in read_proof
+                else self._local_read_eligible(definition, source)
+            )
             if (
                 moderation_reason is not None or not self._is_tool_allowed(call["name"])
-                or call["name"] not in (advertised_names or ()) or not self._local_read_eligible(definition, source)
+                or call["name"] not in (advertised_names or ()) or not trusted_read
             ):
-                raise UnsettledTurn("contract_changed", "Current policy blocks re-reading the recorded local file")
+                raise UnsettledTurn("contract_changed", f"Current policy blocks repeating {call['name']}")
             if receipts.interactive:
                 from wairu.sessions.turn_cancellation import require_no_cancel
 
@@ -2996,7 +3041,7 @@ class ToolDispatcher:
                 ref = recorder.propose(call["name"])
             (result,) = await self._execute_tool_round(
                 [call], tool_entries, advertised_names=advertised_names, tools_executed=executed,
-                pending_approvals=pending, receipts=receipts, step=step, trace_ref=ref, resume_local_read=True,
+                pending_approvals=pending, receipts=receipts, step=step, trace_ref=ref, repeat_read=read_proof,
             )
         elif key in receipts.effects:
             from wairu.plugins.swarm import LocalSwarm
@@ -3186,7 +3231,7 @@ class ToolDispatcher:
         receipts: CodingReceipts | None = None,
         step: int = 0,
         trace_ref: int | None = None,
-        resume_local_read: bool = False,
+        repeat_read: dict | None = None,
     ) -> list[dict[str, Any]]:
         """Resolve, approve, and execute one round of tool calls.
 
@@ -3409,7 +3454,8 @@ class ToolDispatcher:
                 job_id = recorded_job_id(receipts.id, step, call["id"])
             if receipts and tool_source is None and call["name"] == "run_command":
                 foreground = self._foreground_binding(tool_def, receipts, step, call)
-            if receipts and not (pure_output_read or pure_worker_read or planning_read or resume_local_read):
+            job_wait_until = (repeat_read or {}).get("job_wait_until")
+            if receipts and not (pure_output_read or pure_worker_read or planning_read or repeat_read):
                 # A pre/post hook can have its own external effects. In that case
                 # file bytes alone cannot establish the outcome of the invocation.
                 proof = {"swarm": recorded_swarm} if recorded_swarm else None
@@ -3418,6 +3464,11 @@ class ToolDispatcher:
                     and self._local_read_eligible(tool_def, tool_source)
                 ):
                     proof = {"local_read": True}
+                if call["name"] == WAIT_JOBS and self._job_wait_eligible(tool_def, tool_source, receipts):
+                    wait_seconds = execution_arguments.get("wait_seconds", MAX_JOB_WAIT_SECONDS)
+                    if valid_job_wait_seconds(wait_seconds):
+                        job_wait_until = time.time() + wait_seconds
+                        proof = {"job_wait_until": job_wait_until}
                 if job_id and not has_tool_hooks and receipts.approvals.get(receipts.call_key(step, call["id"]), {}).get("approved"):
                     proof = {"process_job": job_id}
                 if foreground and not has_tool_hooks:
@@ -3436,6 +3487,9 @@ class ToolDispatcher:
                     if preview is not None and preview.failed_edits is not None:
                         proof["failed_edits"] = preview.failed_edits
                 await receipts.add_call("effect.started", step, call["id"], call_id=call["id"], proof=proof)
+            if job_wait_until is not None:
+                remaining = min(execution_arguments.get("wait_seconds", MAX_JOB_WAIT_SECONDS), job_wait_until - time.time())
+                execution_arguments = {**execution_arguments, "wait_seconds": max(0, remaining)}
             if not planning_read and not await self._run_pre_tool_hook(tool_def, call["arguments"]):
                 if recorder:
                     recorder.tool_event("call.blocked", ref)

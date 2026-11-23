@@ -10,7 +10,13 @@ from typing import Literal
 
 from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
 from wairu.sessions.journal import default_journal
-from wairu.sessions.process_jobs import JobError, ProcessJobs, wait_for_job_output
+from wairu.sessions.process_jobs import (
+    MAX_JOB_WAIT_SECONDS,
+    JobError,
+    ProcessJobs,
+    wait_for_job_output,
+    wait_for_jobs,
+)
 
 job_binding: ContextVar[str | None] = ContextVar("background_job_binding", default=None)
 
@@ -54,6 +60,24 @@ class ProcessJobsPlugin(WairuPlugin):
     async def list_jobs(self) -> dict:
         jobs = self.jobs
         return {"jobs": await asyncio.to_thread(jobs.list)} if jobs else {"error": "No active job scope"}
+
+    @tool(
+        description="Wait up to 10 seconds for all or any of one to four job IDs in this conversation. "
+        "Returns job states in the supplied order. A wait timeout leaves the jobs running. "
+        "Inspect each return code and use read_job for output.",
+        idempotent=True,
+        execution_target="local",
+    )
+    async def wait_jobs(
+        self, job_ids: list[str], mode: Literal["all", "any"] = "all", wait_seconds: float = MAX_JOB_WAIT_SECONDS,
+    ) -> dict:
+        jobs = self.jobs
+        if jobs is None:
+            return {"error": "No active job scope"}
+        try:
+            return await wait_for_jobs(jobs, job_ids, wait_seconds, mode=mode)
+        except JobError as exc:
+            return {"error": str(exc)}
 
     @tool(
         description="Read a bounded stdout or stderr page for a job in this conversation. Reuse next_offset "
