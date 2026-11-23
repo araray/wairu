@@ -69,7 +69,7 @@ def _run(ctx: typer.Context, operation: Callable[..., Awaitable[dict]], *args) -
         return asyncio.run(execute())
     except LLMCoreError as exc:
         raise typer.BadParameter("Could not access the configured llmcore session store") from exc
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
 
@@ -85,6 +85,15 @@ def export(ctx: typer.Context, session_id: str, output: Path) -> None:
     """Write a private archive with the selected conversation's settled history."""
     result = _run(ctx, export_archive, session_id, Path.cwd().resolve(), output)
     typer.echo(json.dumps(result))
+
+
+@app.command("fork")
+def fork(ctx: typer.Context, turn_id: str, name: str | None = typer.Option(None, help="Name the new branch.")) -> None:
+    """Create an independent conversation through a settled turn."""
+    from wairu.sessions.session_forks import fork_conversation
+
+    result = _run(ctx, fork_conversation, default_journal(), str(Path.cwd().resolve()), turn_id, name)
+    typer.echo(json.dumps(result, ensure_ascii=False))
 
 
 @app.command("inspect")

@@ -156,6 +156,23 @@ latest match and the current `resume_turn_id`. `--since` includes that UTC
 date and `--before` excludes it. Pass `next_cursor` back to `list` or `search`
 with the same filters to see older results from the same snapshot.
 
+#### Fork a conversation at a settled turn
+
+In AVUI or the REPL, enter `/fork` to branch from the latest settled turn in
+the current conversation. Use `/fork TURN --name "Alternative approach"`
+to branch at an earlier reply. `wairu session show SESSION` lists recent
+settled turn IDs.
+
+```sh
+wairu session fork "$turn_id" --name "Alternative approach"
+wairu --config "$profile" run --record-turns --session "$new_session_id"
+```
+
+The new branch also appears in `/sessions` in the same working directory.
+It keeps the conversation and paired tool history up to the chosen reply.
+It uses the checkout's current files, instructions, and approval policy.
+Repeat the same turn and name to recover or reopen the same copy.
+
 #### Move a conversation between profiles
 
 Run `/session export ./conversation.json` in an idle REPL or AVUI session.

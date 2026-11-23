@@ -339,6 +339,10 @@ class REPLSession:
 
         # Load configuration
         await self._load_config()
+        if self._requested_session:
+            from wairu.sessions.session_forks import validate_session_fork
+
+            await validate_session_fork(default_journal(), str(Path.cwd().resolve()), self.session_id, self._llmcore)
 
         # Runtime engine toggle (task): resolve the concrete startup engine now
         # that config is loaded.  ``--engine`` (if valid) already pinned the
@@ -2794,6 +2798,12 @@ class REPLSession:
         Args:
             llmcore_session_id: The llmcore session id to attach to.
         """
+        from wairu.sessions.session_forks import validate_session_fork
+
+        if llmcore_session_id != self.session_id and await validate_session_fork(
+            default_journal(), str(Path.cwd().resolve()), llmcore_session_id, self._llmcore,
+        ):
+            raise ValueError("Open the fork as its own conversation with /sessions or wairu run --session")
         if self._swarm is not None:
             self._swarm.set_enabled(False)
         self.llmcore_session_id = llmcore_session_id

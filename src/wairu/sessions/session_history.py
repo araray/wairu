@@ -11,6 +11,7 @@ from datetime import date
 
 from wairu.sessions.conversation_index import INTERACTIVE_TURN
 from wairu.sessions.journal import UninitializedJournal, contract_digest
+from wairu.sessions.session_forks import FORK_CATEGORY
 
 _VISIBLE = "'turn.opened','turn.closed','turn.archived'"
 _SCOPED = f"""
@@ -19,8 +20,14 @@ _SCOPED = f"""
     WHERE s.workspace=:workspace AND {INTERACTIVE_TURN}
 """
 _SNAPSHOT = f"""
-    SELECT e.rowid AS position,e.stream,e.seq,e.digest FROM (SELECT s.id {_SCOPED}) scoped
-    JOIN events e ON e.stream=scoped.id AND e.kind IN ({_VISIBLE})
+    SELECT * FROM (
+        SELECT e.rowid AS position,e.stream,e.seq,e.digest FROM (SELECT s.id {_SCOPED}) scoped
+        JOIN events e ON e.stream=scoped.id AND e.kind IN ({_VISIBLE})
+        UNION ALL
+        SELECT e.rowid AS position,e.stream,e.seq,e.digest FROM streams s
+        JOIN events e ON e.stream=s.id AND e.kind='fork.completed'
+        WHERE s.workspace=:workspace AND s.category='{FORK_CATEGORY}'
+    )
 """
 _TURNS = f"""
     WITH scope AS (
@@ -42,16 +49,28 @@ _TURNS = f"""
                max(CASE state WHEN 'pending' THEN position END) AS pending,
                count(CASE state WHEN 'settled' THEN 1 END) AS settled_turns
         FROM turns GROUP BY parent
+    ), forks AS MATERIALIZED (
+        SELECT s.parent,e.rowid AS position,e.at,json_extract(e.body,'$.name') AS name,
+               json_extract(e.body,'$.source_parent') AS source_parent,
+               json_extract(e.body,'$.source_turn') AS source_turn_id
+        FROM streams s JOIN events e ON e.stream=s.id AND e.kind='fork.completed'
+        WHERE s.workspace=:workspace AND s.category='{FORK_CATEGORY}' AND e.rowid<=:through
+          AND (:parent IS NULL OR s.parent=:parent)
     ), summaries AS (
         SELECT parents.parent AS session_id,head.stream AS latest_turn_id,head.rowid AS position,head.at AS updated_at,
                coalesce(pending.stream,head.stream) AS resume_turn_id,
                CASE WHEN pending.stream IS NOT NULL THEN 'pending'
                     WHEN head.kind='turn.closed' THEN 'settled' ELSE 'archived' END AS state,
-               parents.settled_turns,substr(json_extract(first.body,'$.display_prompt'),1,500) AS title,
-               CASE WHEN head.kind='turn.closed' THEN substr(json_extract(head.body,'$.response'),1,900) END AS preview
+               parents.settled_turns,coalesce(forks.name,substr(json_extract(first.body,'$.display_prompt'),1,500)) AS title,
+               CASE WHEN head.kind='turn.closed' THEN substr(json_extract(head.body,'$.response'),1,900) END AS preview,
+               forks.source_parent,forks.source_turn_id
         FROM parents JOIN events head ON head.rowid=parents.latest
         LEFT JOIN events pending ON pending.rowid=parents.pending
         LEFT JOIN events first ON first.rowid=parents.first_settled
+        LEFT JOIN forks ON forks.parent=parents.parent
+        UNION ALL
+        SELECT forks.parent,NULL,forks.position,forks.at,NULL,'forked',0,forks.name,NULL,forks.source_parent,forks.source_turn_id
+        FROM forks WHERE NOT EXISTS (SELECT 1 FROM parents WHERE parents.parent=forks.parent)
     )
 """
 _SEARCH = """
@@ -60,17 +79,21 @@ _SEARCH = """
                CASE WHEN :role<>'assistant' THEN history_match(json_extract(question.body,'$.display_prompt'),:query)
                     END AS user_match,
                CASE WHEN :role<>'user' THEN history_match(json_extract(reply.body,'$.response'),:query)
-                    END AS assistant_match
+                    END AS assistant_match,NULL AS title_match
         FROM turns JOIN events question ON question.rowid=turns.start JOIN events reply ON reply.rowid=turns.position
         WHERE state='settled' AND turns.at>=:since AND turns.at<:before
+        UNION ALL
+        SELECT NULL,parent,position,at,NULL,NULL,history_match(name,:query)
+        FROM forks WHERE :role='any' AND at>=:since AND at<:before
     ), matches AS (
         SELECT *,row_number() OVER (PARTITION BY parent ORDER BY position DESC) AS rank
-        FROM excerpts WHERE user_match IS NOT NULL OR assistant_match IS NOT NULL
+        FROM excerpts WHERE coalesce(user_match,assistant_match,title_match) IS NOT NULL
     )
     SELECT summaries.*,matches.position AS sort_position,
            matches.id AS match_turn_id,matches.at AS matched_at,
-           coalesce(matches.user_match,matches.assistant_match) AS excerpt,
-           CASE WHEN matches.user_match IS NOT NULL THEN 'user' ELSE 'assistant' END AS role
+           coalesce(matches.user_match,matches.assistant_match,matches.title_match) AS excerpt,
+           CASE WHEN matches.user_match IS NOT NULL THEN 'user'
+                WHEN matches.assistant_match IS NOT NULL THEN 'assistant' ELSE 'title' END AS role
     FROM summaries JOIN matches ON matches.parent=summaries.session_id AND matches.rank=1
     WHERE matches.position<:after ORDER BY sort_position DESC LIMIT :limit
 """
@@ -85,7 +108,7 @@ _CONTROL = re.compile(r"[\x00-\x08\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]"
 @dataclass(frozen=True)
 class SessionSelection:
     session_id: str
-    turn_id: str
+    turn_id: str | None
 
 
 def _compact(value: str | None, size: int) -> str:
@@ -156,6 +179,9 @@ def _summary(row) -> dict:
     value = dict(row)
     value.pop("position")
     value.pop("sort_position", None)
+    if value["source_turn_id"] is None:
+        value.pop("source_turn_id")
+        value.pop("source_parent")
     value["title"] = _compact(value["title"], 100) or "Conversation without a settled prompt"
     value["preview"] = _compact(value["preview"], 220)
     return value
@@ -182,12 +208,12 @@ def browse_sessions(journal, workspace: str, *, query: str | None = None, role: 
         with journal.transaction() as db:
             db.execute("BEGIN")
             if pinned:
-                snapshot = db.execute(f"{_SNAPSHOT} WHERE e.rowid=:pinned",
+                snapshot = db.execute(f"{_SNAPSHOT} WHERE position=:pinned",
                                       {"workspace": workspace, "pinned": pinned["through"]}).fetchone()
                 if snapshot is None or _snapshot_digest(snapshot) != pinned["digest"]:
                     raise ValueError("History changed. Start a new search.")
             else:
-                snapshot = db.execute(f"{_SNAPSHOT} ORDER BY e.rowid DESC LIMIT 1", args).fetchone()
+                snapshot = db.execute(f"{_SNAPSHOT} ORDER BY position DESC LIMIT 1", args).fetchone()
             if snapshot is None:
                 return {"sessions": [], "next_cursor": None}
             db.create_function("history_match", 2, _match, deterministic=True)

@@ -106,6 +106,8 @@ class SessionBrowser(Stack):
         if row := self.rows.get(key):
             excerpt = row.get("excerpt") or row["preview"]
             meta = f"{row['session_id']} · {row['updated_at'][:10]} · {row['settled_turns']} settled turns"
+            if row.get("source_parent"):
+                meta += f"\nForked from {row['source_parent']} · {row['source_turn_id'][:8]}"
             self.detail.set_text(f"{meta}\n{excerpt}" if excerpt else meta)
         elif key in {"older", "newer"}:
             self.detail.set_text("Press Enter to load this page.")

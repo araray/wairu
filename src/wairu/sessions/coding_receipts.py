@@ -771,6 +771,16 @@ class CodingReceipts(JournalWriter):
             self.compact_sequences[step] = sequence
             self.last_preflight["compacted_feedback"] = True
         elif kind in {"attempt.settled", "attempt.reconciled"}:
+            if "fork_boundary" in body:
+                boundary = body["fork_boundary"]
+                if (not self.interactive or body["calls"] or not isinstance(boundary, dict)
+                        or set(boundary) != {"count", "digest", "assistant_id", "storage"}
+                        or type(boundary["count"]) is not int or boundary["count"] <= self.opened["history"]["count"]
+                        or not isinstance(boundary["assistant_id"], str) or not 1 <= len(boundary["assistant_id"]) <= 160
+                        or not boundary["assistant_id"].isprintable()
+                        or not all(_valid_digest(boundary[key]) for key in ("digest", "storage"))
+                        or (kind == "attempt.reconciled" and body.get("assistant_id") != boundary["assistant_id"])):
+                    raise ValueError("Invalid settled conversation fork boundary")
             if self.is_response_repair(body["step"]) and body["calls"]:
                 raise ValueError("A structured response repair cannot admit tools")
             if "unexpected_response_tool_call" in body and (

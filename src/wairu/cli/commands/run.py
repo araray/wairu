@@ -173,12 +173,15 @@ def run_command(
 
 
 async def _run_conversations(**options) -> None:
+    launch_route = {key: options.get(key) for key in ("provider", "model", "persona")}
     while True:
         selection = await _run_interactive(**options)
         if not isinstance(selection, SessionSelection):
             return
         options.update(session_id=selection.session_id, resume_turn=selection.turn_id, record_turns=True,
                        engine="lite", provider=None, model=None, persona=None, budget=None, pool=None)
+        if selection.turn_id is None:
+            options.update(launch_route)
 
 
 async def _run_interactive(

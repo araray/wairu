@@ -2089,8 +2089,10 @@ class ToolDispatcher:
             if receipts and not cached:
                 binding = {}
                 history = None
+                saved_session = None
                 if reply:
-                    history = await self._confirmed_completion_history(reply)
+                    saved_session = await self._confirmed_completion_session(reply)
+                    history = history_receipt(saved_session.messages)["digest"]
                     if finish := getattr(reply, "stream_finish_reason", None):
                         binding["stream_finish_reason"] = finish
                 if receipts.budget_id:
@@ -2113,6 +2115,15 @@ class ToolDispatcher:
                     binding.update(attempt_sequence=recovered[0]["sequence"], assistant_id=saved.assistant.id)
                 elif (tool_calls or attached_steering or response_schema) and reply is None:
                     history = await self._history_digest()
+                if receipts.interactive and not tool_calls and not rejected_round:
+                    from wairu.sessions.session_forks import capture_fork_boundary
+
+                    boundary = await capture_fork_boundary(
+                        self._llmcore, receipts.opened, self._session_id,
+                        reply.assistant.id if reply else self._assistant_message_id, response_text, session=saved_session,
+                    )
+                    if boundary is not None:
+                        binding["fork_boundary"] = boundary
                 try:
                     await receipts.add(
                         "attempt.reconciled" if saved else "attempt.settled",
@@ -2634,7 +2645,7 @@ class ToolDispatcher:
             raise UnsettledTurn("history_unavailable", "The saved model reply could not be checked") from exc
         return (attempt, saved) if saved else None
 
-    async def _confirmed_completion_history(self, saved) -> str:
+    async def _confirmed_completion_session(self, saved):
         from llmcore.exceptions import LLMCoreError
         from llmcore.sessions import SessionInputPin
 
@@ -2644,7 +2655,7 @@ class ToolDispatcher:
             raise UnsettledTurn("history_unavailable", "The saved completion disappeared during recovery") from exc
         if saved.output_pin != SessionInputPin.from_session(self._session_id, session):
             raise UnsettledTurn("history_changed", "The saved model reply changed during recovery")
-        return history_receipt(session.messages)["digest"]
+        return session
 
     async def _bind_saved_completion(self, receipts, step, initial, options, runtime):
         tool_stream = bool(receipts.budget_id) or self._can_stream_recorded_tools(options)
