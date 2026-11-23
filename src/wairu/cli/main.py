@@ -1135,11 +1135,11 @@ def mcp(
     ctx: typer.Context,
     action: str = typer.Argument(
         "list",
-        help="Action: list, add, remove, test",
+        help="Action: list, add, remove, test, resources, templates, prompts, serve",
     ),
     name: Optional[str] = typer.Argument(
         None,
-        help="Server name (for add/remove/test)",
+        help="Configured server name",
     ),
     command_args: Optional[list[str]] = typer.Argument(
         None,
@@ -1204,6 +1204,7 @@ def mcp(
         remove     Remove a server from the user config
         test       Connect to a server, list its tools, disconnect
         resources  List a server's MCP resources (--read <uri> to read one)
+        templates  List a server's parameterized resource URIs
         prompts    List a server's MCP prompts
         serve      Expose wairu's builtin tools over MCP (read-only by default;
                    --allow <tool> exposes a mutating tool; --sse/--http HOST:PORT)

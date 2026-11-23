@@ -383,6 +383,10 @@ class _ResourcefulSource(_FakeSource):
              "arguments": [{"name": "text", "description": "", "required": True}]}
         ]
 
+    async def list_resource_templates(self) -> list[Any]:
+        self.state = "connected"
+        return [{"uriTemplate": "mem://doc/{name}", "name": "Named memo", "description": "[literal]", "mimeType": "text/plain"}]
+
     async def read_resource(self, uri: str) -> Any:
         self.state = "connected"
         return {"uri": uri, "text": f"contents of {uri}"}
@@ -405,6 +409,12 @@ class TestResourcesPrompts:
         result = runner.invoke(app, ["mcp", "resources", "demo", "--read", "mem://doc"])
         assert result.exit_code == 0, result.output
         assert "contents of mem://doc" in result.output
+
+    def test_templates_list(self, user_config: Path, monkeypatch: pytest.MonkeyPatch):
+        self._configure(user_config, monkeypatch)
+        result = runner.invoke(app, ["mcp", "templates", "demo"])
+        assert result.exit_code == 0, result.output
+        assert "mem://doc/{name}" in result.output and "[literal]" in result.output
 
     def test_prompts_lists(self, user_config: Path, monkeypatch: pytest.MonkeyPatch):
         self._configure(user_config, monkeypatch)

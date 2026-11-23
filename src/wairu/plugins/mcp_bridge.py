@@ -69,6 +69,16 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable
 
 from wairu.plugins.base import ToolDefinition
+from wairu.plugins.mcp_resources import (
+    RESOURCE_LIST_TOOL,
+    RESOURCE_TEMPLATE_TOOL,
+    RESOURCE_TOOL_NAME,
+    ResourceInventory,
+    expand_resource_template,
+    read_result_to_value,
+    resource_to_dict,
+    validate_resource_uri,
+)
 from wairu.sessions.journal import contract_digest
 
 if TYPE_CHECKING:
@@ -89,10 +99,6 @@ RECONNECT_MAX_DELAY = 30.0
 
 # Supported client transports.
 TRANSPORTS = ("stdio", "sse", "http")
-
-# Name of the synthetic read-only tool exposed for a server's MCP resources
-# when ``expose_resources`` is enabled (qualified as ``<server>__read_resource``).
-RESOURCE_TOOL_NAME = "read_resource"
 
 # Emit the "mcp SDK missing" warning only once per process, no matter how
 # many servers are configured.
@@ -180,9 +186,8 @@ class MCPServerConfig:
         url: Endpoint URL for the ``sse`` / ``http`` transports.
         headers: Extra HTTP headers for the ``sse`` / ``http`` transports
             (values stringified).
-        expose_resources: When true, and the server offers MCP resources, a
-            synthetic read-only ``<name>__read_resource`` tool is added so the
-            agent can fetch resource contents by URI. Default false.
+        expose_resources: Offer namespaced read-only resource inventory and
+            resource read tools when the server supports them. Default false.
     """
 
     name: str
@@ -460,24 +465,6 @@ def call_result_to_value(result: Any, tool_name: str) -> Any:
     return value
 
 
-def resource_to_dict(resource: Any) -> dict[str, Any]:
-    """Map an MCP ``Resource`` to a plain dict for listing/display.
-
-    Args:
-        resource: An object with ``uri`` / ``name`` / ``description`` /
-            ``mimeType`` attributes (the SDK's ``mcp.types.Resource``).
-
-    Returns:
-        A dict with stringified ``uri`` and the available metadata.
-    """
-    return {
-        "uri": str(getattr(resource, "uri", "") or ""),
-        "name": getattr(resource, "name", None) or "",
-        "description": getattr(resource, "description", None) or "",
-        "mimeType": getattr(resource, "mimeType", None) or "",
-    }
-
-
 def prompt_to_dict(prompt: Any) -> dict[str, Any]:
     """Map an MCP ``Prompt`` to a plain dict for listing/display.
 
@@ -505,36 +492,27 @@ def prompt_to_dict(prompt: Any) -> dict[str, Any]:
     }
 
 
-def read_result_to_value(result: Any, uri: str) -> dict[str, Any]:
-    """Map an MCP ``ReadResourceResult`` to wairu's dict-result convention.
-
-    Args:
-        result: An object with a ``contents`` list whose items carry ``text``
-            (or an undecoded ``blob``) — the SDK's ``ReadResourceResult``.
-        uri: The requested resource URI, echoed into the result.
-
-    Returns:
-        ``{"uri": ..., "text": ...}`` built from the text contents; binary
-        (blob) contents are noted under ``unsupported_content`` rather than
-        decoded.
-    """
-    texts: list[str] = []
-    unsupported: list[str] = []
-    for item in getattr(result, "contents", None) or []:
-        text = getattr(item, "text", None)
-        if isinstance(text, str):
-            texts.append(text)
-        else:
-            unsupported.append(type(item).__name__)
-    value: dict[str, Any] = {"uri": uri, "text": "\n".join(texts)}
-    if unsupported:
-        value["unsupported_content"] = unsupported
-    return value
-
-
 # ---------------------------------------------------------------------------
 # MCPToolSource
 # ---------------------------------------------------------------------------
+
+
+async def _complete_listing(lister, field_name):
+    items = []
+    seen = set()
+    cursor = None
+    for _ in range(MAX_TOOL_PAGES):
+        result = await lister(cursor=cursor) if cursor else await lister()
+        items.extend(getattr(result, field_name))
+        if len(items) > MAX_SERVER_TOOLS:
+            raise ValueError("MCP inventory exceeds the item limit")
+        cursor = getattr(result, "nextCursor", None)
+        if not cursor:
+            return items
+        if cursor in seen:
+            raise ValueError("MCP inventory cursor repeated")
+        seen.add(cursor)
+    raise ValueError("MCP inventory exceeds the page limit")
 
 
 @dataclass(frozen=True)
@@ -612,13 +590,10 @@ class MCPToolSource:
         self._listed_version = -1
         self._list_retry_at = 0.0
         self._listing_lock: asyncio.Lock | None = None
-        # Qualified name of the synthetic resource-read tool (added only when
-        # ``expose_resources`` is set and the server offers resources).
-        self._resource_tool_name = (
-            f"{server.name}{TOOL_NAME_SEPARATOR}{RESOURCE_TOOL_NAME}"
-        )
-        # Resources cached at connect (only when ``expose_resources`` is set).
-        self._resources: list[dict[str, Any]] = []
+        self._capabilities: Any = None
+        self._inventories: dict[str, ResourceInventory] = {}
+        self._resource_revision = 0
+        self._resource_lock: asyncio.Lock | None = None
         self._state = "new"
         self._epoch = 0
         self._retry_at = 0.0
@@ -835,6 +810,8 @@ class MCPToolSource:
         """
         self._close_event = asyncio.Event()
         self._listing_lock = asyncio.Lock()
+        self._resource_lock = asyncio.Lock()
+        self._inventories.clear()
         try:
             async with self._build_transport(sdk) as streams:
                 # stdio/sse yield (read, write); streamable-http yields a
@@ -842,7 +819,8 @@ class MCPToolSource:
                 read_stream = _ObservedReadStream(streams[0], self._mark_disconnected)
                 write_stream = streams[1]
                 async with sdk.ClientSession(read_stream, write_stream, message_handler=self._catalog_notification) as session:
-                    await session.initialize()
+                    initialization = await session.initialize()
+                    self._capabilities = getattr(initialization, "capabilities", None)
                     self._session = session
                     await self._refresh_catalog(initial=True)
                     self._ready.set()
@@ -857,6 +835,7 @@ class MCPToolSource:
             self._mark_disconnected()
             self._session = None
             self._catalog = {}
+            self._inventories.clear()
             self._catalog_version += 1
             self._ready.set()
             self._task_done.set()
@@ -878,10 +857,13 @@ class MCPToolSource:
         # The SDK receives replies and notifications on the same loop. Mark
         # the catalog dirty here and let the next listing or call refresh it.
         method = getattr(getattr(notification, "root", None), "method", None)
-        if method == "notifications/tools/list_changed" or (
-            self._server.expose_resources and method == "notifications/resources/list_changed"
-        ):
+        if method == "notifications/tools/list_changed":
             self._catalog_version += 1
+        elif method == "notifications/resources/list_changed":
+            self._resource_revision += 1
+            self._inventories.clear()
+            if self._server.expose_resources and self._capabilities is None:
+                self._catalog_version += 1
 
     async def _refresh_catalog(self, *, initial=False):
         if self._transport_lost or self._session is None or self._listing_lock is None:
@@ -917,34 +899,30 @@ class MCPToolSource:
     async def _list_catalog(self):
         session = self._session
         catalog = {}
-        cursor = None
-        seen = set()
-        for _ in range(MAX_TOOL_PAGES):
-            page = await session.list_tools(cursor=cursor) if cursor else await session.list_tools()
-            for tool in page.tools:
-                name = f"{self._server.name}{TOOL_NAME_SEPARATOR}{tool.name}"
-                if name in catalog or len(catalog) >= MAX_SERVER_TOOLS:
-                    raise ValueError("MCP tool catalog contains a duplicate or exceeds the tool limit")
+        prefix = f"{self._server.name}{TOOL_NAME_SEPARATOR}"
+        if self._capabilities is None or self._capabilities.tools is not None:
+            for tool in await _complete_listing(session.list_tools, "tools"):
+                name = prefix + tool.name
+                if name in catalog:
+                    raise ValueError("MCP tool catalog contains a duplicate name")
                 describe = getattr(tool, "model_dump", None)
                 descriptor = describe(mode="json") if callable(describe) else vars(tool)
                 contract = contract_digest({"server": self._server_binding, "tool": descriptor})
                 definition = mcp_tool_to_definition(self._server, tool, self._make_handler(name, contract))
                 catalog[name] = _CatalogTool(definition, contract, tool.name)
-            cursor = getattr(page, "nextCursor", None)
-            if not cursor:
-                break
-            if cursor in seen:
-                raise ValueError("MCP tool catalog cursor repeated")
-            seen.add(cursor)
-        else:
-            raise ValueError("MCP tool catalog exceeds the page limit")
-        if self._server.expose_resources:
-            self._resources = await self._list_resources_coro()
-            if self._resources and self._resource_tool_name not in catalog:
-                contract = contract_digest({"server": self._server_binding, "resources": self._resources})
-                definition = self._build_resource_tool(contract)
-                catalog[self._resource_tool_name] = _CatalogTool(definition, contract, None)
+        if self._server.expose_resources and await self._advertises_resources():
+            for operation in (RESOURCE_LIST_TOOL, RESOURCE_TEMPLATE_TOOL, RESOURCE_TOOL_NAME):
+                name = prefix + operation
+                if name not in catalog:
+                    contract = contract_digest({"server": self._server_binding, "resource_tool": operation, "version": 1})
+                    definition = self._build_resource_tool(name, operation, contract)
+                    catalog[name] = _CatalogTool(definition, contract, None)
         return catalog
+
+    async def _advertises_resources(self):
+        if self._capabilities is not None:
+            return self._capabilities.resources is not None
+        return bool((await self._inventory("resources")).rows or (await self._inventory("resourceTemplates")).rows)
 
     def _make_handler(self, qualified_name: str, contract: str) -> Callable[..., Any]:
         """Bind the advertised tool contract to its execution."""
@@ -977,7 +955,15 @@ class MCPToolSource:
     async def _invoke_current(self, tool_name, arguments, contract):
         tool = await self._resolve_current(tool_name, contract)
         if tool.remote_name is None:
-            return await self._read_resource_coro(str(arguments.get("uri", "")))
+            operation = tool_name.removeprefix(f"{self._server.name}{TOOL_NAME_SEPARATOR}")
+            if operation == RESOURCE_TOOL_NAME:
+                uri = await self._admit_resource_uri(arguments)
+                return await self._read_resource_coro(uri)
+            field_name = "resources" if operation == RESOURCE_LIST_TOOL else "resourceTemplates"
+            cursor = arguments.get("cursor")
+            if arguments.keys() - {"cursor"}:
+                raise ValueError("Supply only an optional MCP resource cursor")
+            return (await self._inventory(field_name, cursor)).page(field_name, cursor)
         return await self._call_tool(tool.remote_name, arguments)
 
     async def _call_tool(self, remote_name: str, arguments: dict[str, Any]) -> Any:
@@ -1000,26 +986,23 @@ class MCPToolSource:
 
     # -- Resources / prompts (optional consumption) --------------------------
 
-    def _build_resource_tool(self, contract: str) -> ToolDefinition:
-        """Build the synthetic ``<server>__read_resource`` tool."""
+    def _build_resource_tool(self, name: str, operation: str, contract: str) -> ToolDefinition:
+        if operation == RESOURCE_TOOL_NAME:
+            description = "Read a listed resource URI, or use a listed uri_template with its variables."
+            parameters = {
+                "type": "object", "additionalProperties": False,
+                "properties": {"uri": {"type": "string"}, "uri_template": {"type": "string"}, "variables": {"type": "object"}},
+                "oneOf": [{"required": ["uri"]}, {"required": ["uri_template", "variables"]}],
+            }
+        else:
+            kind = "resources" if operation == RESOURCE_LIST_TOOL else "parameterized resource URI templates"
+            description = f"List {kind} from this MCP server. Pass next_cursor to continue the same inventory."
+            parameters = {"type": "object", "additionalProperties": False, "properties": {"cursor": {"type": "string"}}}
         return ToolDefinition(
-            name=self._resource_tool_name,
-            description=(
-                f"Read a resource exposed by MCP server {self._server.name!r} "
-                f"by its URI ({len(self._resources)} resource(s) available; "
-                "list them with `wairu mcp resources`)."
-            ),
-            parameters={
-                "type": "object",
-                "properties": {
-                    "uri": {
-                        "type": "string",
-                        "description": "URI of the resource to read.",
-                    }
-                },
-                "required": ["uri"],
-            },
-            handler=self._make_handler(self._resource_tool_name, contract),
+            name=name,
+            description=description,
+            parameters=parameters,
+            handler=self._make_handler(name, contract),
             requires_approval=False,
             risk_level="low",
             idempotent=True,
@@ -1027,22 +1010,64 @@ class MCPToolSource:
             tags=["mcp", self._server.name, "resource"],
         )
 
-    async def _list_resources_coro(self) -> list[dict[str, Any]]:
-        """List the server's resources on the worker loop (guarded)."""
-        session = self._session
-        lister = getattr(session, "list_resources", None)
-        if session is None or lister is None:
+    async def _inventory(self, field_name, cursor=None):
+        lock = self._resource_lock
+        if lock is None or self._session is None or self._transport_lost:
+            raise LookupError("MCP resource inventory is unavailable")
+        async with lock:
+            cached = self._inventories.get(field_name)
+            if cached is not None and time.monotonic() < cached.expires:
+                return cached
+            if cursor is not None:
+                raise ValueError("MCP resource cursor is stale. List again to start a new inventory.")
+            revision = self._resource_revision
+            rows = await self._collect_resource_inventory(field_name)
+            if self._transport_lost or self._resource_revision != revision:
+                raise LookupError("MCP resource inventory changed during discovery. List again.")
+            self._inventories[field_name] = inventory = ResourceInventory(tuple(rows))
+            return inventory
+
+    async def _collect_resource_inventory(self, field_name):
+        if self._capabilities is not None and self._capabilities.resources is None:
+            return []
+        template = field_name == "resourceTemplates"
+        lister = getattr(self._session, RESOURCE_TEMPLATE_TOOL if template else RESOURCE_LIST_TOOL, None)
+        if lister is None:
             return []
         try:
-            listing = await lister()
-        except Exception as e:
-            logger.debug(
-                "MCP server %r list_resources unsupported/failed: %s",
-                self._server.name,
-                e,
-            )
-            return []
-        return [resource_to_dict(r) for r in (getattr(listing, "resources", None) or [])]
+            async with asyncio.timeout(self._connect_timeout):
+                items = await _complete_listing(lister, field_name)
+        except ValueError:
+            raise
+        except Exception as exc:
+            if getattr(getattr(exc, "error", None), "code", None) == -32601:
+                return []
+            self._record_resource_failure(exc)
+            raise LookupError("MCP resource inventory is unavailable") from None
+        rows = [resource_to_dict(item, template=template) for item in items]
+        key = "uriTemplate" if template else "uri"
+        if len({row[key] for row in rows}) != len(rows):
+            raise ValueError("MCP resource inventory contains duplicate locators")
+        return rows
+
+    async def _admit_resource_uri(self, arguments):
+        if arguments.keys() == {"uri"}:
+            uri = validate_resource_uri(arguments["uri"])
+            inventory = await self._inventory("resources")
+            if any(uri == row["uri"] for row in inventory.rows):
+                return uri
+            raise ValueError("Use a listed MCP resource URI or an advertised URI template")
+        if arguments.keys() == {"uri_template", "variables"}:
+            template = arguments["uri_template"]
+            inventory = await self._inventory("resourceTemplates")
+            if any(template == row["uriTemplate"] for row in inventory.rows):
+                return expand_resource_template(template, arguments["variables"])
+            raise ValueError("Select a URI template advertised by this MCP server")
+        raise ValueError("Supply a URI or a uri_template and variables")
+
+    def _record_resource_failure(self, exc):
+        if self._http_session_expired(exc):
+            self._mark_disconnected()
 
     async def _list_prompts_coro(self) -> list[dict[str, Any]]:
         """List the server's prompts on the worker loop (guarded)."""
@@ -1067,7 +1092,11 @@ class MCPToolSource:
         reader = getattr(session, "read_resource", None)
         if session is None or reader is None:
             return {"error": f"MCP server {self._server.name!r} does not support resources"}
-        result = await reader(uri)
+        try:
+            result = await reader(uri)
+        except Exception as exc:
+            self._record_resource_failure(exc)
+            raise LookupError("Could not read the selected MCP resource") from None
         return read_result_to_value(result, uri)
 
     def _submit(self, coro_factory, *, epoch):
@@ -1097,8 +1126,15 @@ class MCPToolSource:
             A list of ``{"uri", "name", "description", "mimeType"}`` dicts, or
             ``[]`` when the server is unavailable or offers no resources.
         """
-        result = await self._run_on_worker(self._list_resources_coro)
-        return result or []
+        return await self._list_resource_rows("resources")
+
+    async def list_resource_templates(self) -> list[dict[str, Any]]:
+        """List every bounded page of this server's URI templates."""
+        return await self._list_resource_rows("resourceTemplates")
+
+    async def _list_resource_rows(self, field_name):
+        inventory = await self._run_on_worker(lambda: self._inventory(field_name))
+        return deepcopy(list(inventory.rows)) if inventory is not None else []
 
     async def list_prompts(self) -> list[dict[str, Any]]:
         """List the server's MCP prompts (connecting lazily).
@@ -1122,6 +1158,7 @@ class MCPToolSource:
         Raises:
             LookupError: If the server is unavailable.
         """
+        uri = validate_resource_uri(uri)
         result = await self._run_on_worker(lambda: self._read_resource_coro(uri))
         if result is None:
             raise LookupError(
@@ -1138,7 +1175,7 @@ class MCPToolSource:
             self._state = "closed"
             self._stop_worker()
             self._catalog = {}
-            self._resources = []
+            self._inventories.clear()
         if was_connected:
             logger.info("MCP server %r disconnected", self._server.name)
 

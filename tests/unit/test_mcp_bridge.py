@@ -59,6 +59,8 @@ class SDKRecorder:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.pages: dict[str | None, Any] = {}
         self.listed: list[str | None] = []
+        self.resource_pages: dict[str | None, Any] = {}
+        self.capabilities = None
         self.message_handler = None
         self.tools: list[Any] = [
             SimpleNamespace(
@@ -126,11 +128,12 @@ def sdk(monkeypatch: pytest.MonkeyPatch) -> SDKRecorder:
             recorder.session_closed += 1
             return False
 
-        async def initialize(self) -> None:
+        async def initialize(self):
             if recorder.hang_initialize:
                 # A server that spawned but never completes the handshake.
                 await asyncio.Event().wait()
             recorder.initialized += 1
+            return SimpleNamespace(capabilities=recorder.capabilities)
 
         async def list_tools(self, cursor=None):
             recorder.listed.append(cursor)
@@ -148,7 +151,9 @@ def sdk(monkeypatch: pytest.MonkeyPatch) -> SDKRecorder:
                 structuredContent=None,
             )
 
-        async def list_resources(self):
+        async def list_resources(self, cursor=None):
+            if recorder.resource_pages:
+                return recorder.resource_pages[cursor]
             return SimpleNamespace(resources=list(recorder.resources))
 
         async def list_prompts(self):
@@ -860,6 +865,27 @@ class TestResourcePromptMapping:
 
 
 class TestExposeResources:
+    async def test_bad_resource_page_keeps_native_tools_and_excludes_partial_inventory(self, sdk: SDKRecorder):
+        sdk.capabilities = SimpleNamespace(tools=SimpleNamespace(), resources=SimpleNamespace())
+        sdk.resource_pages = {
+            None: SimpleNamespace(resources=[self._resource()], nextCursor="repeated"),
+            "repeated": SimpleNamespace(resources=[], nextCursor="repeated"),
+        }
+        source = MCPToolSource(_server(expose_resources=True))
+        try:
+            names = {definition.name for definition in source.get_tool_definitions()}
+            assert "demo__echo" in names and "demo__list_resources" in names
+            with pytest.raises(ValueError, match="cursor repeated"):
+                await source.execute("demo__list_resources", {})
+            with pytest.raises(ValueError, match="cursor repeated"):
+                await source.execute("demo__read_resource", {"uri": "mem://doc"})
+            assert sdk.reads == []
+            assert await source.execute("demo__echo", {"text": "healthy"}) == {"text": "echo: healthy"}
+            sdk.resource_pages["repeated"] = SimpleNamespace(resources=[])
+            assert len(await source.list_resources()) == 1
+        finally:
+            await source.close()
+
     def _resource(self, uri="mem://doc"):
         return SimpleNamespace(
             uri=uri, name="doc", description="A doc", mimeType="text/plain"
@@ -876,7 +902,7 @@ class TestExposeResources:
             assert tool.requires_approval is False
             assert tool.risk_level == "low"
             assert tool.idempotent is True
-            assert tool.parameters["required"] == ["uri"]
+            assert tool.parameters["oneOf"] == [{"required": ["uri"]}, {"required": ["uri_template", "variables"]}]
         finally:
             await source.close()
 

@@ -4533,6 +4533,7 @@ wairu mcp add files uvx -- mcp-server-filesystem /data      # stdio, dashed args
 wairu mcp add remote --transport sse --url https://host/sse --allow search
 wairu mcp test semantiscan                        # connect, list tools, disconnect
 wairu mcp resources semantiscan                   # list resources (--read <uri> to read)
+wairu mcp templates semantiscan                   # list parameterized resource URIs
 wairu mcp prompts semantiscan                     # list MCP prompts
 wairu mcp remove semantiscan
 ```
@@ -4540,6 +4541,12 @@ wairu mcp remove semantiscan
 Add flags: `--transport stdio|sse|http`, `--url`, `--env/-e KEY=VALUE`,
 `--header/-H KEY=VALUE`, `--allow TOOL`. Servers can also be written directly as
 `[wairu.mcp.servers.<name>]` blocks (see [config](#configuration-reference)).
+
+Set `expose_resources = true` on a server to let the model list and read its
+resources. The namespaced list tools return up to 20 entries and a
+`next_cursor` for the rest. Start a new listing if the server changes the
+inventory or reconnects. The read tool takes either a listed `uri` or a
+listed `uri_template` with a `variables` object.
 
 ### Server — expose wairu's tools
 

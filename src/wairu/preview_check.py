@@ -98,7 +98,12 @@ def _mcp() -> bool:
     from mcp.client.stdio import stdio_client
     from mcp.server.fastmcp import FastMCP
 
-    return all(callable(api) for api in (ClientSession, stdio_client, FastMCP))
+    from wairu.plugins.mcp_resources import expand_resource_template
+
+    return (
+        all(callable(api) for api in (ClientSession, stdio_client, FastMCP))
+        and expand_resource_template("memo://record/{name}", {"name": "one two"}) == "memo://record/one%20two"
+    )
 
 
 def _probe(check: Callable[[], bool]) -> dict[str, str]:

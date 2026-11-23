@@ -27,10 +27,12 @@ import pytest
 pytest.importorskip("mcp", reason="mcp SDK not installed (install wairu[mcp])")
 
 from wairu.plugins.mcp_bridge import MCPServerConfig, MCPToolSource
+from wairu.plugins.mcp_resources import MAX_RESOURCE_TEXT
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
 ECHO_SERVER = Path(__file__).parent.parent / "fixtures" / "mcp_echo_server.py"
 RESOURCE_SERVER = Path(__file__).parent.parent / "fixtures" / "mcp_resource_server.py"
+PAGED_RESOURCE_SERVER = Path(__file__).parent.parent / "fixtures" / "mcp_paged_resource_server.py"
 CATALOG_SERVER = Path(__file__).parent.parent / "fixtures" / "mcp_catalog_server.py"
 
 
@@ -379,6 +381,57 @@ def _resource_server_config(**overrides: Any) -> MCPServerConfig:
 
 class TestMCPResourcesPromptsEndToEnd:
     """Resources/prompts consumption against a real FastMCP server."""
+
+    async def test_paged_resource_only_server_fences_cursors_and_scopes_reads(self):
+        config = _resource_server_config(args=[str(PAGED_RESOURCE_SERVER)], expose_resources=True)
+        source = MCPToolSource(config)
+        other = MCPToolSource(config)
+        try:
+            names = {td.name for td in await asyncio.to_thread(source.get_tool_definitions)}
+            assert names == {"res__list_resources", "res__list_resource_templates", "res__read_resource"}
+            first = await source.execute("res__list_resources", {})
+            cursor = first["next_cursor"]
+            first["resources"][0]["uri"] = "memo://invented"
+            with pytest.raises(ValueError, match="listed MCP resource URI"):
+                await source.execute("res__read_resource", {"uri": "memo://invented"})
+            assert len(first["resources"]) == 20 and cursor
+            assert (await source.execute("res__list_resources", {"cursor": cursor}))["resources"][-1]["name"] == "Before change"
+            with pytest.raises(ValueError, match="cursor is stale"):
+                await other.execute("res__list_resources", {"cursor": cursor})
+            templates = await source.execute("res__list_resource_templates", {})
+            assert [row["name"] for row in templates["resourceTemplates"]] == ["Memo", "Report"]
+            with pytest.raises(ValueError, match="cursor is stale"):
+                await source.execute("res__list_resource_templates", {"cursor": cursor})
+
+            result = await source.execute("res__read_resource", {
+                "uri_template": templates["resourceTemplates"][0]["uriTemplate"],
+                "variables": {"parts": ["first memo", "chapter/one"], "tag": "draft notes"},
+            })
+            assert result == {"uri": "memo://record/first%20memo/chapter%2Fone?tag=draft%20notes",
+                              "text": "memo://record/first%20memo/chapter%2Fone?tag=draft%20notes"}
+            with pytest.raises(ValueError, match="advertised by this MCP server"):
+                await source.execute("res__read_resource", {"uri_template": "memo://foreign/{x}", "variables": {"x": "one"}})
+
+            assert (await source.execute("res__read_resource", {"uri": "memo://item/0"}))["text"] == "memo://item/0"
+            with pytest.raises(ValueError, match="cursor is stale"):
+                await source.execute("res__list_resources", {"cursor": cursor})
+            assert (await source.list_resources())[-1]["name"] == "After change"
+            large = await source.execute("res__read_resource", {"uri": "memo://item/last"})
+            assert large["truncated"] and len(large["text"].encode()) == MAX_RESOURCE_TEXT
+        finally:
+            await source.close()
+            await other.close()
+
+    async def test_model_can_discover_resources_through_the_tool_bus(self):
+        source = MCPToolSource(_resource_server_config(args=[str(PAGED_RESOURCE_SERVER)], expose_resources=True))
+        try:
+            llm = ScriptedLLMCore("res__list_resource_templates", {})
+            turn = await ToolDispatcher(llm, "resource-test", sources=[source]).run_turn("Find sources", "SYS")
+            assert turn.tools_executed[0]["success"]
+            rows = turn.tools_executed[0]["result"]["resourceTemplates"]
+            assert [row["name"] for row in rows] == ["Memo", "Report"]
+        finally:
+            await source.close()
 
     async def test_list_resources_and_prompts(self):
         source = MCPToolSource(_resource_server_config())

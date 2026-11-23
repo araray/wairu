@@ -56,6 +56,7 @@ binary = [
 ]
 mcp = [
     "mcp>=1.0,<2",
+    "uritemplate>=4.1,<5",
 ]
 acp = [
     "agent-client-protocol>=1.0,<2",
