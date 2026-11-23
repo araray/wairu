@@ -102,6 +102,32 @@ def test_reverses_previous_group_image_format(history):
     assert not new.exists()
 
 
+def test_reverse_move_rechecks_restored_source_before_removing_destination(history, monkeypatch):
+    from wairu.plugins.patch_files import _Target
+
+    store, undo, resolve = history
+    source, destination = undo.workspace / "source", undo.workspace / "dest"
+    source.write_bytes(b"original\r\n")
+    plan = prepare_files([{"path": str(source), "move_to": str(destination),
+                          "expected_revision": byte_revision(source.read_bytes())}], resolve)
+    assert store.apply(plan, uuid4().hex, resolve, Event())["status"] == "applied"
+
+    install = _Target.install
+
+    def edit_restored_source(self, staged, edit):
+        install(self, staged, edit)
+        if self.path == source:
+            source.write_bytes(b"operator edit\r\n")
+
+    monkeypatch.setattr(_Target, "install", edit_restored_source)
+    result = undo.undo_last(resolve_patch=resolve)
+    assert not result.ok and "Move dest to source" in result.diff
+    assert source.read_bytes() == b"operator edit\r\n"
+    assert destination.read_bytes() == b"original\r\n"
+    source.write_bytes(b"original\r\n")
+    assert undo.undo_last(resolve_patch=resolve).ok and not destination.exists()
+
+
 @pytest.mark.skipif(os.name != "posix", reason="exercise a hard stop on a POSIX workspace")
 def test_repeat_after_process_exits_during_reverse_install(history):
     store, undo, resolve = history
