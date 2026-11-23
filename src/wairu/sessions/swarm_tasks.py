@@ -10,7 +10,7 @@ from uuid import uuid4
 from wairu.plugins.base import ToolDefinition
 from wairu.sessions.journal import JournalConflict
 from wairu.sessions.spending import BudgetLedger
-from wairu.sessions.swarm_continuations import continuation_records, stable_worker_head
+from wairu.sessions.swarm_continuations import continuation_records, member_ref, stable_worker_head
 from wairu.sessions.turn_cancellation import require_no_cancel
 
 CATEGORY = "swarm-tasks"
@@ -82,9 +82,11 @@ def _blockers(tasks, task):
     return [key for key in task["depends"] if tasks[key]["state"] != "completed"]
 
 
-def _project(tasks, task):
+def _project(tasks, task, worker_id=None):
     blockers = _blockers(tasks, task)
-    return {**task, "blocked_by": blockers, "ready": task["state"] == "pending" and not blockers}
+    offer = task.get("offer")
+    ready = task["state"] == "pending" and not blockers and (offer is None or offer["worker_id"] == worker_id)
+    return {**task, "blocked_by": blockers, "ready": ready}
 
 
 def read_board(journal, workspace, parent, board, *, if_at=None):
@@ -176,6 +178,54 @@ def _at_revision(tasks, key, expected):
     return {**task, "revision": expected + 1}
 
 
+def prepare_assignment(db, workspace, parent, board, key, expected, worker_id, *, source=None):
+    head = _board_in(db, workspace, parent, board, active=True)
+    tasks = _tasks_in(db, board)
+    task = _at_revision(tasks, key, expected)
+    if task["state"] != "pending":
+        raise ValueError("Assignment offers apply to pending tasks")
+    if worker_id is None:
+        if "offer" not in task:
+            raise ValueError("This task has no assignment offer")
+        task.pop("offer")
+    else:
+        if _blockers(tasks, task):
+            raise ValueError("Wait for prerequisites before offering this task")
+        if task.get("offer", {}).get("worker_id") == worker_id:
+            raise ValueError("This task is already offered to that worker")
+        position = stable_worker_head(db, workspace, parent, worker_id)
+        batch, _ = member_ref(position)
+        manifest = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (batch,)).fetchone()
+        if json.loads(manifest["body"]).get("task_board") != {"id": board, "version": PROTOCOL}:
+            raise ValueError("The worker's current swarm has not enrolled this task board")
+        task["offer"] = {"worker_id": worker_id, **({"coordinator": source} if source else {})}
+    return head, task, _project(tasks, task)
+
+
+def append_assignment(journal, db, workspace, parent, head, task):
+    # A worker launched by an older host can see a new task revision. Fence its
+    # claim at the same write boundary even if its in-memory code ignores offers.
+    db.execute("""CREATE TRIGGER IF NOT EXISTS require_swarm_task_offer BEFORE INSERT ON events
+        WHEN NEW.kind='task.changed' AND EXISTS (
+            SELECT 1 FROM events e WHERE e.stream=NEW.stream AND e.kind='task.changed'
+              AND json_extract(e.body,'$.id')=json_extract(NEW.body,'$.id')
+              AND json_extract(e.body,'$.revision')=json_extract(NEW.body,'$.revision')-1
+              AND json_type(e.body,'$.offer')='object'
+              AND ((json_extract(NEW.body,'$.state')='claimed'
+                    AND json_extract(e.body,'$.offer.worker_id') IS NOT json_extract(NEW.body,'$.owner.worker_id'))
+                   OR (json_extract(NEW.body,'$.state')!='pending' AND json_type(NEW.body,'$.offer') IS NOT NULL)))
+        BEGIN SELECT RAISE(ABORT,'Task assignment requires an offer-aware Wairu worker'); END""")
+    action = "offer" if "offer" in task else "withdraw"
+    _append_task(journal, db, workspace, parent, head, task, f"assignment/{action}/{task['id']}/{task['revision']}")
+
+
+def assign_task(journal, workspace, parent, board, key, expected, worker_id):
+    with journal.transaction(write=True) as db:
+        head, task, projection = prepare_assignment(db, workspace, parent, board, key, expected, worker_id)
+        append_assignment(journal, db, workspace, parent, head, task)
+        return projection
+
+
 def update_task(journal, workspace, parent, board, key, expected, action, *, depends=None, reason=None):
     if action not in ("dependencies", "accept", "return", "release", "cancel"):
         raise ValueError("Choose a task board action")
@@ -198,6 +248,7 @@ def update_task(journal, workspace, parent, board, key, expected, action, *, dep
                 raise ValueError("Remove active dependencies on this task before cancelling it")
             task["decision"] = {"action": action, "reason": _text(reason, "a cancellation reason", 1024)}
             task["state"] = "cancelled"
+            task.pop("offer", None)
         else:
             raise ValueError(f"Action {action} is unavailable for a {state} task")
         _append_task(journal, db, workspace, parent, head, task, f"operator/{key}/{task['revision']}")
@@ -258,6 +309,9 @@ def _worker_change(tasks, arguments, position, invocation):
     owner = task.get("owner", {})
     owns_claim = state == "claimed" and all(owner.get(key) == value for key, value in position.items())
     if action == "claim" and state == "pending" and not _blockers(tasks, task):
+        if "offer" in task and task["offer"]["worker_id"] != position["worker_id"]:
+            raise ValueError("This task is offered to a different worker")
+        task.pop("offer", None)
         task.update(state="claimed", owner={**position, **invocation})
     elif (action == "adopt" and state == "claimed" and not owns_claim
           and owner["worker_id"] == position["worker_id"]):
@@ -274,7 +328,7 @@ def _worker_change(tasks, arguments, position, invocation):
     return task
 
 
-def _worker_list(head, tasks, arguments):
+def _worker_list(head, tasks, arguments, worker_id):
     if (not isinstance(arguments, dict) or arguments.keys() - {"id", "ready"}
         or ("ready" in arguments and type(arguments["ready"]) is not bool)
         or ("id" in arguments and "ready" in arguments)):
@@ -283,13 +337,13 @@ def _worker_list(head, tasks, arguments):
         key = arguments["id"]
         if not isinstance(key, str) or key not in tasks:
             raise ValueError("Unknown task in this board")
-        return {**head, "task": _project(tasks, tasks[key])}
+        return {**head, "task": _project(tasks, tasks[key], worker_id)}
     rows = []
     for task in tasks.values():
-        item = _project(tasks, task)
+        item = _project(tasks, task, worker_id)
         if not arguments.get("ready") or item["ready"]:
             rows.append({key: value for key, value in item.items() if key in {
-                "id", "subject", "revision", "state", "ready", "blocked_by", "owner", "criterion_id",
+                "id", "subject", "revision", "state", "ready", "blocked_by", "owner", "criterion_id", "offer",
             }})
     return {**head, "tasks": rows}
 
@@ -312,7 +366,7 @@ async def record_board_call(turn, step, call, definition):
             if write:
                 change = _worker_change(tasks, arguments, position, invocation)
                 return {"board": head["id"], "task": _project(tasks, change)}, change
-            return _worker_list(head, tasks, arguments), None
+            return _worker_list(head, tasks, arguments, position["worker_id"]), None
 
     payload, change = await asyncio.to_thread(prepare)
 
@@ -338,6 +392,8 @@ def format_board(view):
         line = f"{task['id']} · r{task['revision']} · {task['state']} · {task['subject']}"
         if task["ready"]:
             line += " · ready"
+        if offer := task.get("offer"):
+            line += f" · offered to {offer['worker_id']}"
         if task["blocked_by"]:
             line += f" · waits for {', '.join(task['blocked_by'])}"
         if owner := task.get("owner"):

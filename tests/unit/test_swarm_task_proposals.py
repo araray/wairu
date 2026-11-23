@@ -12,15 +12,28 @@ from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import JournalConflict, SessionJournal
 from wairu.sessions.session_plans import change_plan, plan_pin, read_plan, record_plan_proposal
 from wairu.sessions.swarm_task_proposals import (
+    ASSIGN_TASK,
     CREATE_TASKS,
     PROPOSE_TASKS,
     PROTOCOL,
     decide_proposal,
+    lead_tools,
     list_proposals,
     read_proposal,
     record_lead_call,
 )
-from wairu.sessions.swarm_tasks import add_task, create_board, read_board
+from wairu.sessions.swarm_task_views import task_history
+from wairu.sessions.swarm_tasks import (
+    _append_task,
+    _board_in,
+    _tasks_in,
+    _worker_change,
+    _worker_list,
+    add_task,
+    assign_task,
+    create_board,
+    read_board,
+)
 
 
 async def _reviewed_plan(journal, workspace, parent):
@@ -142,3 +155,64 @@ async def test_companion_applies_a_review_only_with_write_authority(tmp_path):
     writable = HostService(journal, workspace)
     accepted = writable.call("swarm.board.decide_proposal", params)
     assert accepted["state"] == "accepted" and len(accepted["published"]) == 2
+
+
+async def test_assignment_matches_the_stable_worker_and_commits_with_native_feedback(tmp_path):
+    scope, turn, _, _ = await _draft_board(tmp_path, version=PROTOCOL)
+    journal, workspace, parent, board = scope
+    batch, unenrolled = "a" * 32, "b" * 32
+    for stream, enrolled in [(batch, {"id": board, "version": 1}), (unenrolled, None)]:
+        journal.append(stream=stream, workspace=workspace, parent=parent, category="swarm",
+                       expected_tail=0, command="open", kind="batch.opened",
+                       body={"items": ["first", "second"], "task_board": enrolled})
+    target, other = f"{batch}/1", f"{batch}/2"
+    with pytest.raises(ValueError, match="has not enrolled"):
+        assign_task(*scope, "baseline", 1, f"{unenrolled}/1")
+    add_task(*scope, "blocked", "Run the check", "Use the baseline.", ["baseline"])
+    with pytest.raises(ValueError, match="prerequisites"):
+        assign_task(*scope, "blocked", 1, target)
+
+    call = {"id": "offer-baseline", "name": ASSIGN_TASK.name, "arguments": {
+        "id": "baseline", "expected_revision": 1, "worker_id": target,
+    }}
+    turn.steps[0] = {"calls": [call]}
+    assert ASSIGN_TASK not in lead_tools(1) and CREATE_TASKS in lead_tools(2) and ASSIGN_TASK not in lead_tools(2)
+    initial = read_board(*scope)
+    with journal.transaction(write=True) as db:
+        db.execute("""CREATE TRIGGER fail_assignment BEFORE INSERT ON events WHEN NEW.kind='tool.result'
+            BEGIN SELECT RAISE(ABORT,'Lost assignment feedback'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="Lost assignment feedback"):
+        await record_lead_call(turn, 0, call, ASSIGN_TASK)
+    assert read_board(*scope) == initial
+    with journal.transaction(write=True) as db:
+        db.execute("DROP TRIGGER fail_assignment")
+    offered = (await record_lead_call(turn, 0, call, ASSIGN_TASK))["result"]["task"]
+    assert offered["offer"] == {"worker_id": target, "coordinator": {"turn": turn.id, "step": 0, "call_id": call["id"]}}
+    with pytest.raises(JournalConflict, match="revision 2"):
+        assign_task(*scope, "baseline", 1, other)
+
+    with journal.transaction(write=True) as db:
+        head = _board_in(db, workspace, parent, board)
+        tasks = _tasks_in(db, board)
+        assert not _worker_list(head, tasks, {"ready": True}, other)["tasks"]
+        assert _worker_list(head, tasks, {"ready": True}, target)["tasks"][0]["offer"] == offered["offer"]
+        claim = {"id": "baseline", "expected_revision": 2, "action": "claim"}
+        with pytest.raises(ValueError, match="different worker"):
+            _worker_change(tasks, claim, {"worker_id": other}, {})
+        legacy_claim = {**tasks["baseline"], "revision": 3, "state": "claimed", "owner": {"worker_id": other}}
+        with pytest.raises(sqlite3.IntegrityError, match="offer-aware"):
+            _append_task(journal, db, workspace, parent, head, legacy_claim, "worker/old")
+        assert "offer" not in _worker_change(tasks, claim, {"worker_id": target}, {})
+
+    params = {"board_id": board, "parent": parent, "task_id": "baseline", "revision": 2, "worker_id": other}
+    with pytest.raises(HostError) as denied:
+        HostService(journal, workspace, read_only=True).call("swarm.board.assign", params)
+    assert denied.value.error["code"] == "forbidden"
+    writable = HostService(journal, workspace)
+    retargeted = writable.call("swarm.board.assign", params)
+    assert retargeted["revision"] == 3 and retargeted["offer"] == {"worker_id": other}
+    withdrawn = writable.call("swarm.board.assign", {**params, "revision": 3, "worker_id": None})
+    assert withdrawn["ready"] and "offer" not in withdrawn
+    assert [entry["action"] for entry in task_history(*scope, "baseline")["entries"]] == [
+        "withdraw", "offer", "offer", "create",
+    ]

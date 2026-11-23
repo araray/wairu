@@ -56,6 +56,8 @@ def _detail(task):
         lines.append("Prerequisites · " + ", ".join(task["depends"]))
     if task.get("blocked_by"):
         lines.append("Waiting for · " + ", ".join(task["blocked_by"]))
+    if offer := task.get("offer"):
+        lines.append(f"Offered to · {offer['worker_id']}")
     if owner := task.get("owner"):
         lines.extend(("", f"Claim · {owner['worker_id']} · generation {owner['generation']}",
                       f"Worker turn {owner['turn']} · step {owner['step']} · {owner['call_id']}"))
@@ -165,8 +167,9 @@ class SwarmBoardView(Stack):
         self.online = True
         self.title.set_text(f"Swarm tasks · board #{snapshot['at']}" + (" · revoked" if snapshot["revoked"] else ""))
         writable = not (self.access.read_only or snapshot["revoked"])
+        actions = " · a actions" if self.access.can_assign else " · a review"
         self.graph_hint.set_text("Enter inspect · l history · p proposals"
-                                 + (" · a review" if writable else " · read-only") + " · Esc close")
+                                 + (actions if writable else " · read-only") + " · Esc close")
         if snapshot == self.snapshot:
             return
         board = snapshot["id"]
@@ -197,7 +200,9 @@ class SwarmBoardView(Stack):
 
     @staticmethod
     def _node(board, task):
-        state = "ready" if task["ready"] else "blocked" if task["state"] == "pending" else task["state"]
+        state = task["state"]
+        if state == "pending":
+            state = "offered" if task.get("offer") else "ready" if task["ready"] else "blocked"
         return AgentGraphNode(f"{board}/{task['id']}", f"{task['id']} · r{task['revision']} {state} · {task['subject']}",
                               state=_STATES[task["state"]], delegated_by=board,
                               dependencies=tuple(f"{board}/{dep}" for dep in task["depends"]), detail=_detail(task))
@@ -250,10 +255,17 @@ class SwarmBoardView(Stack):
         if not self.online or self.access.read_only or self.snapshot["revoked"]:
             self.feedback.set_text("The task board is read-only")
             return
-        if not (actions := _DECISIONS.get(task["state"])):
-            self.feedback.set_text("Select a claim or submitted report to review")
+        actions = _DECISIONS.get(task["state"], ())
+        title = "Review"
+        if self.access.can_assign and task["state"] == "pending":
+            actions = () if task["blocked_by"] else ("offer",)
+            if task.get("offer"):
+                actions += ("withdraw",)
+            title = "Assign"
+        if not actions:
+            self.feedback.set_text("No action is available for this task")
             return
-        self._show_review(f"Review {task['id']} · revision {task['revision']}", _detail(task),
+        self._show_review(f"{title} {task['id']} · revision {task['revision']}", _detail(task),
                           _Review(task["id"], task["revision"], actions))
 
     def _show_review(self, title, detail, offer):
@@ -261,8 +273,9 @@ class SwarmBoardView(Stack):
         self.review_title.set_text(title)
         self.report.set_text(detail)
         self.report.scroll_to_line(0)
-        self.review_hint.set_text(" or ".join(f"/{action} REASON" for action in offer.actions) + " · Esc back"
-                                  if offer else "Esc back")
+        labels = {"offer": "/offer WORKER_ID", "withdraw": "/withdraw"}
+        commands = [labels.get(action, f"/{action} REASON") for action in offer.actions] if offer else []
+        self.review_hint.set_text(" or ".join(commands) + " · Esc back" if commands else "Esc back")
         self.reason.set_text("")
         self.reason.set_visibility(Visibility.VISIBLE if offer else Visibility.HIDDEN)
         self.review.set_tracks([Length.cells(1), Length.fill(), Length.cells(2), Length.cells(3 if offer else 0)])
@@ -274,22 +287,29 @@ class SwarmBoardView(Stack):
             done(False, "No review is ready")
             return
         offer = self.offer
-        words = draft.strip().split(maxsplit=1)
-        if len(words) != 2 or words[0] not in {f"/{action}" for action in offer.actions} or len(words[1].encode()) > 1024:
-            done(False, "Enter a displayed action and a reason of up to 1,024 bytes")
+        words = draft.split(maxsplit=1)
+        command = words[0] if words else ""
+        action = command.removeprefix("/")
+        argument = words[1].strip() if len(words) == 2 else ""
+        if (not command.startswith("/") or action not in offer.actions or len(argument.encode()) > 1024
+            or bool(argument) != (action != "withdraw")):
+            done(False, "Enter one of the displayed commands")
             return
         is_proposal = isinstance(offer.revision, str)
         writable = self.access.can_review_proposals if is_proposal else not (self.access.read_only or self.snapshot["revoked"])
-        if not self.online or not writable:
+        if not self.online or not writable or (action in {"offer", "withdraw"} and not self.access.can_assign):
             done(False, "The task board is read-only")
             return
-        self._start(self._decide(offer, words[0][1:], words[1], done))
+        self._start(self._decide(offer, action, argument, done))
 
-    async def _decide(self, offer, action, reason, done):
+    async def _decide(self, offer, action, argument, done):
         is_proposal = isinstance(offer.revision, str)
-        operation = self.access.decide_proposal if is_proposal else self.access.decide
         try:
-            decision = await operation(offer.key, offer.revision, action, reason)
+            if action in {"offer", "withdraw"}:
+                decision = await self.access.assign(offer.key, offer.revision, argument or None)
+            else:
+                operation = self.access.decide_proposal if is_proposal else self.access.decide
+                decision = await operation(offer.key, offer.revision, action, argument)
         except _ERRORS as exc:
             if isinstance(exc, JournalConflict) or (isinstance(exc, HostError) and exc.error["code"] == "conflict"):
                 feedback = str(exc) if is_proposal else "Task changed · review the current revision"
@@ -302,6 +322,9 @@ class SwarmBoardView(Stack):
             if is_proposal:
                 feedback = (f"Proposal accepted · {len(decision['published'])} tasks published"
                             if decision["state"] == "accepted" else "Proposal rejected")
+            elif action in {"offer", "withdraw"}:
+                result = "Offer recorded" if action == "offer" else "Offer withdrawn"
+                feedback = f"{result} · {offer.key} · revision {decision['revision']}"
             else:
                 feedback = f"Decision recorded · {offer.key} · revision {decision['revision']}"
             done(True, "")

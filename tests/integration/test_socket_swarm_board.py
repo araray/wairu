@@ -33,12 +33,16 @@ async def test_read_only_board_reconnects_to_the_same_history_cursor(tmp_path):
         with local_host(workspace, home, endpoint, "--read-only") as process:
             async with ready_socket(process, endpoint, str(workspace)) as client:
                 assert "swarm.board.decide" not in client.hello["capabilities"]
+                assert "swarm.board.assign" not in client.hello["capabilities"]
                 first = await access.history("work")
                 assert access.read_only and len(first["entries"]) == 12
                 assert first["entries"][0]["task"]["revision"] == 15
                 assert {entry["action"] for entry in first["entries"]} == {"dependencies"}
                 with pytest.raises(HostError) as blocked:
                     await access.decide("work", 15, "accept", "Review approved.")
+                assert blocked.value.error["code"] == "forbidden"
+                with pytest.raises(HostError) as blocked:
+                    await access.assign("work", 15, None)
                 assert blocked.value.error["code"] == "forbidden"
                 with pytest.raises(HostError):
                     await client.swarm_board_view("view", board_id=board, parent="other")

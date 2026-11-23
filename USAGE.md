@@ -853,6 +853,19 @@ updates. Use `/swarm board BOARD_ID` in AVUI while a batch is running, or
 attach from a second terminal with `wairu swarm board attach "$board" --parent "$session"`.
 Add `--socket PATH` to use an owner-private Wairu companion host.
 
+To assign a ready task, copy the stable `agent_id` from the enrolled swarm
+roster. Select the task in the board, press **a**, and enter
+`/offer WORKER_ID`. Use `/withdraw` in the same view to reopen the task to
+other workers. The offered reviewer sees it in its ready list and claims the
+displayed revision. An offer follows the same worker through recovery or an
+enrolled continuation. You can also ask the recorded coordinator to use
+`team_task_assign` with the task's current revision and that worker ID.
+
+```sh
+wairu swarm board assign "$board" inspect "$revision" --worker "$worker" --parent "$session"
+wairu swarm board assign "$board" inspect "$new_revision" --withdraw --parent "$session"
+```
+
 The graph displays prerequisite edges, readiness and task revisions. Use
 **Enter** to inspect a task, **l** to browse its original revisions and **w**
 on a worker event to open the matching native result. Press **a** on a

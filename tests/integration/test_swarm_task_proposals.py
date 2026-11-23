@@ -71,7 +71,9 @@ def test_coordinator_drafts_and_recovers_before_publishing_a_reviewed_graph(tmp_
             if fixture.TITLE in json.dumps(messages) and not functions:
                 return "Swarm plan fixture"
             if self.stage == "plan":
-                assert "submit_plan" in functions and not {"team_task_board", "team_task_propose", "team_task_create"} & functions
+                assert "submit_plan" in functions and not {
+                    "team_task_board", "team_task_propose", "team_task_create", "team_task_assign",
+                } & functions
                 if reply("plan-draft") is None:
                     return "plan-draft", "submit_plan", {"markdown": "# Validate the change\nInspect and verify behavior.",
                                                          "criteria": criteria}
@@ -96,16 +98,15 @@ def test_coordinator_drafts_and_recovers_before_publishing_a_reviewed_graph(tmp_
                 assert record["state"] == "proposed" and record["tasks"] == ["verify", "inspect"]
                 restored.append(record)
                 return "Original graph awaiting review." if self.stage == "original" else "Fresh graph awaiting review."
-            if self.stage == "direct":
-                assert "team_task_create" in functions
+            if "team_task_create" in functions:
+                assert self.stage == "direct"
                 if (result := reply("direct-task")) is None:
                     return "direct-task", "team_task_create", {"expected_at": 4, "tasks": [
                         {"id": "record", "subject": "Record the results", "description": "Keep a short summary.", "depends": ["verify"]},
                     ]}
                 assert json.loads(result)["state"] == "published"
-                return "Routine task is live."
             if "team_task_list" in functions:
-                assert not {"team_task_propose", "team_task_create"} & functions
+                assert not {"team_task_propose", "team_task_create", "team_task_assign"} & functions
                 search = "inspect-tasks"
                 if (listing := reply(search)) is None:
                     return search, "team_task_list", {}
@@ -115,10 +116,15 @@ def test_coordinator_drafts_and_recovers_before_publishing_a_reviewed_graph(tmp_
                 assert current["record"]["blocked_by"] == ["verify"]
                 worker_views.append(current)
                 return "Saw the reviewed graph. GOAL_COMPLETE"
-            if reply("start-workers") is None:
+            if (swarm := reply("start-workers")) is None:
                 return "start-workers", "agent_swarm", {"description": "Review graph", "prompt_template": "Inspect {{item}}",
                                                        "items": ["scope", "readiness"]}
-            return "Workers saw the approved graph."
+            worker = json.loads(swarm)["members"][0]["agent_id"]
+            assert "team_task_assign" in functions
+            if (offer := reply("assign-inspection")) is None:
+                return "assign-inspection", "team_task_assign", {"id": "inspect", "expected_revision": 1, "worker_id": worker}
+            assert json.loads(offer)["task"]["offer"]["worker_id"] == worker
+            return "The inspection was offered."
 
     script = Script()
     with fixture.serve(script) as endpoint:
@@ -187,13 +193,10 @@ def test_coordinator_drafts_and_recovers_before_publishing_a_reviewed_graph(tmp_
             peer.send(b"\x1b")
             peer.terminal(b"Fresh graph awaiting review.")
             script.stage = "direct"
-            peer.send(b"Add the routine reporting task directly.\r")
-            peer.terminal(b"task is live.")
-            script.stage = "workers"
-            peer.send(b"Start the swarm to inspect the accepted task graph.\r")
+            peer.send(b"Add the reporting task and offer the inspection to a reviewer.\r")
             peer.terminal(b"/allow 1")
             peer.send(b"/allow 1\r")
-            peer.terminal(b"Workers saw the approved graph.")
+            peer.terminal(b"The inspection was offered.")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
 
@@ -206,4 +209,6 @@ def test_coordinator_drafts_and_recovers_before_publishing_a_reviewed_graph(tmp_
         assert baseline["id"] == "baseline" and verify["blocked_by"] == [inspect["id"]]
         assert verify["criterion_plan"]["digest"] == plan["digest"] and verify["proposal"]["digest"] == published["digest"]
         assert record["coordinator"]["call_id"] == "direct-task"
-        assert inspect["ready"] and len(worker_views) == 2 and not script.failures
+        assert not inspect["ready"] and inspect["state"] == "pending" and inspect["revision"] == 2
+        assert inspect["offer"]["coordinator"]["call_id"] == "assign-inspection"
+        assert len(worker_views) == 2 and not script.failures

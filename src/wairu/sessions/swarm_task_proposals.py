@@ -15,14 +15,17 @@ from wairu.sessions.swarm_tasks import (
     MAX_TASKS,
     _append_task,
     _board_in,
+    _project,
     _tasks_in,
     _text,
     _validate_dependencies,
+    append_assignment,
+    prepare_assignment,
     task_fields,
 )
 
-PROTOCOL = 2
-SUPPORTED_PROTOCOLS = (1, PROTOCOL)
+PROTOCOL = 3
+SUPPORTED_PROTOCOLS = (1, 2, PROTOCOL)
 _PROPOSAL_VERSION = 1
 _CATEGORY = "swarm-task-proposals"
 _ID = re.compile(r"[a-f0-9]{32}")
@@ -61,10 +64,24 @@ CREATE_TASKS = ToolDefinition(
     "plan_at and plan_digest. Use team_task_propose if the operator requests review before publishing. Call alone.",
     PROPOSE_TASKS.parameters, _requires_recorded_lead, exclusive=True,
 )
+ASSIGN_TASK = ToolDefinition(
+    "team_task_assign", "Offer one ready task to an enrolled stable worker, or withdraw an existing offer using "
+    "worker_id=null. Use the task revision from team_task_board and the original worker ID from the swarm result. "
+    "The worker must claim the task. Call alone.",
+    {"type": "object", "required": ["id", "expected_revision", "worker_id"], "additionalProperties": False,
+     "properties": {"id": _TASK_ID, "expected_revision": {"type": "integer", "minimum": 1},
+                    "worker_id": {"anyOf": [{"type": "string", "pattern": "^[a-f0-9]{32}/[1-9][0-9]{0,2}$"},
+                                            {"type": "null"}]}}},
+    _requires_recorded_lead, exclusive=True,
+)
 
 
 def lead_tools(version):
-    return (LEAD_BOARD, PROPOSE_TASKS, CREATE_TASKS) if version == PROTOCOL else (LEAD_BOARD, PROPOSE_TASKS)
+    if version == 3:
+        return (LEAD_BOARD, PROPOSE_TASKS, CREATE_TASKS, ASSIGN_TASK)
+    if version == 2:
+        return (LEAD_BOARD, PROPOSE_TASKS, CREATE_TASKS)
+    return (LEAD_BOARD, PROPOSE_TASKS)
 
 
 def _draft(arguments):
@@ -125,11 +142,15 @@ def _prepare(db, workspace, parent, board, arguments):
             "plan": _pin_plan(db, workspace, parent, arguments, tasks)}
 
 
-def _lead_view(db, workspace, parent, board):
+def _lead_view(db, workspace, parent, board, *, assignments):
     head = _board_in(db, workspace, parent, board)
-    tasks = [{key: task[key] for key in ("id", "subject", "depends", "state", "revision")}
-             for task in _tasks_in(db, board).values()]
-    return {**head, "tasks": tasks, "approved_plan": accepted_criteria_in(db, workspace, parent)}
+    tasks = _tasks_in(db, board)
+    fields = ("id", "subject", "depends", "state", "revision")
+    if assignments:
+        fields += ("offer", "ready", "blocked_by")
+    rows = [{key: task[key] for key in fields if key in task}
+            for task in (_project(tasks, row) for row in tasks.values())]
+    return {**head, "tasks": rows, "approved_plan": accepted_criteria_in(db, workspace, parent)}
 
 
 def _proposal_id(turn, step, call_id):
@@ -152,14 +173,23 @@ async def record_lead_call(receipts, step, call, definition):
     writes = definition is not LEAD_BOARD
     origin = {"turn": receipts.id, "step": step, "call_id": call["id"]}
 
+    def assignment(db):
+        if not isinstance(arguments, dict) or arguments.keys() != {"id", "expected_revision", "worker_id"}:
+            raise ValueError("Supply the task ID, expected revision and stable worker ID or null")
+        return prepare_assignment(db, workspace, parent, board, arguments["id"], arguments["expected_revision"],
+                                  arguments["worker_id"], source=origin)
+
     def read():
         with journal.transaction() as db:
             db.execute("BEGIN")
+            if definition is ASSIGN_TASK:
+                _, task, projected = assignment(db)
+                return task, projected
             if writes:
                 return _prepare(db, workspace, parent, board, arguments)
             if arguments:
                 raise ValueError("team_task_board takes no arguments")
-            return _lead_view(db, workspace, parent, board)
+            return _lead_view(db, workspace, parent, board, assignments=version >= 3)
 
     captured = await asyncio.to_thread(read)
     proposal = None
@@ -171,6 +201,8 @@ async def record_lead_call(receipts, step, call, definition):
     elif definition is CREATE_TASKS:
         payload = {"state": "published", "board": board, "at": captured["board_at"] + len(captured["tasks"]),
                    "tasks": [task["id"] for task in captured["tasks"]]}
+    elif definition is ASSIGN_TASK:
+        payload = {"board": board, "task": captured[1]}
     else:
         payload = captured
 
@@ -179,6 +211,12 @@ async def record_lead_call(receipts, step, call, definition):
         if pending_interactive_in(db, workspace, parent) != receipts.id:
             raise JournalConflict("The coordinator no longer owns this recorded conversation")
         if not writes:
+            return
+        if definition is ASSIGN_TASK:
+            head, task, projected = assignment(db)
+            if (task, projected) != captured:
+                raise JournalConflict("Task assignment changed before publication")
+            append_assignment(journal, db, workspace, parent, head, task)
             return
         if _prepare(db, workspace, parent, board, arguments) != captured:
             raise JournalConflict("The board or accepted plan changed before the task graph was recorded")

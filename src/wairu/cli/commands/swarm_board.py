@@ -10,6 +10,7 @@ from wairu.sessions.journal import default_journal
 from wairu.sessions.swarm_task_proposals import decide_proposal, list_proposals, read_proposal
 from wairu.sessions.swarm_tasks import (
     add_task,
+    assign_task,
     create_board,
     read_board,
     read_board_history,
@@ -100,6 +101,21 @@ def update(
 ) -> None:
     """Review an exact submission or change a pending task's dependencies."""
     _command(update_task, parent, board, task_id, revision, action, reason=reason, depends=depends or [])
+
+
+@app.command()
+def assign(
+    board: str,
+    task_id: str,
+    revision: int,
+    worker_id: str | None = typer.Option(None, "--worker", help="Offer to this stable worker ID."),
+    withdraw: bool = typer.Option(False, "--withdraw", help="Return the offered task to the open queue."),
+    parent: str = typer.Option(...),
+) -> None:
+    """Offer a ready task to one enrolled worker or withdraw an offer."""
+    if withdraw == (worker_id is not None):
+        raise typer.BadParameter("Use either --worker WORKER_ID or --withdraw")
+    _command(assign_task, parent, board, task_id, revision, worker_id)
 
 
 @app.command()

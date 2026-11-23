@@ -14,6 +14,8 @@ def _history_event(row):
     entry = {"sequence": row["seq"], "time": row["at"], "task": task}
     if author == "worker":
         return {**entry, "action": task["last_worker_action"]["action"], "worker": task["last_worker_action"]}
+    if author == "assignment":
+        return {**entry, "action": row["command"].split("/", 2)[1]}
     if author == "operator":
         action = "dependencies" if row["previous_state"] == task["state"] == "pending" else task["decision"]["action"]
         return {**entry, "action": action}

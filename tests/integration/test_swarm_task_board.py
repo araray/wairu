@@ -76,16 +76,23 @@ def test_shared_task_claim_survives_parent_process_loss(tmp_path, monkeypatch):
                     "description": "Review the board", "prompt_template": "Board member {{item}}",
                     "items": ["alpha", "beta"],
                 }
-            if not {"team_task_list", "team_task_update"} <= names:
-                if fixture.native_feedback(messages, "delegate-board"):
-                    return "The swarm submitted its report."
-                raise ValueError("Expected task board tools in the enrolled worker")
+            if fixture.native_feedback(messages, "delegate-board"):
+                return "The swarm submitted its report."
             [member] = [name for name in ("alpha", "beta") if f"Board member {name}" in json.dumps(messages)]
 
             def reply(call):
                 exchange = fixture.native_feedback(messages, call)
                 return exchange[-1][1] if len(exchange) == 2 else None
 
+            if (claim_offer := reply("claim-offer")) is not None:
+                claimed = json.loads(claim_offer)["task"]
+                original = json.loads(reply(f"claim-{member}"))["task"]
+                assert "offer" not in claimed and claimed["owner"]["generation"] == 2
+                assert claimed["owner"]["worker_id"] == original["owner"]["worker_id"]
+                adopted.append(member)
+                return "Exact report submitted. GOAL_COMPLETE"
+            if not {"team_task_list", "team_task_update"} <= names:
+                raise ValueError("Expected task board tools in the enrolled worker")
             if (listing := reply(f"list-{member}")) is None:
                 return f"list-{member}", "team_task_list", {}
             pending, blocked = json.loads(listing)["tasks"]
@@ -119,8 +126,9 @@ def test_shared_task_claim_survives_parent_process_loss(tmp_path, monkeypatch):
                     "id": "research", "expected_revision": 3, "action": "submit", "report": "Reviewed both paths.",
                 }
             assert json.loads(submit)["task"]["state"] == "submitted"
-            adopted.append(member)
-            return "Exact report submitted. GOAL_COMPLETE"
+            return "claim-offer", "team_task_update", {
+                "id": "follow-up", "expected_revision": 2, "action": "claim",
+            }
 
     script = Script()
     with fixture.serve(script) as address:
@@ -173,6 +181,9 @@ def test_shared_task_claim_survives_parent_process_loss(tmp_path, monkeypatch):
         owner = prior["tasks"][0]["owner"]
         assert owner["generation"] == 1 and prior["tasks"][0]["revision"] == 2
         assert len(rejected) == 1 and prior["tasks"][1]["state"] == "pending"
+        cli("swarm", "board", "add", board, "follow-up", "Follow up", "--description", "Check the remaining issue.", *options)
+        offered = cli("swarm", "board", "assign", board, "follow-up", "1", "--worker", owner["worker_id"], *options)
+        assert offered["offer"] == {"worker_id": owner["worker_id"]} and not offered["ready"]
         with Peer([entry, *run_args, "--resume-turn", turn["id"]], env, workspace, 90, tmp_path / "recovery.log") as peer:
             peer.terminal(b"swarm_pending")
             peer.send(f"/swarm recover {owner['batch']} --generation 1 --member {owner['member']}\r".encode())
@@ -232,21 +243,26 @@ def test_shared_task_claim_survives_parent_process_loss(tmp_path, monkeypatch):
             assert peer.process.wait(timeout=15) == 0
 
         final = cli("swarm", "board", "show", board, *options)
-        report, dependent = final["tasks"]
+        report, dependent, accepted_offer = final["tasks"]
         assert report["revision"] == 5 and report["state"] == "completed"
         assert report["submission"]["report"] == "Reviewed both paths." and dependent["ready"]
         assert report["decision"] == {"action": "accept", "reason": "Need no additional changes."}
-        assert len(adopted) == 1 and not script.failures
+        assert not script.failures, script.failures
+        assert len(adopted) == 1
         assert report["owner"]["worker_id"] == owner["worker_id"] and report["owner"]["generation"] == 2
+        assert accepted_offer["state"] == "claimed" and accepted_offer["owner"]["worker_id"] == owner["worker_id"]
         result = cli("swarm", "board", "update", board, "research", "3", "accept", "--reason", "Checked.", *options, ok=False)
         assert "revision 5" in result
         timeline = cli("swarm", "timeline", owner["batch"])
         assert timeline["batch_id"] == owner["batch"]
-        history = cli("swarm", "board", "history", board, "--after", "3", "--limit", "4", *options)
-        assert history["next_after"] == final["at"] == 7
-        assert [event["task"]["state"] for event in history["events"]] == ["claimed", "claimed", "submitted", "completed"]
-        assert [event["task"]["last_worker_action"]["action"] for event in history["events"][:3]] == ["claim", "adopt", "submit"]
-        assert history["events"][0]["task"]["owner"] == owner
+        history = cli("swarm", "board", "history", board, "--after", "3", *options)
+        assert history["next_after"] == final["at"] == 10
+        research = [event["task"] for event in history["events"] if event["task"]["id"] == "research"]
+        assert [event["state"] for event in research] == ["claimed", "claimed", "submitted", "completed"]
+        assert [event["last_worker_action"]["action"] for event in research[:3]] == ["claim", "adopt", "submit"]
+        assert research[0]["owner"] == owner
+        follow_up = [event["task"] for event in history["events"] if event["task"]["id"] == "follow-up"]
+        assert [task["revision"] for task in follow_up] == [1, 2, 3] and follow_up[1]["offer"] == offered["offer"]
         cli("swarm", "board", "revoke", board, *options)
-        frozen = cli("swarm", "board", "history", board, "--after", "7", *options)
+        frozen = cli("swarm", "board", "history", board, "--after", str(final["at"]), *options)
         assert frozen["revoked"] and [event["kind"] for event in frozen["events"]] == ["board.revoked"]

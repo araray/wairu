@@ -60,6 +60,24 @@ async def test_board_refresh_replaces_edges_and_preserves_selection_during_appro
         assert graph.model.node(selected).dependencies == ()
         assert graph.selected_node.task_id == selected
         assert graph.model.dependency_edges == 1
+
+        batch = "a" * 32
+        journal.append(stream=batch, workspace=workspace, parent=parent, category="swarm",
+                       expected_tail=0, command="open", kind="batch.opened",
+                       body={"items": ["worker"], "task_board": {"id": board, "version": 1}})
+        view._review(view._selected_task())
+        await wait_for(lambda: "/offer WORKER_ID" in backend.plain_text())
+        view.reason.set_text(f"/offer {batch}/1")
+        assert view.reason.submit()
+        await wait_for(lambda: "r3 offered" in backend.plain_text())
+        assert f"Offered to · {batch}/1" in graph.model.node(selected).detail
+        view._review(view._selected_task())
+        await wait_for(lambda: "/withdraw" in backend.plain_text())
+        view.reason.set_text("/withdraw")
+        assert view.reason.submit()
+        await wait_for(lambda: "r4 ready" in backend.plain_text())
+        assert graph.selected_node.task_id == selected
+
         host._close_swarm_board()
         await wait_for(lambda: host.swarm_board is None)
         await submit("/deny 1")
