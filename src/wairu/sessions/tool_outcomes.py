@@ -6,7 +6,9 @@ from wairu.sessions.journal import contract_digest
 
 REPEATED_TOOL_FAILURE_POLICY = 1
 EXIT_TOOL_STALLED = 6
+EXIT_TOOL_REJECTED = 7
 TOOL_STALLED = "repeated_tool_failure"
+TOOL_REJECTED = "invalid_tool_proposal"
 TOOL_STALL_MESSAGE = "Tool loop stopped after two identical failed rounds."
 TOOL_STALL_SYNTHESIS = (
     "The last two tool rounds failed in the same way. Explain the blocker and any verified progress. "

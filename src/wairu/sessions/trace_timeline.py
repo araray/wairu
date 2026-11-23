@@ -168,6 +168,10 @@ def project_coding_timeline(rows, needed=()):
                         identifiers[wire].append((ordinal, _tool_label(call.get("name"))))
                 proposals[step] = (tail, identifiers)
                 entry["proposed_tools"] = len(calls)
+            rejected = body.get("tool_rejection")
+            if (isinstance(rejected, dict) and rejected.get("reason") in ("malformed", "rejected")
+                    and type(rejected.get("repair")) is bool):
+                entry["tool_rejection"] = {"reason": rejected["reason"], "repair": rejected["repair"]}
         elif kind in ("approval.requested", "approval.decided", "effect.started", "tool.result"):
             _project_tool(entry, body, proposals, effect_starts, decisions)
         elif kind in ("question.resolved", "question.form.resolved", "question.background.resolved"):
@@ -447,6 +451,8 @@ def format_timeline_capture(capture):
 
 def format_timeline_entry(entry):
     label = _LABELS[entry["kind"]]
+    if rejected := entry.get("tool_rejection"):
+        label = "Tool proposal rejected · correction scheduled" if rejected["repair"] else "Tool proposal rejected · turn stopped"
     if entry["kind"] == "attempt.context_rejected" and entry.get("request_not_sent") is True:
         label = "Native image limit before send"
     title = f"Journal #{entry['sequence']} · {label}"

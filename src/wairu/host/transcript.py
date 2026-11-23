@@ -9,7 +9,7 @@ from wairu.sessions.conversation_index import (
     conversation_positions,
     conversation_tail,
 )
-from wairu.sessions.tool_outcomes import TOOL_STALLED, shell_detached, tool_outcome_ok
+from wairu.sessions.tool_outcomes import TOOL_REJECTED, TOOL_STALLED, shell_detached, tool_outcome_ok
 from wairu.sessions.turn_steering import delivered_steering
 
 TEXT_RANGE_LIMIT = 64 * 1024
@@ -53,8 +53,8 @@ def _record(row):
         )
         if row["background_reply"]:
             record["background_reply"] = True
-        if row["tool_stop"] == TOOL_STALLED:
-            record["tool_stop"] = TOOL_STALLED
+        if row["tool_stop"] in (TOOL_REJECTED, TOOL_STALLED):
+            record["tool_stop"] = row["tool_stop"]
     elif kind in ("approval.requested", "approval.decided") and row["request_id"]:
         record["request_id"] = row["request_id"]
         if kind == "approval.requested":

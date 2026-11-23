@@ -4307,6 +4307,11 @@ arguments and failures stop further tool calls for that turn. JSONL shows a
 The result has `tool_stop: repeated_tool_failure` and the process exits with
 code 6. Reopening a closed turn returns the same outcome.
 
+With a compatible llmcore, Lite rejects a malformed native tool group and
+can ask for one corrected proposal within the turn's remaining tool rounds.
+Recorded JSONL shows `tools.rejected` and whether a correction is scheduled.
+An unrepaired proposal reports `invalid_tool_proposal` and exits with code 7.
+
 ### Require a JSON Schema for the answer
 
 ```sh
@@ -4868,6 +4873,7 @@ approved" tool result and still produces a final answer.
 | 1 | Fatal error (bad flags, empty prompt, turn failure) |
 | 3 | Provider / llmcore unavailable |
 | 6 | Coding loop stopped after two identical failed tool rounds |
+| 7 | Coding loop stopped on an invalid native tool proposal |
 | 130 | Interrupted (Ctrl-C) |
 
 ```bash

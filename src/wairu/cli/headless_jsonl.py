@@ -11,7 +11,7 @@ from contextlib import contextmanager, redirect_stdout, suppress
 from wairu.sessions.coding_program_contract import EXIT_PROGRAM_APPROVAL_REQUIRED
 from wairu.sessions.live_response import VisibleResponse
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE
-from wairu.sessions.tool_outcomes import EXIT_TOOL_STALLED, detached_shell_summary, tool_outcome_ok
+from wairu.sessions.tool_outcomes import EXIT_TOOL_REJECTED, EXIT_TOOL_STALLED, detached_shell_summary, tool_outcome_ok
 
 logger = logging.getLogger(__name__)
 
@@ -76,12 +76,13 @@ class HeadlessJsonl:
         statuses = {
             0: "ok", 3: "provider_unavailable", EXIT_INVALID_RESPONSE: "invalid_response",
             EXIT_TOOL_STALLED: "stalled",
+            EXIT_TOOL_REJECTED: "invalid_tool_proposal",
             EXIT_PROGRAM_APPROVAL_REQUIRED: "approval_required", 130: "interrupted",
         }
         fields = {"status": statuses.get(exit_code, "error"), "exit_code": exit_code}
         if exit_code == 1 and self.state is not None:
             fields.update(status="unsettled", state=self.state)
-        if exit_code in (0, EXIT_INVALID_RESPONSE, EXIT_TOOL_STALLED) and self.payload is not None:
+        if exit_code in (0, EXIT_INVALID_RESPONSE, EXIT_TOOL_STALLED, EXIT_TOOL_REJECTED) and self.payload is not None:
             fields.update(result=self.payload, replayed=self.replayed)
         if exit_code == EXIT_PROGRAM_APPROVAL_REQUIRED:
             fields["approval"] = self.program_approval
@@ -132,6 +133,8 @@ class HeadlessJsonl:
         elif kind in {"attempt.settled", "attempt.reconciled"}:
             step = body["step"]
             self.emit("model.settled", step=step, recovered=kind == "attempt.reconciled", **origin)
+            if rejected := body.get("tool_rejection"):
+                self.emit("tools.rejected", step=step, **rejected, **origin)
             for call in body["calls"]:
                 self._legacy_steps[call["id"]] = step
                 self.emit("tool.proposed", step=step, call_id=call["id"], name=call["name"], **origin)

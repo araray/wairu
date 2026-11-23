@@ -75,8 +75,10 @@ from wairu.sessions.tool_dispatch import (
     tool_role_mode_from_config,
 )
 from wairu.sessions.tool_outcomes import (
+    EXIT_TOOL_REJECTED,
     EXIT_TOOL_STALLED,
     REPEATED_TOOL_FAILURE_POLICY,
+    TOOL_REJECTED,
     detached_shell_summary,
 )
 from wairu.sessions.trace import TraceRecorder
@@ -673,7 +675,7 @@ async def _run_headless(
                 await receipts.add("turn.closed", "", **payload)
             return _emit_headless(payload, output_format, stream)
         print(answer["response"])
-        return EXIT_TOOL_STALLED if turn.tool_stop else EXIT_OK
+        return _tool_stop_code(turn.tool_stop)
     finally:
         if mcp_sources:
             await asyncio.gather(*(source.close() for source in mcp_sources), return_exceptions=True)
@@ -702,7 +704,13 @@ def _emit_headless(payload: dict[str, Any], output_format: str, stream: Headless
         print(payload["response"])
     if invalid:
         return EXIT_INVALID_RESPONSE
-    return EXIT_TOOL_STALLED if payload.get("tool_stop") else EXIT_OK
+    return _tool_stop_code(payload.get("tool_stop"))
+
+
+def _tool_stop_code(stop: str | None) -> int:
+    if stop == TOOL_REJECTED:
+        return EXIT_TOOL_REJECTED
+    return EXIT_TOOL_STALLED if stop else EXIT_OK
 
 
 def _resolve_persona_tool_allow(early_config: Optional[dict[str, Any]]) -> Optional[list[str]]:

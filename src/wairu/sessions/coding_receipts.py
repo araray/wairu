@@ -56,7 +56,9 @@ from wairu.sessions.session_tasks import TASK_TURN_VERSION, valid_task_policy
 from wairu.sessions.swarm_parent import swarm_effect, validate_swarm_scope
 from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, read_artifact
-from wairu.sessions.tool_outcomes import REPEATED_TOOL_FAILURE_POLICY, TOOL_STALLED, TOOL_STALL_MESSAGE, failed_tool_round
+from wairu.sessions.tool_outcomes import (
+    REPEATED_TOOL_FAILURE_POLICY, TOOL_REJECTED, TOOL_STALLED, TOOL_STALL_MESSAGE, failed_tool_round,
+)
 
 CODING_RECEIPT_VERSION = 2
 EDITOR_HANDOFF_VERSION = 1
@@ -865,6 +867,15 @@ class CodingReceipts(JournalWriter):
                 not self.is_response_repair(body["step"]) or body["unexpected_response_tool_call"] is not True
             ):
                 raise ValueError("Unexpected structured response repair marker")
+            if "tool_rejection" in body:
+                rejected = body["tool_rejection"]
+                prior = any(step.get("tool_rejection", {}).get("repair") for step in self.steps.values())
+                if (not isinstance(rejected, dict) or set(rejected) != {"reason", "repair"}
+                        or rejected["reason"] not in ("malformed", "rejected") or type(rejected["repair"]) is not bool
+                        or (prior and rejected["repair"]) or body["calls"] or not _valid_digest(body.get("history"))
+                        or body.get("tool_round_rejected") is not True
+                        or body["step"] != self.inflight):
+                    raise ValueError("Invalid rejected tool proposal receipt")
             if "swarm_service" in body:
                 service = body["swarm_service"]
                 if (not self.opened.get("swarm_scope", {}).get("allow_fork") or not isinstance(service, dict)
@@ -1233,7 +1244,9 @@ class CodingReceipts(JournalWriter):
             self._check_question_boundary(body)
             if self.response_schema:
                 self._check_structured_result(body)
-            if body.get("tool_stop") != (TOOL_STALLED if self.tool_stall else None):
+            last = self.steps.get(max(self.steps, default=-1), {}).get("tool_rejection")
+            expected_stop = TOOL_STALLED if self.tool_stall else TOOL_REJECTED if last else None
+            if body.get("tool_stop") != expected_stop or (last and last["repair"]):
                 raise ValueError("The closed result differs from the tool failure receipt")
             if self.tool_stall and not self.response_schema and body.get("response") != TOOL_STALL_MESSAGE:
                 raise ValueError("The closed response differs from the tool failure outcome")
@@ -1282,6 +1295,8 @@ class CodingReceipts(JournalWriter):
             raise ValueError("The structured output has an unfinished tool call")
         if metadata.get("reason") == "moderation_blocked":
             check = AnswerCheck("moderation_blocked")
+        elif previous.get("tool_rejection"):
+            check = AnswerCheck("tool_proposal_rejected")
         elif previous.get("unexpected_response_tool_call"):
             check = AnswerCheck("unexpected_tool_call")
         elif previous and not previous["calls"]:
@@ -1782,7 +1797,8 @@ class CodingReceipts(JournalWriter):
         if self.inflight == 0:
             return bool(self.initial_input and not self.steps)
         if previous and not previous["calls"]:
-            return bool(self.is_response_repair(self.inflight) and previous.get("history")) or bool(
+            return bool((self.is_response_repair(self.inflight) or previous.get("tool_rejection", {}).get("repair"))
+                        and previous.get("history")) or bool(
                 self.attached_steering and self.steering_steps.get(self.inflight)
                 and previous.get("history") and not previous.get("tool_round_rejected")
             )

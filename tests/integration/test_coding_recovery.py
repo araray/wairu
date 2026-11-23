@@ -190,6 +190,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     file_case = file_config.read_text() if file_config.exists() else ""
     repeat = workspace / "repeat-failure"
     repeat_case = repeat.read_text() if repeat.exists() else None
+    reject = workspace / "proposal-repair"
+    reject_case = reject.read_text() if reject.exists() else None
     editor_handoff = workspace / "acp-edit-handoff"
     handoff_tool = (editor_handoff.read_text().strip() or "patch_file") if editor_handoff.exists() else None
     dispatcher = None
@@ -275,6 +277,22 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     }]
                 return {"message": reply}
         feedback = [m for m in context if m.role == "tool"]
+        if reject_case is not None:
+            if feedback:
+                assert [row.tool_call_id for row in feedback] == ["fixed"]
+                return {"message": {"role": "assistant", "content": "Read the corrected target."}}
+            repair = context[-1].content.startswith("Your last native tool proposal was rejected")
+            assert any(tool.name == "read_file_lines" for tool in tools)
+            assert all(not row.tool_calls for row in context)
+            if repair and reject_case != "again":
+                calls = [("fixed", "read_file_lines", '{"path":"answer.py"}')]
+            else:
+                argument = '{"path":42}' if reject_case == "schema" else "{malformed"
+                calls = [("must-not-edit", "patch_file", '{"path":"answer.py","old_string":"1","new_string":"2"}'),
+                         ("broken", "read_file_lines", argument)]
+            return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                "id": key, "type": "function", "function": {"name": name, "arguments": args},
+            } for key, name, args in calls]}}
         if repeat_case is not None:
             changed = repeat_case == "recover"
             paths = ("missing.py", "different.py", "answer.py") if changed else ("missing.py", "missing.py")
@@ -483,7 +501,7 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
         allowed += ",glob,grep"
     if (workspace / "patch-group.json").exists():
         allowed += ",patch_files"
-    if (workspace / "repeat-failure").exists():
+    if (workspace / "repeat-failure").exists() or (workspace / "proposal-repair").exists():
         allowed += ",read_file_lines"
     response = CliRunner().invoke(
         app,
@@ -601,6 +619,30 @@ main()
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
 
 
+@pytest.mark.parametrize("case", ["malformed", "schema", "again"])
+def test_invalid_native_group_recovers_after_saved_reply_and_repairs_once(workspace, case):
+    from llmcore.api import LLMCore
+
+    if not getattr(LLMCore, "supports_tool_proposal_validation", False):
+        pytest.skip("requires saved native tool proposal validation")
+    (workspace / "proposal-repair").write_text(case)
+    turn = interrupted(workspace, "response-saved/0")
+    assert not turn.steps and not (workspace / "handlers").exists()
+    code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    assert (workspace / "answer.py").read_text() == "value = 1\n"
+    turn.load()
+    assert turn.steps[0]["tool_rejection"] == {"reason": "rejected" if case == "schema" else "malformed", "repair": True}
+    assert not turn.steps[0]["calls"]
+    if case == "again":
+        assert code == 7 and result["tool_stop"] == "invalid_tool_proposal", (result, stderr)
+        assert not (workspace / "handlers").exists()
+        assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
+    else:
+        assert code == 0 and result["response"] == "Read the corrected target.", (result, stderr)
+        assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
+        assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+
+
 def test_changed_failed_arguments_allow_a_repair_in_the_same_turn(workspace):
     (workspace / "repeat-failure").write_text("recover")
     code, result, stderr = run_host(workspace, ["--record-turn", "-p", PROMPT])
@@ -608,6 +650,19 @@ def test_changed_failed_arguments_allow_a_repair_in_the_same_turn(workspace):
     assert result["response"] == "Found the file." and "tool_stop" not in result
     assert [call["ok"] for call in result["tool_calls"]] == [False, False, True]
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
+
+
+def test_unrecorded_lite_also_repairs_a_rejected_group(workspace):
+    from llmcore.api import LLMCore
+
+    if not getattr(LLMCore, "supports_tool_proposal_validation", False):
+        pytest.skip("requires native tool proposal validation")
+    (workspace / "proposal-repair").write_text("malformed")
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write('\n[wairu.protocol]\ntool_loop="coding"\n')
+    code, result, stderr = run_host(workspace, ["-p", PROMPT])
+    assert code == 0 and result["response"] == "Read the corrected target.", (result, stderr)
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
 
 
 def test_jsonl_resumes_an_edit_started_in_legacy_output_mode(workspace):

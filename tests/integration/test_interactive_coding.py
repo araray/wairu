@@ -938,10 +938,14 @@ def test_streamed_tool_proposals_need_a_complete_valid_group(workspace, case):
         pytest.skip("requires llmcore native tool streaming")
     _configure_tool_streams(workspace)
     command = ["run", "--engine", "lite", "--record-turns", "--session", "owner"]
+    expected_requests = 1
     if case == "schema":
         (workspace / "invalid-stream-schema").touch()
         assert "Tool round rejected" in _complete(workspace, command, initial=True)
         assert _turn(workspace).closed
+        if getattr(LLMCore, "supports_tool_proposal_validation", False):
+            expected_requests = 2
+            assert _turn(workspace).closed["tool_stop"] == "invalid_tool_proposal"
     else:
         process, marker, output = _start(workspace, command, crash="tool-stream-fragment", initial=True)
         try:
@@ -967,7 +971,7 @@ def test_streamed_tool_proposals_need_a_complete_valid_group(workspace, case):
         assert "provider_outcome_unknown" in _complete(workspace, ["run", "--resume-turn", turn.id])
     assert not _turn(workspace).requests
     assert not (workspace / "handlers").exists()
-    assert (workspace / "requests").read_text().splitlines() == ["request"]
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * expected_requests
 
 
 @pytest.mark.parametrize(("cut", "expected"), [

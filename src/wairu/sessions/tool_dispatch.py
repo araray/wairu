@@ -46,6 +46,7 @@ import uuid
 from collections.abc import Iterable
 from contextlib import aclosing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 from itertools import groupby
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
@@ -143,6 +144,7 @@ from wairu.sessions.tool_artifacts import (
 )
 from wairu.sessions.tool_outcomes import (
     REPEATED_TOOL_FAILURE_POLICY,
+    TOOL_REJECTED,
     TOOL_STALLED,
     TOOL_STALL_MESSAGE,
     TOOL_STALL_SYNTHESIS,
@@ -764,6 +766,24 @@ def _unique_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return fields
 
 
+def _valid_retained_proposal(calls, *, catalog, exclusive):
+    try:
+        group = extract_tool_calls({"message": {"tool_calls": calls}}, strict=True)
+        if len(group) > 1 and any(call["name"] in exclusive for call in group):
+            return False
+        _validate_coding_group(group, catalog)
+    except ValueError:
+        return False
+    return bool(group)
+
+
+_TOOL_PROPOSAL_REJECTION = "llmcore_tool_proposal_rejection"
+_TOOL_REPAIR_PROMPT = (
+    "Your last native tool proposal was rejected before any call was executed. "
+    "Use only the available tools, with distinct call IDs and arguments matching each schema, or explain the blocker."
+)
+
+
 def extract_tool_calls(
     raw_response: dict[str, Any] | None, *, strict: bool = False
 ) -> list[dict[str, Any]]:
@@ -1350,6 +1370,7 @@ class ToolDispatcher:
         self._skilldocs = skilldocs
         self._observe_result_ids: tuple[str, ...] = ()
         self._suppress_model_text = False
+        self._tool_proposal_validator = None
         self._observed_results: tuple = ()
         self.last_service: dict | None = None
         self._assistant_message_id: str | None = None
@@ -2163,6 +2184,10 @@ class ToolDispatcher:
         verify_owner = (not receipts or receipts.step_scoped) and self._retains_tool_requests()
         exclusive = {td.name for td, _ in tool_entries if getattr(td, "exclusive", False) is True}
         runtime_digest = ""
+        repair_tools = (
+            self.coding_loop and self._context_window is None and self._retains_tool_requests()
+            and getattr(self._llmcore, "supports_tool_proposal_validation", False) is True
+        )
         start = 0
         if receipts:
             if receipts.compact_feedback and not self._supports_required_feedback():
@@ -2196,6 +2221,8 @@ class ToolDispatcher:
                 runtime["response_repair_request"] = response_repair_instruction
             if policy := receipts.opened.get("repeated_tool_failure"):
                 runtime["repeated_tool_failure"] = policy
+            if repair_tools:
+                runtime["tool_proposal_repair"] = 1
             legacy_digest = contract_digest(runtime)
             if self._retains_tool_requests():
                 runtime["retain_tool_requests"] = True
@@ -2212,6 +2239,16 @@ class ToolDispatcher:
                 receipts.steps[max(receipts.steps)]["runtime"] if receipts.steps else
                 previous_completion.get("runtime")
             )
+            if expected_runtime and repair_tools:
+                prior_contract = {key: value for key, value in runtime.items() if key != "tool_proposal_repair"}
+                prior_digest = contract_digest(prior_contract)
+                prior_legacy_digest = prior_digest if receipts.budget_id else contract_digest({
+                    key: value for key, value in prior_contract.items() if key != "retain_tool_requests"
+                })
+                if expected_runtime in (prior_digest, prior_legacy_digest):
+                    repair_tools = False
+                    runtime = prior_contract
+                    runtime_digest, legacy_digest = prior_digest, prior_legacy_digest
             if expected_runtime and expected_runtime not in (runtime_digest, legacy_digest):
                 for prior, prior_prompt in _historical_coding_catalogs(advertised, system_prompt, job_wait):
                     prior_contract = {**runtime, "system": prior_prompt, "tools": _runtime_tool_contract(prior)}
@@ -2243,7 +2280,7 @@ class ToolDispatcher:
             if receipts.steps:
                 start = max(receipts.steps)
                 cached = receipts.steps[start]
-                if (cached["calls"] or worker_turn or receipts.attached_steering) and not recovered:
+                if (cached["calls"] or cached.get("tool_rejection") or worker_turn or receipts.attached_steering) and not recovered:
                     if await self._history_digest() != cached["history"]:
                         raise UnsettledTurn("history_changed", "The saved llmcore history changed")
                 if worker_turn:
@@ -2308,6 +2345,10 @@ class ToolDispatcher:
         tool_stall = receipts.tool_stall if receipts else None
         previous_failure = receipts.failed_tool_round(start - 1) if stop_on_repeat and receipts and start else None
         structured_output = None
+        tool_rejection = None
+        repaired_tool_proposal = bool(receipts and any(
+            step.get("tool_rejection", {}).get("repair") for number, step in receipts.steps.items() if number < start
+        ))
         round_limit = max(0, max_tool_rounds) + 1 + (MAX_STEERS_PER_TURN if attached_steering else 0)
         if response_schema:
             round_limit += 1
@@ -2370,6 +2411,11 @@ class ToolDispatcher:
                 admissions = guard.admissions if guard else None
                 self._observe_result_ids = tuple(pending_reads)
                 self._suppress_model_text = tool_stall is not None
+                if repair_tools and llmcore_tools:
+                    self._tool_proposal_validator = partial(
+                        _valid_retained_proposal, catalog={tool.name: tool.parameters for tool in llmcore_tools},
+                        exclusive=exclusive,
+                    )
                 try:
                     chat_options = {
                         "tools": llmcore_tools, "provider": provider, "model": model, **request_options,
@@ -2400,6 +2446,7 @@ class ToolDispatcher:
                 finally:
                     self._observe_result_ids = ()
                     self._suppress_model_text = False
+                    self._tool_proposal_validator = None
                 if pending_reads and not worker_turn:
                     await asyncio.to_thread(
                         confirm_reads, worker_inbox, pending_reads, self._observed_results,
@@ -2416,6 +2463,20 @@ class ToolDispatcher:
             request_id = None
             rejected_round = bool(cached and cached.get("tool_round_rejected"))
             reply = saved or (self._stream_completion if not cached else None)
+            tool_rejection = cached.get("tool_rejection") if cached else None
+            if repair_tools and not cached and _round < max_tool_rounds and llmcore_tools:
+                rejection = reply.assistant.metadata.get(_TOOL_PROPOSAL_REJECTION) if reply else None
+                if not rejection and receipts is None and self._assistant_message_id:
+                    persistent = await self._llmcore.get_session(self._session_id)
+                    newest = persistent.messages[-1] if persistent and persistent.messages else None
+                    if newest and newest.id == self._assistant_message_id:
+                        rejection = newest.metadata.get(_TOOL_PROPOSAL_REJECTION)
+                if rejection in ("malformed", "rejected"):
+                    if self._recorder:
+                        self._recorder.round_rejected()
+                    tool_rejection = {"reason": rejection, "repair": not repaired_tool_proposal and _round + 1 < max_tool_rounds}
+                    response_text = "Tool round rejected before execution."
+                    rejected_round = True
             unexpected_response_call = False
             if _round == repair_step:
                 if cached:
@@ -2429,6 +2490,7 @@ class ToolDispatcher:
                         unexpected_response_call = True
             if (
                 _round < max_tool_rounds
+                and not tool_rejection
                 and _round != repair_step
                 and (cached is not None or not self._last_response_streamed or reply is not None)
                 and (not self.coding_loop or llmcore_tools)
@@ -2526,8 +2588,9 @@ class ToolDispatcher:
                             recovered=saved is not None,
                         )} if worker_turn else {}),
                         runtime=runtime_digest,
-                        history=history if tool_calls or worker_turn or attached_steering or response_schema else None,
-                        **({"tool_round_rejected": True} if attached_steering and rejected_round else {}),
+                        history=history if tool_calls or tool_rejection or worker_turn or attached_steering or response_schema else None,
+                        **({"tool_round_rejected": True} if rejected_round and (attached_steering or tool_rejection) else {}),
+                        **({"tool_rejection": tool_rejection} if tool_rejection else {}),
                         **({"unexpected_response_tool_call": True} if unexpected_response_call else {}),
                         **binding,
                     )
@@ -2545,6 +2608,16 @@ class ToolDispatcher:
                     if tool_calls and getattr(saved, "stream_finish_reason", None) and response_text:
                         await self._emit_token(response_text)
             if not tool_calls:
+                if tool_rejection:
+                    if tool_rejection["repair"]:
+                        repaired_tool_proposal = True
+                        request_text, request_options = _TOOL_REPAIR_PROMPT, {}
+                        continue
+                    if response_schema:
+                        structured_output = response_schema.result(AnswerCheck("tool_proposal_rejected"), repair_step is not None)
+                    if attached_steering and await asyncio.to_thread(queued_steering, receipts):
+                        raise UnsettledTurn("steering_boundary", "The preceding native tool group was rejected")
+                    break
                 if response_schema:
                     if repair_step == _round + 1:
                         continue
@@ -2684,7 +2757,7 @@ class ToolDispatcher:
             tools_executed=tools_executed,
             pending_approvals=pending_approvals,
             structured_output=structured_output,
-            tool_stop=TOOL_STALLED if tool_stall else None,
+            tool_stop=TOOL_STALLED if tool_stall else TOOL_REJECTED if tool_rejection else None,
         )
 
     async def _prepare_file_guidance(self, receipts: CodingReceipts, step: int, tool_entries: list) -> str | None:
@@ -2809,6 +2882,8 @@ class ToolDispatcher:
             owner_retry = receipts.pending_provider_retry
             initial = await self._initial_provider_input(receipts) if step == 0 else None
             completion = await self._bind_saved_completion(receipts, step, initial, prepared_options, runtime_digest)
+            if completion is None:
+                self._tool_proposal_validator = None
             worker_turn = receipts if isinstance(receipts, RecordedWorkerTurn) else None
             if (receipts.budget_id or worker_turn) and completion is None:
                 raise UnsettledTurn("contract_changed", "Recorded workers and budgeted coding require a saved input pin")
@@ -2878,10 +2953,11 @@ class ToolDispatcher:
                             **({"recorded_tool_stream": True} if completion and completion.get("tool_stream") else {}),
                             **({"single_attempt": True} if owner_retry or streaming else {}),
                         )
-                    if worker_turn and not worker_turn.worker.guarded:
+                    if (worker_turn and not worker_turn.worker.guarded or
+                            self._tool_proposal_validator is not None and not streaming):
                         saved = await self._lookup_saved_completion(receipts)
                         if not saved or saved[1].assistant.content != answer:
-                            raise UnsettledTurn("provider_outcome_unknown", "The worker's buffered reply lacks a matching receipt")
+                            raise UnsettledTurn("provider_outcome_unknown", "The buffered reply lacks a matching receipt")
                         self._stream_completion = saved[1]
                     return answer
             except RequiredContextOverflow as exc:
@@ -4916,6 +4992,8 @@ class ToolDispatcher:
             kwargs["completion_key"] = completion_key
         if (tools or extra_messages) and self._retains_tool_requests():
             kwargs["retain_tool_requests"] = True
+            if tools and self._tool_proposal_validator is not None:
+                kwargs["validate_tool_proposal"] = self._tool_proposal_validator
 
         stream_options = {"recorded_tool_stream": True} if recorded_tool_stream else {}
         if self._recorder is not None:
