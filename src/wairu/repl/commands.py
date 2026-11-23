@@ -17,6 +17,7 @@ import asyncio
 import inspect
 import json
 import logging
+import re
 import shlex
 import sqlite3
 from dataclasses import dataclass, field, replace
@@ -34,6 +35,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 console = Console()
+_UNDO_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def _escape_undo_output(text: str) -> str:
+    return _UNDO_CONTROL.sub(lambda match: repr(match[0])[1:-1], text)
 
 
 # ---------------------------------------------------------------------------
@@ -1353,7 +1359,7 @@ class REPLCommandHandler:
         "undo",
         help=(
             "Revert the most recent file mutation\n"
-            "Restores the pre-image snapshot from .wairu/undo (or deletes a created file)."
+            "Restores a reviewed patch or the most recent single-file snapshot."
         ),
     )
     async def _cmd_undo(self, args: str) -> bool:
@@ -1362,11 +1368,12 @@ class REPLCommandHandler:
         if undo is None:
             console.print("[yellow]Undo not available — tool calling is not initialized[/yellow]")
             return True
-        result = await asyncio.to_thread(undo.undo_last)
-        if result.ok:
-            console.print(f"[green]✓ {result.message}[/green]")
-        else:
-            console.print(f"[yellow]{result.message}[/yellow]")
+        dispatcher = getattr(self.session, "_tool_dispatcher", None)
+        result = await dispatcher.undo_last() if dispatcher else await asyncio.to_thread(undo.undo_last)
+        message = ("✓ " if result.ok else "") + result.message
+        console.print(Text(_escape_undo_output(message), style="green" if result.ok else "yellow"))
+        if result.diff:
+            console.print(Text(_escape_undo_output(result.diff)))
         return True
 
     @command("cost", help="Show token usage and estimated cost")

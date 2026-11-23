@@ -1676,6 +1676,8 @@ In a recorded Lite session, ask Wairu to read the target files and propose one `
 
 Wairu verifies every file before installation, then installs each file atomically. If installation stops between files, the result labels each current file `before`, `after`, or `diverged`. These labels also appear after resuming an interrupted turn. Review the observed state when planning the next edits.
 
+Use `/undo` in the terminal from the same workspace to reverse its latest recorded patch. Wairu checks each file against the saved bytes and permissions, restores original files and removes files created by the patch. If any file conflicts, Wairu preserves the group and shows the saved reverse diff. Use a fresh reviewed patch to merge with newer changes. If an undo stops between files, run `/undo` again to finish any remaining exact matches.
+
 ### Navigate code with a language server
 
 Add a profile to your Wairu config for a local language server you already use.

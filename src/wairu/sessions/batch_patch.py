@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import sqlite3
 from pathlib import Path
 from threading import Event
 
@@ -13,11 +14,12 @@ from wairu.plugins.patch_files import (
     MAX_DIFF_BYTES,
     MAX_FILES,
     PATCH_FILES,
-    apply_prepared_files,
     inspect_patch_files,
     prepare_files,
 )
+from wairu.sessions.journal import CoordinatorBusy
 from wairu.sessions.mutation_preview import MutationPreview, unified_diff_text
+from wairu.sessions.patch_undo import PatchUndo
 
 PATCH_OBSERVED = "patch_images_observed"
 
@@ -79,15 +81,22 @@ class BatchPatch:
         return plan, MutationPreview(path=f"{len(plan)} workspace files", diff=diff,
                                      files=[edit.receipt() for edit in plan])
 
-    async def commit(self, plan, token):
+    async def commit(self, plan, token, journal):
         stop = Event()
         try:
-            return await asyncio.to_thread(apply_prepared_files, plan, token, self.resolve, stop)
+            return await asyncio.to_thread(self._commit, plan, token, journal, stop)
         finally:
             stop.set()
 
-    def recover(self, proof):
-        files = inspect_patch_files(proof["files"], proof["token"], self.resolve)
+    def _commit(self, plan, token, journal, stop):
+        try:
+            return PatchUndo(journal, self.workspace).apply(plan, token, self.resolve, stop)
+        except (CoordinatorBusy, OSError, sqlite3.Error) as exc:
+            files = inspect_patch_files([edit.receipt() for edit in plan], token, self.resolve)
+            return {"status": "stopped", "files": files, "error": str(exc)}
+
+    def recover(self, proof, journal):
+        files = PatchUndo(journal, self.workspace).observe(proof, self.resolve)
         if all(row["state"] == "after" for row in files):
             return {"status": "applied", "files": files, "recovery": "observed"}
         return {"status": "stopped", "files": files, "recovery": "observed",

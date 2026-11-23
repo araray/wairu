@@ -214,12 +214,12 @@ def _propose_content(
     return "", f"no preview support for tool {tool_name!r}"
 
 
-def unified_diff_text(current: Optional[str], proposed: str, path: str) -> str:
+def unified_diff_text(current: str | None, proposed: str | None, path: str) -> str:
     """Unified diff between ``current`` and ``proposed`` file content.
 
     Args:
         current: Existing content, or ``None`` for a new file.
-        proposed: Content after the mutation.
+        proposed: Content after the mutation, or ``None`` for a deletion.
         path: File path used in the diff headers.
 
     Returns:
@@ -227,14 +227,15 @@ def unified_diff_text(current: Optional[str], proposed: str, path: str) -> str:
         ``""`` when nothing changes.
     """
     from_label = "/dev/null" if current is None else _diff_label("a", path)
+    to_label = "/dev/null" if proposed is None else _diff_label("b", path)
     old_lines = [] if current is None else current.splitlines(keepends=True)
-    new_lines = proposed.splitlines(keepends=True)
+    new_lines = [] if proposed is None else proposed.splitlines(keepends=True)
     diff_lines = list(
         difflib.unified_diff(
             old_lines,
             new_lines,
             fromfile=from_label,
-            tofile=_diff_label("b", path),
+            tofile=to_label,
         )
     )
     if not diff_lines:

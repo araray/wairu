@@ -18,9 +18,9 @@ are kept.  ``/undo`` in the REPL reverts the most recent mutation by
 restoring the pre-image (or deleting a created file) and consumes the
 snapshot.
 
-Everything here is best-effort by design: snapshot failures are logged and
-never block tool execution, and the snapshot directory should be
-gitignored (``wairu init`` notes this in the generated WAIRU.md).
+Legacy single-file snapshots are best-effort and their directory should be
+gitignored. Recorded multi-file patches persist their whole pre-image in
+the private session journal before installing any file.
 """
 
 from __future__ import annotations
@@ -29,11 +29,15 @@ import json
 import logging
 import re
 import shutil
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
 from wairu.plugins.text_edits import file_revision
+from wairu.sessions.journal import CoordinatorBusy, SessionJournal
+from wairu.sessions.mutation_preview import unified_diff_text
+from wairu.sessions.patch_undo import PatchUndo
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +65,7 @@ class UndoResult:
             ``False``).
         action: ``"restored"`` (pre-image written back) or ``"deleted"``
             (created file removed); ``""`` when nothing was reverted.
+        diff: Saved reverse diff for a stopped group undo, when available.
     """
 
     ok: bool
@@ -68,6 +73,7 @@ class UndoResult:
     tool: str = ""
     path: str = ""
     action: str = ""
+    diff: str = ""
 
 
 class UndoManager:
@@ -79,10 +85,14 @@ class UndoManager:
         keep: Number of snapshots retained; older ones are pruned.
     """
 
-    def __init__(self, workdir: Optional[Path] = None, *, keep: int = DEFAULT_KEEP) -> None:
+    def __init__(
+        self, workdir: Optional[Path] = None, *, keep: int = DEFAULT_KEEP, journal: SessionJournal | None = None,
+    ) -> None:
         base = Path(workdir) if workdir is not None else Path.cwd()
         self._root = base / ".wairu" / "undo"
         self._keep = max(1, keep)
+        self.workspace = base.resolve()
+        self._patches = PatchUndo(journal, self.workspace) if journal else None
 
     @property
     def root(self) -> Path:
@@ -193,14 +203,20 @@ class UndoManager:
     # Reverting
     # ------------------------------------------------------------------
 
-    def undo_last(self) -> UndoResult:
+    def undo_last(self, *, resolve_patch=None) -> UndoResult:
         """Revert the most recent recorded mutation and consume its snapshot.
 
         Returns:
             An :class:`UndoResult` describing what was reverted (or why
             nothing was).  Never raises.
         """
-        snapshot = self._latest_snapshot()
+        try:
+            snapshot = self._latest_snapshot()
+            if self._patches and (group := self._patches.latest()):
+                if snapshot is None or group[1] >= snapshot.stat().st_mtime_ns:
+                    return self._undo_patch(group, resolve_patch)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            return UndoResult(ok=False, message=f"Undo history is unavailable: {exc}")
         if snapshot is None:
             return UndoResult(ok=False, message="Nothing to undo — no recorded file mutations.")
 
@@ -252,6 +268,38 @@ class UndoManager:
 
         self.discard(snapshot)
         return result
+
+    def _undo_patch(self, group, resolve) -> UndoResult:
+        if resolve is None:
+            return UndoResult(ok=False, message="The current session does not allow local patch undo.")
+        try:
+            with self._patches.claim():
+                if self._patches.latest() != group:
+                    return UndoResult(ok=False, message="Undo history changed. Use /undo again to inspect the latest patch.")
+                plan, payload = self._patches.reverse(group[0], resolve)
+        except CoordinatorBusy:
+            return UndoResult(ok=False, message="A patch operation is still running in this workspace.")
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            return UndoResult(ok=False, message=f"Patch undo failed: {exc}")
+        if payload["status"] == "applied":
+            return UndoResult(ok=True, tool="patch_files", action="restored", message=f"Reverted patch across {len(plan)} files.")
+
+        diffs = []
+        for edit in plan:
+            path = str(edit.path.relative_to(self.workspace)) if edit.path.is_relative_to(self.workspace) else str(edit.path)
+            if not path.isprintable():
+                path = json.dumps(path, ensure_ascii=True)
+            original = edit.after.decode("utf-8") if edit.after is not None else None
+            diff = unified_diff_text(edit.before.decode("utf-8"), original, path)
+            diffs.append(diff or f"Remove empty file {path}\n")
+        labels = {"before": "still patched", "after": "restored or untouched", "diverged": "changed since patch"}
+        observed = [f"  {labels[row['state']]}: {row['path']}" for row in payload["files"]]
+        return UndoResult(
+            ok=False, tool="patch_files",
+            message=f"Patch undo stopped. {payload['error']}\n" + "\n".join(observed) +
+                    "\nSaved reverse diff for review:",
+            diff="\n".join(diffs),
+        )
 
     def list_snapshots(self) -> list[Path]:
         """Snapshot directories, oldest first (empty when none/no store)."""

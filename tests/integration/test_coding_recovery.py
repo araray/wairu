@@ -1082,6 +1082,8 @@ def write_patch_group(workspace, states, *, denied=False):
 
 @pytest.mark.parametrize("denied", [False, True], ids=["approved", "denied"])
 def test_native_patch_binds_all_files_to_one_approval(workspace, denied):
+    from wairu.sessions.patch_undo import PatchUndo
+
     write_patch_group(workspace, ["after", "after"], denied=denied)
     flags = ["--record-turn", "-p", PROMPT]
     code, result, _ = run_host(workspace, [*flags, "--permission-mode", "deny-all"] if denied else flags)
@@ -1093,10 +1095,14 @@ def test_native_patch_binds_all_files_to_one_approval(workspace, denied):
     assert (workspace / "answer.py").read_bytes() == (b"value = 1\n" if denied else b"value = 2\n")
     assert (workspace / "sibling.txt").read_bytes() == (b"old\r\n" if denied else b"new\r\n")
     assert bool(turn.effects) is (not denied)
+    assert bool(PatchUndo(turn.journal, workspace).latest()) is (not denied)
 
 
 @pytest.mark.parametrize("operator_edit", [False, True], ids=["untouched", "changed"])
 def test_native_patch_classifies_partial_install_after_process_death(workspace, operator_edit):
+    from wairu.plugins.workspace import resolve_workspace_path
+    from wairu.sessions.undo import UndoManager
+
     state = "diverged" if operator_edit else "before"
     write_patch_group(workspace, ["after", state])
     turn = interrupted(workspace, "patch-first-install")
@@ -1117,6 +1123,18 @@ def test_native_patch_classifies_partial_install_after_process_death(workspace, 
     detail = inspect_effect_link(turn.journal, turn.workspace, turn.id, link)
     assert detail["tool"] == "patch_files" and detail["disposition"] == "Patch file states observed"
     assert "sibling.txt" not in trace.read_text()
+
+    undo = UndoManager(workspace, journal=turn.journal)
+    result = undo.undo_last(resolve_patch=lambda path, *, write: resolve_workspace_path(path, [str(workspace)]))
+    if operator_edit:
+        assert not result.ok and "changed since patch" in result.message
+        assert "-value = 2" in result.diff and "+value = 1" in result.diff
+        assert (workspace / "answer.py").read_bytes() == b"value = 2\n"
+        assert (workspace / "sibling.txt").read_bytes() == b"newer operator content\n"
+    else:
+        assert result.ok
+        assert (workspace / "answer.py").read_bytes() == b"value = 1\n"
+        assert (workspace / "sibling.txt").read_bytes() == b"old\r\n"
 
 
 def test_pre_patch_catalog_can_recover_a_saved_single_file_edit(workspace):

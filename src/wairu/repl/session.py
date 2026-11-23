@@ -1400,7 +1400,7 @@ class REPLSession:
             try:
                 from wairu.sessions.undo import UndoManager
 
-                self._undo_manager = UndoManager()
+                self._undo_manager = UndoManager(journal=default_journal())
             except Exception as e:
                 logger.debug(f"Undo manager unavailable: {e}")
                 self._undo_manager = None

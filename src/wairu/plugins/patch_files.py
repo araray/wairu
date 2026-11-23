@@ -6,7 +6,7 @@ import os
 import re
 import stat
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Event, Lock
 
@@ -25,14 +25,19 @@ _PATCH_WRITER = Lock()
 class PreparedFile:
     path: Path
     before: bytes | None
-    after: bytes
+    after: bytes | None
     mode: int | None
+    installed_mode: int | None = None
+
+    @property
+    def post_mode(self) -> int | None:
+        return self.mode if self.installed_mode is None else self.installed_mode
 
     def receipt(self) -> dict:
         return {
             "path": str(self.path),
             "before": "absent" if self.before is None else byte_revision(self.before),
-            "after": byte_revision(self.after),
+            "after": "absent" if self.after is None else byte_revision(self.after),
             "mode": self.mode,
         }
 
@@ -90,10 +95,16 @@ class _Target:
                 else:
                     os.chmod(self.name(name), edit.mode)
             os.fsync(stream.fileno())
+            return stat.S_IMODE(os.fstat(stream.fileno()).st_mode)
 
     def install(self, staged: str, edit: PreparedFile):
+        if edit.after is None:
+            self.require_before(edit)
+            args = {"dir_fd": self.parent} if self.parent is not None else {}
+            os.unlink(self.name(self.path.name), **args)
+            return
         data, mode = self.read(staged)
-        if data != edit.after or (edit.mode is not None and mode != edit.mode):
+        if data != edit.after or (edit.post_mode is not None and mode != edit.post_mode):
             raise ValueError(f"Staged patch image changed: {edit.path}")
         self.require_before(edit)
         args = {"src_dir_fd": self.parent, "dst_dir_fd": self.parent} if self.parent is not None else {}
@@ -192,11 +203,10 @@ def _inspect_locked(manifest: list[dict], token: str, resolve) -> list[dict]:
                 target = _Target(path, parent)
                 data, mode = target.read()
                 revision = "absent" if data is None else byte_revision(data)
-                if receipt["mode"] is None or mode == receipt["mode"]:
-                    if revision == receipt["before"]:
-                        state = "before"
-                    elif revision == receipt["after"]:
-                        state = "after"
+                if revision == receipt["before"] and (data is None or receipt["mode"] is None or mode == receipt["mode"]):
+                    state = "before"
+                elif revision == receipt["after"] and (data is None or receipt["mode"] is None or mode == receipt["mode"]):
+                    state = "after"
                 staged = _stage_name(token, index)
                 candidate, _ = target.read(staged)
                 if candidate is not None and byte_revision(candidate) == receipt["after"]:
@@ -207,11 +217,15 @@ def _inspect_locked(manifest: list[dict], token: str, resolve) -> list[dict]:
     return rows
 
 
-def apply_prepared_files(plan: tuple[PreparedFile, ...], token: str, resolve, stop: Event) -> dict:
+def apply_prepared_files(
+    plan: tuple[PreparedFile, ...], token: str, resolve, stop: Event, *, on_staged=None, resume=False,
+) -> dict:
     """Stage all images, then install individually with last-moment checks."""
     manifest = [edit.receipt() for edit in plan]
     error = None
     with _PATCH_WRITER:
+        if resume:
+            _inspect_locked(manifest, token, resolve)
         try:
             with ExitStack() as stack:
                 targets = []
@@ -220,14 +234,28 @@ def apply_prepared_files(plan: tuple[PreparedFile, ...], token: str, resolve, st
                         raise InterruptedError("Patch stopped")
                     path = _path(resolve, str(edit.path))
                     target = _Target(path, stack.enter_context(open_canonical_directory(path.parent)))
-                    target.require_before(edit)
-                    target.stage(_stage_name(token, index), edit, stack)
-                    targets.append(target)
-                for target, edit in zip(targets, plan, strict=True):
-                    target.require_before(edit)
-                for index, (target, edit) in enumerate(zip(targets, plan, strict=True)):
+                    unchanged = resume and target.read() == (edit.after, edit.post_mode if edit.after is not None else None)
+                    if not unchanged:
+                        target.require_before(edit)
+                        if edit.after is not None:
+                            mode = target.stage(_stage_name(token, index), edit, stack)
+                            if edit.mode is None:
+                                edit = replace(edit, installed_mode=mode)
+                    targets.append((target, edit, unchanged))
+                for target, edit, unchanged in targets:
+                    if unchanged:
+                        desired_mode = edit.post_mode if edit.after is not None else None
+                        if target.read() != (edit.after, desired_mode):
+                            raise ValueError(f"Restored patch target changed: {edit.path}")
+                    else:
+                        target.require_before(edit)
+                if on_staged is not None:
+                    on_staged(tuple(edit for _, edit, _ in targets))
+                for index, (target, edit, unchanged) in enumerate(targets):
                     if stop.is_set():
                         raise InterruptedError("Patch stopped")
+                    if unchanged:
+                        continue
                     if _path(resolve, str(edit.path)) != edit.path:
                         raise ValueError(f"Patch path changed: {edit.path}")
                     target.install(_stage_name(token, index), edit)

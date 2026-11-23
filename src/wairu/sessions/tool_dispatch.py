@@ -87,7 +87,7 @@ from wairu.sessions.context_window import (
 from wairu.sessions.deferred_tools import FIND_TOOLS, DeferredTools
 from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR, build_post_tool_summary
 from wairu.sessions.coding_pool import CodingPool
-from wairu.sessions.journal import JournalConflict, contract_digest
+from wairu.sessions.journal import CoordinatorBusy, JournalConflict, contract_digest
 from wairu.sessions.live_response import (
     live_response_supported,
     publish_live_response,
@@ -1641,13 +1641,18 @@ class ToolDispatcher:
         return catalog if catalog.visible(model=True) else None
 
     def _patch_tool(self, entries, workspace):
+        if not self.coding_loop or not self._retains_tool_requests() or any(td.name == PATCH_FILES for td, _ in entries):
+            return None
+        if patch := self._local_patch_binding(entries, workspace):
+            return patch.definition()
+        return None
+
+    def _local_patch_binding(self, entries, workspace):
         from wairu.plugins.builtin.files import FilesPlugin
 
-        if (not self.coding_loop or not self._retains_tool_requests() or self.editor_buffer_check is not None
-                or self.editor_handoff is not None or not self._is_tool_allowed(PATCH_FILES)
+        if (self.editor_buffer_check is not None or self.editor_handoff is not None or not self._is_tool_allowed(PATCH_FILES)
                 or not self._is_tool_allowed("edit_file")
-                or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
-                or any(td.name == PATCH_FILES for td, _ in entries)):
+                or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))):
             return None
         edit, source = self._resolve_tool("edit_file", entries)
         if source is not None or not local_edit(edit):
@@ -1655,7 +1660,11 @@ class ToolDispatcher:
         files = edit.handler.__self__
         if type(files) is not FilesPlugin or getattr(files, "worker_checkout", None):
             return None
-        return BatchPatch(files, Path(workspace)).definition()
+        return BatchPatch(files, Path(workspace))
+
+    async def undo_last(self):
+        patch = self._local_patch_binding(self._aggregate_tools(local_only=True), self._undo_manager.workspace)
+        return await asyncio.to_thread(self._undo_manager.undo_last, resolve_patch=patch.resolve if patch else None)
 
     def _deferred_catalog(self, entries, max_tool_rounds):
         if not self.coding_loop or max_tool_rounds <= 1 or not self._is_tool_allowed(FIND_TOOLS):
@@ -3383,7 +3392,10 @@ class ToolDispatcher:
                 patch = bound_patch(definition)
                 if patch is None:
                     raise UnsettledTurn("outcome_unknown", "Current policy blocks patch recovery")
-                observed = await asyncio.to_thread(patch.recover, patch_proof)
+                try:
+                    observed = await asyncio.to_thread(patch.recover, patch_proof, receipts.journal)
+                except CoordinatorBusy as exc:
+                    raise UnsettledTurn("outcome_unknown", "Retry when the workspace patch operation finishes") from exc
                 result = {"tool_name": PATCH_FILES, "call_id": call_id, "success": True, "result": observed,
                           "recovery": PATCH_OBSERVED}
             else:
@@ -3863,7 +3875,7 @@ class ToolDispatcher:
                 if tool_source is None else None
             )
             if batch is not None:
-                exec_result = {"success": True, "result": await batch.commit(plan, token)}
+                exec_result = {"success": True, "result": await batch.commit(plan, token, receipts.journal)}
             elif recorded_swarm:
                 exec_result = await self._recorded_swarm_call(tool_source, receipts, call, recorded_swarm)
             elif job_id:

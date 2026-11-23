@@ -73,11 +73,21 @@ def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch):
             assert (root / "second.txt").read_text() == "old second\n"
             peer.send(b"/allow 1\r")
             peer.terminal(b"Both reviewed edits were installed.")
+            assert (root / "first.txt").read_text() == "new first\n"
+            assert (root / "second.txt").read_text() == "new second\n"
+            (root / "second.txt").write_text("operator edit\n")
+            peer.send(b"/undo\r")
+            peer.terminal(b"Saved reverse diff for review")
+            assert (root / "first.txt").read_text() == "new first\n"
+            assert (root / "second.txt").read_text() == "operator edit\n"
+            (root / "second.txt").write_text("new second\n")
+            peer.send(b"/undo\r")
+            peer.terminal(b"Reverted patch across 2 files.")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
     assert script.step == 4 and not script.failures
-    assert (root / "first.txt").read_text() == "new first\n"
-    assert (root / "second.txt").read_text() == "new second\n"
+    assert (root / "first.txt").read_text() == "old first\n"
+    assert (root / "second.txt").read_text() == "old second\n"
     from wairu.sessions.journal import SessionJournal
 
     journal = SessionJournal(tmp_path / "home/.local/share/wairu/journal")
