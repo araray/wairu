@@ -645,6 +645,7 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             config_file.write_text(original_config + (
                 '\n[wairu.council.presets.release]\nrevision=1\nmax_rounds=2\n'
                 'seats=["primary=deepseek/deepseek-flash","second=deepseek/deepseek-chat"]\n'
+                'order="fixed"\n'
                 '[wairu.council.presets.release.roles]\nprimary="wairu/council/roles/verifier"\n'
                 'second="wairu/council/roles/maintainer"\n'
             ))
@@ -734,11 +735,13 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
         if guarded:
             refused(*review_run, "--seat", f"primary=deepseek/{fixture.MODEL}",
                     reason="The pinned reviewer profile supplies the roster")
+            refused(*review_run, "--order", "concurrent", reason="The pinned reviewer profile supplies the roster")
             refused("worktree", "review", script.assignments[0], "--base", created[0]["base"], "--head", head,
                     "--reviewer", "fixture", "--decision", "approve", reason="Approval requires a closed council")
             count = len(script.requests)
             preview = cli(*review_run, "--preview-roster")
             assert preview["roster_preview"]["sha256"] == created[0]["reviewer_profile"]["roster_sha256"]
+            assert preview["roster_preview"]["order"] == "fixed"
             expected_destinations = {row["name"]: row["destination_revision"] for row in preview["roster_preview"]["seats"]}
             assert all(len(revision) == 64 for revision in expected_destinations.values())
             moved_config = original_config.replace(f"{base_url}/v1", f"{base_url}/moved/v1")
@@ -758,6 +761,10 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             council = cli(*review_run)
             assert council["council_id"] == saved["id"]
             assert cli(*review_run) == council and len(script.requests) == count + 4
+            assert [request["body"]["model"] for request in script.requests[count:]] == [
+                "deepseek-flash", "deepseek-chat", "deepseek-flash", "deepseek-chat",
+            ]
+            assert council["order"] == "fixed"
             assert len(council["rounds"]) == 2 and len(council["voter_roles"]) == 2
             assert council["review_evidence"]["reviewer_profile_sha256"] == created[0]["reviewer_profile"]["sha256"]
             assert {row["seat"]: row["destination_revision"] for row in council["seats"]} == expected_destinations
