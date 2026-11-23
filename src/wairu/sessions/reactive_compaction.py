@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 
 from wairu.sessions.coding_archive import storage_binding, verified_prefix
 from wairu.sessions.coding_handoff import (
-    CATEGORY, KIND, POLICY, _event, _handoff, _literal_extract, _local_estimate,
-    _select_sources, handoff_stream,
+    CATEGORY,
+    KIND,
+    POLICY,
+    _event,
+    _handoff,
+    _literal_extract,
+    _local_estimate,
+    _select_sources,
+    handoff_stream,
 )
 from wairu.sessions.coding_receipts import UnsettledTurn, pending_interactive_in
+from wairu.sessions.handoff_recovery import capture_footer, render_footer, require_footer_revision
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
 
 
@@ -64,10 +73,13 @@ async def _candidate(client, receipts, rejection, active):
         if tuple(ids[:count]) != active.source_message_ids:
             raise ValueError("The candidate cannot preserve the admitted history interval")
         replaced = [resolved.message, *covered[count:]]
+    footer = await asyncio.to_thread(capture_footer, receipts)
+    suffix = render_footer(footer)
     try:
-        text, _ = _literal_extract(covered, MAX_HANDOFF_BYTES, head_chars=96, tail_chars=192)
+        text, _ = _literal_extract(covered, MAX_HANDOFF_BYTES - len(suffix.encode()), head_chars=96, tail_chars=192)
     except ValueError:
         raise ValueError("The eligible history cannot fit a bounded handoff") from None
+    text += suffix
     tokens = await LocalMessageCounter().count_message_tokens(replaced)
     estimate = await _local_estimate(covered, text, source_tokens=tokens)
     if estimate["handoff_tokens"] >= tokens:
@@ -80,6 +92,8 @@ async def _candidate(client, receipts, rejection, active):
         "source_ids": ids, "source_digest": history_handoff_digest(covered), "text": text,
         "estimate": estimate,
     }
+    if footer is not None:
+        result["recovery_footer"] = footer
     try:
         resolve_history_handoff(session, _handoff(result))
     except ContextError:
@@ -109,8 +123,10 @@ async def recovery_options(client, receipts, step, request, options):
                 except ValueError as exc:
                     await stop_context_retry(receipts, step, str(exc))
                 projection = {"handoff": handoff}
+            handoff = projection.get("handoff")
             await receipts.add(
                 "context.retry.prepared", str(step), step=step, rejection_sequence=rejected["sequence"],
+                before_insert=(lambda db: require_footer_revision(db, receipts, handoff)) if handoff else None,
                 **projection,
             )
             retry = receipts.context_retry

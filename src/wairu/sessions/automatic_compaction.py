@@ -181,7 +181,9 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
         )
         if worker is None and history_receipt(session.messages) != receipts.opened["history"]:
             raise JournalConflict("The saved llmcore history changed during compaction")
-        body, excerpts = await _literal_proposal(session, covered, review, worker_evidence=worker_evidence)
+        body, excerpts = await _literal_proposal(
+            session, covered, review, coding_turn=closed if worker is None else None, worker_evidence=worker_evidence,
+        )
     except JournalConflict:
         raise
     except (ValueError, LLMCoreError):
@@ -224,7 +226,7 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
         raise JournalConflict("The saved llmcore history changed during compaction")
 
     def check(db):
-        _check_review(db, closed, review, admission=receipts)
+        _check_review(db, closed, body, admission=receipts)
 
     body = {**body, "automatic": {"turn": receipts.id, "pressure": result}}
     proposal = contract_digest(body)

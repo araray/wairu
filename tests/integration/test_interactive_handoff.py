@@ -44,19 +44,48 @@ def conversation():
     ])
 
 
-def _closed_turn(root, messages, parent="owner", provider="fixture", model="fixture-model"):
+def _closed_turn(root, messages, parent="owner", provider="fixture", model="fixture-model", *, recovery=False):
     async def record():
         turn = CodingReceipts(default_journal(), str(root), parent=parent)
         await turn.open_interactive(
             llmcore_session_id=parent, provider=provider, model=model,
             history=history_receipt(messages[:1]),
             archive_history_digest=history_receipt(messages[:1], exclude_tokens=True)["digest"],
+            **({"task_policy": {"version": 1, "max_items": 10}} if recovery else {}),
         )
-        await turn.add("attempt.settled", "0", step=0, text=messages[-1].content, calls=[])
+        if recovery:
+            await _record_recovery_state(turn)
+        step = 2 if recovery else 0
+        await turn.add("attempt.settled", str(step), step=step, text=messages[-1].content, calls=[])
         await turn.add("turn.closed", "", response=messages[-1].content, session_id=parent)
         return turn
 
     return asyncio.run(record())
+
+
+async def _record_recovery_state(turn):
+    from hashlib import sha256
+    from time import time
+    from uuid import uuid4
+
+    from wairu.sessions.session_tasks import TASK_WRITE, record_task_call
+    from wairu.sessions.tool_artifacts import RETENTION_SECONDS, WorkspaceOutputQuota, publish_snapshot
+
+    call = {"id": "tasks", "name": "todo_write", "arguments": {"expected_at": 0, "todos": [
+        {"id": "recheck", "status": "in_progress", "content": "Recheck the saved calibration output."},
+    ]}}
+    await turn.add("attempt.settled", "0", step=0, text="", calls=[call])
+    await record_task_call(turn, 0, call, TASK_WRITE)
+    payload = b"private calibration from a settled shell receipt\n"
+    locator = {"artifact_id": uuid4().hex, "retained_bytes": len(payload), "observed_bytes": len(payload),
+               "sha256": sha256(payload).hexdigest(), "expires_at": int(time()) + RETENTION_SECONDS}
+    publish_snapshot(turn.output_directory, locator, payload, WorkspaceOutputQuota(turn.journal, turn.workspace))
+    call = {"id": "verify-calibration", "name": "run_command", "arguments": {"command": "verify calibration"}}
+    await turn.add("attempt.settled", "1", step=1, text="", calls=[call])
+    await turn.add_call("tool.result", 1, call["id"], executed=True, pending=None, result={
+        "tool_name": call["name"], "call_id": call["id"], "success": True, "result": {"returncode": 7},
+        "output_artifacts": {"stdout": locator, "stderr": {"gap": "quota", "retained_bytes": 0}},
+    })
 
 
 def _command(args, *, error=None):
@@ -206,6 +235,7 @@ def _install_handoff_provider(root, cut=None, reached=None):
         if context[-1].content.endswith(QUERY):
             assert summary_configured
             assert not (root / "summary-offline").exists()
+            assert "Context recovery snapshot" not in context[-1].content
             assert not kwargs.get("tools")
             return {"message": {"role": "assistant", "content": json.dumps({"entries": [{
                 "kind": "verification", "text": "The earlier verifier reported a result.",
@@ -661,7 +691,9 @@ def test_history_handoff_and_scoped_output_replay_together(workspace, monkeypatc
     (workspace / "sessions").mkdir()
     store = workspace / "sessions/owner.json"
     store.write_text(source.model_dump_json())
-    closed = _closed_turn(workspace, source.messages)
+    closed = _closed_turn(workspace, source.messages, recovery=True)
+    sequence, historical_output = next(closed.output_receipts())
+    historical_path = closed.output_directory / f"{historical_output['artifact_id']}.bin"
     preview = None
     if not automatic:
         args = ["turn", "handoff", closed.id, "--session", "owner", "--keep-recent", "2"]
@@ -691,8 +723,17 @@ def test_history_handoff_and_scoped_output_replay_together(workspace, monkeypatc
         assert pressure["media_tokens"] > 0
         stream, = closed.journal.streams(closed.workspace, CATEGORY)
         [saved] = closed.journal.events(closed.workspace, CATEGORY, stream["id"])
-        preview = {"proposal": contract_digest(saved["body"]), "text": saved["body"]["text"]}
+        preview = {"proposal": contract_digest(saved["body"]), **saved["body"]}
         (workspace / "summary-offline").touch()
+    footer = preview["recovery_footer"]
+    assert footer["task_revision"] == 1 and footer["tasks"] == [
+        {"id": "recheck", "status": "in_progress", "content": "Recheck the saved calibration output."},
+    ]
+    assert footer["output"] == [{"turn_id": closed.id, "sequence": sequence, **{
+        key: historical_output[key] for key in ("artifact_id", "stream", "retained_bytes", "sha256", "expires_at")
+    }}]
+    assert "private calibration" not in preview["text"]
+    historical_path.unlink()
     assert status["unsettled_model_step"] is None and status["history_handoff"]["proposal"] == preview["proposal"]
     instructions = status["workspace_instructions"]
     assert instructions["scope"] == "packages/client"
@@ -757,6 +798,8 @@ def test_history_handoff_and_scoped_output_replay_together(workspace, monkeypatc
     _command(["trace", "export", str(second), "--output", str(portable)])
     assert locator["artifact_id"] not in second.read_text()
     assert locator["artifact_id"] not in portable.read_text()
+    assert historical_output["artifact_id"] not in portable.read_text()
+    assert footer["tasks"][0]["content"] not in portable.read_text()
     persisted = ChatSession.model_validate_json(store.read_text())
     assert persisted.messages[:len(source.messages)] == source.messages
     assert all("Client refinement:" not in message.content for message in persisted.messages)

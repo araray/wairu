@@ -167,7 +167,8 @@ def test_killed_summary_leaves_guarded_hold_and_never_sends_again(routes, monkey
     store.mkdir()
     transcript = conversation()
     (store / "owner.json").write_text(transcript.model_dump_json())
-    turn = _closed_turn(root, transcript.messages, provider="deepseek", model="deepseek-fixture")
+    turn = _closed_turn(root, transcript.messages, provider="deepseek", model="deepseek-fixture", recovery=True)
+    output, = [record for record in turn.output_records() if record.get("artifact_id")]
     budget = create("0.01")
     base = ["--config", str(config), "turn", "handoff", turn.id, "--session", "owner", "--keep-recent", "2"]
     command = [*base, "--summarize", "--budget", budget]
@@ -177,6 +178,8 @@ def test_killed_summary_leaves_guarded_hold_and_never_sends_again(routes, monkey
     reached = context.Event()
 
     async def stop_inside_transport(payload, message):
+        query = payload["messages"][-1]["content"]
+        assert output["artifact_id"] not in query and "Recheck the saved calibration output." not in query
         reached.set()
         await asyncio.Event().wait()
 
@@ -195,6 +198,7 @@ def test_killed_summary_leaves_guarded_hold_and_never_sends_again(routes, monkey
             process.kill()
         process.join(10)
     assert process.exitcode == -9
+    (turn.output_directory / f"{output['artifact_id']}.bin").unlink()
 
     async def no_second_send(payload, message):
         pytest.fail("Restarting the preview repeated a guarded request")
@@ -202,6 +206,7 @@ def test_killed_summary_leaves_guarded_hold_and_never_sends_again(routes, monkey
     calls.scripted_reply = no_second_send
     recovered = _command(command)
     assert recovered["summary"]["outcome"] == "interrupted"
+    assert recovered["recovery_footer"]["task_revision"] == 1 and recovered["recovery_footer"]["output"] == []
     assert recovered["text"] == _command(base)["text"]
     assert recovered == _command(command) and calls == []
     assert _command([*base, "--commit", recovered["proposal"]])["sequence"] == 1

@@ -10,6 +10,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.coding_archive import storage_binding, verified_prefix
 from wairu.sessions.coding_receipts import UnsettledTurn, _archive_binding, pending_interactive_in
+from wairu.sessions.handoff_recovery import capture_footer, render_footer, require_footer_revision
 from wairu.sessions.handoff_summary import (
     INPUT_BYTES,
     SYSTEM,
@@ -21,7 +22,12 @@ from wairu.sessions.handoff_summary import (
     resolve_summary_route,
     summary_request,
 )
-from wairu.sessions.journal import JournalConflict, JournalWriter, UninitializedJournal, contract_digest
+from wairu.sessions.journal import (
+    JournalConflict,
+    JournalWriter,
+    UninitializedJournal,
+    contract_digest,
+)
 
 CATEGORY = "coding-context"
 KIND = "context.compacted"
@@ -297,6 +303,7 @@ def _check_review(db, turn, review, *, admission=None):
     head, _ = _review_state(db, turn, admission=admission)
     if head != review["previous_sequence"]:
         raise JournalConflict("Stale handoff preview. Review the current conversation again.")
+    require_footer_revision(db, turn, review)
 
 
 async def _model_proposal(
@@ -317,14 +324,25 @@ async def _model_proposal(
         target, cap = Target.parse(binding["target"]), binding["cap"]
         guard = BudgetLedger(turn.journal, turn.workspace).bind(budget, f"handoff/{turn.id}", attempt_limit=1)
         destinations = {target.spec(): binding["destination"]}
+    footer = baseline.get("recovery_footer")
+    rendered_footer = render_footer(footer)
     evidence = baseline["text"]
+    scope_cut = baseline
+    if footer:
+        # Use the original excerpts for the summary request and identity. A
+        # log expiring while the host is down must not initiate another call.
+        evidence, excerpts = _literal_extract(covered, MAX_HANDOFF_BYTES)
+        scope_cut = {key: value for key, value in baseline.items() if key != "recovery_footer"}
+        scope_cut.update(text=evidence, estimate=await _local_estimate(
+            covered, evidence, source_tokens=baseline["estimate"]["source_tokens"],
+        ))
     system = WORKER_SYSTEM if worker_evidence else SYSTEM
     request = summary_request(target, cap, evidence, budget, system=system)
     if admission is not None:
         request["automatic"] = True
     if destinations is not None:
         request["destinations"] = destinations
-    key = contract_digest({"cut": contract_digest(baseline), "request": request})
+    key = contract_digest({"cut": contract_digest(scope_cut), "request": request})
     scope = uuid5(NAMESPACE_URL, json_line([REVIEW_CATEGORY, turn.workspace, turn.parent, key])).hex
     writer = JournalWriter(turn.journal, turn.workspace, turn.parent, REVIEW_CATEGORY, scope)
 
@@ -371,7 +389,7 @@ async def _model_proposal(
         if result["outcome"] == "validated":
             text = render_summary(
                 result["entries"], excerpts, automatic=admission is not None, worker_evidence=worker_evidence,
-            )
+            ) + rendered_footer
             if len(text.encode()) > MAX_HANDOFF_BYTES:
                 result["outcome"] = "projection_limit_exceeded"
             else:
@@ -410,12 +428,22 @@ async def _model_proposal(
         return {"proposal": None, **body}
 
 
-async def _literal_proposal(session, covered, review, *, worker_evidence=False):
+async def _literal_proposal(session, covered, review, *, coding_turn=None, worker_evidence=False):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
 
-    literal, excerpts = _literal_extract(covered, MAX_HANDOFF_BYTES, worker_evidence=worker_evidence)
+    footer = await asyncio.to_thread(capture_footer, coding_turn) if coding_turn is not None else None
+    suffix = render_footer(footer)
+    # Reserve space for the work snapshot from the optional assistant and
+    # tool excerpts. User text keeps the same verbatim contract.
+    excerpt_limits = {"head_chars": 160, "tail_chars": 256} if footer else {}
+    literal, excerpts = _literal_extract(
+        covered, MAX_HANDOFF_BYTES - len(suffix.encode()), worker_evidence=worker_evidence, **excerpt_limits,
+    )
+    literal += suffix
     estimate = await _local_estimate(covered, literal)
     body = {**review, "text": literal, "estimate": estimate}
+    if footer is not None:
+        body["recovery_footer"] = footer
     resolve_history_handoff(session, _handoff(body))
     return body, excerpts
 
@@ -448,7 +476,7 @@ async def _review(client, turn, keep_recent, commit, summary_route, budget):
         resolve_history_handoff(session, _handoff(staged))
         body = staged
     else:
-        body, excerpts = await _literal_proposal(session, covered, review)
+        body, excerpts = await _literal_proposal(session, covered, review, coding_turn=turn)
         if summary_route:
             return await _model_proposal(client, turn, session, covered, body, excerpts, summary_route, budget)
         estimate = body["estimate"]
@@ -463,7 +491,7 @@ async def _review(client, turn, keep_recent, commit, summary_route, budget):
         raise JournalConflict("The reviewed llmcore session store changed")
 
     def check(db):
-        _check_review(db, turn, review)
+        _check_review(db, turn, body)
 
     writer = JournalWriter(journal, workspace, parent, CATEGORY, handoff_stream(workspace, parent, session_id))
     writer.tail = head

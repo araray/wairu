@@ -507,6 +507,13 @@ messages. User text in the cut stays verbatim. Long assistant replies and tool
 results keep their opening and tail. A pending turn, changed transcript or newer
 closed turn requires checking the current conversation again.
 
+New handoffs include the saved task revision and recent verified command-output
+references when available. `recovery_footer` in the private preview shows the
+snapshot. Use `/todos` for the current list. Each retained output reference has
+its original turn and artifact ID for `wairu turn output TURN_ID ARTIFACT_ID`.
+References can outlive the retained bytes. The same snapshot is reused after a
+restart and stays outside the request to a separate summary model.
+
 Subsequent recorded lite turns use the handoff in provider requests while keeping
 the full saved transcript. `turn show` identifies the exact handoff admitted for
 each turn. A restart checks the original store and source before dispatch.
