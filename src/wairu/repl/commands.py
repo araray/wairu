@@ -548,44 +548,6 @@ class REPLCommandHandler:
         )
         return True
 
-    @command("fork", help="Fork a settled turn with /fork [TURN] [--name NAME]")
-    async def _cmd_fork(self, args: str) -> bool:
-        from llmcore.exceptions import LLMCoreError
-
-        from wairu.sessions.journal import default_journal
-        from wairu.sessions.session_forks import fork_conversation
-        from wairu.sessions.session_history import show_session
-
-        client = self.session._llmcore
-        if client is None:
-            console.print("The llmcore session store is unavailable")
-            return True
-        journal, workspace = default_journal(), str(Path.cwd().resolve())
-        try:
-            fields = shlex.split(args)
-            name = None
-            if "--name" in fields:
-                at = fields.index("--name")
-                if at != len(fields) - 2:
-                    raise ValueError("Usage: /fork [TURN] [--name NAME]")
-                name = fields[-1]
-                fields = fields[:at]
-            if len(fields) > 1 or (fields and fields[0].startswith("-")):
-                raise ValueError("Usage: /fork [TURN] [--name NAME]")
-            if not fields:
-                owner = await asyncio.to_thread(show_session, journal, workspace, self.session.session_id, limit=1)
-                if not owner["turns"]:
-                    raise ValueError("Choose a settled turn to fork")
-                fields = [owner["turns"][0]["turn_id"]]
-            result = await fork_conversation(client, journal, workspace, fields[0], name)
-        except LLMCoreError:
-            console.print("Could not read or save the fork in the configured session store")
-        except (OSError, ValueError, sqlite3.Error) as exc:
-            console.print(str(exc), markup=False)
-        else:
-            console.print(f"Conversation fork {result['session_id']} · {result['name']}", markup=False)
-        return True
-
     @command("save", help="Save current session")
     async def _cmd_save(self, args: str) -> bool:
         """Save current session."""
@@ -851,6 +813,44 @@ class REPLCommandHandler:
             lines.append("")
             lines.append(f"[dim]prompt: {preview}[/dim]")
         console.print(Panel("\n".join(lines), title="Persona", border_style="blue"))
+
+    @command("fork", help="Fork a settled turn with /fork [TURN] [--name NAME]")
+    async def _cmd_fork(self, args: str) -> bool:
+        from llmcore.exceptions import LLMCoreError
+
+        from wairu.sessions.journal import default_journal
+        from wairu.sessions.session_forks import fork_conversation
+        from wairu.sessions.session_history import show_session
+
+        client = self.session._llmcore
+        if client is None:
+            console.print("The llmcore session store is unavailable")
+            return True
+        journal, workspace = default_journal(), str(Path.cwd().resolve())
+        try:
+            fields = shlex.split(args)
+            name = None
+            if "--name" in fields:
+                at = fields.index("--name")
+                if at != len(fields) - 2:
+                    raise ValueError("Usage: /fork [TURN] [--name NAME]")
+                name = fields[-1]
+                fields = fields[:at]
+            if len(fields) > 1 or (fields and fields[0].startswith("-")):
+                raise ValueError("Usage: /fork [TURN] [--name NAME]")
+            if not fields:
+                owner = await asyncio.to_thread(show_session, journal, workspace, self.session.session_id, limit=1)
+                if not owner["turns"]:
+                    raise ValueError("Choose a settled turn to fork")
+                fields = [owner["turns"][0]["turn_id"]]
+            result = await fork_conversation(client, journal, workspace, fields[0], name)
+        except LLMCoreError:
+            console.print("Could not read or save the fork in the configured session store")
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            console.print(str(exc), markup=False)
+        else:
+            console.print(f"Conversation fork {result['session_id']} · {result['name']}", markup=False)
+        return True
 
     @command(
         "resume",
