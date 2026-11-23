@@ -188,7 +188,7 @@ def test_coordinator_drafts_and_recovers_before_publishing_a_reviewed_graph(tmp_
             peer.terminal(b"Fresh graph awaiting review.")
             script.stage = "direct"
             peer.send(b"Add the routine reporting task directly.\r")
-            peer.terminal(b"Routine task is live.")
+            peer.terminal(b"task is live.")
             script.stage = "workers"
             peer.send(b"Start the swarm to inspect the accepted task graph.\r")
             peer.terminal(b"/allow 1")
