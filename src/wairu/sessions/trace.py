@@ -219,6 +219,7 @@ class TraceRecorder:
                 info = os.fstat(self._file.fileno())
                 self._http_bodies = HttpBodyWriter(
                     self._run, info.st_dev, info.st_ino, retention["expires_at"], workspace=body_workspace,
+                    reclaim_expired=True,
                 )
             except (OSError, RuntimeError):
                 logger.debug("HTTP body writer could not be started")

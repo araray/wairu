@@ -2058,9 +2058,12 @@ Wairu seals a body after its observed terminal condition. An interrupted stream
 can leave its earlier request retained and its response unsealed. A close,
 failure or capture gap can produce a verified response prefix. The body capture
 has separate memory, size and workspace limits. Expiry blocks new reads.
-Starting another body capture or running `trace prune-bodies` reclaims expired
-captures whose writers are idle. Normal traces, portable reports, approvals,
-tool results and spending records have their own lifetimes.
+Body retention starts a local cleanup process for the private store. It can
+outlive the capture host and reclaims expired bodies as soon as their writers
+release the capture lease. `trace prune-bodies` also performs an immediate
+sweep of the current workspace. Normal traces, portable reports, approvals,
+tool results and spending records have their own lifetimes. After a system
+restart, a body-enabled capture starts the helper again.
 
 ### Export a shareable trace
 

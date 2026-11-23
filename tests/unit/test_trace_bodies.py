@@ -143,3 +143,25 @@ def test_writer_uses_the_recorded_workspace_and_its_expiry(tmp_path, monkeypatch
     assert bodies.prune_http_bodies() == {"remaining_runs": 1, "removed_runs": 0}
     monkeypatch.setattr(bodies, "time", SimpleNamespace(time=lambda: expiry + 1))
     assert bodies.prune_http_bodies() == {"remaining_runs": 0, "removed_runs": 1}
+
+
+def test_retention_declines_body_storage_when_the_reaper_cannot_start(tmp_path, monkeypatch):
+    from wairu.sessions import trace_body_reaper
+
+    state = tmp_path / "state"
+    monkeypatch.setattr(bodies, "default_journal", lambda: SimpleNamespace(path=state / "sessions.sqlite3"))
+
+    def blocked(*args, **kwargs):
+        raise BlockingIOError("fixture process limit")
+
+    monkeypatch.setattr(trace_body_reaper.subprocess, "Popen", blocked)
+    writer = bodies.HttpBodyWriter(uuid4().hex, 1, 1, int(time.time()) + 60, reclaim_expired=True)
+    try:
+        attempt = uuid4().hex
+        _send(writer, attempt, 0, b"fixture")
+        _send(writer, attempt, 7, None, "eof")
+    finally:
+        writer.close()
+
+    assert not writer._thread.is_alive()
+    assert not (bodies._workspace_root(state=state) / writer.run).exists()

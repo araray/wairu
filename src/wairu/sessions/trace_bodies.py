@@ -28,11 +28,13 @@ WORKSPACE_LIMIT = 256 * BODY_LIMIT
 _MAX_BODIES = 128
 _MAX_RUNS = 256
 _ROW_LIMIT = 2048
+_LATEST_EXPIRY = (2**63 - 1) // 1_000_000_000 + 86_400
 _ID = re.compile(r"[0-9a-f]{32}")
 _BODY_FILE = re.compile(r"[0-9a-f]{32}-[1-8]-(request|response)\.body")
 _TEMP_FILE = re.compile(r"\.body-[a-z0-9_]+")
 _OPEN = os.O_NOFOLLOW | os.O_NONBLOCK if os.name == "posix" else 0
 _GAPS = (None, "body_limit", "run_limit", "capture_gap", "source_unavailable")
+_ACTIVE_RETRY = 2
 
 
 def body_policy(value, started_ns):
@@ -49,10 +51,14 @@ def body_policy(value, started_ns):
 
 def _private_file(descriptor):
     info = os.fstat(descriptor)
+    _check_private_file(info)
+    return info
+
+
+def _check_private_file(info):
     if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077
         or (hasattr(os, "getuid") and info.st_uid != os.getuid())):
         raise ValueError("HTTP body retention requires a private regular file")
-    return info
 
 
 def _workspace_root(*, create=False, workspace=None, state=None):
@@ -70,14 +76,14 @@ def _workspace_root(*, create=False, workspace=None, state=None):
 
 
 @contextmanager
-def _lease(path, *, wait=False):
+def _lease(path, *, wait=False, directory_fd=None):
     import fcntl
 
-    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | _OPEN, 0o600)
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | _OPEN, 0o600, dir_fd=directory_fd)
     try:
         _private_file(descriptor)
         fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
-        yield
+        yield descriptor
     finally:
         os.close(descriptor)
 
@@ -92,12 +98,14 @@ def _json_line(stream):
     return value
 
 
-def _read_binding(directory):
-    with os.fdopen(os.open(directory / "run.json", os.O_RDONLY | _OPEN), "rb") as stream:
+def _read_binding(directory=None, *, directory_fd=None):
+    path = directory / "run.json" if directory is not None else "run.json"
+    with os.fdopen(os.open(path, os.O_RDONLY | _OPEN, dir_fd=directory_fd), "rb") as stream:
         _private_file(stream.fileno())
         binding = _json_line(stream)
         if (binding.keys() != {"device", "inode", "expires_at"}
-            or not all(type(value) is int and value > 0 for value in binding.values())):
+            or not all(type(value) is int and value > 0 for value in binding.values())
+            or binding["expires_at"] > _LATEST_EXPIRY):
             raise ValueError("Invalid HTTP body capture binding")
         return binding
 
@@ -118,37 +126,88 @@ def _publish(path, receipt, data=b""):
             temporary.unlink(missing_ok=True)
 
 
-def _inventory(root):
-    used = runs = removed = 0
-    now = time.time()
-    for directory in root.iterdir():
-        if not _ID.fullmatch(directory.name):
+@dataclass
+class _Inventory:
+    used: int = 0
+    runs: int = 0
+    removed: int = 0
+    next_check: float | None = None
+
+    def check_at(self, timestamp):
+        self.next_check = timestamp if self.next_check is None else min(timestamp, self.next_check)
+
+    def reserve_unknown(self):
+        self.used += RUN_LIMIT + _MAX_BODIES * _ROW_LIMIT
+        self.runs += 1
+
+
+@contextmanager
+def _open_capture_directory(directory, *, directory_fd=None):
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | _OPEN, dir_fd=directory_fd)
+    try:
+        info = os.fstat(descriptor)
+        if info.st_mode & 0o077 or info.st_uid != os.getuid():
+            raise ValueError("HTTP body capture directory is not private")
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def _inventory(workspace_fd, *, measure=True):
+    inventory = _Inventory()
+    for directory in os.listdir(workspace_fd):
+        if not _ID.fullmatch(directory):
             continue
-        _private_directory(directory)
         try:
-            with _lease(directory / "lease"):
+            with _open_capture_directory(directory, directory_fd=workspace_fd) as fd, _lease("lease", directory_fd=fd):
                 try:
-                    expired = now >= _read_binding(directory)["expires_at"]
+                    expiry = _read_binding(directory_fd=fd)["expires_at"]
                 except FileNotFoundError:
-                    expired = True  # Interrupted installation has no readable data.
-                size = 0
-                for path in directory.iterdir():
-                    if _TEMP_FILE.fullmatch(path.name) or (expired and (
-                        path.name in ("run.json", "lease") or _BODY_FILE.fullmatch(path.name)
-                    )):
-                        path.unlink()
-                    elif _BODY_FILE.fullmatch(path.name):
-                        size += path.lstat().st_size
+                    expiry = 0  # Interrupted installation has no readable data.
+                expired = time.time() >= expiry
+                if not expired:
+                    inventory.check_at(expiry)
+                    if not measure:
+                        continue
+                used = 0
+                remove = []
+                with os.scandir(fd) as files:
+                    for file in files:
+                        body = _BODY_FILE.fullmatch(file.name)
+                        temporary = _TEMP_FILE.fullmatch(file.name)
+                        if not (body or temporary or file.name in ("run.json", "lease")):
+                            raise ValueError("Unknown file in HTTP body capture")
+                        if body and not expiry:
+                            raise ValueError("HTTP body capture has no retention binding")
+                        info = file.stat(follow_symlinks=False)
+                        _check_private_file(info)
+                        if temporary or (expired and body):
+                            remove.append(file.name)
+                        elif body:
+                            used += info.st_size
+                for name in remove:
+                    os.unlink(name, dir_fd=fd)
                 if expired:
-                    directory.rmdir()
-                    removed += 1
+                    if remove:
+                        os.fsync(fd)  # Commit the body removal before dropping its binding.
+                    if expiry:
+                        os.unlink("run.json", dir_fd=fd)
+                    os.unlink("lease", dir_fd=fd)
+                    os.rmdir(directory, dir_fd=workspace_fd)
+                    os.fsync(workspace_fd)
+                    inventory.removed += 1
                 else:
-                    used += size
-                    runs += 1
+                    inventory.used += used
+                    inventory.runs += 1
         except BlockingIOError:
-            used += RUN_LIMIT + _MAX_BODIES * _ROW_LIMIT
-            runs += 1
-    return used, runs, removed
+            inventory.reserve_unknown()
+            inventory.check_at(time.time() + _ACTIVE_RETRY)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            inventory.reserve_unknown()
+            logger.debug("Skipped an invalid or unavailable HTTP body capture", exc_info=True)
+    return inventory
 
 
 def prune_http_bodies():
@@ -156,9 +215,9 @@ def prune_http_bodies():
         root = _workspace_root()
     except FileNotFoundError:
         return {"removed_runs": 0, "remaining_runs": 0}
-    with _lease(root / "inventory.lock", wait=True):
-        _, runs, removed = _inventory(root)
-    return {"removed_runs": removed, "remaining_runs": runs}
+    with _open_capture_directory(root) as fd, _lease("inventory.lock", directory_fd=fd, wait=True):
+        inventory = _inventory(fd)
+    return {"removed_runs": inventory.removed, "remaining_runs": inventory.runs}
 
 
 @dataclass(slots=True)
@@ -170,10 +229,11 @@ class _Prefix:
 class HttpBodyWriter:
     """Bounded memory and a separate disk worker keep provider forwarding independent."""
 
-    def __init__(self, run, device, inode, expires_at, *, workspace=None):
+    def __init__(self, run, device, inode, expires_at, *, workspace=None, reclaim_expired=False):
         self.run, self.device, self.inode, self.expires_at = run, device, inode, expires_at
         self._root = Path(workspace if workspace is not None else Path.cwd()).resolve()
         self._state_root = default_journal().path.parent
+        self._reclaim_expired = reclaim_expired
         # Each admitted direction can enqueue at most one seal. Pending and
         # queued prefixes draw from the same finite run budget.
         self._queue = queue.Queue(maxsize=_MAX_BODIES)
@@ -217,12 +277,17 @@ class HttpBodyWriter:
         root = _workspace_root(create=True, workspace=self._root, state=self._state_root)
         directory = root / self.run
         with ExitStack() as owned:
-            with _lease(root / "inventory.lock", wait=True):
-                used, runs, _ = _inventory(root)
-                if runs >= _MAX_RUNS or used + RUN_LIMIT + _MAX_BODIES * _ROW_LIMIT > WORKSPACE_LIMIT:
+            with _open_capture_directory(root) as fd, _lease("inventory.lock", directory_fd=fd, wait=True):
+                inventory = _inventory(fd)
+                if (inventory.runs >= _MAX_RUNS or
+                    inventory.used + RUN_LIMIT + _MAX_BODIES * _ROW_LIMIT > WORKSPACE_LIMIT):
                     raise ValueError("HTTP body workspace capacity is exhausted")
                 if time.time() >= self.expires_at:
                     raise ValueError("HTTP body retention expired")
+                if self._reclaim_expired:
+                    from wairu.sessions.trace_body_reaper import ensure_reaper
+
+                    ensure_reaper(root.parent)
                 directory.mkdir(mode=0o700)
                 owned.enter_context(_lease(directory / "lease"))
                 _publish(directory / "run.json", {
