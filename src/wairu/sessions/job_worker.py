@@ -53,11 +53,20 @@ async def supervise(jobs, job_id, row, output_connection):
     except (JobError, OSError, RuntimeError):
         jobs.finish(job_id, "failed", detail="The approved working directory is unavailable.")
         return
+    detach_after = row["detach_after_seconds"]
+    loop = asyncio.get_running_loop()
+    started_at = None
+
+    def arm_detach():
+        nonlocal started_at
+        started_at = loop.time()
+
     token = shell_output_sink.set(output)
     try:
         task = asyncio.create_task(run_local_command(
             json.loads(row["argv"]), cwd=cwd, timeout_seconds=row["seconds"],
             output_limit=0, termination_grace=0.5,
+            on_started=arm_detach if 0 < detach_after < row["seconds"] else None,
         ))
     finally:
         shell_output_sink.reset(token)
@@ -72,6 +81,10 @@ async def supervise(jobs, job_id, row, output_connection):
                 output.flush()
                 jobs.finish(job_id, "cancelled", detail="The supervisor stopped the command.")
                 return
+            if not task.done() and started_at is not None and (elapsed := loop.time() - started_at) >= detach_after:
+                if elapsed < row["seconds"]:
+                    await asyncio.to_thread(jobs.detach_at_deadline, job_id)
+                started_at = None
         result = task.result()
         if output.failed:
             jobs.finish(job_id, "failed", returncode=None if result["timed_out"] else result["returncode"],

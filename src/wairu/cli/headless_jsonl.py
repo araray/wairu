@@ -11,7 +11,7 @@ from contextlib import contextmanager, redirect_stdout, suppress
 from wairu.sessions.coding_program_contract import EXIT_PROGRAM_APPROVAL_REQUIRED
 from wairu.sessions.live_response import VisibleResponse
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE
-from wairu.sessions.tool_outcomes import shell_detached, tool_outcome_ok
+from wairu.sessions.tool_outcomes import detached_shell_summary, tool_outcome_ok
 
 logger = logging.getLogger(__name__)
 
@@ -146,8 +146,7 @@ class HeadlessJsonl:
             self.emit("tool.settled", step=self._step(body, result["call_id"]), call_id=result["call_id"],
                       name=result["tool_name"], executed=body["executed"],
                       ok=tool_outcome_ok(result["tool_name"], result), **origin,
-                      **({"state": "detached", "job_id": result["result"]["job_id"]}
-                         if shell_detached(result["tool_name"], result) else {}))
+                      **detached_shell_summary(result["tool_name"], result))
 
     def _step(self, body, call_id):
         return body.get("step", self._legacy_steps.get(call_id))

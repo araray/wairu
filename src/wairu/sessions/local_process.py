@@ -6,6 +6,7 @@ import asyncio
 import codecs
 import os
 import signal
+from collections.abc import Callable
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Protocol
@@ -111,6 +112,7 @@ async def run_local_command(
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
     termination_grace: float = 0,
+    on_started: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Run shell text or exact argv with bounded output and process-group cancellation."""
     capture = _CommandCapture(output_limit)
@@ -132,6 +134,8 @@ async def run_local_command(
         raise
 
     try:
+        if on_started is not None:
+            on_started()
         await asyncio.wait_for(asyncio.shield(capture.closed), timeout_seconds)
     except TimeoutError:
         await _terminate_command(transport, capture, grace=termination_grace)

@@ -213,10 +213,13 @@ class EditorTurn:
             self.stream.clear()
         await self.sync_tools()
         if tool_name == "run_command" and status in ("foreground", "detached") and "job_id" in arguments:
+            job = {"id": arguments["job_id"], "attachment": status}
+            if reason := arguments.get("detach_reason"):
+                job["detach_reason"] = reason
             await self.connection.session_update(self.session_id, ToolCallProgress(
                 tool_call_id=_tool_id(self.receipts.id, arguments["step"], arguments["call_id"]),
                 status="in_progress",
-                field_meta={"wairu.dev/job": {"id": arguments["job_id"], "attachment": status}},
+                field_meta={"wairu.dev/job": job},
             ))
 
     async def sync_tools(self):

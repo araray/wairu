@@ -1645,13 +1645,18 @@ enabled = true
 foreground = true
 ```
 
+Set `detach_after_seconds = 10` in that section to move a command into the
+background after ten seconds and continue the turn. The command keeps its
+original hard timeout. Choose a shorter wait than the command timeout.
+The default `0` leaves detachment manual.
+
 When AVUI shows a shell job ID, enter `/detach` to continue the conversation
 while the command runs. From an attached terminal use `/jobs detach JOB_ID`,
 or run `wairu jobs detach JOB_ID` in the same workspace. Use `/jobs follow
 JOB_ID` to see both earlier and later output on the selected stream.
 
-The command keeps its original timeout. Cancelling a turn stops its foreground
-shell. After detachment, use `/jobs stop JOB_ID` to stop the command itself.
+Cancelling a turn stops its foreground shell. After detachment, use
+`/jobs stop JOB_ID` to stop the command itself.
 The original shell step reports the job ID with a pending exit status after
 detachment. The job's final exit and output are available independently.
 

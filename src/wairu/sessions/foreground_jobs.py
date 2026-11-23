@@ -11,14 +11,15 @@ from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, PAGE_BYTES, JobError
 
 
 class ForegroundCommand:
-    def __init__(self, jobs, job_id, turn_id, max_output):
+    def __init__(self, jobs, job_id, turn_id, max_output, *, detach_after_seconds=0):
         self.jobs, self.job_id, self.turn_id = jobs, job_id, turn_id
         self.limit = max(0, min(PAGE_BYTES, max_output))
+        self.detach_after_seconds = detach_after_seconds
 
     async def launch(self, command, timeout_seconds):
         worker = asyncio.create_task(asyncio.to_thread(
             self.jobs.start, ["/bin/sh", "-c", command], label="Shell command", timeout_seconds=timeout_seconds,
-            job_id=self.job_id, foreground_turn=self.turn_id,
+            job_id=self.job_id, foreground_turn=self.turn_id, detach_after_seconds=self.detach_after_seconds,
         ))
         try:
             return await asyncio.shield(worker)
@@ -38,8 +39,10 @@ class ForegroundCommand:
         while True:
             state = await asyncio.to_thread(self.inspect)
             if state["attachment"] == "detached":
+                reason = state.get("detach_reason")
                 return {
                     "status": "detached", "job_id": self.job_id, "returncode": None,
+                    **({"detach_reason": reason} if reason else {}),
                     "message": "The command continues under this job ID. Use read_job for output and the final exit status.",
                 }
             if state["state"] == "unknown":

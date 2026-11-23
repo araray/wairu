@@ -71,7 +71,8 @@ class ProcessJobs:
                         state TEXT NOT NULL, created REAL NOT NULL, started REAL, finished REAL,
                         cancel_requested INTEGER NOT NULL DEFAULT 0, returncode INTEGER, detail TEXT,
                         stdout_bytes INTEGER NOT NULL DEFAULT 0, stderr_bytes INTEGER NOT NULL DEFAULT 0,
-                        foreground_turn TEXT, detached_at REAL
+                        foreground_turn TEXT, detached_at REAL,
+                        detach_after_seconds INTEGER NOT NULL DEFAULT 0, detach_reason TEXT
                     ) WITHOUT ROWID
                 """)
                 columns = {row["name"] for row in db.execute("PRAGMA table_info(local_jobs)")}
@@ -79,6 +80,10 @@ class ProcessJobs:
                     db.execute("ALTER TABLE local_jobs ADD COLUMN foreground_turn TEXT")
                 if "detached_at" not in columns:
                     db.execute("ALTER TABLE local_jobs ADD COLUMN detached_at REAL")
+                if "detach_after_seconds" not in columns:
+                    db.execute("ALTER TABLE local_jobs ADD COLUMN detach_after_seconds INTEGER NOT NULL DEFAULT 0")
+                if "detach_reason" not in columns:
+                    db.execute("ALTER TABLE local_jobs ADD COLUMN detach_reason TEXT")
                 db.execute("""
                     CREATE INDEX IF NOT EXISTS local_jobs_scope ON local_jobs(workspace, owner, created DESC, id)
                 """)
@@ -137,6 +142,8 @@ class ProcessJobs:
         if "foreground_turn" in row.keys() and row["foreground_turn"] is not None:
             data["turn_id"] = row["foreground_turn"]
             data["attachment"] = "foreground" if row["detached_at"] is None else "detached"
+            if "detach_reason" in row.keys() and row["detach_reason"] is not None:
+                data["detach_reason"] = row["detach_reason"]
         state = row["state"]
         if state in _ACTIVE:
             if (state == "running" or time.time() - row["created"] >= START_GRACE) and not self._alive(row["id"]):
@@ -168,7 +175,10 @@ class ProcessJobs:
             raise JobError("Choose a working directory inside this workspace")
         return str(path)
 
-    def start(self, argv, *, cwd=".", label="", timeout_seconds=1800, blocked=(), job_id=None, foreground_turn=None):
+    def start(
+        self, argv, *, cwd=".", label="", timeout_seconds=1800, blocked=(), job_id=None,
+        foreground_turn=None, detach_after_seconds=0,
+    ):
         if os.name != "posix":
             raise JobError("Persistent local jobs require POSIX process groups")
         if not self.owner:
@@ -192,13 +202,17 @@ class ProcessJobs:
             raise JobError("Invalid local job identity")
         if foreground_turn is not None and (not isinstance(foreground_turn, str) or not _ID.fullmatch(foreground_turn)):
             raise JobError("Invalid foreground turn identity")
+        if (type(detach_after_seconds) is not int or not 0 <= detach_after_seconds <= 86400
+                or (detach_after_seconds and foreground_turn is None)):
+            raise JobError("Automatic detachment requires a foreground job and a whole number from 0 to 86400")
         args = json.dumps(argv, ensure_ascii=False)
         with self._db(write=True) as db:
             previous = db.execute("SELECT 1 FROM local_jobs WHERE id=?", (job_id,)).fetchone()
             if previous:
                 row = self._row(db, job_id)
-                if (row["argv"], row["cwd"], row["label"], row["seconds"], row["foreground_turn"]) != (
-                    args, requested, label, timeout_seconds, foreground_turn,
+                if (row["argv"], row["cwd"], row["label"], row["seconds"], row["foreground_turn"],
+                    row["detach_after_seconds"]) != (
+                    args, requested, label, timeout_seconds, foreground_turn, detach_after_seconds,
                 ):
                     raise JobError("The job ID already refers to different arguments")
                 return self._admission(row)
@@ -214,10 +228,10 @@ class ProcessJobs:
             if active >= MAX_ACTIVE:
                 raise JobError(f"This workspace already has {MAX_ACTIVE} active local jobs")
             db.execute("""INSERT INTO local_jobs (
-                            id,workspace,owner,argv,cwd,label,seconds,state,created,foreground_turn
-                          ) VALUES (?,?,?,?,?,?,?,'queued',?,?)""",
+                            id,workspace,owner,argv,cwd,label,seconds,state,created,foreground_turn,detach_after_seconds
+                          ) VALUES (?,?,?,?,?,?,?,'queued',?,?,?)""",
                        (job_id, self.workspace, self.owner, args, requested, label, timeout_seconds,
-                        time.time(), foreground_turn))
+                        time.time(), foreground_turn, detach_after_seconds))
         try:
             proc = subprocess.Popen(
                 [sys.executable, "-P", "-m", "wairu.sessions.job_worker", str(self.journal.path.parent), job_id],
@@ -379,6 +393,14 @@ class ProcessJobs:
     def cancelled(self, job_id):
         with self._db() as db:
             return bool(self._row(db, job_id)["cancel_requested"])
+
+    def detach_at_deadline(self, job_id):
+        with self._db(write=True) as db:
+            row = self._row(db, job_id)
+            if (row["foreground_turn"] and 0 < row["detach_after_seconds"] < row["seconds"]
+                    and row["state"] == "running" and not row["cancel_requested"] and row["detached_at"] is None):
+                db.execute("UPDATE local_jobs SET detached_at=?, detach_reason='foreground_deadline' WHERE id=?",
+                           (time.time(), job_id))
 
     @contextmanager
     def output_connection(self):

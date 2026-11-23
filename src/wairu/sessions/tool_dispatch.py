@@ -3538,8 +3538,9 @@ class ToolDispatcher:
                 recorder.tool_event("effect.succeeded" if ok else "effect.failed", ref)
             if ok:
                 logger.info("Tool %s succeeded", tool_def.name)
-                status = "detached" if shell_detached(call["name"], exec_result) else "success"
-                await self._emit_tool_activity(call["name"], call["arguments"], status)
+                detached = shell_detached(call["name"], exec_result)
+                if not (foreground and detached):
+                    await self._emit_tool_activity(call["name"], call["arguments"], "detached" if detached else "success")
             else:
                 logger.warning("Tool %s failed", tool_def.name)
                 await self._emit_tool_activity(call["name"], call["arguments"], "error")
@@ -3579,7 +3580,10 @@ class ToolDispatcher:
         if not recover and not shell.managed_foreground:
             return None
         jobs = ProcessJobs(receipts.journal, receipts.workspace, receipts.parent or f"headless-{receipts.id}")
-        return ForegroundCommand(jobs, recorded_job_id(receipts.id, step, call["id"]), receipts.id, shell.max_output)
+        return ForegroundCommand(
+            jobs, recorded_job_id(receipts.id, step, call["id"]), receipts.id, shell.max_output,
+            detach_after_seconds=shell.detach_after_seconds,
+        )
 
     async def _execute_foreground(self, tool, arguments, foreground, step, call_id):
         from wairu.sessions.foreground_jobs import foreground_command
@@ -3597,11 +3601,15 @@ class ToolDispatcher:
     async def _collect_foreground(self, foreground, step, call_id):
         try:
             row = await asyncio.to_thread(foreground.inspect)
-            if row["state"] in ("queued", "running") or row["attachment"] == "detached":
-                await self._emit_tool_activity("run_command", {
-                    "job_id": foreground.job_id, "step": step, "call_id": call_id,
-                }, row["attachment"])
-            return await foreground.collect()
+            activity = {"job_id": foreground.job_id, "step": step, "call_id": call_id}
+            if row["attachment"] == "foreground" and row["state"] in ("queued", "running"):
+                await self._emit_tool_activity("run_command", activity, "foreground")
+            result = await foreground.collect()
+            if result["status"] == "detached":
+                if reason := result.get("detach_reason"):
+                    activity["detach_reason"] = reason
+                await self._emit_tool_activity("run_command", activity, "detached")
+            return result
         except asyncio.CancelledError:
             await foreground.cancel()
             raise

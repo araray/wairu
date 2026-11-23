@@ -342,7 +342,9 @@ def workspace_plugin_config(section: Any) -> dict[str, dict[str, Any]]:
     if "jobs" in config and "blocked_commands" in config.get("shell", {}):
         config["jobs"]["blocked_commands"] = config["shell"]["blocked_commands"]
     if config.get("jobs", {}).get("enabled") is True and config["jobs"].get("foreground") is True:
-        config.setdefault("shell", {})["managed_foreground"] = True
+        config.setdefault("shell", {}).update(
+            managed_foreground=True, detach_after_seconds=config["jobs"].get("detach_after_seconds", 0),
+        )
     return config
 
 

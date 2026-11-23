@@ -133,6 +133,12 @@ class WairuAvui:
                 return
             if status in ("start", "success", "detached", "error"):
                 self.foreground_job_id = None
+            if status == "detached" and "job_id" in arguments:
+                message = f"Shell job {arguments['job_id']} continues in the background"
+                if arguments.get("detach_reason") == "foreground_deadline":
+                    message += " after the foreground wait"
+                self._append(TranscriptRole.SYSTEM, message)
+                return
         self._append(TranscriptRole.SYSTEM, f"{tool_name} · {status}")
 
     def attached_prompt(self, text: str) -> None:

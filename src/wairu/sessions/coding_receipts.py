@@ -914,7 +914,10 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Recorded foreground result differs from its job binding")
                 status = payload.get("status")
                 if status == "detached":
-                    valid = payload.get("job_id") == job_id and "returncode" in payload and payload["returncode"] is None
+                    valid = (
+                        payload.get("job_id") == job_id and "returncode" in payload and payload["returncode"] is None
+                        and payload.get("detach_reason") in (None, "foreground_deadline")
+                    )
                 elif status in ("exited", "cancelled", "failed", "timed_out"):
                     valid = (
                         payload.get("job_id") == job_id and type(payload.get("returncode")) is int

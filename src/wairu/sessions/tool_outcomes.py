@@ -12,6 +12,16 @@ def shell_detached(tool_name: str, execution: dict) -> bool:
     )
 
 
+def detached_shell_summary(tool_name: str, execution: dict) -> dict:
+    if not shell_detached(tool_name, execution):
+        return {}
+    payload = execution["result"]
+    summary = {"state": "detached", "job_id": payload["job_id"]}
+    if reason := payload.get("detach_reason"):
+        summary["detach_reason"] = reason
+    return summary
+
+
 def tool_outcome_ok(tool_name: str, execution: dict[str, Any]) -> bool:
     """Interpret a completed invocation using Wairu's built-in tool result contracts."""
     if not execution.get("success"):

@@ -73,6 +73,11 @@ class ShellPlugin(WairuPlugin):
         self.max_read_size: int = int(self.config.get("max_read_size", _DEFAULT_MAX_READ))
         self.allowed_dirs: list[str] = self.config.get("allowed_dirs", [])
         self.managed_foreground = self.config.get("managed_foreground") is True and os.name == "posix"
+        detach_after = self.config.get("detach_after_seconds", 0)
+        if type(detach_after) is not int or not 0 <= detach_after <= 86400:
+            logger.warning("Ignoring jobs.detach_after_seconds. Use a whole number from 0 to 86400.")
+            detach_after = 0
+        self.detach_after_seconds = detach_after if self.managed_foreground else 0
         self.blocked_commands: list[str] = self.config.get(
             "blocked_commands",
             ["rm -rf /", ":(){ :|:& };:"],

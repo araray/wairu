@@ -166,6 +166,8 @@ def verify_effect_link(event, link):
     payload = result.get("result")
     if shell_detached(name, result):
         detail.update(disposition="Shell detached", job_id=payload["job_id"])
+        if reason := payload.get("detach_reason"):
+            detail["detach_reason"] = reason
     if name == "run_command" and isinstance(payload, dict) and type(payload.get("returncode")) is int:
         detail.update(exit_code=payload["returncode"], timed_out=payload.get("timed_out") is True)
     return detail
@@ -231,6 +233,8 @@ def format_effect_link(detail):
         lines.append(f"Effect start · journal #{detail['effect_sequence']}")
     if "job_id" in detail:
         lines.append(f"Job ID · {detail['job_id']}")
+    if detail.get("detach_reason") == "foreground_deadline":
+        lines.append("Foreground wait expired")
     if "exit_code" in detail:
         timeout = " · timed out" if detail["timed_out"] else ""
         lines.append(f"Shell exit code {detail['exit_code']}{timeout}")
