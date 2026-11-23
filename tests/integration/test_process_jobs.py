@@ -1,0 +1,150 @@
+"""Exercise detached process jobs through independent CLI and ACP processes."""
+
+import base64
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from contextlib import suppress
+from pathlib import Path
+
+import pytest
+
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.process_jobs import PAGE_BYTES, RETAIN_BYTES, JobError, ProcessJobs
+
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+
+ACTIVE = {"queued", "running", "stopping"}
+PYTHON = sys.executable
+
+
+def until(probe, *, seconds=15):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if result := probe():
+            return result
+        time.sleep(0.025)
+    pytest.fail("Local job did not reach the expected state")
+
+
+def settled(jobs, job_id):
+    def terminal():
+        row = jobs.inspect(job_id)
+        return row if row["state"] not in ACTIVE else None
+
+    return until(terminal)
+
+
+def test_cli_detaches_and_reads_both_streams_through_new_processes(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+    jobs = ProcessJobs(journal, workspace)
+    command = [str(Path(PYTHON).with_name("wairu")), "jobs"]
+    env = {**os.environ, "HOME": str(home)}
+
+    def cli(*arguments):
+        result = subprocess.run([*command, *arguments], cwd=workspace, env=env, capture_output=True,
+                                text=True, timeout=15, check=True)
+        return json.loads(result.stdout)
+
+    code = (
+        "import os,time\nfrom pathlib import Path\n"
+        "os.write(1, b'one'); os.write(2, b'warning');\n"
+        "while not Path('release').exists(): time.sleep(.03)\n"
+        "os.write(1, '😀two'.encode()); raise SystemExit(7)\n"
+    )
+    admit = cli("start", "--session", "conversation", "--label", "Fixture build", "--", PYTHON, "-c", code)
+    job_id = admit["job_id"]
+    try:
+        first = cli("read", job_id, "--wait", "5")
+        assert first["text"] == "one" and first["next_offset"] == 3
+        assert first["job"]["state"] == "running"
+        with pytest.raises(JobError, match="in this scope"):
+            ProcessJobs(journal, workspace, "different-conversation").read(job_id, "stdout", 0, 1)
+        with pytest.raises(JobError, match="in this scope"):
+            ProcessJobs(journal, tmp_path).stop(job_id)
+    finally:
+        (workspace / "release").touch()
+    assert settled(jobs, job_id)["returncode"] == 7
+    second = cli("read", job_id, "--offset", str(first["next_offset"]), "--limit", "2", "--base64")
+    third = cli("read", job_id, "--offset", str(second["next_offset"]), "--base64")
+    assert base64.b64decode(second["base64"]) + base64.b64decode(third["base64"]) == "😀two".encode()
+    assert cli("read", job_id, "--stream", "stderr")["text"] == "warning"
+    assert cli("stop", job_id)["returncode"] == 7
+
+
+def test_retains_exact_tail_and_reports_gap_after_large_output(tmp_path):
+    jobs = ProcessJobs(SessionJournal(tmp_path / "journal"), tmp_path, "owner")
+    code = "import os; os.write(1,b'A'*600000+b'TAIL'); os.write(2,b'retained')"
+    job_id = jobs.start([PYTHON, "-c", code])["job_id"]
+    result = settled(jobs, job_id)
+    assert result["state"] == "exited" and result["stdout_bytes"] == 600004
+    page, data = jobs.read(job_id, "stdout", 0, PAGE_BYTES)
+    assert page["offset"] == result["stdout_bytes"] - RETAIN_BYTES
+    assert page["gap"] == [0, page["offset"]] and data == b"A" * PAGE_BYTES
+    page, data = jobs.read(job_id, "stdout", result["stdout_bytes"] - 4, 10)
+    assert page["gap"] is None and data == b"TAIL"
+    assert jobs.read(job_id, "stderr", 0, 10)[1] == b"retained"
+
+
+def test_stop_kills_ordinary_descendants_and_leaves_sibling_running(tmp_path):
+    import fcntl
+
+    jobs = ProcessJobs(SessionJournal(tmp_path / "journal"), tmp_path, "owner")
+    grandchild = (
+        "import fcntl,signal,time\nfrom pathlib import Path\n"
+        "signal.signal(signal.SIGTERM,signal.SIG_IGN)\n"
+        "lock=open('descendant.lock','w'); fcntl.flock(lock,fcntl.LOCK_EX)\n"
+        "Path('ready').touch(); time.sleep(60)\n"
+    )
+    parent = f"import subprocess,sys; subprocess.run([sys.executable,'-c',{grandchild!r}])"
+    child = jobs.start([PYTHON, "-c", parent])["job_id"]
+    sibling = jobs.start([PYTHON, "-c", "import time; time.sleep(60)"])["job_id"]
+    try:
+        until((tmp_path / "ready").exists)
+        assert jobs.stop(child)["state"] == "stopping"
+        assert jobs.stop(child)["state"] in {"stopping", "cancelled"}
+        assert settled(jobs, child)["state"] == "cancelled"
+        assert jobs.inspect(sibling)["state"] in {"queued", "running"}
+        with (tmp_path / "descendant.lock").open() as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        for job_id in (child, sibling):
+            jobs.stop(job_id)
+            settled(jobs, job_id)
+
+
+def test_loss_of_supervisor_reports_unknown_without_signalling_a_pid(tmp_path):
+    jobs = ProcessJobs(SessionJournal(tmp_path / "journal"), tmp_path, "owner")
+    code = (
+        "import os,time\nfrom pathlib import Path\n"
+        "Path('pids').write_text(f'{os.getppid()} {os.getpid()}')\n"
+        "time.sleep(60)\n"
+    )
+    job = jobs.start([PYTHON, "-c", code])["job_id"]
+    pid_file = tmp_path / "pids"
+    pids = until(lambda: pid_file.read_text().split() if pid_file.exists() else None)
+    supervisor, child = map(int, pids)
+    try:
+        os.kill(supervisor, signal.SIGKILL)
+        row = settled(jobs, job)
+        assert row["state"] == "unknown" and row["returncode"] is None and row["finished"] is None
+        assert jobs.stop(job)["state"] == "unknown"
+        os.kill(child, 0)
+    finally:
+        with suppress(ProcessLookupError):
+            os.kill(child, signal.SIGKILL)
+
+
+def test_timed_out_and_failed_to_spawn_have_distinct_results(tmp_path):
+    jobs = ProcessJobs(SessionJournal(tmp_path / "journal"), tmp_path, "owner")
+    slow = jobs.start([PYTHON, "-c", "import time; time.sleep(60)"], timeout_seconds=1)["job_id"]
+    missing = jobs.start([str(tmp_path / "missing-executable")])["job_id"]
+    assert settled(jobs, slow)["state"] == "timed_out"
+    assert settled(jobs, missing)["state"] == "failed"

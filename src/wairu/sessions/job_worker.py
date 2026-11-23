@@ -1,0 +1,99 @@
+"""Detached local supervisor. It alone owns the command's process group."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+import sys
+from contextlib import suppress
+from pathlib import Path
+
+from wairu.plugins.builtin.shell import run_local_command, shell_output_sink
+from wairu.sessions.journal import CoordinatorBusy
+from wairu.sessions.process_jobs import JobError, ProcessJobs
+
+
+class _RetainedOutput:
+    def __init__(self, jobs, job_id):
+        self.jobs = jobs
+        self.job_id = job_id
+        self.buffers = {1: bytearray(), 2: bytearray()}
+        self.failed = False
+
+    def append(self, descriptor, data):
+        self.buffers[descriptor].extend(data)
+        if len(self.buffers[descriptor]) >= 64 * 1024:
+            self.flush()
+
+    def flush(self):
+        if not any(self.buffers.values()):
+            return
+        try:
+            if not self.failed:
+                self.jobs.output(self.job_id, self.buffers)
+        except (OSError, sqlite3.Error):
+            self.failed = True
+        finally:
+            for buffer in self.buffers.values():
+                buffer.clear()
+
+    def publish(self, truncated):
+        self.flush()
+        return {}
+
+
+async def supervise(jobs, job_id, row):
+    output = _RetainedOutput(jobs, job_id)
+    try:
+        cwd = await asyncio.to_thread(Path(row["cwd"]).resolve, strict=True)
+        if str(cwd) != row["cwd"] or not cwd.is_relative_to(row["workspace"]) or not await asyncio.to_thread(cwd.is_dir):
+            raise JobError("The approved working directory changed before execution.")
+    except (JobError, OSError, RuntimeError):
+        jobs.finish(job_id, "failed", detail="The approved working directory is unavailable.")
+        return
+    token = shell_output_sink.set(output)
+    try:
+        task = asyncio.create_task(run_local_command(
+            json.loads(row["argv"]), cwd=cwd, timeout_seconds=row["seconds"],
+            output_limit=0, termination_grace=0.5,
+        ))
+    finally:
+        shell_output_sink.reset(token)
+    try:
+        while not task.done():
+            await asyncio.wait((task,), timeout=0.1)
+            output.flush()
+            if not task.done() and await asyncio.to_thread(jobs.cancelled, job_id):
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+                output.flush()
+                jobs.finish(job_id, "cancelled", detail="The supervisor stopped the command.")
+                return
+        result = task.result()
+        if output.failed:
+            jobs.finish(job_id, "failed", returncode=None if result["timed_out"] else result["returncode"],
+                        detail="Output storage failed after the command started.")
+        elif result["timed_out"]:
+            jobs.finish(job_id, "timed_out", detail=f"Command reached its {row['seconds']}-second timeout.")
+        else:
+            jobs.finish(job_id, "exited", returncode=result["returncode"])
+    except (OSError, ValueError):
+        jobs.finish(job_id, "failed", detail="The supervisor could not complete local execution.")
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+def main():
+    directory, job_id = sys.argv[1:]
+    jobs = ProcessJobs.for_worker(Path(directory))
+    with suppress(CoordinatorBusy), jobs.worker_lease(job_id):
+        if row := jobs.begin(job_id):
+            asyncio.run(supervise(jobs, job_id, row))
+
+
+if __name__ == "__main__":
+    main()

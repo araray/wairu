@@ -415,6 +415,22 @@ def _is_builtin_file_reader(tool) -> bool:
     )
 
 
+def _recorded_job_store(definition, receipts):
+    from wairu.plugins.builtin.jobs import ProcessJobsPlugin
+
+    handler = getattr(definition, "handler", None)
+    plugin = getattr(handler, "__self__", None)
+    if (not receipts.step_scoped or receipts.stream_category != "coding"
+            or type(plugin) is not ProcessJobsPlugin or getattr(handler, "__func__", None) is not ProcessJobsPlugin.start_job
+            or not plugin.enabled or getattr(definition, "execution_target", None) != "local"):
+        return None
+    jobs = plugin.jobs
+    owner = receipts.parent or f"headless-{receipts.id}"
+    if jobs and jobs.workspace == receipts.workspace and jobs.owner == owner:
+        return jobs
+    return None
+
+
 def _instruction_file_tool(definition, source) -> bool:
     return (
         source is None and getattr(definition, "execution_target", None) != "remote"
@@ -2909,6 +2925,17 @@ class ToolDispatcher:
                           **await self._recorded_swarm_call(source, receipts, call, swarm, retry=options)}
                 if self._recorder:
                     self._recorder.receipt("effect.reconciled", receipts.effect_sequences[key])
+            elif job_id := proof.get("process_job"):
+                jobs = _recorded_job_store(definition, receipts)
+                if jobs is None or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool)):
+                    raise UnsettledTurn("outcome_unknown", "Current policy blocks background job reconciliation")
+                try:
+                    admitted = await asyncio.to_thread(jobs.admission, job_id)
+                except (ValueError, OSError, sqlite3.Error) as exc:
+                    raise UnsettledTurn("outcome_unknown", "Could not verify admission of the background command") from exc
+                result = {"tool_name": call["name"], "call_id": call_id, "success": True, "result": admitted}
+                if self._recorder:
+                    self._recorder.receipt("effect.reconciled", receipts.effect_sequences[key])
             elif offer := proof.get("editor_handoff"):
                 if receipts.budget_id:
                     await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)
@@ -3272,10 +3299,17 @@ class ToolDispatcher:
 
                 if tool_source is not None or not trusted_plan_read(tool_def):
                     raise UnsettledTurn("contract_changed", "The planning tool is not a verified local read")
+            job_id = None
+            if receipts and tool_source is None and call["name"] == "start_job" and _recorded_job_store(tool_def, receipts):
+                from wairu.sessions.process_jobs import recorded_job_id
+
+                job_id = recorded_job_id(receipts.id, step, call["id"])
             if receipts and not (pure_output_read or pure_worker_read or planning_read):
                 # A pre/post hook can have its own external effects. In that case
                 # file bytes alone cannot establish the outcome of the invocation.
                 proof = {"swarm": recorded_swarm} if recorded_swarm else None
+                if job_id and not has_tool_hooks and receipts.approvals.get(receipts.call_key(step, call["id"]), {}).get("approved"):
+                    proof = {"process_job": job_id}
                 if (
                     tool_source is None
                     and expected_post
@@ -3334,6 +3368,14 @@ class ToolDispatcher:
             )
             if recorded_swarm:
                 exec_result = await self._recorded_swarm_call(tool_source, receipts, call, recorded_swarm)
+            elif job_id:
+                from wairu.plugins.builtin.jobs import job_binding
+
+                token = job_binding.set(job_id)
+                try:
+                    exec_result = await execute_tool(tool_def, execution_arguments)
+                finally:
+                    job_binding.reset(token)
             elif tool_source is None and receipts and call["name"] == "run_command":
                 exec_result = await self._execute_recorded_shell(
                     tool_def, execution_arguments, receipts, tool_retry,

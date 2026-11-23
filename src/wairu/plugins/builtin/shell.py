@@ -110,11 +110,19 @@ class _CommandCapture(asyncio.SubprocessProtocol):
             self.closed.set_exception(exc)
 
 
-async def _terminate_command(transport: asyncio.SubprocessTransport, capture: _CommandCapture) -> None:
+async def _terminate_command(
+    transport: asyncio.SubprocessTransport, capture: _CommandCapture, *, grace: float = 0,
+) -> None:
     # POSIX shells and ordinary children share the private group created at spawn.
     # Close our read ends too: a detached descendant can retain a pipe descriptor.
     try:
         if os.name == "posix":
+            if grace:
+                try:
+                    os.killpg(transport.get_pid(), signal.SIGTERM)
+                    await asyncio.wait_for(asyncio.shield(capture.closed), grace)
+                except (ProcessLookupError, TimeoutError):
+                    pass
             try:
                 os.killpg(transport.get_pid(), signal.SIGKILL)
             except ProcessLookupError:
@@ -131,6 +139,7 @@ async def run_local_command(
     output_limit: int,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
+    termination_grace: float = 0,
 ) -> dict[str, Any]:
     """Run shell text or exact argv with bounded output and process-group cancellation."""
     capture = _CommandCapture(output_limit)
@@ -148,16 +157,16 @@ async def run_local_command(
         transport, _ = await asyncio.shield(spawn)
     except asyncio.CancelledError:
         transport, _ = await spawn
-        await _terminate_command(transport, capture)
+        await _terminate_command(transport, capture, grace=termination_grace)
         raise
 
     try:
         await asyncio.wait_for(asyncio.shield(capture.closed), timeout_seconds)
     except TimeoutError:
-        await _terminate_command(transport, capture)
+        await _terminate_command(transport, capture, grace=termination_grace)
         return capture.result(-1, timeout_diagnostic=f"Command timed out after {timeout_seconds}s")
     except asyncio.CancelledError:
-        await _terminate_command(transport, capture)
+        await _terminate_command(transport, capture, grace=termination_grace)
         raise
     else:
         return capture.result(transport.get_returncode())

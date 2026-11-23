@@ -1,0 +1,79 @@
+"""Inspect or control local background commands from any terminal in the workspace."""
+
+import asyncio
+import base64
+import json
+from pathlib import Path
+
+import typer
+
+from wairu.sessions.journal import default_journal
+from wairu.sessions.process_jobs import PAGE_BYTES, JobError, ProcessJobs, wait_for_job_output
+
+jobs_app = typer.Typer(help="Run and inspect persistent local commands.")
+
+
+def _store(session=None):
+    return ProcessJobs(default_journal(), Path.cwd(), session)
+
+
+def _print(operation, *args, **kwargs):
+    try:
+        report = operation(*args, **kwargs)
+    except (JobError, OSError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(json.dumps(report, ensure_ascii=False))
+
+
+@jobs_app.command("start")
+def start_job(
+    ctx: typer.Context,
+    argv: list[str] = typer.Argument(help="Executable and arguments. Use -- before the command."),
+    cwd: str = typer.Option(".", "--cwd", help="Working directory inside this workspace."),
+    label: str = typer.Option("", "--label", help="Short description."),
+    seconds: int = typer.Option(1800, "--timeout", min=1, max=86400),
+    session: str = typer.Option("local", "--session", help="Make the job visible to this Wairu conversation."),
+):
+    """Run a command in the background and return its job ID."""
+    config = (ctx.obj or {}).get("early_config", {}).get("wairu", {}).get("plugins", {})
+    blocked = config.get("shell", {}).get("blocked_commands", ("rm -rf /", ":(){ :|:& };:"))
+    _print(_store(session).start, argv, cwd=cwd, label=label, timeout_seconds=seconds, blocked=blocked)
+
+
+@jobs_app.command("list")
+def list_jobs(session: str | None = typer.Option(None, "--session")):
+    """List recent jobs in the current workspace."""
+    _print(_store(session).list)
+
+
+@jobs_app.command("show")
+def show_job(job_id: str, session: str | None = typer.Option(None, "--session")):
+    """Show a job's state and byte counts."""
+    _print(_store(session).inspect, job_id)
+
+
+@jobs_app.command("read")
+def read_job(
+    job_id: str,
+    stream: str = typer.Option("stdout", "--stream"),
+    offset: int = typer.Option(0, "--offset", min=0),
+    limit: int = typer.Option(4096, "--limit", min=1, max=PAGE_BYTES),
+    wait: float = typer.Option(0.0, "--wait", min=0, max=10),
+    raw: bool = typer.Option(False, "--base64", help="Return exact bytes as base64."),
+    session: str | None = typer.Option(None, "--session"),
+):
+    """Read output from an absolute byte cursor."""
+    def read():
+        page, data = asyncio.run(wait_for_job_output(_store(session), job_id, stream, offset, limit, wait))
+        if raw:
+            return {**page, "base64": base64.b64encode(data).decode("ascii")}
+        return {**page, "text": data.decode("utf-8", errors="replace")}
+
+    _print(read)
+
+
+@jobs_app.command("stop")
+def stop_job(job_id: str, session: str | None = typer.Option(None, "--session")):
+    """Stop a job in the current workspace."""
+    _print(_store(session).stop, job_id)

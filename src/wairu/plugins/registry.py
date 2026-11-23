@@ -334,11 +334,13 @@ def workspace_plugin_config(section: Any) -> dict[str, dict[str, Any]]:
         return {}
     config = {
         name: dict(section[name])
-        for name in ("files", "shell", "semantiscan", "lsp")
+        for name in ("files", "shell", "semantiscan", "lsp", "jobs")
         if isinstance(section.get(name), dict)
     }
     if "lsp" in config:
         config["lsp"]["files_allowed_dirs"] = config.get("files", {}).get("allowed_dirs", ())
+    if "jobs" in config and "blocked_commands" in config.get("shell", {}):
+        config["jobs"]["blocked_commands"] = config["shell"]["blocked_commands"]
     return config
 
 

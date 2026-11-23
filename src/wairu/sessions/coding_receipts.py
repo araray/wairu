@@ -30,6 +30,7 @@ from wairu.sessions.journal import (
     contract_digest,
 )
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, mutation_target_path
+from wairu.sessions.process_jobs import START_JOB, recorded_job_id
 from wairu.sessions.response_schema import AnswerCheck, ResponseSchema
 from wairu.sessions.session_plans import (
     CRITERIA_PLAN_TURN_VERSION,
@@ -865,11 +866,27 @@ class CodingReceipts(JournalWriter):
                     or not valid_effect(proof["program"], owner_scope(self.id, body["step"], call))
                 ):
                     raise ValueError("Invalid recorded coding program link")
+            if isinstance(proof, dict) and "process_job" in proof:
+                step = body.get("step")
+                call = next((row for row in self.steps.get(step, {}).get("calls", ())
+                             if row["id"] == body["call_id"] and row["name"] == START_JOB), None)
+                if (not self.step_scoped or self.stream_category != "coding" or call is None or key in self.effects
+                        or set(proof) != {"process_job"} or self.approvals.get(key, {}).get("approved") is not True
+                        or proof["process_job"] != recorded_job_id(self.id, step, body["call_id"])):
+                    raise ValueError("Invalid recorded background job binding")
             self.effects[key] = body
             self.effect_sequences[key] = sequence
         elif kind == "tool.result":
             result = body["result"]
             key = self.call_key(body.get("step"), result["call_id"])
+            if (job_id := (self.effects.get(key, {}).get("proof") or {}).get("process_job")) and result.get("success"):
+                job = result.get("result")
+                if (key in self.results or body.get("executed") is not True or result.get("tool_name") != START_JOB
+                        or body.get("pending") is not None or not isinstance(job, dict)
+                        or set(job) != {"job_id", "label", "owner"} or job["job_id"] != job_id
+                        or not isinstance(job["label"], str)
+                        or job["owner"] != (self.parent or f"headless-{self.id}")):
+                    raise ValueError("Recorded background job result differs from its admission")
             if effect := (self.effects.get(key, {}).get("proof") or {}).get("program"):
                 payload = result.get("result")
                 if (

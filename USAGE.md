@@ -1589,6 +1589,42 @@ session. Use an executable you trust with the workspace. Available operations
 depend on the server. Diagnostics require a full pull response or a push
 notification for the version Wairu opened.
 
+### Run commands in the background
+
+From the workspace, start a command and copy its returned job ID.
+
+```sh
+wairu jobs start --label "Run tests" -- python -m pytest
+wairu jobs list
+wairu jobs read JOB_ID --wait 5
+wairu jobs read JOB_ID --stream stderr
+wairu jobs stop JOB_ID
+```
+
+You can close the terminal and reopen the same workspace to inspect the job.
+A timeout on `jobs read --wait` ends the read. The command keeps running until
+it exits, you stop it, or it reaches its own `--timeout` in seconds. Use the
+returned `next_offset` as the next `--offset`. Each stream retains its latest
+512 KiB. A `gap` describes bytes that have been evicted. For exact bytes,
+including a UTF-8 character split across pages, use `--base64`.
+
+To let Wairu launch background commands in chat, enable the jobs tools:
+
+```toml
+[wairu.plugins.jobs]
+enabled = true
+```
+
+Ask Wairu to run a command in the background and approve the launch. The tools
+and the terminal's `/jobs`, `/jobs read ID` and `/jobs stop ID` commands see
+jobs owned by the current conversation. The CLI can also see jobs started
+from other conversations in the current workspace. To give a CLI-started job
+to a specific conversation, pass `--session CONVERSATION_ID` on launch.
+
+The local supervisor runs under your account and has the same workspace
+access as a local command. If it disappears before recording an exit, you
+will see `unknown` and any output captured so far.
+
 ### Inspect a lite run offline
 
 ```sh
@@ -4294,6 +4330,7 @@ headless mode). Use `/tools` to see exactly what is live in a session.
 | **shell** | `run_command`, `read_file`, `write_file` | `run_command` is approval-gated (high risk) |
 | **files** | `list_dir`, `glob`, `grep`, `read_file_lines`, `patch_file`, `edit_file` | Reads are safe; `patch_file`/`edit_file` mutate (snapshotted for `/undo`) |
 | **lsp** | `lsp` | [Configured local language servers](#navigate-code-with-a-language-server) provide live navigation and diagnostics |
+| **jobs** | `start_job`, `list_jobs`, `read_job`, `stop_job` | [Opt-in model tools](#run-commands-in-the-background) for persistent local commands |
 | **web** | `web_search`, `web_fetch` | Search routing via `[wairu.plugins.web] native_search` (`auto`/`on`/`off`) |
 | **semantiscan** | `index_code`, `search_code`, `get_context` | Requires the `[rag]` extra / semantiscan installed |
 | **todos** | `todo_write`, `todo_read` | Session-scoped task list |

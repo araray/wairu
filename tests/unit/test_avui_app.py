@@ -69,6 +69,44 @@ async def test_composer_can_submit_review_and_decide_exact_pending_request():
     assert list(b.content for b in host.model.blocks).count("Checking.") == 2
 
 
+async def test_avui_composer_lists_and_reads_scoped_background_jobs(tmp_path, monkeypatch):
+    import sys
+
+    from wairu.repl.commands import REPLCommandHandler
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.process_jobs import ProcessJobs
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    session = ReviewSession()
+    session.session_id = "owner"
+    session._command_handler = REPLCommandHandler(session)
+    jobs = ProcessJobs(default_journal(), tmp_path, session.session_id)
+    job = await asyncio.to_thread(
+        jobs.start, [sys.executable, "-c", "print('\x1b[2Jbuild output')"], label="Test build",
+    )
+    target = job["job_id"]
+    backend = HeadlessBackend(HeadlessConfig(Size(95, 24)))
+    host = WairuAvui(session, backend)
+    run = asyncio.create_task(host.run())
+    try:
+        await wait_for(lambda: "Earlier message" in backend.plain_text())
+        host.composer.set_text("/jobs")
+        assert host.composer.submit()
+        await wait_for(lambda: "Test build" in backend.plain_text() and not host.composer.submission_pending)
+        async with asyncio.timeout(12):
+            while (await asyncio.to_thread(jobs.inspect, target))["state"] != "exited":
+                await asyncio.sleep(0.05)
+        host.composer.set_text(f"/jobs read {target}")
+        assert host.composer.submit()
+        await wait_for(lambda: "build output" in backend.plain_text())
+        result = next(row.content for row in host.model.blocks if "build output" in row.content)
+        assert "exit 0" in result and "\x1b" not in result
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
 @pytest.mark.parametrize("portable", [False, True])
 async def test_trace_opens_from_the_avui_composer_during_an_approval(tmp_path, portable):
     from tests.unit.test_trace import write_provider_trace

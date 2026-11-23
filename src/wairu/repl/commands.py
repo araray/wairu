@@ -927,6 +927,44 @@ class REPLCommandHandler:
         console.print(message, markup=False, highlight=False)
         return True
 
+    @command("jobs", help="List background jobs or use /jobs read ID [stdout|stderr] [OFFSET] or /jobs stop ID")
+    async def _cmd_jobs(self, args: str) -> bool:
+        from rich.text import Text
+
+        from wairu.sessions.journal import default_journal
+        from wairu.sessions.process_jobs import ProcessJobs
+
+        jobs = ProcessJobs(default_journal(), Path.cwd(), self.session.session_id)
+        parts = args.split()
+        try:
+            if not parts:
+                rows = await asyncio.to_thread(jobs.list)
+                message = "\n".join(
+                    f"{row['id']}  {row['state']}  {row['label']}" for row in rows
+                ) or "No background jobs in this conversation."
+            elif len(parts) == 2 and parts[0] == "stop":
+                row = await asyncio.to_thread(jobs.stop, parts[1])
+                message = f"{row['id']}  {row['state']}  {row['label']}"
+            elif 2 <= len(parts) <= 4 and parts[0] == "read":
+                stream = parts[2] if len(parts) >= 3 else "stdout"
+                offset = int(parts[3]) if len(parts) == 4 else 0
+                page, data = await asyncio.to_thread(jobs.read, parts[1], stream, offset, 4096)
+                state = page["job"]["state"]
+                header = f"{state} · {stream} bytes {page['offset']}–{page['next_offset']} of {page['total_bytes']}"
+                if (code := page["job"]["returncode"]) is not None:
+                    header += f" · exit {code}"
+                if gap := page["gap"]:
+                    header += f" · bytes {gap[0]}–{gap[1]} evicted"
+                plain = Text.from_ansi(data.decode("utf-8", errors="replace")).plain
+                safe = "".join(char for char in plain if char.isprintable() or char in "\n\t")
+                message = f"{header}\n{safe}"
+            else:
+                message = "Use /jobs, /jobs read ID [stdout|stderr] [OFFSET] or /jobs stop ID."
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            message = str(exc)
+        console.print(message, markup=False, highlight=False)
+        return True
+
     @command("swarm", help="Control local review workers: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--route INSTANCE/MODEL|pool:NAME] [--role ROLE]|off|roles [ID]|status|timeline BATCH [--member N] [--capture FILE ...]|lineage WORKER [--capture FILE ...]|tree BATCH|stop MEMBER|steer MEMBER TEXT|address WORKER|steer-worker WORKER TARGET GENERATION TEXT|wake-worker WORKER TARGET GENERATION TEXT|revoke-peers GENERATION|revoke-peer-group ID|revoke-peer-wake GROUP GRANT|accept REQUEST|activate REQUEST or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]\nRecover a paused recorded parent: /swarm recover BATCH_ID --generation G [--member N] [--retry-unknown] [--restart]")
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
