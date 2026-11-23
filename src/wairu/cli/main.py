@@ -32,6 +32,7 @@ from wairu import __version__
 from wairu.cli.commands.budget import app as budget_app
 from wairu.cli.commands.council import app as council_app
 from wairu.cli.commands.goal_waiver import app as goal_waiver_app
+from wairu.cli.commands.index import index_app
 from wairu.cli.commands.jobs import jobs_app
 from wairu.cli.commands.session import app as session_app
 from wairu.cli.commands.swarm import app as swarm_app
@@ -91,6 +92,7 @@ app = typer.Typer(
 app.add_typer(budget_app, name="budget")
 app.add_typer(council_app, name="council")
 app.add_typer(goal_waiver_app, name="goal-waiver")
+app.add_typer(index_app, name="index")
 app.add_typer(jobs_app, name="jobs")
 app.add_typer(session_app, name="session")
 app.add_typer(swarm_app, name="swarm")

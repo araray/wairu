@@ -1027,6 +1027,26 @@ class REPLCommandHandler:
         console.print(message, markup=False, highlight=False)
         return True
 
+    @command("index", help="Rebuild the code index in a background job with /index [DIRECTORY]")
+    async def _cmd_index(self, args: str) -> bool:
+        import shlex
+
+        from wairu.sessions.code_index_job import prepare_index_request, start_index_job
+
+        try:
+            paths = shlex.split(args)
+            if len(paths) > 1:
+                raise ValueError("Use /index [DIRECTORY]. Quote paths with spaces.")
+            request = await asyncio.to_thread(
+                prepare_index_request, self.session.config_path, paths[0] if paths else "",
+            )
+            job = await asyncio.to_thread(start_index_job, request, owner=self.session.session_id)
+            message = f"Code index job {job['job_id']}. Use /jobs read {job['job_id']} for output."
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            message = str(exc)
+        console.print(message, markup=False, highlight=False)
+        return True
+
     @command("jobs", help="List jobs or use /jobs read ID [stdout|stderr] [OFFSET], /jobs stop ID or /jobs detach ID")
     async def _cmd_jobs(self, args: str) -> bool:
         from wairu.host.job_access import LocalJobAccess, run_job_command

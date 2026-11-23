@@ -10,6 +10,7 @@ import os
 import re
 import sqlite3
 import stat
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
@@ -144,7 +145,7 @@ class WorkspaceCodeIndex:
             not self.allowed_dirs or any(path.is_relative_to(root) for root in self.allowed_dirs)
         )
 
-    def _stream(self, collection: str) -> str:
+    def collection_stream(self, collection: str) -> str:
         if not _COLLECTION.fullmatch(collection):
             raise ValueError(
                 "Use a collection name of 1 to 63 letters, digits, dots, dashes or underscores"
@@ -206,21 +207,29 @@ class WorkspaceCodeIndex:
                 continue
         return reclaimed
 
-    def _target_directory(self, target_path: str) -> Path:
+    def target_directory(self, target_path: str) -> Path:
         path = (self.cwd / Path(target_path).expanduser()).resolve(strict=True)
         if not self._allowed(path) or not path.is_dir():
             raise ValueError("Choose a permitted directory inside this checkout")
         return path
 
-    async def build(self, api: Any, target_path: str, collection: str, config: dict) -> dict:
-        stream = self._stream(collection)
-        path = await asyncio.to_thread(self._target_directory, target_path)
+    async def build(
+        self,
+        api: Any,
+        target_path: str,
+        collection: str,
+        config: dict,
+        *,
+        progress: Callable[[int, int], None] | None = None,
+    ) -> dict:
+        stream = self.collection_stream(collection)
+        path = await asyncio.to_thread(self.target_directory, target_path)
         journal = default_journal()
         reclaimed = await self._reclaim_unpublished(journal, stream, collection, api)
         generation = uuid4().hex
         with JournalWriter(journal, str(self.root), collection, _CATEGORY, generation).claim():
             report = await self._build_generation(
-                journal, stream, generation, path, collection, api, config
+                journal, stream, generation, path, collection, api, config, progress
             )
         return {**report, "staging_reclaimed": reclaimed}
 
@@ -233,6 +242,7 @@ class WorkspaceCodeIndex:
         collection: str,
         api: Any,
         config: dict,
+        progress: Callable[[int, int], None] | None,
     ) -> dict:
         from semantiscan.retrieval.keyword_snapshot import (
             KeywordIndexUnavailableError,
@@ -267,6 +277,7 @@ class WorkspaceCodeIndex:
                 config=config,
                 snapshot_reader=partial(_read_for_index, path),
                 snapshot_sink=store_keywords if keyword is not None else None,
+                progress_callback=progress,
             )
             report = {
                 **stats.to_dict(),
@@ -339,7 +350,7 @@ class WorkspaceCodeIndex:
         retrieval_config: dict | None,
     ) -> dict:
         journal = default_journal()
-        _, active = self._active(journal, self._stream(collection))
+        _, active = self._active(journal, self.collection_stream(collection))
         report: dict[str, Any] = {
             "status": "success",
             "query": query,

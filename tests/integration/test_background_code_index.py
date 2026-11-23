@@ -1,0 +1,179 @@
+"""Exercise the index's operator entry points with a real supervised worker."""
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from contextlib import suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX local jobs")
+def test_background_index_can_be_observed_stopped_and_rebuilt(tmp_path):
+    pytest.importorskip("chromadb")
+    pytest.importorskip("semantiscan.api")
+    pytest.importorskip("openai")
+
+    entered = threading.Event()
+    release = threading.Event()
+    release.set()
+
+    class Embeddings(BaseHTTPRequestHandler):
+        def do_POST(self):
+            assert self.path == "/v1/embeddings"
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            entered.set()
+            if not release.wait(45):
+                self.send_error(504)
+                return
+            response = json.dumps(
+                {
+                    "object": "list",
+                    "model": body["model"],
+                    "data": [
+                        {"object": "embedding", "index": i, "embedding": [0.3, 0.6, 0.1]}
+                        for i, _ in enumerate(body["input"])
+                    ],
+                    "usage": {"prompt_tokens": 1, "total_tokens": 1},
+                }
+            ).encode()
+            with suppress(BrokenPipeError, ConnectionResetError):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+
+        def log_message(self, *args):
+            pass
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    subprocess.run(["git", "init", "--quiet", str(workspace)], check=True)
+    (workspace / "first.py").write_text("def stableSymbol(): return 1\n")
+    config = tmp_path / "fixture.toml"
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("WAIRU_", "LLMCORE_", "SEMANTISCAN_"))
+    }
+    env.update(HOME=str(home), NO_PROXY="localhost,127.0.0.1", ANONYMIZED_TELEMETRY="False")
+    command = [sys.executable, "-P", "-m", "wairu.cli.main", "--config", str(config)]
+
+    def invoke(*args):
+        return subprocess.run(
+            [*command, *args],
+            cwd=workspace,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def cli(*args):
+        finished = invoke(*args)
+        assert finished.returncode == 0, (finished.stdout, finished.stderr)
+        return json.loads(finished.stdout)
+
+    def settle(job_id):
+        deadline = time.monotonic() + 35
+        while time.monotonic() < deadline:
+            row = cli("jobs", "show", job_id, "--session", "dev")
+            if row["state"] not in {"queued", "running", "stopping"}:
+                return row
+            time.sleep(0.05)
+        pytest.fail("Code index job did not settle")
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Embeddings) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base_url = f"http://127.0.0.1:{server.server_port}/v1"
+        config.write_text(
+            '[llmcore]\ndefault_provider="openai"\ndefault_model="gpt-4o-mini"\n'
+            'default_embedding_model="openai:text-embedding-3-small"\n'
+            f'[providers.openai]\nenabled=true\napi_key="fixture"\nbase_url="{base_url}"\n'
+            f'[embedding.openai]\napi_key="fixture"\nbase_url="{base_url}"\n'
+            "[embedding.cache]\nenabled=false\n"
+            '[storage.vector]\ntype="chromadb"\n'
+            f"path={json.dumps(str(tmp_path / 'chroma'))}\n"
+        )
+        try:
+            foreground = cli("index", "build", "--foreground", "--collection", "review")
+            assert foreground["chunks_stored"] == 1 and foreground["keyword_index"]
+            original = foreground["generation"]
+            (workspace / "second.py").write_text("def addedSymbol(): return 2\n")
+            entered.clear()
+            release.clear()
+            job = cli("index", "build", "--collection", "review", "--session", "dev")
+            job_id = job["job_id"]
+            try:
+                assert entered.wait(25), cli("jobs", "read", job_id, "--stream", "stderr")
+                first_page = cli("jobs", "read", job_id, "--wait", "3")
+                assert any(
+                    json.loads(line)["event"] == "index.progress"
+                    for line in first_page["text"].splitlines()
+                )
+                old = cli(
+                    "index",
+                    "search",
+                    "stableSymbol",
+                    "--strategy",
+                    "sparse",
+                    "--collection",
+                    "review",
+                )
+                assert (
+                    old["generation"] == original and old["results"][0]["file_path"] == "first.py"
+                )
+                assert invoke("jobs", "show", job_id, "--session", "other").returncode == 1
+            finally:
+                cli("jobs", "stop", job_id, "--session", "dev")
+                state = settle(job_id)
+                release.set()
+            assert state["state"] == "cancelled", state
+            after_stop = cli(
+                "index", "search", "stableSymbol", "--strategy", "sparse", "--collection", "review"
+            )
+            assert after_stop["generation"] == original
+
+            next_job = cli("index", "build", "--collection", "review", "--session", "dev")["job_id"]
+            assert settle(next_job)["returncode"] == 0
+            records = cli("jobs", "read", next_job, "--limit", "10000")
+            result = json.loads(records["text"].splitlines()[-1])
+            assert result["event"] == "index.finished" and result["status"] == "success"
+            hits = cli(
+                "index", "search", "addedSymbol", "--strategy", "sparse", "--collection", "review"
+            )
+            assert hits["generation"] == result["generation"] != original
+            assert hits["results"][0]["file_path"] == "second.py"
+        finally:
+            release.set()
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+async def test_changed_index_profile_is_rejected_before_connecting(tmp_path, monkeypatch):
+    from wairu.sessions import code_index_job
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    await asyncio.to_thread(subprocess.run, ["git", "init", "--quiet", str(workspace)], check=True)
+    monkeypatch.chdir(workspace)
+    config = tmp_path / "profile.toml"
+    config.write_text('[wairu.plugins.semantiscan]\ncollection="before"\n')
+    request = code_index_job.prepare_index_request(config)
+    config.write_text('[wairu.plugins.semantiscan]\ncollection="after"\n')
+
+    async def unexpected(*args):
+        pytest.fail("A changed profile reached the client")
+
+    monkeypatch.setattr(code_index_job, "_client", unexpected)
+    with pytest.raises(code_index_job.IndexRequestError, match="profile changed"):
+        await code_index_job.run_index_build(request)

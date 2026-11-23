@@ -1,0 +1,81 @@
+"""Build and search the current checkout's verified code index."""
+
+import asyncio
+import json
+
+import typer
+
+index_app = typer.Typer(help="Build and search the workspace code index.")
+
+
+def _report(operation):
+    try:
+        result = operation()
+    except (OSError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    except Exception as exc:
+        typer.echo(f"Code index operation failed ({type(exc).__name__}).", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(json.dumps(result, ensure_ascii=False))
+    if result.get("status", "success") != "success":
+        raise typer.Exit(1)
+
+
+@index_app.command("build")
+def build(
+    ctx: typer.Context,
+    target: str = typer.Argument(
+        "", help="Directory in this checkout. Defaults to the configured target."
+    ),
+    collection: str = typer.Option("", "--collection"),
+    foreground: bool = typer.Option(
+        False, "--foreground", help="Wait for the build and print its result."
+    ),
+    timeout: int = typer.Option(
+        1800, "--timeout", min=1, max=86400, help="Background time limit in seconds."
+    ),
+    session: str = typer.Option(
+        "local", "--session", help="Conversation that can see this build in /jobs."
+    ),
+):
+    """Build a new generation. The default is a persistent background job."""
+    from wairu.sessions.code_index_job import (
+        prepare_index_request,
+        run_index_build,
+        start_index_job,
+    )
+
+    def launch():
+        request = prepare_index_request((ctx.obj or {}).get("config_path"), target, collection)
+        if foreground:
+            return asyncio.run(run_index_build(request))
+        return start_index_job(request, owner=session, timeout=timeout)
+
+    _report(launch)
+
+
+@index_app.command("search")
+def search(
+    ctx: typer.Context,
+    query: str,
+    collection: str = typer.Option("", "--collection"),
+    strategy: str = typer.Option(
+        "", "--strategy", help="Use sparse for keyword-only search without embeddings."
+    ),
+    top_k: int = typer.Option(0, "--top", min=0, max=50),
+):
+    """Search the published generation and verify each hit against the checkout."""
+    from wairu.sessions.code_index_job import run_index_search
+
+    _report(
+        lambda: asyncio.run(
+            run_index_search(
+                (ctx.obj or {}).get("config_path"),
+                query,
+                collection=collection,
+                strategy=strategy,
+                top_k=top_k,
+            )
+        )
+    )

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -199,6 +200,16 @@ class SemantiscanPlugin(WairuPlugin):
             self._llmcore = llmcore
             self._api = None
 
+    async def build_workspace_index(
+        self, path: str, collection: str, *, progress: Callable[[int, int], None] | None = None,
+    ) -> dict[str, Any]:
+        """Rebuild the bound checkout using the session's storage and embedding adapters."""
+        if self._workspace_index is None:
+            raise ValueError("No workspace code index is bound.")
+        return await self._workspace_index.build(
+            self._get_api(), path, collection, self._get_config_dict(), progress=progress,
+        )
+
     # ------------------------------------------------------------------
     # Tools
     # ------------------------------------------------------------------
@@ -234,7 +245,7 @@ class SemantiscanPlugin(WairuPlugin):
         target = collection or self.collection
         if self._workspace_index is not None:
             try:
-                return await self._workspace_index.build(self._get_api(), path, target, self._get_config_dict())
+                return await self.build_workspace_index(path, target)
             except Exception as exc:
                 logger.error("Workspace indexing failed: %s", type(exc).__name__)
                 return {"status": "error", "error": str(exc), "collection": target}
@@ -303,7 +314,8 @@ class SemantiscanPlugin(WairuPlugin):
         try:
             if self._workspace_index is not None:
                 return await self._workspace_index.search(
-                    self._get_api(), query, target, top_k=top_k if top_k > 0 else self.top_k,
+                    None if strategy == "sparse" else self._get_api(),
+                    query, target, top_k=top_k if top_k > 0 else self.top_k,
                     strategy=strategy, retrieval_config=self._get_config_dict().get("retrieval"),
                 )
             batch = await self._get_api().retrieve(

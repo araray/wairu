@@ -75,6 +75,7 @@ async def test_avui_composer_lists_and_reads_scoped_background_jobs(tmp_path, mo
     import sys
 
     from wairu.repl.commands import REPLCommandHandler
+    from wairu.sessions import code_index_job
     from wairu.sessions.journal import default_journal
     from wairu.sessions.process_jobs import ProcessJobs
 
@@ -84,17 +85,30 @@ async def test_avui_composer_lists_and_reads_scoped_background_jobs(tmp_path, mo
     monkeypatch.chdir(tmp_path)
     session = ReviewSession()
     session.session_id = "owner"
+    session.config_path = None
     session._command_handler = REPLCommandHandler(session)
     jobs = ProcessJobs(default_journal(), tmp_path, session.session_id)
-    job = await asyncio.to_thread(
-        jobs.start, [sys.executable, "-c", "print('\x1b[2Jbuild output')"], label="Test build",
-    )
-    target = job["job_id"]
+    (tmp_path / ".git").mkdir()
+    package = tmp_path / "test package"
+    package.mkdir()
+    started = []
+
+    def start(request, *, owner):
+        assert (request.target, owner) == (str(package), "owner")
+        job = jobs.start([sys.executable, "-c", "print('\x1b[2Jbuild output')"], label="Test build")
+        started.append(job["job_id"])
+        return job
+
+    monkeypatch.setattr(code_index_job, "start_index_job", start)
     backend = HeadlessBackend(HeadlessConfig(Size(95, 24)))
     host = WairuAvui(session, backend)
     run = asyncio.create_task(host.run())
     try:
         await wait_for(lambda: "Earlier message" in backend.plain_text())
+        host.composer.set_text('/index "test package"')
+        assert host.composer.submit()
+        await wait_for(lambda: "Code index job" in backend.plain_text() and not host.composer.submission_pending)
+        (target,) = started
         host.composer.set_text("/jobs")
         assert host.composer.submit()
         await wait_for(lambda: "Test build" in backend.plain_text() and not host.composer.submission_pending)

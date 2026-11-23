@@ -100,14 +100,7 @@ class PluginRegistry:
             for plugin_class in BUILTIN_PLUGINS:
                 config = None
                 if plugin_class.name == "semantiscan":
-                    from wairu.workspace_instructions import instruction_scope
-
-                    cwd = Path.cwd().resolve()
-                    root, _ = instruction_scope(cwd)
-                    config = {
-                        **self._plugin_config.get("semantiscan", {}),
-                        "_workspace_scope": (root, cwd, self._plugin_config.get("files", {}).get("allowed_dirs") or ()),
-                    }
+                    config = workspace_semantiscan_config(self._plugin_config)
                 await self._load_plugin_class(plugin_class, source="builtin", config=config)
                 if self.auto_enable_builtin:
                     self._enabled.add(plugin_class.name)
@@ -356,6 +349,17 @@ def workspace_plugin_config(section: Any) -> dict[str, dict[str, Any]]:
             managed_foreground=True, detach_after_seconds=config["jobs"].get("detach_after_seconds", 0),
         )
     return config
+
+
+def workspace_semantiscan_config(plugins: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    from wairu.workspace_instructions import instruction_scope
+
+    cwd = Path.cwd().resolve()
+    root, _ = instruction_scope(cwd)
+    return {
+        **plugins.get("semantiscan", {}),
+        "_workspace_scope": (root, cwd, plugins.get("files", {}).get("allowed_dirs") or ()),
+    }
 
 
 def inject_llmcore_into_plugins(registry: "PluginRegistry", llmcore: Any) -> int:
