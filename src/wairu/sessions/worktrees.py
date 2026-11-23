@@ -142,19 +142,23 @@ def _hash_file(file: Path, before, digest) -> str:
         return hashlib.file_digest(source, lambda: digest).hexdigest()
 
 
+def _checkout_entry(file, before):
+    if stat.S_ISLNK(before.st_mode):
+        content = os.readlink(file)
+    elif stat.S_ISDIR(before.st_mode):
+        content = None
+    elif stat.S_ISREG(before.st_mode):
+        content = _hash_file(file, before, hashlib.sha256())
+    else:
+        raise ValueError("Cannot seal a checkout with a special file")
+    return before.st_mode, content
+
+
 def _checkout_content(path: Path) -> str:
     """Hash the physical checkout without reading through a symbolic link."""
     digest = hashlib.sha256()
     for file, before in _physical_entries(path, skip_nested_git=True):
-        if stat.S_ISLNK(before.st_mode):
-            content = os.readlink(file)
-        elif stat.S_ISDIR(before.st_mode):
-            content = None
-        elif stat.S_ISREG(before.st_mode):
-            content = _hash_file(file, before, hashlib.sha256())
-        else:
-            raise ValueError("Cannot seal a checkout with a special file")
-        row = [file.relative_to(path).as_posix(), before.st_mode, content]
+        row = [file.relative_to(path).as_posix(), *_checkout_entry(file, before)]
         digest.update(json.dumps(row, separators=(",", ":")).encode("ascii") + b"\n")
     return digest.hexdigest()
 

@@ -229,6 +229,27 @@ Use the revision shown by `/goal status` for each decision. After
 Closing the client disarms its local driver. Reopening the client restores the
 recorded round and history, ready for an explicit rearm.
 
+##### Use verifier feedback between goal rounds
+
+Add `--verify-rounds` to the first CLI `goal run` or foreground `/goal run`
+to use the enrolled verifier profile between writer rounds. The checks run
+with your local permissions against copies of the exact settled candidate.
+Each check starts from a fresh copy, and the assignment stays available for
+your review and commit.
+
+If a check fails, the next worker round receives the check names and outcomes.
+Passing checks stop the runner at `ready_for_review`. An unchanged failing
+candidate, changed checkout or interrupted check stops at `blocked` with a
+reason in goal status. The original cap and verifier policy carry across rearm.
+
+```sh
+wairu goal checks "$verification_id" "$check_name" --session "$session"
+```
+
+Copy the candidate verification ID from goal status or history to inspect the
+local receipt and its captured output. After reviewing a passing candidate,
+commit it and run `worktree verify-profile` before recording `goal complete`.
+
 ##### Waive a goal criterion
 
 Run `goal complete` to record the current check results. To accept the

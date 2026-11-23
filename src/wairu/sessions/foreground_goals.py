@@ -9,26 +9,31 @@ from wairu.sessions.verified_goals import GoalRevisionChanged, _revision, read_v
 
 logger = logging.getLogger(__name__)
 _FLAGS = {"--rounds": "limit", "--route": "route", "--budget": "budget"}
-_USAGE = "Use /goal run AT [--rounds N --route INSTANCE/MODEL --budget BUDGET]"
+_USAGE = "Use /goal run AT [--rounds N --route INSTANCE/MODEL --budget BUDGET [--verify-rounds]]"
 
 
 def _request(arguments):
-    positionals = arguments.split()
-    if not positionals or len(positionals) % 2 != 1:
+    positionals = iter(arguments.split())
+    if (at := next(positionals, None)) is None:
         raise ValueError(_USAGE)
-    at, *options = positionals
     values = {}
-    for flag, value in zip(options[::2], options[1::2], strict=True):
+    verify_rounds = False
+    for flag in positionals:
+        if flag == "--verify-rounds" and not verify_rounds:
+            verify_rounds = True
+            continue
         name = _FLAGS.get(flag)
-        if name is None or name in values:
+        value = next(positionals, None)
+        if name is None or name in values or not value or value.startswith("--"):
             raise ValueError(_USAGE)
         values[name] = _revision(value) if name == "limit" else value
-    return _revision(at), {name: values.get(name) for name in _FLAGS.values()}
+    return _revision(at), {**{name: values.get(name) for name in _FLAGS.values()}, "verify_rounds": verify_rounds}
 
 
 def format_goal_driver(view):
     states = {"armed": "armed", "limit_reached": "reached its round limit", "disarmed": "disarmed",
-              "failed": "stopped after a failed round", "pending": "needs recovery", "blocked": "blocked"}
+              "failed": "stopped after a failed round", "pending": "needs recovery", "blocked": "blocked",
+              "ready_for_review": "ready for review"}
     state = states.get(view["state"], "idle")
     return f"Goal runner {state}" + (f" · {view['reason']}" if "reason" in view else "")
 

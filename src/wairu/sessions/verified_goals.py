@@ -62,7 +62,7 @@ def _goal_in(db, workspace, session):
 
 def _version(body):
     if "execution" in body:
-        return 3
+        return 4 if body["execution"].get("verify_rounds") is True else 3
     return 2 if "waiver_signing" in body else 1
 
 
@@ -388,6 +388,8 @@ def format_verified_goal(goal):
                     line += f" · {decision['criterion']} · waiver #{decision['waiver_at']}"
             if round_ := event.get("round"):
                 line += f" · round {round_['ordinal']} {round_['state']} · batch {round_['batch']}"
+                if candidate := round_.get("verification"):
+                    line += f" · candidate checks {candidate['state']} · {candidate['id']}"
             lines.append(line)
         if goal["next_after"] is not None:
             lines.append(f"More history · /goal history {goal['next_after']}")
@@ -406,6 +408,11 @@ def format_verified_goal(goal):
     if execution := goal.get("execution"):
         round_ = execution["round"]
         lines.append(f"Goal round {round_['ordinal']}/{execution['limit']} · {round_['state']} · batch {round_['batch']}")
+        if candidate := round_.get("verification"):
+            lines.append(f"Candidate checks {candidate['state']} · {candidate['id']}")
+            lines.extend(f"  {check['name']} · {check['state']}" for check in candidate["checks"])
+        if blocker := round_.get("blocker"):
+            lines.append(f"Goal blocked · {blocker['code']}")
     evidence = goal.get("evidence", {})
     if evidence:
         lines.append(f"Verification {evidence['state']} · {evidence['base']} → {evidence['head']}")

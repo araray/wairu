@@ -353,6 +353,7 @@ class REPLCommandHandler:
             "/goal status     Inspect the current verified goal\n"
             "/goal track ASSIGNMENT PLAN_REVISION DIGEST\n"
             "/goal run AT [--rounds N --route INSTANCE/MODEL --budget BUDGET]\n"
+            "  Add --verify-rounds on the first run to use the enrolled verifier after each round\n"
             "/goal complete AT BASE HEAD, or /goal pause|resume|cancel AT\n"
             "/goal waive AT CHECK REASON or /goal revoke-waiver AT CHECK\n"
             "/goal history [AFTER]"

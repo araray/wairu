@@ -111,6 +111,146 @@ def _goal_snapshot(plan_host, session):
     return read_verified_goal(journal, str(workspace), session)
 
 
+@pytest.mark.parametrize("repair", [True, False], ids=["repair", "unchanged"])
+async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(plan_host, candidate, repair):
+    workspace, connect, model, transport, _, _ = plan_host
+    cli, assignment, checkout, _, _ = candidate
+    session, goal = await _track_goal(plan_host, assignment)
+    budget = await asyncio.to_thread(cli, "budget", "create", "--usd", "1", "--max-output-tokens", "240")
+    sent = []
+
+    def answer(body):
+        messages = body["messages"]
+        inputs = [m["content"] for m in messages if m["role"] == "user" and "Accepted plan:\n" in m["content"]]
+        latest = inputs[-1]
+        sent.append(latest)
+        if "Round 1 of 3" in latest:
+            assert "Previous candidate verifier checks" not in latest
+            if not transport.native_feedback(messages, "first-edit"):
+                return "first-edit", "patch_file", {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 0"}
+        else:
+            assert "Round 2 of 3" in latest
+            assert "Previous candidate verifier checks:\n- syntax: passed\n- behavior: failed" in latest
+            assert "Traceback" not in latest and str(workspace.parent) not in latest
+            if repair and not transport.native_feedback(messages, "repair"):
+                return "repair", "patch_file", {"path": "answer.py", "old_string": "value = 0", "new_string": "value = 2"}
+        return "Candidate prepared for review. GOAL_COMPLETE"
+
+    model.answer = answer
+    editor = EditorClient(workspace)
+    async with connect(editor) as (connection, _):
+        await _initialize(connection, notices=True)
+        await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+        armed = await _prompt(connection, session,
+            f"/goal run {goal['at']} --rounds 3 --route deepseek/{transport.MODEL} --budget {budget['budget_id']} --verify-rounds")
+        assert armed.field_meta["wairu.dev/goalDriver"]["state"] == "armed"
+        await asyncio.wait_for(editor.background_notice.wait(), 30)
+        result = (await _prompt(connection, session, "/goal status")).field_meta
+        assert result["wairu.dev/goalDriver"]["state"] == ("ready_for_review" if repair else "blocked")
+        history = (await _prompt(connection, session, "/goal history")).field_meta["wairu.dev/goalHistory"]
+    current = result["wairu.dev/goal"]
+    assert current["state"] == "active" and "evidence" not in current
+    settled = [event["round"] for event in history["events"] if event["event"] == "goal.round.settled"]
+    assert [row["ordinal"] for row in settled] == [1, 2]
+    first, second = (row["verification"] for row in settled)
+    assert first["state"] == "failed" and first["checks"][1]["state"] == "failed"
+    local_receipt = await asyncio.to_thread(cli, "goal", "checks", first["id"], "behavior", "--session", session)
+    assert local_receipt["seq"] == first["checks"][1]["seq"] and "AssertionError" in local_receipt["stderr"]
+    hidden = await asyncio.to_thread(cli, "goal", "checks", first["id"], "behavior", "--session", "different-session", code=2)
+    assert "no receipt" in hidden
+    if repair:
+        assert second["state"] == "passed" and second["content_sha256"] != first["content_sha256"]
+    else:
+        assert second["state"] == "candidate_unchanged" and second["previous"] == first["id"]
+        assert settled[1]["blocker"] == {"code": "candidate_unchanged", "verification": second["id"]}
+    count = len(sent)
+    resumed = await asyncio.to_thread(cli, "goal", "run", current["at"], "--session", session, code=0 if repair else 1)
+    assert resumed["outcome"] == result["wairu.dev/goalDriver"]["state"] and len(sent) == count
+    assert (workspace / "answer.py").read_text() == "value = 1\n"
+    assert (checkout / "answer.py").read_text() == f"value = {2 if repair else 0}\n"
+    assert git(checkout, "rev-parse", "HEAD").strip() == assignment["base"]
+    if repair:
+        denied = await asyncio.to_thread(
+            cli, "goal", "complete", current["at"], assignment["base"], assignment["base"], "--session", session, code=2,
+        )
+        assert "clean checkout" in denied
+        head = await asyncio.to_thread(write_commit, checkout, "answer.py", "value = 2\n")
+        committed = await asyncio.to_thread(cli, "worktree", "verify-profile", assignment["assignment"],
+                                            "--base", assignment["base"], "--head", head)
+        finished = await asyncio.to_thread(cli, "goal", "complete", current["at"], assignment["base"], head, "--session", session)
+        assert finished["state"] == "completed" and finished["evidence"] == committed
+
+
+@pytest.mark.skipif(os.name != "posix", reason="kills a coordinator after a real verifier effect")
+async def test_goal_candidate_checks_recover_without_repeating_an_uncertain_effect(plan_host, candidate):
+    workspace, _, model, transport, command, env = plan_host
+    cli, assignment, _, _, entered = candidate
+    session, goal = await _track_goal(plan_host, assignment)
+    budget = await asyncio.to_thread(cli, "budget", "create", "--usd", "1", "--max-output-tokens", "200")
+    sent = []
+
+    def answer(body):
+        sent.append(body)
+        if not transport.native_feedback(body["messages"], "candidate-edit"):
+            return "candidate-edit", "patch_file", {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2"}
+        return "Candidate prepared. GOAL_COMPLETE"
+
+    model.answer = answer
+    marker = workspace.parent / "candidate-check-finished"
+    cut = """\
+import sys
+import time
+from pathlib import Path
+from wairu.cli.main import app
+from wairu.sessions import goal_candidate_checks
+
+marker = Path(sys.argv.pop(1))
+original = goal_candidate_checks._preserved
+count = 0
+
+def hold(*args):
+    global count
+    count += 1
+    if count == 2:
+        marker.touch()
+        time.sleep(30)
+    return original(*args)
+
+goal_candidate_checks._preserved = hold
+app()
+"""
+    coordinator = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", cut, str(marker), *command[1:], "goal", "run", str(goal["at"]),
+        "--session", session, "--rounds", "2", "--route", f"deepseek/{transport.MODEL}",
+        "--budget", budget["budget_id"], "--verify-rounds", cwd=workspace, env=env,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        async with asyncio.timeout(20):
+            while not marker.exists():
+                if coordinator.returncode is not None:
+                    output, errors = await coordinator.communicate()
+                    pytest.fail((output + errors).decode())
+                await asyncio.sleep(0.03)
+        assert entered.exists()
+        current = await asyncio.to_thread(_goal_snapshot, plan_host, session)
+        assert current["execution"]["round"]["state"] == "pending"
+    finally:
+        if coordinator.returncode is None:
+            coordinator.kill()
+        await asyncio.wait_for(coordinator.communicate(), timeout=10)
+
+    await asyncio.to_thread(entered.unlink)
+    count = len(sent)
+    recovered = await asyncio.to_thread(cli, "goal", "run", current["at"], "--session", session, code=1)
+    assert recovered["outcome"] == "blocked" and not entered.exists() and len(sent) == count
+    round_ = recovered["goal"]["execution"]["round"]
+    proof = round_["verification"]
+    assert proof["state"] == "unconfirmed"
+    assert [(row["name"], row["state"]) for row in proof["checks"]] == [("syntax", "passed"), ("behavior", "unconfirmed")]
+    assert round_["blocker"] == {"code": "unconfirmed", "verification": proof["id"]}
+
+
 async def test_acp_goal_driver_waits_for_a_conversation_owned_by_another_connection(plan_host, candidate):
     workspace, connect, model, transport, _, _ = plan_host
     cli, assignment, _, _, _ = candidate

@@ -32,7 +32,7 @@ def effect_for(goal):
     return {"goal": goal["id"], "ordinal": round_["ordinal"], "at": round_["at"], "batch": round_["batch"]}
 
 
-def _request(goal, plan, ordinal, limit, previous):
+def _request(goal, plan, ordinal, limit, previous, feedback=None):
     description = f"Work on verified goal {goal['id']} (round {ordinal}/{limit})"
     instructions = (
         f"Round {ordinal} of {limit}. Use the assigned worktree to implement or refine the accepted plan. "
@@ -41,6 +41,9 @@ def _request(goal, plan, ordinal, limit, previous):
         "the candidate for the operator to verify. Report changes, remaining work, and uncertainties.\n\n"
         f"Accepted plan:\n{plan['markdown']}"
     )
+    if feedback:
+        status = "\n".join(f"- {row['name']}: {row['state']}" for row in feedback["checks"])
+        instructions += "\n\nPrevious candidate verifier checks:\n" + status
     assignment = goal["assignment"]
     manifest = {"description": description, "items": [assignment]}
     if previous:
@@ -54,7 +57,20 @@ def _request(goal, plan, ordinal, limit, previous):
     return arguments, contract_digest(manifest)
 
 
-def prepare_round(journal, workspace, session, at, authority, *, limit=None):
+def round_outcome(execution):
+    round_ = execution["round"]
+    if "blocker" in round_:
+        return "blocked"
+    if round_["state"] == "failed":
+        return "failed"
+    if round_.get("verification", {}).get("state") == "passed":
+        return "ready_for_review"
+    if round_["state"] == "settled" and round_["ordinal"] == execution["limit"]:
+        return "limit_reached"
+    return None
+
+
+def prepare_round(journal, workspace, session, at, authority, *, limit=None, verify_rounds=False):
     """Reserve the next ordinal or return the identical pending round after a restart."""
     with journal.transaction(write=True) as db:
         goal = _goal_in(db, workspace, session)
@@ -63,30 +79,36 @@ def prepare_round(journal, workspace, session, at, authority, *, limit=None):
         plan = _live_plan(db, workspace, session, goal)
         execution = goal.get("execution")
         if execution:
-            if limit is not None:
+            if limit is not None or verify_rounds:
                 raise ValueError("This goal already has a recorded round limit and route. Resume with its revision alone.")
             if authority != execution["authority"]:
                 raise JournalConflict("The original goal runner route, store, budget or tool policy changed")
             previous = execution["round"]
-            if previous["state"] == "failed" or (previous["state"] == "settled" and previous["ordinal"] == execution["limit"]):
+            if round_outcome(execution):
                 return goal, None
             limit = execution["limit"]
             if previous["state"] == "pending":
-                args, digest = _request(goal, plan, previous["ordinal"], limit, previous["source"])
+                args, digest = _request(goal, plan, previous["ordinal"], limit, previous["source"], previous.get("feedback"))
                 if digest != previous["request_sha256"]:
                     raise JournalConflict("The pending goal round prompt differs from its recorded request")
                 return goal, args
             ordinal, source = previous["ordinal"] + 1, f"{previous['batch']}/1"
+            feedback = previous.get("verification")
         else:
             if type(limit) is not int or not 1 <= limit <= MAX_ROUNDS:
                 raise ValueError(f"Choose between 1 and {MAX_ROUNDS} goal rounds")
             if worktree_owner(db, goal["assignment"]) is not None:
                 raise JournalConflict("The goal needs a worktree without an assigned swarm writer")
             ordinal, source = 1, None
-        args, digest = _request(goal, plan, ordinal, limit, source)
+            feedback = None
+        args, digest = _request(goal, plan, ordinal, limit, source, feedback)
         round_ = {"ordinal": ordinal, "source": source, "state": "pending", "at": at + 1,
                   "batch": uuid5(UUID(goal["id"]), f"round:{ordinal}").hex, "request_sha256": digest}
-        run = {"limit": limit, "authority": authority, "round": round_}
+        if feedback:
+            round_["feedback"] = feedback
+        run = {**(execution or {}), "limit": limit, "authority": authority, "round": round_}
+        if verify_rounds:
+            run["verify_rounds"] = True
         goal = _append(journal, db, workspace, session, goal, "goal.round.opened", {**_body(goal), "execution": run})
         return goal, args
 
@@ -135,7 +157,7 @@ def require_goal_effect(db, receipt, effect, *, opened=None, current=False):
         raise ValueError("The worker request differs from the admitted goal worktree, policy or instructions")
 
 
-def settle_round(journal, workspace, session, effect, sealed, at):
+def settle_round(journal, workspace, session, effect, sealed, at, verification=None):
     with journal.transaction(write=True) as db:
         goal = _goal_in(db, workspace, session)
         if goal.get("id") != effect["goal"]:
@@ -151,6 +173,16 @@ def settle_round(journal, workspace, session, effect, sealed, at):
             raise JournalConflict("The worker result does not belong to the recorded goal worktree")
         settled = {**round_, "state": "settled" if sealed["ok"] else "failed",
                    "generation": sealed["generation"], "worker": members[0]["agent_id"]}
+        if sealed["ok"] and run.get("verify_rounds"):
+            checkpoint = members[0].get("worktree_checkpoint", {})
+            if (not verification or verification["batch"] != round_["batch"]
+                or verification["assignment"] != goal["assignment"]
+                or verification["profile_sha256"] != goal["profile_sha256"]
+                or any(verification[key] != checkpoint.get(key) for key in ("head", "content_sha256"))):
+                raise JournalConflict("The goal round lacks checks for its settled candidate")
+            settled["verification"] = verification
+            if verification["state"] not in {"passed", "failed"}:
+                settled["blocker"] = {"code": verification["state"], "verification": verification["id"]}
         uninterrupted = goal["at"] == at and goal["state"] == "active"
         goal = _append(journal, db, workspace, session, goal, "goal.round.settled",
                        {**_body(goal), "execution": {**run, "round": settled}})

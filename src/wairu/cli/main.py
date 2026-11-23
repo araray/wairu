@@ -940,6 +940,7 @@ def goal(
     rounds: Optional[int] = typer.Option(None, "--rounds", help="Total round limit for the first verified goal run."),
     route: Optional[str] = typer.Option(None, "--route", help="Configured INSTANCE/MODEL for the first goal run."),
     budget: Optional[str] = typer.Option(None, "--budget", help="Workspace spending budget for the first goal run."),
+    verify_rounds: bool = typer.Option(False, "--verify-rounds", help="Run the enrolled verifier against each settled candidate."),
 ) -> None:
     """
     Manage goals.
@@ -951,7 +952,8 @@ def goal(
         clear    Clear all goals
 
     Recorded session actions use --session SESSION with status, track, pause,
-    resume, cancel, complete, waive, revoke-waiver or history.
+    resume, cancel, complete, waive, revoke-waiver or history. Use
+    goal checks VERIFICATION CHECK --session SESSION to read one local check receipt.
     Use goal run AT --session SESSION --rounds N --route INSTANCE/MODEL --budget BUDGET
     for bounded work on an accepted plan. Reopen an interrupted run with the current
     revision and session alone.
@@ -973,10 +975,21 @@ def goal(
 
         if not session or not goal_text or operands:
             raise typer.BadParameter("Use goal run AT --session SESSION")
-        goal_run_command(ctx.obj or {}, default_journal(), session, goal_text, rounds, route, budget)
+        goal_run_command(ctx.obj or {}, default_journal(), session, goal_text, rounds, route, budget, verify_rounds)
         return
-    if any(value is not None for value in (rounds, route, budget)):
-        raise typer.BadParameter("--rounds, --route and --budget apply to goal run")
+    if verify_rounds or any(value is not None for value in (rounds, route, budget)):
+        raise typer.BadParameter("--rounds, --route, --budget and --verify-rounds apply to goal run")
+    if action == "checks":
+        from wairu.sessions.goal_candidate_checks import read_candidate_check
+
+        if not session or not goal_text or not operands or len(operands) != 1:
+            raise typer.BadParameter("Use goal checks VERIFICATION CHECK --session SESSION")
+        try:
+            receipt = read_candidate_check(default_journal(), str(Path.cwd().resolve()), session, goal_text, operands[0])
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        typer.echo(json.dumps(receipt, ensure_ascii=False))
+        return
     if action in VERIFIED_GOAL_ACTIONS:
         if not session:
             raise typer.BadParameter("Choose the recorded session with --session")
