@@ -116,7 +116,7 @@ def _read_preset(section: dict, name: str) -> CouncilPreset:
     if not isinstance(roles, dict) or not all(isinstance(v, str) for v in roles.values()):
         raise ValueError("Preset roles must map voting seat names to qualified Grimoire role IDs")
     selected_roles = seat_roles([f"{key}={value}" for key, value in roles.items()], seats)
-    order = council_order(entry.get("order", "concurrent"))
+    order = council_order(entry.get("order", "concurrent"), facilitator, rounds)
     knowledge = council_knowledge(entry.get("knowledge", "previous-round"), order)
     return CouncilPreset(
         name, revision, seats, rounds, facilitator, tuple(selected_roles.items()), order=order, knowledge=knowledge,

@@ -1346,6 +1346,8 @@ def run_cli_with_fixture_provider():
             brief = json.loads(context[-1].content)
             if "source_round" in brief:
                 reply = {"challenges": []}
+                if any("Add two fields" in (m.content or "") for m in context if m.role == "system"):
+                    reply.update(order=[row["seat"] for row in reversed(brief["previous_round"])], reason="Hear the critic first.")
             else:
                 reply = {"choice": "A", "rationale": "Verified.", "strongest_objection": "Cost.",
                          "verification": "Measure the rollback."}
@@ -1396,8 +1398,9 @@ if __name__ == "__main__":
         asyncio.run(WairuAvui(ReviewSession()).run())
 
 
-@pytest.mark.parametrize("change_preset", [False, True], ids=["original", "changed-after-preview"])
-def test_keyboard_council_picker_runs_exact_preset_and_returns_to_chat(tmp_path, monkeypatch, change_preset):
+@pytest.mark.parametrize(("change_preset", "directed"), [(False, False), (True, False), (False, True)],
+                         ids=["original", "changed-after-preview", "facilitator-order"])
+def test_keyboard_council_picker_runs_exact_preset_and_returns_to_chat(tmp_path, monkeypatch, change_preset, directed):
     import os
     import sys
     from pathlib import Path
@@ -1412,6 +1415,7 @@ def test_keyboard_council_picker_runs_exact_preset_and_returns_to_chat(tmp_path,
         '[storage.vector]\ntype=""\n[embedding]\nenabled=false\n'
         f'[storage.session]\ntype="json"\npath={json.dumps(str(tmp_path / "sessions"))}\n'
         '[wairu.council.presets.pair]\nrevision=2\nseats=["reader=fixture/one","critic=fixture/two"]\n'
+        + ('max_rounds=2\nfacilitator="fixture/mod"\norder="facilitator"\n' if directed else "")
     )
     down = b"\x1b[B"
     def start_vote():
@@ -1438,7 +1442,7 @@ def test_keyboard_council_picker_runs_exact_preset_and_returns_to_chat(tmp_path,
         [(b"Enter sends", b"/council\r"), (b"Preset", b"\r"), (b"brief", b"\r"),
          (b"Decision question", b"Ship the parser?\r"), (b"brief", down + b"\r"),
          (b"option", b"A\r"), (b"brief", down * 2 + b"\r"),
-         (b"option", b"B\r"), (b"brief", down * 5 + b"\r"),
+         (b"option", b"B\r"), (b"brief", down * (6 if directed else 5) + b"\r"),
          *after_preview, (b"Recommendation", b"/quit\r")],
         cwd=tmp_path, dimensions=(24, 80), line_input=False,
     )
@@ -1448,6 +1452,9 @@ def test_keyboard_council_picker_runs_exact_preset_and_returns_to_chat(tmp_path,
     assert memo["preset"]["name"] == "pair" and memo["preset"]["revision"] == (3 if change_preset else 2)
     assert memo["roster_preview"]["one_attempt_total_nusd"] is None
     assert memo["roster_preview"]["seats"][1]["model"] == ("three" if change_preset else "two")
+    if directed:
+        assert memo["order"] == "facilitator"
+        assert memo["voting_order"] == {"seats": ["critic", "reader"], "source": "facilitator", "reason": "Hear the critic first."}
 
 
 @pytest.mark.parametrize("change_source, workspace", [(False, False), (True, False), (True, True)],

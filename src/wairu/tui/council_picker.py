@@ -184,13 +184,14 @@ class CouncilPicker:
             label = self.moderator.target if self.moderator else "none"
             choices.append((f"Facilitator · {label}", partial(self.instances, True)))
         choices.append((f"Voting order · {self.order}", self.toggle_order))
-        if self.order == "fixed":
+        if self.order != "concurrent":
             label = "earlier voters in this round" if self.knowledge == "latest" else "sealed previous round"
             choices.append((f"Ballot visibility · {label}", self.toggle_knowledge))
         self.menu("Council seats", [*choices, ("Choose a preset", self.home)])
 
     def toggle_order(self):
-        self.order = "fixed" if self.order == "concurrent" else "concurrent"
+        choices = ("concurrent", "fixed", "facilitator") if self.moderator else ("concurrent", "fixed")
+        self.order = choices[(choices.index(self.order) + 1) % len(choices)]
         if self.order == "concurrent":
             self.knowledge = "previous-round"
         self.custom()
@@ -209,6 +210,8 @@ class CouncilPicker:
         self.rounds = n
         if n == 1:
             self.moderator = None
+            if self.order == "facilitator":
+                self.order = "fixed"
         self.custom()
 
     def edit_seat(self, index):
@@ -224,7 +227,7 @@ class CouncilPicker:
             self.custom()
 
         moves = []
-        if self.order == "fixed":
+        if self.order != "concurrent":
             if index > 0:
                 moves.append(("Move seat earlier", partial(move, index - 1)))
             if index < len(self.seats) - 1:
@@ -290,6 +293,8 @@ class CouncilPicker:
 
             def remove():
                 self.moderator = None
+                if self.order == "facilitator":
+                    self.order = "fixed"
                 self.custom()
 
             choices.append(("Remove facilitator", remove))
@@ -567,7 +572,7 @@ class CouncilPicker:
                 for spec in specs:
                     args.extend(("--seat", spec))
                 args.extend(("--max-rounds", str(rounds)))
-                if order == "fixed":
+                if order != "concurrent":
                     args.extend(("--order", order))
                 if knowledge == "latest":
                     args.extend(("--knowledge", knowledge))
@@ -614,6 +619,8 @@ class CouncilPicker:
                 lines.append(f"Preset {self.selected.name} · revision {self.selected.revision}")
             if order == "fixed":
                 lines.append("Voting order · one at a time in roster order")
+            elif order == "facilitator":
+                lines.append("Voting order · facilitator chooses follow-ups")
             if knowledge == "latest":
                 lines.append("Ballot visibility · earlier voters in this round")
             possible = "possible " if "all_candidates_total_nusd" in report else ""

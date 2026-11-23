@@ -485,13 +485,17 @@ def format_timeline_entry(entry):
                        ("retry_authorized_sequence", "Retry authorized at"),
                        ("pressure_sequence", "History compaction decision"),
                        ("start_sequence", "Request start"), ("return_sequence", "Request result"),
-                       ("facilitator_result_sequence", "Sealed facilitator receipt")):
+                       ("facilitator_result_sequence", "Sealed facilitator receipt"),
+                       ("voting_order_sequence", "Voting order receipt")):
         if key in entry:
             lines.append(f"  {label} · journal #{entry[key]}")
     if "sealed_seats" in entry:
         lines.append(f"  Verified seat receipts · {len(entry['sealed_seat_sequences'])} of {entry['sealed_seats']}")
     if "seats" in entry:
         lines.append(f"  Roster · {entry['seats']} seats")
+    if "voting_order" in entry:
+        positions = ", ".join(str(ordinal) for ordinal in entry["voting_order"])
+        lines.append(f"  Voting order · {positions} · {entry['voting_order_source']}")
     for ballot in entry.get("peer_ballots", ()):
         state = ballot["state"].replace("_", " ")
         lines.append(f"  Earlier seat {ballot['ordinal']} · {state} · journal #{ballot['return_sequence']}")

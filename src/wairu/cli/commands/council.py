@@ -28,6 +28,7 @@ from wairu.sessions.council_review import (
 from wairu.sessions.council_roles import (
     BASE_SPELL,
     bind_voter,
+    facilitator_system,
     role_catalog,
     seat_roles,
     voter_roles,
@@ -250,16 +251,16 @@ async def pin_worktree_review(selector: str, budget: str, ctx: dict) -> dict:
         )
         if preview["one_attempt_total_nusd"] is None:
             raise ValueError("Pinned worktree review requires a quote for every seat")
-        prompts = _worktree_prompts(runtime, selected.facilitator, selected.knowledge)
+        prompts = _worktree_prompts(runtime, selected.facilitator, selected.knowledge, selected.order)
         return reviewer_profile(selected.snapshot(), preview["sha256"], prompts, workspace, budget)
     finally:
         await llm.close()
 
 
-def _worktree_prompts(runtime, facilitator, knowledge) -> str:
+def _worktree_prompts(runtime, facilitator, knowledge, order) -> str:
     return reviewer_prompts_digest(
         voter_system(runtime, knowledge),
-        runtime.render_system("wairu/council/facilitate") if facilitator else None,
+        facilitator_system(runtime, order) if facilitator else None,
     )
 
 
@@ -367,7 +368,7 @@ async def consult_options(
             if rounds < 2:
                 raise ValueError("--facilitator requires --max-rounds 2 or 3")
             moderator = Seat.from_spec("facilitator=" + facilitator)
-    order = selected.order if selected else council_order("concurrent" if order is None else order)
+    order = selected.order if selected else council_order("concurrent" if order is None else order, moderator, rounds)
     knowledge = selected.knowledge if selected else council_knowledge(
         "previous-round" if knowledge is None else knowledge, order,
     )
@@ -420,7 +421,7 @@ async def consult_options(
                 bind_destinations=bool(policy and policy["version"] == 2), order=order, knowledge=knowledge,
             )
             if policy and (result["sha256"] != expected_roster
-                           or _worktree_prompts(runtime, moderator, knowledge) != policy["prompts_sha256"]):
+                           or _worktree_prompts(runtime, moderator, knowledge, order) != policy["prompts_sha256"]):
                 raise ValueError("The pinned worktree reviewer roster or instructions changed")
         finally:
             if session is None:
@@ -435,7 +436,7 @@ async def consult_options(
         )
     parent = (
         review_owner(session)
-        if review_between_rounds or pooled or order == "fixed"
+        if review_between_rounds or pooled or order != "concurrent"
         else (getattr(session, "llmcore_session_id", None) or "operator")
     )
     if policy:
@@ -456,7 +457,7 @@ async def consult_options(
     )
     with (
         writer.claim()
-        if writer and (review_between_rounds or guarded_stream or worktree is not None or order == "fixed")
+        if writer and (review_between_rounds or guarded_stream or worktree is not None or order != "concurrent")
         else nullcontext()
     ):
         if not policy or not await asyncio.to_thread(_has_council, writer):
@@ -1136,10 +1137,10 @@ def run(
         help="Later rounds see the preceding round's sealed ballots.",
     ),
     order: str | None = typer.Option(
-        None, "--order", help="Concurrent (default) or fixed. Fixed runs voters one at a time in roster order.",
+        None, "--order", help="Concurrent (default), fixed roster order, or facilitator-chosen order for follow-up rounds.",
     ),
     knowledge: str | None = typer.Option(
-        None, "--knowledge", help="Previous-round (default) or latest. Latest shares eligible earlier ballots in fixed order.",
+        None, "--knowledge", help="Previous-round (default) or latest. Latest shares eligible earlier ballots in sequential rounds.",
     ),
     review_between_rounds: bool = typer.Option(
         False,
@@ -1179,12 +1180,19 @@ def run(
     raise typer.Exit(council_exit_code(report))
 
 
+def _format_voting_order(plan: dict) -> str:
+    reason = plan["reason"] if plan["source"] == "facilitator" else plan["reason"].replace("_", " ")
+    return f"  Voting sequence · {', '.join(plan['seats'])} · {plan['source']} · {reason}"
+
+
 def format_memo(report: dict) -> str:
     """Render the council's evidence and explicit stances in the parent terminal."""
     if report["status"] in {"incomplete", "running", "paused"}:
         lines = [f"Council {report['council_id']} · {report['status']}"]
         if report.get("order") == "fixed":
             lines.append("Voting order · fixed roster order")
+        elif report.get("order") == "facilitator":
+            lines.append("Voting order · facilitator chooses follow-ups")
         if report.get("knowledge") == "latest":
             lines.append("Ballot visibility · earlier voters in this round")
         pending = {}
@@ -1221,6 +1229,8 @@ def format_memo(report: dict) -> str:
                 pending.pop(("facilitator", body["for_round"], ""), None)
                 status = f"{body['status']} · late after pause #{body['late_at']}" if "late_at" in body else body["status"]
                 lines.append(f"Round {body['for_round']} · facilitator · {status}")
+                if plan := body.get("voting_order"):
+                    lines.append(_format_voting_order(plan))
             elif kind == "owner.pause_resolved":
                 request = body["request"]
                 for item in body["requests"]:
@@ -1260,6 +1270,8 @@ def format_memo(report: dict) -> str:
     lines = [report["question"]]
     if report.get("order") == "fixed":
         lines.append("Voting order · fixed roster order")
+    elif report.get("order") == "facilitator":
+        lines.append("Voting order · facilitator chooses follow-ups")
     if report.get("knowledge") == "latest":
         lines.append("Ballot visibility · earlier voters in this round")
     evidence = report.get("review_evidence") or {}
@@ -1275,6 +1287,8 @@ def format_memo(report: dict) -> str:
         lines.append(f"Preset {saved['name']} · revision {saved['revision']} · {saved['sha256']}")
     for index, result in enumerate(report.get("rounds", [report]), 1):
         lines.append(f"Round {index} · {result['status']}")
+        if plan := result.get("voting_order"):
+            lines.append(_format_voting_order(plan))
         if refresh := result.get("source_refresh"):
             lines.append(
                 "Source review · " + (", ".join(refresh["review_seats"]) or "all ballots carried")
@@ -1440,7 +1454,7 @@ async def council_command(
             '/council run --question "Decision?" --option A --option B '
             "--seat reviewer=PROVIDER/MODEL --seat verifier=PROVIDER/MODEL\n"
             "Use /council roles to inspect voting instructions and --seat-role NAME=ID to select them. Add --max-rounds 2 --facilitator PROVIDER/MODEL for a moderated follow-up. "
-            "Use --order fixed for one voter at a time and --knowledge latest to share eligible earlier ballots. Use --review-between-rounds for owner decisions or --record to reopen the memo. --question-file, --seat-timeout, --budget, "
+            "Use --order fixed for roster order or --order facilitator for a facilitator-chosen follow-up. Add --knowledge latest to share eligible earlier ballots. Use --review-between-rounds for owner decisions or --record to reopen the memo. --question-file, --seat-timeout, --budget, "
             "and --guarded-stream for supported budgeted seats are available. "
             "Use /council show ID to get the active round and its pause command. "
             "Use --worktree ID --base SHA --head SHA --verification SEQ for a pinned patch review. "
@@ -1549,6 +1563,8 @@ async def council_command(
                 lines.append("  " + ", ".join(row["seats"]))
                 if row.get("order") == "fixed":
                     lines.append("  Voting order · fixed roster order")
+                elif row.get("order") == "facilitator":
+                    lines.append("  Voting order · facilitator chooses follow-ups")
                 if row.get("knowledge") == "latest":
                     lines.append("  Ballot visibility · earlier voters in this round")
                 for name, role_id in row.get("roles", {}).items():

@@ -61,8 +61,8 @@ class CouncilTimeline:
                 if isinstance(member, dict) and isinstance(member.get("seat"), str)
             }
             entry["seats"] = len(self.roster)
-            if body.get("order") == "fixed":
-                entry["order"] = "fixed"
+            if body.get("order") in ("fixed", "facilitator"):
+                entry["order"] = body["order"]
             if body.get("knowledge") == "latest":
                 entry["knowledge"] = "latest"
         for key, value in (("round", body.get("round", body.get("for_round"))),
@@ -100,8 +100,17 @@ class CouncilTimeline:
                 seal = self._prior(body.get("source_seal_sequence"), "round.sealed")
                 if seal and _positive(source_round) and seal.get("round") == source_round == entry["round"] - 1:
                     entry["source_seal_sequence"] = seal["sequence"]
-            if role == "seat" and "peer_ballots" in body and "ordinal" in entry:
-                entry["peer_ballots"] = self._earlier_ballots(entry, body["peer_ballots"])
+            if role == "seat" and "ordinal" in entry:
+                voting_order = list(self.roster.values())
+                if "voting_order_sequence" in body:
+                    order = self._prior(body["voting_order_sequence"], "facilitator.returned")
+                    if order and _scope(order)[:2] == scope[:2] and "voting_order" in order:
+                        voting_order = order["voting_order"]
+                        entry["voting_order_sequence"] = order["sequence"]
+                    else:
+                        voting_order = []
+                if "peer_ballots" in body:
+                    entry["peer_ballots"] = self._earlier_ballots(entry, body["peer_ballots"], voting_order)
             if boundary := self.owner_boundaries.get(scope[:2]):
                 entry["owner_boundary_sequence"] = boundary
             if retry := self.retries.get(scope):
@@ -121,6 +130,13 @@ class CouncilTimeline:
             if pause and (pause.get("round"), pause.get("brief_revision")) == scope[:2]:
                 entry["late_at"] = pause["sequence"]
             return
+        if role == "facilitator" and isinstance(plan := body.get("voting_order"), dict):
+            names = plan.get("seats")
+            if (isinstance(names, list) and len(names) == len(self.roster)
+                and all(isinstance(name, str) for name in names) and self.roster.keys() == set(names)
+                and plan.get("source") in ("facilitator", "roster")):
+                entry["voting_order"] = [self.roster[name] for name in names]
+                entry["voting_order_source"] = plan["source"]
         if role == "facilitator" or "ordinal" in entry:
             self.results[scope[:4]] = (sequence, contract_digest(record))
 
@@ -130,10 +146,11 @@ class CouncilTimeline:
             return row
         return None
 
-    def _earlier_ballots(self, entry, ballots):
+    def _earlier_ballots(self, entry, ballots, voting_order):
         rows = []
-        if not isinstance(ballots, list):
+        if not isinstance(ballots, list) or entry["ordinal"] not in voting_order:
             return rows
+        earlier_positions = set(voting_order[:voting_order.index(entry["ordinal"])])
         for ballot in ballots:
             if not isinstance(ballot, dict) or not isinstance(ballot.get("seat"), str):
                 continue
@@ -142,7 +159,7 @@ class CouncilTimeline:
             state = ballot.get("state")
             if (
                 prior is not None and position == prior.get("ordinal") and position is not None
-                and position < entry["ordinal"] and _scope(prior)[:2] == _scope(entry)[:2]
+                and position in earlier_positions and _scope(prior)[:2] == _scope(entry)[:2]
                 and "late_at" not in prior and state in ("included", "withheld", "no_ballot")
                 and (state == "withheld" or (state == "included") == (prior.get("outcome") in ("voted", "abstained")))
             ):

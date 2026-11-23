@@ -2453,6 +2453,14 @@ voter can read another ballot only when it has access to all passages granted
 to that ballot's author. The private council timeline links the included or
 withheld outcome to the original return receipt.
 
+With two or three rounds and a configured facilitator, choose **Voting order →
+facilitator** to let it order each follow-up. The CLI setting is `--order
+facilitator` and a preset uses `order = "facilitator"`. The first round uses the
+roster order. Later rounds use the facilitator's complete seat sequence or fall
+back to the roster order when it cannot provide one. The memo shows which
+sequence ran and why. **Ballot visibility** can also show earlier voters in that
+sequence.
+
 Enter the question and at least two distinct alternatives. To share a spending
 limit, enter a workspace budget ID from `wairu budget create`. **Preview council**
 lists each seat’s configured instance, underlying adapter, model and price per

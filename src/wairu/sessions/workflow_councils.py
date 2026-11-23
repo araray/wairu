@@ -11,7 +11,7 @@ from functools import partial
 from wairu.sessions.council import CouncilRosterChanged, Seat, council_roster, deliberate
 from wairu.sessions.council_presets import restore_preset
 from wairu.sessions.council_review import CouncilReview
-from wairu.sessions.council_roles import voter_roles, voter_system
+from wairu.sessions.council_roles import facilitator_system, voter_roles, voter_system
 from wairu.sessions.journal import JournalWriter
 from wairu.sessions.spending import require_guarded_chat
 from wairu.sessions.workflow_council_binding import WORKFLOW_EVIDENCE_GUIDANCE, require_parent
@@ -30,8 +30,8 @@ def enroll_council(client, ledger, preset, runtime, budget: str) -> dict:
         raise ValueError("Workflow councils need destination-bound llmcore requests")
     limit = min(1200, ledger.status(budget)["output_token_limit"])
     system = voter_system(runtime, preset.knowledge) + WORKFLOW_EVIDENCE_GUIDANCE
-    facilitator_system = (
-        runtime.render_system("wairu/council/facilitate") + WORKFLOW_EVIDENCE_GUIDANCE
+    facilitator_prompt = (
+        facilitator_system(runtime, preset.order) + WORKFLOW_EVIDENCE_GUIDANCE
         if preset.facilitator
         else None
     )
@@ -56,7 +56,7 @@ def enroll_council(client, ledger, preset, runtime, budget: str) -> dict:
     return {
         "preset": preset.snapshot(),
         "roster": roster,
-        "prompts_sha256": reviewer_prompts_digest(system, facilitator_system),
+        "prompts_sha256": reviewer_prompts_digest(system, facilitator_prompt),
         "seat_seconds": _SEAT_SECONDS,
     }
 

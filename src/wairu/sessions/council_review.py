@@ -71,6 +71,7 @@ WORKFLOW_COUNCIL_VERSION = 16
 WORKFLOW_POOL_COUNCIL_VERSION = 17
 ORDERED_VERSION = 18
 LATEST_KNOWLEDGE_VERSION = 19
+FACILITATOR_ORDER_VERSION = 20
 _STREAM_TRANSPORTS = {
     11: "guarded-text-stream-v1", SCHEDULED_STREAM_VERSION: SCHEDULED_STREAM_TRANSPORT,
     POOLED_STREAM_VERSION: POOLED_STREAM_TRANSPORT,
@@ -79,7 +80,7 @@ _STREAM_TRANSPORTS = {
     WORKFLOW_COUNCIL_VERSION: SCHEDULED_STREAM_TRANSPORT,
     WORKFLOW_POOL_COUNCIL_VERSION: POOLED_STREAM_TRANSPORT,
 }
-OWNER_VERSIONS = frozenset(range(3, LATEST_KNOWLEDGE_VERSION + 1))
+OWNER_VERSIONS = frozenset(range(3, FACILITATOR_ORDER_VERSION + 1))
 
 
 def pause_council(writer, number, revision, seal, after=0, operation=None):
@@ -148,13 +149,18 @@ class CouncilReview:
         if self.ordered:
             opened, roster = self.opened, self.opened.get("roster_preview")
             base = self.base_version
-            knowledge = "latest" if opened["version"] == LATEST_KNOWLEDGE_VERSION else None
+            by_facilitator = opened["version"] == FACILITATOR_ORDER_VERSION
+            order = "facilitator" if by_facilitator else "fixed"
+            knowledge = opened.get("knowledge") if by_facilitator else (
+                "latest" if opened["version"] == LATEST_KNOWLEDGE_VERSION else None
+            )
             preset = opened.get("preset")
             if (
                 type(base) is not int
                 or (base != LIVE_VERSION and not SCHEDULED_STREAM_VERSION <= base <= WORKFLOW_POOL_COUNCIL_VERSION)
-                or opened.get("order") != "fixed" or type(opened.get("pause_between_rounds")) is not bool
-                or opened.get("knowledge") != knowledge
+                or opened.get("order") != order or type(opened.get("pause_between_rounds")) is not bool
+                or opened.get("knowledge") != knowledge or knowledge not in (None, "latest")
+                or (by_facilitator and (not opened.get("pinned_facilitator") or opened["round_limit"] < 2))
                 or not isinstance(roster, dict) or roster.get("order") != opened["order"]
                 or roster.get("knowledge") != knowledge
                 or roster.get("sha256") != contract_digest({
@@ -164,7 +170,7 @@ class CouncilReview:
                 != [row["name"] for row in roster["seats"] if row["role"] == "voter"]
                 or (preset and (preset.get("order") != opened["order"] or preset.get("knowledge") != knowledge))
             ):
-                raise ValueError("Recorded council has an invalid fixed order roster")
+                raise ValueError("Recorded council has an invalid ordered roster")
         version = self.opened.get("source_protocol") if self.live else self.opened["version"]
         if self.live and version not in range(3, WORKSPACE_SOURCE_PROTOCOL + 1):
             raise ValueError("Recorded council is missing its source protocol")
@@ -255,11 +261,11 @@ class CouncilReview:
 
     @property
     def ordered(self) -> bool:
-        return self.opened["version"] in (ORDERED_VERSION, LATEST_KNOWLEDGE_VERSION)
+        return self.opened["version"] in (ORDERED_VERSION, LATEST_KNOWLEDGE_VERSION, FACILITATOR_ORDER_VERSION)
 
     @property
     def knowledge(self) -> str:
-        return "latest" if self.opened["version"] == LATEST_KNOWLEDGE_VERSION else "previous-round"
+        return "latest" if self.ordered and self.opened.get("knowledge") == "latest" else "previous-round"
 
     @property
     def base_version(self) -> int | None:
@@ -395,7 +401,7 @@ class CouncilReview:
                 "rounds": [event["body"]["decision"] for event in self.seals],
                 "seats": [], "question": self.active_question(), "options": self.opened["options"],
                 "brief_revision": boundary["brief_revision"], "recommendation": None,
-                **({"order": "fixed"} if self.ordered else {}),
+                **({"order": self.opened["order"]} if self.ordered else {}),
                 **({"knowledge": self.knowledge} if self.knowledge == "latest" else {}),
                 **({"voter_roles": self.opened["voter_roles"]} if "voter_roles" in self.opened else {}),
                 "ended_by_pause": request,

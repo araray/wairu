@@ -61,10 +61,10 @@ main()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
-@pytest.mark.parametrize(("pooled", "fixed"), [(False, False), (True, False), (True, True)],
-                         ids=["exact", "pool", "latest-pool"])
+@pytest.mark.parametrize(("pooled", "directed"), [(False, False), (True, False), (True, True)],
+                         ids=["exact", "pool", "facilitator-pool"])
 def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
-    tmp_path, monkeypatch, pooled, fixed
+    tmp_path, monkeypatch, pooled, directed
 ):
     pytest.importorskip("openai")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -100,6 +100,7 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
                     raise ValueError("The facilitator did not receive the sealed dissent")
                 return json.dumps(
                     {
+                        **({"order": ["second", "primary"], "reason": "Start with the objection."} if directed else {}),
                         "challenges": [
                             {
                                 "source": "primary",
@@ -111,8 +112,10 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
                     }
                 )
             primary = body["model"] == fixture.MODEL
-            if fixed and [prior["seat"] for prior in brief["earlier_ballots"]] != ([] if primary else ["primary"]):
-                raise ValueError("The workflow voter did not receive the preceding ballot")
+            if directed:
+                expected = (["second"] if primary else []) if "previous_round" in brief else ([] if primary else ["primary"])
+                if [prior["seat"] for prior in brief["earlier_ballots"]] != expected:
+                    raise ValueError("The workflow voter did not receive the preceding ballot")
             if (
                 primary
                 and "For each viable option, identify an observable acceptance condition."
@@ -160,7 +163,7 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
         env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         config = tmp_path / "wairu.toml"
         route = "pool:review" if pooled else f"deepseek/{fixture.MODEL}"
-        order = 'order="fixed"\nknowledge="latest"\n' if fixed else ""
+        order = 'order="facilitator"\nknowledge="latest"\n' if directed else ""
         with config.open("a") as stream:
             if pooled:
                 stream.write(
@@ -247,10 +250,10 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
         )
         partial = cli("council", "show", council)
         assert partial["status"] == "incomplete" and not partial["unconfirmed"]
-        if fixed:
-            assert partial["order"] == "fixed" and partial["knowledge"] == "latest"
+        if directed:
+            assert partial["order"] == "facilitator" and partial["knowledge"] == "latest"
             results = [row["body"]["record"]["seat"] for row in partial["events"] if row["kind"] == "seat.returned"]
-            assert results == ["primary", "second", "primary", "second"]
+            assert results == ["primary", "second", "second", "primary"]
         cli("council", "resume", council, status=2)
         config.write_text(original.replace(f"{endpoint}/v1", f"{endpoint}/moved/v1"))
         cli(*command, *tracing, cut="after_memo", status=-signal.SIGKILL)

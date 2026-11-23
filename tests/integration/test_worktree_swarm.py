@@ -550,9 +550,14 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
                     assert packet["schema"] == "wairu.worktree.review.v1"
                     assert brief["options"] == ["approve", "changes-requested"]
                     assert ("previous_round" in brief) == (guarded and len(self.council_packets) >= 2)
+                    if "source_round" in brief:
+                        return json.dumps({"order": ["second", "primary"], "reason": "Start with dissent.",
+                                           "challenges": []})
                     if guarded:
                         earlier = [row["seat"] for row in brief["earlier_ballots"]]
-                        assert earlier == (["primary"] if body["model"] == "deepseek-chat" else [])
+                        second = body["model"] == "deepseek-chat"
+                        expected = ([] if second else ["second"]) if "previous_round" in brief else (["primary"] if second else [])
+                        assert earlier == expected
                     assert not names and "quoted code" in messages[0]["content"]
                     assert "+worker left.txt" in packet["diff"]
                     assert "worker right.txt" not in users and "owner staged" not in users
@@ -648,7 +653,7 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             config_file.write_text(original_config + (
                 '\n[wairu.council.presets.release]\nrevision=1\nmax_rounds=2\n'
                 'seats=["primary=deepseek/deepseek-flash","second=deepseek/deepseek-chat"]\n'
-                'order="fixed"\nknowledge="latest"\n'
+                'order="facilitator"\nknowledge="latest"\nfacilitator="deepseek/deepseek-flash"\n'
                 '[wairu.council.presets.release.roles]\nprimary="wairu/council/roles/verifier"\n'
                 'second="wairu/council/roles/maintainer"\n'
             ))
@@ -744,7 +749,7 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             count = len(script.requests)
             preview = cli(*review_run, "--preview-roster")
             assert preview["roster_preview"]["sha256"] == created[0]["reviewer_profile"]["roster_sha256"]
-            assert preview["roster_preview"]["order"] == "fixed" and preview["roster_preview"]["knowledge"] == "latest"
+            assert preview["roster_preview"]["order"] == "facilitator" and preview["roster_preview"]["knowledge"] == "latest"
             expected_destinations = {row["name"]: row["destination_revision"] for row in preview["roster_preview"]["seats"]}
             assert all(len(revision) == 64 for revision in expected_destinations.values())
             moved_config = original_config.replace(f"{base_url}/v1", f"{base_url}/moved/v1")
@@ -760,17 +765,20 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             )
             assert not expired and code == -signal.SIGKILL, (output + error).decode(errors="replace")
             [saved] = cli("council", "list")
-            assert len(script.requests) == count + 4
+            assert len(script.requests) == count + 5
             council = cli(*review_run)
             assert council["council_id"] == saved["id"]
-            assert cli(*review_run) == council and len(script.requests) == count + 4
+            assert cli(*review_run) == council and len(script.requests) == count + 5
             assert [request["body"]["model"] for request in script.requests[count:]] == [
-                "deepseek-flash", "deepseek-chat", "deepseek-flash", "deepseek-chat",
+                "deepseek-flash", "deepseek-chat", "deepseek-flash", "deepseek-chat", "deepseek-flash",
             ]
-            assert council["order"] == "fixed" and council["knowledge"] == "latest"
+            assert council["order"] == "facilitator" and council["knowledge"] == "latest"
+            assert council["voting_order"]["seats"] == ["second", "primary"]
             assert len(council["rounds"]) == 2 and len(council["voter_roles"]) == 2
             assert council["review_evidence"]["reviewer_profile_sha256"] == created[0]["reviewer_profile"]["sha256"]
-            assert {row["seat"]: row["destination_revision"] for row in council["seats"]} == expected_destinations
+            assert {row["seat"]: row["destination_revision"] for row in council["seats"]} == {
+                key: value for key, value in expected_destinations.items() if key != "facilitator"
+            }
         else:
             council = cli(*review_run, "--verification", str(verification["seq"]),
                           "--seat", f"primary=deepseek/{fixture.MODEL}", "--seat", "second=deepseek/deepseek-chat")
@@ -783,7 +791,7 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             review_charges = [
                 row for row in after_review["attempts"] if row["owner"].startswith(f"council/{council['council_id']}/")
             ]
-            assert len(after_review["attempts"]) == 10 and len(review_charges) == 4
+            assert len(after_review["attempts"]) == 11 and len(review_charges) == 5
             assert {row["state"] for row in review_charges} == {"settled"} and after_review["held"] == 0
         assert cli("council", "show", council["council_id"]) == council
         assert cli("worktree", "show", script.assignments[0])["reviews"] == []

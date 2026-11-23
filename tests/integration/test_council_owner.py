@@ -64,6 +64,8 @@ def install_provider(directory, stop="", *, offline=False):
                     "verification": "Test.",
                 }
             )
+            if role == "moderator" and "Add two fields" in kwargs["system_message"]:
+                reply.update(order=[r["seat"] for r in reversed(brief["previous_round"])], reason="Lead with dissent.")
             return json.dumps(reply), SimpleNamespace(
                 provider=route.provider,
                 configured_instance=route.instance,
@@ -168,6 +170,42 @@ def stopped_command(directory, command, boundary):
 
 def sent(directory):
     return [json.loads(line)[0] for line in (directory / "calls").read_text().splitlines()]
+
+
+@pytest.mark.parametrize("cut", ["facilitator.returned", "one"])
+def test_facilitator_order_recovery_reuses_the_saved_sequence(workspace, cut):
+    opening = workspace / "order-opening.jsonl"
+    args = [*open_args()[:-1], "--order", "facilitator", "--knowledge", "latest", "--record",
+            "--trace-file", str(opening)]
+    with stopped_command(workspace, args, cut):
+        assert sent(workspace) == (["one", "two", "moderator"] if cut == "facilitator.returned"
+                                   else ["one", "two", "moderator", "two", "one"])
+    [row] = invoke(["council", "list"])
+    saved = invoke(["council", "show", row["id"]])
+    assert [slot["seat"] for slot in saved["unconfirmed"]] == (["lead"] if cut == "one" else [])
+    resume = ["council", "resume", row["id"]]
+    if cut == "one":
+        invoke(resume, error="unconfirmed")
+        resume.extend(["--retry-unknown-at", str(saved["through_seq"])])
+    continuation = workspace / "order-continuation.jsonl"
+    memo = invoke([*resume, "--trace-file", str(continuation)])
+    assert sent(workspace) == ["one", "two", "moderator", "two", "one", *(["one"] if cut == "one" else [])]
+    assert memo["voting_order"] == {"seats": ["reviewer", "lead"], "source": "facilitator", "reason": "Lead with dissent."}
+    assert [seat["seat"] for seat in memo["seats"]] == ["lead", "reviewer"]
+    briefs = [json.loads(line)[-1] for line in (workspace / "calls").read_text().splitlines()]
+    assert json.loads(briefs[3])["earlier_ballots"] == []
+    assert [row["seat"] for row in json.loads(briefs[-1])["earlier_ballots"]] == ["reviewer"]
+    if cut == "one":
+        assert briefs[-1] == briefs[-2]
+    timeline = invoke(["trace", "timeline", str(opening), str(continuation)])
+    [order] = [row for row in timeline["events"] if row["kind"] == "facilitator.returned"]
+    assert order["voting_order"] == [2, 1] and order["voting_order_source"] == "facilitator"
+    assert "Lead with dissent." not in json.dumps(timeline)
+    starts = [row for row in timeline["events"] if row["kind"] == "seat.started" and row["round"] == 2]
+    assert [start["ordinal"] for start in starts] == [2, 1, *([1] if cut == "one" else [])]
+    assert all(start["voting_order_sequence"] == order["sequence"] for start in starts)
+    assert starts[-1]["peer_ballots"] == [{"ordinal": 2, "return_sequence": starts[0]["return_sequence"], "state": "included"}]
+    assert invoke(["council", "resume", row["id"]]) == memo
 
 
 @pytest.mark.parametrize("latest", [False, True], ids=["previous-round", "latest"])

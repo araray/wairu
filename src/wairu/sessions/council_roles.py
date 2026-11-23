@@ -18,6 +18,13 @@ def voter_system(runtime, knowledge: str) -> str:
     return base
 
 
+def facilitator_system(runtime, order: str) -> str:
+    base = runtime.render_system("wairu/council/facilitate")
+    if order == "facilitator":
+        base += "\n\n" + runtime.render_system("wairu/council/choose_order")
+    return base
+
+
 def seat_roles(specs: list[str], seats) -> dict[str, str]:
     names = {seat.name for seat in seats}
     selected = {}

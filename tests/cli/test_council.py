@@ -142,7 +142,7 @@ def test_voting_order_binds_the_preview_and_preset(tmp_path, monkeypatch):
     snapshot = resolve_preset(section, "team").snapshot()
     assert snapshot["sha256"] != original["sha256"] and restore_preset(snapshot).order == "fixed"
     preset["order"] = "secretary"
-    with pytest.raises(ValueError, match="concurrent or fixed"):
+    with pytest.raises(ValueError, match="concurrent, fixed or facilitator"):
         resolve_preset(section, "team")
 
 
@@ -170,6 +170,53 @@ def test_latest_knowledge_binds_the_roster_and_preset(tmp_path, monkeypatch):
     section = {"presets": {"review": {"revision": 1, "seats": specs, "order": "fixed", "knowledge": "latest"}}}
     preset = resolve_preset(section, "review")
     assert restore_preset(preset.snapshot()).knowledge == "latest"
+
+
+@pytest.mark.parametrize("proposed,source", [(["two", "one"], "facilitator"), (["two", "two"], "roster"),
+                                              (["two", "outside"], "roster"), (["two"], "roster")])
+def test_facilitator_order_keeps_the_enrolled_roster(tmp_path, monkeypatch, proposed, source):
+    def facilitator(brief, target):
+        assert [row["seat"] for row in brief["previous_round"]] == ["one", "two"]
+        return json.dumps({"order": proposed, "reason": "Let the objection lead.", "challenges": []}), SimpleNamespace(
+            provider="p", configured_instance="p", model="mod", prompt_tokens=5, completion_tokens=5, total_tokens=10,
+        )
+
+    seats = ["one=p/a", "two=q/b"]
+    outcomes = {"p:a#p": ("A", "a"), "q:b#q": ("B", "b"), "p:mod#p": facilitator}
+    invalid, provider = run_council(tmp_path, monkeypatch, seats, outcomes, "--order", "facilitator")
+    assert invalid.exit_code == 2 and "requires a facilitator" in invalid.output and not provider.calls
+    result, provider = run_council(
+        tmp_path, monkeypatch, seats, outcomes, "--order", "facilitator", "--max-rounds", "2", "--facilitator", "p/mod",
+    )
+    assert result.exit_code == 0, (result.output, result.exception)
+    memo = json.loads(result.stdout)
+    assert memo["rounds"][0]["voting_order"] == {"seats": ["one", "two"], "source": "roster", "reason": "opening_round"}
+    assert [row["seat"] for row in memo["seats"]] == ["one", "two"]
+    expected = ["two", "one"] if source == "facilitator" else ["one", "two"]
+    assert memo["voting_order"] == {"seats": expected, "source": source,
+                                    "reason": "Let the objection lead." if source == "facilitator" else "invalid_order"}
+    calls = [target for _, target, _ in provider.calls]
+    assert calls == ["p:a#p", "q:b#q", "p:mod#p", *(["q:b#q", "p:a#p"] if source == "facilitator" else ["p:a#p", "q:b#q"])]
+
+
+def test_facilitator_order_uses_roster_when_all_ballots_are_private(tmp_path, monkeypatch):
+    import subprocess
+
+    pytest.importorskip("semantiscan.indexing.passages")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    subprocess.run(["git", "init", "-q"], check=True)
+    for name in ("one", "two"):
+        (tmp_path / name).write_text(f"Only for {name}.\n")
+    result, provider = run_council(
+        tmp_path, monkeypatch, ["one=p/a", "two=q/b"], {"p:a#p": ("A", "a"), "q:b#q": ("A", "b")},
+        "--order", "facilitator", "--max-rounds", "2", "--facilitator", "p/mod",
+        "--source-workspace", "--cite", "one=one:1-1", "--cite", "two=two:1-1",
+    )
+    assert result.exit_code == 0, (result.output, result.exception)
+    memo = json.loads(result.stdout)
+    assert memo["voting_order"] == {"seats": ["one", "two"], "source": "roster", "reason": "no_source_ballots"}
+    assert [target for _, target, _ in provider.calls] == ["p:a#p", "q:b#q"] * 2
 
 
 def test_latest_ballots_keep_transitive_source_grants(tmp_path, monkeypatch):
