@@ -34,6 +34,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections.abc import Iterable
 from pathlib import Path
 from threading import Event
 from typing import Any, ClassVar
@@ -140,6 +141,13 @@ class FilesPlugin(WairuPlugin):
         Returns:
             Dict with ``path`` and ``entries`` (list of {name, type, size, modified}).
         """
+        stop = Event()
+        try:
+            return await asyncio.to_thread(self._list_dir, path, include_hidden, stop)
+        finally:
+            stop.set()
+
+    def _list_dir(self, path: str, include_hidden: bool, stop: Event) -> dict[str, Any]:
         try:
             resolved = self._resolve(path)
         except PermissionError as exc:
@@ -152,6 +160,8 @@ class FilesPlugin(WairuPlugin):
 
         entries: list[dict[str, Any]] = []
         for child in sorted(resolved.iterdir(), key=lambda p: p.name):
+            if stop.is_set():
+                raise asyncio.CancelledError
             if not include_hidden and child.name.startswith("."):
                 continue
             entries.append(self._entry_info(child))
@@ -185,6 +195,13 @@ class FilesPlugin(WairuPlugin):
         Returns:
             Dict with ``pattern``, ``path``, ``count`` and ``matches`` (list of paths).
         """
+        stop = Event()
+        try:
+            return await asyncio.to_thread(self._glob, pattern, path, stop)
+        finally:
+            stop.set()
+
+    def _glob(self, pattern: str, path: str, stop: Event) -> dict[str, Any]:
         try:
             resolved = self._resolve(path)
         except PermissionError as exc:
@@ -198,6 +215,8 @@ class FilesPlugin(WairuPlugin):
         if Path(pattern).is_absolute() or ".." in Path(pattern).parts:
             return {"error": "Glob pattern must be relative and stay under the search directory"}
         for found in resolved.glob(pattern):
+            if stop.is_set():
+                raise asyncio.CancelledError
             if self.allowed_dirs:
                 try:
                     self._resolve(str(found))
@@ -254,6 +273,13 @@ class FilesPlugin(WairuPlugin):
             Dict with ``pattern``, ``count`` and ``matches``. Each match is
             ``{file, line, content}``.
         """
+        stop = Event()
+        try:
+            return await asyncio.to_thread(self._grep, pattern, path, include, max_results, stop)
+        finally:
+            stop.set()
+
+    def _grep(self, pattern: str, path: str, include: str, max_results: int, stop: Event) -> dict[str, Any]:
         try:
             resolved = self._resolve(path)
         except PermissionError as exc:
@@ -271,22 +297,18 @@ class FilesPlugin(WairuPlugin):
             return {"error": "Include pattern must be relative and stay under the search directory"}
         cap = max_results if max_results > 0 else self.max_grep_results
 
-        # Build the list of files to scan
-        if resolved.is_file():
-            files = [resolved]
-        else:
-            files = [
-                p
-                for p in resolved.rglob(include)
-                if p.is_file()
-                and not p.is_symlink()
-                and ".git" not in p.parts
-            ]
+        # Iterate lazily so a cancellation or match cap stops walking the tree.
+        recursive = not resolved.is_file()
+        files: Iterable[Path] = resolved.rglob(include) if recursive else [resolved]
 
         matches: list[dict[str, Any]] = []
         files_searched = 0
         for file_path in files:
+            if stop.is_set():
+                raise asyncio.CancelledError
             try:
+                if recursive and (not file_path.is_file() or file_path.is_symlink() or ".git" in file_path.parts):
+                    continue
                 if self.allowed_dirs:
                     file_path = self._resolve(str(file_path))
                 if file_path.stat().st_size > _DEFAULT_MAX_GREP_FILE_BYTES:
@@ -297,6 +319,8 @@ class FilesPlugin(WairuPlugin):
                 continue
 
             for lineno, line in enumerate(text.splitlines(), start=1):
+                if stop.is_set():
+                    raise asyncio.CancelledError
                 if regex.search(line):
                     matches.append(
                         {

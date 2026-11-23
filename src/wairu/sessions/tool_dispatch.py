@@ -45,6 +45,7 @@ import uuid
 from collections.abc import Iterable
 from contextlib import aclosing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
+from itertools import groupby
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
@@ -140,6 +141,7 @@ except ImportError:
     RequiredContextOverflow = RequiredFeedbackOverflow  # type: ignore[misc,assignment]
 
 logger = logging.getLogger(__name__)
+_PARALLEL_FILE_READ_LIMIT = 4
 
 # Tool handlers are NOT retried unless the caller explicitly opts in with a
 # policy (R-1 hardening): a handler that raised after producing a side effect
@@ -2090,26 +2092,11 @@ class ToolDispatcher:
                 "tools_executed": tools_executed,
                 "pending_approvals": pending_approvals,
             }
-            if receipts:
-                round_results = []
-                for call in tool_calls:
-                    result = await self._recorded_call(
-                        receipts,
-                        _round,
-                        call,
-                        tool_entries,
-                        moderation_reason,
-                        swarm_retry=swarm_retry,
-                        question_prompt=question_prompt,
-                        **round_options,
-                    )
-                    round_results.append(result)
-            elif moderation_reason is not None:
-                round_results = await self._moderation_blocked_round(tool_calls, moderation_reason)
-            else:
-                round_results = await self._execute_tool_round(
-                    tool_calls, tool_entries, **round_options
-                )
+            round_results = await self._run_tool_step(
+                tool_calls, tool_entries, receipts=receipts, step=_round,
+                moderation_reason=moderation_reason, swarm_retry=swarm_retry,
+                question_prompt=question_prompt, **round_options,
+            )
 
             # If every call this round was denied-pending and none executed,
             # optionally break without feeding denial errors back (fly mode) to
@@ -2714,6 +2701,86 @@ class ToolDispatcher:
         """Bind recovery to the exact messages that will prefix the next model request."""
         return (await saved_history(self._llmcore, self._session_id))["digest"]
 
+    def _local_read_eligible(self, definition, source):
+        from wairu.sessions.session_plans import trusted_plan_read
+
+        return (
+            definition is not None and source is None and definition.idempotent is True
+            and definition.risk_level == "low" and getattr(definition, "exclusive", False) is not True
+            and not (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
+            and trusted_plan_read(definition)
+        )
+
+    async def _run_tool_step(
+        self, calls, entries, *, receipts, step, moderation_reason, swarm_retry, question_prompt,
+        advertised_names, tools_executed, pending_approvals,
+    ):
+        async def invoke(group, executed, pending):
+            options = {"advertised_names": advertised_names, "tools_executed": executed, "pending_approvals": pending}
+            if receipts:
+                return [
+                    await self._recorded_call(
+                        receipts, step, call, entries, moderation_reason,
+                        swarm_retry=swarm_retry, question_prompt=question_prompt, **options,
+                    )
+                    for call in group
+                ]
+            if moderation_reason is not None:
+                return await self._moderation_blocked_round(group, moderation_reason)
+            return await self._execute_tool_round(group, entries, **options)
+
+        if (
+            not self.coding_loop or len(calls) < 2 or moderation_reason is not None
+            or (receipts and (not receipts.step_scoped or receipts.stream_category != "coding" or receipts.planning))
+        ):
+            return await invoke(calls, tools_executed, pending_approvals)
+
+        def eligible(call):
+            name = call["name"]
+            if not self._is_tool_allowed(name) or (advertised_names is not None and name not in advertised_names):
+                return False
+            if receipts:
+                key = receipts.call_key(step, call["id"])
+                effect = receipts.effects.get(key)
+                if effect and key not in receipts.results and not (effect.get("proof") or {}).get("local_read"):
+                    return False
+            return self._local_read_eligible(*self._resolve_tool(name, entries))
+
+        results = []
+        for parallel, group in groupby(calls, eligible):
+            members = list(group)
+            if parallel and len(members) > 1:
+                completed = await self._run_parallel_reads(members, invoke)
+                for rows, executed, pending in completed:
+                    results.extend(rows)
+                    tools_executed.extend(executed)
+                    pending_approvals.extend(pending)
+            else:
+                results.extend(await invoke(members, tools_executed, pending_approvals))
+        return results
+
+    @staticmethod
+    async def _run_parallel_reads(calls, invoke):
+        """Commit each finished read promptly while returning feedback in proposal order."""
+        work = iter(enumerate(calls))
+        results = [None] * len(calls)
+
+        async def read():
+            for index, call in work:
+                executed, pending = [], []
+                rows = await invoke([call], executed, pending)
+                results[index] = rows, executed, pending
+
+        tasks = [asyncio.create_task(read()) for _ in range(min(_PARALLEL_FILE_READ_LIMIT, len(calls)))]
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        return results
+
     async def _recorded_call(
         self,
         receipts: CodingReceipts,
@@ -2911,6 +2978,26 @@ class ToolDispatcher:
                 raise UnsettledTurn("contract_changed", "Guarded peer tools require their admitted execution policy")
             result = await self._recorded_peer_call(receipts, step, call, source)
             executed.append(result)
+        elif ((receipts.effects.get(key) or {}).get("proof") or {}).get("local_read") is True:
+            if (
+                moderation_reason is not None or not self._is_tool_allowed(call["name"])
+                or call["name"] not in (advertised_names or ()) or not self._local_read_eligible(definition, source)
+            ):
+                raise UnsettledTurn("contract_changed", "Current policy blocks re-reading the recorded local file")
+            if receipts.interactive:
+                from wairu.sessions.turn_cancellation import require_no_cancel
+
+                def check_cancel():
+                    with receipts.journal.transaction() as db:
+                        require_no_cancel(db, receipts.workspace, receipts.id, "effect.started")
+
+                await asyncio.to_thread(check_cancel)
+            if recorder:
+                ref = recorder.propose(call["name"])
+            (result,) = await self._execute_tool_round(
+                [call], tool_entries, advertised_names=advertised_names, tools_executed=executed,
+                pending_approvals=pending, receipts=receipts, step=step, trace_ref=ref, resume_local_read=True,
+            )
         elif key in receipts.effects:
             from wairu.plugins.swarm import LocalSwarm
 
@@ -3099,6 +3186,7 @@ class ToolDispatcher:
         receipts: CodingReceipts | None = None,
         step: int = 0,
         trace_ref: int | None = None,
+        resume_local_read: bool = False,
     ) -> list[dict[str, Any]]:
         """Resolve, approve, and execute one round of tool calls.
 
@@ -3321,10 +3409,15 @@ class ToolDispatcher:
                 job_id = recorded_job_id(receipts.id, step, call["id"])
             if receipts and tool_source is None and call["name"] == "run_command":
                 foreground = self._foreground_binding(tool_def, receipts, step, call)
-            if receipts and not (pure_output_read or pure_worker_read or planning_read):
+            if receipts and not (pure_output_read or pure_worker_read or planning_read or resume_local_read):
                 # A pre/post hook can have its own external effects. In that case
                 # file bytes alone cannot establish the outcome of the invocation.
                 proof = {"swarm": recorded_swarm} if recorded_swarm else None
+                if (
+                    self.coding_loop and receipts.step_scoped and receipts.stream_category == "coding"
+                    and self._local_read_eligible(tool_def, tool_source)
+                ):
+                    proof = {"local_read": True}
                 if job_id and not has_tool_hooks and receipts.approvals.get(receipts.call_key(step, call["id"]), {}).get("approved"):
                     proof = {"process_job": job_id}
                 if foreground and not has_tool_hooks:

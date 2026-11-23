@@ -1,0 +1,186 @@
+"""Exercise bounded native file reads through the real ACP coding host."""
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from tests.integration.test_acp_recorded import EditorClient, _initialize, _new, _prompt, _turn, acp
+from tests.integration.test_process_jobs import until
+from tests.integration.test_reviewed_plan import FORGED
+from tests.integration.test_reviewed_plan import plan_host as plan_host
+
+READS = ("first", "second", "third", "fourth", "fifth")
+ENTRY = """
+from tests.integration.test_parallel_file_reads import install_read_gates
+from wairu.cli import app
+
+install_read_gates()
+app()
+"""
+
+
+def install_read_gates():
+    from wairu.plugins.builtin.files import FilesPlugin
+
+    read_page = FilesPlugin._read_line_page
+
+    def gated(self, path, offset, limit, column, expected, budget, stop):
+        name = Path(path).stem
+        with Path(f"{name}.starts").open("a") as count:
+            count.write("read\n")
+        if name in READS[:4]:
+            while not Path(f"{name}.release").exists():
+                if stop.wait(.01):
+                    Path(f"{name}.stopped").touch()
+                    raise asyncio.CancelledError
+        return read_page(self, path, offset, limit, column, expected, budget, stop)
+
+    FilesPlugin._read_line_page = gated
+
+
+def connect_gated(editor, workspace, command, env):
+    return acp.spawn_agent_process(
+        editor, sys.executable, "-c", ENTRY, *command[1:], "acp", cwd=workspace, env=env,
+        use_unstable_protocol=True,
+    )
+
+
+@pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
+@pytest.mark.parametrize("action", ["recover", "cancel"])
+async def test_reads_refill_and_persist_before_write_barrier(plan_host, action, request):
+    workspace, _, model, transport, command, env = plan_host
+    feedback = []
+
+    def release_all():
+        for name in READS[:4]:
+            (workspace / f"{name}.release").touch()
+
+    request.addfinalizer(release_all)
+    for name in READS:
+        (workspace / f"{name}.txt").write_text(f"original {name}\n")
+    calls = [(name, "read_file_lines", {"path": f"{name}.txt"}) for name in READS]
+    calls += [("edit", "patch_file", FORGED), ("verify", "read_file_lines", {"path": "answer.py"})]
+
+    def answer(body):
+        messages = body["messages"]
+        if transport.TITLE in json.dumps(messages) and not body.get("tools"):
+            return "Parallel read fixture"
+        if replies := [message for message in messages if message["role"] == "tool"]:
+            assert [reply["tool_call_id"] for reply in replies] == [call[0] for call in calls]
+            for call_id, tool, _ in calls:
+                exchange = transport.native_feedback(messages, call_id)
+                assert len(exchange) == 2 and exchange[0] == ("call", tool)
+            feedback.extend(json.loads(reply["content"]) for reply in replies)
+            return "Updated and verified."
+        return calls
+
+    model.answer = answer
+    editor = EditorClient(workspace)
+    async with connect_gated(editor, workspace, command, env) as (connection, process):
+        session = await _new(connection, workspace)
+        work = asyncio.create_task(_prompt(connection, session, "Read five files, then update answer.py and verify."))
+
+        def load_turn():
+            return _turn(workspace, session)
+
+        try:
+            await asyncio.to_thread(until, lambda: all((workspace / f"{name}.starts").exists() for name in READS[:4]))
+            before = await asyncio.to_thread(load_turn)
+            assert set(before.effects) == {before.call_key(0, name) for name in READS[:4]}
+            assert not before.results and not (workspace / "fifth.starts").exists()
+            assert all(effect["proof"] == {"local_read": True} for effect in before.effects.values())
+
+            (workspace / "second.release").touch()
+            await asyncio.to_thread(until, lambda: len(load_turn().results) == 2)
+            partial = await asyncio.to_thread(load_turn)
+            assert set(partial.results) == {partial.call_key(0, name) for name in ("second", "fifth")}
+            assert not editor.permissions and not feedback and not (workspace / "answer.starts").exists()
+            assert (workspace / "answer.py").read_text() == "value = 1\n"
+
+            if action == "cancel":
+                await connection.cancel(session_id=session)
+                assert (await work).stop_reason == "cancelled"
+                for name in ("first", "third", "fourth"):
+                    await asyncio.to_thread(until, (workspace / f"{name}.stopped").exists)
+            else:
+                process.kill()
+                await process.wait()
+        finally:
+            if not work.done():
+                work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+
+    if action == "cancel":
+        final = await asyncio.to_thread(load_turn)
+        assert final.results == partial.results
+        assert not editor.permissions and not feedback and (workspace / "answer.py").read_text() == "value = 1\n"
+        return
+
+    (workspace / "fifth.txt").write_text("changed after first host exited\n")
+    release_all()
+    resumed = EditorClient(workspace)
+    async with connect_gated(resumed, workspace, command, env) as (connection, _):
+        await _initialize(connection)
+        await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+        assert (await _prompt(connection, session, "resume")).stop_reason == "end_turn"
+
+    assert [approval.title for approval in resumed.permissions] == ["patch_file"]
+    assert [reply["lines"] for reply in feedback[:5]] == [[f"1|original {name}"] for name in READS]
+    assert feedback[-1]["lines"] == ["1|value = 2"]
+    assert (workspace / "answer.py").read_text() == "value = 2\n"
+    for name in ("second", "fifth"):
+        assert (workspace / f"{name}.starts").read_text() == "read\n"
+    for name in ("first", "third", "fourth"):
+        assert (workspace / f"{name}.starts").read_text() == "read\nread\n"
+    final = await asyncio.to_thread(load_turn)
+    for key, sequence in partial.effect_sequences.items():
+        assert final.effect_sequences[key] == sequence
+    for key, sequence in partial.result_sequences.items():
+        assert final.result_sequences[key] == sequence
+    result_order = sorted(final.result_sequences, key=final.result_sequences.get)
+    assert result_order[:2] == [final.call_key(0, name) for name in ("second", "fifth")]
+    assert result_order[-2:] == [final.call_key(0, name) for name in ("edit", "verify")]
+
+
+async def test_tool_hooks_keep_builtin_reads_serial(plan_host, request):
+    workspace, _, model, transport, command, env = plan_host
+    release = workspace / "first.release"
+    request.addfinalizer(release.touch)
+    (workspace / "first.txt").write_text("first\n")
+
+    def answer(body):
+        messages = body["messages"]
+        if transport.TITLE in json.dumps(messages) and not body.get("tools"):
+            return "Tool hook fixture"
+        if transport.native_feedback(messages, "second"):
+            return "Read both files."
+        return [
+            ("first", "read_file_lines", {"path": "first.txt"}),
+            ("second", "read_file_lines", {"path": "answer.py"}),
+        ]
+
+    model.answer = answer
+    async with connect_gated(EditorClient(workspace), workspace, command, env) as (connection, _):
+        session = await _new(connection, workspace)
+        work = asyncio.create_task(_prompt(connection, session, "Read two files."))
+        try:
+            await asyncio.to_thread(until, (workspace / "first.starts").exists)
+            assert (workspace / "before-tool").exists()
+            assert not (workspace / "answer.starts").exists()
+            assert not (workspace / "after-tool").exists()
+            before = await asyncio.to_thread(_turn, workspace, session)
+            assert set(before.effects) == {before.call_key(0, "first")}
+            release.touch()
+            assert (await work).stop_reason == "end_turn"
+        finally:
+            release.touch()
+            if not work.done():
+                work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+
+    final = await asyncio.to_thread(_turn, workspace, session)
+    assert len(final.results) == 2 and all(effect["proof"] is None for effect in final.effects.values())
+    assert final.result_sequences[final.call_key(0, "first")] < final.effect_sequences[final.call_key(0, "second")]

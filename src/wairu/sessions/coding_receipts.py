@@ -34,6 +34,7 @@ from wairu.sessions.process_jobs import FOREGROUND_TOOL, START_JOB, recorded_job
 from wairu.sessions.response_schema import AnswerCheck, ResponseSchema
 from wairu.sessions.session_plans import (
     CRITERIA_PLAN_TURN_VERSION,
+    LOCAL_FILE_READS,
     PLAN_TURN_VERSIONS,
     require_plan_pin,
     valid_execution_pin,
@@ -882,6 +883,15 @@ class CodingReceipts(JournalWriter):
                         or not any(call["id"] == body["call_id"] and call["name"] == FOREGROUND_TOOL
                                    for call in self.steps.get(step, {}).get("calls", ()))):
                     raise ValueError("Invalid recorded foreground job binding")
+            if isinstance(proof, dict) and "local_read" in proof:
+                step = body.get("step")
+                if (
+                    not self.step_scoped or self.stream_category != "coding" or self.planning or key in self.effects
+                    or set(proof) != {"local_read"} or proof["local_read"] is not True
+                    or not any(call["id"] == body["call_id"] and call["name"] in LOCAL_FILE_READS
+                               for call in self.steps.get(step, {}).get("calls", ()))
+                ):
+                    raise ValueError("Invalid recorded local read binding")
             self.effects[key] = body
             self.effect_sequences[key] = sequence
         elif kind == "tool.result":
@@ -1152,13 +1162,10 @@ class CodingReceipts(JournalWriter):
                 if prior is not None:
                     prior(db)
 
-        if before_insert is None:
-            await self.record(f"{kind}/{key}", kind, body)
-        else:
-            await self.record(f"{kind}/{key}", kind, body, before_insert=before_insert)
-        self._apply(kind, body, self.tail)
+        sequence = await self.record(f"{kind}/{key}", kind, body, before_insert=before_insert)
+        self._apply(kind, body, sequence)
         if self._on_receipt is not None:
-            self._on_receipt(self.id, kind, body, self.tail)
+            self._on_receipt(self.id, kind, body, sequence)
 
     @contextmanager
     def coordinate(self) -> Iterator[None]:
