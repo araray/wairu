@@ -172,6 +172,10 @@ app()
         pending = await asyncio.to_thread(cli, "goal", "status", "--session", session)
         first = pending["execution"]["round"]
         assert first["state"] == "pending" and first["ordinal"] == 1
+        denied = await asyncio.to_thread(
+            cli, "goal", "complete", pending["at"], assignment["base"], assignment["base"], "--session", session, code=2,
+        )
+        assert "Settle the pending goal round" in denied
         expected_value = 1 if cut_at == "before_dispatch" else 2
         assert (checkout / "answer.py").read_text() == f"value = {expected_value}\n"
         if cut_at == "before_dispatch":

@@ -152,6 +152,8 @@ def _require_active(journal, workspace, session, at):
     goal = read_verified_goal(journal, workspace, session)
     if goal["at"] != at or goal["state"] != "active":
         raise JournalConflict("The goal is not active at that revision. Use /goal status.")
+    if goal.get("execution", {}).get("round", {}).get("state") == "pending":
+        raise JournalConflict("Settle the pending goal round before changing its verification")
     return goal
 
 
