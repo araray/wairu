@@ -1013,6 +1013,22 @@ def goal(
     )
 
 
+@app.command(name="todos")
+def todos(session: str = typer.Option(..., "--session", help="Recorded conversation ID.")) -> None:
+    """Inspect the durable task list and its linked criterion evidence."""
+    import json
+    import sqlite3
+
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.session_tasks import read_tasks
+
+    try:
+        view = read_tasks(default_journal(), str(Path.cwd().resolve()), session)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(view, ensure_ascii=False))
+
+
 @app.command(name="config")
 def config(
     ctx: typer.Context,

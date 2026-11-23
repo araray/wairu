@@ -459,19 +459,11 @@ class WairuTuiApp(App):
             pass
 
     async def refresh_plan(self) -> None:
-        """Reflect the todos-plugin state into the plan panel (best-effort)."""
-        registry = getattr(self._session, "_plugin_registry", None)
-        if registry is None:
-            return
+        """Refresh the session's task panel (best-effort)."""
         try:
-            if not registry.is_enabled("todos"):
-                return
-            plugin = registry.get("todos")
-            if plugin is None:
-                return
-            data = await plugin.todo_read()
-            todos = data.get("todos") if isinstance(data, dict) else None
-            if todos:
+            data = await self._session.task_view()
+            todos = data["todos"]
+            if todos or data.get("at"):
                 self.set_todos(todos)
         except Exception:
             pass

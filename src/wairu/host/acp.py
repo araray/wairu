@@ -520,6 +520,7 @@ class WairuAcp:
             AvailableCommand(name="cancel", description="Stop the recorded turn at its pending question"),
             AvailableCommand(name="plan", description="Enter read-only planning or review an exact plan revision"),
             AvailableCommand(name="goal", description="Track, run and verify an accepted worktree plan"),
+            AvailableCommand(name="todos", description="Inspect recorded tasks and linked criterion evidence"),
         ]))
 
     async def new_session(self, cwd, additional_directories=None, mcp_servers=None, **kwargs):
@@ -918,6 +919,17 @@ class WairuAcp:
             parts = text.split(maxsplit=2)
             command = parts[0]
             name = command.removeprefix("/")
+            if command == "/todos":
+                from wairu.sessions.session_tasks import format_tasks, read_tasks
+
+                if len(parts) != 1:
+                    raise _invalid("Use /todos")
+                try:
+                    tasks = await asyncio.to_thread(read_tasks, self.journal, self.workspace, session_id)
+                except (ValueError, OSError, sqlite3.Error) as exc:
+                    raise _invalid(str(exc)) from exc
+                await bridge.send_text(format_tasks(tasks))
+                return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/todos": tasks})
             if command == "/plan":
                 try:
                     view = await plan_command(self.journal, self.workspace, session_id, " ".join(parts[1:]))
@@ -1043,6 +1055,12 @@ class WairuAcp:
         await asyncio.to_thread(receipts.load)
         await bridge.sync_tools()
         meta = {"wairu.dev/turnId": receipts.id}
+        if receipts.opened.get("task_policy"):
+            from wairu.sessions.session_tasks import read_tasks
+
+            tasks = await asyncio.to_thread(read_tasks, self.journal, self.workspace, bridge.session_id)
+            if tasks["at"]:
+                meta["wairu.dev/todos"] = tasks
         if receipts.planning:
             plan = await asyncio.to_thread(read_plan, self.journal, self.workspace, bridge.session_id)
             meta["wairu.dev/plan"] = plan_address(plan)

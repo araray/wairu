@@ -38,6 +38,7 @@ from wairu.sessions.session_plans import (
     valid_execution_pin,
     valid_pin,
 )
+from wairu.sessions.session_tasks import TASK_TURN_VERSION, valid_task_policy
 from wairu.sessions.swarm_parent import swarm_effect, validate_swarm_scope
 from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, read_artifact
@@ -330,6 +331,15 @@ class CodingReceipts(JournalWriter):
             self.blocked = None
         if kind == "turn.opened":
             version = body.get("version")
+            if version == TASK_TURN_VERSION:
+                version = body.get("task_profile_version")
+                if (self.stream_category != "coding" or not body.get("parent_session") or "plan_policy" in body
+                    or not valid_task_policy(body.get("task_policy"))
+                    or version not in (*_INTERACTIVE_VERSIONS, SWARM_INTERACTIVE_RECEIPT_VERSION,
+                                       PROGRAM_TURN_VERSION, ACP_PROGRAM_TURN_VERSION)):
+                    raise ValueError("Invalid recorded task profile")
+            elif {"task_policy", "task_profile_version"} & body.keys():
+                raise ValueError("Unsupported recorded task profile")
             if version in PLAN_TURN_VERSIONS:
                 version = body.get("plan_profile_version")
                 if (
@@ -1170,6 +1180,11 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Invalid planning admission")
             body["plan_profile_version"] = version
             version = CRITERIA_PLAN_TURN_VERSION
+        if "task_policy" in body:
+            if (version in PLAN_TURN_VERSIONS or not valid_task_policy(body["task_policy"])):
+                raise ValueError("Invalid task admission")
+            body["task_profile_version"] = version
+            version = TASK_TURN_VERSION
 
         followup = submission if isinstance(submission, BackgroundFollowup) else None
         if followup is not None:
@@ -1221,7 +1236,7 @@ class CodingReceipts(JournalWriter):
 
     @property
     def version(self) -> int | None:
-        for key in ("swarm_profile", "program_profile_version", "plan_profile_version", "version"):
+        for key in ("swarm_profile", "program_profile_version", "plan_profile_version", "task_profile_version", "version"):
             if key in self.opened:
                 return self.opened[key]
         return None
@@ -1606,7 +1621,7 @@ class CodingReceipts(JournalWriter):
                if self.tracks_file_instructions else {}),
             **({"tool_output": outputs} if outputs else {}),
             "calls": calls,
-            **{key: self.opened[key] for key in ("plan_policy", "accepted_plan") if key in self.opened},
+            **{key: self.opened[key] for key in ("plan_policy", "accepted_plan", "task_policy") if key in self.opened},
             **({
                 "parent_session": self.opened["parent_session"],
                 "archive_pending": self.archive_request is not None and self.archived is None,

@@ -171,6 +171,22 @@ on the writer's candidate. The committed check receipts and eligible waivers
 govern goal completion. Use `/goal history` to see how a new verifier round
 or an operator waiver changed a criterion.
 
+##### Track tasks across recorded turns
+
+In a recorded Lite session, ask the model to keep a task list and link work
+to the criterion IDs in your approved plan. Use `/todos` in AVUI or ACP to
+see the saved list and each linked criterion's latest observed evidence.
+From the same workspace, run `wairu todos --session project-plan` for JSON.
+An item marked `completed` can still show `criterion … pending` while its
+required checks wait for evidence.
+
+The native `todo_read` returns the current list revision as `at`. The native
+`todo_write` replaces the ordered list using that value as `expected_at`.
+Keep each item's `id` stable. When linking an item by `criterion_id`, copy
+`plan_at` and `plan_digest` from the accepted plan shown by `todo_read`. If
+the plan is approved again, a link to the old acceptance displays as `stale`
+until a fresh write explicitly links it to the current plan.
+
 #### Complete a goal with worktree verification
 
 Accept a plan in a recorded session and choose a managed worktree assignment

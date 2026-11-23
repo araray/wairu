@@ -869,6 +869,7 @@ class REPLSession:
                              "question_version": BACKGROUND_QUESTION_VERSION if background else QUESTION_FORM_VERSION}
             editor_guard = getattr(self._ui, "requires_editor_buffer_check", False) is True
             program_profile = None if planning else await self._tool_dispatcher.program_admission(receipts.workspace)
+            task_policy = None if planning else self._tool_dispatcher.recorded_task_policy()
             await receipts.open_interactive(
                 submission=submission,
                 llmcore_session_id=self.llmcore_session_id,
@@ -892,6 +893,7 @@ class REPLSession:
                 **({"program_profile": program_profile} if program_profile else {}),
                 **({"plan_policy": planning} if planning else {}),
                 **({"accepted_plan": accepted} if accepted else {}),
+                **({"task_policy": task_policy} if task_policy else {}),
             )
             if submission is not None:
                 from wairu.sessions.background_questions import (
@@ -1269,6 +1271,9 @@ class REPLSession:
             media_section = self._wairu_config_section("plugins").get("media")
             if isinstance(media_section, dict) and media_section:
                 plugin_config["media"] = dict(media_section)
+            todos_section = self._wairu_config_section("plugins").get("todos")
+            if isinstance(todos_section, dict) and todos_section:
+                plugin_config["todos"] = dict(todos_section)
             # F9: the web plugin resolves native_search routing from
             # [wairu.plugins.web] (native_search = auto|on|off, default auto).
             web_section = self._wairu_config_section("plugins").get("web")
@@ -1582,6 +1587,18 @@ class REPLSession:
             f"[dim]\U0001f4a1 skill hint: {label}{suffix}  (/skills to explore)[/dim]"
         )
 
+    async def task_view(self):
+        from wairu.sessions.session_tasks import read_tasks
+
+        if self._record_coding_turns:
+            view = await asyncio.to_thread(read_tasks, default_journal(), str(Path.cwd().resolve()), self.session_id)
+            if view["at"] or (self._tool_dispatcher and self._tool_dispatcher.recorded_task_policy()):
+                return view
+        registry = self._plugin_registry
+        if registry is not None and registry.is_enabled("todos") and (plugin := registry.get("todos")):
+            return await plugin.todo_read()
+        return {"count": 0, "todos": []}
+
     async def _maybe_show_todo_panel(self) -> None:
         """Render the compact plan panel when the todos plugin has items (F2).
 
@@ -1591,14 +1608,9 @@ class REPLSession:
         if not self.enable_tui or self._plugin_registry is None:
             return
         try:
-            if not self._plugin_registry.is_enabled("todos"):
-                return
-            plugin = self._plugin_registry.get("todos")
-            if plugin is None:
-                return
-            data = await plugin.todo_read()
-            todos = data.get("todos") if isinstance(data, dict) else None
-            if todos:
+            data = await self.task_view()
+            todos = data["todos"]
+            if todos or data.get("at"):
                 if self._ui is not None:
                     self._ui.todos(todos)
                 else:

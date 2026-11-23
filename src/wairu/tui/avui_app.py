@@ -141,11 +141,13 @@ class WairuAvui:
             self.status.set_text(Text.from_markup(footer).plain)
 
     def todos(self, todos: list) -> None:
+        from wairu.sessions.session_tasks import task_evidence_label
+
         if todos:
             self._append(
                 TranscriptRole.SYSTEM,
                 "\n".join(
-                    f"{item.get('status', '')}  {item.get('content', item.get('title', ''))}"
+                    f"{item.get('status', '')}  {item.get('content', item.get('title', ''))}{task_evidence_label(item)}"
                     for item in todos
                     if isinstance(item, dict)
                 ),

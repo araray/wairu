@@ -116,6 +116,108 @@ def _goal_snapshot(plan_host, session):
     return read_verified_goal(journal, str(workspace), session)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="inspects tasks in a real AVUI terminal")
+async def test_recorded_tasks_reopen_with_exact_criterion_evidence(plan_host, candidate):
+    from replacement_interactive import Peer
+
+    pytest.importorskip("avui")
+    workspace, connect, model, transport, command, env = plan_host
+    cli, assignment, checkout, _, _ = candidate
+    criteria = [{"id": "answer", "description": "The answer returns two.", "checks": ["behavior"]}]
+    rows = [{"id": "implement", "content": "Update the answer.", "status": "completed", "criterion_id": "answer"}]
+    original = {}
+    phase = "write"
+
+    def answer(body):
+        messages = body["messages"]
+        if transport.TITLE in json.dumps(messages) and not body.get("tools"):
+            return "Task fixture"
+        catalog = {row["function"]["name"]: row["function"]["parameters"] for row in body.get("tools", [])}
+        if "submit_plan" in catalog:
+            assert "todo_write" not in catalog
+            call = f"plan-{phase}"
+            if not transport.native_feedback(messages, call):
+                return call, "submit_plan", {"markdown": DRAFT, "criteria": criteria}
+            return "Plan ready."
+        assert "expected_at" in catalog["todo_write"]["required"]
+        read_call = f"read-{phase}"
+        feedback = transport.native_feedback(messages, read_call)
+        if not feedback:
+            return read_call, "todo_read", {}
+        view = json.loads(feedback[-1][1])
+        if phase == "write":
+            assert view["at"] == 0 and view["approved_plan"]["criteria"] == criteria
+            original.update(expected_at=0, plan_at=view["approved_plan"]["at"], plan_digest=view["approved_plan"]["digest"], todos=rows)
+            published = transport.native_feedback(messages, "publish-tasks")
+            if not published:
+                return "publish-tasks", "todo_write", original
+            assert json.loads(published[-1][1])["at"] == 1
+            return "Task recorded."
+        assert view["at"] == 1 and view["todos"][0]["criterion"]["state"] == "stale"
+        assert view["approved_plan"]["digest"] == original["plan_digest"]
+        if not (stale := transport.native_feedback(messages, "old-plan-task")):
+            return "old-plan-task", "todo_write", {**original, "expected_at": view["at"]}
+        assert "approved plan revision and digest" in stale[-1][1]
+        if not (read := transport.native_feedback(messages, "read-after-rejection")):
+            return "read-after-rejection", "todo_read", {}
+        current = json.loads(read[-1][1])
+        assert current["at"] == 1 and current["todos"][0]["criterion"]["state"] == "stale"
+        return "The older link remains visible."
+
+    model.answer = answer
+
+    async def approve_plan(connection, session):
+        await _prompt(connection, session, "/plan on")
+        plan = (await _prompt(connection, session, "Plan the task.")).field_meta["wairu.dev/plan"]
+        await _prompt(connection, session, f"/plan accept {plan['revision']} {plan['digest']}")
+        return plan
+
+    async with connect(EditorClient(workspace)) as (connection, _):
+        session = await _new(connection, workspace)
+        plan = await approve_plan(connection, session)
+        track = f"/goal track {assignment['assignment']} {plan['revision']} {plan['digest']}"
+        goal = (await _prompt(connection, session, track)).field_meta["wairu.dev/goal"]
+        response = await _prompt(connection, session, "Record the implementation task.")
+        written = response.field_meta["wairu.dev/todos"]
+        assert written["at"] == 1 and written["todos"][0]["criterion"]["state"] == "pending"
+        assert written["todos"][0]["status"] == "completed"
+
+    head = await asyncio.to_thread(write_commit, checkout, "answer.py", "value = 2\n")
+    await asyncio.to_thread(cli, "worktree", "verify-profile", assignment["assignment"],
+                            "--base", assignment["base"], "--head", head)
+    complete = await asyncio.to_thread(cli, "goal", "complete", goal["at"], assignment["base"], head, "--session", session)
+    assert complete["state"] == "completed"
+    async with connect(EditorClient(workspace)) as (connection, _):
+        await _initialize(connection)
+        await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+        restored = (await _prompt(connection, session, "/todos")).field_meta["wairu.dev/todos"]
+        assert restored["at"] == written["at"] and restored["source"] == written["source"]
+        assert restored["todos"][0]["criterion"] == complete["criterion_status"][0]
+        assert restored == await asyncio.to_thread(cli, "todos", "--session", session)
+
+        phase = "revise"
+        await approve_plan(connection, session)
+        before = (await _prompt(connection, session, "/todos")).field_meta["wairu.dev/todos"]
+        assert before["plan"]["digest"] == before["approved_plan"]["digest"]
+        assert before["plan"]["at"] != before["approved_plan"]["at"]
+        assert before["todos"][0]["criterion"] == {"id": "answer", "state": "stale"}
+        await _prompt(connection, session, "Try the old task link.")
+        assert (await _prompt(connection, session, "/todos")).field_meta["wairu.dev/todos"] == before
+
+    def terminal_tasks():
+        with Peer([*command, "run", "--engine", "lite", "--record-turns", "--session", session,
+                   "--tui-backend", "avui", "--provider", "deepseek", "--model", transport.MODEL],
+                  {**env, "TERM": "xterm-256color"}, workspace, 25, workspace.parent / "tasks.log") as terminal:
+            terminal.terminal(b"Enter sends")
+            terminal.send(b"/todos\r")
+            terminal.terminal(b"Tasks")
+            terminal.terminal(b"criterion answer stale")
+            terminal.send(b"/quit\r")
+            assert terminal.process.wait(timeout=12) == 0
+
+    await asyncio.to_thread(terminal_tasks)
+
+
 @pytest.mark.parametrize("candidate", ["independent-check"], indirect=True)
 async def test_structured_plan_criteria_follow_exact_candidate_receipts_and_waivers(plan_host, candidate):
     workspace, connect, model, transport, _, _ = plan_host

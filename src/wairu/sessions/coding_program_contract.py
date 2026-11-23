@@ -64,7 +64,7 @@ def program_effect(owner, plan_sha256):
 
 
 def program_editor_mode(opening):
-    if opening.get("version") == ACP_PROGRAM_TURN_VERSION:
+    if opening.get("task_profile_version", opening.get("version")) == ACP_PROGRAM_TURN_VERSION:
         return "handoff" if opening.get("editor_edit_handoff") else "buffer"
     return None
 

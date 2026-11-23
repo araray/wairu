@@ -477,6 +477,8 @@ def create_todo_panel(todos: list) -> Panel:
     Returns:
         Rich Panel with one checklist line per item.
     """
+    from wairu.sessions.session_tasks import task_evidence_label
+
     body = Text()
     done = 0
     for index, item in enumerate(todos):
@@ -487,6 +489,8 @@ def create_todo_panel(todos: list) -> Panel:
         glyph = _TODO_GLYPHS.get(status, "☐")
         if index:
             body.append("\n")
+        if isinstance(item, dict):
+            content += task_evidence_label(item)
         body.append(f"{glyph} {content}", style=_TODO_STYLES.get(status, ""))
 
     return Panel(

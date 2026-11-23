@@ -1319,6 +1319,17 @@ class ToolDispatcher:
         """
         return self._aggregate_tools()
 
+    def recorded_task_policy(self, entries=None):
+        from wairu.sessions.session_tasks import TASK_READ, TASK_WRITE, task_policy
+
+        if (not self.supports_planning()
+            or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
+            or not any(self._is_tool_allowed(tool.name) for tool in (TASK_READ, TASK_WRITE))):
+            return None
+        if entries is None:
+            entries = self._aggregate_tools(local_only=True)
+        return task_policy(tool for tool, source in entries if source is None)
+
     def add_source(self, source: "ToolSource") -> None:
         """Append a :class:`~wairu.plugins.sources.ToolSource` to the bus.
 
@@ -1583,6 +1594,13 @@ class ToolDispatcher:
         if planning:
             tool_entries = [(td, source) for td, source in tool_entries if trusted_plan_read(td)]
             tool_entries.append((plan_tool, None))
+        if receipts and (recorded_tasks := receipts.opened.get("task_policy")):
+            from wairu.sessions.session_tasks import TASK_READ, TASK_WRITE
+
+            if self.recorded_task_policy(tool_entries) != recorded_tasks:
+                raise UnsettledTurn("contract_changed", "Restore the admitted built-in task tools and item limit")
+            tasks = {tool.name: tool for tool in (TASK_READ, TASK_WRITE)}
+            tool_entries = [(tasks.get(td.name, td) if source is None else td, source) for td, source in tool_entries]
         if receipts and receipts.interactive_questions:
             question_tools = (QUESTION_TOOL, QUESTION_FORM_TOOL) if receipts.question_forms else (QUESTION_TOOL,)
             if receipts.background_questions:
@@ -2743,6 +2761,25 @@ class ToolDispatcher:
                 result = {"tool_name": call["name"], "call_id": call_id, "success": False, "result": None, "error": str(exc)}
             else:
                 executed.append(result)
+        elif (receipts.opened.get("task_policy") and call["name"] in {"todo_read", "todo_write"}
+              and self._is_tool_allowed(call["name"]) and call["name"] in (advertised_names or ())):
+            from wairu.sessions.session_tasks import TASK_READ, TASK_WRITE, record_task_call
+
+            expected = TASK_READ if call["name"] == TASK_READ.name else TASK_WRITE
+            if source is not None or definition is not expected:
+                raise UnsettledTurn("contract_changed", "The admitted native task handler changed")
+            if moderation_reason is not None:
+                (result,) = await self._moderation_blocked_round([call], moderation_reason)
+            else:
+                if receipts.budget_id:
+                    await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)
+                try:
+                    result = await record_task_call(receipts, step, call, definition)
+                except ValueError as exc:
+                    result = {"tool_name": call["name"], "call_id": call_id, "success": False,
+                              "result": None, "error": str(exc)}
+                else:
+                    executed.append(result)
         elif any(definition is tool for tool in (QUESTION_TOOL, QUESTION_FORM_TOOL, BACKGROUND_QUESTION_TOOL)) and (
             self._is_tool_allowed(call["name"])
         ) and (
