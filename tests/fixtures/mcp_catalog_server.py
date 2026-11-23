@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -14,13 +15,19 @@ calls = Path(sys.argv[1])
 descriptor = calls.with_suffix(".descriptor")
 revised_label = descriptor.exists()
 updated = False
+test_disconnect = len(sys.argv) > 2 and sys.argv[2] == "disconnect"
+if test_disconnect:
+    calls.with_suffix(".pid").write_text(str(os.getpid()))
 
 
 @server.list_tools()
 async def list_tools(request: ListToolsRequest) -> ListToolsResult:
     if request.params is None or request.params.cursor is None:
         control = Tool(name="advance", inputSchema={"type": "object", "properties": {}})
-        return ListToolsResult(tools=[control], nextCursor="messages")
+        tools = [control]
+        if test_disconnect:
+            tools.append(Tool(name="disconnect", inputSchema={"type": "object", "properties": {}}))
+        return ListToolsResult(tools=tools, nextCursor="messages")
     assert request.params.cursor == "messages"
     field = "message" if updated else "text"
     description = "Revised description" if revised_label else f"Record by {field}"
@@ -37,6 +44,8 @@ async def list_tools(request: ListToolsRequest) -> ListToolsResult:
 async def call_tool(name, arguments):
     global updated
     await asyncio.to_thread(append_call, name, arguments)
+    if name == "disconnect":
+        os._exit(73)
     if name == "advance":
         updated = True
         await server.request_context.session.send_tool_list_changed()

@@ -4521,6 +4521,11 @@ updated list. Wairu checks the tool's advertised definition before asking for
 approval and again before dispatch. If the definition changes while a turn
 is open, start a new turn to use the current one.
 
+Use `/mcp` to see live server status, available tools and the remaining retry
+delay. If a connection drops, a new turn can reconnect after the delay. A call
+that lost its reply reports an unknown outcome. The next connection accepts
+fresh calls and approvals.
+
 ```bash
 wairu mcp list                                   # configured servers + status
 wairu mcp add semantiscan semantiscan-mcp --allow search    # stdio subprocess

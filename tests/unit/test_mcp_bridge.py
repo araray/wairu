@@ -418,6 +418,26 @@ class TestCallResultMapping:
 
 
 class TestMCPToolSource:
+    async def test_start_failure_backoff_and_recovery(self, sdk: SDKRecorder, caplog):
+        source = MCPToolSource(_server())
+        sdk.spawn_error = FileNotFoundError("private executable detail")
+        try:
+            for attempt in range(1, 8):
+                assert source.get_tool_definitions() == []
+                assert source.state == "failed"
+                status = source.health()
+                assert status["reason"] == "executable_unavailable"
+                expected_delay = min(2 ** (attempt - 1), 30)
+                assert expected_delay - 0.1 < status["retry_in_seconds"] <= expected_delay
+                assert source.get_tool_definitions() == [] and len(sdk.spawned) == attempt
+                source._retry_at = 0
+            assert "private executable detail" not in caplog.text
+            sdk.spawn_error = None
+            assert source.get_tool_definitions()
+            assert source.health()["reason"] is None and source.state == "connected"
+        finally:
+            await source.close()
+
     async def test_full_inventory_replaces_only_complete_pages(self, sdk: SDKRecorder):
         from wairu.sessions.tool_dispatch import _runtime_tool_contract
 

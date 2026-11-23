@@ -84,6 +84,8 @@ DEFAULT_CONNECT_TIMEOUT = 15.0
 MAX_TOOL_PAGES = 32
 MAX_SERVER_TOOLS = 512
 CATALOG_RETRY_DELAY = 1.0
+RECONNECT_INITIAL_DELAY = 1.0
+RECONNECT_MAX_DELAY = 30.0
 
 # Supported client transports.
 TRANSPORTS = ("stdio", "sse", "http")
@@ -542,6 +544,46 @@ class _CatalogTool:
     remote_name: str | None  # None denotes the synthetic resource reader.
 
 
+class _ObservedReadStream:
+    """Watch the SDK's receive stream finish, including while the client is idle."""
+
+    def __init__(self, stream, ended):
+        self._stream = stream
+        self._ended = ended
+
+    async def __aenter__(self):
+        self._iterator = await self._stream.__aenter__()
+        return self
+
+    async def __aexit__(self, *exc):
+        try:
+            return await self._stream.__aexit__(*exc)
+        finally:
+            self._ended()
+
+    async def __aiter__(self):
+        try:
+            async for message in self._iterator:
+                yield message
+        finally:
+            self._ended()
+
+
+def _connect_failure(exc):
+    if isinstance(exc, BaseExceptionGroup):
+        reasons = {_connect_failure(error) for error in exc.exceptions}
+        for reason in ("authentication_required", "startup_timeout", "executable_unavailable"):
+            if reason in reasons:
+                return reason
+    if getattr(getattr(exc, "response", None), "status_code", None) in (401, 403):
+        return "authentication_required"
+    if isinstance(exc, TimeoutError):
+        return "startup_timeout"
+    if isinstance(exc, (FileNotFoundError, PermissionError)):
+        return "executable_unavailable"
+    return "start_failed"
+
+
 class MCPToolSource:
     """A :class:`~wairu.plugins.sources.ToolSource` backed by one MCP server.
 
@@ -578,8 +620,12 @@ class MCPToolSource:
         )
         # Resources cached at connect (only when ``expose_resources`` is set).
         self._resources: list[dict[str, Any]] = []
-        # Lifecycle: "new" → "connected" | "failed" → "closed".
         self._state = "new"
+        self._epoch = 0
+        self._retry_at = 0.0
+        self._backoff = RECONNECT_INITIAL_DELAY
+        self._failure = None
+        self._transport_lost = False
         self._lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
@@ -603,8 +649,22 @@ class MCPToolSource:
 
     @property
     def state(self) -> str:
-        """Lifecycle state: ``new``, ``connected``, ``failed``, or ``closed``."""
+        """Current availability, including an idle transport loss."""
+        if self._state == "connected" and self._transport_lost:
+            return "disconnected"
         return self._state
+
+    def health(self) -> dict[str, Any]:
+        state = self.state
+        reason = "transport_lost" if state == "disconnected" else self._failure
+        if state == "connected" and self._list_retry_at:
+            reason = "catalog_unavailable"
+        retry_at = self._list_retry_at if reason == "catalog_unavailable" else self._retry_at
+        return {
+            "server": self._server.name, "transport": self._server.transport, "state": state,
+            "reason": reason, "retry_in_seconds": max(0.0, retry_at - time.monotonic()),
+            "tools": len(self._catalog) if state == "connected" and self._listed_version == self._catalog_version else 0,
+        }
 
     # -- ToolSource protocol -------------------------------------------------
 
@@ -615,10 +675,13 @@ class MCPToolSource:
             The mapped definitions, or ``[]`` when the server is
             unavailable (failed to start, SDK missing, or closed).
         """
-        if not self._ensure_connected() or (loop := self._loop) is None:
+        if not self._ensure_connected():
             return []
+        epoch = self._epoch
         if self._listed_version != self._catalog_version:
-            future = asyncio.run_coroutine_threadsafe(self._refresh_catalog(), loop)
+            future = self._submit(self._refresh_catalog, epoch=epoch)
+            if future is None:
+                return []
             try:
                 catalog = future.result(timeout=self._connect_timeout)
             except (TimeoutError, WorkerCancelled):
@@ -627,6 +690,8 @@ class MCPToolSource:
                 return []
         else:
             catalog = self._catalog
+        if self.state != "connected" or self._epoch != epoch:
+            return []
         # Catalog policy stamping mutates ToolDefinitions in place.
         return [deepcopy(tool.definition) for tool in catalog.values()]
 
@@ -646,23 +711,16 @@ class MCPToolSource:
         """
         return await self._execute(tool_name, arguments)
 
-    async def _execute(self, tool_name, arguments, *, contract=None):
-        # _ensure_connected blocks (subprocess spawn / handshake); keep the
-        # event loop responsive by running it on a thread.
-        connected = await asyncio.to_thread(self._ensure_connected)
-        if not connected:
-            raise LookupError(
-                f"MCP server {self._server.name!r} is unavailable "
-                f"(cannot execute {tool_name!r})"
-            )
-        loop = self._loop
-        if loop is None or self._session is None:
-            raise LookupError(f"MCP server {self._server.name!r} connection was lost")
-
-        future = asyncio.run_coroutine_threadsafe(
-            self._invoke_current(tool_name, dict(arguments or {}), contract), loop
+    async def _execute(self, tool_name, arguments, *, contract=None, epoch=None):
+        value = await self._run_on_worker(
+            lambda: self._invoke_current(tool_name, dict(arguments or {}), contract), epoch=epoch,
         )
-        return await asyncio.wrap_future(future)
+        if value is None:
+            raise LookupError(
+                f"MCP server {self._server.name!r} is unavailable or reconnected. "
+                f"Start a new turn to call {tool_name!r}."
+            )
+        return value
 
     async def close(self) -> None:
         """Disconnect cleanly and stop the background worker (idempotent)."""
@@ -671,22 +729,30 @@ class MCPToolSource:
     # -- Connection lifecycle (worker thread + private loop) ------------------
 
     def _ensure_connected(self) -> bool:
-        """Connect on first use; degrade (one warning) on failure.
-
-        Returns:
-            True when the session is usable.
-        """
+        """Connect on demand, respecting the retry window for this server."""
         with self._lock:
-            if self._state == "connected":
+            if self.state == "connected":
                 return True
-            if self._state in ("failed", "closed"):
+            if self._state == "closed" or self._failure == "sdk_unavailable" or time.monotonic() < self._retry_at:
+                return False
+            if not self._stop_worker():
+                self._retry_at = time.monotonic() + RECONNECT_MAX_DELAY
                 return False
 
             sdk = _load_sdk(self._server.transport)
             if sdk is None:
                 self._state = "failed"
+                self._failure = "sdk_unavailable"
                 return False
 
+            self._state = "connecting"
+            self._epoch += 1
+            self._ready.clear()
+            self._task_done.clear()
+            self._connect_error = None
+            self._transport_lost = False
+            self._retry_at = 0.0
+            self._list_retry_at = 0.0
             try:
                 self._start_worker()
                 assert self._loop is not None
@@ -699,18 +765,20 @@ class MCPToolSource:
                     )
                 if self._connect_error is not None:
                     raise self._connect_error
+                if self._session is None or self._transport_lost:
+                    raise ConnectionError("Connection ended during discovery")
             except Exception as e:
                 self._state = "failed"
-                logger.warning(
-                    "MCP server %r failed to start (%s: %s) — its tools are skipped",
-                    self._server.name,
-                    type(e).__name__,
-                    e,
-                )
+                self._failure = _connect_failure(e)
                 self._stop_worker()
+                self._retry_at = time.monotonic() + self._backoff
+                self._backoff = min(self._backoff * 2, RECONNECT_MAX_DELAY)
+                logger.warning("MCP server %r failed to start (%s)", self._server.name, self._failure)
                 return False
 
             self._state = "connected"
+            self._failure = None
+            self._backoff = RECONNECT_INITIAL_DELAY
             logger.info(
                 "MCP server %r connected: %d tool(s) available",
                 self._server.name,
@@ -772,7 +840,8 @@ class MCPToolSource:
             async with self._build_transport(sdk) as streams:
                 # stdio/sse yield (read, write); streamable-http yields a
                 # third get-session-id callback we don't need.
-                read_stream, write_stream = streams[0], streams[1]
+                read_stream = _ObservedReadStream(streams[0], self._mark_disconnected)
+                write_stream = streams[1]
                 async with sdk.ClientSession(read_stream, write_stream, message_handler=self._catalog_notification) as session:
                     await session.initialize()
                     self._session = session
@@ -784,13 +853,20 @@ class MCPToolSource:
                 self._connect_error = e
             else:
                 # Post-connect teardown noise (server died / transport close).
-                logger.debug("MCP server %r session ended: %s", self._server.name, e)
+                logger.debug("MCP server %r session ended (%s)", self._server.name, type(e).__name__)
         finally:
+            self._mark_disconnected()
             self._session = None
             self._catalog = {}
             self._catalog_version += 1
             self._ready.set()
             self._task_done.set()
+
+    def _mark_disconnected(self):
+        if self._transport_lost or self._state == "closed" or (self._close_event and self._close_event.is_set()):
+            return
+        self._retry_at = time.monotonic() + RECONNECT_INITIAL_DELAY
+        self._transport_lost = True
 
     async def _catalog_notification(self, notification):
         # The SDK receives replies and notifications on the same loop. Mark
@@ -802,7 +878,7 @@ class MCPToolSource:
             self._catalog_version += 1
 
     async def _refresh_catalog(self, *, initial=False):
-        if self._session is None or self._listing_lock is None:
+        if self._transport_lost or self._session is None or self._listing_lock is None:
             return {}
         async with self._listing_lock:
             if self._listed_version == self._catalog_version:
@@ -814,9 +890,12 @@ class MCPToolSource:
                     for _ in range(2):
                         version = self._catalog_version
                         catalog = await self._list_catalog()
+                        if self._transport_lost:
+                            raise ConnectionError("Connection ended during discovery")
                         if version == self._catalog_version:
                             self._catalog = catalog
                             self._listed_version = version
+                            self._list_retry_at = 0.0
                             return catalog
                     raise ValueError("Catalog changed during discovery")
             except Exception:
@@ -861,11 +940,13 @@ class MCPToolSource:
 
     def _make_handler(self, qualified_name: str, contract: str) -> Callable[..., Any]:
         """Bind the advertised tool contract to its execution."""
+        epoch = self._epoch
 
         async def _handler(**kwargs: Any) -> Any:
-            return await self._execute(qualified_name, kwargs, contract=contract)
+            return await self._execute(qualified_name, kwargs, contract=contract, epoch=epoch)
 
         _handler.mcp_contract = contract
+        _handler.mcp_epoch = epoch
         return _handler
 
     async def _resolve_current(self, tool_name, contract):
@@ -880,9 +961,10 @@ class MCPToolSource:
     async def require_current(self, definition: ToolDefinition) -> None:
         """Check the advertised contract before asking for approval."""
         contract = getattr(definition.handler, "mcp_contract", None)
-        tool = await self._run_on_worker(lambda: self._resolve_current(definition.name, contract))
+        tool = await self._run_on_worker(lambda: self._resolve_current(definition.name, contract),
+                                         epoch=getattr(definition.handler, "mcp_epoch", None))
         if tool is None:
-            raise LookupError(f"MCP server {self._server.name!r} is unavailable")
+            raise LookupError(f"MCP server {self._server.name!r} is unavailable or reconnected. Start a new turn.")
 
     async def _invoke_current(self, tool_name, arguments, contract):
         tool = await self._resolve_current(tool_name, contract)
@@ -895,7 +977,17 @@ class MCPToolSource:
         session = self._session
         if session is None:
             raise RuntimeError(f"MCP server {self._server.name!r} session is closed")
-        result = await session.call_tool(remote_name, arguments)
+        try:
+            result = await session.call_tool(remote_name, arguments)
+        except Exception as exc:
+            from anyio import BrokenResourceError, ClosedResourceError
+
+            if not self._transport_lost and not isinstance(
+                exc, (ConnectionError, EOFError, BrokenResourceError, ClosedResourceError),
+            ):
+                raise
+            self._mark_disconnected()
+            raise RuntimeError(f"MCP server {self._server.name!r} disconnected during the call. Its outcome is unknown.") from None
         return call_result_to_value(result, remote_name)
 
     # -- Resources / prompts (optional consumption) --------------------------
@@ -970,17 +1062,25 @@ class MCPToolSource:
         result = await reader(uri)
         return read_result_to_value(result, uri)
 
-    async def _run_on_worker(self, coro_factory: Callable[[], Any]) -> Any:
-        """Ensure connected, then run a worker-loop coroutine to completion.
-
-        Returns ``None`` when the server is unavailable.
-        """
-        connected = await asyncio.to_thread(self._ensure_connected)
-        loop = self._loop
-        if not connected or loop is None or self._session is None:
+    def _submit(self, coro_factory, *, epoch):
+        # During a reconnect the owner thread can hold this lock through
+        # the handshake. Never block the caller's event loop on that lock.
+        if not self._lock.acquire(blocking=False):
             return None
-        future = asyncio.run_coroutine_threadsafe(coro_factory(), loop)
-        return await asyncio.wrap_future(future)
+        try:
+            if (self.state != "connected" or self._loop is None or self._session is None
+                or (epoch is not None and self._epoch != epoch)):
+                return None
+            return asyncio.run_coroutine_threadsafe(coro_factory(), self._loop)
+        finally:
+            self._lock.release()
+
+    async def _run_on_worker(self, coro_factory: Callable[[], Any], *, epoch=None) -> Any:
+        """An admitted call stays on its connection. New work may reconnect."""
+        if epoch is None and not await asyncio.to_thread(self._ensure_connected):
+            return None
+        future = self._submit(coro_factory, epoch=epoch)
+        return await asyncio.wrap_future(future) if future is not None else None
 
     async def list_resources(self) -> list[dict[str, Any]]:
         """List the server's MCP resources (connecting lazily).
@@ -1034,7 +1134,7 @@ class MCPToolSource:
         if was_connected:
             logger.info("MCP server %r disconnected", self._server.name)
 
-    def _stop_worker(self) -> None:
+    def _stop_worker(self) -> bool:
         """Unwind the session task, stop the loop, and join the thread.
 
         A task parked on the close event exits gracefully through its
@@ -1049,14 +1149,8 @@ class MCPToolSource:
         thread = self._thread
         session_future = self._session_future
         close_event = self._close_event
-        self._loop = None
-        self._thread = None
-        self._session = None
-        self._session_future = None
-        self._close_event = None
-
         if loop is None:
-            return
+            return True
         try:
             exited = False
             if session_future is not None and self._ready.is_set():
@@ -1069,7 +1163,7 @@ class MCPToolSource:
                     exited = True
                 except Exception as e:
                     logger.debug(
-                        "MCP server %r session task exit: %s", self._server.name, e
+                        "MCP server %r session task exit (%s)", self._server.name, type(e).__name__
                     )
                     # A raised task exception still means the scopes unwound.
                     exited = self._task_done.is_set()
@@ -1084,20 +1178,42 @@ class MCPToolSource:
                         "its subprocess may be left running",
                         self._server.name,
                     )
-            loop.call_soon_threadsafe(loop.stop)
+                    return False
+            if loop.is_running():
+                remaining = asyncio.run_coroutine_threadsafe(_stop_pending_calls(), loop)
+                try:
+                    remaining.result(timeout=2.0)
+                except TimeoutError:
+                    remaining.cancel()
+                loop.call_soon_threadsafe(loop.stop)
             if thread is not None:
                 thread.join(timeout=5.0)
-            if not loop.is_running():
-                loop.close()
+            if thread is not None and thread.is_alive():
+                return False
+            loop.close()
         except Exception as e:
-            logger.debug("MCP server %r worker teardown: %s", self._server.name, e)
+            logger.debug("MCP server %r worker teardown (%s)", self._server.name, type(e).__name__)
+            return False
+        self._loop = None
+        self._thread = None
+        self._session = None
+        self._session_future = None
+        self._close_event = None
+        return True
 
     def __repr__(self) -> str:
         return (
             f"<MCPToolSource server={self._server.name!r} "
-            f"transport={self._server.transport!r} state={self._state!r} "
+            f"transport={self._server.transport!r} state={self.state!r} "
             f"tools={len(self._catalog)}>"
         )
+
+
+async def _stop_pending_calls():
+    pending = asyncio.all_tasks() - {asyncio.current_task()}
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
 
 
 __all__ = [

@@ -1184,6 +1184,29 @@ class REPLCommandHandler:
             console.print(f"Local swarm {'on' if swarm.enabled else 'off'}.")
         return True
 
+    @command("mcp", help="Show live MCP server status")
+    async def _cmd_mcp(self, args: str) -> bool:
+        from rich.markup import escape
+
+        if args.strip():
+            console.print("Usage: /mcp")
+            return True
+        sources = getattr(self.session, "_mcp_sources", ())
+        if not sources:
+            console.print("No enabled MCP servers.")
+            return True
+        table = Table(title="MCP servers", box=None)
+        for title in ("Server", "Transport", "State", "Tools", "Detail"):
+            table.add_column(title)
+        for source in sources:
+            health = source.health()
+            detail = (health["reason"] or "").replace("_", " ")
+            if health["retry_in_seconds"] > 0:
+                detail += f" · retry in {health['retry_in_seconds']:.1f}s"
+            table.add_row(escape(health["server"]), health["transport"], health["state"], str(health["tools"]), detail)
+        console.print(table)
+        return True
+
     @command("tools", help="List tools visible to the dispatcher")
     async def _cmd_tools(self, args: str) -> bool:
         """List every tool on the dispatcher bus with risk/approval markers (F2)."""

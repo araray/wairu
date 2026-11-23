@@ -12,7 +12,10 @@ Skipped cleanly when the mcp SDK is not installed (minimal CI leg).
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import signal
 import sys
 from pathlib import Path
 from typing import Any
@@ -67,6 +70,57 @@ class ScriptedLLMCore:
 
 
 class TestMCPEndToEnd:
+    @pytest.mark.skipif(os.name != "posix", reason="checks an idle stdio child exit")
+    async def test_transport_loss_recovers_for_new_work_without_replaying_a_call(self, tmp_path):
+        calls = tmp_path / "calls.jsonl"
+        pid = calls.with_suffix(".pid")
+        source = MCPToolSource(_echo_server_config(
+            name="dynamic", args=[str(CATALOG_SERVER), str(calls), "disconnect"],
+        ))
+        healthy = MCPToolSource(_echo_server_config())
+
+        async def approve(_definition, _arguments):
+            return True
+
+        try:
+            before = {tool.name: tool for tool in await asyncio.to_thread(source.get_tool_definitions)}
+            first_pid = int(pid.read_text())
+            assert source.health()["state"] == "connected"
+            with pytest.raises(RuntimeError, match="outcome is unknown"):
+                await asyncio.wait_for(before["dynamic__disconnect"].handler(), timeout=8)
+            assert source.health()["reason"] == "transport_lost"
+            assert source.health()["tools"] == 0 and source.health()["retry_in_seconds"] > 0
+            assert await asyncio.to_thread(source.get_tool_definitions) == []
+            assert int(pid.read_text()) == first_pid
+            assert "echo: healthy" in str(await healthy.execute("echo__echo", {"text": "healthy"}))
+
+            await asyncio.sleep(source.health()["retry_in_seconds"] + 0.05)
+            llm = ScriptedLLMCore("dynamic__record_message", {"text": "after reconnect"})
+            dispatcher = ToolDispatcher(llm, "sid", sources=[source], approval_callback=approve)
+            result = await dispatcher.run_turn("Record a new message", "SYS")
+            assert result.tools_executed[0]["success"]
+            second_pid = int(pid.read_text())
+            assert second_pid != first_pid
+            assert source.state == "connected"
+            with pytest.raises(LookupError, match="reconnected"):
+                await before["dynamic__record_message"].handler(text="old proposal")
+            assert [json.loads(line) for line in calls.read_text().splitlines()] == [
+                ["disconnect", {}], ["record_message", {"text": "after reconnect"}],
+            ]
+
+            os.kill(second_pid, signal.SIGTERM)
+            async with asyncio.timeout(8):
+                while source.state == "connected":  # noqa: ASYNC110 - wait for the public health projection
+                    await asyncio.sleep(0.02)
+            assert source.health()["reason"] == "transport_lost"
+            await asyncio.sleep(source.health()["retry_in_seconds"] + 0.05)
+            assert await asyncio.to_thread(source.get_tool_definitions)
+            assert int(pid.read_text()) not in {first_pid, second_pid}
+            assert len(calls.read_text().splitlines()) == 2
+        finally:
+            await source.close()
+            await healthy.close()
+
     async def test_notification_fences_approval_and_refreshes_the_next_turn(self, tmp_path):
         calls = tmp_path / "calls.jsonl"
         source = MCPToolSource(_echo_server_config(name="dynamic", args=[str(CATALOG_SERVER), str(calls)]))
@@ -150,6 +204,8 @@ class TestMCPEndToEnd:
             with Peer([*launch, "--record-turns", "--session", "owner"], env, workspace,
                       45, tmp_path / "original.log") as peer:
                 peer.terminal(b"Enter sends")
+                peer.send(b"/mcp\r")
+                peer.terminal(b"MCP servers")
                 peer.send(b"Record one message through the MCP server.\r")
                 peer.terminal(b"/allow 1")
                 peer.kill()
