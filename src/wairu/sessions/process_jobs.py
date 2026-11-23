@@ -21,7 +21,11 @@ from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJourna
 
 START_JOB = "start_job"
 START_CODE_INDEX = "start_code_index"
-JOB_START_TOOLS = frozenset({START_JOB, START_CODE_INDEX})
+START_TERMINAL = "start_terminal"
+TERMINAL_CONTROL_TOOLS = frozenset({"send_terminal", "signal_terminal"})
+TERMINAL_TOOLS = TERMINAL_CONTROL_TOOLS | {START_TERMINAL}
+TERMINAL_ADOPTED = "terminal_admission_reused"
+JOB_START_TOOLS = frozenset({START_JOB, START_CODE_INDEX, START_TERMINAL})
 WAIT_JOBS = "wait_jobs"
 FOREGROUND_TOOL = "run_command"
 STREAMS = {"stdout": 1, "stderr": 2}
@@ -270,12 +274,15 @@ class ProcessJobs:
             admission["terminal"] = "pty"
         return admission
 
-    def admission(self, job_id, *, command_digest=None):
+    def admission(self, job_id, *, command_digest=None, terminal=None):
         try:
             with self._db() as db:
                 row = self._row(db, job_id)
+                is_terminal = "terminal" in row.keys() and bool(row["terminal"])
+                if terminal is not None and terminal is not is_terminal:
+                    raise JobError("The job uses a different execution mode")
                 if command_digest is not None:
-                    if ("terminal" in row.keys() and row["terminal"]) or command_digest != job_command_digest(
+                    if is_terminal or command_digest != job_command_digest(
                         json.loads(row["argv"]), row["cwd"], row["label"], row["seconds"],
                     ):
                         raise JobError("The job differs from the approved command")

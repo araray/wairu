@@ -9,7 +9,15 @@ from uuid import uuid4
 
 import pytest
 
-from tests.integration.test_acp_recorded import EditorClient, _initialize, _new, _prompt, _turn, acp
+from tests.integration.test_acp_recorded import (
+    EditorClient,
+    _initialize,
+    _messages,
+    _new,
+    _prompt,
+    _turn,
+    acp,
+)
 from tests.integration.test_process_jobs import PYTHON, settled, until
 from tests.integration.test_reviewed_plan import plan_host as plan_host
 from wairu.host.service import HostService
@@ -36,12 +44,35 @@ CodingReceipts.add_call = cut
 main()
 """
 
+_TERMINAL_CUT = """
+import asyncio, os
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+original = CodingReceipts.add_call
+async def cut(self, kind, step, wire_id, **body):
+    if kind == 'tool.result' and wire_id == os.environ['WAIRU_TEST_TERMINAL_CUT']:
+        assert body['result']['success']
+        Path('terminal-cut').touch()
+        await asyncio.Event().wait()
+    await original(self, kind, step, wire_id, **body)
+CodingReceipts.add_call = cut
+main()
+"""
+
 _LEGACY_JOB_CATALOG = """
 from wairu.plugins.builtin.jobs import ProcessJobsPlugin
-current_catalog = ProcessJobsPlugin.get_tools
-def previous_catalog(self):
+def previous_catalog(self, current_catalog=ProcessJobsPlugin.get_tools):
     return [tool for tool in current_catalog(self) if tool.name not in ('wait_jobs', 'start_code_index')]
 ProcessJobsPlugin.get_tools = previous_catalog
+"""
+
+_PRE_TERMINAL_CATALOG = """
+from wairu.plugins.builtin.jobs import ProcessJobsPlugin
+from wairu.sessions.process_jobs import TERMINAL_TOOLS
+def previous_terminal_catalog(self, current_catalog=ProcessJobsPlugin.get_tools):
+    return [tool for tool in current_catalog(self) if tool.name not in TERMINAL_TOOLS]
+ProcessJobsPlugin.get_tools = previous_terminal_catalog
 """
 
 _BEFORE_FIRST_STEP = """
@@ -150,6 +181,8 @@ async def test_native_job_approval_and_receipt_survive_agent_restart(plan_host, 
         if transport.TITLE in json.dumps(messages) and not body.get("tools"):
             return "Detached build fixture"
         names = {tool["function"]["name"] for tool in body["tools"]}
+        terminal = {"start_terminal", "send_terminal", "signal_terminal"}
+        assert terminal.isdisjoint(names) if interrupted else terminal <= names
         assert ("wait_jobs" in names) is not old_catalog
         assert ("start_code_index" in names) is not old_catalog
         if feedback := transport.native_feedback(messages, "build"):
@@ -165,7 +198,8 @@ async def test_native_job_approval_and_receipt_survive_agent_restart(plan_host, 
 
     model.answer = answer
     editor = EditorClient(workspace)
-    entry = (_LEGACY_JOB_CATALOG if old_catalog else "") + (_BEFORE_FIRST_STEP if before_first_step else _CUT)
+    entry = _PRE_TERMINAL_CATALOG + (_LEGACY_JOB_CATALOG if old_catalog else "")
+    entry += _BEFORE_FIRST_STEP if before_first_step else _CUT
     start = connect(editor) if not interrupted else acp.spawn_agent_process(
         editor, PYTHON, "-c", entry, *command[1:], "acp", cwd=workspace, env=env, use_unstable_protocol=True,
     )
@@ -204,6 +238,133 @@ async def test_native_job_approval_and_receipt_survive_agent_restart(plan_host, 
     assert resolved["returncode"] == 0
     assert (workspace / "built").read_bytes() == b"run\n"
     assert (await asyncio.to_thread(jobs.read, job["job_id"], "stdout", 0, 100))[1] == b"ok\n"
+
+
+@pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
+@pytest.mark.parametrize("cut", [None, "open-pty", "type-pty"])
+async def test_native_terminal_approval_input_and_restart(plan_host, cut):
+    workspace, connect, model, transport, command, env = plan_host
+    config = Path(command[-1])
+    profile = await asyncio.to_thread(config.read_text)
+    await asyncio.to_thread(config.write_text, profile + "\n[wairu.plugins.jobs]\nenabled=true\n")
+    argv = [PYTHON, "-c", (
+        "import signal,sys,termios\nfrom pathlib import Path\n"
+        "def interrupt(*_):\n print('interrupted', flush=True)\n raise SystemExit(4)\n"
+        "signal.signal(signal.SIGINT, interrupt)\n"
+        "flags=termios.tcgetattr(0); flags[3] &= ~termios.ECHO; termios.tcsetattr(0,termios.TCSANOW,flags)\n"
+        "print('ready', flush=True)\n"
+        "for line in sys.stdin:\n"
+        " with Path('typed').open('ab') as log: log.write(line.encode('utf-8'))\n"
+        " print('line received', flush=True)\n"
+    )]
+    text = "fixture λ\n"
+    returned = []
+
+    def answer(body):
+        messages = body["messages"]
+        if transport.TITLE in json.dumps(messages) and not body.get("tools"):
+            return "Terminal fixture"
+        def result(call):
+            if exchange := transport.native_feedback(messages, call):
+                assert len(exchange) == 2 and exchange[1][0] == "reply"
+                return json.loads(exchange[1][1])
+            return None
+
+        if receipt := result("interrupt-pty"):
+            returned.append(receipt)
+            return "The terminal was interrupted."
+        names = {tool["function"]["name"] for tool in body["tools"]}
+        assert {"start_job", "start_terminal", "read_job", "send_terminal", "signal_terminal", "wait_jobs"} <= names
+        start = result("open-pty")
+        if not start:
+            return "open-pty", "start_terminal", {"argv": argv, "label": "Local terminal", "timeout_seconds": 90}
+        job = start["job_id"]
+        assert start["terminal"] == "pty"
+        if output := result("after-input"):
+            assert "line received\r\n" in output["text"]
+            return "interrupt-pty", "signal_terminal", {"job_id": job, "signal": "interrupt"}
+        if receipt := result("type-pty"):
+            assert receipt == {"job_id": job, "sent_bytes": len(text.encode())}
+            return "after-input", "read_job", {"job_id": job, "offset": len(b"ready\r\n"), "wait_seconds": 5}
+        if ready := result("read-pty"):
+            assert ready["text"] == "ready\r\n" and ready["job"]["terminal"] == "pty"
+            return "type-pty", "send_terminal", {"job_id": job, "text": text}
+        return "read-pty", "read_job", {"job_id": job, "wait_seconds": 5}
+
+    model.answer = answer
+    editor = EditorClient(workspace)
+    start = connect(editor) if cut is None else acp.spawn_agent_process(
+        editor, PYTHON, "-c", _TERMINAL_CUT, *command[1:], "acp", cwd=workspace,
+        env={**env, "WAIRU_TEST_TERMINAL_CUT": cut}, use_unstable_protocol=True,
+    )
+    async with start as (connection, process):
+        session = await _new(connection, workspace)
+        if cut is None:
+            assert (await _prompt(connection, session, "Use the interactive terminal.")).stop_reason == "end_turn"
+        else:
+            work = asyncio.create_task(_prompt(connection, session, "Use the interactive terminal."))
+            try:
+                await asyncio.to_thread(until, (workspace / "terminal-cut").exists)
+                process.kill()
+                await process.wait()
+            finally:
+                work.cancel()
+                await asyncio.gather(work, return_exceptions=True)
+
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    jobs = ProcessJobs(journal, workspace, session)
+    [admitted] = await asyncio.to_thread(jobs.list)
+    job = admitted["id"]
+    try:
+        approvals = [permission.title for permission in editor.permissions]
+        assert approvals == {
+            None: ["start_terminal", "send_terminal", "signal_terminal"],
+            "open-pty": ["start_terminal"],
+            "type-pty": ["start_terminal", "send_terminal"],
+        }[cut]
+        later = EditorClient(workspace)
+        if cut:
+            traces = workspace / "terminal-traces"
+            traces.mkdir()
+            async with acp.spawn_agent_process(
+                later, *command, "acp", "--trace-dir", str(traces), cwd=workspace,
+                env=env, use_unstable_protocol=True,
+            ) as (connection, _):
+                await _initialize(connection)
+                await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+                request_count = len(model.requests)
+                assert (await _prompt(connection, session, "resume")).stop_reason == "end_turn"
+                if cut == "type-pty":
+                    assert len(model.requests) == request_count
+                    assert "may already have been delivered" in _messages(later, "agent_message_chunk")
+                    assert not later.permissions
+                    assert not returned
+                else:
+                    assert [permission.title for permission in later.permissions] == ["send_terminal", "signal_terminal"]
+                    turn = _turn(workspace, session)
+                    [capture] = traces.glob("*.jsonl")
+                    trace = await asyncio.to_thread(inspect_trace, capture)
+                    [link] = [link for link in trace["effect_links"] if link["kind"] == "effect.reconciled"]
+                    detail = await asyncio.to_thread(inspect_effect_link, journal, str(workspace), turn.id, link)
+                    assert detail["disposition"] == "Saved terminal admission reused"
+        op = next(permission for permission in [*editor.permissions, *later.permissions] if permission.title == "send_terminal")
+        assert json.loads(op.content[0].content.text) == {"job_id": job, "text": text}
+        await asyncio.to_thread(until, (workspace / "typed").exists)
+        assert (workspace / "typed").read_bytes() == text.encode()
+        assert [row["id"] for row in await asyncio.to_thread(jobs.list)] == [job]
+        if cut != "type-pty":
+            client = later if cut else editor
+            assert any(
+                (getattr(update, "field_meta", None) or {}).get("wairu.dev/job") == {"id": job, "terminal": "pty"}
+                for _, update in client.updates
+            )
+            assert returned == [{"job_id": job, "signal": "interrupt"}]
+            exit_state = await asyncio.to_thread(settled, jobs, job)
+            assert exit_state["state"] == "exited" and exit_state["returncode"] == 4
+            assert (await asyncio.to_thread(jobs.read, job, "stdout", 0, 200))[1].endswith(b"interrupted\r\n")
+    finally:
+        await asyncio.to_thread(jobs.stop, job)
+        await asyncio.to_thread(settled, jobs, job)
 
 
 @pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)

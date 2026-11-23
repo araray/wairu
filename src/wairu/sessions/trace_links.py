@@ -9,7 +9,7 @@ from wairu.sessions.batch_patch import PATCH_FILES, PATCH_OBSERVED
 from wairu.sessions.coding_receipts import editor_handoff_result, valid_editor_patch_offer
 from wairu.sessions.journal import SessionJournal, default_journal
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS
-from wairu.sessions.process_jobs import WAIT_JOBS
+from wairu.sessions.process_jobs import START_TERMINAL, TERMINAL_ADOPTED, WAIT_JOBS
 from wairu.sessions.tool_outcomes import shell_detached, tool_effect_ok
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 
@@ -102,6 +102,11 @@ def _reconciled(kind, body, sequence):
             disposition = "Patch file states observed"
         elif tool == "run_command" and type(completion) is int and 0 < completion < sequence and step is not None:
             disposition = "Saved shell completion reused"
+        elif tool == START_TERMINAL and result.get("recovery") == TERMINAL_ADOPTED and step is not None:
+            payload = result.get("result")
+            if not isinstance(payload, dict) or payload.get("terminal") != "pty":
+                raise ValueError("Recovery receipt lacks a terminal admission")
+            disposition = "Saved terminal admission reused"
         else:
             raise ValueError("Receipt does not identify a reconciled effect")
     else:

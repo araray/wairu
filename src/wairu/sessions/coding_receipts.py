@@ -37,7 +37,7 @@ from wairu.sessions.process_jobs import (
     MAX_JOB_WAIT_SECONDS,
     JOB_START_TOOLS,
     START_CODE_INDEX,
-    START_JOB,
+    START_TERMINAL,
     WAIT_JOBS,
     recorded_job_id,
     valid_job_wait_seconds,
@@ -1063,11 +1063,14 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Recorded patch outcome differs from its admitted targets")
             if (job_id := (self.effects.get(key, {}).get("proof") or {}).get("process_job")) and result.get("success"):
                 job = result.get("result")
-                proof = self.effects[key]["proof"]
-                name = START_CODE_INDEX if "command_sha256" in proof else START_JOB
+                name = next(call["name"] for call in self.steps[body["step"]]["calls"] if call["id"] == result["call_id"])
+                fields = {"job_id", "label", "owner"}
+                if name == START_TERMINAL:
+                    fields.add("terminal")
                 if (key in self.results or body.get("executed") is not True or result.get("tool_name") != name
                         or body.get("pending") is not None or not isinstance(job, dict)
-                        or set(job) != {"job_id", "label", "owner"} or job["job_id"] != job_id
+                        or set(job) != fields or job["job_id"] != job_id
+                        or (name == START_TERMINAL and job["terminal"] != "pty")
                         or not isinstance(job["label"], str)
                         or job["owner"] != (self.parent or f"headless-{self.id}")):
                     raise ValueError("Recorded background job result differs from its admission")

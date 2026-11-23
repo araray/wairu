@@ -104,6 +104,10 @@ from wairu.sessions.process_jobs import (
     JOB_START_TOOLS,
     MAX_JOB_WAIT_SECONDS,
     START_CODE_INDEX,
+    START_TERMINAL,
+    TERMINAL_ADOPTED,
+    TERMINAL_CONTROL_TOOLS,
+    TERMINAL_TOOLS,
     WAIT_JOBS,
     valid_job_wait_seconds,
 )
@@ -504,14 +508,20 @@ def _historical_coding_catalogs(advertised, system_prompt, job_wait):
     catalogs = [(advertised, system_prompt)]
     index = next((td for td in advertised if td.name == START_CODE_INDEX
                   and _native_job_plugin(td, START_CODE_INDEX)), None)
-    for added in (job_wait, index):
-        if added is not None:
-            for active, prompt in tuple(catalogs):
-                prior = [definition for definition in active if definition is not added]
-                before, line, after = prompt.rpartition("\n" + format_tool_for_prompt(added))
-                prior_prompt = before + after if line else prompt
-                catalogs.append((prior, prior_prompt))
-                yield prior, prior_prompt
+    terminal = tuple(td for td in advertised if td.name in TERMINAL_TOOLS and _native_job_plugin(td, td.name))
+    additions = [(tool,) for tool in (job_wait, index) if tool is not None]
+    if terminal:
+        additions.append(terminal)
+    for added in additions:
+        names = {td.name for td in added}
+        for active, prompt in tuple(catalogs):
+            prior = [definition for definition in active if definition.name not in names]
+            for td in added:
+                before, line, after = prompt.rpartition("\n" + format_tool_for_prompt(td))
+                if line:
+                    prompt = before + after
+            catalogs.append((prior, prompt))
+            yield prior, prompt
     for active, prompt in tuple(catalogs):
         without_patch = [td for td in active if (patch := bound_patch(td)) is None
                          or patch.worker_checkout is not None or patch.workspace_only]
@@ -3442,12 +3452,17 @@ class ToolDispatcher:
                 try:
                     admitted = await asyncio.to_thread(
                         jobs.admission, job_id, command_digest=proof.get("command_sha256"),
+                        terminal=call["name"] == START_TERMINAL,
                     )
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     raise UnsettledTurn("outcome_unknown", "Could not verify admission of the background command") from exc
                 result = {"tool_name": call["name"], "call_id": call_id, "success": True, "result": admitted}
-                if self._recorder:
+                if call["name"] == START_TERMINAL:
+                    result["recovery"] = TERMINAL_ADOPTED
+                elif self._recorder:
                     self._recorder.receipt("effect.reconciled", receipts.effect_sequences[key])
+            elif call["name"] in TERMINAL_CONTROL_TOOLS and _native_job_plugin(definition, call["name"]):
+                raise UnsettledTurn("outcome_unknown", "Terminal input or signal may already have been delivered")
             elif job_id := proof.get("foreground_job"):
                 foreground = self._foreground_binding(definition, receipts, step, call, recover=True)
                 if foreground is None or foreground.job_id != job_id or (
@@ -3522,7 +3537,7 @@ class ToolDispatcher:
             recorder.tool_event(
                 "effect.succeeded" if tool_effect_ok(call["name"], result) else "effect.failed", ref, **link,
             )
-        if recorder and result.get("recovery") in ("post_image_observed", PATCH_OBSERVED):
+        if recorder and result.get("recovery") in ("post_image_observed", PATCH_OBSERVED, TERMINAL_ADOPTED):
             recorder.receipt("effect.reconciled", receipts.result_sequences[key])
         tools_executed.extend(executed)
         pending_approvals.extend(pending)

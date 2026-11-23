@@ -14,6 +14,7 @@ from wairu.sessions.journal import default_journal
 from wairu.sessions.process_jobs import (
     MAX_JOB_WAIT_SECONDS,
     START_CODE_INDEX,
+    TERMINAL_TOOLS,
     JobError,
     ProcessJobs,
     wait_for_job_output,
@@ -40,7 +41,11 @@ class ProcessJobsPlugin(WairuPlugin):
     def get_tools(self) -> list[ToolDefinition]:
         if not self.enabled or self.jobs is None:
             return []
-        return [tool for tool in super().get_tools() if tool.name != START_CODE_INDEX or self._index_available()]
+        return [
+            definition for definition in super().get_tools()
+            if (definition.name != START_CODE_INDEX or self._index_available())
+            and (definition.name not in TERMINAL_TOOLS or self.config.get("terminal", True) is True)
+        ]
 
     def set_llmcore(self, client) -> None:
         self._llmcore = client
@@ -74,16 +79,73 @@ class ProcessJobsPlugin(WairuPlugin):
         execution_target="local",
     )
     async def start_job(self, argv: list[str], label: str, cwd: str = ".", timeout_seconds: int = 1800) -> dict:
-        jobs = self.jobs
-        if jobs is None:
-            return {"error": "No active job scope"}
         try:
-            return await asyncio.to_thread(
-                jobs.start, argv, label=label, cwd=cwd, timeout_seconds=timeout_seconds,
-                blocked=self.config.get("blocked_commands", ("rm -rf /", ":(){ :|:& };:")), job_id=job_binding.get(),
-            )
+            return await self._start(argv, label, cwd, timeout_seconds, terminal=False)
         except JobError as exc:
             return {"error": str(exc)}
+
+    @tool(
+        description="Start a local interactive terminal using exact argv and a workspace-relative working directory. "
+        "Returns a job ID. Read merged output via read_job's stdout cursor. "
+        "An operator can take over with wairu jobs attach.",
+        requires_approval=True,
+        risk_level="high",
+        permissions=["exec"],
+        execution_target="local",
+    )
+    async def start_terminal(self, argv: list[str], label: str, cwd: str = ".", timeout_seconds: int = 1800) -> dict:
+        return await self._start(argv, label, cwd, timeout_seconds, terminal=True)
+
+    async def _start(self, argv, label, cwd, timeout_seconds, *, terminal):
+        jobs = self.jobs
+        if jobs is None:
+            raise JobError("No active job scope")
+        return await asyncio.to_thread(
+            jobs.start, argv, label=label, cwd=cwd, timeout_seconds=timeout_seconds,
+            blocked=self.config.get("blocked_commands", ("rm -rf /", ":(){ :|:& };:")), job_id=job_binding.get(),
+            terminal=terminal,
+        )
+
+    @tool(
+        description="Send exact UTF-8 text to an interactive job in this conversation. "
+        "Include a newline to submit a line. Input is recorded as a tool argument. "
+        "Use operator attach for secrets. Read output separately with read_job.",
+        requires_approval=True,
+        risk_level="high",
+        permissions=["exec"],
+        execution_target="local",
+    )
+    async def send_terminal(self, job_id: str, text: str) -> dict:
+        from wairu.sessions.job_terminal import send_input
+
+        if self.jobs is None:
+            raise JobError("No active job scope")
+        if not isinstance(text, str):
+            raise JobError("Terminal input must be text")
+        try:
+            data = text.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise JobError("Terminal input must be valid UTF-8") from exc
+        await asyncio.to_thread(send_input, self.jobs, job_id, data)
+        return {"job_id": job_id, "sent_bytes": len(data)}
+
+    @tool(
+        description="Send interrupt or terminate to this terminal's active foreground process group. "
+        "Use stop_job to stop the entire supervised job.",
+        requires_approval=True,
+        risk_level="high",
+        permissions=["exec"],
+        execution_target="local",
+    )
+    async def signal_terminal(self, job_id: str, signal: Literal["interrupt", "terminate"]) -> dict:
+        from wairu.sessions.job_terminal import signal_foreground
+
+        if self.jobs is None:
+            raise JobError("No active job scope")
+        if not isinstance(signal, str):
+            raise JobError("Use interrupt or terminate for the terminal foreground")
+        await asyncio.to_thread(signal_foreground, self.jobs, job_id, signal)
+        return {"job_id": job_id, "signal": signal}
 
     @tool(
         description="Start a background keyword and semantic index rebuild in this checkout. "

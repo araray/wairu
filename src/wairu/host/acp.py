@@ -60,7 +60,7 @@ from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn, pendin
 from wairu.sessions.conversation_index import conversation_parent
 from wairu.sessions.journal import JournalConflict, contract_digest, default_journal
 from wairu.sessions.live_response import VisibleResponse
-from wairu.sessions.process_jobs import ProcessJobs
+from wairu.sessions.process_jobs import START_TERMINAL, TERMINAL_CONTROL_TOOLS, ProcessJobs
 from wairu.sessions.session_plans import format_plan, plan_address, plan_command, read_plan
 from wairu.sessions.tool_outcomes import tool_effect_ok
 from wairu.sessions.turn_cancellation import queue_cancel
@@ -123,7 +123,7 @@ def _tool_id(turn, step, wire_id):
 def _tool_kind(name):
     if name in ("patch_file", "edit_file", "write_file", PATCH_FILES):
         return "edit"
-    if name == "run_command":
+    if name in ("run_command", START_TERMINAL) or name in TERMINAL_CONTROL_TOOLS:
         return "execute"
     if name.startswith(("read_", "list_")):
         return "read"
@@ -248,7 +248,15 @@ class EditorTurn:
                     status = "pending"
                 prior = self.tools.get(identifier)
                 detail = str(result["result"].get("error") or "Tool failed") if result and status == "failed" else None
-                await self._publish_tool(identifier, name, status, detail)
+                meta = None
+                if name == START_TERMINAL and status == "completed":
+                    admission = result["result"]["result"]
+                    if (
+                        isinstance(admission, dict) and admission.get("terminal") == "pty"
+                        and isinstance(admission.get("job_id"), str)
+                    ):
+                        meta = {"wairu.dev/job": {"id": admission["job_id"], "terminal": "pty"}}
+                await self._publish_tool(identifier, name, status, detail, meta=meta)
                 if (proof := (receipts.effects.get(key, {}).get("proof") or {}).get("program")) and (
                     prior != status or status == "in_progress"
                 ):

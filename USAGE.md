@@ -1824,6 +1824,20 @@ bytes from the selected cursor. `jobs read` still supports exact base64
 pages. Start with `--session CONVERSATION_ID` to inspect that output with
 the conversation's job tools or AVUI's `/jobs follow JOB_ID`.
 
+With the jobs plugin enabled, ask Wairu to open an interactive command.
+`start_terminal` returns its job ID. Wairu can propose exact UTF-8 input
+with `send_terminal` or interrupt the foreground process with
+`signal_terminal`. Review the job ID and text or signal when asked for
+approval. Wairu can use the existing list, read, wait and stop tools on the
+same job. You can take over with `jobs attach`.
+
+Model-supplied input is stored as a tool argument. Use your attached
+terminal for secrets. If a recorded turn stops after sending input or a
+signal without saving the result, inspect the job before continuing.
+Wairu marks delivery as uncertain and keeps the action out of replay.
+Set `terminal = false` under `[wairu.plugins.jobs]` to hide the native
+terminal control tools.
+
 #### Detach a running shell command
 
 To make approved `run_command` calls detachable in recorded Lite turns, set both

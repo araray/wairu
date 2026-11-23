@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from wairu.sessions.coding_receipts import history_receipt
 from wairu.sessions.journal import JournalConflict, contract_digest
+from wairu.sessions.process_jobs import TERMINAL_CONTROL_TOOLS
 from wairu.sessions.swarm_history import content_digest
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 from wairu.sessions.turn_cancellation import cancellation_requested_in
@@ -125,6 +126,8 @@ def describe_archive(review):
         lines.append("Unconfirmed session hook.")
     for effect in unknown["effects"]:
         lines.append(f"Unconfirmed {effect['tool']} · step {effect['step'] + 1} · journal #{effect['sequence']}.")
+    if any(effect["tool"] in TERMINAL_CONTROL_TOOLS for effect in unknown["effects"]):
+        lines.append("Terminal input or signal may already have been delivered. Inspect the job before continuing.")
     if remaining := unknown["effect_count"] - len(unknown["effects"]):
         lines.append(f"{remaining} more unconfirmed effects remain in the turn journal.")
     return "\n".join(lines)

@@ -23,6 +23,7 @@ MAX_INPUT = 16 * 1024
 _SIZE = struct.Struct("!HH")
 _READY_WAIT = 2
 _REQUEST_WAIT = 2
+_SIGNALS = {"interrupt": signal.SIGINT, "terminate": signal.SIGTERM}
 
 # Acquire the controlling terminal in the child before replacing it with the
 # requested command. The supervisor can spawn safely while its threads run.
@@ -76,6 +77,11 @@ async def _handle_input(master, reader, lock):
             await _write_input(master, data)
     elif operation == b"R":
         _resize(master, first, second)
+    elif operation == b"S" and first in _SIGNALS.values() and second == 0:
+        group = os.tcgetpgrp(master)
+        if group <= 1:
+            raise ValueError("There is no terminal foreground group")
+        os.killpg(group, first)
     else:
         raise ValueError("Invalid terminal request")
 
@@ -125,7 +131,8 @@ async def run_terminal(jobs, job_id, argv, *, cwd, timeout_seconds, output):
         clients.add(client)
         try:
             try:
-                await asyncio.wait_for(_handle_input(master, reader, lock), _REQUEST_WAIT)
+                async with asyncio.timeout(_REQUEST_WAIT):
+                    await _handle_input(master, reader, lock)
             except (OSError, ValueError, TimeoutError, asyncio.IncompleteReadError):
                 writer.write(b"E")
             else:
@@ -242,3 +249,10 @@ def resize_terminal(jobs, job_id, rows, columns):
     if not (1 <= rows <= 65535 and 1 <= columns <= 65535):
         raise JobError("Terminal rows and columns must be between 1 and 65535")
     _request(jobs, job_id, b"R" + _SIZE.pack(rows, columns))
+
+
+def signal_foreground(jobs, job_id, name):
+    signum = _SIGNALS.get(name)
+    if signum is None:
+        raise JobError("Use interrupt or terminate for the terminal foreground")
+    _request(jobs, job_id, b"S" + _SIZE.pack(signum, 0))
