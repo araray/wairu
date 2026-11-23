@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import stat
 from dataclasses import asdict, dataclass
 from functools import partial
@@ -18,7 +19,10 @@ from uuid import uuid4
 from wairu.plugins.text_edits import byte_revision
 from wairu.plugins.workspace import open_canonical_file
 from wairu.sessions.journal import (
+    CoordinatorBusy,
     JournalConflict,
+    JournalWriter,
+    SessionJournal,
     UninitializedJournal,
     contract_digest,
     default_journal,
@@ -31,6 +35,9 @@ _MAX_EXCERPT_BYTES = 48 * 1024
 _MAX_HITS = 50
 _REVISION = re.compile(r"sha256:[0-9a-f]{64}")
 _COLLECTION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
+_STAGING_SCHEMA = """CREATE TABLE IF NOT EXISTS code_index_staging (
+    stream TEXT NOT NULL, generation TEXT NOT NULL, PRIMARY KEY (stream, generation)
+) WITHOUT ROWID"""
 
 
 @dataclass(frozen=True)
@@ -41,7 +48,11 @@ class CodeGeneration:
 
     @property
     def physical_collection(self) -> str:
-        return f"wairu-code-{self.generation}"
+        return _physical_collection(self.generation)
+
+
+def _physical_collection(generation: str) -> str:
+    return f"wairu-code-{generation}"
 
 
 def _read_source(path: Path) -> bytes | None:
@@ -67,6 +78,51 @@ def _read_for_index(root: Path, path: Path) -> bytes | None:
     return _read_source(path)
 
 
+def _staged_generations(journal: SessionJournal, stream: str) -> list[str]:
+    try:
+        with journal.transaction() as db:
+            if db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE name = 'code_index_staging'"
+            ).fetchone():
+                return [
+                    row["generation"]
+                    for row in db.execute(
+                        "SELECT generation FROM code_index_staging WHERE stream = ?",
+                        (stream,),
+                    )
+                ]
+    except (FileNotFoundError, UninitializedJournal):
+        pass
+    return []
+
+
+def _still_staged(journal: SessionJournal, stream: str, generation: str) -> bool:
+    with journal.transaction() as db:
+        return (
+            db.execute(
+                "SELECT 1 FROM code_index_staging WHERE stream = ? AND generation = ?",
+                (stream, generation),
+            ).fetchone()
+            is not None
+        )
+
+
+def _retire_stage(db: sqlite3.Connection, stream: str, generation: str) -> None:
+    db.execute(
+        "DELETE FROM code_index_staging WHERE stream = ? AND generation = ?",
+        (stream, generation),
+    )
+
+
+async def _delete_unpublished(api: Any, name: str) -> bool:
+    try:
+        await api.delete_collection(name, force=True)
+        return name not in await api.list_collections()
+    except Exception as exc:
+        logger.debug("Could not remove unpublished code generation: %s", type(exc).__name__)
+        return False
+
+
 class WorkspaceCodeIndex:
     def __init__(self, root: Path, cwd: Path, allowed_dirs: tuple[str, ...]) -> None:
         self.root = root
@@ -87,9 +143,9 @@ class WorkspaceCodeIndex:
             {"workspace": str(self.root), "category": _CATEGORY, "collection": collection}
         )
 
-    def _active(self, stream: str) -> tuple[int, CodeGeneration | None]:
+    def _active(self, journal: SessionJournal, stream: str) -> tuple[int, CodeGeneration | None]:
         try:
-            with default_journal().transaction() as db:
+            with journal.transaction() as db:
                 row = db.execute(
                     "SELECT events.seq, events.body FROM events JOIN streams ON events.stream = streams.id "
                     "WHERE streams.id = ? AND streams.workspace = ? AND streams.category = ? "
@@ -102,6 +158,42 @@ class WorkspaceCodeIndex:
             return 0, None
         return row["seq"], CodeGeneration(**json.loads(row["body"]))
 
+    async def _reclaim_unpublished(
+        self,
+        journal: SessionJournal,
+        stream: str,
+        collection: str,
+        api: Any,
+    ) -> int:
+        staged = _staged_generations(journal, stream)
+        if not staged:
+            return 0
+        try:
+            present = set(await api.list_collections())
+        except Exception as exc:
+            logger.debug("Could not list unpublished code collections: %s", type(exc).__name__)
+            return 0
+        reclaimed = 0
+        for generation in staged:
+            name = _physical_collection(generation)
+            if name not in present:
+                # This process may use a different vector store from the failed build.
+                continue
+            try:
+                with JournalWriter(
+                    journal, str(self.root), collection, _CATEGORY, generation
+                ).claim():
+                    if not _still_staged(journal, stream, generation):
+                        # The builder may have published while storage was being listed.
+                        continue
+                    if await _delete_unpublished(api, name):
+                        with journal.transaction(write=True) as db:
+                            _retire_stage(db, stream, generation)
+                        reclaimed += 1
+            except CoordinatorBusy:
+                continue
+        return reclaimed
+
     def _target_directory(self, target_path: str) -> Path:
         path = (self.cwd / Path(target_path).expanduser()).resolve(strict=True)
         if not self._allowed(path) or not path.is_dir():
@@ -111,12 +203,34 @@ class WorkspaceCodeIndex:
     async def build(self, api: Any, target_path: str, collection: str, config: dict) -> dict:
         stream = self._stream(collection)
         path = await asyncio.to_thread(self._target_directory, target_path)
-        previous_tail, previous = self._active(stream)
+        journal = default_journal()
+        reclaimed = await self._reclaim_unpublished(journal, stream, collection, api)
         generation = uuid4().hex
-        physical = f"wairu-code-{generation}"
+        with JournalWriter(journal, str(self.root), collection, _CATEGORY, generation).claim():
+            report = await self._build_generation(
+                journal, stream, generation, path, collection, api, config
+            )
+        return {**report, "staging_reclaimed": reclaimed}
+
+    async def _build_generation(
+        self,
+        journal: SessionJournal,
+        stream: str,
+        generation: str,
+        path: Path,
+        collection: str,
+        api: Any,
+        config: dict,
+    ) -> dict:
+        previous_tail, previous = self._active(journal, stream)
+        source_root = path.relative_to(self.root).as_posix()
+        physical = _physical_collection(generation)
+        with journal.transaction(write=True) as db:
+            db.execute(_STAGING_SCHEMA)
+            db.execute("INSERT INTO code_index_staging VALUES (?, ?)", (stream, generation))
         published = False
         report: dict[str, Any] = {
-            "path": str(path.relative_to(self.root)),
+            "path": source_root,
             "collection": collection,
             "generation": previous.generation if previous else None,
         }
@@ -142,20 +256,23 @@ class WorkspaceCodeIndex:
                         "status": "error",
                         "error": "Stored chunk count differs from the build",
                     }
-            pointer = CodeGeneration(generation, report["path"], stats.chunks_embedded)
+            pointer = CodeGeneration(generation, source_root, stats.chunks_embedded)
             try:
-                default_journal().append(
-                    stream=stream,
-                    workspace=str(self.root),
-                    parent=collection,
-                    category=_CATEGORY,
-                    expected_tail=previous_tail,
-                    command=generation,
-                    kind="code-index.published",
-                    body=asdict(pointer),
-                )
+                with journal.transaction(write=True) as db:
+                    journal.append_in_transaction(
+                        db,
+                        stream=stream,
+                        workspace=str(self.root),
+                        parent=collection,
+                        category=_CATEGORY,
+                        expected_tail=previous_tail,
+                        command=generation,
+                        kind="code-index.published",
+                        body=asdict(pointer),
+                    )
+                    _retire_stage(db, stream, generation)
             except JournalConflict:
-                _, active = self._active(stream)
+                _, active = self._active(journal, stream)
                 return {
                     **report,
                     "status": "conflict",
@@ -165,13 +282,10 @@ class WorkspaceCodeIndex:
             published = True
             return {**report, "status": "success", "generation": generation}
         finally:
-            if not published:
-                try:
-                    await api.delete_collection(physical, force=True)
-                except Exception as exc:
-                    logger.debug(
-                        "Could not remove unpublished code generation: %s", type(exc).__name__
-                    )
+            if not published and _still_staged(journal, stream, generation):
+                if await _delete_unpublished(api, physical):
+                    with journal.transaction(write=True) as db:
+                        _retire_stage(db, stream, generation)
 
     async def search(
         self,
@@ -185,7 +299,7 @@ class WorkspaceCodeIndex:
     ) -> dict:
         from semantiscan.exceptions import CollectionNotFoundError
 
-        _, active = self._active(self._stream(collection))
+        _, active = self._active(default_journal(), self._stream(collection))
         report: dict[str, Any] = {
             "status": "success",
             "query": query,
