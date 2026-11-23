@@ -33,51 +33,9 @@ console = Console()
 
 
 def _load_config_early(config_path: Optional[Path]) -> dict[str, Any]:
-    """
-    Load configuration file early for logging setup and banner display.
+    from wairu.config.resolver import resolve_config
 
-    This is a lightweight config load before full LLMCore initialization.
-    Only used as fallback when early_config is not passed from main.py.
-    Uses the same resolution chain: package default → user → CLI config.
-    """
-    try:
-        import tomllib
-    except ImportError:
-        try:
-            import tomli as tomllib  # type: ignore[import-not-found]
-        except ImportError:
-            return {}
-
-    def _read(path: Optional[Path]) -> dict[str, Any]:
-        if not path or not path.exists():
-            return {}
-        try:
-            with open(path, "rb") as f:
-                return tomllib.load(f)
-        except Exception:
-            return {}
-
-    def _merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
-        result = dict(base)
-        for key, value in override.items():
-            if key in result and isinstance(result[key], dict) and isinstance(value, dict):
-                result[key] = _merge(result[key], value)
-            else:
-                result[key] = value
-        return result
-
-    try:
-        from wairu.config import get_default_config_path, get_user_config_path
-
-        effective = _read(get_default_config_path())
-        effective = _merge(effective, _read(get_user_config_path()))
-    except Exception:
-        effective = {}
-
-    if config_path:
-        effective = _merge(effective, _read(config_path))
-
-    return effective
+    return resolve_config(config_path).values
 
 
 def _textual_available() -> bool:

@@ -106,6 +106,29 @@ class TestManagerWiring:
         assert session._tool_dispatcher is not None
         assert session._tool_dispatcher._sources == []
 
+    def test_all_hosts_replace_the_named_server_in_an_explicit_profile(self, tmp_path, monkeypatch):
+        from wairu.plugins.mcp_bridge import load_mcp_config
+
+        defaults = tmp_path / "defaults.toml"
+        defaults.write_text(
+            '[wairu.mcp.servers.demo]\ncommand = "default-bin"\nallow = ["default-tool"]\n'
+        )
+        user = tmp_path / "user.toml"
+        user.write_text('[wairu.mcp.servers.home]\ncommand = "user-bin"\n')
+        monkeypatch.setattr("wairu.config.get_default_config_path", lambda: defaults)
+        monkeypatch.setattr("wairu.config.get_user_config_path", lambda: user)
+        fly = _make_session(tmp_path, '[wairu.mcp.servers.demo]\ncommand = "explicit-bin"\n')
+        explicit = fly._manager.config_path
+        repl = REPLSession(config_path=explicit, enable_tui=False)
+
+        assert load_mcp_config(explicit)["servers"] == {"demo": {"command": "explicit-bin"}}
+        [repl_source] = repl._build_mcp_sources()
+        [fly_source] = fly._build_mcp_sources()
+        assert repl_source.server == fly_source.server
+        assert repl_source.server.command == "explicit-bin"
+        assert repl_source.server.allow == []
+        assert repl_source.state == fly_source.state == "new"
+
     def test_broken_bridge_degrades_without_crash(self, tmp_path, monkeypatch, caplog):
         import wairu.plugins.mcp_bridge as bridge
 

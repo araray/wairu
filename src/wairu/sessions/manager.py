@@ -15,7 +15,6 @@ import asyncio
 import inspect
 import json
 import logging
-import tomllib
 import uuid
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
@@ -36,18 +35,6 @@ from wairu.sessions.tool_dispatch import (
 
 logger = logging.getLogger(__name__)
 _EXECUTION_ENGINES = {"lite", "darwin", "auto"}
-
-
-def _merge_config(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
-    """Recursively merge TOML config dictionaries."""
-    merged = dict(base)
-    for key, value in override.items():
-        existing = merged.get(key)
-        if isinstance(existing, dict) and isinstance(value, dict):
-            merged[key] = _merge_config(existing, value)
-        else:
-            merged[key] = value
-    return merged
 
 
 class SessionManager:
@@ -723,9 +710,9 @@ class AutonomousSession:
         config degrades to no MCP tools with a warning.
         """
         try:
-            from wairu.plugins.mcp_bridge import build_mcp_sources
+            from wairu.plugins.mcp_bridge import build_mcp_sources, load_mcp_config
 
-            self._mcp_sources = list(build_mcp_sources(self._wairu_config_section("mcp")))
+            self._mcp_sources = list(build_mcp_sources(load_mcp_config(self._manager.config_path)))
         except Exception as e:
             logger.warning("MCP tool sources skipped: %s", e)
             self._mcp_sources = []
@@ -1349,24 +1336,12 @@ class AutonomousSession:
             logger.debug(f"Research-state injection skipped: {e}")
 
     def _load_runtime_config(self) -> dict[str, Any]:
-        """Load Wairu config from defaults plus the active user/config path."""
-        if self._runtime_config is not None:
-            return self._runtime_config
+        """Resolve this session's file configuration once."""
+        from wairu.config.resolver import resolve_config
 
-        config: dict[str, Any] = {}
-        try:
-            from wairu.config import get_user_config_path, load_default_config
-
-            config = load_default_config()
-            config_path = self._manager.config_path or get_user_config_path()
-            if config_path and Path(config_path).exists():
-                with Path(config_path).open("rb") as file:
-                    config = _merge_config(config, tomllib.load(file))
-        except Exception as e:
-            logger.debug("Wairu config load skipped: %s", e)
-
-        self._runtime_config = config
-        return config
+        if self._runtime_config is None:
+            self._runtime_config = resolve_config(self._manager.config_path, scope="runtime").values
+        return self._runtime_config
 
     def _wairu_config_section(self, name: str) -> dict[str, Any]:
         """Return a nested ``[wairu.<name>]`` config section."""

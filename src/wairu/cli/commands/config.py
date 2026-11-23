@@ -4,6 +4,7 @@ Wairu Config Command
 
 Configuration management:
 - show: Display current effective configuration with source annotations
+- explain: Show the effective value and file contributions for a key
 - edit: Open user config file in $EDITOR
 - validate: Check syntax and values of config files
 - path: Print config file paths
@@ -12,6 +13,7 @@ Usage:
     wairu config [ACTION]
 """
 
+import json
 import logging
 import os
 import subprocess
@@ -19,9 +21,20 @@ from pathlib import Path
 from typing import Any, Optional
 
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
+from rich.text import Text
 from rich.tree import Tree
 
+from wairu.config.resolver import (
+    ConfigScope,
+    EffectiveConfig,
+    display_value,
+    is_sensitive_key,
+    parse_key,
+    read_toml,
+    resolve_config,
+)
 from wairu.exceptions import ConfigurationError
 
 logger = logging.getLogger(__name__)
@@ -97,6 +110,9 @@ _ALLOWED_VALUES: dict[str, list[str]] = {
 def config_command(
     action: str = "show",
     config: Optional[Path] = None,
+    *,
+    key: str | None = None,
+    scope: ConfigScope = "cli",
 ) -> None:
     """
     Manage configuration.
@@ -106,9 +122,15 @@ def config_command(
         config: Path to configuration file (CLI override).
     """
     action = action.lower()
+    if key is not None and action != "explain":
+        raise ValueError("Only explain takes a configuration key")
 
     if action == "show":
-        _show_config(config)
+        _show_config(config, scope)
+    elif action == "explain":
+        if key is None:
+            raise ValueError("Supply a dotted key to explain")
+        _explain_config(config, key, scope)
     elif action == "edit":
         _edit_config(config)
     elif action == "validate":
@@ -117,7 +139,7 @@ def config_command(
         _show_paths(config)
     else:
         console.print(f"[red]Unknown action: {action}[/red]")
-        console.print("[dim]Valid actions: show, edit, validate, path[/dim]")
+        console.print("[dim]Valid actions: show, explain, edit, validate, path[/dim]")
 
 
 # ---------------------------------------------------------------------------
@@ -125,45 +147,17 @@ def config_command(
 # ---------------------------------------------------------------------------
 
 
-def _show_config(cli_config: Optional[Path]) -> None:
+def _show_config(cli_config: Optional[Path], scope: ConfigScope) -> None:
     """Display the effective configuration with source annotations."""
-    from wairu.config import get_default_config_path, get_user_config_path
-
-    default_path = get_default_config_path()
-    user_path = get_user_config_path()
-    explicit_path = cli_config
-
-    # Load each layer
-    default_cfg = _load_toml(default_path)
-    user_cfg = _load_toml(user_path)
-    explicit_cfg = _load_toml(explicit_path) if explicit_path else {}
-
-    # Build effective config: default ← user ← explicit
-    effective = _deep_merge(default_cfg, user_cfg)
-    effective = _deep_merge(effective, explicit_cfg)
-
-    # Source tracking
-    sources: dict[str, str] = {}
-    _tag_sources(default_cfg, "default", sources)
-    _tag_sources(user_cfg, "user", sources)
-    if explicit_cfg:
-        _tag_sources(explicit_cfg, "cli", sources)
+    snapshot = resolve_config(cli_config, scope=scope, track_provenance=True)
+    effective = snapshot.values
 
     console.print("\n[bold blue]Effective Configuration[/bold blue]\n")
 
-    # Show which files are active
-    file_table = Table(box=None, show_header=False, padding=(0, 2))
-    file_table.add_column("Label", style="dim")
-    file_table.add_column("Path")
-    file_table.add_row(
-        "Default:", str(default_path) if default_path.exists() else "[dim]not found[/dim]"
-    )
-    file_table.add_row("User:", str(user_path) if user_path.exists() else "[dim]not created[/dim]")
-    if explicit_path:
-        file_table.add_row(
-            "CLI:", str(explicit_path) if explicit_path.exists() else "[red]not found[/red]"
-        )
-    console.print(file_table)
+    files = Table(box=None, show_header=False, padding=(0, 2))
+    for layer in snapshot.layers:
+        files.add_row(layer.source.capitalize(), Text(str(layer.path)), layer.state)
+    console.print(files)
     console.print()
 
     # Render as a tree
@@ -172,43 +166,45 @@ def _show_config(cli_config: Optional[Path]) -> None:
         return
 
     tree = Tree("[bold]config[/bold]")
-    _build_tree(tree, effective, sources, prefix="")
+    _build_tree(tree, effective, snapshot)
     console.print(tree)
     console.print()
 
 
-def _build_tree(
-    node: Tree,
-    data: dict[str, Any],
-    sources: dict[str, str],
-    prefix: str,
-) -> None:
-    """Recursively build a Rich Tree from nested config dict."""
+def _build_tree(node: Tree, data: dict[str, Any], snapshot: EffectiveConfig, prefix: tuple[str, ...] = ()) -> None:
     for key, value in sorted(data.items()):
-        full_key = f"{prefix}.{key}" if prefix else key
-
-        if isinstance(value, dict):
-            branch = node.add(f"[bold cyan]{key}[/bold cyan]")
-            _build_tree(branch, value, sources, full_key)
+        keys = (*prefix, key)
+        if isinstance(value, dict) and not is_sensitive_key(keys):
+            _build_tree(node.add(Text(key, style="bold cyan")), value, snapshot, keys)
         else:
-            source = sources.get(full_key, "default")
-            source_tag = _source_style(source)
+            history = snapshot.history(keys)
+            source = history[-1].source if history else "default"
+            safe = display_value(value, keys)
+            node.add(f"{escape(key)} = {escape(_format_value(safe))}  {_source_style(source)}")
 
-            # Format the value
-            if isinstance(value, str) and not value:
-                val_str = '[dim]""[/dim]'
-            elif isinstance(value, str):
-                val_str = f'[green]"{value}"[/green]'
-            elif isinstance(value, bool):
-                val_str = f"[yellow]{str(value).lower()}[/yellow]"
-            elif isinstance(value, (int, float)):
-                val_str = f"[magenta]{value}[/magenta]"
-            elif isinstance(value, list):
-                val_str = f"[magenta]{value}[/magenta]"
-            else:
-                val_str = str(value)
 
-            node.add(f"{key} = {val_str}  {source_tag}")
+def _format_value(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def _explain_config(cli_config: Optional[Path], key: str, scope: ConfigScope) -> None:
+    keys = parse_key(key)
+    snapshot = resolve_config(cli_config, scope=scope, track_provenance=True)
+    present, value = snapshot.lookup(keys)
+    if not present:
+        raise ValueError(f"No effective value for {key!r} in {scope} scope")
+    console.print(Text(f"{key} = {_format_value(display_value(value, keys))}"))
+    table = Table(box=None)
+    table.add_column("File layer")
+    table.add_column("Contribution")
+    history = {entry.source: entry.value for entry in snapshot.history(keys)}
+    for layer in snapshot.layers:
+        if layer.source in history:
+            table.add_row(layer.source, Text(_format_value(history[layer.source])))
+        elif layer.state != "loaded":
+            table.add_row(layer.source, layer.state)
+    if table.row_count:
+        console.print(table)
 
 
 def _source_style(source: str) -> str:
@@ -401,46 +397,9 @@ def _load_toml(path: Optional[Path]) -> dict[str, Any]:
         return {}
 
     try:
-        import tomllib
-    except ImportError:
-        try:
-            import tomli as tomllib  # type: ignore[import-not-found]
-        except ImportError as e:
-            raise ConfigurationError(
-                "No TOML parser available (need Python 3.11+ or tomli)"
-            ) from e
-
-    try:
-        with open(path, "rb") as f:
-            return tomllib.load(f)
+        return read_toml(path)
     except Exception as e:
         raise ConfigurationError(f"Failed to parse {path}: {e}") from e
-
-
-def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
-    """Recursively merge override into base (override wins)."""
-    result = dict(base)
-    for key, value in override.items():
-        if key in result and isinstance(result[key], dict) and isinstance(value, dict):
-            result[key] = _deep_merge(result[key], value)
-        else:
-            result[key] = value
-    return result
-
-
-def _tag_sources(
-    data: dict[str, Any],
-    source: str,
-    out: dict[str, str],
-    prefix: str = "",
-) -> None:
-    """Flatten a config dict and record source for each leaf key."""
-    for key, value in data.items():
-        full_key = f"{prefix}.{key}" if prefix else key
-        if isinstance(value, dict):
-            _tag_sources(value, source, out, full_key)
-        else:
-            out[full_key] = source
 
 
 def _flatten(data: dict[str, Any], prefix: str = "") -> dict[str, Any]:

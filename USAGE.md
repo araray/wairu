@@ -2644,14 +2644,22 @@ sessions. `--verbose` adds detail.
 
 ```bash
 wairu config [show|edit|validate|path]
+wairu config explain wairu.protocol.tool_loop
+wairu --config profile.toml config explain wairu.mcp.servers.search.transport --scope mcp
 ```
 
 | Action | Description |
 |--------|-------------|
 | `show` | Effective configuration with source annotations |
+| `explain KEY` | Effective value and its file contributions |
 | `edit` | Open the user config in `$EDITOR` |
 | `validate` | Check config syntax and values |
 | `path` | Print the config-file locations wairu reads |
+
+`show` and `explain` mask credential fields. The default `cli` scope shows
+the CLI's layered TOML settings. Use `--scope runtime` for REPL and fly
+session settings, or `--scope mcp` for the MCP client catalog. In those two
+scopes an explicit profile takes the place of the user file.
 
 ### plugin
 
@@ -4688,10 +4696,11 @@ timeout = 10
 
 ## Configuration Reference
 
-Config is layered TOML; later sources win: package defaults →
-`~/.config/wairu/config.toml` → `--config` / `$WAIRU_CONFIG`. Run `wairu init`
-for a fully-commented starter, `wairu config show` for the effective merged
-config. API keys are always environment variables, never config values.
+CLI settings load from package defaults, `~/.config/wairu/config.toml`, and
+`--config` or `$WAIRU_CONFIG` in that order. Runtime and MCP scopes take their
+override from the explicit profile when supplied, or the user file by default.
+`wairu init` creates a commented starter and `wairu config explain KEY`
+shows where a setting comes from.
 
 ### `[wairu.*]` sections
 

@@ -112,61 +112,17 @@ def version_callback(value: bool) -> None:
 
 
 def _load_toml_config(config_path: Optional[Path]) -> dict[str, Any]:
-    """
-    Load effective TOML configuration by merging the full resolution chain.
+    from wairu.config.resolver import resolve_config
 
-    Resolution order (later wins):
-      1. Package default config  (get_default_config_path())
-      2. User config             (get_user_config_path())
-      3. CLI-specified config     (config_path argument)
-
-    Returns empty dict only when no config files exist at all.
-    """
-    try:
-        import tomllib
-    except ImportError:
-        try:
-            import tomli as tomllib  # type: ignore[import-not-found]
-        except ImportError:
-            return {}
-
-    def _read(path: Optional[Path]) -> dict[str, Any]:
-        if not path or not path.exists():
-            return {}
-        try:
-            with open(path, "rb") as f:
-                return tomllib.load(f)
-        except Exception:
-            return {}
-
-    def _merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
-        result = dict(base)
-        for key, value in override.items():
-            if key in result and isinstance(result[key], dict) and isinstance(value, dict):
-                result[key] = _merge(result[key], value)
-            else:
-                result[key] = value
-        return result
-
-    # Load each layer in resolution order
-    try:
-        from wairu.config import get_default_config_path, get_user_config_path
-
-        effective = _read(get_default_config_path())
-        effective = _merge(effective, _read(get_user_config_path()))
-    except Exception:
-        effective = {}
-
-    if config_path:
-        effective = _merge(effective, _read(config_path))
-
-    return effective
+    return resolve_config(config_path).values
 
 
 def configure_logging(
     verbose: bool,
     debug: bool,
     config_path: Optional[Path] = None,
+    *,
+    effective_config: dict[str, Any] | None = None,
 ) -> None:
     """
     Configure logging based on CLI flags and config file.
@@ -185,7 +141,7 @@ def configure_logging(
     Also suppresses noisy third-party loggers.
     """
     # Load config file if provided
-    config = _load_toml_config(config_path)
+    config = effective_config if effective_config is not None else _load_toml_config(config_path)
     wairu_config = config.get("wairu", {})
     logging_config = config.get("logging", {})
 
@@ -386,7 +342,8 @@ def main_callback(
     """
     # Configure logging early, BEFORE any llmcore imports
     # This must happen first to suppress provider init messages
-    configure_logging(verbose, debug, config_path=config)
+    early_config = _load_toml_config(config)
+    configure_logging(verbose, debug, config_path=config, effective_config=early_config)
 
     # Store global options in context for subcommands
     ctx.ensure_object(dict)
@@ -395,7 +352,7 @@ def main_callback(
     ctx.obj["debug"] = debug
 
     # Also store loaded config to avoid re-loading
-    ctx.obj["early_config"] = _load_toml_config(config)
+    ctx.obj["early_config"] = early_config
 
     # Headless one-shot mode (F11): wairu -p "PROMPT" [--output-format json]
     if record_turn and print_prompt is None:
@@ -1072,14 +1029,17 @@ def config(
     ctx: typer.Context,
     action: str = typer.Argument(
         "show",
-        help="Action: show, edit, validate, path",
+        help="Action: show, explain, edit, validate, path",
     ),
+    key: Optional[str] = typer.Argument(None, help="Configuration key for explain."),
+    scope: str = typer.Option("cli", "--scope", help="File resolution for show and explain: cli, runtime, or mcp."),
 ) -> None:
     """
     Configuration management.
 
     [bold]Actions:[/bold]
         show       Display effective configuration with source annotations
+        explain    Show the effective value and file contributions for one key
         edit       Open user config file in $EDITOR
         validate   Check config syntax and values
         path       Print config file locations
@@ -1091,9 +1051,15 @@ def config(
         wairu config validate
     """
     from wairu.cli.commands.config import config_command
+    from wairu.config.resolver import CONFIG_SCOPES
 
     config_path = ctx.obj.get("config_path") if ctx.obj else None
-    config_command(action=action, config=config_path)
+    if scope not in CONFIG_SCOPES:
+        raise typer.BadParameter("Choose cli, runtime, or mcp", param_hint="--scope")
+    try:
+        config_command(action=action, config=config_path, key=key, scope=scope)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 @app.command(name="plugin")

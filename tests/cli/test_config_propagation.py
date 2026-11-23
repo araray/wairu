@@ -15,6 +15,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from typer.testing import CliRunner
 
 # Skip entire module when wairu is not installed (llmcore-only environment)
 wairu = pytest.importorskip("wairu", reason="wairu not installed")
@@ -29,6 +30,33 @@ def _write_toml(path: Path, content: str) -> None:
     """Write TOML content to a file, creating parent directories."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content)
+
+
+def test_config_explain_displays_source_precedence_from_the_cli(tmp_path, monkeypatch):
+    from wairu.cli.main import app
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    defaults = tmp_path / "defaults.toml"
+    user = tmp_path / "user.toml"
+    explicit = tmp_path / "selected.profile"
+    _write_toml(defaults, '[wairu.protocol]\ntool_loop = "legacy"\n')
+    _write_toml(user, '[wairu.protocol]\ntool_loop = "user-profile"\n')
+    _write_toml(explicit, '[wairu.protocol]\ntool_loop = "coding"\n')
+    monkeypatch.setattr("wairu.config.get_default_config_path", lambda: defaults)
+    monkeypatch.setattr("wairu.config.get_user_config_path", lambda: user)
+    monkeypatch.setenv("WAIRU_CONFIG", str(explicit))
+    monkeypatch.setenv("WAIRU_PROTOCOL_TOOL_LOOP", "unrecognized-env-override")
+
+    command = ["config", "explain", "wairu.protocol.tool_loop"]
+    cli = CliRunner().invoke(app, command)
+    runtime = CliRunner().invoke(app, [*command, "--scope", "runtime"])
+    assert cli.exit_code == runtime.exit_code == 0, (cli.output, runtime.output)
+    assert 'wairu.protocol.tool_loop = "coding"' in cli.stdout
+    assert all(phrase in cli.stdout for phrase in ("legacy", "user-profile", "coding"))
+    assert "user-profile" not in runtime.stdout
+    assert "unrecognized-env-override" not in cli.stdout
+    missing = CliRunner().invoke(app, ["config", "explain", "wairu.absent"])
+    assert missing.exit_code == 2 and "No effective value" in missing.output
 
 
 # =============================================================================

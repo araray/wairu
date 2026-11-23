@@ -1514,28 +1514,15 @@ def _display_completion(
 
 
 def _load_early_config(config_path: Optional[Path]) -> dict:
-    """Load TOML config, returning empty dict on failure.
+    """Read the active file for direct callers of fly's launch helpers."""
+    from wairu.config import get_user_config_path
+    from wairu.config.resolver import read_toml
 
-    Args:
-        config_path: Optional path to TOML config file.
-
-    Returns:
-        Parsed config dict.
-    """
+    path = config_path if config_path is not None and config_path.exists() else get_user_config_path()
     try:
-        if config_path is not None and config_path.exists():
-            import toml
-
-            return toml.load(config_path)
-        # Try default location
-        default = Path.home() / ".config" / "wairu" / "config.toml"
-        if default.exists():
-            import toml
-
-            return toml.load(default)
-    except Exception:
-        pass
-    return {}
+        return read_toml(path)
+    except (OSError, ValueError):
+        return {}
 
 
 def _create_heartbeat(

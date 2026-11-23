@@ -15,14 +15,14 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from confy.loader import deep_merge
 
 from wairu.cli.commands.config import (
-    _deep_merge,
     _flatten,
     _load_toml,
-    _tag_sources,
     config_command,
 )
+from wairu.config.resolver import parse_key, resolve_config
 from wairu.exceptions import ConfigurationError
 
 # The functions get_user_config_path / get_default_config_path are imported
@@ -43,31 +43,31 @@ class TestDeepMerge:
     def test_flat_override(self):
         base = {"a": 1, "b": 2}
         override = {"b": 3, "c": 4}
-        assert _deep_merge(base, override) == {"a": 1, "b": 3, "c": 4}
+        assert deep_merge(base, override) == {"a": 1, "b": 3, "c": 4}
 
     def test_nested_merge(self):
         base = {"x": {"a": 1, "b": 2}, "y": 3}
         override = {"x": {"b": 99, "c": 10}}
-        result = _deep_merge(base, override)
+        result = deep_merge(base, override)
         assert result == {"x": {"a": 1, "b": 99, "c": 10}, "y": 3}
 
     def test_override_replaces_non_dict_with_dict(self):
         base = {"x": 5}
         override = {"x": {"nested": True}}
-        assert _deep_merge(base, override) == {"x": {"nested": True}}
+        assert deep_merge(base, override) == {"x": {"nested": True}}
 
     def test_empty_override(self):
         base = {"a": 1}
-        assert _deep_merge(base, {}) == {"a": 1}
+        assert deep_merge(base, {}) == {"a": 1}
 
     def test_empty_base(self):
         override = {"a": 1}
-        assert _deep_merge({}, override) == {"a": 1}
+        assert deep_merge({}, override) == {"a": 1}
 
     def test_does_not_mutate_base(self):
         base = {"a": {"b": 1}}
         override = {"a": {"b": 2}}
-        _deep_merge(base, override)
+        deep_merge(base, override)
         assert base == {"a": {"b": 1}}
 
 
@@ -91,26 +91,38 @@ class TestFlatten:
         assert _flatten({}) == {}
 
 
-class TestTagSources:
-    """Test source annotation tracking."""
+class TestConfigProvenance:
+    def test_quoted_and_nested_keys_have_separate_histories(self, tmp_path):
+        default = tmp_path / "default.toml"
+        default.write_text('value = 1\n"prefix.key" = "literal"\n[prefix]\nkey = "nested"\n')
+        user = tmp_path / "user.toml"
+        user.write_text('value = 2\n"prefix.key" = "user literal"\n')
+        explicit = tmp_path / "explicit.profile"
+        explicit.write_text('[prefix]\nkey = "explicit nested"\n')
+        with patch(_PATCH_DEFAULT, return_value=default), patch(_PATCH_USER, return_value=user):
+            config = resolve_config(explicit, track_provenance=True)
+        assert [(entry.source, entry.value) for entry in config.history(("value",))] == [("default", 1), ("user", 2)]
+        assert [
+            (entry.source, entry.value) for entry in config.history(parse_key('"prefix.key"'))
+        ] == [("default", "literal"), ("user", "user literal")]
+        assert [entry.source for entry in config.history(parse_key("prefix.key"))] == ["default", "cli"]
+        assert config.lookup(("prefix", "key")) == (True, "explicit nested")
 
-    def test_flat_sources(self):
-        data = {"a": 1, "b": 2}
-        out: dict[str, str] = {}
-        _tag_sources(data, "user", out)
-        assert out == {"a": "user", "b": "user"}
-
-    def test_nested_sources(self):
-        data = {"x": {"y": 1}}
-        out: dict[str, str] = {}
-        _tag_sources(data, "cli", out)
-        assert out == {"x.y": "cli"}
-
-    def test_later_source_overwrites(self):
-        out: dict[str, str] = {}
-        _tag_sources({"a": 1}, "default", out)
-        _tag_sources({"a": 2}, "user", out)
-        assert out["a"] == "user"
+    def test_invalid_layer_diagnostics_preserve_valid_layers(self, tmp_path, caplog):
+        default = tmp_path / "default.toml"
+        default.write_text('token = "default-secret"\n')
+        user = tmp_path / "user.toml"
+        user.write_text('token = "unreadable-secret\n')
+        with (
+            patch(_PATCH_DEFAULT, return_value=default),
+            patch(_PATCH_USER, return_value=user),
+            caplog.at_level("DEBUG", logger="wairu.config.resolver"),
+        ):
+            config = resolve_config(track_provenance=True)
+        assert [layer.state for layer in config.layers] == ["loaded", "unreadable"]
+        assert config.values["token"] == "default-secret"
+        assert config.history(("token",))[0].value == "<redacted>"
+        assert "default-secret" not in caplog.text and "unreadable-secret" not in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -165,6 +177,25 @@ class TestConfigShow:
         captured = capsys.readouterr()
         assert "anthropic" in captured.out
         assert "(user)" in captured.out
+
+    def test_show_and_explain_redact_credentials_and_nested_values(self, tmp_path, capsys):
+        user = tmp_path / "user.toml"
+        user.write_text(
+            '[wairu.mcp.servers.demo]\nurl = "https://user:url-secret@example.test/?token=hidden"\n'
+            'env = { AUTH = "env-secret" }\nargs = ["--token", "arg-secret"]\n'
+            '[providers.test]\napi_key = "old-secret"\n'
+            'settings = [{ clientSecret = "array-secret", name = "public-name" }]\n'
+        )
+        explicit = tmp_path / "explicit.toml"
+        explicit.write_text('[providers.test]\napi_key = "new-secret"\n')
+        with patch(_PATCH_USER, return_value=user):
+            config_command(action="show", config=explicit)
+            config_command(action="explain", config=explicit, key="providers.test.api_key")
+        output = capsys.readouterr().out
+        assert "public-name" in output and "<redacted>" in output
+        assert all(phrase not in output for phrase in (
+            "url-secret", "token=hidden", "env-secret", "arg-secret", "old-secret", "array-secret", "new-secret",
+        ))
 
 
 # ---------------------------------------------------------------------------

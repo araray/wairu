@@ -306,46 +306,10 @@ def load_mcp_server_configs(mcp_section: Any) -> list[MCPServerConfig]:
 
 
 def load_mcp_config(config_path: Path | None = None) -> dict[str, Any]:
-    """Load the merged ``[wairu.mcp]`` section from defaults + user config.
+    """Resolve the client MCP table using the same file policy across hosts."""
+    from wairu.config.resolver import resolve_config
 
-    Mirrors the session manager's config layering for the MCP subtree only:
-    packaged ``default_config.toml`` first, then the explicit ``config_path``
-    (or ``~/.config/wairu/config.toml`` when none is given) merged on top.
-
-    Args:
-        config_path: Optional explicit config file (e.g. the CLI ``--config``).
-
-    Returns:
-        The ``[wairu.mcp]`` mapping — ``{}`` when absent or unreadable.
-    """
-    import tomllib
-
-    from wairu.config import get_user_config_path, load_default_config
-
-    def _mcp_section(config: Any) -> dict[str, Any]:
-        wairu_cfg = config.get("wairu", {}) if isinstance(config, dict) else {}
-        section = wairu_cfg.get("mcp", {}) if isinstance(wairu_cfg, dict) else {}
-        return section if isinstance(section, dict) else {}
-
-    merged: dict[str, Any] = {}
-    try:
-        merged = _mcp_section(load_default_config())
-    except Exception as e:
-        logger.debug("Default MCP config load skipped: %s", e)
-
-    path = config_path or get_user_config_path()
-    try:
-        if path and Path(path).exists():
-            with Path(path).open("rb") as f:
-                overlay = _mcp_section(tomllib.load(f))
-            servers = dict(merged.get("servers", {}))
-            servers.update(overlay.get("servers", {}))
-            merged = {**merged, **overlay}
-            if servers:
-                merged["servers"] = servers
-    except Exception as e:
-        logger.warning("MCP config in %s unreadable: %s", path, e)
-    return merged
+    return resolve_config(config_path, scope="mcp").values["wairu"]["mcp"]
 
 
 def build_mcp_sources(

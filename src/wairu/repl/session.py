@@ -147,18 +147,6 @@ def normalize_engine(value: Optional[str]) -> Optional[str]:
     return candidate if candidate in VALID_ENGINES else None
 
 
-def _merge_config(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
-    """Recursively merge TOML config dictionaries."""
-    merged = dict(base)
-    for key, value in override.items():
-        existing = merged.get(key)
-        if isinstance(existing, dict) and isinstance(value, dict):
-            merged[key] = _merge_config(existing, value)
-        else:
-            merged[key] = value
-    return merged
-
-
 class REPLSession:
     """
     REPL Session Manager.
@@ -2691,26 +2679,9 @@ class REPLSession:
             self._config = {}
 
     def _read_effective_config(self) -> dict[str, Any]:
-        """Resolve the effective wairu config dict (never raises).
+        from wairu.config.resolver import resolve_config
 
-        Packaged defaults overlaid with the explicit ``--config`` file when
-        one was given, otherwise with the user config file — the same
-        resolution chain as ``AutonomousSession._load_runtime_config``.
-        """
-        config: dict[str, Any] = {}
-        try:
-            import tomllib
-
-            from wairu.config import get_user_config_path, load_default_config
-
-            config = load_default_config()
-            config_path = self.config_path or get_user_config_path()
-            if config_path and Path(config_path).exists():
-                with Path(config_path).open("rb") as file:
-                    config = _merge_config(config, tomllib.load(file))
-        except Exception as e:
-            logger.debug(f"Failed to load raw config: {e}")
-        return config
+        return resolve_config(self.config_path, scope="runtime").values
 
     async def _init_llmcore(self) -> None:
         """
