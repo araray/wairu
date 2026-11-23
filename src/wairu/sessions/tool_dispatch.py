@@ -51,6 +51,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
 if TYPE_CHECKING:
+    from grimoire.models import SkillDoc
+
     from wairu.plugins.sources import ToolSource
     from wairu.sessions.hooks import HookRunner
     from wairu.sessions.moderation import ModerationGuard
@@ -63,6 +65,7 @@ from wairu.plugins.mcp_bridge import MCPToolSource
 from wairu.sessions import correlation
 from wairu.sessions.coding_receipts import (
     EDITOR_HANDOFF_DIFF_LIMIT,
+    GRIMOIRE_SKILLDOC_PROFILE,
     OUTPUT_READER_TOOL,
     CodingReceipts,
     RecordedOutputReader,
@@ -1139,6 +1142,7 @@ class ToolDispatcher:
         coding_pool: CodingPool | None = None,
         program_config: dict | None = None,
         local_skills: bool = False,
+        skilldocs: Callable[[], list[tuple[SkillDoc, str]]] | None = None,
     ) -> None:
         self._spend_guard = spend_guard
         self._request_schedule = request_schedule
@@ -1146,6 +1150,7 @@ class ToolDispatcher:
         self._coding_pool = coding_pool
         self._program_config = program_config
         self._local_skills = local_skills
+        self._skilldocs = skilldocs
         self._observe_result_ids: tuple[str, ...] = ()
         self._observed_results: tuple = ()
         self.last_service: dict | None = None
@@ -1660,13 +1665,16 @@ class ToolDispatcher:
             tool_entries = [(td, source) for td, source in tool_entries if trusted_plan_read(td)]
             tool_entries.append((plan_tool, None))
         skills = None
+        skilldocs = self._skilldocs if not receipts or receipts.opened.get("local_skills") == GRIMOIRE_SKILLDOC_PROFILE else None
         if (
             self._local_skills and not planning and not worker_turn
             and (receipts is None or receipts.opened.get("local_skills"))
             and self._is_tool_allowed(SKILL_TOOL)
             and not any(td.name == SKILL_TOOL for td, _ in tool_entries)
         ):
-            catalog = await asyncio.to_thread(AgentSkills.discover, Path(receipts.workspace) if receipts else Path.cwd())
+            catalog = await asyncio.to_thread(
+                AgentSkills.discover, Path(receipts.workspace) if receipts else Path.cwd(), skilldocs=skilldocs,
+            )
             if catalog.visible(model=True):
                 skills = catalog
                 tool_entries.append((skills.definition(), None))
@@ -1814,7 +1822,9 @@ class ToolDispatcher:
             if deferred:
                 runtime["deferred_tools"] = {"version": 1, "names": sorted(deferred.definitions)}
             if skills:
-                runtime["local_skills"] = {"version": 1, "entries": skills.contract()}
+                runtime["local_skills"] = {
+                    "version": GRIMOIRE_SKILLDOC_PROFILE if skilldocs else 1, "entries": skills.contract(),
+                }
             if response_schema:
                 runtime["response_repair_request"] = response_repair_instruction
             legacy_digest = contract_digest(runtime)

@@ -55,6 +55,7 @@ from wairu.sessions.coding_program_contract import (
 from wairu.sessions.coding_receipts import (
     BUDGETED_CODING_RECEIPT_VERSION,
     CODING_RECEIPT_VERSION,
+    GRIMOIRE_SKILLDOC_PROFILE,
     OUTPUT_READER_VERSION,
     POOLED_CODING_RECEIPT_VERSION,
     STRUCTURED_CODING_VERSIONS,
@@ -390,7 +391,7 @@ def print_command(
                             **({"response_schema": response_schema.record} if response_schema else {}),
                             **({"output_reader": OUTPUT_READER_VERSION} if CODING_RECEIPT_VERSION > 1 else {}),
                             **({"headless_mcp": True} if mcp_sources else {}),
-                            local_skills=True,
+                            local_skills=GRIMOIRE_SKILLDOC_PROFILE,
                             prompt=resolved_prompt,
                             attachments=attachments,
                             binding=binding,
@@ -575,6 +576,7 @@ async def _run_headless(
             tools=tools,
             sources=mcp_sources,
             local_skills=True,
+            skilldocs=runtime.skilldocs,
             approval_callback=approval_callback,
             # Single-turn mode: feed denials back so the model can still
             # produce a final answer within this turn (REPL semantics).

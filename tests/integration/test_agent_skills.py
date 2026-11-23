@@ -10,12 +10,29 @@ from threading import Lock
 import pytest
 
 from wairu.agent_skills import AgentSkills
+from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 
 
 def write_skill(root, name, body, extra=""):
     path = root / ".agents" / "skills" / name / "SKILL.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f"---\nname: {name}\ndescription: Review project evidence\n{extra}---\n\n{body}\n", encoding="utf-8")
+    return path
+
+
+def write_skilldoc(root, sections):
+    folder = root / "skills"
+    folder.mkdir(parents=True, exist_ok=True)
+    (root / "grimoire.yaml").write_text(
+        'name: knowledge-overlay\nversion: "1.0.0"\nskilldoc_paths: [skills/]\n', encoding="utf-8",
+    )
+    path = folder / "review.skilldoc.md"
+    path.write_text(
+        '---\nid: skills/llmcore/cost\nname: Evidence review\nversion: "2.0.0"\n'
+        'description: Review a precise evidence ledger\ntags: [evidence]\n---\n\n'
+        + "\n\n".join(f"## {heading}\n\n{text}" for heading, text in sections) + "\n",
+        encoding="utf-8",
+    )
     return path
 
 
@@ -61,7 +78,39 @@ async def test_skill_catalog_visibility_and_contained_references(tmp_path, monke
         await catalog.invoke(name="review")
 
 
-def test_lite_hosts_use_local_skills_and_replay_original_body(tmp_path, monkeypatch):
+async def test_grimoire_skills_use_layers_and_bounded_section_selection(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    overlay = tmp_path / "overlay"
+    document_id = "grimoire/skills/llmcore/cost"
+    sections = [(f"Appendix {n}", "x" * 2200) for n in range(13)]
+    sections.append(("Verified scope", "The original scope."))
+    path = write_skilldoc(overlay, sections)
+    runtime = build_grimoire_runtime({"user_repo_path": str(overlay)})
+    catalog = AgentSkills.discover(tmp_path, skilldocs=runtime.skilldocs)
+    matches = (await catalog.invoke(query="verified scope"))["skills"]
+    summary = next(row for row in matches if row["id"] == document_id)
+    assert summary["layer"] == "user" and summary["version"] == "2.0.0"
+    assert summary["sections"][0] == {"id": "verified_scope", "heading": "Verified scope"}
+    assert summary["section_count"] == 14 and len(summary["sections"]) == 12
+    assert "instructions" not in summary
+    original = await catalog.invoke(name=f"{document_id}#verified_scope")
+    assert original["instructions"] == "## Verified scope\n\nThe original scope."
+    with pytest.raises(ValueError, match="Select a section"):
+        await catalog.invoke(name=document_id)
+    with pytest.raises(ValueError, match="section ID"):
+        await catalog.invoke(name=document_id, resource="references/evidence.md")
+    with pytest.raises(ValueError, match="Unknown Grimoire section"):
+        await catalog.invoke(name=f"{document_id}#missing")
+
+    path.unlink()
+    runtime.reload()
+    refreshed = AgentSkills.discover(tmp_path, skilldocs=runtime.skilldocs)
+    assert (await refreshed.invoke(name=document_id))["layer"] == "llmcore-builtin"
+    assert await catalog.invoke(name=f"{document_id}#verified_scope") == original
+
+
+@pytest.mark.parametrize("use_grimoire", [False, True], ids=["prior-portable", "grimoire"])
+def test_lite_hosts_use_local_skills_and_replay_original_body(tmp_path, monkeypatch, use_grimoire):
     pytest.importorskip("openai")
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -77,6 +126,14 @@ def test_lite_hosts_use_local_skills_and_replay_original_body(tmp_path, monkeypa
     manual = "Use the owner-selected review checklist."
     write_skill(workspace, "evidence", body)
     write_skill(workspace, "approval", manual, "disable-model-invocation: true\n")
+    overlay = tmp_path / "grimoire"
+    section_name = "Verified scope"
+    document_id = "grimoire/skills/llmcore/cost"
+    selection = f"{document_id}#verified_scope" if use_grimoire else "workspace/evidence"
+    expected_body = f"## {section_name}\n\n{body}" if use_grimoire else body
+    manual_selection = f"{document_id}#owner_choice" if use_grimoire else "approval"
+    if use_grimoire:
+        write_skilldoc(overlay, [(section_name, body), ("Owner choice", manual)])
 
     class Script:
         def __init__(self):
@@ -91,23 +148,29 @@ def test_lite_hosts_use_local_skills_and_replay_original_body(tmp_path, monkeypa
                 return "Local skill fixture"
             if "Apply the manual checklist" in text:
                 assert manual in text
-                assert "Explicitly selected local skill" in text
+                assert "Explicitly selected skill" in text
                 return "The selected checklist arrived."
             reply = fixture.native_feedback(messages, "load-skill")
             if reply:
                 payload = json.loads(reply[-1][1])
-                assert payload["instructions"] == body
+                assert payload["instructions"] == expected_body
                 assert "sha256" in payload
                 return "The original skill arrived."
             reply = fixture.native_feedback(messages, "search-skill")
             if reply:
-                assert json.loads(reply[-1][1]) == {
-                    "skills": [{"id": "workspace/evidence", "description": "Review project evidence", "tags": []}],
-                }
-                return "load-skill", "skill", {"name": "workspace/evidence"}
-            assert any(tool["function"]["name"] == "skill" for tool in message["tools"])
+                summaries = json.loads(reply[-1][1])["skills"]
+                if use_grimoire:
+                    row = next(row for row in summaries if row["id"] == document_id)
+                    assert row["layer"] == "user" and row["version"] == "2.0.0"
+                    assert row["sections"][0]["id"] == "verified_scope"
+                    assert body not in reply[-1][1] and manual not in reply[-1][1]
+                else:
+                    assert summaries == [{"id": "workspace/evidence", "description": "Review project evidence", "tags": []}]
+                return "load-skill", "skill", {"name": selection}
+            (tool,) = (item["function"] for item in message["tools"] if item["function"]["name"] == "skill")
+            assert tool["parameters"]["properties"]["name"]["maxLength"] == (240 if use_grimoire else 96)
             assert body not in text and manual not in text
-            return "search-skill", "skill", {"query": "review"}
+            return "search-skill", "skill", {"query": "verified scope" if use_grimoire else "review"}
 
     cut = """
 import os
@@ -120,13 +183,19 @@ async def checkpoint(self, kind, step, wire_id, **body):
     if kind == "tool.result" and wire_id == "load-skill":
         os._exit(75)
 CodingReceipts.add_call = checkpoint
-main()
 """
+    if not use_grimoire:
+        cut += "from wairu.cli.commands import print_cmd\nprint_cmd.GRIMOIRE_SKILLDOC_PROFILE = True\n"
+    cut += "main()\n"
     script = Script()
     with fixture.serve(script) as endpoint:
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
-        root = ["--config", str(tmp_path / "wairu.toml")]
+        config = tmp_path / "wairu.toml"
+        if use_grimoire:
+            with config.open("a", encoding="utf-8") as stream:
+                stream.write(f'\n[wairu.grimoire]\nuser_repo_path = {json.dumps(str(overlay))}\n')
+        root = ["--config", str(config)]
         route = ["--engine", "lite", "--provider", "deepseek", "--model", fixture.MODEL]
         output = ["--output-format", "json"]
         entry = Path(sys.executable).with_name("wairu")
@@ -138,7 +207,10 @@ main()
         code, timed_out, stdout, stderr = fixture.invoke(entry, [*root, "turn", "list"], env, workspace, 30)
         assert not timed_out and code == 0, stderr.decode()
         [turn] = json.loads(stdout)
-        write_skill(workspace, "evidence", "Changed instructions after capture.")
+        if use_grimoire:
+            write_skilldoc(overlay, [(section_name, "Changed instructions after capture."), ("Owner choice", manual)])
+        else:
+            write_skill(workspace, "evidence", "Changed instructions after capture.")
         code, timed_out, stdout, stderr = fixture.invoke(
             entry, [*root, *route, *output, "--resume-turn", turn["id"]], env, workspace, 45,
         )
@@ -148,7 +220,7 @@ main()
         launch = [str(entry), *root, "run", *route, "--tui-backend", "avui", "--session", "skill-owner"]
         with Peer(launch, env, workspace, 45, tmp_path / "repl.log") as peer:
             peer.terminal(b"Enter sends")
-            peer.send(b"/skills use approval Apply the manual checklist\r")
+            peer.send(f"/skills use {manual_selection} Apply the manual checklist\r".encode())
             peer.terminal(b"The selected checklist arrived.")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0

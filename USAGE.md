@@ -3766,9 +3766,9 @@ Sub-forms:
 /memory recent            Show the most recent memories
 /memory forget <id>       Forget a memory by id
 
-/skills                   List local skills, Grimoire runes, and recipes
-/skills show <name>       Show local skill instructions or a rune contract
-/skills use <name> <request>  Apply a local skill to this turn
+/skills                   List local skills, Grimoire knowledge, and recipes
+/skills show <name>       Show skill instructions, a document, or a rune contract
+/skills use <name> <request>  Apply a skill to this turn
 /skills run <ritual>      Run a recipe step-by-step, with confirmation
 ```
 
@@ -4487,6 +4487,12 @@ selection. Search sends summaries. Selecting a skill sends its instructions
 and can read supporting text from its own folder. Use
 `disable-model-invocation: true` for manual-only skills or
 `user-invocable: false` to hide a model-only skill from the command.
+
+The same catalog includes Grimoire knowledge from the composed llmcore and
+user packs. Use `/skills show grimoire/skills/llmcore/routing` to see the
+document and its section IDs. Select one section with
+`/skills use grimoire/skills/llmcore/routing#mental_model Help me choose a route`.
+The model can use the same IDs with `skill`.
 
 ### Grimoire skills & recipes (F8, opt-in)
 

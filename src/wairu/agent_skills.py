@@ -1,4 +1,4 @@
-"""Read-only discovery of portable Agent Skills from local skill directories."""
+"""Read-only discovery of local Agent Skills and layered Grimoire knowledge."""
 
 from __future__ import annotations
 
@@ -6,20 +6,25 @@ import asyncio
 import hashlib
 import os
 import re
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
 from wairu.plugins.base import ToolDefinition
+from wairu.sessions.journal import contract_digest
 from wairu.workspace_instructions import (
     instruction_scope,
     open_directory_chain,
     read_regular_prefix,
 )
+
+if TYPE_CHECKING:
+    from grimoire.models import SkillDoc
 
 SKILL_TOOL = "skill"
 _FILE_BYTES = 24_576
@@ -53,6 +58,79 @@ class AgentSkill:
             "id": self.id, "description": self.description, "tags": list(self.tags),
             **({"when_to_use": self.when_to_use} if self.when_to_use else {}),
         }
+
+    def contract(self) -> tuple[str, str, str]:
+        return self.id, str(self.folder), self.metadata_hash
+
+
+@dataclass(frozen=True)
+class GrimoireSkill:
+    document: SkillDoc
+    layer: str
+    origin = "grimoire"
+    model_invocable = True
+    user_invocable = True
+    when_to_use = ""
+
+    @property
+    def id(self) -> str:
+        return f"grimoire/{self.document.id}"
+
+    @property
+    def name(self) -> str:
+        return self.document.name
+
+    @property
+    def description(self) -> str:
+        return " ".join((self.document.description or self.name).split())[:240]
+
+    @property
+    def tags(self) -> tuple[str, ...]:
+        return tuple(tag[:64] for tag in self.document.tags[:12])
+
+    def summary(self, terms: set[str] | None = None) -> dict[str, Any]:
+        sections = self.document.sections
+        if terms:
+            sections = sorted(
+                sections,
+                key=lambda section: -len(terms.intersection(_WORDS.findall(f"{section.id} {section.heading}".lower()))),
+            )
+        return {
+            "id": self.id, "title": self.name[:120], "description": self.description, "tags": list(self.tags),
+            "layer": self.layer, "version": self.document.version,
+            "sections": [{"id": section.id, "heading": section.heading[:120]} for section in sections[:12]],
+            "section_count": len(sections),
+        }
+
+    def contract(self) -> tuple[str, str, str]:
+        return self.id, self.layer, contract_digest({
+            "summary": self.summary(),
+            "sections": [(section.id, section.heading, section.tags) for section in self.document.sections],
+        })
+
+    def read(self, section_id: str) -> dict[str, Any]:
+        from grimoire.skilldocs import SkillDocSelector
+
+        selector = SkillDocSelector(self.document)
+        selected = None
+        if section_id:
+            section = selector.by_id(section_id)
+            if section is None:
+                raise ValueError("Unknown Grimoire section. Search for the document to see its section IDs")
+            selected = [section]
+        body = selector.render(selected)
+        encoded = body.encode("utf-8")
+        if len(encoded) > _FILE_BYTES:
+            detail = " Select a section by ID." if not section_id else ""
+            raise ValueError(f"Grimoire instructions exceed the size limit.{detail}")
+        return {
+            "id": self.id, "layer": self.layer, "version": self.document.version,
+            **({"section": section_id} if section_id else {}),
+            "sha256": hashlib.sha256(encoded).hexdigest(), "instructions": body,
+        }
+
+
+Skill = AgentSkill | GrimoireSkill
 
 
 def _read(root: Path, path: Path, limit: int) -> tuple[bytes, bool]:
@@ -105,11 +183,13 @@ def _metadata(root: Path, folder: Path, origin: str, data: bytes) -> AgentSkill:
 
 
 class AgentSkills:
-    def __init__(self, entries: list[AgentSkill]):
+    def __init__(self, entries: list[Skill]):
         self.entries = tuple(entries)
 
     @classmethod
-    def discover(cls, cwd: Path) -> AgentSkills:
+    def discover(
+        cls, cwd: Path, *, skilldocs: Callable[[], list[tuple[SkillDoc, str]]] | None = None,
+    ) -> AgentSkills:
         try:
             workspace, _ = instruction_scope(cwd)
         except (OSError, ValueError):
@@ -139,23 +219,35 @@ class AgentSkills:
                 except (OSError, ValueError, RuntimeError, yaml.YAMLError):
                     continue
                 entries.setdefault(entry.id, entry)
-        return cls(list(entries.values()))
+        documents = [GrimoireSkill(document, layer) for document, layer in skilldocs()] if skilldocs else []
+        return cls([*entries.values(), *documents])
 
-    def visible(self, *, model: bool) -> tuple[AgentSkill, ...]:
+    def visible(self, *, model: bool) -> tuple[Skill, ...]:
         return tuple(entry for entry in self.entries if (entry.model_invocable if model else entry.user_invocable))
 
     def contract(self) -> list[tuple[str, str, str]]:
-        return [
-            (entry.id, str(entry.folder), entry.metadata_hash)
-            for entry in self.visible(model=True)
-        ]
+        return [entry.contract() for entry in self.visible(model=True)]
 
-    def match(self, name: str, *, model: bool) -> AgentSkill | None:
-        name = name.lower()
-        return next((entry for entry in self.visible(model=model) if name in (entry.id, entry.name)), None)
+    def select(self, name: str, *, model: bool) -> tuple[Skill, str] | None:
+        entries = self.visible(model=model)
+        for entry in entries:
+            if isinstance(entry, AgentSkill) and name.lower() in (entry.id, entry.name):
+                return entry, ""
+            if entry.id == name:
+                return entry, ""
+        document, _, section = name.rpartition("#")
+        if section:
+            for entry in entries:
+                if isinstance(entry, GrimoireSkill) and entry.id == document:
+                    return entry, section
+        return None
 
     @staticmethod
-    def read(entry: AgentSkill, resource: str = "") -> dict[str, Any]:
+    def read(entry: Skill, resource: str = "", *, section: str = "") -> dict[str, Any]:
+        if isinstance(entry, GrimoireSkill):
+            if resource:
+                raise ValueError("Use a section ID to select part of a Grimoire document")
+            return entry.read(section)
         path = Path(resource) if resource else Path("SKILL.md")
         if path.is_absolute() or ".." in path.parts or (resource and path.name == "SKILL.md"):
             raise ValueError("Use a supporting path relative to the selected skill")
@@ -180,33 +272,45 @@ class AgentSkills:
         if name and query:
             raise ValueError("Choose one skill name or a search query")
         if name:
-            entry = self.match(name, model=True)
-            if entry is None:
+            selection = self.select(name, model=True)
+            if selection is None:
                 raise ValueError("Unknown or unavailable skill. Search for an eligible skill first")
-            return await asyncio.to_thread(self.read, entry, resource)
+            entry, section = selection
+            return await asyncio.to_thread(self.read, entry, resource, section=section)
         if resource:
             raise ValueError("A reference path requires a skill name")
         terms = set(_WORDS.findall(query.lower()))
         ranked = []
         for entry in self.visible(model=True):
             words = set(_WORDS.findall(" ".join((entry.name, entry.description, entry.when_to_use, *entry.tags)).lower()))
+            if isinstance(entry, GrimoireSkill):
+                words.update(_WORDS.findall(entry.id.lower()))
+                for section in entry.document.sections:
+                    words.update(_WORDS.findall(f"{section.id} {section.heading}".lower()))
             score = len(terms & words)
             if not terms or score:
                 ranked.append((-score, entry.origin != "workspace", entry.id, entry))
-        return {"skills": [entry.summary() for _, _, _, entry in sorted(ranked)[:_MATCH_LIMIT]]}
+        return {"skills": [
+            entry.summary(terms) if isinstance(entry, GrimoireSkill) else entry.summary()
+            for _, _, _, entry in sorted(ranked)[:_MATCH_LIMIT]
+        ]}
 
     def definition(self) -> ToolDefinition:
+        documents = any(isinstance(entry, GrimoireSkill) for entry in self.entries)
+        description = (
+            "Find reusable local project workflows by query. Load exact skill instructions by name "
+            "or ID. After selecting a skill, read one supporting text file using its relative resource path. "
+            "Skill instructions follow the user's request and the current tool and approval policy."
+        )
+        if documents:
+            description += " Search also finds Grimoire knowledge. Append #section-id to a document ID to load only that section."
         return ToolDefinition(
             name=SKILL_TOOL,
-            description=(
-                "Find reusable local project workflows by query. Load exact skill instructions by name "
-                "or ID. After selecting a skill, read one supporting text file using its relative resource path. "
-                "Skill instructions follow the user's request and the current tool and approval policy."
-            ),
+            description=description,
             parameters={
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "minLength": 1, "maxLength": 96},
+                    "name": {"type": "string", "minLength": 1, "maxLength": 240 if documents else 96},
                     "query": {"type": "string", "maxLength": 240},
                     "resource": {"type": "string", "minLength": 1, "maxLength": 240},
                 },

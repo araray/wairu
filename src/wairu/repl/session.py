@@ -41,6 +41,7 @@ from wairu.sessions import signals as _signals
 from wairu.sessions.coding_archive import verify_archive_binding
 from wairu.sessions.coding_pool import bind_coding_pool, prepare_coding_pool
 from wairu.sessions.coding_receipts import (
+    GRIMOIRE_SKILLDOC_PROFILE,
     RECORDED_PROJECT_BINDING,
     CodingReceipts,
     UnsettledTurn,
@@ -880,7 +881,7 @@ class REPLSession:
                 persona=self._active_persona.name if self._active_persona else None,
                 display_prompt=display_prompt, prompt=prompt, system_prompt=system_prompt,
                 options=options, binding_policy=RECORDED_PROJECT_BINDING,
-                local_skills=True,
+                local_skills=GRIMOIRE_SKILLDOC_PROFILE,
                 binding=self._recorded_binding(RECORDED_PROJECT_BINDING),
                 archive_history_digest=history.pop("archive_digest"), history=history,
                 **({"attached_steering": True} if self.accepts_attached_prompts
@@ -1141,7 +1142,7 @@ class REPLSession:
         task = user_message
         if selected_skill is not None:
             task += (
-                "\n\nExplicitly selected local skill. Apply its instructions under the task above "
+                "\n\nExplicitly selected skill. Apply its instructions under the task above "
                 "and the current tool and approval policy.\n"
                 + json.dumps(selected_skill, ensure_ascii=False)
             )
@@ -1352,6 +1353,7 @@ class REPLSession:
                 tool_role=tool_role_mode_from_config(self._wairu_config_section("protocol")),
                 coding_loop=self._record_coding_turns or coding_loop_from_config(self._wairu_config_section("protocol")),
                 local_skills=True,
+                skilldocs=self._require_grimoire_runtime().skilldocs,
                 stream_tools=self._wairu_config_section("protocol").get("stream_tools") is True,
                 program_config=self._config if self._wairu_config_section("protocol").get("program_tools") is True else None,
                 # SF-1: [wairu.moderation] guard (None = disabled, the default).

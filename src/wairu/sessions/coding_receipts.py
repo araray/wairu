@@ -99,6 +99,7 @@ _BUDGETED_INTERACTIVE_PROFILES = (
 )
 OUTPUT_READER_VERSION = 1
 OUTPUT_READER_TOOL = "read_tool_output"
+GRIMOIRE_SKILLDOC_PROFILE = 2
 
 
 def _valid_handoff_pin(pin):
@@ -445,7 +446,10 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Invalid recorded headless MCP profile")
             if "local_skills" in body and (
-                body["local_skills"] is not True or self.stream_category != "coding"
+                (body["local_skills"] is not True and (
+                    type(body["local_skills"]) is not int or body["local_skills"] != GRIMOIRE_SKILLDOC_PROFILE
+                ))
+                or self.stream_category != "coding"
             ):
                 raise ValueError("Invalid recorded local skill profile")
             worker_context = self.stream_category == "swarm-turn" and "compaction" in body

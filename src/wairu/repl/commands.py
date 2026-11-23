@@ -1435,24 +1435,27 @@ class REPLCommandHandler:
         "skills",
         help=(
             "/skills               List available skills and recipes\n"
-            "/skills show <name>   Show a local skill or rune contract\n"
-            "/skills use <name> <request>   Apply a local skill to this turn\n"
+            "/skills show <name>   Show a skill, knowledge document, or rune contract\n"
+            "/skills use <name> <request>   Apply a skill to this turn\n"
             "/skills run <ritual>  Run a recipe (per-step, with confirmation)"
         ),
     )
     async def _cmd_skills(self, args: str) -> bool:
-        """List local skills and Grimoire runes, or select a skill or recipe."""
+        """Discover skills and Grimoire knowledge, or select a skill or recipe."""
         parts = args.strip().split(maxsplit=1)
         action = parts[0].lower() if parts else ""
         rest = parts[1].strip() if len(parts) > 1 else ""
         local = ()
         if action in ("", "show", "use"):
-            from wairu.agent_skills import AgentSkills
+            from wairu.agent_skills import AgentSkills, GrimoireSkill
 
-            catalog = await asyncio.to_thread(AgentSkills.discover, Path.cwd())
+            runtime = getattr(self.session, "_grimoire_runtime", None)
+            catalog = await asyncio.to_thread(
+                AgentSkills.discover, Path.cwd(), skilldocs=runtime.skilldocs if runtime else None,
+            )
             local = catalog.visible(model=False)
             if not action and local:
-                table = Table(title="Local skills", box=None)
+                table = Table(title="Skills", box=None)
                 table.add_column("Skill")
                 table.add_column("Description")
                 for entry in local:
@@ -1461,18 +1464,28 @@ class REPLCommandHandler:
             if action in ("show", "use"):
                 targets = rest.split(maxsplit=1)
                 name = targets[0] if targets else ""
-                entry = catalog.match(name, model=False)
-                if action == "use" and (not entry or len(targets) < 2):
-                    console.print("[dim]Usage: /skills use <local skill> <request>[/dim]")
+                selection = catalog.select(name, model=False)
+                if action == "use" and (not selection or len(targets) < 2):
+                    console.print("[dim]Usage: /skills use <skill> <request>[/dim]")
                     return True
-                if entry:
+                if selection:
+                    entry, section = selection
+                    if action == "show" and isinstance(entry, GrimoireSkill) and not section:
+                        summary = entry.summary()
+                        if summary["sections"]:
+                            table = Table(title=f"Sections of {entry.id}", box=None)
+                            table.add_column("Section")
+                            table.add_column("Heading")
+                            for row in summary["sections"]:
+                                table.add_row(Text(f"{entry.id}#{row['id']}"), Text(row["heading"]))
+                            console.print(table)
                     try:
-                        selected = await asyncio.to_thread(catalog.read, entry)
+                        selected = await asyncio.to_thread(catalog.read, entry, section=section)
                     except ValueError as exc:
                         console.print(Text(str(exc)))
                         return True
                     if action == "show":
-                        console.print(Panel(Text(selected["instructions"]), title=Text(entry.id)))
+                        console.print(Panel(Text(selected["instructions"]), title=Text(name)))
                     else:
                         await self.session._chat(targets[1], selected_skill=selected)
                     return True

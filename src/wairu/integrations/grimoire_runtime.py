@@ -35,10 +35,13 @@ import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from wairu.exceptions import ConfigurationError
 from wairu.sessions import signals
+
+if TYPE_CHECKING:
+    from grimoire.models import SkillDoc
 
 logger = logging.getLogger(__name__)
 
@@ -165,6 +168,15 @@ class GrimoireRuntime:
     def user_layer(self) -> Optional[str]:
         """Name of the configured user overlay layer (``None`` = bundled only)."""
         return self._user_layer
+
+    def skilldocs(self) -> list[tuple[SkillDoc, str]]:
+        """Read knowledge and its provenance from one composed repository view."""
+        repo = self._grimoire.repo
+        resolve_layer = getattr(repo, "resolve_layer", None)
+        return [
+            (document, resolve_layer(document.id, "skilldoc") if resolve_layer else repo.manifest.name)
+            for document in repo.list_skilldocs()
+        ]
 
     def llmcore_options(self) -> dict[str, Any]:
         """Carry the host's review-role dependency check into llmcore startup."""
