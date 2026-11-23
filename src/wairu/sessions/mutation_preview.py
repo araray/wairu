@@ -19,12 +19,19 @@ truth — a preview is advisory only.
 from __future__ import annotations
 
 import difflib
+import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-from wairu.plugins.text_edits import apply_text_edits, byte_revision, decode_editable, replace_unique_text
+from wairu.plugins.patch_files import PreparedFile
+from wairu.plugins.text_edits import (
+    apply_text_edits,
+    byte_revision,
+    decode_editable,
+    replace_unique_text,
+)
 from wairu.plugins.workspace import resolve_workspace_path
 
 logger = logging.getLogger(__name__)
@@ -214,20 +221,21 @@ def _propose_content(
     return "", f"no preview support for tool {tool_name!r}"
 
 
-def unified_diff_text(current: str | None, proposed: str | None, path: str) -> str:
+def unified_diff_text(current: str | None, proposed: str | None, path: str, *, destination: str | None = None) -> str:
     """Unified diff between ``current`` and ``proposed`` file content.
 
     Args:
         current: Existing content, or ``None`` for a new file.
         proposed: Content after the mutation, or ``None`` for a deletion.
         path: File path used in the diff headers.
+        destination: New file path when the patch moves it.
 
     Returns:
         Unified diff text (``"new file"`` header form for creations);
         ``""`` when nothing changes.
     """
     from_label = "/dev/null" if current is None else _diff_label("a", path)
-    to_label = "/dev/null" if proposed is None else _diff_label("b", path)
+    to_label = "/dev/null" if proposed is None else _diff_label("b", destination if destination is not None else path)
     old_lines = [] if current is None else current.splitlines(keepends=True)
     new_lines = [] if proposed is None else proposed.splitlines(keepends=True)
     diff_lines = list(
@@ -242,6 +250,32 @@ def unified_diff_text(current: str | None, proposed: str | None, path: str) -> s
         return ""
     header = ["new file\n"] if current is None else []
     return "".join(header + [_ensure_newline(line) for line in diff_lines])
+
+
+def workspace_patch_diff(plan: tuple[PreparedFile, ...], workspace: Path) -> str:
+    """Render the operation and exact changed lines for approval or undo."""
+    def label(path: Path) -> str:
+        name = str(path.relative_to(workspace)) if path.is_relative_to(workspace) else str(path)
+        return name if name.isprintable() else json.dumps(name, ensure_ascii=True)
+
+    def text(data: bytes | None) -> str | None:
+        return data.decode("utf-8") if data is not None else None
+
+    move_sources = {edit.move_to: edit for edit in plan if edit.move_to is not None}
+    diffs = []
+    for edit in plan:
+        path = label(edit.path)
+        if source := move_sources.get(edit.path):
+            origin = label(source.path)
+            changes = ""
+            if source.before != edit.after:
+                changes = unified_diff_text(text(source.before), text(edit.after), origin, destination=path)
+            diffs.append(f"Move {origin} to {path}\n" + changes)
+        elif edit.move_to is None:
+            diff = unified_diff_text(text(edit.before), text(edit.after), path)
+            action = "Remove" if edit.after is None else "Create"
+            diffs.append(diff or f"{action} empty file {path}\n")
+    return "\n".join(diffs)
 
 
 def _diff_label(prefix: str, path: str) -> str:

@@ -506,6 +506,10 @@ def _historical_coding_catalogs(advertised, system_prompt, job_wait):
     for active, prompt in tuple(catalogs):
         without_patch = [definition for definition in active if not bound_patch(definition)]
         if len(without_patch) != len(active):
+            legacy_patch = [BatchPatch(patch.files, patch.workspace, legacy=True).definition()
+                            if (patch := bound_patch(td)) else td for td in active]
+            catalogs.append((legacy_patch, prompt))
+            yield legacy_patch, prompt
             catalogs.append((without_patch, prompt))
             yield without_patch, prompt
     for active, prompt in catalogs:
@@ -2067,6 +2071,10 @@ class ToolDispatcher:
                         runtime_digest = prior_digest
                         if llmcore_tools:
                             llmcore_tools = active_catalog(prior)
+                        previous_patch = next((td for td in prior if bound_patch(td)), None)
+                        if previous_patch is not None:
+                            tool_entries = [(previous_patch if bound_patch(td) else td, source)
+                                            for td, source in tool_entries]
                         break
                 else:
                     raise UnsettledTurn(

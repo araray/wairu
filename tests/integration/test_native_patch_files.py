@@ -8,7 +8,8 @@ from threading import Lock
 import pytest
 
 
-def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch):
+@pytest.mark.parametrize("move_and_delete", [False, True], ids=["edit", "move-delete"])
+def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, move_and_delete):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -20,7 +21,11 @@ def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch):
     root = tmp_path / "checkout"
     root.mkdir()
     (root / "first.txt").write_text("old first\n")
+    (root / "first.txt").chmod(0o751)
     (root / "second.txt").write_text("old second\n")
+    (root / "second.txt").chmod(0o640)
+    new_path = root / ("moved.txt" if move_and_delete else "first.txt")
+    expected_paths = ["moved.txt", "first.txt", "second.txt"] if move_and_delete else ["first.txt", "second.txt"]
 
     class Script:
         def __init__(self):
@@ -47,12 +52,17 @@ def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch):
                     page = json.loads(reply[1])
                     files.append({"path": page["path"], "expected_revision": page["revision"],
                                   "edits": [{"old": f"old {name}", "new": f"new {name}"}]})
+                if move_and_delete:
+                    files[0]["move_to"] = "moved.txt"
+                    files[1].pop("edits")
+                    files[1]["delete"] = True
                 return "review", "patch_files", {"files": files}
             assert step == 3
             declaration, reply = fixture.native_feedback(messages, "review")
             assert declaration == ("call", "patch_files") and reply[0] == "reply"
             report = json.loads(reply[1])
-            assert report["status"] == "applied" and [row["state"] for row in report["files"]] == ["after", "after"]
+            assert report["status"] == "applied"
+            assert [row["state"] for row in report["files"]] == ["after"] * len(expected_paths)
             return "Both reviewed edits were installed."
 
     script = Script()
@@ -68,31 +78,46 @@ def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch):
             peer.send(b"Read both files and propose a single patch.\r")
             peer.terminal(b"/deny 1")
             transcript = (tmp_path / "patch.log").read_bytes()
-            assert b"+new first" in transcript and b"+new second" in transcript
+            assert b"+new first" in transcript
+            if move_and_delete:
+                assert b"Move first.txt to moved.txt" in transcript and b"+++ /dev/null" in transcript
+                assert not new_path.exists()
+            else:
+                assert b"+new second" in transcript
             assert (root / "first.txt").read_text() == "old first\n"
             assert (root / "second.txt").read_text() == "old second\n"
             peer.send(b"/allow 1\r")
             peer.terminal(b"Both reviewed edits were installed.")
             peer.terminal(b"turn 1")
-            assert (root / "first.txt").read_text() == "new first\n"
-            assert (root / "second.txt").read_text() == "new second\n"
+            assert new_path.read_text() == "new first\n" and new_path.stat().st_mode & 0o777 == 0o751
+            if move_and_delete:
+                assert not (root / "first.txt").exists() and not (root / "second.txt").exists()
+            else:
+                assert (root / "second.txt").read_text() == "new second\n"
             (root / "second.txt").write_text("operator edit\n")
             peer.send(b"/undo\r")
             peer.terminal(b"Saved reverse diff for review")
-            assert (root / "first.txt").read_text() == "new first\n"
+            assert new_path.read_text() == "new first\n"
             assert (root / "second.txt").read_text() == "operator edit\n"
-            (root / "second.txt").write_text("new second\n")
+            if move_and_delete:
+                (root / "second.txt").unlink()
+            else:
+                (root / "second.txt").write_text("new second\n")
             peer.send(b"/undo\r")
-            peer.terminal(b"Reverted patch across 2 files.")
+            peer.terminal(f"Reverted patch across {len(expected_paths)} files.".encode())
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
     assert script.step == 4 and not script.failures
     assert (root / "first.txt").read_text() == "old first\n"
     assert (root / "second.txt").read_text() == "old second\n"
+    if move_and_delete:
+        assert not new_path.exists()
+        assert (root / "first.txt").stat().st_mode & 0o777 == 0o751
+        assert (root / "second.txt").stat().st_mode & 0o777 == 0o640
     from wairu.sessions.journal import SessionJournal
 
     journal = SessionJournal(tmp_path / "home/.local/share/wairu/journal")
     [turn] = journal.streams(str(root), "coding")
     [decision] = [event["body"] for event in journal.events(str(root), "coding", turn["id"])
                   if event["kind"] == "approval.decided"]
-    assert decision["approved"] and [Path(row["path"]).name for row in decision["files"]] == ["first.txt", "second.txt"]
+    assert decision["approved"] and [Path(row["path"]).name for row in decision["files"]] == expected_paths

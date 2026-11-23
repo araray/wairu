@@ -115,6 +115,10 @@ def file_feedback_fixture(case, append_line):
 def batch_patch_fixture(spec, append_line):
     async def respond(*, context, tools, **kwargs):
         append_line("requests", "request")
+        if tools and spec.get("legacy"):
+            patch, = [tool for tool in tools if tool.name == "patch_files"]
+            properties = patch.parameters["properties"]["files"]["items"]["properties"]
+            assert "delete" not in properties and "move_to" not in properties
         feedback = [message for message in context if message.role == "tool"]
         if not feedback:
             assert "patch_files" in {tool.name for tool in tools}
@@ -143,6 +147,16 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
 
     if crash and (workspace / "historical-patch-catalog").exists():
         tool_dispatch.ToolDispatcher._patch_tool = lambda *args: None
+    if crash and (workspace / "historic-edit-only-patch").exists():
+        from wairu.sessions.batch_patch import BatchPatch, bound_patch
+
+        patch_tool = tool_dispatch.ToolDispatcher._patch_tool
+
+        def edit_only_patch(*args):
+            if patch := bound_patch(patch_tool(*args)):
+                return BatchPatch(patch.files, patch.workspace, legacy=True).definition()
+
+        tool_dispatch.ToolDispatcher._patch_tool = edit_only_patch
 
     if legacy_feedback:
         from wairu.cli.commands import print_cmd
@@ -1135,6 +1149,53 @@ def test_native_patch_classifies_partial_install_after_process_death(workspace, 
         assert result.ok
         assert (workspace / "answer.py").read_bytes() == b"value = 1\n"
         assert (workspace / "sibling.txt").read_bytes() == b"old\r\n"
+
+
+def test_native_patch_can_reopen_edit_only_catalog_after_upgrade(workspace):
+    (workspace / "historic-edit-only-patch").touch()
+    write_patch_group(workspace, ["after", "before"])
+    parameters = workspace / "patch-group.json"
+    parameters.write_text(json.dumps({**json.loads(parameters.read_text()), "legacy": True}))
+    turn = interrupted(workspace, "patch-first-install")
+    code, result, _ = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 0 and result["response"] == "Reported the patch outcomes.", result
+    assert (workspace / "answer.py").read_bytes() == b"value = 2\n"
+    assert (workspace / "sibling.txt").read_bytes() == b"old\r\n"
+
+
+def test_native_patch_recovers_move_between_destination_install_and_source_removal(workspace):
+    from wairu.plugins.text_edits import byte_revision
+    from wairu.plugins.workspace import resolve_workspace_path
+    from wairu.sessions.undo import UndoManager
+
+    sibling = workspace / "obsolete.txt"
+    sibling.write_bytes(b"obsolete\r\n")
+    source = workspace / "answer.py"
+    source.chmod(0o751)
+    destination = workspace / "relocated.py"
+    (workspace / "patch-group.json").write_text(json.dumps({
+        "states": ["after", "before", "before"],
+        "files": [
+            {"path": "answer.py", "expected_revision": byte_revision(source.read_bytes()), "move_to": "relocated.py"},
+            {"path": "obsolete.txt", "expected_revision": byte_revision(sibling.read_bytes()), "delete": True},
+        ],
+    }))
+    turn = interrupted(workspace, "patch-first-install")
+    assert source.read_bytes() == destination.read_bytes() == b"value = 1\n"
+    assert destination.stat().st_mode & 0o777 == 0o751
+    code, result, _ = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 0 and result["response"] == "Reported the patch outcomes.", result
+    turn.load()
+    outcome = turn.results[turn.call_key(0, "batch")]["result"]["result"]
+    assert outcome["status"] == "stopped" and outcome["recovery"] == "observed"
+    assert outcome["files"][1]["move_to"] == str(destination)
+    assert source.exists() and sibling.read_bytes() == b"obsolete\r\n"
+
+    undo = UndoManager(workspace, journal=turn.journal)
+    result = undo.undo_last(resolve_patch=lambda path, *, write: resolve_workspace_path(path, [str(workspace)]))
+    assert result.ok and not destination.exists()
+    assert source.read_bytes() == b"value = 1\n" and sibling.read_bytes() == b"obsolete\r\n"
+    assert not list(workspace.glob(".wairu-patch-*"))
 
 
 def test_pre_patch_catalog_can_recover_a_saved_single_file_edit(workspace):

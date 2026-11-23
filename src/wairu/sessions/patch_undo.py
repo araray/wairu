@@ -9,7 +9,12 @@ from threading import Event
 from uuid import UUID, uuid5
 
 from wairu.plugins.patch_files import PreparedFile, apply_prepared_files, inspect_patch_files
-from wairu.sessions.journal import JournalWriter, SessionJournal, UninitializedJournal, contract_digest
+from wairu.sessions.journal import (
+    JournalWriter,
+    SessionJournal,
+    UninitializedJournal,
+    contract_digest,
+)
 
 PATCH_HISTORY_LIMIT = 20
 
@@ -32,16 +37,18 @@ class PatchUndo:
                 )""")
                 db.execute("""CREATE INDEX IF NOT EXISTS patch_undo_recent
                     ON patch_undo_groups(workspace, recorded_ns DESC)""")
-                db.execute("""CREATE TABLE IF NOT EXISTS patch_undo_files (
+                db.execute("""CREATE TABLE IF NOT EXISTS patch_undo_images (
                     token TEXT REFERENCES patch_undo_groups(token) ON DELETE CASCADE,
                     ordinal INTEGER NOT NULL, path TEXT NOT NULL,
-                    pre_image BLOB, post_image BLOB NOT NULL, post_mode INTEGER NOT NULL,
+                    pre_image BLOB, post_image BLOB, pre_mode INTEGER, post_mode INTEGER, move_to TEXT,
                     PRIMARY KEY(token, ordinal)
                 )""")
                 db.execute("INSERT INTO patch_undo_groups VALUES (?, ?, ?)", (token, self.workspace, time.time_ns()))
                 db.executemany(
-                    "INSERT INTO patch_undo_files VALUES (?, ?, ?, ?, ?, ?)",
-                    ((token, seq, str(edit.path), edit.before, edit.after, edit.post_mode) for seq, edit in enumerate(plan)),
+                    "INSERT INTO patch_undo_images VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    ((token, seq, str(edit.path), edit.before, edit.after, edit.mode,
+                      edit.post_mode if edit.after is not None else None,
+                      str(edit.move_to) if edit.move_to is not None else None) for seq, edit in enumerate(plan)),
                 )
                 db.execute("""DELETE FROM patch_undo_groups WHERE token IN (
                     SELECT token FROM patch_undo_groups WHERE workspace=?
@@ -63,12 +70,24 @@ class PatchUndo:
 
     def reverse(self, token: str, resolve) -> tuple[tuple[PreparedFile, ...], dict]:
         with self.journal.transaction() as db:
-            rows = db.execute("""SELECT path, pre_image, post_image, post_mode
-                FROM patch_undo_files JOIN patch_undo_groups USING(token)
-                WHERE workspace=? AND token=? ORDER BY ordinal""", (self.workspace, token)).fetchall()
+            tables = {row["name"] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            rows = []
+            if "patch_undo_images" in tables:
+                rows = db.execute("""SELECT path, pre_image, post_image, pre_mode, post_mode, move_to
+                    FROM patch_undo_images JOIN patch_undo_groups USING(token)
+                    WHERE workspace=? AND token=? ORDER BY ordinal""", (self.workspace, token)).fetchall()
+            if not rows and "patch_undo_files" in tables:
+                rows = db.execute("""SELECT path, pre_image, post_image, post_mode,
+                    CASE WHEN pre_image IS NOT NULL THEN post_mode END AS pre_mode, NULL AS move_to
+                    FROM patch_undo_files JOIN patch_undo_groups USING(token)
+                    WHERE workspace=? AND token=? ORDER BY ordinal""", (self.workspace, token)).fetchall()
         if not rows:
             raise ValueError("The patch undo entry is no longer available")
-        plan = tuple(PreparedFile(Path(row["path"]), row["post_image"], row["pre_image"], row["post_mode"]) for row in rows)
+        move_sources = {row["move_to"]: Path(row["path"]) for row in rows if row["move_to"] is not None}
+        inverse = [PreparedFile(Path(row["path"]), row["post_image"], row["pre_image"], row["post_mode"],
+                                installed_mode=row["pre_mode"] if row["post_image"] is None else None,
+                                move_to=move_sources.get(row["path"])) for row in rows]
+        plan = tuple(sorted(inverse, key=lambda edit: edit.move_to is not None))
         for edit in plan:
             if resolve(str(edit.path), write=True) != edit.path:
                 raise ValueError(f"The patch target path changed: {edit.path}")

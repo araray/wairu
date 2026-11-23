@@ -36,7 +36,7 @@ from typing import Optional
 
 from wairu.plugins.text_edits import file_revision
 from wairu.sessions.journal import CoordinatorBusy, SessionJournal
-from wairu.sessions.mutation_preview import unified_diff_text
+from wairu.sessions.mutation_preview import workspace_patch_diff
 from wairu.sessions.patch_undo import PatchUndo
 
 logger = logging.getLogger(__name__)
@@ -284,21 +284,13 @@ class UndoManager:
         if payload["status"] == "applied":
             return UndoResult(ok=True, tool="patch_files", action="restored", message=f"Reverted patch across {len(plan)} files.")
 
-        diffs = []
-        for edit in plan:
-            path = str(edit.path.relative_to(self.workspace)) if edit.path.is_relative_to(self.workspace) else str(edit.path)
-            if not path.isprintable():
-                path = json.dumps(path, ensure_ascii=True)
-            original = edit.after.decode("utf-8") if edit.after is not None else None
-            diff = unified_diff_text(edit.before.decode("utf-8"), original, path)
-            diffs.append(diff or f"Remove empty file {path}\n")
         labels = {"before": "still patched", "after": "restored or untouched", "diverged": "changed since patch"}
         observed = [f"  {labels[row['state']]}: {row['path']}" for row in payload["files"]]
         return UndoResult(
             ok=False, tool="patch_files",
             message=f"Patch undo stopped. {payload['error']}\n" + "\n".join(observed) +
                     "\nSaved reverse diff for review:",
-            diff="\n".join(diffs),
+            diff=workspace_patch_diff(plan, self.workspace),
         )
 
     def list_snapshots(self) -> list[Path]:

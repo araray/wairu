@@ -28,6 +28,7 @@ class PreparedFile:
     after: bytes | None
     mode: int | None
     installed_mode: int | None = None
+    move_to: Path | None = None
 
     @property
     def post_mode(self) -> int | None:
@@ -39,6 +40,8 @@ class PreparedFile:
             "before": "absent" if self.before is None else byte_revision(self.before),
             "after": "absent" if self.after is None else byte_revision(self.after),
             "mode": self.mode,
+            **({"post_mode": self.installed_mode} if self.installed_mode is not None else {}),
+            **({"move_to": str(self.move_to)} if self.move_to is not None else {}),
         }
 
 
@@ -84,16 +87,16 @@ class _Target:
         self.check_parent()
         args = {"dir_fd": self.parent} if self.parent is not None else {}
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-        fd = os.open(self.name(name), flags, 0o666 if edit.mode is None else 0o600, **args)
+        fd = os.open(self.name(name), flags, 0o666 if edit.post_mode is None else 0o600, **args)
         with os.fdopen(fd, "wb") as stream:
             cleanup.callback(self.remove_stage, name, os.fstat(stream.fileno()))
             stream.write(edit.after)
             stream.flush()
-            if edit.mode is not None:
+            if edit.post_mode is not None:
                 if hasattr(os, "fchmod"):
-                    os.fchmod(stream.fileno(), edit.mode)
+                    os.fchmod(stream.fileno(), edit.post_mode)
                 else:
-                    os.chmod(self.name(name), edit.mode)
+                    os.chmod(self.name(name), edit.post_mode)
             os.fsync(stream.fileno())
             return stat.S_IMODE(os.fstat(stream.fileno()).st_mode)
 
@@ -138,7 +141,30 @@ def _path(resolve, raw: str) -> Path:
     return target
 
 
-def prepare_files(files: list[dict], resolve) -> tuple[PreparedFile, ...]:
+def _read_operand(raw, expected, resolve, seen):
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("A patch file requires a path")
+    path = _path(resolve, raw)
+    if path in seen:
+        raise ValueError(f"Duplicate patch target: {path}")
+    seen.add(path)
+    with open_canonical_directory(path.parent) as parent:
+        data, mode = _Target(path, parent).read()
+    if expected != ("absent" if data is None else byte_revision(data)):
+        raise ValueError(f"Stale file revision: {path}")
+    return path, data, mode
+
+
+def _edit_bytes(before, edits, path):
+    if not isinstance(edits, list) or not 1 <= len(edits) <= MAX_FILES:
+        raise ValueError(f"Provide between 1 and {MAX_FILES} replacements per file")
+    content, _, errors = apply_text_edits(decode_editable(before), edits)
+    if errors:
+        raise ValueError(f"{path}: {errors[0]}")
+    return content.encode("utf-8")
+
+
+def prepare_files(files: list[dict], resolve, *, legacy: bool = False) -> tuple[PreparedFile, ...]:
     """Resolve every revision and edit before publishing a preview."""
     if not isinstance(files, list) or not 1 <= len(files) <= MAX_FILES:
         raise ValueError(f"Provide between 1 and {MAX_FILES} files")
@@ -146,40 +172,51 @@ def prepare_files(files: list[dict], resolve) -> tuple[PreparedFile, ...]:
     seen: set[Path] = set()
     size = 0
     for spec in files:
-        if not isinstance(spec, dict) or not isinstance(spec.get("path"), str) or not spec["path"].strip():
+        if not isinstance(spec, dict):
             raise ValueError("A patch file requires a path")
         revision = spec.get("expected_revision")
         if not isinstance(revision, str) or (revision != "absent" and not _REVISION.fullmatch(revision)):
             raise ValueError("Each patch file requires its exact expected_revision or absent")
-        field = "content" if revision == "absent" else "edits"
-        if set(spec) != {"path", "expected_revision", field}:
-            raise ValueError(f"Patch entry requires path, expected_revision and {field}")
-        path = _path(resolve, spec["path"])
-        if path in seen:
-            raise ValueError(f"Duplicate patch target: {path}")
-        seen.add(path)
-        with open_canonical_directory(path.parent) as parent:
-            before, mode = _Target(path, parent).read()
-        if revision != ("absent" if before is None else byte_revision(before)):
-            raise ValueError(f"Stale file revision: {path}")
-        if before is None:
+        fields = set(spec) - {"path", "expected_revision"}
+        allowed = ({"content"},) if revision == "absent" else ({"edits"},)
+        if not legacy and revision != "absent":
+            allowed += ({"delete"}, {"move_to"}, {"move_to", "edits"})
+        if fields not in allowed:
+            raise ValueError("Patch entry requires a creation, replacements, a deletion, or a move with optional replacements")
+        path, before, mode = _read_operand(spec.get("path"), revision, resolve, seen)
+        move_to = None
+        if "move_to" in spec:
+            move_to, _, _ = _read_operand(spec["move_to"], "absent", resolve, seen)
+            if "edits" in spec:
+                moved = _edit_bytes(before, spec["edits"], path)
+            else:
+                decode_editable(before)
+                moved = before
+            if b"\0" in moved:
+                raise ValueError(f"Patch must produce UTF-8 text: {move_to}")
+            prepared.append(PreparedFile(move_to, None, moved, None, installed_mode=mode))
+            size += len(moved)
+            after = None
+        elif "delete" in spec:
+            if spec["delete"] is not True:
+                raise ValueError("A deletion requires delete=true")
+            decode_editable(before)
+            after = None
+        elif before is None:
             content = spec["content"]
             if not isinstance(content, str):
                 raise ValueError("New file content must be text")
+            after = content.encode("utf-8")
         else:
-            edits = spec["edits"]
-            if not isinstance(edits, list) or not 1 <= len(edits) <= MAX_FILES:
-                raise ValueError(f"Provide between 1 and {MAX_FILES} replacements per file")
-            content, _, errors = apply_text_edits(decode_editable(before), edits)
-            if errors:
-                raise ValueError(f"{path}: {errors[0]}")
-        after = content.encode("utf-8")
-        if b"\0" in after or before == after:
+            after = _edit_bytes(before, spec["edits"], path)
+        if (after is not None and b"\0" in after) or before == after:
             raise ValueError(f"Patch must produce changed UTF-8 text: {path}")
-        size += len(before or b"") + len(after)
+        size += len(before or b"") + len(after or b"")
+        if len(seen) > MAX_FILES:
+            raise ValueError(f"Patch affects more than {MAX_FILES} paths")
         if size > MAX_BYTES:
             raise ValueError("Patch exceeds the combined 4 MiB byte limit")
-        prepared.append(PreparedFile(path, before, after, mode))
+        prepared.append(PreparedFile(path, before, after, mode, move_to=move_to))
     return tuple(prepared)
 
 
@@ -205,7 +242,9 @@ def _inspect_locked(manifest: list[dict], token: str, resolve) -> list[dict]:
                 revision = "absent" if data is None else byte_revision(data)
                 if revision == receipt["before"] and (data is None or receipt["mode"] is None or mode == receipt["mode"]):
                     state = "before"
-                elif revision == receipt["after"] and (data is None or receipt["mode"] is None or mode == receipt["mode"]):
+                elif revision == receipt["after"] and (
+                    data is None or (expected_mode := receipt.get("post_mode", receipt["mode"])) is None or mode == expected_mode
+                ):
                     state = "after"
                 staged = _stage_name(token, index)
                 candidate, _ = target.read(staged)
@@ -239,7 +278,7 @@ def apply_prepared_files(
                         target.require_before(edit)
                         if edit.after is not None:
                             mode = target.stage(_stage_name(token, index), edit, stack)
-                            if edit.mode is None:
+                            if edit.post_mode is None:
                                 edit = replace(edit, installed_mode=mode)
                     targets.append((target, edit, unchanged))
                 for target, edit, unchanged in targets:
@@ -251,14 +290,19 @@ def apply_prepared_files(
                         target.require_before(edit)
                 if on_staged is not None:
                     on_staged(tuple(edit for _, edit, _ in targets))
+                installed_targets = {}
                 for index, (target, edit, unchanged) in enumerate(targets):
                     if stop.is_set():
                         raise InterruptedError("Patch stopped")
-                    if unchanged:
-                        continue
-                    if _path(resolve, str(edit.path)) != edit.path:
-                        raise ValueError(f"Patch path changed: {edit.path}")
-                    target.install(_stage_name(token, index), edit)
+                    if not unchanged:
+                        _path(resolve, str(edit.path))
+                        if edit.move_to is not None:
+                            _path(resolve, str(edit.move_to))
+                            destination, post = installed_targets[edit.move_to]
+                            if destination.read() != (post.after, post.post_mode):
+                                raise ValueError(f"Move destination changed before removing {edit.path}: {edit.move_to}")
+                        target.install(_stage_name(token, index), edit)
+                    installed_targets[edit.path] = target, edit
         except (OSError, ValueError, RuntimeError) as exc:
             error = str(exc)
         observed = _inspect_locked(manifest, token, resolve)

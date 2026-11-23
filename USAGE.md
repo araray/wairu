@@ -1672,11 +1672,11 @@ Existing-file writes still have a compare/write race with independent processes.
 
 ### Review several file edits together
 
-In a recorded Lite session, ask Wairu to read the target files and propose one `patch_files` call. Each file carries the exact revision returned by `read_file_lines` and an ordered list of `old` and `new` replacements. Use `expected_revision="absent"` with `content` to create a file in an existing directory. AVUI shows the combined diff and one approval. Headless `--record-turn` uses its normal approval policy.
+In a recorded Lite session, ask Wairu to read the target files and propose one `patch_files` call. An existing file carries the exact revision returned by `read_file_lines`. Use `edits` for an ordered list of literal replacements, `delete=true` to remove the file, or `move_to` to move to an absent path. A move can include `edits` and uses two of the 16 allowed paths. Create a new file in an existing directory with `expected_revision="absent"` and `content`. AVUI shows one combined preview and approval. Headless `--record-turn` uses its normal approval policy.
 
-Wairu verifies every file before installation, then installs each file atomically. If installation stops between files, the result labels each current file `before`, `after`, or `diverged`. These labels also appear after resuming an interrupted turn. Review the observed state when planning the next edits.
+Wairu verifies every file before installation. A move installs and verifies its destination before deleting the source, so an interruption can leave both paths present. The result labels each path `before`, `after`, or `diverged`, including after resuming an interrupted turn. Review those states when planning the next edits.
 
-Use `/undo` in the terminal from the same workspace to reverse its latest recorded patch. Wairu checks each file against the saved bytes and permissions, restores original files and removes files created by the patch. If any file conflicts, Wairu preserves the group and shows the saved reverse diff. Use a fresh reviewed patch to merge with newer changes. If an undo stops between files, run `/undo` again to finish any remaining exact matches.
+Use `/undo` in the terminal from the same workspace to reverse its latest recorded patch. Wairu checks the saved bytes and permissions and restores removed files or move sources when their old paths are still absent. It removes a moved destination only after verifying the restored source. If any file conflicts, Wairu preserves the group and shows the saved reverse diff. Use a fresh reviewed patch to merge with newer changes. If an undo stops between files, run `/undo` again to finish any remaining exact matches.
 
 ### Navigate code with a language server
 

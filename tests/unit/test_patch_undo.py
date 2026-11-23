@@ -77,6 +77,31 @@ def test_patch_without_durable_images_changes_no_files(history, monkeypatch):
     assert path.read_text() == "old" and not store.latest()
 
 
+def test_reverses_previous_group_image_format(history):
+    store, undo, resolve = history
+    old = undo.workspace / "old"
+    new = undo.workspace / "new"
+    old.write_bytes(b"edited\r\n")
+    old.chmod(0o751)
+    new.write_bytes(b"")
+    new.chmod(0o600)
+    token = uuid4().hex
+    with store.journal.transaction(write=True) as db:
+        db.execute("CREATE TABLE patch_undo_groups(token TEXT PRIMARY KEY, workspace TEXT, recorded_ns INTEGER)")
+        db.execute("""CREATE TABLE patch_undo_files(
+            token TEXT REFERENCES patch_undo_groups(token) ON DELETE CASCADE, ordinal INTEGER,
+            path TEXT, pre_image BLOB, post_image BLOB NOT NULL, post_mode INTEGER NOT NULL
+        )""")
+        db.execute("INSERT INTO patch_undo_groups VALUES (?, ?, 1)", (token, str(undo.workspace)))
+        db.executemany("INSERT INTO patch_undo_files VALUES (?, ?, ?, ?, ?, ?)", [
+            (token, 0, str(old), b"old\r\n", b"edited\r\n", 0o751),
+            (token, 1, str(new), None, b"", 0o600),
+        ])
+    assert undo.undo_last(resolve_patch=resolve).ok and not store.latest()
+    assert old.read_bytes() == b"old\r\n" and old.stat().st_mode & 0o777 == 0o751
+    assert not new.exists()
+
+
 @pytest.mark.skipif(os.name != "posix", reason="exercise a hard stop on a POSIX workspace")
 def test_repeat_after_process_exits_during_reverse_install(history):
     store, undo, resolve = history
