@@ -1968,7 +1968,9 @@ class REPLCommandHandler:
         if placement := observation["placement"]:
             field = "system prompt" if placement["slot"] == "system_prompt" else "user prompt"
             console.print(Text(f"Prepared in the {field}.", style="dim"))
-        if strategy.startswith("metastore"):
+        if observation["strategy"] in ("metastore_lexical", "metastore_lexical_fallback"):
+            console.print(Text("Relevance comes from word matches in stored memory text and summaries.", style="dim"))
+        elif strategy.startswith("metastore"):
             console.print(Text("The relevance term uses the metadata-search baseline.", style="dim"))
         if not observation["items"]:
             console.print("[dim]No memories matched.[/dim]")

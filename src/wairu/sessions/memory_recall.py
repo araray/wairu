@@ -85,6 +85,11 @@ def recall_observation(query, response, rows, *, mode: str) -> dict:
             "excerpt_sha256": _digest(rendered) if rendered else None,
         })
     strategy = getattr(response, "strategy_used", None)
+    if getattr(response, "relevance_source", None) == "lexical":
+        strategy = {
+            "metastore": "metastore_lexical",
+            "metastore_fallback": "metastore_lexical_fallback",
+        }.get(strategy, strategy)
     eligible = getattr(response, "eligible_candidates", None)
     elapsed = getattr(response, "retrieval_time_ms", None)
     return {

@@ -27,7 +27,7 @@ async def test_recorded_acp_recall_reopens_after_forget_without_retrieval(plan_h
     fixture_text = "Memory fact about the SQLite design."
     saved = await memory.store(fixture_text, importance=0.9, session_id="source-session")
     foreign = LongTermMemory(service, namespace="foreign")
-    await foreign.store("Foreign scope only.", importance=1)
+    await foreign.store("Foreign scope only. SQLite design.", importance=1)
     config = Path(command[-1])
     base = await asyncio.to_thread(config.read_text)
     await asyncio.to_thread(
@@ -48,7 +48,7 @@ async def test_recorded_acp_recall_reopens_after_forget_without_retrieval(plan_h
     try:
         async with connect(EditorClient(workspace)) as (connection, _):
             session_id = await _new(connection, workspace)
-            result = await _prompt(connection, session_id, "memory_item")
+            result = await _prompt(connection, session_id, "What did we decide about SQLite design?")
             assert result.stop_reason == "end_turn"
         assert any(fixture_text in messages for messages in sent)
         assert all("Foreign scope only." not in messages for messages in sent)
@@ -66,7 +66,9 @@ async def test_recorded_acp_recall_reopens_after_forget_without_retrieval(plan_h
         item, = observed["items"]
         assert item["id"] == saved["id"] and item["source_session"] == "source-session"
         assert observed["placement"]["slot"] in ("system_prompt", "prompt")
-        assert observed["namespace"] == "review" and observed["strategy"].startswith("metastore")
+        assert observed["namespace"] == "review"
+        assert observed["strategy"] in ("metastore_lexical", "metastore_lexical_fallback")
+        assert item["contributions"]["relevance"] > 0
         events = await store.get_events(event_type="memory_searched")
         assert len(events) == 1
         if os.name == "posix" and importlib.util.find_spec("avui") is not None:
@@ -83,8 +85,9 @@ async def test_recorded_acp_recall_reopens_after_forget_without_retrieval(plan_h
                     tmp_path / "memory-preview.log",
                 ) as terminal:
                     terminal.terminal(b"Enter sends")
-                    terminal.send(b"/memory explain memory_item\r")
+                    terminal.send(b"/memory explain SQLite design\r")
                     terminal.terminal(b"Memory recall preview")
+                    terminal.terminal(b"metastore lexical")
                     terminal.terminal(b"Previewed")
                     terminal.send(f"/memory forget {saved['id']}\r".encode())
                     terminal.terminal(b"Memory excluded from future recall")
