@@ -1,0 +1,286 @@
+"""Keep one approved shell process through detach, recovery and cancellation."""
+
+import asyncio
+import json
+import os
+import shlex
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from tests.integration.test_acp_recorded import EditorClient, _initialize, _new, _prompt
+from tests.integration.test_process_jobs import PYTHON, settled, until
+from tests.integration.test_reviewed_plan import plan_host as plan_host
+from wairu.host.protocol import HostError
+from wairu.host.service import HostService
+from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.process_jobs import JobError, ProcessJobs
+from wairu.sessions.tool_outcomes import tool_outcome_ok
+
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+PROFILE = "\n[wairu.plugins.jobs]\nenabled=true\nforeground=true\n"
+
+
+@pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
+@pytest.mark.parametrize("action", ["detach", "recover", "recover_detach", "cancel"])
+async def test_native_foreground_shell_survives_detach_or_recovers_original_result(plan_host, action, request):
+    workspace, connect, model, transport, command, _ = plan_host
+    request.addfinalizer((workspace / "finish").touch)
+    profile = Path(command[-1])
+    original = await asyncio.to_thread(profile.read_text)
+    await asyncio.to_thread(profile.write_text, original + PROFILE)
+    feedback = []
+    code = (
+        "import os,time\nfrom pathlib import Path\n"
+        "with Path('invocations').open('a') as stream: stream.write(str(os.getpid())+'\\n')\n"
+        "print('before detach', flush=True)\n"
+        "while not Path('finish').exists(): time.sleep(.025)\n"
+        "print('after release', flush=True); raise SystemExit(6)"
+    )
+    shell = f"{shlex.quote(PYTHON)} -c {shlex.quote(code)}"
+
+    def answer(body):
+        messages = body["messages"]
+        if transport.TITLE in json.dumps(messages) and not body.get("tools"):
+            return "Managed foreground fixture"
+        if exchange := transport.native_feedback(messages, "shell"):
+            assert exchange[0] == ("call", "run_command")
+            feedback.append(exchange[1][1])
+            return "Acknowledged the shell result."
+        return "shell", "run_command", {"command": shell, "timeout": 45}
+
+    class JobEditor(EditorClient):
+        def __init__(self, root):
+            super().__init__(root)
+            self.job = asyncio.Event()
+            self.binding = None
+
+        async def session_update(self, session_id, update, **kwargs):
+            await super().session_update(session_id, update, **kwargs)
+            meta = getattr(update, "field_meta", None) or {}
+            if binding := meta.get("wairu.dev/job"):
+                self.binding = binding
+                self.job.set()
+
+    model.answer = answer
+    editor = JobEditor(workspace)
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    host = HostService(journal, str(workspace))
+    async with connect(editor) as (connection, process):
+        session = await _new(connection, workspace, notices=True)
+        work = asyncio.create_task(_prompt(connection, session, "Run the build and collect the result."))
+        try:
+            jobs = ProcessJobs(journal, workspace, session)
+            await asyncio.to_thread(until, (workspace / "invocations").exists)
+            [row] = await asyncio.to_thread(jobs.list)
+            job, turn = row["id"], row["turn_id"]
+            assert row["state"] == "running" and row["attachment"] == "foreground" and not work.done()
+            assert len(editor.permissions) == 1 and editor.permissions[0].title == "run_command"
+
+            await asyncio.wait_for(editor.job.wait(), timeout=5)
+            assert editor.binding == {"id": job, "attachment": "foreground"}
+            if action == "detach":
+                with pytest.raises(HostError) as read_only:
+                    await asyncio.to_thread(HostService(journal, str(workspace), read_only=True).call,
+                                            "job.detach", {"turn_id": turn, "job_id": job})
+                assert read_only.value.error["code"] == "forbidden"
+                args = {"anchor_turn_id": turn, "job_id": job}
+                detached = await asyncio.to_thread(host.call, "job.detach", args)
+                assert detached["job"]["attachment"] == "detached"
+                assert (await asyncio.to_thread(host.call, "job.detach", args))["job"]["id"] == job
+                assert (await work).stop_reason == "end_turn"
+                assert json.loads(feedback[0])["status"] == "detached" and json.loads(feedback[0])["returncode"] is None
+                assert (await asyncio.to_thread(jobs.inspect, job))["state"] == "running"
+            elif action == "cancel":
+                await connection.cancel(session_id=session)
+                result = await work
+                assert result.stop_reason == "cancelled"
+                assert (await asyncio.to_thread(settled, jobs, job))["state"] == "cancelled"
+                assert not feedback
+            else:
+                process.kill()
+                await process.wait()
+        finally:
+            if not work.done():
+                work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+
+    try:
+        if action in ("recover", "recover_detach"):
+            if action == "recover_detach":
+                detached = await asyncio.to_thread(host.call, "job.detach", {"turn_id": turn, "job_id": job})
+                assert detached["job"]["attachment"] == "detached"
+            resumed = EditorClient(workspace)
+            async with connect(resumed) as (connection, _):
+                await _initialize(connection)
+                await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+                work = asyncio.create_task(_prompt(connection, session, "resume"))
+                if action == "recover":
+                    await asyncio.to_thread((workspace / "finish").touch)
+                assert (await work).stop_reason == "end_turn"
+            assert not resumed.permissions
+            [reply] = feedback
+            if action == "recover":
+                assert f"Job ID: {job}" in reply and "Exit code: 6" in reply and "after release" in reply
+            else:
+                assert json.loads(reply)["job_id"] == job and json.loads(reply)["returncode"] is None
+                assert (await asyncio.to_thread(jobs.inspect, job))["state"] == "running"
+    finally:
+        await asyncio.to_thread((workspace / "finish").touch)
+    final = await asyncio.to_thread(settled, jobs, job)
+    assert final["returncode"] == (None if action == "cancel" else 6)
+    assert len((workspace / "invocations").read_text().splitlines()) == 1
+    receipts = CodingReceipts(journal, str(workspace), turn, parent=session)
+    await asyncio.to_thread(receipts.load)
+    [original_effect] = receipts.effects.values()
+    assert original_effect["proof"] == {"foreground_job": job}
+    if action in ("detach", "recover_detach"):
+        [result] = receipts.results.values()
+        assert result["result"]["result"]["job_id"] == job
+        assert not tool_outcome_ok("run_command", result["result"])
+        assert (await asyncio.to_thread(jobs.read, job, "stdout", 0, 4096))[1] == b"before detach\nafter release\n"
+
+
+def test_detach_and_foreground_stop_compete_for_the_same_job(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    jobs = ProcessJobs(journal, tmp_path, "owned")
+    other = ProcessJobs(journal, tmp_path, "different")
+    turn = "a" * 32
+    command = [PYTHON, "-c", "import time; time.sleep(60)"]
+    job = jobs.start(command, foreground_turn=turn)["job_id"]
+    try:
+        with pytest.raises(JobError):
+            other.detach(job)
+        assert jobs.detach(job)["attachment"] == "detached"
+        assert jobs.stop(job, foreground_turn=turn)["state"] in ("queued", "running")
+        assert jobs.stop(job)["id"] == job
+        assert settled(jobs, job)["state"] == "cancelled"
+    finally:
+        jobs.stop(job)
+    stopped = jobs.start(command, foreground_turn=turn)["job_id"]
+    try:
+        jobs.stop(stopped, foreground_turn=turn)
+        assert jobs.detach(stopped)["attachment"] == "foreground"
+        assert settled(jobs, stopped)["state"] == "cancelled"
+    finally:
+        jobs.stop(stopped)
+    bounded = jobs.start(command, foreground_turn=turn, timeout_seconds=1)["job_id"]
+    assert jobs.detach(bounded)["attachment"] == "detached"
+    assert settled(jobs, bounded)["state"] == "timed_out"
+
+
+@pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
+def test_owner_avui_detaches_running_shell_with_one_command(plan_host):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+    from wairu.sessions.trace import inspect_trace
+    from wairu.sessions.trace_links import inspect_effect_link
+
+    workspace, _, model, transport, command, env = plan_host
+    profile = Path(command[-1])
+    profile.write_text(profile.read_text() + PROFILE)
+    code = (
+        "from pathlib import Path\nimport time\n"
+        "Path('invocations').open('a').write('run\\n'); print('before',flush=True)\n"
+        "while not Path('finish').exists(): time.sleep(.025)\n"
+        "print('after',flush=True)"
+    )
+    shell = f"{shlex.quote(PYTHON)} -c {shlex.quote(code)}"
+    delivered = []
+
+    def answer(body):
+        messages = body["messages"]
+        if transport.TITLE in json.dumps(messages) and not body.get("tools"):
+            return "AVUI detach fixture"
+        if exchange := transport.native_feedback(messages, "shell"):
+            delivered.append(json.loads(exchange[1][1]))
+            return "You can keep chatting."
+        return "shell", "run_command", {"command": shell, "timeout": 45}
+
+    def release():
+        [row] = jobs.list()
+        assert row["state"] == "running" and row["attachment"] == "detached"
+        (workspace / "finish").touch()
+        return b""
+
+    def detach():
+        until((workspace / "invocations").exists)
+        return b"/detach\r"
+
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    jobs = ProcessJobs(journal, workspace)
+    traces = workspace / "traces"
+    traces.mkdir()
+    model.answer = answer
+    env = {**env, "TERM": "xterm-256color", "LC_ALL": "C"}
+    try:
+        run_terminal_case(
+            [*command, "run", "--engine", "lite", "--tui-backend", "avui", "--record-turns", "--trace-dir", str(traces)],
+            env, [
+                (b"Enter sends", b"Run the shell command\r"),
+                (b"/allow 1", b"/allow 1\r"),
+                (b"/detach to keep", detach),
+                (b"You can keep chatting.", release),
+                (b"Job exited", b"/quit\r"),
+            ],
+            cwd=workspace, dimensions=(27, 110), line_input=False,
+        )
+    finally:
+        (workspace / "finish").touch()
+    [job] = delivered
+    assert (workspace / "invocations").read_text() == "run\n"
+    assert jobs.read(job["job_id"], "stdout", 0, 4096)[1] == b"before\nafter\n"
+    [capture] = traces.glob("*.jsonl")
+    report = inspect_trace(capture)
+    [link] = [item for item in report["effect_links"] if item["kind"] == "effect.succeeded"]
+    detail = inspect_effect_link(journal, str(workspace), report["turn_id"], link)
+    assert detail["disposition"] == "Shell detached" and detail["job_id"] == job["job_id"]
+    assert "exit_code" not in detail
+
+
+@pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
+def test_headless_cli_reports_detach_without_a_successful_exit(plan_host):
+    workspace, _, model, transport, command, env = plan_host
+    profile = Path(command[-1])
+    profile.write_text(profile.read_text() + PROFILE)
+    code = (
+        "from pathlib import Path\nimport time\nPath('invocations').open('a').write('run\\n')\n"
+        "while not Path('finish').exists(): time.sleep(.025)\n"
+        "print('real exit'); raise SystemExit(4)"
+    )
+    shell = f"{shlex.quote(PYTHON)} -c {shlex.quote(code)}"
+
+    def answer(body):
+        if exchange := transport.native_feedback(body["messages"], "shell"):
+            assert json.loads(exchange[1][1])["returncode"] is None
+            return "The command continues as a background job."
+        return "shell", "run_command", {"command": shell, "timeout": 40}
+
+    model.answer = answer
+    jobs = ProcessJobs(SessionJournal(workspace / ".local/share/wairu/journal"), workspace)
+    args = [*command, "-p", "Run the build.", "--engine", "lite", "--record-turn", "--output-format", "jsonl",
+            "--allowed-tools", "run_command"]
+    with subprocess.Popen(args, cwd=workspace, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as run:
+        try:
+            until((workspace / "invocations").exists)
+            [row] = jobs.list()
+            job = row["id"]
+            moved = subprocess.run([*command, "jobs", "detach", job], cwd=workspace, env=env,
+                                   text=True, capture_output=True, timeout=10, check=True)
+            assert json.loads(moved.stdout)["attachment"] == "detached"
+            stdout, stderr = run.communicate(timeout=15)
+            assert run.returncode == 0, stderr
+            frames = [json.loads(line) for line in stdout.splitlines()]
+            [outcome] = [item for item in frames if item["type"] == "tool.settled"]
+            assert outcome["ok"] is False and outcome["state"] == "detached" and outcome["job_id"] == job
+            assert frames[-1]["result"]["response"] == "The command continues as a background job."
+            assert jobs.inspect(job)["state"] == "running"
+        finally:
+            (workspace / "finish").touch()
+            if run.poll() is None:
+                run.kill()
+                run.wait()
+    assert settled(jobs, job)["returncode"] == 4
+    assert (workspace / "invocations").read_text() == "run\n"

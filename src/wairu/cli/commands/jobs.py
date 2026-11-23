@@ -85,6 +85,12 @@ def stop_job(job_id: str, session: str | None = typer.Option(None, "--session"))
     _print(_store(session).stop, job_id)
 
 
+@jobs_app.command("detach")
+def detach_job(job_id: str, session: str | None = typer.Option(None, "--session")):
+    """Release the foreground wait while the approved command keeps running."""
+    _print(_store(session).detach, job_id)
+
+
 @jobs_app.command("wait")
 def wait_jobs(
     job_ids: list[str] = typer.Argument(),

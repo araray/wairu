@@ -81,7 +81,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "swarm.view", "swarm.view.page", "swarm.board.view", "swarm.board.history", "swarm.board.timeline", "swarm.board.page",
          "swarm.board.proposals", "swarm.board.proposal")
 _CONTROL = ("turn.submit", "turn.cancel", "turn.steer", "interaction.decide", "question.answer", "question.form.answer",
-            "job.stop",
+            "job.stop", "job.detach",
             "question.background.answer", "question.background.withdraw", "turn.provider_retry.authorize", "turn.archive",
             "swarm.stop", "swarm.retry", "swarm.steer", "swarm.wake",
             "swarm.steer.member", "swarm.peers.revoke", "swarm.peer_group.revoke", "swarm.peer_wake.revoke",
@@ -541,7 +541,7 @@ class HostService:
                 return apply_peer_authority(self.journal, self.workspace, batch, params["request"], expected, command_id)
             case "artifact.list" | "artifact.open":
                 return self._artifact(method, params)
-            case "job.list" | "job.read" | "job.completions" | "job.stop":
+            case "job.list" | "job.read" | "job.completions" | "job.stop" | "job.detach":
                 return self._job(method, params)
             case "workflow.view" | "workflow.approval.read" | "workflow.approval.status" | "workflow.approval.decide" | "workflow.timeline":
                 return self._workflow(method, params)
@@ -728,6 +728,7 @@ class HostService:
             "job.completions": ((), ("after", "limit")),
             "job.read": (("job_id",), ("stream", "offset", "limit")),
             "job.stop": (("job_id",), ()),
+            "job.detach": (("job_id",), ()),
         }[method]
         fields = ("turn_id", "anchor_turn_id")
         require_fields(params, required, (*fields, *optional))
@@ -750,6 +751,8 @@ class HostService:
         try:
             if method == "job.stop":
                 return {"job": jobs.stop(job)}
+            if method == "job.detach":
+                return {"job": jobs.detach(job)}
             stream = params.get("stream", "stdout")
             if not isinstance(stream, str) or stream not in STREAMS:
                 raise HostError("invalid_params", "Choose stdout or stderr")

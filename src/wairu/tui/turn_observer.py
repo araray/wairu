@@ -361,7 +361,7 @@ class TurnObserver:
         if self.client is None:
             raise ValueError("Wait for the shared host to reconnect")
         if method not in self.client.hello["capabilities"]:
-            if method in ("interaction.decide", "job.stop"):
+            if method in ("interaction.decide", "job.stop", "job.detach"):
                 raise ValueError("Shared host is read-only")
             if method == "turn.submit":
                 raise ValueError("Prompt submission unavailable on this host")

@@ -9,7 +9,7 @@ from wairu.sessions.conversation_index import (
     conversation_positions,
     conversation_tail,
 )
-from wairu.sessions.tool_outcomes import tool_outcome_ok
+from wairu.sessions.tool_outcomes import shell_detached, tool_outcome_ok
 
 TEXT_RANGE_LIMIT = 64 * 1024
 _PREVIEW_LIMIT = 8 * 1024
@@ -66,6 +66,8 @@ def _record(row):
             record["state"] = "pending"
         elif receipt.get("executed") is False:
             record["state"] = "skipped"
+        elif shell_detached(tool, result):
+            record["state"] = "detached"
         else:
             record["state"] = "succeeded" if tool_outcome_ok(tool, result) else "failed"
     elif kind == "recovery.blocked":

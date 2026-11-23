@@ -89,6 +89,7 @@ class WairuAvui:
         self.question_inbox = None
         self.swarm_board = None
         self.job_output = None
+        self.foreground_job_id = None
         self.turn: asyncio.Task | None = None
         self.inspection: asyncio.Task | None = None
         self.member_actions: set[asyncio.Task] = set()
@@ -125,6 +126,13 @@ class WairuAvui:
 
     def tool_activity(self, tool_name: str, arguments: dict, status: str) -> None:
         self._settle_stream(TranscriptStatus.COMPLETE)
+        if tool_name == "run_command":
+            if status == "foreground":
+                self.foreground_job_id = arguments["job_id"]
+                self._append(TranscriptRole.SYSTEM, f"Shell job {self.foreground_job_id} · /detach to keep it running")
+                return
+            if status in ("start", "success", "detached", "error"):
+                self.foreground_job_id = None
         self._append(TranscriptRole.SYSTEM, f"{tool_name} · {status}")
 
     def attached_prompt(self, text: str) -> None:
@@ -234,7 +242,12 @@ class WairuAvui:
             if problem := self._open_questions():
                 done(False, problem)
                 return
-        elif command.split()[:1] == ["/jobs"]:
+        elif command == "/detach" or command.split()[:1] == ["/jobs"]:
+            if command == "/detach":
+                if self.foreground_job_id is None:
+                    done(False, "No foreground shell job to detach")
+                    return
+                command = f"/jobs detach {self.foreground_job_id}"
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
                 return
@@ -733,6 +746,7 @@ class WairuAvui:
         except Exception as exc:
             self.error(str(exc))
         finally:
+            self.foreground_job_id = None
             self._settle_stream(TranscriptStatus.COMPLETE)
 
     def _retry_owner(self, grant="accept_attached_retries"):

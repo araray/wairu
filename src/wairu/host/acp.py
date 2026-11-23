@@ -61,7 +61,7 @@ from wairu.sessions.journal import JournalConflict, contract_digest, default_jou
 from wairu.sessions.live_response import VisibleResponse
 from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.session_plans import format_plan, plan_address, plan_command, read_plan
-from wairu.sessions.tool_outcomes import tool_outcome_ok
+from wairu.sessions.tool_outcomes import tool_effect_ok
 from wairu.sessions.turn_cancellation import queue_cancel
 from wairu.sessions.turn_submissions import (
     TurnSubmission,
@@ -212,6 +212,12 @@ class EditorTurn:
         if status == "start":
             self.stream.clear()
         await self.sync_tools()
+        if tool_name == "run_command" and status in ("foreground", "detached") and "job_id" in arguments:
+            await self.connection.session_update(self.session_id, ToolCallProgress(
+                tool_call_id=_tool_id(self.receipts.id, arguments["step"], arguments["call_id"]),
+                status="in_progress",
+                field_meta={"wairu.dev/job": {"id": arguments["job_id"], "attachment": status}},
+            ))
 
     async def sync_tools(self):
         receipts = self.receipts
@@ -224,7 +230,7 @@ class EditorTurn:
                 identifier = _tool_id(receipts.id, step, wire)
                 result = receipts.results.get(key)
                 if result is not None:
-                    status = "completed" if tool_outcome_ok(name, result["result"]) else "failed"
+                    status = "completed" if tool_effect_ok(name, result["result"]) else "failed"
                 elif key in receipts.effects:
                     status = "in_progress"
                 else:
@@ -533,7 +539,7 @@ class WairuAcp:
             AvailableCommand(name="plan", description="Enter read-only planning or review an exact plan revision"),
             AvailableCommand(name="goal", description="Track, run and verify an accepted worktree plan"),
             AvailableCommand(name="todos", description="Inspect recorded tasks and linked criterion evidence"),
-            AvailableCommand(name="jobs", description="List, read, or stop local background jobs"),
+            AvailableCommand(name="jobs", description="List, read, stop, or detach local jobs"),
         ]))
 
     async def new_session(self, cwd, additional_directories=None, mcp_servers=None, **kwargs):
@@ -610,7 +616,7 @@ class WairuAcp:
                 elif kind in ("approval.requested", "tool.result") and "step" in row and "call_id" in row:
                     identifier = _tool_id(turn, row["step"], row["call_id"])
                     status = ("pending" if kind == "approval.requested" else
-                              "completed" if row["state"] == "succeeded" else "failed")
+                              "completed" if row["state"] in ("succeeded", "detached") else "failed")
                     update = (ToolCallProgress(tool_call_id=identifier, status=status) if identifier in projected else
                               ToolCallStart(tool_call_id=identifier, title=row["tool"], name=row["tool"],
                                             kind=_tool_kind(row["tool"]), status=status))

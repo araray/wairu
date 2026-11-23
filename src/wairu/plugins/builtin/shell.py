@@ -72,6 +72,7 @@ class ShellPlugin(WairuPlugin):
         self.max_output: int = int(self.config.get("max_output", _DEFAULT_MAX_OUTPUT))
         self.max_read_size: int = int(self.config.get("max_read_size", _DEFAULT_MAX_READ))
         self.allowed_dirs: list[str] = self.config.get("allowed_dirs", [])
+        self.managed_foreground = self.config.get("managed_foreground") is True and os.name == "posix"
         self.blocked_commands: list[str] = self.config.get(
             "blocked_commands",
             ["rm -rf /", ":(){ :|:& };:"],
@@ -117,6 +118,11 @@ class ShellPlugin(WairuPlugin):
                 }
 
         effective_timeout = timeout if timeout > 0 else self.timeout
+        if self.managed_foreground:
+            from wairu.sessions.foreground_jobs import foreground_command
+
+            if runner := foreground_command.get():
+                return await runner.launch(command, effective_timeout)
 
         try:
             result = await run_local_command(

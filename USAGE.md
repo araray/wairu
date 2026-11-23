@@ -1634,6 +1634,27 @@ The local supervisor runs under your account and has the same workspace
 access as a local command. If it disappears before recording an exit, you
 will see `unknown` and any output captured so far.
 
+#### Detach a running shell command
+
+To make approved `run_command` calls detachable in recorded Lite turns, set both
+options in your Wairu config.
+
+```toml
+[wairu.plugins.jobs]
+enabled = true
+foreground = true
+```
+
+When AVUI shows a shell job ID, enter `/detach` to continue the conversation
+while the command runs. From an attached terminal use `/jobs detach JOB_ID`,
+or run `wairu jobs detach JOB_ID` in the same workspace. Use `/jobs follow
+JOB_ID` to see both earlier and later output on the selected stream.
+
+The command keeps its original timeout. Cancelling a turn stops its foreground
+shell. After detachment, use `/jobs stop JOB_ID` to stop the command itself.
+The original shell step reports the job ID with a pending exit status after
+detachment. The job's final exit and output are available independently.
+
 ### Inspect a lite run offline
 
 ```sh

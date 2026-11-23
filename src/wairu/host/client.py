@@ -38,6 +38,10 @@ def _validate_job(row, identifier=None):
         or not isinstance(row.get("label"), str) or not isinstance(row.get("owner"), str)
         or any(type(row.get(key)) is not int or row[key] < 0 for key in ("stdout_bytes", "stderr_bytes"))
         or (row.get("returncode") is not None and type(row["returncode"]) is not int)
+        or ("attachment" in row and (
+            row["attachment"] not in ("foreground", "detached")
+            or not isinstance(row.get("turn_id"), str) or not _HANDLE.fullmatch(row["turn_id"])
+        ))
     ):
         raise HostConnectionError("Invalid local job result")
     return row
@@ -272,6 +276,14 @@ class HostClient:
         identifier = UUID(job_id).hex
         reply = await self.call("job.stop", **_job_scope(turn_id, conversation), job_id=identifier)
         return _validate_job(reply.get("job"), identifier)
+
+    async def detach_job(self, turn_id, job_id, *, conversation=False):
+        identifier = UUID(job_id).hex
+        reply = await self.call("job.detach", **_job_scope(turn_id, conversation), job_id=identifier)
+        row = _validate_job(reply.get("job"), identifier)
+        if "attachment" not in row:
+            raise HostConnectionError("Missing shell attachment state")
+        return row
 
     async def job_completions(self, turn_id, *, conversation=False, after=None, limit=COMPLETION_LIMIT):
         args = _job_scope(turn_id, conversation)

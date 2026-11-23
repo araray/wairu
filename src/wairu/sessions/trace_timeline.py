@@ -7,7 +7,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from wairu.sessions.journal import SessionJournal, default_journal
-from wairu.sessions.tool_outcomes import tool_outcome_ok
+from wairu.sessions.tool_outcomes import shell_detached, tool_outcome_ok
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 from wairu.sessions.trace_council_timeline import (
     COUNCIL_LABELS,
@@ -238,6 +238,8 @@ def _project_tool(entry, body, proposals, effect_starts, decisions):
     elif body.get("executed") is True and isinstance(tool, str):
         entry["outcome"] = "succeeded" if tool_outcome_ok(tool, result) else "failed"
         payload = result.get("result")
+        if shell_detached(tool, result):
+            entry.update(outcome="detached", job_id=payload["job_id"])
         if tool == "run_command" and isinstance(payload, dict) and type(payload.get("returncode")) is int:
             entry["exit_code"] = payload["returncode"]
             entry["timed_out"] = payload.get("timed_out") is True
@@ -448,6 +450,8 @@ def format_timeline_entry(entry):
         for field, label in (("watermark_tokens", "Watermark"), ("before_tokens", "Before"), ("after_tokens", "After")):
             if field in entry:
                 lines.append(f"  {label} · {entry[field]} estimated tokens")
+    if "job_id" in entry:
+        lines.append(f"  Job ID · {entry['job_id']}")
     for key, label in (("proposal_sequence", "Model proposal"), ("approval_sequence", "Approval decision"),
                        ("effect_start_sequence", "Invocation start"), ("original_attempt_sequence", "Original model start"),
                        ("source_seal_sequence", "Source seal"), ("pause_sequence", "Pause resolved"),

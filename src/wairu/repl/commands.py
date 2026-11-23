@@ -927,7 +927,7 @@ class REPLCommandHandler:
         console.print(message, markup=False, highlight=False)
         return True
 
-    @command("jobs", help="List background jobs or use /jobs read ID [stdout|stderr] [OFFSET] or /jobs stop ID")
+    @command("jobs", help="List jobs or use /jobs read ID [stdout|stderr] [OFFSET], /jobs stop ID or /jobs detach ID")
     async def _cmd_jobs(self, args: str) -> bool:
         from wairu.host.job_access import LocalJobAccess, run_job_command
         from wairu.sessions.journal import default_journal

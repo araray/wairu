@@ -3,6 +3,15 @@
 from typing import Any
 
 
+def shell_detached(tool_name: str, execution: dict) -> bool:
+    payload = execution.get("result")
+    return (
+        tool_name == "run_command" and execution.get("success") is True and isinstance(payload, dict)
+        and payload.get("status") == "detached" and "returncode" in payload and payload["returncode"] is None
+        and isinstance(payload.get("job_id"), str)
+    )
+
+
 def tool_outcome_ok(tool_name: str, execution: dict[str, Any]) -> bool:
     """Interpret a completed invocation using Wairu's built-in tool result contracts."""
     if not execution.get("success"):
@@ -21,3 +30,8 @@ def tool_outcome_ok(tool_name: str, execution: dict[str, Any]) -> bool:
     if tool_name == "edit_file":
         return payload.get("failed", 0) == 0
     return True
+
+
+def tool_effect_ok(tool_name: str, execution: dict) -> bool:
+    """A completed detach confirms the handoff, while the command's exit remains pending."""
+    return shell_detached(tool_name, execution) or tool_outcome_ok(tool_name, execution)

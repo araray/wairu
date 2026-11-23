@@ -21,6 +21,9 @@ class LocalJobAccess:
     async def stop(self, job):
         return await asyncio.to_thread(self.store.stop, job)
 
+    async def detach(self, job):
+        return await asyncio.to_thread(self.store.detach, job)
+
     async def completions(self, after):
         return await asyncio.to_thread(self.store.completions, after)
 
@@ -41,6 +44,9 @@ class HostJobAccess:
 
     async def stop(self, job):
         return await self.connection("job.stop").stop_job(self.anchor, job, conversation=self.conversation)
+
+    async def detach(self, job):
+        return await self.connection("job.detach").detach_job(self.anchor, job, conversation=self.conversation)
 
     async def completions(self, after):
         return await self.connection("job.completions").job_completions(
@@ -64,7 +70,7 @@ class JobNotices:
             await display(None)
             return
         for row in page["records"]:
-            if await display(row) is False:
+            if row.get("attachment") != "foreground" and await display(row) is False:
                 return
             self.cursor = row["sequence"]
         self.cursor = page["next_after"]
@@ -72,6 +78,8 @@ class JobNotices:
 
 def job_state(row):
     state = row["state"].replace("_", " ")
+    if row.get("attachment") and row.get("finished") is None:
+        state = f"{state} · {row['attachment']}"
     return f"{state} · exit {row['returncode']}" if row["returncode"] is not None else state
 
 
@@ -94,6 +102,11 @@ async def run_job_command(access, args):
     if len(args) == 2 and args[0] == "stop":
         row = await access.stop(args[1])
         return f"{row['id']}  {job_state(row)}  {row['label']}"
+    if len(args) == 2 and args[0] == "detach":
+        row = await access.detach(args[1])
+        if row["attachment"] == "detached":
+            return f"Detached shell job {row['id']}. Use /jobs read {row['id']} for output."
+        return f"Shell job {row['id']} is {job_state(row)}."
     if 2 <= len(args) <= 4 and args[0] == "read":
         stream = args[2] if len(args) >= 3 else "stdout"
         offset = int(args[3]) if len(args) == 4 else 0
@@ -102,4 +115,4 @@ async def run_job_command(access, args):
         if gap := page["gap"]:
             header += f" · bytes {gap[0]} to {gap[1]} evicted"
         return f"{header}\n{plain_output(data.decode('utf-8', errors='replace'))}"
-    raise ValueError("Use /jobs, /jobs read ID [stdout|stderr] [OFFSET] or /jobs stop ID.")
+    raise ValueError("Use /jobs, /jobs read ID [stdout|stderr] [OFFSET], /jobs stop ID or /jobs detach ID.")

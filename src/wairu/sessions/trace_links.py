@@ -8,7 +8,7 @@ from pathlib import Path
 from wairu.sessions.coding_receipts import editor_handoff_result
 from wairu.sessions.journal import SessionJournal, default_journal
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS
-from wairu.sessions.tool_outcomes import tool_outcome_ok
+from wairu.sessions.tool_outcomes import shell_detached, tool_effect_ok
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 
 _TITLES = {
@@ -148,7 +148,7 @@ def verify_effect_link(event, link):
         raise ValueError("Tool link does not match the settled result")
     wire = result.get("call_id")
     name = _check_proposal(calls, wire, link["tool"])
-    if result.get("tool_name") != name or tool_outcome_ok(name, result) != (link["kind"] == "effect.succeeded"):
+    if result.get("tool_name") != name or tool_effect_ok(name, result) != (link["kind"] == "effect.succeeded"):
         raise ValueError("Tool link does not match the settled result")
     predecessors = _check_predecessors(event, link, wire)
     detail = {**link, "disposition": "Succeeded" if link["kind"] == "effect.succeeded" else "Failed"}
@@ -164,6 +164,8 @@ def verify_effect_link(event, link):
         else:
             detail["disposition"] = "Editor acknowledged the saved revision"
     payload = result.get("result")
+    if shell_detached(name, result):
+        detail.update(disposition="Shell detached", job_id=payload["job_id"])
     if name == "run_command" and isinstance(payload, dict) and type(payload.get("returncode")) is int:
         detail.update(exit_code=payload["returncode"], timed_out=payload.get("timed_out") is True)
     return detail
@@ -227,6 +229,8 @@ def format_effect_link(detail):
         lines.append(f"Approval granted · journal #{detail['approval_sequence']}")
     if "effect_sequence" in detail:
         lines.append(f"Effect start · journal #{detail['effect_sequence']}")
+    if "job_id" in detail:
+        lines.append(f"Job ID · {detail['job_id']}")
     if "exit_code" in detail:
         timeout = " · timed out" if detail["timed_out"] else ""
         lines.append(f"Shell exit code {detail['exit_code']}{timeout}")

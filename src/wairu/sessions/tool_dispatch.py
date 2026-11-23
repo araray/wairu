@@ -110,7 +110,7 @@ from wairu.sessions.tool_artifacts import (
     WorkspaceOutputQuota,
     read_artifact,
 )
-from wairu.sessions.tool_outcomes import tool_outcome_ok
+from wairu.sessions.tool_outcomes import shell_detached, tool_effect_ok, tool_outcome_ok
 from wairu.sessions.turn_steering import (
     CONTINUE_STEERED_TURN,
     MAX_GUIDANCE_BYTES,
@@ -814,6 +814,8 @@ def format_tool_results_as_message(
 
         if success:
             status = "executed successfully" if tool_outcome_ok(tool_name, tr) else "FAILED"
+            if shell_detached(tool_name, tr):
+                status = "detached"
             parts.append(f"=== {tool_name} {status} ===")
             result_str = _format_result_value(tool_name, result)
             parts.append(result_str)
@@ -872,6 +874,8 @@ def _format_result_value(tool_name: str, result: Any) -> str:
         # Command-like results: extract stdout/stderr directly
         if "stdout" in result or "stderr" in result:
             lines: list[str] = []
+            if tool_name == "run_command" and "job_id" in result:
+                lines.append(f"Job ID: {result['job_id']}")
             returncode = result.get("returncode", None)
             if returncode is not None:
                 lines.append(f"Exit code: {returncode}")
@@ -2936,6 +2940,16 @@ class ToolDispatcher:
                 result = {"tool_name": call["name"], "call_id": call_id, "success": True, "result": admitted}
                 if self._recorder:
                     self._recorder.receipt("effect.reconciled", receipts.effect_sequences[key])
+            elif job_id := proof.get("foreground_job"):
+                foreground = self._foreground_binding(definition, receipts, step, call, recover=True)
+                if foreground is None or foreground.job_id != job_id or (
+                    self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool)
+                ):
+                    raise UnsettledTurn("outcome_unknown", "Current policy blocks foreground job reconciliation")
+                payload = await self._collect_foreground(foreground, step, call_id)
+                result = {"tool_name": call["name"], "call_id": call_id, "success": True, "result": payload}
+                if self._recorder:
+                    self._recorder.receipt("effect.reconciled", receipts.effect_sequences[key])
             elif offer := proof.get("editor_handoff"):
                 if receipts.budget_id:
                     await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)
@@ -2987,7 +3001,7 @@ class ToolDispatcher:
                     "approval_sequence": receipts.approval_sequences.get(key),
                 }
             recorder.tool_event(
-                "effect.succeeded" if tool_outcome_ok(call["name"], result) else "effect.failed", ref, **link,
+                "effect.succeeded" if tool_effect_ok(call["name"], result) else "effect.failed", ref, **link,
             )
         if recorder and result.get("recovery") == "post_image_observed":
             recorder.receipt("effect.reconciled", receipts.result_sequences[key])
@@ -3300,16 +3314,21 @@ class ToolDispatcher:
                 if tool_source is not None or not trusted_plan_read(tool_def):
                     raise UnsettledTurn("contract_changed", "The planning tool is not a verified local read")
             job_id = None
+            foreground = None
             if receipts and tool_source is None and call["name"] == "start_job" and _recorded_job_store(tool_def, receipts):
                 from wairu.sessions.process_jobs import recorded_job_id
 
                 job_id = recorded_job_id(receipts.id, step, call["id"])
+            if receipts and tool_source is None and call["name"] == "run_command":
+                foreground = self._foreground_binding(tool_def, receipts, step, call)
             if receipts and not (pure_output_read or pure_worker_read or planning_read):
                 # A pre/post hook can have its own external effects. In that case
                 # file bytes alone cannot establish the outcome of the invocation.
                 proof = {"swarm": recorded_swarm} if recorded_swarm else None
                 if job_id and not has_tool_hooks and receipts.approvals.get(receipts.call_key(step, call["id"]), {}).get("approved"):
                     proof = {"process_job": job_id}
+                if foreground and not has_tool_hooks:
+                    proof = {"foreground_job": foreground.job_id}
                 if (
                     tool_source is None
                     and expected_post
@@ -3376,6 +3395,8 @@ class ToolDispatcher:
                     exec_result = await execute_tool(tool_def, execution_arguments)
                 finally:
                     job_binding.reset(token)
+            elif foreground:
+                exec_result = await self._execute_foreground(tool_def, execution_arguments, foreground, step, call["id"])
             elif tool_source is None and receipts and call["name"] == "run_command":
                 exec_result = await self._execute_recorded_shell(
                     tool_def, execution_arguments, receipts, tool_retry,
@@ -3419,12 +3440,13 @@ class ToolDispatcher:
             # F3: post_tool hook gets a result summary; exit ignored.
             if not planning_read:
                 await self._run_post_tool_hook(tool_def, exec_result)
-            ok = tool_outcome_ok(call["name"], exec_result)
+            ok = tool_effect_ok(call["name"], exec_result)
             if recorder and receipts is None:
                 recorder.tool_event("effect.succeeded" if ok else "effect.failed", ref)
             if ok:
                 logger.info("Tool %s succeeded", tool_def.name)
-                await self._emit_tool_activity(call["name"], call["arguments"], "success")
+                status = "detached" if shell_detached(call["name"], exec_result) else "success"
+                await self._emit_tool_activity(call["name"], call["arguments"], status)
             else:
                 logger.warning("Tool %s failed", tool_def.name)
                 await self._emit_tool_activity(call["name"], call["arguments"], "error")
@@ -3447,6 +3469,50 @@ class ToolDispatcher:
             raise UnsettledTurn("editor_handoff_changed", "The approved editor edit target is no longer in scope")
         confirmed = await self.editor_handoff(request)
         return editor_handoff_result(call["id"], call["name"], request, offer, confirmed)
+
+    @staticmethod
+    def _foreground_binding(definition, receipts, step, call, *, recover=False):
+        from wairu.sessions.foreground_jobs import ForegroundCommand
+        from wairu.sessions.process_jobs import ProcessJobs, recorded_job_id
+
+        if (
+            not receipts.step_scoped or receipts.stream_category != "coding" or not _is_builtin_shell(definition)
+            or getattr(definition, "execution_target", None) == "remote"
+            or receipts.approvals.get(receipts.call_key(step, call["id"]), {}).get("approved") is not True
+            or str(Path.cwd().resolve()) != receipts.workspace
+        ):
+            return None
+        shell = definition.handler.__self__
+        if not recover and not shell.managed_foreground:
+            return None
+        jobs = ProcessJobs(receipts.journal, receipts.workspace, receipts.parent or f"headless-{receipts.id}")
+        return ForegroundCommand(jobs, recorded_job_id(receipts.id, step, call["id"]), receipts.id, shell.max_output)
+
+    async def _execute_foreground(self, tool, arguments, foreground, step, call_id):
+        from wairu.sessions.foreground_jobs import foreground_command
+
+        token = foreground_command.set(foreground)
+        try:
+            admission = await execute_tool(tool, arguments)
+        finally:
+            foreground_command.reset(token)
+        if admission["success"] and admission["result"].get("job_id") == foreground.job_id:
+            result = await self._collect_foreground(foreground, step, call_id)
+            return {"success": True, "result": result}
+        return admission
+
+    async def _collect_foreground(self, foreground, step, call_id):
+        try:
+            row = await asyncio.to_thread(foreground.inspect)
+            await self._emit_tool_activity("run_command", {
+                "job_id": foreground.job_id, "step": step, "call_id": call_id,
+            }, row["attachment"])
+            return await foreground.collect()
+        except asyncio.CancelledError:
+            await foreground.cancel()
+            raise
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            raise UnsettledTurn("outcome_unknown", f"Could not settle foreground job {foreground.job_id}. {exc}") from exc
 
     async def _execute_recorded_shell(
         self, tool, arguments, receipts: CodingReceipts, retry_policy: RetryPolicy | None,

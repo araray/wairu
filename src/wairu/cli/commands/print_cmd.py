@@ -71,6 +71,7 @@ from wairu.sessions.tool_dispatch import (
     tool_outcome_ok,
     tool_role_mode_from_config,
 )
+from wairu.sessions.tool_outcomes import shell_detached
 from wairu.sessions.trace import TraceRecorder
 
 if TYPE_CHECKING:
@@ -970,6 +971,8 @@ def _summarize_tool_calls(turn: ToolTurnResult) -> list[dict[str, Any]]:
             "name": executed.get("tool_name"),
             "approved": True,
             "ok": tool_outcome_ok(executed["tool_name"], executed),
+            **({"state": "detached", "job_id": executed["result"]["job_id"]}
+               if shell_detached(executed["tool_name"], executed) else {}),
             **({"recovery": executed["recovery"]} if "recovery" in executed else {}),
         }
         for executed in turn.tools_executed

@@ -30,7 +30,7 @@ from wairu.sessions.journal import (
     contract_digest,
 )
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, mutation_target_path
-from wairu.sessions.process_jobs import START_JOB, recorded_job_id
+from wairu.sessions.process_jobs import FOREGROUND_TOOL, START_JOB, recorded_job_id
 from wairu.sessions.response_schema import AnswerCheck, ResponseSchema
 from wairu.sessions.session_plans import (
     CRITERIA_PLAN_TURN_VERSION,
@@ -874,6 +874,14 @@ class CodingReceipts(JournalWriter):
                         or set(proof) != {"process_job"} or self.approvals.get(key, {}).get("approved") is not True
                         or proof["process_job"] != recorded_job_id(self.id, step, body["call_id"])):
                     raise ValueError("Invalid recorded background job binding")
+            if isinstance(proof, dict) and "foreground_job" in proof:
+                step = body.get("step")
+                if (not self.step_scoped or self.stream_category != "coding" or key in self.effects
+                        or set(proof) != {"foreground_job"} or self.approvals.get(key, {}).get("approved") is not True
+                        or proof["foreground_job"] != recorded_job_id(self.id, step, body["call_id"])
+                        or not any(call["id"] == body["call_id"] and call["name"] == FOREGROUND_TOOL
+                                   for call in self.steps.get(step, {}).get("calls", ()))):
+                    raise ValueError("Invalid recorded foreground job binding")
             self.effects[key] = body
             self.effect_sequences[key] = sequence
         elif kind == "tool.result":
@@ -887,6 +895,30 @@ class CodingReceipts(JournalWriter):
                         or not isinstance(job["label"], str)
                         or job["owner"] != (self.parent or f"headless-{self.id}")):
                     raise ValueError("Recorded background job result differs from its admission")
+            if (job_id := (self.effects.get(key, {}).get("proof") or {}).get("foreground_job")) and result.get("success"):
+                payload = result.get("result")
+                if (
+                    key in self.results or result.get("tool_name") != FOREGROUND_TOOL or body.get("pending") is not None
+                    or body.get("executed") is not True or not isinstance(payload, dict)
+                ):
+                    raise ValueError("Recorded foreground result differs from its job binding")
+                status = payload.get("status")
+                if status == "detached":
+                    valid = payload.get("job_id") == job_id and "returncode" in payload and payload["returncode"] is None
+                elif status in ("exited", "cancelled", "failed", "timed_out"):
+                    valid = (
+                        payload.get("job_id") == job_id and type(payload.get("returncode")) is int
+                        and payload.get("timed_out") is (status == "timed_out")
+                        and all(isinstance(payload.get(stream), str) for stream in ("stdout", "stderr"))
+                    )
+                else:
+                    valid = (
+                        "job_id" not in payload and payload.get("returncode") == -1 and payload.get("stdout") == ""
+                        and payload.get("timed_out") is False and isinstance(payload.get("stderr"), str)
+                        and payload["stderr"].startswith("Blocked command pattern:")
+                    )
+                if not valid:
+                    raise ValueError("Recorded foreground result differs from its job binding")
             if effect := (self.effects.get(key, {}).get("proof") or {}).get("program"):
                 payload = result.get("result")
                 if (

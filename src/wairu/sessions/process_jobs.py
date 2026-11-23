@@ -19,6 +19,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal
 
 START_JOB = "start_job"
+FOREGROUND_TOOL = "run_command"
 STREAMS = {"stdout": 1, "stderr": 2}
 RETAIN_BYTES = 512 * 1024
 PAGE_BYTES = 32 * 1024
@@ -69,9 +70,15 @@ class ProcessJobs:
                         argv TEXT NOT NULL, cwd TEXT NOT NULL, label TEXT NOT NULL, seconds INTEGER NOT NULL,
                         state TEXT NOT NULL, created REAL NOT NULL, started REAL, finished REAL,
                         cancel_requested INTEGER NOT NULL DEFAULT 0, returncode INTEGER, detail TEXT,
-                        stdout_bytes INTEGER NOT NULL DEFAULT 0, stderr_bytes INTEGER NOT NULL DEFAULT 0
+                        stdout_bytes INTEGER NOT NULL DEFAULT 0, stderr_bytes INTEGER NOT NULL DEFAULT 0,
+                        foreground_turn TEXT, detached_at REAL
                     ) WITHOUT ROWID
                 """)
+                columns = {row["name"] for row in db.execute("PRAGMA table_info(local_jobs)")}
+                if "foreground_turn" not in columns:
+                    db.execute("ALTER TABLE local_jobs ADD COLUMN foreground_turn TEXT")
+                if "detached_at" not in columns:
+                    db.execute("ALTER TABLE local_jobs ADD COLUMN detached_at REAL")
                 db.execute("""
                     CREATE INDEX IF NOT EXISTS local_jobs_scope ON local_jobs(workspace, owner, created DESC, id)
                 """)
@@ -127,6 +134,9 @@ class ProcessJobs:
             "id", "owner", "label", "state", "created", "started", "finished", "returncode",
             "detail", "stdout_bytes", "stderr_bytes",
         )}
+        if "foreground_turn" in row.keys() and row["foreground_turn"] is not None:
+            data["turn_id"] = row["foreground_turn"]
+            data["attachment"] = "foreground" if row["detached_at"] is None else "detached"
         state = row["state"]
         if state in _ACTIVE:
             if (state == "running" or time.time() - row["created"] >= START_GRACE) and not self._alive(row["id"]):
@@ -158,7 +168,7 @@ class ProcessJobs:
             raise JobError("Choose a working directory inside this workspace")
         return str(path)
 
-    def start(self, argv, *, cwd=".", label="", timeout_seconds=1800, blocked=(), job_id=None):
+    def start(self, argv, *, cwd=".", label="", timeout_seconds=1800, blocked=(), job_id=None, foreground_turn=None):
         if os.name != "posix":
             raise JobError("Persistent local jobs require POSIX process groups")
         if not self.owner:
@@ -180,12 +190,16 @@ class ProcessJobs:
         job_id = job_id or uuid4().hex
         if not _ID.fullmatch(job_id):
             raise JobError("Invalid local job identity")
+        if foreground_turn is not None and (not isinstance(foreground_turn, str) or not _ID.fullmatch(foreground_turn)):
+            raise JobError("Invalid foreground turn identity")
         args = json.dumps(argv, ensure_ascii=False)
         with self._db(write=True) as db:
             previous = db.execute("SELECT 1 FROM local_jobs WHERE id=?", (job_id,)).fetchone()
             if previous:
                 row = self._row(db, job_id)
-                if (row["argv"], row["cwd"], row["label"], row["seconds"]) != (args, requested, label, timeout_seconds):
+                if (row["argv"], row["cwd"], row["label"], row["seconds"], row["foreground_turn"]) != (
+                    args, requested, label, timeout_seconds, foreground_turn,
+                ):
                     raise JobError("The job ID already refers to different arguments")
                 return self._admission(row)
             rows = db.execute("SELECT * FROM local_jobs WHERE workspace=? AND state IN ('queued','running')",
@@ -199,9 +213,11 @@ class ProcessJobs:
                     active += 1
             if active >= MAX_ACTIVE:
                 raise JobError(f"This workspace already has {MAX_ACTIVE} active local jobs")
-            db.execute("""INSERT INTO local_jobs (id,workspace,owner,argv,cwd,label,seconds,state,created)
-                          VALUES (?,?,?,?,?,?,?,'queued',?)""",
-                       (job_id, self.workspace, self.owner, args, requested, label, timeout_seconds, time.time()))
+            db.execute("""INSERT INTO local_jobs (
+                            id,workspace,owner,argv,cwd,label,seconds,state,created,foreground_turn
+                          ) VALUES (?,?,?,?,?,?,?,'queued',?,?)""",
+                       (job_id, self.workspace, self.owner, args, requested, label, timeout_seconds,
+                        time.time(), foreground_turn))
         try:
             proc = subprocess.Popen(
                 [sys.executable, "-P", "-m", "wairu.sessions.job_worker", str(self.journal.path.parent), job_id],
@@ -313,10 +329,32 @@ class ProcessJobs:
         except FileNotFoundError as exc:
             raise JobError("Unknown local job in this scope") from exc
 
-    def stop(self, job_id):
+    def foreground(self, job_id, turn):
+        row = self.inspect(job_id)
+        if row.get("turn_id") != turn:
+            raise JobError("The foreground command does not belong to this turn")
+        return row
+
+    def detach(self, job_id):
         self.admission(job_id)
         with self._db(write=True) as db:
             row = self._row(db, job_id)
+            if not row["foreground_turn"]:
+                raise JobError("This job already runs in the background")
+            state = self._view(row, refresh=False)["state"]
+            if state in _ACTIVE and row["detached_at"] is None:
+                db.execute("UPDATE local_jobs SET detached_at=? WHERE id=?", (time.time(), job_id))
+            return self._view(self._row(db, job_id), refresh=False)
+
+    def stop(self, job_id, *, foreground_turn=None):
+        self.admission(job_id)
+        with self._db(write=True) as db:
+            row = self._row(db, job_id)
+            if foreground_turn is not None:
+                if row["foreground_turn"] != foreground_turn:
+                    raise JobError("The foreground command does not belong to this turn")
+                if row["detached_at"] is not None:
+                    return self._view(row, refresh=False)
             state = self._view(row, refresh=False)["state"]
             if state == "queued":
                 db.execute("""UPDATE local_jobs SET state='cancelled', cancel_requested=1, finished=?,
