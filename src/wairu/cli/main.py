@@ -472,6 +472,42 @@ def main_callback(
 # Note: Commands are registered via add_typer or @app.command()
 
 
+@app.command(name="lsp")
+def lsp_command(
+    ctx: typer.Context,
+    operation: str = typer.Argument(help="definition, references, implementation, hover, symbols, or diagnostics"),
+    file_path: str = typer.Argument(help="File inside the current workspace."),
+    line: int | None = typer.Argument(None, help="One-based line for a positional query."),
+    character: int | None = typer.Argument(None, help="One-based UTF-16 character for a positional query."),
+    expected_revision: str = typer.Option("", "--expected-revision", help="Exact SHA-256 revision of the document."),
+) -> None:
+    """Query a configured local language server and print JSON."""
+    import asyncio
+    import json
+
+    from wairu.plugins.builtin.lsp import LanguageNavigationPlugin
+    from wairu.plugins.registry import workspace_plugin_config
+
+    effective = (ctx.obj or {}).get("early_config", {})
+    settings = workspace_plugin_config(effective.get("wairu", {}).get("plugins"))
+
+    async def navigate():
+        plugin = LanguageNavigationPlugin(settings.get("lsp"))
+        await plugin.initialize()
+        try:
+            return await plugin.lsp(operation, file_path, line, character, expected_revision, "disk")
+        finally:
+            await plugin.shutdown()
+
+    try:
+        result = asyncio.run(navigate())
+    except (OSError, ValueError) as exc:
+        result = {"error": str(exc), "code": "invalid_configuration"}
+    typer.echo(json.dumps(result, ensure_ascii=False))
+    if "error" in result:
+        raise typer.Exit(1)
+
+
 @app.command(name="trace")
 def trace(
     action: str,

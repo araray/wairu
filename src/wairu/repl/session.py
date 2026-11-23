@@ -551,6 +551,8 @@ class REPLSession:
             self._tool_dispatcher.editor_buffer_check = getattr(ui, "check_editor_buffer", None)
             self._tool_dispatcher.editor_handoff = getattr(ui, "confirm_editor_edit", None)
             self._tool_dispatcher.program_editor = ui if getattr(ui, "approve_program", None) else None
+        if self._plugin_registry is not None and (lsp := self._plugin_registry.get("lsp")) is not None:
+            lsp.read_buffer = getattr(ui, "read_navigation_buffer", None) if getattr(ui, "read_buffer", False) else None
 
     async def _handle_command(self, command: str) -> None:
         """Handle a REPL command."""
@@ -1291,6 +1293,7 @@ class REPLSession:
             await registry.notify_session_start(self.session_id)
             inject_llmcore_into_plugins(registry, self._llmcore)
             self._plugin_registry = registry
+            self.attach_ui(self._ui)
 
             # W3: register plugin tools ONCE as runtime runes through the
             # session RuneCatalog ([wairu.grimoire.tool_policy] applied

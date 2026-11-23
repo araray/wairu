@@ -369,6 +369,15 @@ class EditorTurn:
     async def check_editor_buffer(self, preview):
         return await self._compare_editor_file(preview.path, preview.revision)
 
+    async def read_navigation_buffer(self, path: Path) -> str:
+        if not self.read_buffer or not path.is_absolute() or not path.is_relative_to(self.workspace):
+            raise ValueError("Editor buffer access is unavailable for this path")
+        try:
+            response = await self.connection.read_text_file(self.session_id, str(path))
+        except RequestError as exc:
+            raise ValueError("Editor declined the document read") from exc
+        return response.content
+
     async def _compare_editor_file(self, target, revision):
         path = Path(target)
         if not path.is_relative_to(self.workspace):

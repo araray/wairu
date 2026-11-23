@@ -23,7 +23,7 @@ from wairu.sessions.workflow_plan import READ
 SOURCE_LIMIT = 16 * 1024 * 1024
 
 
-def read_workflow_source(path: Path) -> bytes:
+def read_workflow_source(path: Path, *, limit: int = SOURCE_LIMIT) -> bytes:
     """Open a canonical workspace path without following replacements in its ancestry."""
     if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
         raise ValueError("Workflow snapshots require filesystem support for no-follow opens")
@@ -39,10 +39,10 @@ def read_workflow_source(path: Path) -> bytes:
         os.close(parent)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_size > SOURCE_LIMIT:
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
             raise ValueError("Choose a regular workspace file up to 16 MiB")
-        payload = stream.read(SOURCE_LIMIT + 1)
-        if len(payload) > SOURCE_LIMIT:
+        payload = stream.read(limit + 1)
+        if len(payload) > limit:
             raise ValueError("The workflow source exceeds 16 MiB")
         final = os.fstat(stream.fileno())
         if final.st_size != len(payload) or (info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (

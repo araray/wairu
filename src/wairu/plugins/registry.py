@@ -332,11 +332,14 @@ def workspace_plugin_config(section: Any) -> dict[str, dict[str, Any]]:
     """Read filesystem and code-search settings from the effective plugins section."""
     if not isinstance(section, dict):
         return {}
-    return {
+    config = {
         name: dict(section[name])
-        for name in ("files", "shell", "semantiscan")
+        for name in ("files", "shell", "semantiscan", "lsp")
         if isinstance(section.get(name), dict)
     }
+    if "lsp" in config:
+        config["lsp"]["files_allowed_dirs"] = config.get("files", {}).get("allowed_dirs", ())
+    return config
 
 
 def inject_llmcore_into_plugins(registry: "PluginRegistry", llmcore: Any) -> int:

@@ -1553,6 +1553,42 @@ before the write rejects that edit. When a guarded edit has an undo snapshot,
 or deleting anything. On conflict, it keeps both the human edit and the snapshot.
 Existing-file writes still have a compare/write race with independent processes.
 
+### Navigate code with a language server
+
+Add a profile to your Wairu config for a local language server you already use.
+For example, run `wairu --config my-profile.toml lsp definition src/main.cc 12 8`
+from the project directory with this profile:
+
+```toml
+[wairu.plugins.lsp]
+timeout = 12
+max_results = 40
+
+[wairu.plugins.lsp.servers.clangd]
+command = ["clangd"]
+language = "cpp"
+extensions = [".c", ".cc", ".cpp", ".h", ".hpp"]
+```
+
+The `lsp` tool is available in configured sessions. Use `definition`,
+`references`, `implementation` or `hover` with a one-based line and UTF-16
+character. `symbols` and `diagnostics` take a file alone. The CLI reads disk
+and prints JSON. In ACP, Wairu reads the editor’s current buffer when the
+editor offers file reads. The tool accepts `source = "disk"` to inspect the
+saved copy deliberately.
+
+Pass `--expected-revision` to the CLI or `expected_revision` to the tool if
+the query comes from an earlier read. The response identifies the text Wairu sent
+and supplies both UTF-16 positions and zero-based code-point column offsets.
+A change observed during the query returns `stale_document`. When a server or
+operation is unavailable, use `grep` for literal matches or `search_code`
+with a Semantiscan index for related code.
+
+Wairu starts the configured program on first use and keeps it warm for the
+session. Use an executable you trust with the workspace. Available operations
+depend on the server. Diagnostics require a full pull response or a push
+notification for the version Wairu opened.
+
 ### Inspect a lite run offline
 
 ```sh
@@ -4257,6 +4293,7 @@ headless mode). Use `/tools` to see exactly what is live in a session.
 |--------|-------|-------|
 | **shell** | `run_command`, `read_file`, `write_file` | `run_command` is approval-gated (high risk) |
 | **files** | `list_dir`, `glob`, `grep`, `read_file_lines`, `patch_file`, `edit_file` | Reads are safe; `patch_file`/`edit_file` mutate (snapshotted for `/undo`) |
+| **lsp** | `lsp` | [Configured local language servers](#navigate-code-with-a-language-server) provide live navigation and diagnostics |
 | **web** | `web_search`, `web_fetch` | Search routing via `[wairu.plugins.web] native_search` (`auto`/`on`/`off`) |
 | **semantiscan** | `index_code`, `search_code`, `get_context` | Requires the `[rag]` extra / semantiscan installed |
 | **todos** | `todo_write`, `todo_read` | Session-scoped task list |

@@ -1,0 +1,436 @@
+"""Workspace-scoped semantic navigation for an exact text snapshot."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import os
+import re
+import shutil
+from contextlib import suppress
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+from urllib.request import url2pathname
+
+from wairu.plugins.text_edits import byte_revision, decode_editable
+from wairu.plugins.workspace import resolve_workspace_path
+from wairu.sessions.lsp_transport import LspError, StdioLanguageServer
+
+OPERATIONS = {
+    "definition": ("definitionProvider", "textDocument/definition"),
+    "references": ("referencesProvider", "textDocument/references"),
+    "implementation": ("implementationProvider", "textDocument/implementation"),
+    "hover": ("hoverProvider", "textDocument/hover"),
+    "symbols": ("documentSymbolProvider", "textDocument/documentSymbol"),
+    "diagnostics": ("diagnosticProvider", "textDocument/diagnostic"),
+}
+_POSITIONAL = frozenset({"definition", "references", "implementation", "hover"})
+_TEXT_BYTES = 1024 * 1024
+_NEWLINE = re.compile(r"\r\n|\r|\n")
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_SUFFIX = re.compile(r"\.[a-z0-9][a-z0-9_+-]{0,31}")
+_REVISION = re.compile(r"sha256:[0-9a-f]{64}")
+_ENCODINGS = ("utf-16", "utf-8", "utf-32")
+
+
+@dataclass(frozen=True)
+class ServerProfile:
+    name: str
+    command: tuple[str, ...]
+    language: str
+    settings: dict
+    initialization_options: dict | None
+
+
+def server_profiles(config):
+    if not isinstance(config, dict):
+        raise ValueError("Set [wairu.plugins.lsp.servers] to named server profiles")
+    profiles = {}
+    for name, row in config.items():
+        if not isinstance(row, dict) or row.keys() - {"command", "language", "extensions", "settings", "initialization_options"}:
+            raise ValueError(f"Invalid language server profile {name}")
+        command, language, extensions = (row.get(key) for key in ("command", "language", "extensions"))
+        if (not isinstance(command, list) or not command or any(not isinstance(part, str) or not part or "\0" in part for part in command)
+            or not isinstance(language, str) or not re.fullmatch(r"[\w+-]{1,64}", language)
+            or not isinstance(extensions, list) or not extensions
+            or any(not isinstance(ext, str) or not _SUFFIX.fullmatch(ext) for ext in extensions)):
+            raise ValueError(f"Supply command, language and extensions for language server {name}")
+        binary = Path(command[0]).expanduser()
+        if not binary.is_absolute() and (binary.name != command[0] or os.sep in command[0] or "/" in command[0] or "\\" in command[0]):
+            raise ValueError("Use an absolute executable path or a name on PATH")
+        settings, options = row.get("settings", {}), row.get("initialization_options")
+        if not isinstance(settings, dict) or (options is not None and not isinstance(options, dict)):
+            raise ValueError(f"Supply JSON-compatible settings for language server {name}")
+        json.dumps([settings, options], allow_nan=False)
+        profile = ServerProfile(name, (str(binary), *command[1:]), language, settings, options)
+        for extension in extensions:
+            if extension in profiles:
+                raise ValueError(f"More than one language server handles {extension}")
+            profiles[extension] = profile
+    return profiles
+
+
+@dataclass(frozen=True)
+class _Document:
+    text: str
+    lines: list[str]
+    revision: str
+    source: str
+
+
+def _document(data, source):
+    if len(data) > _TEXT_BYTES:
+        raise LspError("too_large", "Language navigation accepts documents up to 1 MiB")
+    try:
+        text = decode_editable(data)
+    except ValueError as exc:
+        raise LspError("invalid_document", "Language navigation requires UTF-8 text") from exc
+    return _Document(text, _NEWLINE.split(text), byte_revision(data), source)
+
+
+def _disk_document(path):
+    from wairu.sessions.workflow_artifacts import read_workflow_source
+
+    try:
+        return _document(read_workflow_source(path, limit=_TEXT_BYTES), "disk")
+    except LspError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise LspError("unreadable", "Could not snapshot a regular workspace file up to 1 MiB") from exc
+
+
+def _units(text, encoding):
+    if encoding == "utf-8":
+        return len(text.encode("utf-8"))
+    if encoding == "utf-16":
+        return len(text.encode("utf-16-le")) // 2
+    return len(text)
+
+
+def _column(text, offset, encoding):
+    if type(offset) is not int or not 0 <= offset <= _units(text, encoding):
+        raise ValueError("Character is outside the document line")
+    if encoding == "utf-32" or text.isascii():
+        return offset
+    codec, width = ("utf-16-le", 2) if encoding == "utf-16" else ("utf-8", 1)
+    try:
+        return len(text.encode(codec)[:offset * width].decode(codec))
+    except UnicodeDecodeError as exc:
+        raise ValueError("Character splits a Unicode code point") from exc
+
+
+def _position(document, line, character, encoding):
+    if type(line) is not int or not 1 <= line <= len(document.lines) or type(character) is not int or character < 1:
+        raise LspError("invalid_position", "Use a one-based line and UTF-16 character in the document")
+    text = document.lines[line - 1]
+    try:
+        column = _column(text, character - 1, "utf-16")
+    except ValueError as exc:
+        raise LspError("invalid_position", str(exc)) from exc
+    return {"line": line - 1, "character": _units(text[:column], encoding)}
+
+
+def _range(raw, document, encoding):
+    if not isinstance(raw, dict):
+        raise ValueError("Missing document range")
+    out = {}
+    for side in ("start", "end"):
+        part = raw.get(side)
+        line = part.get("line") if isinstance(part, dict) else None
+        if type(line) is not int or not 0 <= line < len(document.lines):
+            raise ValueError("Location is outside the observed document")
+        row = document.lines[line]
+        column = _column(row, part.get("character"), encoding)
+        out[side] = {"line": line + 1, "character": _units(row[:column], "utf-16") + 1, "column_offset": column}
+    if (out["end"]["line"], out["end"]["character"]) < (out["start"]["line"], out["start"]["character"]):
+        raise ValueError("Location range is reversed")
+    return out
+
+
+def _bounded_text(text, limit):
+    if not isinstance(text, str):
+        return ""
+    return _CONTROL.sub("", text).encode("utf-8", errors="replace")[:limit].decode("utf-8", errors="ignore")
+
+
+def _hover_text(contents):
+    if not isinstance(contents, list):
+        contents = [contents]
+    text = "\n\n".join(part for item in contents[:16] if (part := _bounded_text(
+        item.get("value") if isinstance(item, dict) else item, 4100,
+    )))
+    return {"text": _bounded_text(text, 4096),
+            "truncated": len(contents) > 16 or len(text.encode()) > 4096}
+
+
+def _has_provider(value):
+    return value is True or isinstance(value, dict)
+
+
+class WorkspaceNavigator:
+    def __init__(self, workspace, settings, *, allowed_dirs=()):
+        self.root = Path(workspace).resolve(strict=True)
+        if not isinstance(allowed_dirs, (list, tuple)) or any(not isinstance(path, str) for path in allowed_dirs):
+            raise ValueError("Set [wairu.plugins.files].allowed_dirs to a list of paths")
+        self.allowed_dirs = tuple(Path(path).expanduser().resolve() for path in allowed_dirs)
+        self.profiles = server_profiles(settings.get("servers", {}))
+        self.timeout = settings.get("timeout", 12)
+        self.limit = settings.get("max_results", 40)
+        if (type(self.timeout) not in (int, float) or not math.isfinite(self.timeout) or not 0 < self.timeout <= 120
+            or type(self.limit) is not int or not 1 <= self.limit <= 100):
+            raise ValueError("Set a positive language server timeout up to 120 seconds and 1 to 100 results")
+        self.active = {}
+        self.lock = asyncio.Lock()
+        self.version = 0
+
+    def _resolve(self, value):
+        if not isinstance(value, str) or not value.strip() or "\0" in value:
+            raise LspError("invalid_path", "Supply a workspace file")
+        try:
+            path = resolve_workspace_path(str(self.root / Path(value).expanduser()), [self.root])
+            if self.allowed_dirs:
+                path = resolve_workspace_path(str(path), self.allowed_dirs)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise LspError("outside_workspace", "The document is outside the authorized workspace") from exc
+        if path == self.root or ".git" in path.relative_to(self.root).parts:
+            raise LspError("invalid_path", "Supply a workspace source file")
+        return path
+
+    def _uri(self, uri):
+        if not isinstance(uri, str):
+            raise ValueError("Missing file URI")
+        parsed = urlsplit(uri)
+        if parsed.scheme != "file" or parsed.netloc not in ("", "localhost") or parsed.query or parsed.fragment:
+            raise ValueError("Location is outside the local workspace")
+        if os.name == "nt":
+            value = url2pathname(parsed.path)
+        else:
+            value = unquote(parsed.path, errors="strict")
+        if not Path(value).is_absolute():
+            raise ValueError("Location is not an absolute file URI")
+        return self._resolve(value)
+
+    async def _read(self, source, path, read_buffer):
+        if source == "disk":
+            return await asyncio.to_thread(_disk_document, path)
+        try:
+            text = await read_buffer(path)
+            if not isinstance(text, str):
+                raise ValueError("No editor text")
+            data = text.encode("utf-8")
+        except (OSError, ValueError) as exc:
+            raise LspError("buffer_unavailable", "The editor could not supply its current document") from exc
+        return _document(data, "editor")
+
+    async def _server(self, profile):
+        name = profile.name
+        if state := self.active.get(name):
+            connection, caps, encoding = state
+            if not connection.failure and connection.process.returncode is None:
+                return state
+            await self._drop(name)
+        binary = profile.command[0]
+        path = os.pathsep.join(part for part in os.environ.get("PATH", os.defpath).split(os.pathsep) if os.path.isabs(part))
+        executable = binary if os.path.isabs(binary) else shutil.which(binary, path=path)
+        if not executable:
+            raise LspError("unavailable", f"The executable for language server {name} is unavailable")
+        connection = await StdioLanguageServer.start((executable, *profile.command[1:]), self.root, profile.settings)
+        try:
+            opened = await connection.request("initialize", {
+                "processId": os.getpid(), "rootUri": self.root.as_uri(), "workspaceFolders": [connection.folder],
+                "initializationOptions": profile.initialization_options,
+                "capabilities": {"general": {"positionEncodings": list(_ENCODINGS)},
+                                 "workspace": {"configuration": True, "workspaceFolders": True, "applyEdit": False},
+                                 "textDocument": {"documentSymbol": {"hierarchicalDocumentSymbolSupport": True},
+                                                  "publishDiagnostics": {"versionSupport": True},
+                                                  "diagnostic": {"relatedDocumentSupport": False},
+                                                  "hover": {"contentFormat": ["markdown", "plaintext"]}}},
+            })
+            caps = opened.get("capabilities") if isinstance(opened, dict) else None
+            if not isinstance(caps, dict):
+                raise LspError("transport", "The language server did not announce capabilities")
+            encoding = caps.get("positionEncoding", "utf-16")
+            if encoding not in _ENCODINGS:
+                raise LspError("unsupported", "The server selected an unsupported position encoding")
+            await connection.notify("initialized", {})
+        except BaseException:
+            await connection.close(graceful=False)
+            raise
+        state = connection, caps, encoding
+        self.active[name] = state
+        return state
+
+    async def _drop(self, name):
+        state = self.active.pop(name, None)
+        if state:
+            await state[0].close(graceful=False)
+
+    async def close(self):
+        async with self.lock:
+            states, self.active = self.active, {}
+            for connection, _, _ in states.values():
+                await connection.close()
+
+    async def query(self, operation, file_path, line=None, character=None, *,
+                    expected_revision="", source="auto", read_buffer=None):
+        if not isinstance(operation, str) or operation not in OPERATIONS:
+            raise LspError("invalid_operation", "Choose definition, references, implementation, hover, symbols or diagnostics")
+        if source not in ("auto", "editor", "disk"):
+            raise LspError("invalid_document", "Choose auto, editor or disk as the document source")
+        if not isinstance(expected_revision, str) or (expected_revision and not _REVISION.fullmatch(expected_revision)):
+            raise LspError("invalid_revision", "Use a sha256 document revision from a previous read")
+        path = self._resolve(file_path)
+        if not (profile := self.profiles.get(path.suffix.lower())):
+            raise LspError("unavailable", "No configured language server handles this file type")
+        source = ("editor" if read_buffer is not None else "disk") if source == "auto" else source
+        if source == "editor" and read_buffer is None:
+            raise LspError("buffer_unavailable", "This client has no editor buffer access")
+        try:
+            async with asyncio.timeout(self.timeout):
+                await self.lock.acquire()
+        except TimeoutError as exc:
+            raise LspError("timeout", "The language server is busy") from exc
+        try:
+            async with asyncio.timeout(self.timeout):
+                document = await self._read(source, path, read_buffer)
+                if expected_revision and expected_revision != document.revision:
+                    raise LspError("stale_document", "The document changed. Read the current revision and retry.")
+                if operation in _POSITIONAL:
+                    _position(document, line, character, "utf-16")
+                result = await self._query(profile, operation, path, document, line, character)
+                try:
+                    same = (self._resolve(file_path) == path
+                            and (await self._read(source, path, read_buffer)).revision == document.revision)
+                except LspError:
+                    same = False
+                if not same:
+                    raise LspError("stale_document", "The document changed during navigation. Retry with the current text.")
+                return result
+        except TimeoutError as exc:
+            await self._drop(profile.name)
+            raise LspError("timeout", "The language server query timed out") from exc
+        except asyncio.CancelledError:
+            await self._drop(profile.name)
+            raise
+        except LspError as exc:
+            if exc.code == "transport":
+                await self._drop(profile.name)
+            raise
+        finally:
+            self.lock.release()
+
+    async def _query(self, profile, operation, path, document, line, character):
+        server, caps, encoding = await self._server(profile)
+        sync = caps.get("textDocumentSync")
+        if not ((type(sync) is int and sync in (1, 2)) or (isinstance(sync, dict) and sync.get("openClose") is True)):
+            raise LspError("unsupported", "The language server cannot synchronize the queried document")
+        capability, method = OPERATIONS[operation]
+        pull = _has_provider(caps.get(capability))
+        if not pull and operation != "diagnostics":
+            raise LspError("unsupported", f"The language server does not offer {operation}")
+        uri = path.as_uri()
+        self.version += 1
+        version = self.version
+        params = {"textDocument": {"uri": uri}}
+        if operation in _POSITIONAL:
+            params["position"] = _position(document, line, character, encoding)
+        if operation == "references":
+            params["context"] = {"includeDeclaration": True}
+        if operation == "diagnostics" and pull and isinstance(caps[capability], dict) and "identifier" in caps[capability]:
+            params["identifier"] = caps[capability]["identifier"]
+        notice = None
+        if not pull:
+            notice = asyncio.get_running_loop().create_future()
+            server.diagnostics = uri, version, notice
+        try:
+            await server.notify("textDocument/didOpen", {"textDocument": {
+                "uri": uri, "languageId": profile.language, "version": version, "text": document.text,
+            }})
+            raw = await notice if notice is not None else await server.request(method, params)
+        finally:
+            server.diagnostics = None
+            if notice is not None and not notice.done():
+                notice.cancel()
+            elif notice is not None and not notice.cancelled():
+                notice.exception()
+            with suppress(LspError):
+                async with asyncio.timeout(0.2):
+                    await server.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+        report = await asyncio.to_thread(self._result, operation, raw, path, document, encoding)
+        return {"operation": operation, "server": profile.name, "position_encoding": encoding, "document": {
+            "path": path.relative_to(self.root).as_posix(), "revision": document.revision,
+            "source": document.source, "version": version,
+        }, **report}
+
+    def _result(self, operation, raw, source_path, document, encoding):
+        if operation == "hover":
+            if raw is None:
+                return {"hover": None}
+            if not isinstance(raw, dict):
+                raise LspError("transport", "The language server returned invalid hover content")
+            hover = _hover_text(raw.get("contents"))
+            if raw.get("range") is not None:
+                with suppress(ValueError):
+                    hover["range"] = _range(raw["range"], document, encoding)
+            return {"hover": hover}
+        if operation == "diagnostics":
+            if isinstance(raw, dict):
+                if raw.get("kind") != "full" or not isinstance(raw.get("items"), list):
+                    raise LspError("transport", "The server did not return a full diagnostic snapshot")
+                raw = raw.get("items")
+            return self._collect("diagnostics", raw, lambda row: {
+                "message": _bounded_text(row.get("message"), 512),
+                "severity": row["severity"] if type(row.get("severity")) is int and 1 <= row["severity"] <= 4 else None,
+                "range": _range(row.get("range"), document, encoding),
+            })
+        target_snapshot = lru_cache(maxsize=8)(_disk_document)
+
+        def location(row):
+            link = "targetUri" in row
+            path = self._uri(row.get("targetUri" if link else "uri"))
+            current = document if path == source_path else target_snapshot(path)
+            return {"path": path.relative_to(self.root).as_posix(), "range": _range(
+                row.get("targetSelectionRange" if link else "range"), current, encoding,
+            ), "observed_revision": current.revision}
+
+        if operation == "symbols":
+            def symbols(rows, depth=0):
+                for row in rows:
+                    yield row
+                    if depth < 32 and isinstance(row, dict) and isinstance(row.get("children"), list):
+                        yield from symbols(row["children"], depth + 1)
+
+            def symbol(row):
+                target = row.get("location") or {"uri": source_path.as_uri(), "range": row.get("selectionRange") or row.get("range")}
+                kind = row.get("kind")
+                return {"name": _bounded_text(row.get("name"), 160),
+                        "kind": kind if type(kind) is int and 1 <= kind <= 26 else None, **location(target)}
+
+            return self._collect("symbols", raw, symbol, walk=symbols)
+        if isinstance(raw, dict):
+            raw = [raw]
+        return self._collect("locations", raw, location)
+
+    def _collect(self, key, raw, convert, *, walk=iter):
+        if raw is not None and not isinstance(raw, list):
+            raise LspError("transport", "The language server returned an invalid navigation result")
+        entries, omitted, seen = [], 0, set()
+        truncated = False
+        for index, row in enumerate(walk(raw or [])):
+            if len(entries) >= self.limit or index >= self.limit * 4:
+                truncated = True
+                break
+            try:
+                if not isinstance(row, dict):
+                    raise ValueError("Invalid navigation entry")
+                result = convert(row)
+                identity = json.dumps(result, sort_keys=True)
+                if identity not in seen:
+                    seen.add(identity)
+                    entries.append(result)
+            except (OSError, ValueError, TypeError):
+                omitted += 1
+        return {key: entries, "omitted": omitted, "truncated": truncated}
