@@ -157,6 +157,30 @@ accept, send a new prompt to begin implementation. The first execution turn
 receives the accepted plan, and tools that require approval still ask for it.
 The same `/plan` commands work in an ACP session.
 
+#### Complete a goal with worktree verification
+
+Accept a plan in a recorded session and choose a managed worktree assignment
+created with `--verifier-profile`. The profile's named checks are the goal's
+required criteria. Use the plan revision and digest shown by `/plan show`.
+
+```sh
+wairu goal track "$assignment" "$plan_revision" "$plan_digest" --session "$session"
+wairu worktree verify-profile "$assignment" --base "$base" --head "$head"
+wairu goal status --session "$session"
+wairu goal complete "$goal_revision" "$base" "$head" --session "$session"
+```
+
+Use the `at` value from status as `goal_revision`. Completion checks the
+latest verifier round for the exact target base and clean assignment head.
+A missing, unfinished or failing round leaves the goal active and reports
+the check states. Refresh the goal revision before retrying. Use a fresh
+`--round-id` on `worktree verify-profile` to run another round on the same pair.
+
+In AVUI or ACP use `/goal track`, `/goal status` and `/goal complete` with
+the same operands. `/goal pause AT`, `/goal resume AT` and `/goal cancel AT`
+record lifecycle changes using the displayed revision. A paused goal can
+observe a verifier finish and can resume later in the same session.
+
 #### Budget a recorded interactive run
 
 Choose an existing workspace budget and a priced Kimi or DeepSeek Chat

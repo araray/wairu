@@ -11,7 +11,7 @@ import stat
 import subprocess
 import tempfile
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -666,6 +666,39 @@ class Worktrees:
         if run not in runs:
             raise ValueError("Unknown verifier run for this assignment")
         return runs[run]
+
+    @contextmanager
+    def current_verification(self, assignment: str, base: str, head: str, profile_sha256: str):
+        """Hold the workspace coordinator while a caller adopts the latest exact verifier round."""
+        if not _OID.fullmatch(base) or not _OID.fullmatch(head):
+            raise ValueError("Verification requires the exact base and head object IDs")
+        with self.coordinator.claim(wait_seconds=10):
+            events = self._events(assignment)
+            manifest = events[0]["body"]
+            profile = manifest.get("verification_profile")
+            if profile is None or profile["sha256"] != profile_sha256:
+                raise ValueError("The assignment differs from the goal's pinned verifier profile")
+            self._check_revisions(manifest, base, head)
+            self._check_ancestry(manifest, base, head)
+            self._changed_paths(manifest, base, head)
+            latest = next((entry for entry in reversed(profile_rounds(events))
+                           if (entry["base"], entry["head"]) == (base, head)), None)
+            if latest is None:
+                yield {"base": base, "head": head, "state": "pending",
+                       "checks": [{"name": check["name"], "state": "pending"} for check in profile["checks"]]}
+                return
+            summary = round_summary(profile, latest, verifier_runs(events))
+            if summary["state"] == "passed":
+                runs = check_profile_receipts(events, profile, base, head, [], approving=True, required=True)
+                expected = {check["name"]: check for check in profile["checks"]}
+                if any(
+                    run["argv"] != expected[run["check"]]["argv"]
+                    or run["timeout_seconds"] != expected[run["check"]]["timeout_seconds"]
+                    or run["returncode"] != 0 or run["timed_out"] is not False
+                    for run in runs
+                ):
+                    raise ValueError("The verifier receipts differ from the pinned checks")
+            yield summary
 
     def verify(
         self, assignment: str, base: str, head: str, argv: list[str], timeout: int, run: str | None = None,

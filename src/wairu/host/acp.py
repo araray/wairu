@@ -67,6 +67,7 @@ from wairu.sessions.turn_submissions import (
     validate_prompt,
 )
 from wairu.sessions.user_questions import now_ms, validate_answer
+from wairu.sessions.verified_goals import format_verified_goal, verified_goal_command
 
 _SESSION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
 _ACP_BUFFER = 16 * 1024 * 1024
@@ -513,6 +514,7 @@ class WairuAcp:
             AvailableCommand(name="answer", description="Answer a recorded Wairu question"),
             AvailableCommand(name="cancel", description="Stop the recorded turn at its pending question"),
             AvailableCommand(name="plan", description="Enter read-only planning or review an exact plan revision"),
+            AvailableCommand(name="goal", description="Track an accepted plan and verify goal completion"),
         ]))
 
     async def new_session(self, cwd, additional_directories=None, mcp_servers=None, **kwargs):
@@ -898,6 +900,17 @@ class WairuAcp:
                     raise _invalid(str(exc)) from exc
                 await bridge.send_text(format_plan(view))
                 return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/plan": plan_address(view)})
+            if command == "/goal":
+                try:
+                    goal = await asyncio.to_thread(
+                        verified_goal_command, self.journal, self.workspace, session_id, " ".join(parts[1:]),
+                    )
+                except (ValueError, OSError, sqlite3.Error) as exc:
+                    raise _invalid(str(exc)) from exc
+                await bridge.send_text(format_verified_goal(goal))
+                return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/goal": {
+                    key: value for key, value in goal.items() if key != "objective"
+                }})
             if name == "questions" and (command.startswith("/") or len(parts) == 1 or parts[1] == "page"
                                         or (len(parts) == 2 and _SESSION_ID.fullmatch(parts[1]))
                                         or (len(parts) == 3 and _TURN_ID.fullmatch(parts[1]))):

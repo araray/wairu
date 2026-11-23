@@ -59,7 +59,7 @@ def _stream(workspace, session):
     return uuid5(NAMESPACE_URL, f"wairu:session-plan:{workspace}\0{session}").hex
 
 
-def _read(db, workspace, session):
+def read_plan_in(db, workspace, session):
     row = db.execute(
         """SELECT streams.id, events.seq, events.body FROM streams
            JOIN events ON events.stream=streams.id AND events.seq=streams.tail
@@ -88,7 +88,7 @@ def _read(db, workspace, session):
 def read_plan(journal, workspace, session, *, diff=False, execution=False):
     try:
         with journal.transaction() as db:
-            view = _read(db, workspace, session)
+            view = read_plan_in(db, workspace, session)
             if execution:
                 view["execution"] = _execution_pin(db, workspace, session, view)
             if diff and (revision := view.get("revision")):
@@ -143,7 +143,7 @@ def valid_execution_pin(pin):
 
 
 def require_plan_pin(db, workspace, session, pin, execution):
-    view = _read(db, workspace, session)
+    view = read_plan_in(db, workspace, session)
     if plan_pin(view) != pin or _execution_pin(db, workspace, session, view) != execution:
         raise JournalConflict("Plan mode changed during admission. Submit the prompt again.")
 
@@ -186,7 +186,7 @@ def change_plan(journal, workspace, session, action, *, revision=None, digest=No
     from wairu.sessions.coding_receipts import pending_interactive_in
 
     with journal.transaction(write=True) as db:
-        view = _read(db, workspace, session)
+        view = read_plan_in(db, workspace, session)
         if pending := pending_interactive_in(db, workspace, session):
             raise JournalConflict(f"Resume recorded turn {pending} before changing the plan")
         if action == "on":
@@ -211,7 +211,7 @@ def change_plan(journal, workspace, session, action, *, revision=None, digest=No
             _append(journal, db, workspace, session, view, "plan.reviewed", body)
         else:
             raise ValueError("Unknown plan decision")
-        return _read(db, workspace, session)
+        return read_plan_in(db, workspace, session)
 
 
 def planning_instruction(view):

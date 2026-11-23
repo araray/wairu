@@ -931,8 +931,10 @@ def goal(
     ),
     goal_text: Optional[str] = typer.Argument(
         None,
-        help="Goal text (for 'set' action)",
+        help="Goal text for set or the first operand for a verified goal action.",
     ),
+    operands: Optional[list[str]] = typer.Argument(None, help="Additional verified goal operands."),
+    session: Optional[str] = typer.Option(None, "--session", help="Recorded session for a verified goal action."),
 ) -> None:
     """
     Manage goals.
@@ -943,12 +945,34 @@ def goal(
         progress Show goal progress
         clear    Clear all goals
 
+    Recorded session actions use --session SESSION with status, track, pause, resume, cancel or complete.
+
     [bold]Examples:[/bold]
         wairu goal list
         wairu goal set "Complete the implementation"
         wairu goal progress
     """
+    import json
+    import sqlite3
+
     from wairu.cli.commands.goal import goal_command
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.verified_goals import VERIFIED_GOAL_ACTIONS, verified_goal_command
+
+    if action in VERIFIED_GOAL_ACTIONS:
+        if not session:
+            raise typer.BadParameter("Choose the recorded session with --session")
+        arguments = " ".join([action, *([goal_text] if goal_text else []), *(operands or [])])
+        try:
+            result = verified_goal_command(default_journal(), str(Path.cwd().resolve()), session, arguments)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        typer.echo(json.dumps(result, ensure_ascii=False))
+        if action == "complete" and result["state"] != "completed":
+            raise typer.Exit(1)
+        return
+    if session or operands:
+        raise typer.BadParameter("Additional operands and --session apply to verified goal actions")
 
     config_path = ctx.obj.get("config_path") if ctx.obj else None
     goal_command(
