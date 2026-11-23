@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections import defaultdict
+from datetime import UTC, datetime
 from pathlib import Path
 
 from wairu.sessions.journal import SessionJournal, default_journal
@@ -337,6 +338,7 @@ def project_timeline_capture(number, report, marks, entries, receipts, *, input_
         "unlinked_routes": [route for group in routes.values() for route in group],
         "unavailable_links": unavailable,
         **({"unlinked_http_attempts": len(report.get("unlinked_http_attempts", ()))} if worker else {}),
+        **({"http_bodies": report["http_bodies"]} if worker and "http_bodies" in report else {}),
     }
 
 
@@ -414,6 +416,9 @@ def format_timeline_capture(capture):
         lines.append(f"  Member {worker['member']} · origin {worker['origin']} · iteration {worker['iteration']}")
         lines.append(f"  Generation {worker['generation']} · batch start #{capture['batch_start_sequence']} · "
                      f"worker journal after #{worker['after']}")
+    if retention := capture.get("http_bodies"):
+        expires = datetime.fromtimestamp(retention["expires_at"], UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+        lines.append(f"  Private HTTP body retention requested · expires {expires}")
     missing = capture["missing_provider_observations"]
     if missing is None:
         lines.append("  Provider observations unavailable in source schema")

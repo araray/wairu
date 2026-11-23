@@ -29,7 +29,8 @@ async def capture_recorded_turn(
     try:
         recorder = TraceRecorder(
             path, turn_id=receipts.id, provider_attempts=True, trace_context=context,
-            trace_http=http, trace_http_bodies=http_bodies, **({"worker": worker} if worker else {}),
+            trace_http=http, trace_http_bodies=http_bodies, body_workspace=receipts.workspace,
+            **({"worker": worker} if worker else {}),
         )
     except (OSError, RuntimeError, ValueError) as exc:
         if notice is None:
@@ -67,11 +68,12 @@ class WorkerCapture:
     context: bool = False
     http: bool = False
     notice: Callable[[str], None] | None = None
+    http_bodies: int | None = None
 
     def __call__(self, receipts):
         return capture_recorded_turn(
             receipts, self.directory, worker=receipts.trace_scope(),
-            context=self.context, http=self.http, notice=self.notice,
+            context=self.context, http=self.http, http_bodies=self.http_bodies, notice=self.notice,
         )
 
 

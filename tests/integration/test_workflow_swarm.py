@@ -62,7 +62,7 @@ async def interrupt(self, command, kind, body, **kwargs):
         os.killpg(os.getpid(), signal.SIGKILL)
     if cut == "after_discovery" and kind == "step.approval_requested" and body.get("step") == "review":
         os.killpg(os.getpid(), signal.SIGKILL)
-    await record(self, command, kind, body, **kwargs)
+    return await record(self, command, kind, body, **kwargs)
 
 JournalWriter.record = interrupt
 add = RecordedWorkerTurn.add
@@ -152,6 +152,9 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
     trace_dir = tmp_path / "workflow captures"
     trace_dir.mkdir()
     tracing = ("--worker-trace-dir", str(trace_dir), "--trace-http", "--trace-context")
+    retain_worker_bodies = scheduled and cut == "saved_reply"
+    if retain_worker_bodies:
+        tracing += ("--trace-worker-http-bodies", "10")
 
     script = Script()
     with fixture.serve(script) as endpoint, tempfile.TemporaryDirectory(prefix="wf-review-") as ipc:
@@ -269,7 +272,13 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
                                     "approval_sequence": receipts["step.decided"],
                                     "start_sequence": receipts["step.started"]}
         assert not any(source["unavailable_links"] or source["unlinked_routes"] for source in joined["captures"])
-        assert all("http_bodies" not in read_trace_report(path) for path in paths)
+        assert all(("http_bodies" in read_trace_report(path)) == retain_worker_bodies for path in paths)
+        if retain_worker_bodies:
+            assert all(source["http_bodies"]["version"] == 1 for source in joined["captures"])
+            body_path = tmp_path / "workflow-worker-request.json"
+            body = cli("trace", "body", str(paths[0]), "1", "1", "--direction", "request", "--output", str(body_path))
+            assert body["state"] == "complete"
+            assert json.loads(body_path.read_bytes()) in [entry["body"] for entry in script.requests]
         requests = [entry for entry in joined["worker_events"] if entry["kind"] == "attempt.started"]
         assert len(requests) == 2 and all(entry["generation"] == 1 for entry in requests)
         from llmcore.routing.context_manifest import AttemptContextPolicy

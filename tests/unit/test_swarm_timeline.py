@@ -55,8 +55,8 @@ def test_capture_routes_stay_with_the_generation_and_cursor_that_admitted_them(t
     stream = worker.turn_id(0)
     worker_scope = {"batch": batch, "member": 1, "origin": 1, "iteration": 0, "generation": 2, "after": 2}
     kept_body = tmp_path / "retained-body.jsonl"
-    with pytest.raises(ValueError, match="metadata-only tracing"):
-        TraceRecorder(kept_body, turn_id=stream, worker=worker_scope, provider_attempts=True, trace_http_bodies=1)
+    with pytest.raises(ValueError, match="provider tracing"):
+        TraceRecorder(kept_body, turn_id=stream, worker=worker_scope, trace_http_bodies=1)
     assert not kept_body.exists()
     for sequence, (kind, body) in enumerate([
         ("batch.opened", {"version": 1, "items": ["private task"]}),

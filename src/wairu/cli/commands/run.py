@@ -92,6 +92,7 @@ def run_command(
     trace_workers: bool = False,
     trace_http: bool = False,
     trace_http_bodies: int | None = None,
+    trace_worker_http_bodies: int | None = None,
 ) -> None:
     """
     Start Wairu in interactive REPL mode.
@@ -162,6 +163,7 @@ def run_command(
                 **({"trace_workers": True} if trace_workers else {}),
                 **({"trace_http": True} if trace_http else {}),
                 **({"trace_http_bodies": trace_http_bodies} if trace_http_bodies is not None else {}),
+                **({"trace_worker_http_bodies": trace_worker_http_bodies} if trace_worker_http_bodies is not None else {}),
             )
         )
     except KeyboardInterrupt:
@@ -204,6 +206,7 @@ async def _run_interactive(
     trace_workers: bool = False,
     trace_http: bool = False,
     trace_http_bodies: int | None = None,
+    trace_worker_http_bodies: int | None = None,
 ) -> SessionSelection | None:
     """
     Run the interactive session.
@@ -322,6 +325,7 @@ async def _run_interactive(
         **({"trace_workers": True} if trace_workers else {}),
         **({"trace_http": True} if trace_http else {}),
         **({"trace_http_bodies": trace_http_bodies} if trace_http_bodies is not None else {}),
+        **({"trace_worker_http_bodies": trace_worker_http_bodies} if trace_worker_http_bodies is not None else {}),
     )
 
     try:

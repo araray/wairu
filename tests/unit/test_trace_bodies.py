@@ -120,3 +120,26 @@ def test_workspace_reservation_gives_back_unused_bytes_when_a_writer_closes(tmp_
         _wait_for(workspace / successor.run / "run.json")
     finally:
         successor.close()
+
+
+def test_writer_uses_the_recorded_workspace_and_its_expiry(tmp_path, monkeypatch):
+    recorded = tmp_path / "owner"
+    recorded.mkdir()
+    monkeypatch.setattr(bodies, "default_journal", lambda: SimpleNamespace(path=tmp_path / "journal" / "sessions.sqlite3"))
+    monkeypatch.chdir(tmp_path)
+    expiry = int(time.time()) + 60
+    writer = bodies.HttpBodyWriter(uuid4().hex, 1, 1, expiry, workspace=recorded)
+    source = uuid4().hex
+    try:
+        _send(writer, source, 0, b"fixture")
+        _send(writer, source, 7, None, "eof")
+    finally:
+        writer.close()
+
+    assert bodies.prune_http_bodies() == {"remaining_runs": 0, "removed_runs": 0}
+    monkeypatch.chdir(recorded)
+    path = bodies._workspace_root() / writer.run / bodies._body_name(source, 1, "response")
+    assert bodies._read_body(path, "response")[1] == b"fixture"
+    assert bodies.prune_http_bodies() == {"remaining_runs": 1, "removed_runs": 0}
+    monkeypatch.setattr(bodies, "time", SimpleNamespace(time=lambda: expiry + 1))
+    assert bodies.prune_http_bodies() == {"remaining_runs": 0, "removed_runs": 1}

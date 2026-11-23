@@ -107,6 +107,12 @@ def test_interactive_trace_options_require_a_recorded_turn_and_directory(tmp_pat
     _command(["acp", "--trace-workers"], error="--trace-workers requires --trace-dir")
     _command(["acp", "--trace-http"], error="--trace-http requires --trace-dir")
     _command(["acp", "--trace-http-bodies", "5"], error="--trace-http-bodies requires --trace-dir")
+    for command in ("run", "acp"):
+        _command([command, "--trace-worker-http-bodies", "5"], error="--trace-worker-http-bodies requires --trace-dir")
+    _command(["workflow", "run", "example", "--trace-worker-http-bodies", "5"],
+             error="--trace-worker-http-bodies requires --worker-trace-dir")
+    _command(["workflow", "schedule", "worker", "--once", "--trace-worker-http-bodies", "5"],
+             error="--trace-worker-http-bodies requires --worker-trace-dir")
     _command(["run", "--trace-dir", "."], error="--trace-dir requires")
     _command(
         ["run", "--record-turns", "--trace-dir", "missing"],

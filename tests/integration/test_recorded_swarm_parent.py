@@ -108,7 +108,8 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
     trace_workers = ()
     if cut in {"partial-authorized", "partial-saved", "partial-changed"}:
         worker_traces.mkdir()
-        trace_workers = ("--trace-dir", str(worker_traces), "--trace-workers", "--trace-http")
+        trace_workers = ("--trace-dir", str(worker_traces))
+        trace_workers += ("--trace-worker-http-bodies", "10") if cut == "partial-saved" else ("--trace-workers", "--trace-http")
     question = "Which recovered check should govern release?"
     compact = cut.startswith("fork-compact")
     published_cut = cut == "fork-compact-published"
@@ -453,6 +454,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
             )
             assert joined["captures"][0]["closed"] is False
             assert all(not source["unavailable_links"] for source in joined["captures"])
+            assert all(("http_bodies" in source) == (cut == "partial-saved") for source in joined["captures"])
             by_capture = {source["number"]: source for source in joined["captures"]}
             routes = []
             for row in joined["worker_events"]:
@@ -470,6 +472,37 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                 assert "routes" not in observed
                 original = next(row for row in joined["worker_events"] if row["sequence"] == adopted["original_attempt_sequence"])
                 assert original["generation"] == 1 and original["observed_in"][0]["routes"]
+                if cut == "partial-saved":
+                    source = by_capture[original["observed_in"][0]["capture"]]
+                    original_path = paths[source["number"] - 1]
+                    [route] = original["observed_in"][0]["routes"]
+                    selector = str(route["number"])
+                    saved_body = tmp_path / "worker-request.json"
+                    observed_body = cli("trace", "body", str(original_path), selector, "1", "--direction", "request",
+                                        "--output", str(saved_body))
+                    assert observed_body["state"] == "complete"
+                    request = json.loads(saved_body.read_bytes())
+                    assert request in [entry["body"] for entry in script.requests[:requests_at_death]]
+                    assert ITEMS[PENDING[-1]] in json.dumps(request)
+                    reply = cli("trace", "body", str(original_path), selector, "1", "--direction", "response")
+                    assert reply["state"] == "complete"
+                    copy = tmp_path / "worker-copy.jsonl"
+                    copy.write_bytes(original_path.read_bytes())
+                    copy.chmod(0o600)
+                    assert cli("trace", "body", str(copy), selector, "1", "--direction", "request")["state"] == "different_trace"
+                    for path in worker_traces.glob(f"{turn}-*.jsonl"):
+                        assert "http_bodies" not in cli("trace", "show", str(path))
+                    report_file = tmp_path / "shareable-worker.json"
+                    cli("trace", "export", str(original_path), "--output", str(report_file))
+                    public = report_file.read_text()
+                    assert "http_bodies" not in public and ITEMS[PENDING[-1]] not in public
+                    with tty("worker-body-viewer", "--session", "owner") as peer:
+                        peer.terminal(b"Enter sends")
+                        peer.send(f'/trace body "{original_path}" {selector} 1 request\r'.encode())
+                        peer.terminal(b"HTTP request body")
+                        peer.terminal(b"complete")
+                        peer.send(b"/quit\r")
+                        assert peer.process.wait(timeout=timeout) == 0
         resumed_requests = 1 if saved_replies else 4 if cut == "partial-changed" else 3
         expected = requests_at_death + resumed_requests if partial else 8 + fork_warmup + len(summary_sources)
         assert len(script.requests) == expected and not script.failures

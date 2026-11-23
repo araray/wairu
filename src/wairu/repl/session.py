@@ -194,6 +194,7 @@ class REPLSession:
         trace_workers: bool = False,
         trace_http: bool = False,
         trace_http_bodies: int | None = None,
+        trace_worker_http_bodies: int | None = None,
     ):
         self.config_path = config_path
         self.provider = provider
@@ -226,9 +227,10 @@ class REPLSession:
         self._recorded_pool = resume_turn.pool if resume_turn is not None else None
         self._trace_dir = trace_dir
         self._trace_context = trace_context
-        self._trace_workers = trace_workers
+        self._trace_workers = trace_workers or trace_worker_http_bodies is not None
         self._trace_http = trace_http
         self._trace_http_bodies = trace_http_bodies
+        self._trace_worker_http_bodies = trace_worker_http_bodies
         self.enable_tui = enable_tui
 
         # Components initialized in initialize()
@@ -1600,6 +1602,7 @@ class REPLSession:
             if self._trace_workers and self._trace_dir is not None:
                 worker_capture = WorkerCapture(
                     self._trace_dir, context=self._trace_context, http=self._trace_http, notice=self._notice_trace,
+                    http_bodies=self._trace_worker_http_bodies,
                 )
             self._swarm = LocalSwarm(
                 self._tool_dispatcher, plugin, journal=SessionJournal(self._data_dir / "journal"),

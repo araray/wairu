@@ -561,9 +561,11 @@ def trace(
         raise typer.BadParameter(str(exc)) from exc
 
 
-def _interactive_trace_options(trace_dir, trace_context, trace_workers, trace_http, trace_http_bodies):
+def _interactive_trace_options(
+    trace_dir, trace_context, trace_workers, trace_http, trace_http_bodies, trace_worker_http_bodies=None,
+):
     options = {"trace_context": trace_context, "trace_workers": trace_workers, "trace_http": trace_http,
-               "trace_http_bodies": trace_http_bodies}
+               "trace_http_bodies": trace_http_bodies, "trace_worker_http_bodies": trace_worker_http_bodies}
     if trace_dir is None:
         for name, value in options.items():
             if value:
@@ -590,12 +592,18 @@ def acp_command(
         None, "--trace-http-bodies", min=1, max=1440, metavar="MINUTES",
         help="Retain private HTTP bodies from supported providers for this many minutes per recorded turn.",
     ),
+    trace_worker_http_bodies: int | None = typer.Option(
+        None, "--trace-worker-http-bodies", min=1, max=1440, metavar="MINUTES",
+        help="Capture recorded swarm workers and retain their private HTTP bodies for this many minutes.",
+    ),
 ):
     """Serve recorded Lite sessions over ACP v1 on stdio."""
     import asyncio
     import os
 
-    trace_options = _interactive_trace_options(trace_dir, trace_context, trace_workers, trace_http, trace_http_bodies)
+    trace_options = _interactive_trace_options(
+        trace_dir, trace_context, trace_workers, trace_http, trace_http_bodies, trace_worker_http_bodies,
+    )
     try:
         from wairu.host.acp import serve_acp
     except ModuleNotFoundError as exc:
@@ -670,6 +678,10 @@ def run(
         None, "--trace-http-bodies", min=1, max=1440, metavar="MINUTES",
         help="Retain private HTTP bodies from supported providers for this many minutes per recorded turn.",
     ),
+    trace_worker_http_bodies: int | None = typer.Option(
+        None, "--trace-worker-http-bodies", min=1, max=1440, metavar="MINUTES",
+        help="Capture recorded swarm workers and retain their private HTTP bodies for this many minutes.",
+    ),
 ) -> None:
     """
     Start Wairu in interactive REPL mode.
@@ -691,7 +703,9 @@ def run(
         raise typer.BadParameter("--budget requires --record-turns for a new interactive run.")
     if pool is not None and (not pool.strip() or budget is None or provider is not None or model is not None):
         raise typer.BadParameter("--pool requires --budget and selects the route for recorded lite turns.")
-    trace_options = _interactive_trace_options(trace_dir, trace_context, trace_workers, trace_http, trace_http_bodies)
+    trace_options = _interactive_trace_options(
+        trace_dir, trace_context, trace_workers, trace_http, trace_http_bodies, trace_worker_http_bodies,
+    )
     if trace_dir is not None and not (record_turns or resume_turn):
         raise typer.BadParameter("--trace-dir requires --record-turns or --resume-turn")
     config_path = ctx.obj.get("config_path") if ctx.obj else None
@@ -1242,6 +1256,10 @@ def daemon(
     ),
     trace_http: bool = typer.Option(False, "--trace-http", help="Include native HTTP metadata in selected workflow traces."),
     trace_context: bool = typer.Option(False, "--trace-context", help="Include private prepared inputs in selected workflow traces."),
+    trace_worker_http_bodies: int | None = typer.Option(
+        None, "--trace-worker-http-bodies", min=1, max=1440, metavar="MINUTES",
+        help="Retain private HTTP bodies for recorded workflow workers in --worker-trace-dir.",
+    ),
     provider: Optional[str] = typer.Option(
         None,
         "--provider",
@@ -1332,6 +1350,7 @@ def daemon(
         **({"worker_trace_dir": worker_trace_dir, "trace_http": trace_http} if worker_trace_dir or trace_http else {}),
         **({"trace_context": True} if trace_context else {}),
         **({"council_trace_dir": council_trace_dir} if council_trace_dir else {}),
+        **({"trace_worker_http_bodies": trace_worker_http_bodies} if trace_worker_http_bodies is not None else {}),
     )
 
 

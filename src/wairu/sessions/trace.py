@@ -150,6 +150,7 @@ class TraceRecorder:
         trace_context: bool = False,
         trace_http: bool = False,
         trace_http_bodies: int | None = None,
+        body_workspace: Path | str | None = None,
     ):
         turn = uuid.UUID(turn_id).hex if turn_id is not None else None
         if turn and council_id is not None:
@@ -157,8 +158,8 @@ class TraceRecorder:
         self.council_id = uuid.UUID(council_id).hex if council_id is not None else None
         self._turn = turn
         if worker is not None:
-            if not turn or not provider_attempts or trace_http_bodies is not None:
-                raise ValueError("Worker captures require a recorded worker turn and metadata-only tracing")
+            if not turn or not provider_attempts:
+                raise ValueError("Worker captures require a recorded worker turn and provider tracing")
             worker = _worker_scope(worker)
         self._worker_bound = worker is not None
         unix_time_ns = time.time_ns()
@@ -216,7 +217,9 @@ class TraceRecorder:
         if retention:
             try:
                 info = os.fstat(self._file.fileno())
-                self._http_bodies = HttpBodyWriter(self._run, info.st_dev, info.st_ino, retention["expires_at"])
+                self._http_bodies = HttpBodyWriter(
+                    self._run, info.st_dev, info.st_ino, retention["expires_at"], workspace=body_workspace,
+                )
             except (OSError, RuntimeError):
                 logger.debug("HTTP body writer could not be started")
 
@@ -587,7 +590,7 @@ class TraceProjection:
             ):
                 raise ValueError("Invalid council trace identity")
         if "worker" in row:
-            if not self.turn_id or self.schema not in _ATTEMPT_SCHEMAS or self.retention is not None:
+            if not self.turn_id or self.schema not in _ATTEMPT_SCHEMAS:
                 raise ValueError("Invalid worker trace boundary")
             self.worker = _worker_scope(row["worker"])
 

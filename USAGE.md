@@ -1468,9 +1468,10 @@ reads local journals and displays available batch receipts for older workers.
 
 To capture provider routes for recorded workers, add `--trace-workers` to a
 recorded or resumed lite run with an existing `--trace-dir`. Use `--trace-http`
-to include native exchange metadata. Worker captures contain no retained HTTP
-bodies. Use the same flags when reopening the parent so its resumed workers
-each start a new capture.
+to include native exchange metadata. Use `--trace-worker-http-bodies MINUTES`
+to enable worker capture and opt into retaining the supported request and
+response bodies. Use the same options when reopening the parent to capture
+new attempts by resumed workers.
 
 ```sh
 wairu run --record-turns --trace-dir ./private-traces --trace-workers --trace-http
@@ -2020,13 +2021,17 @@ and outcomes, with private measurements withheld.
 ### Retain private HTTP bodies
 
 Use `--trace-http-bodies MINUTES` with `--trace-file` on a headless lite run or
-council, or with `--trace-dir` on a recorded interactive lite run. It enables
-HTTP metadata and requests private body retention for 1 to 1,440 minutes,
-starting when the trace opens. Bodies can contain the exact prompts and tool
-data sent to the provider. Header values and URLs stay outside retention.
+council, or with `--trace-dir` for the parent of a recorded interactive lite
+run. Use `--trace-worker-http-bodies MINUTES` with `--trace-dir` on `run` or
+`acp` for recorded swarm workers. Use the worker option with
+`--worker-trace-dir` on `workflow run`, `workflow schedule worker`, or
+`daemon start --workflow-schedules` for workflow reviewers. The selected
+capture enables HTTP metadata and retains supported bodies for 1 to 1,440
+minutes from its opening. Bodies can contain exact prompts and tool data.
 
 ```sh
 wairu -p 'Review the diff' --trace-file review.jsonl --trace-http-bodies 30
+wairu run --record-turns --trace-dir ./private-traces --trace-worker-http-bodies 30
 wairu trace body review.jsonl 1 1 --direction request
 wairu trace body review.jsonl 1 1 --direction response --offset 0 --limit 8192 --output response.part
 wairu trace prune-bodies
@@ -2038,6 +2043,10 @@ trace. Without `--output`, it reports retention state and sizes. With `--output`
 it creates a new mode-0600 file for a verified range of at most 16 KiB. That
 copy has its own lifetime. `/trace body FILE ATTEMPT EXCHANGE DIRECTION`
 reports body status in either composer.
+
+For a worker, use the capture file and provider-attempt number shown in the
+swarm timeline. An adopted reply points to the original capture and its
+expiration time. A new provider request during recovery has its own capture.
 
 A `raw_stream` response range preserves bytes before content decoding. For
 example, a complete gzip response can be reconstructed from consecutive ranges

@@ -170,9 +170,9 @@ class _Prefix:
 class HttpBodyWriter:
     """Bounded memory and a separate disk worker keep provider forwarding independent."""
 
-    def __init__(self, run, device, inode, expires_at):
+    def __init__(self, run, device, inode, expires_at, *, workspace=None):
         self.run, self.device, self.inode, self.expires_at = run, device, inode, expires_at
-        self._root = Path.cwd().resolve()
+        self._root = Path(workspace if workspace is not None else Path.cwd()).resolve()
         self._state_root = default_journal().path.parent
         # Each admitted direction can enqueue at most one seal. Pending and
         # queued prefixes draw from the same finite run budget.
