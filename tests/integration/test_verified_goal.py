@@ -104,7 +104,8 @@ async def _track_goal(plan_host, assignment, *, check_model_claim=False):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="kills the goal coordinator across a native swarm settlement")
-async def test_goal_run_recovers_sealed_round_and_keeps_one_scoped_writer(plan_host, candidate):
+@pytest.mark.parametrize("cut_at", ["before_dispatch", "before_settlement"])
+async def test_goal_run_recovers_round_and_keeps_one_scoped_writer(plan_host, candidate, cut_at):
     workspace, _, model, transport, command, env = plan_host
     cli, assignment, checkout, _, _ = candidate
     session, goal = await _track_goal(plan_host, assignment)
@@ -132,12 +133,13 @@ async def test_goal_run_recovers_sealed_round_and_keeps_one_scoped_writer(plan_h
         ]
 
     model.answer = answer
-    marker = workspace.parent / "before-goal-settlement"
+    marker = workspace.parent / cut_at
     cut = """\
 import sys
 import time
 from pathlib import Path
 from wairu.cli.main import app
+from wairu.plugins.swarm import LocalSwarm
 from wairu.sessions import goal_runner
 
 marker = Path(sys.argv.pop(1))
@@ -146,7 +148,13 @@ def hold(*args):
     marker.touch()
     time.sleep(30)
 
-goal_runner.settle_round = hold
+async def hold_launch(*args, **kwargs):
+    hold()
+
+if marker.name == "before_dispatch":
+    LocalSwarm._launch = hold_launch
+else:
+    goal_runner.settle_round = hold
 app()
 """
     run = await asyncio.create_subprocess_exec(
@@ -164,7 +172,10 @@ app()
         pending = await asyncio.to_thread(cli, "goal", "status", "--session", session)
         first = pending["execution"]["round"]
         assert first["state"] == "pending" and first["ordinal"] == 1
-        assert (checkout / "answer.py").read_text() == "value = 2\n"
+        expected_value = 1 if cut_at == "before_dispatch" else 2
+        assert (checkout / "answer.py").read_text() == f"value = {expected_value}\n"
+        if cut_at == "before_dispatch":
+            assert seen == []
         assert (workspace / "answer.py").read_text() == "value = 1\n"
         assert (workspace / "outside.py").read_text() == "protected\n"
         leased = await asyncio.to_thread(cli, "goal", "run", pending["at"], "--session", session, code=2)
@@ -181,20 +192,24 @@ app()
     second = result["goal"]["execution"]["round"]
     assert second["ordinal"] == 2 and second["state"] == "settled" and second["generation"] == 1
     assert second["worker"] == f"{first['batch']}/1" and second["source"] == second["worker"]
-    assert len(seen) == before + 1 and all("Round 2 of 2" in prompt for prompt in seen[before:])
+    assert (checkout / "answer.py").read_text() == "value = 2\n"
+    assert (workspace / "answer.py").read_text() == "value = 1\n"
+    new_requests = 3 if cut_at == "before_dispatch" else 1
+    assert len(seen) == before + new_requests
+    assert "Round 2 of 2" in seen[-1]
     history = await asyncio.to_thread(cli, "goal", "history", "--session", session)
     rounds = [event["round"] for event in history["events"] if "round" in event]
     assert [(row["ordinal"], row["state"]) for row in rounds] == [
         (1, "pending"), (1, "settled"), (2, "pending"), (2, "settled"),
     ]
     assert [row["batch"] for row in rounds[:2]] == [first["batch"]] * 2
-    assert all(row.get("generation", 1) == 1 for row in rounds)
+    assert rounds[1]["generation"] == (2 if cut_at == "before_dispatch" else 1)
     timeline = await asyncio.to_thread(cli, "swarm", "timeline", second["batch"])
     assert timeline["parent"] == {
         "kind": "goal", "id": goal["id"], "round": 2, "start_sequence": second["at"],
     }
     capped = await asyncio.to_thread(cli, "goal", "run", result["goal"]["at"], "--session", session)
-    assert capped == result and len(seen) == before + 1
+    assert capped == result and len(seen) == before + new_requests
 
 
 async def test_goal_run_pause_disarms_even_if_resumed_during_work(plan_host, candidate):
@@ -240,6 +255,16 @@ async def test_goal_run_pause_disarms_even_if_resumed_during_work(plan_host, can
     assert result["outcome"] == "disarmed"
     round_ = result["goal"]["execution"]["round"]
     assert round_["ordinal"] == 1 and round_["state"] == "settled"
+    config = Path(command[-1])
+    original = await asyncio.to_thread(config.read_text)
+    try:
+        await asyncio.to_thread(
+            config.write_text, original + '\n[wairu.subagents]\nallow_tools=["read_file_lines", "edit_file"]\n',
+        )
+        changed = await asyncio.to_thread(cli, "goal", "run", result["goal"]["at"], "--session", session, code=2)
+        assert "original goal runner route" in changed
+    finally:
+        await asyncio.to_thread(config.write_text, original)
     async with connect(EditorClient(workspace)) as (connection, _):
         await _initialize(connection)
         await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])

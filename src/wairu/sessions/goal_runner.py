@@ -3,8 +3,11 @@
 import asyncio
 from pathlib import Path
 
+from wairu.personas import default_persona_name, resolve_persona
 from wairu.plugins.builtin.files import FilesPlugin
 from wairu.plugins.builtin.subagents import SubagentsPlugin
+from wairu.plugins.registry import workspace_plugin_config
+from wairu.plugins.rune_catalog import RuneCatalog
 from wairu.plugins.swarm import LocalSwarm
 from wairu.sessions.coding_archive import storage_binding
 from wairu.sessions.coding_pool import checked_destination
@@ -23,13 +26,21 @@ from wairu.sessions.worktrees import Worktrees
 
 async def _runtime(client, journal, workspace, session, assignment, route, budget, config):
     instance, model = split_route(route)
-    files = FilesPlugin(config.get("files", {}))
-    worker = SubagentsPlugin(config.get("subagents", {}))
+    section = config.get("wairu", {})
+    settings = workspace_plugin_config(section.get("plugins")).get("files", {})
+    if not settings.get("enabled", True):
+        raise ValueError("Verified goal rounds require the native files plugin")
+    files = FilesPlugin(settings)
+    worker = SubagentsPlugin(section.get("subagents", {}))
     await files.initialize()
     await worker.initialize()
     tools = [tool for tool in files.get_tools() if tool.name in WORKTREE_READS | WORKTREE_EDITS]
+    catalog = RuneCatalog(None, tool_policy=section.get("grimoire", {}).get("tool_policy"), register_runes=False)
+    catalog.register_plugin("wairu", tools)
+    persona = default_persona_name(config)
+    allowed = resolve_persona(persona, config).tool_allow if persona else None
     dispatcher = ToolDispatcher(client, session, provider=instance, model=model, tools=tools,
-                                coding_loop=True, continuation_instruction="")
+                                coding_loop=True, tool_allow=allowed, continuation_instruction="")
     worker.set_llmcore(client)
     worker.configure_parent(dispatcher=dispatcher, provider=instance, model=model)
     swarm = LocalSwarm(dispatcher, worker, journal=journal)
@@ -41,10 +52,10 @@ async def _runtime(client, journal, workspace, session, assignment, route, budge
         raise ValueError("Goal rounds require one configured provider instance and model")
     destination = checked_destination(client, resolved.target)
     _, policy = worker.review_scope()
-    _, catalog = worker.worktree_scope()
+    _, worktree_catalog = worker.worktree_scope()
     return swarm, {"route": {**resolved.record(), "destination_revision": destination}, "budget": budget,
                    "store": storage_binding(client), "policy_sha256": contract_digest(policy),
-                   "catalog_sha256": contract_digest(catalog)}
+                   "catalog_sha256": contract_digest(worktree_catalog)}
 
 
 async def _drive_round(swarm, journal, workspace, session, goal, arguments):

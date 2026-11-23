@@ -24,7 +24,7 @@ def goal_run_command(context, journal, session, revision, rounds, route, budget)
         finally:
             await client.close()
 
-    config = context.get("early_config", {}).get("wairu", {}).get("plugins", {})
+    config = context.get("early_config", {})
     try:
         response = asyncio.run(run_verified_goal(
             connect, journal, str(Path.cwd().resolve()), session, _revision(revision),
