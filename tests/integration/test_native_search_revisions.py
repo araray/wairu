@@ -84,3 +84,93 @@ def test_coding_loop_reopens_a_search_hit_at_the_same_live_revision(tmp_path, mo
     assert source.read_bytes() == latest
     git_index = subprocess.check_output(["git", "show", f":{source.name}"], cwd=root)
     assert git_index == b"on the index\n"
+
+
+def test_recorded_avui_continues_both_searches_after_reopening(tmp_path, monkeypatch):
+    for package in ("openai", "avui"):
+        pytest.importorskip(package)
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    import wairu
+
+    root = tmp_path / "checkout"
+    root.mkdir()
+    for name in ("a.txt", "c.txt"):
+        (root / name).write_text(f"marker in {name}\n")
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+            self.step = 0
+
+        @staticmethod
+        def result(messages, call, tool):
+            declaration, reply = fixture.native_feedback(messages, call)
+            assert declaration == ("call", tool) and reply[0] == "reply"
+            return json.loads(reply[1])
+
+        def answer(self, request):
+            messages = request["messages"]
+            if fixture.TITLE in json.dumps(messages) and not request.get("tools"):
+                return "Paged file searches"
+            schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in request.get("tools", [])}
+            assert "cursor" in schemas["glob"]["properties"] and "cursor" in schemas["grep"]["properties"]
+            step = self.step
+            self.step += 1
+            match step:
+                case 0:
+                    return "glob-first", "glob", {"pattern": "*.txt", "max_results": 1}
+                case 1:
+                    first = self.result(messages, "glob-first", "glob")
+                    assert first["matches"] == [str(root / "a.txt")] and first["truncated"]
+                    return "grep-first", "grep", {"pattern": "marker", "include": "*.txt", "max_results": 1}
+                case 2:
+                    first = self.result(messages, "grep-first", "grep")
+                    assert first["matches"][0]["file"] == str(root / "a.txt") and first["truncated"]
+                    return "The first search pages are ready."
+                case 3:
+                    saved = self.result(messages, "glob-first", "glob")
+                    return "glob-next", "glob", {**saved["next_search"], "max_results": 2}
+                case 4:
+                    second = self.result(messages, "glob-next", "glob")
+                    assert second["matches"] == [str(root / name) for name in ("b.txt", "c.txt")]
+                    assert "next_search" not in second
+                    saved = self.result(messages, "grep-first", "grep")
+                    return "grep-next", "grep", {**saved["next_search"], "max_results": 2}
+                case 5:
+                    second = self.result(messages, "grep-next", "grep")
+                    assert [match["file"] for match in second["matches"]] == [str(root / name) for name in ("b.txt", "c.txt")]
+                    assert "next_search" not in second
+                    return "Both searches are complete."
+            raise AssertionError("Unexpected model request")
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
+        entry = Path(sys.executable).with_name("wairu")
+        command = [str(entry), "--config", str(tmp_path / "wairu.toml"), "run", "--engine", "lite", "--record-turns",
+                   "--tui-backend", "avui", "--provider", "deepseek", "--model", fixture.MODEL, "--session", "paged-search"]
+        with Peer(command, env, root, 65, tmp_path / "first.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Find the first page from both search tools.\r")
+            peer.terminal(b"The first search pages are ready.")
+            peer.terminal(b"turn 1")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
+
+        (root / "b.txt").write_text("marker added between pages\n")
+        with Peer(command, env, root, 65, tmp_path / "reopened.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Continue both searches from their saved pages.\r")
+            peer.terminal(b"Both searches are complete.")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
+        history = subprocess.check_output(
+            [*command[:3], "session", "show", "paged-search"], cwd=root, env=env, timeout=15,
+        )
+        assert json.loads(history)["settled_turns"] == 2
+        assert script.step == 6 and not script.failures

@@ -395,8 +395,49 @@ def _catalog_before_column_reads(definitions: list[Any]) -> list[Any]:
     return catalog
 
 
-def _historical_file_catalogs(definitions: list[Any]) -> tuple[list[Any], list[Any]]:
-    return _catalog_before_character_cap(definitions), _catalog_before_column_reads(definitions)
+def _catalog_before_search_pages(definitions: list[Any]) -> list[Any]:
+    from wairu.plugins.builtin.files import PRE_PAGE_GLOB_DESCRIPTION, PRE_PAGE_GREP_DESCRIPTION, FilesPlugin
+
+    prior = {
+        "glob": (FilesPlugin.glob, PRE_PAGE_GLOB_DESCRIPTION, {"cursor", "max_results"}),
+        "grep": (FilesPlugin.grep, PRE_PAGE_GREP_DESCRIPTION, {"cursor"}),
+    }
+    catalog = []
+    for td in definitions:
+        if td.name in prior:
+            handler, description, added = prior[td.name]
+            if (
+                getattr(getattr(td, "handler", None), "__func__", None) is handler
+                and td.description == handler._tool_definition.description
+                and isinstance(td.parameters, dict)
+                and td.parameters.get("cursor") == {"type": "string", "default": ""}
+            ):
+                td = replace(td, description=description, parameters={
+                    key: value for key, value in td.parameters.items() if key not in added
+                })
+        catalog.append(td)
+    return catalog
+
+
+def _historical_file_catalogs(definitions: list[Any]) -> Iterable[list[Any]]:
+    without_pages = _catalog_before_search_pages(definitions)
+    if any(current is not prior for current, prior in zip(definitions, without_pages, strict=True)):
+        yield without_pages
+        yield _catalog_before_character_cap(without_pages)
+        yield _catalog_before_column_reads(without_pages)
+    yield _catalog_before_character_cap(definitions)
+    yield _catalog_before_column_reads(definitions)
+
+
+def _legacy_search_names(tools) -> set[str]:
+    from wairu.plugins.builtin.files import PRE_PAGE_GLOB_DESCRIPTION, PRE_PAGE_GREP_DESCRIPTION
+
+    descriptions = {"glob": PRE_PAGE_GLOB_DESCRIPTION, "grep": PRE_PAGE_GREP_DESCRIPTION}
+    return {
+        tool.name for tool in tools or ()
+        if tool.name in descriptions and descriptions[tool.name] == tool.description
+        and "cursor" not in tool.parameters.get("properties", {})
+    }
 
 
 def _historical_coding_catalogs(advertised, system_prompt, job_wait):
@@ -2001,6 +2042,7 @@ class ToolDispatcher:
         if guarded_peers and peers is None:
             raise UnsettledTurn("contract_changed", "The guarded worker's peer scope is unavailable")
         attached_steering = bool(receipts and receipts.attached_steering)
+        legacy_searches = _legacy_search_names(llmcore_tools) if receipts else set()
         repair_step = receipts.response_repair["step"] if receipts and receipts.response_repair else None
         structured_output = None
         round_limit = max(0, max_tool_rounds) + 1 + (MAX_STEERS_PER_TURN if attached_steering else 0)
@@ -2283,6 +2325,12 @@ class ToolDispatcher:
                 moderation_reason=moderation_reason, swarm_retry=swarm_retry,
                 question_prompt=question_prompt, **round_options,
             )
+            if legacy_searches:
+                # Retain the saved schema's model-facing follow-up affordances.
+                for index, result in enumerate(round_results):
+                    payload = result.get("result")
+                    if result.get("tool_name") in legacy_searches and isinstance(payload, dict) and "next_search" in payload:
+                        round_results[index] = {**result, "result": {k: v for k, v in payload.items() if k != "next_search"}}
 
             # If every call this round was denied-pending and none executed,
             # optionally break without feeding denial errors back (fly mode) to

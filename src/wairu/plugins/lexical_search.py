@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
+import hashlib
+import json
 import os
 import re
 import stat
@@ -16,6 +18,72 @@ from wairu.plugins.workspace import open_canonical_directory, open_canonical_fil
 
 _VCS = frozenset({".git", ".hg", ".svn"})
 _LINE_BREAK = re.compile(r"\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]")
+_PAGE_CURSOR = re.compile(r"v1\.([1-9][0-9]{0,15})\.([a-f0-9]{64})\.([a-f0-9]{64})")
+
+
+class SearchPageError(ValueError):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+class SearchPage:
+    """Bound one live search page and verify any previously returned prefix."""
+
+    def __init__(self, tool: str, query: dict, cursor: str, *, count_limit: int, byte_limit: int):
+        selected = json.dumps([tool, query], sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+        self._selection = hashlib.sha256(selected.encode()).hexdigest()
+        self._query = query
+        self._offset = 0
+        self._prefix = ""
+        if cursor:
+            match = _PAGE_CURSOR.fullmatch(cursor)
+            if match is None or match[2] != self._selection:
+                raise SearchPageError("invalid_search_cursor", "Use the original search arguments with this cursor.")
+            self._offset, self._prefix = int(match[1]), match[3]
+        self._seen = 0
+        self._digest = hashlib.sha256()
+        self._count_limit = count_limit
+        self._remaining = byte_limit
+        self.matches: list = []
+        self.truncated = False
+
+    def add(self, item) -> bool:
+        """Return false after seeing the first match outside this page."""
+        data = json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode()
+        if self._seen >= self._offset:
+            if len(self.matches) == self._count_limit or len(data) + 1 > self._remaining:
+                if not self.matches:
+                    raise SearchPageError("search_item_too_large", "One match exceeds the search response budget.")
+                self.truncated = True
+                return False
+            self.matches.append(item)
+            self._remaining -= len(data) + 1
+        self._digest.update(data)
+        self._digest.update(b"\n")
+        self._seen += 1
+        if self._seen == self._offset and self._digest.hexdigest() != self._prefix:
+            self._stale()
+        return True
+
+    def fields(self, max_results: int, *, sort_paths: bool = False) -> dict:
+        if self._seen < self._offset:
+            self._stale()
+        fields = {
+            "count": len(self.matches),
+            "matches": sorted(self.matches) if sort_paths else self.matches,
+            "truncated": self.truncated,
+        }
+        if self.truncated:
+            fields["next_search"] = {
+                **self._query, "max_results": max_results,
+                "cursor": f"v1.{self._seen}.{self._selection}.{self._digest.hexdigest()}",
+            }
+        return fields
+
+    @staticmethod
+    def _stale():
+        raise SearchPageError("search_changed", "Earlier matches changed. Run the search again without a cursor.")
 
 
 def _after_recursive_parts(parts: tuple[re.Pattern[str] | None, ...], states: set[int]) -> set[int]:

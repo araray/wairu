@@ -32,7 +32,6 @@ Security
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import re
 from collections import Counter
@@ -41,7 +40,7 @@ from threading import Event
 from typing import Any, ClassVar
 
 from wairu.plugins.base import WairuPlugin, tool
-from wairu.plugins.lexical_search import SearchSkip, discover_files, display_lines, snapshot_text
+from wairu.plugins.lexical_search import SearchPage, SearchPageError, SearchSkip, discover_files, display_lines, snapshot_text
 from wairu.plugins.line_reader import read_line_page
 from wairu.plugins.text_edits import (
     apply_text_edits,
@@ -61,6 +60,16 @@ _DEFAULT_MAX_GREP_FILE_BYTES: int = 5_000_000  # skip files larger than this in 
 _DEFAULT_MAX_GLOB: int = 1_000  # max paths returned by glob
 _SEARCH_REPLY_BYTES = 64 * 1024
 _GREP_PREVIEW_CHARS = 500
+PRE_PAGE_GLOB_DESCRIPTION = (
+    "Find files whose name matches a glob pattern (e.g. '**/*.py', "
+    "'src/**/*.toml'). Recursive by default. Returns matching file paths."
+)
+PRE_PAGE_GREP_DESCRIPTION = (
+    "Search file contents for a regex pattern and return matching lines "
+    "with file paths and line numbers. Use this instead of shelling out "
+    "to grep/rg. Searches text files recursively."
+)
+_SEARCH_PAGE_HELP = " Pass next_search to this tool for the next page when present."
 
 REVISION_LINE_READER_DESCRIPTION = (
     "Read a text file with optional line offset and limit. Returns lines "
@@ -178,10 +187,7 @@ class FilesPlugin(WairuPlugin):
         }
 
     @tool(
-        description=(
-            "Find files whose name matches a glob pattern (e.g. '**/*.py', "
-            "'src/**/*.toml'). Recursive by default. Returns matching file paths."
-        ),
+        description=PRE_PAGE_GLOB_DESCRIPTION + _SEARCH_PAGE_HELP,
         risk_level="low",
         idempotent=True,
         owasp=["A01:2021-Broken Access Control"],
@@ -190,23 +196,29 @@ class FilesPlugin(WairuPlugin):
         self,
         pattern: str,
         path: str = ".",
+        max_results: int = 0,
+        cursor: str = "",
     ) -> dict[str, Any]:
         """Find files matching a glob pattern.
 
         Args:
             pattern: Glob pattern (supports ``**`` for recursion).
             path: Root directory to search from.
+            max_results: Page size up to the configured ceiling (0 uses the ceiling).
+            cursor: Continuation returned by a previous page.
 
         Returns:
             Dict with ``pattern``, ``path``, ``count`` and ``matches`` (list of paths).
         """
         stop = Event()
         try:
-            return await asyncio.to_thread(self._glob, pattern, path, stop)
+            return await asyncio.to_thread(self._glob, pattern, path, max_results, cursor, stop)
+        except SearchPageError as exc:
+            return {"error": str(exc), "code": exc.code}
         finally:
             stop.set()
 
-    def _glob(self, pattern: str, path: str, stop: Event) -> dict[str, Any]:
+    def _glob(self, pattern: str, path: str, max_results: int, cursor: str, stop: Event) -> dict[str, Any]:
         try:
             resolved = self._resolve(path)
         except PermissionError as exc:
@@ -217,43 +229,31 @@ class FilesPlugin(WairuPlugin):
         if not resolved.is_dir():
             return {"error": f"Not a directory: {path}"}
 
-        matches: list[str] = []
         parsed = Path(pattern)
         if not parsed.parts or parsed.anchor or ".." in parsed.parts:
             return {"error": "Glob pattern must be relative and stay under the search directory"}
         skipped = Counter()
-        remaining = _SEARCH_REPLY_BYTES
-        truncated = False
+        cap = min(max_results, self.max_glob_results) if max_results > 0 else self.max_glob_results
+        query = {"pattern": pattern, "path": str(resolved)}
+        page = SearchPage("glob", query, cursor, count_limit=cap, byte_limit=_SEARCH_REPLY_BYTES)
         for found in discover_files(resolved, parsed, recursive=len(parsed.parts) == 1, stop=stop, skipped=skipped):
+            if not self._search_path_current(found):
+                skipped["unavailable_file"] += 1
+                continue
             try:
-                if not self._search_path_current(found):
-                    skipped["unavailable_file"] += 1
-                    continue
-                path_bytes = len(json.dumps(str(found), ensure_ascii=False).encode("utf-8")) + 1
+                if not page.add(str(found)):
+                    break
             except UnicodeEncodeError:
                 skipped["invalid_path_encoding"] += 1
-                continue
-            if len(matches) == self.max_glob_results or path_bytes > remaining:
-                truncated = True
-                break
-            remaining -= path_bytes
-            matches.append(str(found))
 
         return {
-            "pattern": pattern,
-            "path": str(resolved),
-            "count": len(matches),
-            "matches": sorted(matches),
-            "truncated": truncated,
+            **query,
+            **page.fields(max_results, sort_paths=True),
             **({"skipped": dict(skipped)} if skipped else {}),
         }
 
     @tool(
-        description=(
-            "Search file contents for a regex pattern and return matching lines "
-            "with file paths and line numbers. Use this instead of shelling out "
-            "to grep/rg. Searches text files recursively."
-        ),
+        description=PRE_PAGE_GREP_DESCRIPTION + _SEARCH_PAGE_HELP,
         risk_level="low",
         idempotent=True,
         owasp=["A01:2021-Broken Access Control"],
@@ -264,6 +264,7 @@ class FilesPlugin(WairuPlugin):
         path: str = ".",
         include: str = "*",
         max_results: int = 0,
+        cursor: str = "",
     ) -> dict[str, Any]:
         """Search file contents with a regex.
 
@@ -272,6 +273,7 @@ class FilesPlugin(WairuPlugin):
             path: File or directory to search.
             include: Glob pattern to filter files (default: all files).
             max_results: Match cap up to the configured ceiling (0 uses the ceiling).
+            cursor: Continuation returned by a previous page.
 
         Returns:
             Dict with ``pattern``, ``count`` and ``matches``. Each match is
@@ -279,11 +281,13 @@ class FilesPlugin(WairuPlugin):
         """
         stop = Event()
         try:
-            return await asyncio.to_thread(self._grep, pattern, path, include, max_results, stop)
+            return await asyncio.to_thread(self._grep, pattern, path, include, max_results, cursor, stop)
+        except SearchPageError as exc:
+            return {"error": str(exc), "code": exc.code}
         finally:
             stop.set()
 
-    def _grep(self, pattern: str, path: str, include: str, max_results: int, stop: Event) -> dict[str, Any]:
+    def _grep(self, pattern: str, path: str, include: str, max_results: int, cursor: str, stop: Event) -> dict[str, Any]:
         try:
             resolved = self._resolve(path)
         except PermissionError as exc:
@@ -309,10 +313,9 @@ class FilesPlugin(WairuPlugin):
         else:
             return {"error": f"Search path is not a regular file or directory: {path}"}
 
-        matches: list[dict[str, Any]] = []
+        query = {"pattern": pattern, "path": str(resolved), "include": include or "*"}
+        page = SearchPage("grep", query, cursor, count_limit=cap, byte_limit=_SEARCH_REPLY_BYTES)
         files_searched = 0
-        remaining = _SEARCH_REPLY_BYTES
-        truncated = False
         pinned = getattr(getattr(self, "worker_checkout", None), "read_revision", None)
         for file_path in files:
             if stop.is_set():
@@ -349,22 +352,16 @@ class FilesPlugin(WairuPlugin):
                     "next_read": {"path": str(file_path), "offset": lineno, "limit": 1, "column_offset": start,
                                   "expected_revision": revision, "max_chars": 1024},
                 }
-                row_bytes = len(json.dumps(match, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
-                if len(matches) == cap or row_bytes > remaining:
-                    truncated = True
+                if not page.add(match):
                     break
-                matches.append(match)
-                remaining -= row_bytes
-            if truncated:
+            if page.truncated:
                 break
 
         return {
             "pattern": pattern,
             "path": str(resolved),
-            "count": len(matches),
             "files_searched": files_searched,
-            "matches": matches,
-            "truncated": truncated,
+            **page.fields(max_results),
             **({"skipped": dict(skipped)} if skipped else {}),
         }
 

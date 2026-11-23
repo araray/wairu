@@ -117,6 +117,25 @@ class TestGlob:
         assert result["truncated"] is True
         assert result["matches"] == [str(tmp_path / "later.txt"), str(tmp_path / "src/a.txt")]
 
+    async def test_glob_resumes_from_another_instance_and_rejects_a_changed_prefix(self, initialized_plugin, tmp_path):
+        for name in ("b.txt", "d.txt", "e.txt"):
+            (tmp_path / name).touch()
+        first = await initialized_plugin.glob("*.txt", str(tmp_path), max_results=1)
+        assert first["matches"] == [str(tmp_path / "b.txt")]
+        cursor = first["next_search"]
+        reopened = FilesPlugin({"allowed_dirs": [str(tmp_path)]})
+        await reopened.initialize()
+        (tmp_path / "c.txt").touch()
+        second = await reopened.glob(**{**cursor, "max_results": 2})
+        assert second["matches"] == [str(tmp_path / "c.txt"), str(tmp_path / "d.txt")]
+        assert await reopened.glob(**{**cursor, "max_results": 2}) == second
+        last = await reopened.glob(**second["next_search"])
+        assert last["matches"] == [str(tmp_path / "e.txt")] and "next_search" not in last
+        (tmp_path / "a.txt").touch()
+        assert (await reopened.glob(**cursor))["code"] == "search_changed"
+        (tmp_path / "other").mkdir()
+        assert (await reopened.glob(**{**cursor, "path": str(tmp_path / "other")}))["code"] == "invalid_search_cursor"
+
 
 class TestGrep:
     async def test_grep_finds_matches(self, initialized_plugin, tmp_path):
@@ -204,6 +223,24 @@ class TestGrep:
         monkeypatch.setattr(files, "_SEARCH_REPLY_BYTES", limit)
         result = await initialized_plugin.grep("hit", str(path))
         assert result["matches"] == [first] and result["truncated"] is True
+        second = await initialized_plugin.grep(**result["next_search"])
+        assert second["matches"][0]["line"] == 2 and "next_search" not in second
+
+    async def test_grep_revalidates_filter_and_exact_revisions_at_the_cursor(self, initialized_plugin, tmp_path):
+        a, b = tmp_path / "a.txt", tmp_path / "b.txt"
+        a.write_text("hit a\n")
+        b.write_text("hit b\n")
+        first = await initialized_plugin.grep("hit", str(tmp_path), "*.txt", max_results=1)
+        cursor = first["next_search"]
+        assert (await initialized_plugin.grep(**{**cursor, "include": "*"}))["code"] == "invalid_search_cursor"
+        assert (await initialized_plugin.grep(**{**cursor, "cursor": "partial"}))["code"] == "invalid_search_cursor"
+        assert (await initialized_plugin.glob("hit", str(tmp_path), cursor=cursor["cursor"]))["code"] == "invalid_search_cursor"
+        assert (await initialized_plugin.grep(**cursor))["matches"][0]["file"] == str(b)
+        a.write_text("hit a\nother bytes changed\n")
+        assert (await initialized_plugin.grep(**cursor))["code"] == "search_changed"
+        a.unlink()
+        b.unlink()
+        assert (await initialized_plugin.grep(**cursor))["code"] == "search_changed"
 
     async def test_grep_refuses_an_ancestor_replaced_with_a_link_during_open(self, tmp_path, monkeypatch):
         import os
