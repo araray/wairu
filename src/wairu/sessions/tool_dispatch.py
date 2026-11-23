@@ -93,7 +93,7 @@ from wairu.sessions.live_response import (
     publish_live_response,
     record_live_text,
 )
-from wairu.sessions.batch_patch import BatchPatch, PATCH_FILES, bound_patch
+from wairu.sessions.batch_patch import PATCH_FILES, PATCH_OBSERVED, BatchPatch, bound_patch
 from wairu.sessions.mutation_preview import (
     MUTATING_FILE_TOOLS,
     MutationPreview,
@@ -3385,7 +3385,7 @@ class ToolDispatcher:
                     raise UnsettledTurn("outcome_unknown", "Current policy blocks patch recovery")
                 observed = await asyncio.to_thread(patch.recover, patch_proof)
                 result = {"tool_name": PATCH_FILES, "call_id": call_id, "success": True, "result": observed,
-                          "recovery": "post_image_observed"}
+                          "recovery": PATCH_OBSERVED}
             else:
                 result = await asyncio.to_thread(reconcile_edit, call, definition, proof)
             executed.append(result)
@@ -3433,7 +3433,7 @@ class ToolDispatcher:
             recorder.tool_event(
                 "effect.succeeded" if tool_effect_ok(call["name"], result) else "effect.failed", ref, **link,
             )
-        if recorder and result.get("recovery") == "post_image_observed":
+        if recorder and result.get("recovery") in ("post_image_observed", PATCH_OBSERVED):
             recorder.receipt("effect.reconciled", receipts.result_sequences[key])
         tools_executed.extend(executed)
         pending_approvals.extend(pending)

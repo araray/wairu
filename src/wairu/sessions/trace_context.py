@@ -7,7 +7,7 @@ from collections import Counter, defaultdict, deque
 
 # Catalog extensions may carry local or service-specific names.
 PUBLIC_TOOLS = frozenset({
-    "read_file", "read_file_lines", "write_file", "patch_file", "edit_file", "list_dir", "glob", "grep",
+    "read_file", "read_file_lines", "write_file", "patch_file", "patch_files", "edit_file", "list_dir", "glob", "grep",
     "run_command", "search_code", "index_code", "get_context", "task", "batch_task", "agent_swarm", "delegate_review",
     "team_task_list", "team_task_update", "team_task_board", "team_task_create", "team_task_propose", "team_task_assign",
 })

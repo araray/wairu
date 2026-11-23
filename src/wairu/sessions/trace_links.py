@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+from wairu.sessions.batch_patch import PATCH_FILES, PATCH_OBSERVED
 from wairu.sessions.coding_receipts import editor_handoff_result
 from wairu.sessions.journal import SessionJournal, default_journal
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS
@@ -97,6 +98,8 @@ def _reconciled(kind, body, sequence):
         completion = body.get("shell_completion")
         if tool in ("patch_file", "edit_file", "write_file") and result.get("recovery") == "post_image_observed":
             disposition = "Approved post-image observed"
+        elif tool == PATCH_FILES and result.get("recovery") == PATCH_OBSERVED and step is not None:
+            disposition = "Patch file states observed"
         elif tool == "run_command" and type(completion) is int and 0 < completion < sequence and step is not None:
             disposition = "Saved shell completion reused"
         else:

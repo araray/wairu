@@ -1104,13 +1104,19 @@ def test_native_patch_classifies_partial_install_after_process_death(workspace, 
     assert (workspace / "sibling.txt").read_bytes() == b"old\r\n"
     if operator_edit:
         (workspace / "sibling.txt").write_bytes(b"newer operator content\n")
-    code, payload, _ = run_host(workspace, ["--resume-turn", turn.id])
+    trace = workspace / "batch-recovery.jsonl"
+    code, payload, _ = run_host(workspace, ["--resume-turn", turn.id, "--trace-file", str(trace)])
     assert code == 0 and payload["response"] == "Reported the patch outcomes.", payload
     turn.load()
     result = turn.results[turn.call_key(0, "batch")]["result"]["result"]
     assert result["status"] == "stopped" and result["recovery"] == "observed"
     assert (workspace / "sibling.txt").read_bytes() == (b"newer operator content\n" if operator_edit else b"old\r\n")
     assert not list(workspace.glob(".wairu-patch-*"))
+    sequence = turn.result_sequences[turn.call_key(0, "batch")]
+    link = select_effect_link(inspect_trace(trace), str(sequence))
+    detail = inspect_effect_link(turn.journal, turn.workspace, turn.id, link)
+    assert detail["tool"] == "patch_files" and detail["disposition"] == "Patch file states observed"
+    assert "sibling.txt" not in trace.read_text()
 
 
 def test_pre_patch_catalog_can_recover_a_saved_single_file_edit(workspace):

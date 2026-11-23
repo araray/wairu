@@ -19,6 +19,8 @@ from wairu.plugins.patch_files import (
 )
 from wairu.sessions.mutation_preview import MutationPreview, unified_diff_text
 
+PATCH_OBSERVED = "patch_images_observed"
+
 
 class BatchPatch:
     def __init__(self, files, workspace: Path):
