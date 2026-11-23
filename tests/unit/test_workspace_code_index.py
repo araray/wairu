@@ -54,6 +54,76 @@ async def plugin_for(path, backend, monkeypatch, *, strategy="hybrid", allowed_d
 
 
 @pytest.mark.asyncio
+async def test_auto_identifier_uses_live_bytes_with_grants_and_no_backend(repositories, monkeypatch):
+    from wairu.plugins.builtin import FilesPlugin, SemantiscanPlugin
+    from wairu.plugins.registry import workspace_semantiscan_config
+
+    workspace, other = repositories
+    source = workspace / "src"
+    source.mkdir()
+    monkeypatch.chdir(source)
+    (source / ".gitignore").write_text("ignored.py\n", encoding="utf-8")
+    (source / "ignored.py").write_text("mySymbol = 1\n", encoding="utf-8")
+    (workspace / "outside.py").write_text("mySymbol = 2\n", encoding="utf-8")
+    (other / "other.py").write_text("mySymbol = 3\n", encoding="utf-8")
+    (source / "linked.py").symlink_to(other / "other.py")
+    current = source / "new.py"
+    current.write_text("old_mySymbol = $mySymbol\n# aé mySymbol\nmySymbol2 = 3\n", encoding="utf-8")
+    plugin = SemantiscanPlugin(workspace_semantiscan_config({
+        "files": {"allowed_dirs": [str(source)], "max_grep_results": 1},
+    }))
+    await plugin.initialize()
+    assert plugin.strategy == "auto"
+    hit = await plugin.search_code(" mySymbol ")
+    assert (hit["strategy_requested"], hit["strategy_selected"], hit["generation"]) == ("auto", "lexical", None)
+    assert hit["strategies_observed"] == ["lexical"]
+    assert hit["retrieval_components"] == ["live_text"]
+    result, = hit["results"]
+    assert (result["file_path"], result["start_line"], result["column"], result["end_column"]) == (
+        "src/new.py", 2, 5, 13,
+    )
+    assert result["file_revision"] == byte_revision(current.read_bytes())
+    assert result["excerpt_revision"] == byte_revision("# aé mySymbol".encode())
+    files = FilesPlugin({"allowed_dirs": [str(source)]})
+    await files.initialize()
+    assert "error" not in await files.read_file_lines(**result["next_read"])
+    current.write_text("mySymbol = 1\nmySymbol = 2\n", encoding="utf-8")
+    assert "error" in await files.read_file_lines(**result["next_read"])
+    fresh = await plugin.search_code("mySymbol", strategy="lexical")
+    assert fresh["degradation"] == ["result_limit"]
+    assert fresh["results"][0]["file_revision"] == byte_revision(current.read_bytes())
+    current.unlink()
+    no_matches = await plugin.search_code("mySymbol")
+    assert no_matches["status"] == "success" and no_matches["results"] == []
+    assert (await plugin.search_code("two words", strategy="lexical"))["status"] == "error"
+    assert (await plugin.search_code("mySymbol", collection="../other"))["status"] == "error"
+
+
+@pytest.mark.asyncio
+async def test_auto_search_preserves_index_scope_and_hybrid_ranking(repositories, backend, monkeypatch):
+    workspace, _ = repositories
+    source = workspace / "selected"
+    source.mkdir()
+    (source / "original.py").write_text("def original_handler():\n    return 3\n")
+    plugin, _ = await plugin_for(workspace, backend, monkeypatch, strategy="auto")
+    build = await plugin.build_workspace_index("selected", "review")
+    (source / "new.py").write_text("def recentHandler(): return 2\n")
+    (workspace / "in_other_directory.py").write_text("def recentHandler(): return 4\n")
+    (workspace / ".gitignore").write_text("selected/ignored.py\n")
+    (source / "ignored.py").write_text("def recentHandler(): return 5\n")
+
+    current = await plugin.search_code("recentHandler", collection="review")
+    assert current["source_root"] == "selected"
+    assert current["generation"] is None
+    assert [row["file_path"] for row in current["results"]] == ["selected/new.py"]
+    indexed = await plugin.search_code("where is the original handler", collection="review")
+    assert (indexed["strategy_requested"], indexed["strategy_selected"]) == ("auto", "hybrid")
+    assert indexed["generation"] == build["generation"]
+    assert "vector" in indexed["retrieval_components"]
+    assert indexed["results"][0]["file_path"] == "selected/original.py"
+
+
+@pytest.mark.asyncio
 async def test_checkout_isolation_dirty_rename_and_verified_prompt(
     repositories, backend, monkeypatch
 ):

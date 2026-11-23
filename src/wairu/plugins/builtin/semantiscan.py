@@ -15,7 +15,7 @@ Configuration (via ``[wairu.plugins.semantiscan]``)::
     collection = "default"           # vector collection name
     target_path = "."                # default path to index
     top_k = 10                       # default number of chunks to retrieve
-    strategy = "hybrid"              # retrieval strategy (vector, hybrid, hyde, ...)
+    strategy = "auto"                # lexical for identifiers, hybrid for other queries
     rewrite_queries = true           # enable query rewriting
     max_context_tokens = 8000        # max tokens for context assembly
 
@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from wairu.plugins.base import WairuPlugin, tool
-from wairu.plugins.code_index import WorkspaceCodeIndex
+from wairu.plugins.code_index import WorkspaceCodeIndex, is_code_identifier
 
 logger = logging.getLogger(__name__)
 
@@ -44,11 +44,6 @@ logger = logging.getLogger(__name__)
 _DEFAULT_TOP_K: int = 10
 _DEFAULT_MAX_CONTEXT_TOKENS: int = 8000
 _DEFAULT_COLLECTION: str = "default"
-# Wairu intends hybrid retrieval by default (see [wairu.semantiscan] in
-# default_config.toml); semantiscan itself defaults to "vector", so the
-# strategy is always passed explicitly rather than relying on that default.
-_DEFAULT_STRATEGY: str = "hybrid"
-
 # semantiscan's validated RetrievalConfig.strategy only accepts these
 # literals; the retrieve() kwarg additionally accepts aliases such as
 # "vector" and "multi_query".  Values written into the config dict must be
@@ -90,7 +85,7 @@ class SemantiscanPlugin(WairuPlugin):
         collection = "default"
         target_path = "."
         top_k = 10
-        strategy = "hybrid"
+        strategy = "auto"
         rewrite_queries = true
         max_context_tokens = 8000
     """
@@ -103,6 +98,8 @@ class SemantiscanPlugin(WairuPlugin):
 
     async def initialize(self) -> None:
         """Read configuration and prepare for lazy pipeline init."""
+        scope = self.config.get("_workspace_scope")
+        self._workspace_index = WorkspaceCodeIndex(*scope) if scope else None
         self.collection: str = self.config.get("collection", _DEFAULT_COLLECTION)
         self.target_path: str = self.config.get("target_path", ".")
         self.top_k: int = int(self.config.get("top_k", _DEFAULT_TOP_K))
@@ -114,8 +111,6 @@ class SemantiscanPlugin(WairuPlugin):
 
         self._api: Any = None
         self._llmcore: Any = None
-        scope = self.config.get("_workspace_scope")
-        self._workspace_index = WorkspaceCodeIndex(*scope) if scope else None
 
         self._initialized = True
         # Log the effective retrieval strategy once per session.
@@ -138,8 +133,7 @@ class SemantiscanPlugin(WairuPlugin):
 
         Precedence: explicit plugin ``strategy`` key, then any strategy in
         the raw ``semantiscan_config.retrieval`` passthrough, then wairu's
-        default (``hybrid``).  Semantiscan's own ``vector`` default is
-        deliberately never relied upon.
+        default (``auto`` for workspaces, ``hybrid`` otherwise).
         """
         configured = str(self.config.get("strategy") or "").strip()
         if not configured:
@@ -147,7 +141,13 @@ class SemantiscanPlugin(WairuPlugin):
             retrieval = passthrough.get("retrieval") or {}
             if isinstance(retrieval, dict):
                 configured = str(retrieval.get("strategy") or "").strip()
-        return configured or _DEFAULT_STRATEGY
+        return configured or ("auto" if self._workspace_index is not None else "hybrid")
+
+    def search_strategy(self, query: str, strategy: str) -> str:
+        requested = strategy or self.strategy
+        if requested == "auto":
+            return "lexical" if self._workspace_index is not None and is_code_identifier(query) else "hybrid"
+        return requested
 
     def _get_config_dict(self) -> dict[str, Any]:
         """Build a semantiscan-compatible config dict from plugin config.
@@ -165,7 +165,8 @@ class SemantiscanPlugin(WairuPlugin):
         # model only accepts its own literals, so translate — and skip
         # config injection entirely for untranslatable values (they are
         # still passed explicitly to retrieve()).
-        config_strategy = _to_config_strategy(self.strategy)
+        configured = self.strategy if self.strategy not in {"auto", "lexical"} else "hybrid"
+        config_strategy = _to_config_strategy(configured)
         if config_strategy is not None:
             retrieval = dict(base.get("retrieval") or {})
             retrieval["strategy"] = config_strategy
@@ -323,18 +324,31 @@ class SemantiscanPlugin(WairuPlugin):
             ``score``, ``start_line``, ``end_line``.
         """
         target = collection or self.collection
-        strategy = strategy or self.strategy
+        requested = strategy or self.strategy
+        strategy = self.search_strategy(query, requested)
+        limit = top_k if top_k > 0 else self.top_k
         try:
             if self._workspace_index is not None:
-                return await self._workspace_index.search(
-                    None if strategy == "sparse" else self._get_api(),
-                    query, target, top_k=top_k if top_k > 0 else self.top_k,
-                    strategy=strategy, retrieval_config=self._get_config_dict().get("retrieval"),
-                )
+                if strategy == "lexical":
+                    report = await self._workspace_index.search_live(
+                        query, target, top_k=limit, target_path=self.target_path,
+                        files_config=self.config.get("_files_search", {}),
+                    )
+                else:
+                    report = await self._workspace_index.search(
+                        None if strategy == "sparse" else self._get_api(),
+                        query, target, top_k=limit, strategy=strategy,
+                        retrieval_config=self._get_config_dict().get("retrieval"),
+                    )
+                if requested == "auto":
+                    report.update(strategy_requested=requested, strategy_selected=strategy)
+                return report
+            if strategy == "lexical":
+                return {"status": "error", "error": "Lexical code search requires a workspace", "query": query}
             batch = await self._get_api().retrieve(
                 query,
                 collection=target,
-                top_k=top_k if top_k > 0 else self.top_k,
+                top_k=limit,
                 strategy=strategy,
                 retrieval_config=self._get_config_dict().get("retrieval"),
             )

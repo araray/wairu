@@ -10,6 +10,7 @@ import os
 import re
 import sqlite3
 import stat
+from collections import Counter
 from collections.abc import Callable
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import asdict, dataclass
@@ -44,6 +45,56 @@ _STAGING_SCHEMA = """CREATE TABLE IF NOT EXISTS code_index_staging (
 _PRUNED_SCHEMA = """CREATE TABLE IF NOT EXISTS code_index_pruned (
     stream TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (stream, seq)
 ) WITHOUT ROWID"""
+
+
+def is_code_identifier(query: str) -> bool:
+    name = query.strip()
+    return len(name) <= 256 and name.replace("$", "_").isidentifier()
+
+
+def _search_report(query: str, collection: str, strategy: str) -> dict[str, Any]:
+    return {
+        "status": "success",
+        "query": query,
+        "collection": collection,
+        "generation": None,
+        "count": 0,
+        "results": [],
+        "withheld": [],
+        "strategy_requested": strategy,
+        "strategies_observed": [],
+        "retrieval_components": [],
+        "degradation": [],
+    }
+
+
+def _lexical_evidence(root: Path, match: dict) -> dict:
+    path = Path(match["file"]).relative_to(root).as_posix()
+    line = match["line"]
+    revision = match["revision"]
+    excerpt = match["content"]
+    return {
+        "status": "current",
+        "file_path": path,
+        "start_line": line,
+        "end_line": line,
+        "column": match["column"],
+        "end_column": match["end_column"],
+        "content_offset": match["content_offset"],
+        "content": excerpt,
+        "file_revision": revision,
+        "excerpt_revision": byte_revision(excerpt.encode()),
+        "score": 1.0,
+        "strategy": "lexical",
+        "source_kind": "working_tree",
+        "next_read": match["next_read"],
+        "citation": {
+            "source": path,
+            "start_line": line,
+            "end_line": line,
+            "provenance": {"file_revision": revision},
+        },
+    }
 
 
 @dataclass(frozen=True)
@@ -508,6 +559,90 @@ class WorkspaceCodeIndex:
                     with journal.transaction(write=True) as db:
                         _retire_stage(db, stream, generation)
 
+    def _live_source_root(self, collection: str, target_path: str) -> Path:
+        stream = self.collection_stream(collection)
+        _, active = self._active(default_journal(), stream)
+        if active:
+            source = self.root / active.source_root
+        elif target_path == ".":
+            source = self.root
+        else:
+            source = (self.cwd / Path(target_path).expanduser()).resolve(strict=True)
+        if not source.is_relative_to(self.root) or not source.is_dir() or source.resolve() != source:
+            raise ValueError("Choose a current directory inside this checkout")
+        return source
+
+    async def search_live(
+        self, query: str, collection: str, *, top_k: int, target_path: str, files_config: dict,
+    ) -> dict:
+        from wairu.plugins.builtin.files import FilesPlugin
+
+        report = _search_report(query, collection, "lexical")
+        if not is_code_identifier(query):
+            return {**report, "status": "error", "error": "Lexical code search takes one identifier"}
+        source = await asyncio.to_thread(self._live_source_root, collection, target_path)
+        grants: list[Path] = []
+        for root in sorted(self.allowed_dirs or (self.root,)):
+            if self.root.is_relative_to(root):
+                grants = [self.root]
+                break
+            if root.is_relative_to(self.root) and not any(root.is_relative_to(parent) for parent in grants):
+                grants.append(root)
+        if any(source.is_relative_to(root) for root in grants):
+            roots = [source]
+        else:
+            roots = [root for root in grants if root.is_relative_to(source)]
+        if not roots:
+            return {**report, "status": "error", "error": "The search directory is outside the permitted directories"}
+        files = FilesPlugin({**files_config, "allowed_dirs": [str(root) for root in grants]})
+        await files.initialize()
+        identifier = re.escape(query.strip())
+        pattern = rf"(?<![\p{{XID_Continue}}$]){identifier}(?![\p{{XID_Continue}}$])"
+        limit = max(1, min(top_k, _MAX_HITS))
+        results: list[dict] = []
+        skipped: Counter[str] = Counter()
+        degraded = report["degradation"]
+        budget = _MAX_EXCERPT_BYTES
+        try:
+            async with asyncio.timeout(files.search_timeout):
+                for root in roots:
+                    if "output_budget" in degraded:
+                        break
+                    if len(results) == limit:
+                        if "result_limit" not in degraded:
+                            degraded.append("result_limit")
+                        break
+                    page = await files.grep(pattern, str(root), max_results=limit - len(results), include_ignored=False)
+                    if "error" in page:
+                        return {
+                            **report, "status": "error", "error": page["error"],
+                            "degradation": [page.get("code", "lexical_unavailable")],
+                        }
+                    if page["path"] != str(root):
+                        return {**report, "status": "error", "degradation": ["search_root_changed"]}
+                    skipped.update(page.get("skipped", {}))
+                    if page["truncated"] and "result_limit" not in degraded:
+                        degraded.append("result_limit")
+                    for match in page["matches"]:
+                        evidence = _lexical_evidence(self.root, match)
+                        cost = len(json.dumps(evidence, ensure_ascii=False).encode("utf-8"))
+                        if cost > budget:
+                            degraded.append("output_budget")
+                            break
+                        results.append(evidence)
+                        budget -= cost
+        except TimeoutError:
+            return {**report, "status": "error", "degradation": ["search_timeout"]}
+        return {
+            **report,
+            "source_root": source.relative_to(self.root).as_posix(),
+            "count": len(results),
+            "results": results,
+            "strategies_observed": ["lexical"] if results else [],
+            "retrieval_components": ["live_text"],
+            **({"skipped": dict(skipped)} if skipped else {}),
+        }
+
     async def search(
         self,
         api: Any,
@@ -519,19 +654,7 @@ class WorkspaceCodeIndex:
         retrieval_config: dict | None,
     ) -> dict:
         journal = default_journal()
-        report: dict[str, Any] = {
-            "status": "success",
-            "query": query,
-            "collection": collection,
-            "generation": None,
-            "count": 0,
-            "results": [],
-            "withheld": [],
-            "strategy_requested": strategy,
-            "strategies_observed": [],
-            "retrieval_components": [],
-            "degradation": [],
-        }
+        report = _search_report(query, collection, strategy)
         try:
             async with self._pin_active(journal, collection) as active:
                 if active is None:

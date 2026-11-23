@@ -61,11 +61,12 @@ def search(
     query: str,
     collection: str = typer.Option("", "--collection"),
     strategy: str = typer.Option(
-        "", "--strategy", help="Use sparse for keyword-only search without embeddings."
+        "", "--strategy", help="Auto uses live text for identifiers and hybrid ranking otherwise. "
+        "Use lexical for one identifier or sparse for indexed keyword search."
     ),
     top_k: int = typer.Option(0, "--top", min=0, max=50),
 ):
-    """Search the published generation and verify each hit against the checkout."""
+    """Find live identifiers or search verified chunks from the published index."""
     from wairu.sessions.code_index_job import run_index_search
 
     _report(

@@ -278,8 +278,8 @@ async def run_index_search(
     path, effective, settings = await asyncio.to_thread(_profile, config)
     plugin = SemantiscanPlugin(settings)
     await plugin.initialize()
-    strategy = strategy or plugin.strategy
-    client = None if strategy == "sparse" else await _client(path, effective.values)
+    selected = plugin.search_strategy(query, strategy)
+    client = None if selected in {"lexical", "sparse"} else await _client(path, effective.values)
     try:
         if client is not None:
             plugin.set_llmcore(client)

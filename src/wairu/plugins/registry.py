@@ -361,9 +361,11 @@ def workspace_semantiscan_config(plugins: dict[str, dict[str, Any]]) -> dict[str
 
     cwd = Path.cwd().resolve()
     root, _ = instruction_scope(cwd)
+    files = plugins.get("files", {})
     return {
         **plugins.get("semantiscan", {}),
-        "_workspace_scope": (root, cwd, plugins.get("files", {}).get("allowed_dirs") or ()),
+        "_workspace_scope": (root, cwd, files.get("allowed_dirs") or ()),
+        "_files_search": {key: files[key] for key in ("max_grep_results", "search_timeout_seconds") if key in files},
     }
 
 

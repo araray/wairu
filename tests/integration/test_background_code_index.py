@@ -13,6 +13,30 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 
+def test_cli_finds_new_identifier_with_no_configured_backend(tmp_path):
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    subprocess.run(["git", "init", "--quiet", str(workspace)], check=True)
+    (workspace / "untracked.py").write_text("def justAdded(): return True\n")
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("WAIRU_", "LLMCORE_", "SEMANTISCAN_", "XDG_"))
+    }
+    env["HOME"] = str(home)
+    result = subprocess.run(
+        [sys.executable, "-P", "-m", "wairu.cli.main", "index", "search", "justAdded"],
+        cwd=workspace, env=env, capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    report = json.loads(result.stdout)
+    assert (report["strategy_selected"], report["generation"]) == ("lexical", None)
+    assert [(row["file_path"], row["start_line"]) for row in report["results"]] == [("untracked.py", 1)]
+    assert not (home / ".local/share/wairu/journal").exists()
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX local jobs")
 def test_background_index_can_be_observed_stopped_and_rebuilt(tmp_path):
     pytest.importorskip("chromadb")
