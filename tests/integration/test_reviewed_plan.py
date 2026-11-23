@@ -1,5 +1,6 @@
 """Exercise native plan review, the read-only boundary, and resumed editor decisions."""
 
+import asyncio
 import json
 import os
 import sys
@@ -168,6 +169,32 @@ async def test_reviewed_plan_survives_editor_restart_and_fences_native_effects(p
         assert result.stop_reason == "end_turn"
     assert [request.title for request in implementer.permissions] == ["patch_file"]
     assert target.read_text() == "value = 2\n" and len(primary) == 8
+
+
+async def test_planning_checks_native_feedback_before_recording_a_turn(plan_host):
+    workspace, connect, model, _, command, _ = plan_host
+    config = Path(command[2])
+    source = await asyncio.to_thread(config.read_text)
+    await asyncio.to_thread(config.write_text, source.replace('tool_loop="coding"', 'tool_loop="coding"\ntool_role="off"'))
+    client = EditorClient(workspace)
+    async with connect(client) as (connection, _):
+        session_id = await _new(connection, workspace)
+        await _prompt(connection, session_id, "/plan on")
+        with pytest.raises(acp.RequestError) as failure:
+            await _prompt(connection, session_id, "Plan without native tool feedback.")
+        assert "planning_unavailable" in failure.value.data["message"]
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    assert not journal.streams(str(workspace), "coding") and not model.requests
+    assert read_plan(journal, str(workspace), session_id)["state"] == "drafting"
+
+    await asyncio.to_thread(config.write_text, source)
+    model.answer = lambda _body: "Planning is available."
+    async with connect(EditorClient(workspace)) as (connection, _):
+        await _initialize(connection)
+        await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        retried = await _prompt(connection, session_id, "Try the planning route again.")
+        assert retried.field_meta["wairu.dev/plan"]["state"] == "drafting"
+        assert retried.field_meta["wairu.dev/turnId"]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX terminal")

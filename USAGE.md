@@ -139,7 +139,8 @@ the original command with its cursor.
 
 #### Review a plan before allowing edits
 
-Use a recorded Lite session with the native tool loop configured.
+Use a recorded Lite session with native tool feedback. The default
+`[wairu.protocol]` setting `tool_role = "auto"` enables it on compatible routes.
 
 ```sh
 wairu run --engine lite --record-turns --tui-backend avui --session project-plan

@@ -745,7 +745,9 @@ class REPLSession:
 
     def _recorded_error(self, error: UnsettledTurn) -> None:
         message = f"{error.state}: {error}"
-        if self._ui is not None and error.state in {"provider_outcome_unknown", "budget_denied", "budget_unconfirmed"}:
+        if self._ui is not None and error.state in {
+            "provider_outcome_unknown", "budget_denied", "budget_unconfirmed", "planning_unavailable",
+        }:
             self._ui.error(message)
         else:
             self._recorded_notice(message)
@@ -780,6 +782,10 @@ class REPLSession:
             planning = plan_pin(plan)
             accepted = plan.get("execution")
             if planning:
+                if not self._tool_dispatcher.supports_planning():
+                    raise UnsettledTurn(
+                        "planning_unavailable", "Planning requires native tool feedback from the configured llmcore route",
+                    )
                 prompt = f"{planning_instruction(plan)}\n\nUser request:\n{prompt}"
             elif accepted:
                 prompt = f"Accepted plan revision {accepted['revision']}\n\n{plan['markdown']}\n\nUser request:\n{prompt}"

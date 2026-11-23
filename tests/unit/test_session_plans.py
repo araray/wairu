@@ -36,6 +36,18 @@ async def test_plan_admission_fences_old_openings_effects_and_concurrent_review(
         await turn.add("effect.started", "0/write", step=0, call_id="write", proof=None)
 
     call = {"id": "plan", "name": "submit_plan", "arguments": {"markdown": "# Exact plan\nInspect the result."}}
+    with journal.transaction(write=True) as db:
+        db.execute("""
+            CREATE TRIGGER fail_test_plan_feedback BEFORE INSERT ON events
+            WHEN NEW.kind='tool.result'
+            BEGIN SELECT RAISE(ABORT,'Test cut before plan feedback'); END
+        """)
+    with pytest.raises(sqlite3.IntegrityError, match="Test cut before plan feedback"):
+        await record_plan_proposal(turn, 0, call)
+    assert read_plan(journal, workspace, session) == state
+    with journal.transaction(write=True) as db:
+        db.execute("DROP TRIGGER fail_test_plan_feedback")
+
     result = await record_plan_proposal(turn, 0, call)
     address = result["result"]
     assert read_plan(journal, workspace, session)["state"] == "review"

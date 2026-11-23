@@ -1572,7 +1572,7 @@ class ToolDispatcher:
         if planning:
             from wairu.sessions.session_plans import SUBMIT_PLAN, trusted_plan_read
 
-            if not self.coding_loop or not self._retains_tool_requests() or not self._supports_required_feedback():
+            if not self.supports_planning():
                 raise UnsettledTurn("contract_changed", "Planning requires recorded native tool feedback")
         tool_entries = await asyncio.to_thread(
             self._aggregate_tools, **({"guarded_peers": True} if guarded_peers else {}),
@@ -2385,6 +2385,9 @@ class ToolDispatcher:
             self._context_window is None and self._retains_tool_requests() and self._supports_required_feedback()
             and not (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
         )
+
+    def supports_planning(self) -> bool:
+        return self.coding_loop and self._retains_tool_requests() and self._supports_required_feedback()
 
     async def _require_coding_settlement(self, spend, receipts):
         try:
