@@ -86,12 +86,20 @@ async def test_recorded_acp_recall_reopens_after_forget_without_retrieval(plan_h
                     terminal.send(b"/memory explain memory_item\r")
                     terminal.terminal(b"Memory recall preview")
                     terminal.terminal(b"Previewed")
+                    terminal.send(f"/memory forget {saved['id']}\r".encode())
+                    terminal.terminal(b"Memory excluded from future recall")
+                    terminal.terminal(b"MetaStore audit records")
                     terminal.send(b"/quit\r")
                     assert terminal.process.wait(timeout=12) == 0
 
             await asyncio.to_thread(explain_in_avui)
             assert await store.get_events(event_type="memory_searched") == events
-        assert await memory.forget(saved["id"])
+            [forget_event] = await store.get_events(event_type="memory_forgotten")
+            assert forget_event["payload"]["recall"] == "excluded"
+            assert forget_event["payload"]["records"][0]["entity_id"] == saved["id"]
+        else:
+            assert (await memory.forget_with_receipt(saved["id"]))["recall"] == "excluded"
+        assert all(row["id"] != saved["id"] for row in await memory.recent())
         assert await inspect() == observed
         assert await store.get_events(event_type="memory_searched") == events
     finally:

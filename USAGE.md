@@ -3894,8 +3894,9 @@ Sub-forms:
 /resume <n|id>            Re-attach to a session by index or id
 
 /memory search <query>    Search stored memories
+/memory explain [query]   Inspect the latest automatic recall or preview a query
 /memory recent            Show the most recent memories
-/memory forget <id>       Forget a memory by id
+/memory forget <id>       Exclude a memory and show cleanup evidence
 
 /skills                   List local skills, Grimoire knowledge, and recipes
 /skills show <name>       Show skill instructions, a document, or a rune contract
@@ -3905,6 +3906,11 @@ Sub-forms:
 
 > MCP servers are managed with the `wairu mcp` **CLI** command, not a slash
 > command; their tools appear automatically in the REPL as `<server>__<tool>`.
+
+`/memory forget <id>` excludes the memory and its linked derivatives in the
+active memory namespace. The receipt summarizes recall exclusion in MetaStore
+and exact-ID cleanup in the configured vector index. Repeat the command to
+retry incomplete cleanup. MetaStore audit records and session history are kept.
 
 ## Headless / Scripting Mode
 

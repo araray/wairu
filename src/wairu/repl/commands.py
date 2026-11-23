@@ -1509,7 +1509,7 @@ class REPLCommandHandler:
             "/memory search <query>  Search stored memories\n"
             "/memory explain [query]  Inspect the latest recall or preview a query\n"
             "/memory recent          Show the most recent memories\n"
-            "/memory forget <id>     Forget a memory by id"
+            "/memory forget <id>     Exclude a memory and show cleanup evidence"
         ),
     )
     async def _cmd_memory(self, args: str) -> bool:
@@ -1567,10 +1567,8 @@ class REPLCommandHandler:
                 if not rest:
                     console.print("[dim]Usage: /memory forget <id>[/dim]")
                     return True
-                if await memory.forget(rest):
-                    console.print(Text(f"✓ Forgot memory {rest} for future recall.", style="green"))
-                else:
-                    console.print(f"[yellow]No memory found with id '{rest}'[/yellow]")
+                receipt = await memory.forget_with_receipt(rest)
+                self._render_memory_forget(rest, receipt)
         except Exception as e:
             console.print(f"[red]Memory operation failed: {e}[/red]")
         return True
@@ -1996,6 +1994,47 @@ class REPLCommandHandler:
                 scores or "Unavailable", status if item["excerpt_sha256"] else "Empty excerpt",
             )
         console.print(table)
+
+    @staticmethod
+    def _render_memory_forget(entity_id: str, receipt: dict[str, Any]) -> None:
+        status = receipt["status"]
+        if status == "not_found":
+            console.print(Text(f"No memory found with id '{entity_id}' in this namespace.", style="yellow"))
+            return
+        if status == "legacy":
+            console.print(Text(f"Memory {entity_id} marked for exclusion. Cleanup verification unavailable.", style="yellow"))
+            return
+
+        title, style = {
+            "forgotten": ("Memory excluded from future recall", "green"),
+            "partial": ("Memory excluded from future recall. Cleanup incomplete.", "yellow"),
+            "unconfirmed": ("Memory recall exclusion could not be verified.", "yellow"),
+        }[status]
+        console.print(Text(title, style=style))
+        table = Table(box=None)
+        table.add_column("Memory ID")
+        table.add_column("Relation")
+        table.add_column("MetaStore recall")
+        table.add_column("Vector index")
+        vectors = {
+            "removed": "Removal verified",
+            "absent": "Absence verified",
+            "unconfigured": "Unconfigured",
+            "pending": "Still present",
+            "unverified": "Unverified",
+            "invalid_link": "Invalid vector link",
+        }
+        for record in receipt["records"]:
+            table.add_row(
+                Text(record["entity_id"]), record["relation"].capitalize(),
+                record["metastore"].capitalize(), vectors[record["vector"]],
+            )
+        console.print(table)
+        if receipt["lineage"] == "partial":
+            console.print(Text("Derived-memory cleanup could not finish.", style="yellow"))
+        console.print(Text("MetaStore audit records and session history are retained.", style="dim"))
+        if run_id := receipt.get("run_id"):
+            console.print(Text(f"Receipt {run_id}", style="dim"))
 
     @staticmethod
     def _render_memories(memories: list[dict[str, Any]], title: str) -> None:

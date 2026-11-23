@@ -301,10 +301,8 @@ class LongTermMemory:
     async def recent(self, limit: int = 10) -> list[dict[str, Any]]:
         """Most recently created memories in this namespace (newest first).
 
-        Namespace scoping filters on the canonical natural-key prefix
-        (``memory_item://{tenant}/{workspace}/``) because semantiscan's
-        hydration does not restore tenant/workspace onto the item; stores
-        that return no natural key fall back to the item-level fields.
+        The natural-key prefix narrows the scan. Hydrated scope and the
+        service's recall policy govern what can be shown.
         """
         limit = max(1, int(limit))
         meta = getattr(self._service, "meta_store", None)
@@ -314,6 +312,7 @@ class LongTermMemory:
         entities = await meta.search_entities(
             entity_type="memory_item", text=prefix, limit=limit * 5
         )
+        is_recallable = getattr(self._service, "is_recallable", None)
         items = []
         for entity in entities or []:
             entity_id = entity.get("entity_id") if isinstance(entity, dict) else None
@@ -323,17 +322,13 @@ class LongTermMemory:
             if natural_key and not natural_key.startswith(prefix):
                 continue
             item = await self._service.get(entity_id)
-            if item is None:
+            if not self._owns(item):
                 continue
             metadata = getattr(item, "metadata", None) or {}
             if metadata.get("tombstoned"):
                 continue
-            if not natural_key:
-                # Fallback scoping for stores without natural keys (fakes).
-                if getattr(item, "tenant_id", None) != MEMORY_TENANT:
-                    continue
-                if getattr(item, "workspace_id", None) != self.namespace:
-                    continue
+            if callable(is_recallable) and not await is_recallable(item):
+                continue
             items.append(item)
         items.sort(key=lambda i: str(getattr(i, "created_at", "") or ""), reverse=True)
         return [self._item_to_dict(item) for item in items[:limit]]
@@ -344,6 +339,16 @@ class LongTermMemory:
         if not self._owns(item):
             return False
         return bool(await self._service.forget(getattr(item, "entity_id", None) or str(entity_id), hard=hard))
+
+    async def forget_with_receipt(self, entity_id: str) -> dict[str, Any]:
+        """Forget through the scoped producer when it can verify cleanup."""
+        forget = getattr(self._service, "forget_with_receipt", None)
+        if callable(forget):
+            receipt = await forget(str(entity_id), tenant_id=MEMORY_TENANT, workspace_id=self.namespace)
+            return receipt.model_dump(mode="json")
+        if await self.forget(entity_id):
+            return {"status": "legacy"}
+        return {"status": "not_found"}
 
     async def close(self) -> None:
         """Release backend resources (owning API facade or bare service)."""

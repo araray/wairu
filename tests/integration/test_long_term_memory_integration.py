@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+from types import SimpleNamespace
 
 import pytest
 
@@ -89,6 +90,43 @@ async def memory(tmp_path):
     memory = LongTermMemory(service, namespace="itest")
     yield memory
     await memory.close()
+
+
+async def test_forget_receipt_through_llmcore_chroma(tmp_path):
+    pytest.importorskip("chromadb")
+    from llmcore.storage.chromadb_vector import ChromaVectorStorage
+    from semantiscan.adapters.llmcore_adapter import LLMCoreVectorStoreAdapter
+
+    storage = ChromaVectorStorage()
+    await storage.initialize({"path": str(tmp_path / "vectors")})
+    store = SqliteMetaStore(str(tmp_path / "meta.sqlite"))
+    await store.ensure_schema()
+    service = MemoryService(
+        meta_store=store, embedder=TinyEmbedder(),
+        vector_store=LLMCoreVectorStoreAdapter(SimpleNamespace(
+            _storage_manager=SimpleNamespace(vector_storage=storage)
+        )),
+    )
+    memory = LongTermMemory(service, namespace="project")
+    sibling = LongTermMemory(service, namespace="sibling")
+    try:
+        target = await memory.store("Remember the SQLite vector preference.", importance=0.9)
+        other = await sibling.store("Independent SQLite vector preference.", importance=0.9)
+        assert [row["id"] for row in await memory.recall("SQLite vector")] == [target["id"]]
+        assert (await sibling.forget_with_receipt(target["id"])) == {
+            "status": "not_found", "recall": "unconfirmed", "lineage": "unverified", "records": [], "run_id": None,
+        }
+        receipt = await memory.forget_with_receipt(target["id"])
+        assert receipt["status"] == "forgotten" and receipt["recall"] == "excluded"
+        assert receipt["records"] == [
+            {"entity_id": target["id"], "relation": "requested", "metastore": "excluded", "vector": "removed"},
+        ]
+        assert await storage.get_documents([target["id"]], collection_name="mem_wairu_project") == []
+        assert await memory.recall("SQLite vector") == [] and await memory.recent() == []
+        assert [row["id"] for row in await sibling.recall("SQLite vector")] == [other["id"]]
+    finally:
+        await store.close()
+        await storage.close()
 
 
 # ---------------------------------------------------------------------------
