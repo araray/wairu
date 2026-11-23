@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from avui import Application
 from avui.core import Visibility
@@ -36,6 +36,13 @@ _DECISIONS = {"claimed": ("release",), "submitted": ("accept", "return")}
 _ERRORS = (OSError, ValueError, sqlite3.Error)
 
 
+@dataclass(frozen=True)
+class _Review:
+    key: str
+    revision: int | str  # Task revision or exact proposal digest.
+    actions: tuple[str, ...]
+
+
 def _text_view(identifier):
     view = TextView(WidgetConfig(identifier, focusable=True))
     view.set_wrap(TextWrap.WORD)
@@ -57,6 +64,32 @@ def _detail(task):
                       f"Worker turn {submission['turn']} · step {submission['step']} · {submission['call_id']}"))
     if decision := task.get("decision"):
         lines.extend(("", f"Operator · {decision['action']}", decision["reason"]))
+    if proposal := task.get("proposal"):
+        lines.extend(("", f"Proposed graph · {proposal['id']}", f"Coordinator turn · {proposal['turn']}"))
+    if owner := task.get("coordinator"):
+        lines.extend(("", f"Coordinator turn · {owner['turn']} · step {owner['step']} · {owner['call_id']}"))
+    if plan := task.get("criterion_plan"):
+        lines.append(f"Plan revision {plan['revision']} · acceptance #{plan['at']} · criterion {task['criterion_id']}")
+        if criterion := task.get("criterion"):
+            lines.extend((criterion["description"], "Checks · " + ", ".join(criterion["checks"])))
+    return "\n".join(lines)
+
+
+def _proposal_detail(proposal):
+    lines = [f"Proposal {proposal['id']}", f"Digest {proposal['digest']}",
+             f"Drafted on board #{proposal['board_at']} · {proposal['eligibility'].replace('_', ' ')}",
+             f"Coordinator turn {proposal['source']['turn']} · step {proposal['source']['step']}"]
+    if plan := proposal["plan"]:
+        lines.extend(("", f"Reviewed plan revision {plan['revision']} · acceptance #{plan['at']}", plan["digest"]))
+    if reason := proposal.get("reason"):
+        lines.extend(("", f"Decision · {proposal['state']}", reason))
+    for task in proposal["tasks"]:
+        lines.extend(("", f"{task['id']} · {task['subject']}", task["description"]))
+        if task["depends"]:
+            lines.append("Prerequisites · " + ", ".join(task["depends"]))
+        if criterion := task.get("criterion_id"):
+            mapping = next(row for row in plan["criteria"] if row["id"] == criterion)
+            lines.extend((f"Criterion {criterion} · {mapping['description']}", "Checks · " + ", ".join(mapping["checks"])))
     return "\n".join(lines)
 
 
@@ -69,6 +102,7 @@ class SwarmBoardView(Stack):
         self.poll = None
         self.offer = None
         self.history = None
+        self.proposal_rows = None
         self.older = []
         self.timeline = None
         self._router = None
@@ -91,8 +125,8 @@ class SwarmBoardView(Stack):
         self.history_title = Label("")
         self.entries = TraceEntryList(self._activate_history, identifier="swarm-board-history")
         self.event_detail = _text_view("swarm-board-event")
-        self.history_pane = Stack(self.history_title, self.entries, Label("Enter inspect · w worker receipt · Esc board"),
-                                  self.event_detail)
+        self.list_hint = Label("")
+        self.history_pane = Stack(self.history_title, self.entries, self.list_hint, self.event_detail)
         self.history_pane.set_tracks([Length.cells(1), Length.cells(7), Length.cells(1), Length.fill()])
 
         self.panes = Stack(self.overview, self.review, self.history_pane)
@@ -131,7 +165,8 @@ class SwarmBoardView(Stack):
         self.online = True
         self.title.set_text(f"Swarm tasks · board #{snapshot['at']}" + (" · revoked" if snapshot["revoked"] else ""))
         writable = not (self.access.read_only or snapshot["revoked"])
-        self.graph_hint.set_text("Enter inspect · l history" + (" · a review" if writable else " · read-only") + " · Esc close")
+        self.graph_hint.set_text("Enter inspect · l history · p proposals"
+                                 + (" · a review" if writable else " · read-only") + " · Esc close")
         if snapshot == self.snapshot:
             return
         board = snapshot["id"]
@@ -195,6 +230,9 @@ class SwarmBoardView(Stack):
                 else:
                     self.older.clear()
                     self._start(self._load_history(task["id"]))
+        elif key == "p" and self.pane is self.overview and not self.graph.detail_focused:
+            if not self.operation:
+                self._start(self._load_proposals())
         elif key == "w" and self.pane is self.history_pane:
             entry = self._entry(self.entries.cursor_key)
             if entry and "worker" in entry and not self.operation:
@@ -215,42 +253,57 @@ class SwarmBoardView(Stack):
         if not (actions := _DECISIONS.get(task["state"])):
             self.feedback.set_text("Select a claim or submitted report to review")
             return
-        self.offer = (task["id"], task["revision"], actions)
-        self.review_title.set_text(f"Review {task['id']} · revision {task['revision']}")
-        self.report.set_text(_detail(task))
+        self._show_review(f"Review {task['id']} · revision {task['revision']}", _detail(task),
+                          _Review(task["id"], task["revision"], actions))
+
+    def _show_review(self, title, detail, offer):
+        self.offer = offer
+        self.review_title.set_text(title)
+        self.report.set_text(detail)
         self.report.scroll_to_line(0)
-        self.review_hint.set_text(" or ".join(f"/{action} REASON" for action in actions) + " · Esc back")
+        self.review_hint.set_text(" or ".join(f"/{action} REASON" for action in offer.actions) + " · Esc back"
+                                  if offer else "Esc back")
         self.reason.set_text("")
+        self.reason.set_visibility(Visibility.VISIBLE if offer else Visibility.HIDDEN)
+        self.review.set_tracks([Length.cells(1), Length.fill(), Length.cells(2), Length.cells(3 if offer else 0)])
         self.feedback.set_text("")
-        self._show_pane(self.review, self.reason)
+        self._show_pane(self.review, self.reason if offer else self.report)
 
     def _submit_decision(self, draft, done):
         if not self.offer or self.operation:
             done(False, "No review is ready")
             return
-        key, revision, actions = self.offer
+        offer = self.offer
         words = draft.strip().split(maxsplit=1)
-        if len(words) != 2 or words[0] not in {f"/{action}" for action in actions} or len(words[1].encode()) > 1024:
+        if len(words) != 2 or words[0] not in {f"/{action}" for action in offer.actions} or len(words[1].encode()) > 1024:
             done(False, "Enter a displayed action and a reason of up to 1,024 bytes")
             return
-        if not self.online or self.access.read_only or self.snapshot["revoked"]:
+        is_proposal = isinstance(offer.revision, str)
+        writable = self.access.can_review_proposals if is_proposal else not (self.access.read_only or self.snapshot["revoked"])
+        if not self.online or not writable:
             done(False, "The task board is read-only")
             return
-        self._start(self._decide(key, revision, words[0][1:], words[1], done))
+        self._start(self._decide(offer, words[0][1:], words[1], done))
 
-    async def _decide(self, key, revision, action, reason, done):
+    async def _decide(self, offer, action, reason, done):
+        is_proposal = isinstance(offer.revision, str)
+        operation = self.access.decide_proposal if is_proposal else self.access.decide
         try:
-            task = await self.access.decide(key, revision, action, reason)
+            decision = await operation(offer.key, offer.revision, action, reason)
         except _ERRORS as exc:
             if isinstance(exc, JournalConflict) or (isinstance(exc, HostError) and exc.error["code"] == "conflict"):
-                feedback = "Task changed · review the current revision"
+                feedback = str(exc) if is_proposal else "Task changed · review the current revision"
             elif isinstance(exc, OSError):
                 feedback = "Decision reply unconfirmed · inspect board history"
             else:
                 feedback = str(exc)
             done(False, feedback)
         else:
-            feedback = f"Decision recorded · {key} · revision {task['revision']}"
+            if is_proposal:
+                feedback = (f"Proposal accepted · {len(decision['published'])} tasks published"
+                            if decision["state"] == "accepted" else "Proposal rejected")
+            else:
+                feedback = f"Decision recorded · {offer.key} · revision {decision['revision']}"
             done(True, "")
         await self.refresh()
         self.feedback.set_text(feedback)
@@ -277,7 +330,9 @@ class SwarmBoardView(Stack):
         elif shift == "newer":
             self.older.pop()
         self.history = {**page, "before": before}
+        self.proposal_rows = None
         self.history_title.set_text(f"{key} history · board through #{page['through']}")
+        self.list_hint.set_text("Enter inspect · w worker receipt · Esc board")
         rows = [{"id": "newer", "label": "Newer entries"}] if self.older else []
         for entry in page["entries"]:
             rows.append({"id": entry["sequence"],
@@ -292,12 +347,42 @@ class SwarmBoardView(Stack):
         self._show_pane(self.history_pane, self.entries)
 
     def _activate_history(self, key):
-        if key in ("older", "newer") and not self.operation:
+        if self.proposal_rows is not None:
+            if key in self.proposal_rows and not self.operation:
+                self._start(self._open_proposal(key))
+        elif key in ("older", "newer") and not self.operation:
             before = self.older[-1] if key == "newer" else self.history["older_before"]
             self._start(self._load_history(self.history["id"], before, self.history["through"], shift=key))
         elif entry := self._entry(key):
             self.event_detail.set_text(f"{entry['action']} · {entry['time']}\n\n" + _detail(entry["task"]))
             self.event_detail.scroll_to_line(0)
+
+    async def _load_proposals(self):
+        view = await self.access.proposals()
+        self.history = None
+        self.proposal_rows = {entry["id"]: entry for entry in view["proposals"]}
+        self.history_title.set_text(f"Task proposals · board #{view['board_at']}")
+        self.list_hint.set_text("Enter inspect proposal · Esc board")
+        rows = []
+        for entry in self.proposal_rows.values():
+            status = entry["eligibility"].replace("_", " ")
+            tasks = ", ".join(entry["tasks"][:3])
+            if len(entry["tasks"]) > 3:
+                tasks += f" +{len(entry['tasks']) - 3}"
+            rows.append({"id": entry["id"], "label": f"{status} · {tasks}"})
+        self.entries.model.replace_all(rows)
+        self.entries.move_cursor_edge(False)
+        self.event_detail.set_text("Select a draft to inspect its tasks, prerequisites and criteria."
+                                   if self.proposal_rows else "No coordinator task proposals yet.")
+        self._show_pane(self.history_pane, self.entries)
+
+    async def _open_proposal(self, identifier):
+        proposal = await self.access.proposal(identifier)
+        offer = None
+        if self.access.can_review_proposals and proposal["state"] == "proposed":
+            actions = ("accept", "reject") if proposal["eligibility"] == "ready" else ("reject",)
+            offer = _Review(identifier, proposal["digest"], actions)
+        self._show_review(f"Review task proposal · board #{proposal['board_at']}", _proposal_detail(proposal), offer)
 
     async def _open_timeline(self, entry):
         result = await self.access.timeline(self.history["id"], entry["sequence"])

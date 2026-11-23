@@ -21,7 +21,9 @@ from wairu.sessions.swarm_tasks import (
     task_fields,
 )
 
-PROTOCOL = 1
+PROTOCOL = 2
+SUPPORTED_PROTOCOLS = (1, PROTOCOL)
+_PROPOSAL_VERSION = 1
 _CATEGORY = "swarm-task-proposals"
 _ID = re.compile(r"[a-f0-9]{32}")
 _FIELDS = ("board", "board_at", "tasks", "plan", "version")
@@ -53,7 +55,16 @@ PROPOSE_TASKS = ToolDefinition(
         }},
     }}, _requires_recorded_lead, exclusive=True,
 )
-LEAD_TOOLS = (LEAD_BOARD, PROPOSE_TASKS)
+CREATE_TASKS = ToolDefinition(
+    "team_task_create", "Create new tasks on the shared board. Use expected_at from team_task_board. "
+    "Dependencies may name existing work or another new task. For any criterion_id, include the accepted "
+    "plan_at and plan_digest. Use team_task_propose if the operator requests review before publishing. Call alone.",
+    PROPOSE_TASKS.parameters, _requires_recorded_lead, exclusive=True,
+)
+
+
+def lead_tools(version):
+    return (LEAD_BOARD, PROPOSE_TASKS, CREATE_TASKS) if version == PROTOCOL else (LEAD_BOARD, PROPOSE_TASKS)
 
 
 def _draft(arguments):
@@ -110,7 +121,7 @@ def _prepare(db, workspace, parent, board, arguments):
     if at != head["at"]:
         raise JournalConflict("The board changed. Read its current revision and draft again.")
     _graph(db, board, tasks)
-    return {"board": board, "board_at": at, "tasks": tasks, "version": PROTOCOL,
+    return {"board": board, "board_at": at, "tasks": tasks, "version": _PROPOSAL_VERSION,
             "plan": _pin_plan(db, workspace, parent, arguments, tasks)}
 
 
@@ -131,28 +142,34 @@ async def record_lead_call(receipts, step, call, definition):
 
     journal, workspace, parent = receipts.journal, receipts.workspace, receipts.parent
     scope = receipts.opened.get("swarm_scope", {})
-    if not receipts.interactive or scope.get("task_proposals") != PROTOCOL or call["name"] != definition.name:
+    version = scope.get("task_proposals")
+    if (not receipts.interactive or version not in SUPPORTED_PROTOCOLS
+        or all(definition is not tool for tool in lead_tools(version)) or call["name"] != definition.name):
         raise ValueError("The recorded coordinator has no task proposal grant")
     if call not in receipts.steps[step]["calls"]:
         raise ValueError("Task proposal differs from its recorded native call")
     board, arguments = scope["task_board"]["id"], call["arguments"]
-    proposal = None
+    writes = definition is not LEAD_BOARD
+    origin = {"turn": receipts.id, "step": step, "call_id": call["id"]}
 
     def read():
         with journal.transaction() as db:
             db.execute("BEGIN")
-            if definition is PROPOSE_TASKS:
+            if writes:
                 return _prepare(db, workspace, parent, board, arguments)
             if arguments:
                 raise ValueError("team_task_board takes no arguments")
             return _lead_view(db, workspace, parent, board)
 
     captured = await asyncio.to_thread(read)
+    proposal = None
     if definition is PROPOSE_TASKS:
         proposal = _proposal_id(receipts.id, step, call["id"])
         digest = contract_digest(captured)
-        origin = {"turn": receipts.id, "step": step, "call_id": call["id"]}
         payload = {"id": proposal, "digest": digest, "state": "proposed", "board": board, "board_at": captured["board_at"],
+                   "tasks": [task["id"] for task in captured["tasks"]]}
+    elif definition is CREATE_TASKS:
+        payload = {"state": "published", "board": board, "at": captured["board_at"] + len(captured["tasks"]),
                    "tasks": [task["id"] for task in captured["tasks"]]}
     else:
         payload = captured
@@ -161,15 +178,19 @@ async def record_lead_call(receipts, step, call, definition):
         require_no_cancel(db, workspace, receipts.id, "effect.started")
         if pending_interactive_in(db, workspace, parent) != receipts.id:
             raise JournalConflict("The coordinator no longer owns this recorded conversation")
-        if proposal is None:
+        if not writes:
             return
         if _prepare(db, workspace, parent, board, arguments) != captured:
-            raise JournalConflict("The board or accepted plan changed before the proposal was recorded")
-        journal.append_in_transaction(
-            db, stream=proposal, workspace=workspace, parent=parent, category=_CATEGORY,
-            expected_tail=0, command="propose", kind="proposal.opened",
-            body={**captured, "digest": digest, "source": origin},
-        )
+            raise JournalConflict("The board or accepted plan changed before the task graph was recorded")
+        if proposal:
+            journal.append_in_transaction(
+                db, stream=proposal, workspace=workspace, parent=parent, category=_CATEGORY,
+                expected_tail=0, command="propose", kind="proposal.opened",
+                body={**captured, "digest": digest, "source": origin},
+            )
+        else:
+            _publish(journal, db, workspace, parent, captured, {"coordinator": origin},
+                     f"coordinator/{receipts.id}/{step}/{call['id']}")
 
     result = {"tool_name": call["name"], "call_id": call["id"], "success": True, "result": payload}
     await receipts.add_call("tool.result", step, call["id"], result=result, executed=True, pending=None, before_insert=admit)
@@ -187,7 +208,7 @@ def _proposal_in(db, workspace, parent, board, proposal):
     if row is None:
         raise ValueError("Unknown proposal in this workspace, conversation and board")
     body = json.loads(row["body"])
-    if body["version"] != PROTOCOL or body["digest"] != contract_digest({key: body[key] for key in _FIELDS}):
+    if body["version"] != _PROPOSAL_VERSION or body["digest"] != contract_digest({key: body[key] for key in _FIELDS}):
         raise JournalConflict("The recorded task proposal differs from its digest")
     decision = json.loads(row["decision"]) if row["decision"] else {"state": "proposed"}
     return {**body, **decision, "id": proposal, "at": row["tail"]}
@@ -231,6 +252,21 @@ def list_proposals(journal, workspace, parent, board, *, limit=40):
         ]}
 
 
+def _publish(journal, db, workspace, parent, graph, provenance, command):
+    head = {"id": graph["board"], "at": graph["board_at"]}
+    plan = graph["plan"]
+    criteria = {row["id"]: row for row in plan["criteria"]} if plan else {}
+    written = []
+    for task in graph["tasks"]:
+        entry = {**task, "state": "pending", "revision": 1, "created": head["at"] + 1, **provenance}
+        if "criterion_id" in entry:
+            entry["criterion_plan"] = {key: plan[key] for key in ("id", "at", "revision", "digest")}
+            entry["criterion"] = criteria[entry["criterion_id"]]
+        head["at"] = _append_task(journal, db, workspace, parent, head, entry, f"{command}/{task['id']}")
+        written.append({"id": entry["id"], "sequence": head["at"]})
+    return written
+
+
 def decide_proposal(journal, workspace, parent, board, proposal, digest, action, reason):
     if action not in ("accept", "reject"):
         raise ValueError("Choose accept or reject")
@@ -251,14 +287,8 @@ def decide_proposal(journal, workspace, parent, board, proposal, digest, action,
                 raise JournalConflict(f"The proposal is {current.replace('_', ' ')}. Review a fresh draft.")
             _graph(db, board, view["tasks"])
             address = {"id": proposal, "digest": digest, "turn": view["source"]["turn"]}
-            written = []
-            for task in view["tasks"]:
-                entry = {**task, "state": "pending", "revision": 1, "created": head["at"] + 1, "proposal": address}
-                if "criterion_id" in entry:
-                    entry["criterion_plan"] = {key: view["plan"][key] for key in ("id", "at", "revision", "digest")}
-                head["at"] = _append_task(journal, db, workspace, parent, head, entry, f"proposal/{proposal}/{task['id']}")
-                written.append({"id": entry["id"], "sequence": head["at"]})
-            decision.update(published=written, published_at=head["at"])
+            written = _publish(journal, db, workspace, parent, view, {"proposal": address}, f"proposal/{proposal}")
+            decision.update(published=written, published_at=written[-1]["sequence"])
         at = journal.append_in_transaction(
             db, stream=proposal, workspace=workspace, parent=parent, category=_CATEGORY,
             expected_tail=view["at"], command="decide", kind="proposal.decided", body=decision,

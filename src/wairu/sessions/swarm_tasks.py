@@ -289,7 +289,7 @@ def _worker_list(head, tasks, arguments):
         item = _project(tasks, task)
         if not arguments.get("ready") or item["ready"]:
             rows.append({key: value for key, value in item.items() if key in {
-                "id", "subject", "revision", "state", "ready", "blocked_by", "owner",
+                "id", "subject", "revision", "state", "ready", "blocked_by", "owner", "criterion_id",
             }})
     return {**head, "tasks": rows}
 

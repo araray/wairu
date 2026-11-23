@@ -835,6 +835,16 @@ Use the ID from `board create` and your existing workspace budget and route.
 /swarm on --board BOARD_ID --guarded-stream --budget BUDGET_ID --route INSTANCE/MODEL
 ```
 
+Ask Wairu to put work on the shared board. The recorded coordinator can use
+`team_task_board` and `team_task_create` to publish an ordered graph in one
+call. It can use an accepted plan's criterion IDs when they apply.
+
+If you want to see a draft first, say so. The coordinator can use
+`team_task_propose`, then you can press **p** in `/swarm board BOARD_ID` to
+inspect and accept or reject it. A changed board or linked plan requires a
+fresh draft. From the command line, use `wairu swarm board proposals`,
+`wairu swarm board proposal`, and `wairu swarm board decide-proposal`.
+
 Ask the coordinator to start a swarm and have workers use `team_task_list`
 and `team_task_update`. Workers claim ready tasks by revision and submit
 reports for review. If a worker recovers, it adopts its original claim at the

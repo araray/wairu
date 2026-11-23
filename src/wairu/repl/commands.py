@@ -1114,6 +1114,7 @@ class REPLCommandHandler:
                             worktrees.append(tokens.pop(0))
                         else:
                             raise ValueError("Usage: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--board ID] [--accept-retries] [--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--route INSTANCE/MODEL|pool:NAME] [--role ROLE] [--worktree ASSIGNMENT]")
+                    from wairu.sessions.swarm_task_proposals import PROTOCOL as PROPOSAL_PROTOCOL
                     from wairu.sessions.swarm_tasks import PROTOCOL as BOARD_PROTOCOL
 
                     await asyncio.to_thread(
@@ -1124,7 +1125,7 @@ class REPLCommandHandler:
                         **({"allow_peers": True} if allow_peers else {}),
                         **({"peer_group": peer_group} if peer_group else {}),
                         **({"task_board": {"id": board, "version": BOARD_PROTOCOL}} if board else {}),
-                        **({"task_proposals": BOARD_PROTOCOL} if board and swarm.dispatcher.supports_board_proposals() else {}),
+                        **({"task_proposals": PROPOSAL_PROTOCOL} if board and swarm.dispatcher.supports_board_proposals() else {}),
                         **({"accept_attached_retries": True} if accept_retries else {}),
                         **({"accept_worker_wakes": True} if accept_wakes else {}),
                         **({"guarded_streams": True} if guarded_streams else {}),

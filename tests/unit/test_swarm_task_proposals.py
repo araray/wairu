@@ -1,14 +1,20 @@
 """Proposal publication and operator acceptance use atomic journal boundaries."""
 
 import sqlite3
+from base64 import b64decode
+from json import loads
 
 import pytest
 
+from wairu.host.protocol import HostError
+from wairu.host.service import HostService
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import JournalConflict, SessionJournal
 from wairu.sessions.session_plans import change_plan, plan_pin, read_plan, record_plan_proposal
 from wairu.sessions.swarm_task_proposals import (
+    CREATE_TASKS,
     PROPOSE_TASKS,
+    PROTOCOL,
     decide_proposal,
     list_proposals,
     read_proposal,
@@ -29,7 +35,7 @@ async def _reviewed_plan(journal, workspace, parent):
     return change_plan(journal, workspace, parent, "accept", **result["result"])
 
 
-async def _draft_board(tmp_path):
+async def _draft_board(tmp_path, *, version=1):
     journal = SessionJournal(tmp_path / "journal")
     workspace, parent = str(tmp_path), "owner"
     board = create_board(journal, workspace, parent)["id"]
@@ -39,7 +45,7 @@ async def _draft_board(tmp_path):
     await turn.open_interactive(llmcore_session_id=parent, accepted_plan=read_plan(journal, workspace, parent, execution=True)["execution"],
                                 swarm_scope={"allow_fork": False, "allow_peers": False, "peer_group": None, "budget_id": "fixture",
                                              "routes": [], "roles": [], "guarded_streams": True, "history": None,
-                                             "task_board": {"id": board, "version": 1}, "task_proposals": 1})
+                                             "task_board": {"id": board, "version": 1}, "task_proposals": version})
     call = {"id": "draft", "name": PROPOSE_TASKS.name, "arguments": {
         "expected_at": 2, "plan_at": plan["at"], "plan_digest": plan["digest"], "tasks": [
             {"id": "verify", "subject": "Verify the result", "description": "Inspect the new behavior.",
@@ -82,6 +88,7 @@ async def test_board_draft_and_decision_each_rollback_as_one_operation(tmp_path)
     assert verify["blocked_by"] == [implement["id"]] and implement["blocked_by"] == [baseline["id"]]
     assert verify["proposal"]["digest"] == draft["digest"]
     assert verify["criterion_plan"]["at"] == plan["at"] and verify["criterion_id"] == "behavior"
+    assert verify["criterion"] == plan["criteria"][0]
 
 
 @pytest.mark.parametrize("edit", ["board", "plan"])
@@ -99,3 +106,39 @@ async def test_proposal_approval_checks_its_original_board_and_plan_heads(tmp_pa
         decide_proposal(*scope, draft["id"], draft["digest"], "accept", "Reviewed the graph.")
     assert read_board(*scope) == initial
     assert read_proposal(*scope, draft["id"])["eligibility"] == f"{edit}_changed"
+
+
+async def test_direct_publication_commits_all_tasks_with_their_native_result(tmp_path):
+    scope, turn, call, _ = await _draft_board(tmp_path, version=PROTOCOL)
+    journal = scope[0]
+    call["name"] = CREATE_TASKS.name
+    initial = read_board(*scope)
+    with journal.transaction(write=True) as db:
+        db.execute("""CREATE TRIGGER fail_publication BEFORE INSERT ON events WHEN NEW.kind='tool.result'
+            BEGIN SELECT RAISE(ABORT,'Lost publication feedback'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="Lost publication feedback"):
+        await record_lead_call(turn, 0, call, CREATE_TASKS)
+    assert read_board(*scope) == initial
+    with journal.transaction(write=True) as db:
+        db.execute("DROP TRIGGER fail_publication")
+    outcome = await record_lead_call(turn, 0, call, CREATE_TASKS)
+    assert outcome["result"]["state"] == "published" and outcome["result"]["at"] == 4
+    assert list_proposals(*scope)["proposals"] == []
+    assert read_board(*scope)["tasks"][1]["coordinator"] == {"turn": turn.id, "step": 0, "call_id": call["id"]}
+
+
+async def test_companion_applies_a_review_only_with_write_authority(tmp_path):
+    scope, turn, call, _ = await _draft_board(tmp_path)
+    journal, workspace, parent, board = scope
+    draft = (await record_lead_call(turn, 0, call, PROPOSE_TASKS))["result"]
+    address = {"board_id": board, "parent": parent, "proposal_id": draft["id"]}
+    params = {**address, "digest": draft["digest"], "action": "accept", "reason": "Reviewed."}
+    read_only = HostService(journal, workspace, read_only=True)
+    page = read_only.call("swarm.board.proposal", address)
+    assert loads(b64decode(page["data"]))["digest"] == draft["digest"]
+    with pytest.raises(HostError) as denied:
+        read_only.call("swarm.board.decide_proposal", params)
+    assert denied.value.error["code"] == "forbidden"
+    writable = HostService(journal, workspace)
+    accepted = writable.call("swarm.board.decide_proposal", params)
+    assert accepted["state"] == "accepted" and len(accepted["published"]) == 2

@@ -98,7 +98,7 @@ from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
 from wairu.sessions.swarm_parent import recorded_swarm_result, swarm_effect
 from wairu.sessions.swarm_peers import PeerMessenger
-from wairu.sessions.swarm_task_proposals import LEAD_TOOLS, record_lead_call
+from wairu.sessions.swarm_task_proposals import lead_tools, record_lead_call
 from wairu.sessions.swarm_tasks import BOARD_TOOLS, record_board_call
 from wairu.sessions.swarm_reads import confirm_reads, prepare_reads, verify_buffered_feedback, verify_worktree_feedback
 from wairu.sessions.swarm_streams import PEER_GUIDANCE, STEERING_GUIDANCE, RecordedWorkerTurn
@@ -1602,11 +1602,12 @@ class ToolDispatcher:
                 or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))):
                 raise UnsettledTurn("contract_changed", "The recorded task board requires native tools without tool hooks or name collisions")
             tool_entries.extend((tool, None) for tool in BOARD_TOOLS)
-        if receipts and receipts.interactive and receipts.opened.get("swarm_scope", {}).get("task_proposals"):
-            names = {tool.name for tool in LEAD_TOOLS}
+        if receipts and receipts.interactive and (lead_version := receipts.opened.get("swarm_scope", {}).get("task_proposals")):
+            definitions = lead_tools(lead_version)
+            names = {tool.name for tool in definitions}
             if not self.supports_board_proposals() or any(td.name in names for td, _ in tool_entries):
                 raise UnsettledTurn("contract_changed", "Restore the admitted coordinator task proposal tools")
-            tool_entries.extend((tool, None) for tool in LEAD_TOOLS)
+            tool_entries.extend((tool, None) for tool in definitions)
         if receipts and (recorded_tasks := receipts.opened.get("task_policy")):
             from wairu.sessions.session_tasks import TASK_READ, TASK_WRITE
 
@@ -2778,8 +2779,8 @@ class ToolDispatcher:
             else:
                 executed.append(result)
         elif (
-            receipts.interactive and receipts.opened.get("swarm_scope", {}).get("task_proposals")
-            and source is None and any(definition is tool for tool in LEAD_TOOLS)
+            receipts.interactive and (lead_version := receipts.opened.get("swarm_scope", {}).get("task_proposals"))
+            and source is None and any(definition is tool for tool in lead_tools(lead_version))
             and self._is_tool_allowed(call["name"]) and call["name"] in (advertised_names or ())
         ):
             if moderation_reason is not None:

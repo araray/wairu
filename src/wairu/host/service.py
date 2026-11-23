@@ -69,12 +69,13 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "question.background.list", "question.background.page", "question.background.read",
          "swarm.list", "swarm.tree", "swarm.read", "swarm.retry.status",
          "swarm.address", "swarm.steer.status", "swarm.wake.status", "swarm.wake.history", "swarm.peer_authority.preview",
-         "swarm.view", "swarm.view.page", "swarm.board.view", "swarm.board.history", "swarm.board.timeline", "swarm.board.page")
+         "swarm.view", "swarm.view.page", "swarm.board.view", "swarm.board.history", "swarm.board.timeline", "swarm.board.page",
+         "swarm.board.proposals", "swarm.board.proposal")
 _CONTROL = ("turn.submit", "turn.cancel", "turn.steer", "interaction.decide", "question.answer", "question.form.answer",
             "question.background.answer", "question.background.withdraw", "turn.provider_retry.authorize", "turn.archive",
             "swarm.stop", "swarm.retry", "swarm.steer", "swarm.wake",
             "swarm.steer.member", "swarm.peers.revoke", "swarm.peer_group.revoke", "swarm.peer_wake.revoke",
-            "swarm.peer_authority.apply", "workflow.approval.decide", "swarm.board.decide")
+            "swarm.peer_authority.apply", "workflow.approval.decide", "swarm.board.decide", "swarm.board.decide_proposal")
 _MAX_CURSOR = 2**63 - 1
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _STEP = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}(?::[1-9][0-9]?)?")
@@ -434,7 +435,8 @@ class HostService:
                 return self._open_view("swarm", project_swarm_view(
                     batch, read_swarm_roster(self.journal, self.workspace, batch),
                 ))
-            case "swarm.board.view" | "swarm.board.history" | "swarm.board.timeline" | "swarm.board.decide":
+            case ("swarm.board.view" | "swarm.board.history" | "swarm.board.timeline" | "swarm.board.decide"
+                  | "swarm.board.proposals" | "swarm.board.proposal" | "swarm.board.decide_proposal"):
                 return self._swarm_board(method.rpartition(".")[2], params)
             case "swarm.board.page":
                 require_fields(params, ("snapshot_id", "offset"))
@@ -538,12 +540,15 @@ class HostService:
             return self._scope_in(db, category, stream)
 
     def _swarm_board(self, action, params):
+        from wairu.sessions.swarm_task_proposals import decide_proposal, list_proposals, read_proposal
         from wairu.sessions.swarm_task_views import task_history, task_worker_timeline
         from wairu.sessions.swarm_tasks import read_board, update_task
 
         extra, optional = {
             "view": ((), ("if_at",)), "history": (("task_id",), ("before", "through")),
             "timeline": (("task_id", "sequence"), ()), "decide": (("task_id", "revision", "action", "reason"), ()),
+            "proposals": ((), ()), "proposal": (("proposal_id",), ()),
+            "decide_proposal": (("proposal_id", "digest", "action", "reason"), ()),
         }[action]
         require_fields(params, ("board_id", "parent", *extra), optional)
         parent = params["parent"]
@@ -551,7 +556,7 @@ class HostService:
             raise HostError("invalid_params", "Supply the recorded parent conversation ID")
         scope = self.journal, self.workspace, parent, _stream_id(params["board_id"], "board_id")
         key = params.get("task_id")
-        if extra and (not isinstance(key, str) or not 1 <= len(key) <= 64):
+        if "task_id" in extra and (not isinstance(key, str) or not 1 <= len(key) <= 64):
             raise HostError("invalid_params", "Supply the recorded task ID")
         if action == "view":
             revision = _number(params["if_at"], "if_at", 1) if "if_at" in params else None
@@ -561,6 +566,14 @@ class HostService:
             result = task_history(*scope, key, **cursor)
         elif action == "timeline":
             result = task_worker_timeline(*scope, key, _number(params["sequence"], "sequence", 1))
+        elif action == "proposals":
+            result = list_proposals(*scope)
+        elif action == "proposal":
+            result = read_proposal(*scope, _stream_id(params["proposal_id"], "proposal_id"))
+        elif action == "decide_proposal":
+            decision = decide_proposal(*scope, _stream_id(params["proposal_id"], "proposal_id"),
+                                       _digest(params["digest"], "digest"), params["action"], params["reason"])
+            return {field: decision[field] for field in ("id", "digest", "state", "at", "reason", "published") if field in decision}
         else:
             if params["action"] not in ("accept", "return", "release"):
                 raise HostError("invalid_params", "Choose accept, return or release")

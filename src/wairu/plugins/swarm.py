@@ -278,11 +278,12 @@ class LocalSwarm:
             if not guarded_streams or not self.dispatcher.coding_loop:
                 raise ValueError("Task boards require a recorded Lite parent and guarded native workers")
             read_board(self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id, task_board["id"])
-        if enabled and task_proposals is not None and (
-            not task_board or type(task_proposals) is not int or task_proposals != 1
-            or not self.dispatcher.supports_board_proposals()
-        ):
-            raise ValueError("Task proposals require an enrolled board and native feedback without tool hooks")
+        if enabled and task_proposals is not None:
+            from wairu.sessions.swarm_task_proposals import SUPPORTED_PROTOCOLS
+
+            if (not task_board or type(task_proposals) is not int or task_proposals not in SUPPORTED_PROTOCOLS
+                or not self.dispatcher.supports_board_proposals()):
+                raise ValueError("Task proposals require an enrolled board and native feedback without tool hooks")
         pins = {}
         for selector in roles or []:
             bound = bind_worker(self.runtime, selector)

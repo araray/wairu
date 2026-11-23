@@ -46,10 +46,12 @@ def validate_swarm_scope(scope, session):
         validate_binding(scope["task_board"])
         if not scope["guarded_streams"] or not scope["budget_id"]:
             raise ValueError("Task boards require a guarded workspace budget")
-    if "task_proposals" in scope and (
-        "task_board" not in scope or type(scope["task_proposals"]) is not int or scope["task_proposals"] != 1
-    ):
-        raise ValueError("Task proposals require the recorded guarded board grant")
+    if "task_proposals" in scope:
+        from wairu.sessions.swarm_task_proposals import SUPPORTED_PROTOCOLS
+
+        if ("task_board" not in scope or type(scope["task_proposals"]) is not int
+            or scope["task_proposals"] not in SUPPORTED_PROTOCOLS):
+            raise ValueError("Task proposals require the recorded guarded board grant")
     if any(not isinstance(scope[key], list) or any(not isinstance(item, str) or not item for item in scope[key])
            for key in grants):
         raise ValueError("Invalid recorded swarm grants")
