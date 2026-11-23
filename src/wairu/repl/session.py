@@ -211,6 +211,7 @@ class REPLSession:
         # the model (set on apply; consumed on the next turn — via the system
         # prompt on the first turn, else ridden on the user message).
         self._persona_overlay_pending = False
+        self._requested_session = session_id is not None
         self.session_id = session_id or str(uuid.uuid4())[:8]
         # llmcore chat session id — the source of truth for transcripts
         # (PR-2).  Defaults to the wairu session id; on resume it is
@@ -372,6 +373,8 @@ class REPLSession:
         has_saved_session = await self._session_exists(self.session_id)
         if has_saved_session:
             await self._restore_session()
+        elif self._requested_session and not self._resume_coding_turn:
+            await self._rebuild_transcript_from_llmcore()
         if self._resume_coding_turn and not self._resume_coding_turn.archived:
             self.llmcore_session_id = self._resume_coding_turn.opened["llmcore_session_id"]
 

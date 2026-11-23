@@ -1,0 +1,196 @@
+"""Transfer a settled conversation into a fresh local session."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+import stat
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from uuid import NAMESPACE_URL, uuid5
+
+from wairu.sessions.coding_archive import storage_binding
+from wairu.sessions.journal import JournalWriter, contract_digest, default_journal
+
+SCHEMA = "wairu.session.archive.v1"
+MAX_BYTES = 16 * 1024 * 1024
+MAX_MESSAGES = 10_000
+_SESSION_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}")
+_SHA256 = re.compile(r"[a-f0-9]{64}")
+
+
+def _encode(value: dict) -> bytes:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def _checksum(value: dict) -> str:
+    return hashlib.sha256(_encode(value)).hexdigest()
+
+
+def _unique_keys(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate archive field")
+    return fields
+
+
+def _fields(value, required: set[str]) -> bool:
+    return isinstance(value, dict) and value.keys() == required
+
+
+def _function_call(call) -> dict:
+    if not isinstance(call, dict) or call.get("type") != "function" or not isinstance(call.get("id"), str):
+        raise ValueError("Invalid native request in session archive")
+    function = call.get("function")
+    if (not isinstance(function, dict) or not isinstance(function.get("name"), str)
+            or not function["name"] or not call["id"] or not isinstance(function.get("arguments"), str)):
+        raise ValueError("Invalid native function in session archive")
+    return {"type": "function", "id": call["id"],
+            "function": {key: function[key] for key in ("name", "arguments")}}
+
+
+def _project_message(row: dict) -> dict:
+    if not isinstance(row, dict) or any(not isinstance(row.get(key), str) for key in ("role", "content", "timestamp")):
+        raise ValueError("Invalid message in session archive")
+    role = row["role"]
+    if role not in {"user", "assistant", "tool"}:
+        raise ValueError("Unsupported message role in session archive")
+    projected = {key: row[key] for key in ("role", "content", "timestamp")}
+    calls, reply = row.get("tool_calls"), row.get("tool_call_id")
+    if calls:
+        if role != "assistant" or not isinstance(calls, list):
+            raise ValueError("Only an assistant message can own native requests")
+        projected["tool_calls"] = [_function_call(call) for call in calls]
+    if role == "tool":
+        if not isinstance(reply, str) or not reply:
+            raise ValueError("A tool result requires a native request ID")
+        projected["tool_call_id"] = reply
+    elif reply is not None:
+        raise ValueError("Unexpected tool result ID in session archive")
+    return projected
+
+
+def _validate_messages(rows):
+    from llmcore.context.messages import sanitize_tool_message_pairs
+    from llmcore.models import Message
+
+    if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_MESSAGES:
+        raise ValueError(f"Session archive must contain between 1 and {MAX_MESSAGES:,} messages")
+    if any(_project_message(row) != row for row in rows):
+        raise ValueError("Session archive messages contain unsupported fields")
+    try:
+        messages = [Message(**row) for row in rows]
+    except ValueError as exc:
+        raise ValueError("Invalid message timestamp in session archive") from exc
+    if any(message.model_dump(mode="json", include={"timestamp"})["timestamp"] != row["timestamp"]
+           for row, message in zip(rows, messages, strict=True)):
+        raise ValueError("Session archive timestamps must use the canonical UTC representation")
+    if any(a.timestamp > b.timestamp for a, b in zip(messages, messages[1:])):
+        raise ValueError("Session archive messages are out of order")
+    if messages != sanitize_tool_message_pairs(messages):
+        raise ValueError("Session archive contains an incomplete native tool exchange")
+    if messages[-1].role != "assistant" or messages[-1].tool_calls:
+        raise ValueError("Session archive requires a settled assistant reply")
+
+
+def _validate(payload: dict) -> dict:
+    if not _fields(payload, {"schema", "source", "chat", "sha256"}) or payload["schema"] != SCHEMA:
+        raise ValueError("Unsupported Wairu session archive")
+    source, chat = payload["source"], payload["chat"]
+    if (not _fields(source, {"session", "workspace_sha256"})
+            or not isinstance(source["session"], str) or not _SESSION_ID.fullmatch(source["session"])
+            or not isinstance(source["workspace_sha256"], str) or not _SHA256.fullmatch(source["workspace_sha256"])):
+        raise ValueError("Invalid session archive provenance")
+    if not _fields(chat, {"llmcore_export_version", "messages"}) or chat["llmcore_export_version"] != "1.0":
+        raise ValueError("Unsupported session archive chat payload")
+    if payload["sha256"] != _checksum({key: value for key, value in payload.items() if key != "sha256"}):
+        raise ValueError("Session archive checksum mismatch")
+    _validate_messages(chat["messages"])
+    return payload
+
+
+def read_archive(path: Path) -> dict:
+    """Check the archive before opening any store or reading local settings."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("Session archive must be a regular file")
+        raw = stream.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise ValueError("Session archive exceeds 16 MiB")
+    try:
+        return _validate(json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys))
+    except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError("Invalid session archive JSON") from exc
+
+
+def describe_archive(payload: dict) -> dict:
+    rows = payload["chat"]["messages"]
+    return {"schema": payload["schema"], "sha256": payload["sha256"], "source": payload["source"],
+            "messages": len(rows), "tool_results": sum(row["role"] == "tool" for row in rows)}
+
+
+def _write_archive(path: Path, payload: dict) -> None:
+    raw = _encode(payload) + b"\n"
+    if len(raw) > MAX_BYTES:
+        raise ValueError("Session archive exceeds 16 MiB")
+    with NamedTemporaryFile(dir=path.parent, prefix=".wairu-session-", delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.link(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _require_producer(client):
+    if getattr(client, "supports_portable_session_imports", False) is not True:
+        raise ValueError("This llmcore build lacks portable session imports")
+
+
+async def export_archive(client, session_id: str, workspace: Path, output: Path) -> dict:
+    _require_producer(client)
+    if not _SESSION_ID.fullmatch(session_id):
+        raise ValueError("Invalid source session ID")
+    chat = await client.export_session(session_id, format="dict", include_metadata=False, include_context_items=False)
+    rows = [_project_message(row) for row in chat["messages"] if row["role"] != "system"]
+    _validate_messages(rows)
+    payload = {
+        "schema": SCHEMA,
+        "source": {"session": session_id, "workspace_sha256": contract_digest({"workspace": str(workspace)})},
+        "chat": {"llmcore_export_version": chat["llmcore_export_version"], "messages": rows},
+    }
+    payload["sha256"] = _checksum(payload)
+    await asyncio.to_thread(_write_archive, output, payload)
+    return describe_archive(payload)
+
+
+async def import_archive(client, payload: dict, workspace: Path) -> dict:
+    from llmcore.exceptions import SessionNotFoundError
+
+    _require_producer(client)
+    journal = default_journal()
+    scope = {"workspace": str(workspace), "local_store": str(journal.path.resolve()), "llmcore_store": storage_binding(client)}
+    ident = str(uuid5(NAMESPACE_URL, _checksum({"schema": SCHEMA, "scope": scope, "archive": payload["sha256"]})))
+    marker = {"wairu_imported_archive": payload["sha256"]}
+    writer = JournalWriter(journal, str(workspace), ident, "session-import", ident)
+    with writer.claim(wait_seconds=5):
+        try:
+            existing = await client.get_session(ident)
+        except SessionNotFoundError:
+            existing = None
+        if existing is None:
+            await client.import_session(payload["chat"], format="dict", destination_id=ident,
+                                        destination_metadata=marker, new_name="Imported Wairu conversation")
+        else:
+            count = len(payload["chat"]["messages"])
+            prefix = [message for message in existing.messages if message.role != "system"][:count]
+            rows = [_project_message(message.model_dump(mode="json")) for message in prefix]
+            if existing.metadata.get("wairu_imported_archive") != payload["sha256"] or rows != payload["chat"]["messages"]:
+                raise ValueError("Reserved session no longer matches the imported history")
+    return {"session_id": ident, "reused": existing is not None, **describe_archive(payload)}

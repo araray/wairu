@@ -137,6 +137,26 @@ command. If the archive itself is interrupted, repeat the same command with the
 same cursor. `turn show` reports `archive_pending` and `run --resume-turn` prints
 the original command with its cursor.
 
+#### Move a conversation between profiles
+
+Run `/session export ./conversation.json` in an idle REPL or AVUI session.
+From another terminal, `wairu session export SESSION ./conversation.json`
+uses the conversation ID displayed by `/session`. Wairu writes a private
+archive at a new path with the text and complete native tool exchanges.
+
+```sh
+wairu session inspect ./conversation.json
+wairu --config "$destination" session import ./conversation.json
+wairu --config "$destination" run --engine lite --tui-backend avui --session "$imported_id"
+```
+
+Use the `session_id` printed by `session import`. Inspection verifies the file
+without opening a session store. Repeating the import in the same checkout and
+store returns the same session. The destination supplies its own system
+instructions, model settings and approvals. The archive can contain sensitive
+conversation and tool result text. The transfer requires an llmcore build with
+reserved archive imports.
+
 #### Review a plan before allowing edits
 
 Use a recorded Lite session with native tool feedback. The default

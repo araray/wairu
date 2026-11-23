@@ -512,10 +512,35 @@ class REPLCommandHandler:
             console.print("[dim]No history file yet[/dim]")
         return True
 
-    @command("session", help="Show session info")
+    @command("session", help="Show session info or export history with /session export PATH")
     async def _cmd_session(self, args: str) -> bool:
         """Show session information."""
+        if args.strip():
+            from pathlib import Path
+
+            from llmcore.exceptions import LLMCoreError
+
+            from wairu.sessions.portable import export_archive
+
+            action, _, path = args.strip().partition(" ")
+            if action != "export" or not path.strip():
+                console.print("Usage: /session export PATH")
+                return True
+            if self.session._llmcore is None:
+                console.print("The llmcore session store is unavailable")
+                return True
+            try:
+                result = await export_archive(self.session._llmcore, self.session.llmcore_session_id,
+                                              Path.cwd().resolve(), Path(path.strip()).expanduser())
+            except LLMCoreError:
+                console.print("Could not read the conversation from the configured store")
+            except (OSError, ValueError) as exc:
+                console.print(str(exc), markup=False)
+            else:
+                console.print(f"Exported {result['messages']} messages to the private archive.")
+            return True
         console.print(f"\n[bold]Current Session:[/bold] {self.session.session_id}")
+        console.print(f"[dim]Conversation ID: {self.session.llmcore_session_id}[/dim]")
         console.print(f"[dim]Data directory: {self.session._data_dir}[/dim]")
         console.print(
             f"[dim]Session file: {self.session._session_dir / f'{self.session.session_id}.json'}[/dim]\n"
