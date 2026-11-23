@@ -273,23 +273,42 @@ async def run_index_search(
     strategy: str = "",
     top_k: int = 0,
 ) -> dict:
+    from wairu.plugins.builtin.lsp import LanguageNavigationPlugin
     from wairu.plugins.builtin.semantiscan import SemantiscanPlugin
 
     path, effective, settings = await asyncio.to_thread(_profile, config)
     plugin = SemantiscanPlugin(settings)
     await plugin.initialize()
     selected = plugin.search_strategy(query, strategy)
-    client = None if selected in {"lexical", "sparse"} else await _client(path, effective.values)
+    client = navigation = None
+    invalid_navigation = False
     try:
-        if client is not None:
+        if selected == "lexical" and (strategy or plugin.strategy) == "auto":
+            settings = workspace_plugin_config(effective.values.get("wairu", {}).get("plugins")).get("lsp", {})
+            if settings.get("servers"):
+                try:
+                    navigation = LanguageNavigationPlugin(settings)
+                    await navigation.initialize()
+                except (OSError, ValueError):
+                    navigation = None
+                    invalid_navigation = True
+                else:
+                    plugin.set_navigator(lambda: navigation.navigator)
+        if selected not in {"lexical", "sparse"}:
+            client = await _client(path, effective.values)
             plugin.set_llmcore(client)
-        return await plugin.search_code(
+        report = await plugin.search_code(
             query, top_k=top_k, collection=collection, strategy=strategy
         )
+        if invalid_navigation and "degradation" in report:
+            report["degradation"].append("lsp_invalid_configuration")
+        return report
     finally:
         try:
             await plugin.shutdown()
         finally:
+            if navigation is not None:
+                await navigation.shutdown()
             if client is not None:
                 await client.close()
 

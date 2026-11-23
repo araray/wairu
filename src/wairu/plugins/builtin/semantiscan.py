@@ -33,10 +33,13 @@ import json
 import logging
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from wairu.plugins.base import WairuPlugin, tool
 from wairu.plugins.code_index import WorkspaceCodeIndex, is_code_identifier
+
+if TYPE_CHECKING:
+    from wairu.sessions.lsp_navigation import WorkspaceNavigator
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +114,7 @@ class SemantiscanPlugin(WairuPlugin):
 
         self._api: Any = None
         self._llmcore: Any = None
+        self._navigator: Callable[[], WorkspaceNavigator | None] | None = None
 
         self._initialized = True
         # Log the effective retrieval strategy once per session.
@@ -125,6 +129,7 @@ class SemantiscanPlugin(WairuPlugin):
         """Release the facade. Wairu owns the shared LLMCore client."""
         api, self._api = self._api, None
         self._llmcore = None
+        self._navigator = None
         if api is not None:
             await api.close()
 
@@ -200,6 +205,10 @@ class SemantiscanPlugin(WairuPlugin):
         if llmcore is not self._llmcore:
             self._llmcore = llmcore
             self._api = None
+
+    def set_navigator(self, get_navigator: Callable[[], WorkspaceNavigator | None]) -> None:
+        """Use the host's already configured language navigation service."""
+        self._navigator = get_navigator
 
     async def build_workspace_index(
         self, path: str, collection: str, *, progress: Callable[[int, int], None] | None = None,
@@ -333,6 +342,7 @@ class SemantiscanPlugin(WairuPlugin):
                     report = await self._workspace_index.search_live(
                         query, target, top_k=limit, target_path=self.target_path,
                         files_config=self.config.get("_files_search", {}),
+                        navigator=self._navigator() if requested == "auto" and self._navigator else None,
                     )
                 else:
                     report = await self._workspace_index.search(
@@ -341,7 +351,10 @@ class SemantiscanPlugin(WairuPlugin):
                         retrieval_config=self._get_config_dict().get("retrieval"),
                     )
                 if requested == "auto":
-                    report.update(strategy_requested=requested, strategy_selected=strategy)
+                    report.update(
+                        strategy_requested=requested,
+                        strategy_selected="lsp+lexical" if "language_servers" in report else strategy,
+                    )
                 return report
             if strategy == "lexical":
                 return {"status": "error", "error": "Lexical code search requires a workspace", "query": query}

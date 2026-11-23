@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -10,6 +11,7 @@ import pytest
 
 from tests.integration.test_acp_recorded import EditorClient, _new, _prompt
 from tests.integration.test_reviewed_plan import plan_host as plan_host
+from wairu.plugins.registry import PluginRegistry, workspace_plugin_config
 from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.lsp_navigation import WorkspaceNavigator
 from wairu.sessions.lsp_transport import LspError
@@ -29,6 +31,147 @@ def profile_toml(mode):
     return "\n[wairu.plugins.lsp.servers.fixture]\n" + "".join(
         f"{name} = {json.dumps(value)}\n" for name, value in profile.items()
     )
+
+
+SYMBOL = "analyzePacket"
+DECLARATION = "emoji = '😀'; analyzePacket = 42\r\n"
+
+
+def symbol_project(workspace):
+    subprocess.run(["git", "init", "--quiet", str(workspace)], check=True)
+    sources = workspace / "src"
+    sources.mkdir()
+    (sources / "a_use.py").write_text(f"result = {SYMBOL}()\n")
+    (sources / "z_def.py").write_bytes(DECLARATION.encode())
+    (sources / "stale.py").write_text(f"{SYMBOL}Override = 1\n")
+    (sources / "hidden.py").write_text(f"{SYMBOL} = 2\n")
+    (workspace / "outside.py").write_text(f"{SYMBOL} = 3\n")
+    (workspace / ".gitignore").write_text("src/hidden.py\n")
+    (sources / "alias.py").symlink_to("z_def.py")
+
+
+@pytest.mark.parametrize("mode", ["symbol", "symbol-utf-32", "symbol-hang", "unsupported", "definition-only"])
+async def test_automatic_identifier_lookup_reuses_configured_navigation(tmp_path, monkeypatch, mode):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    symbol_project(workspace)
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from wairu.plugins import builtin
+
+    monkeypatch.setattr(builtin, "BUILTIN_PLUGINS", [builtin.SemantiscanPlugin, builtin.LanguageNavigationPlugin])
+    registry = PluginRegistry(plugin_config=workspace_plugin_config({
+        "semantiscan": {"target_path": "src"},
+        "lsp": settings(mode, timeout=1),
+    }))
+    await registry.discover_and_load()
+    search = registry.get("semantiscan")
+    navigator = registry.get("lsp").navigator
+    try:
+        lexical = await search.search_code(SYMBOL, top_k=1, strategy="lexical")
+        assert lexical["results"][0]["file_path"] == "src/a_use.py"
+        assert not navigator.active
+
+        automatic = await search.search_code(SYMBOL, top_k=4)
+        assert automatic["strategy_selected"] == "lsp+lexical"
+        assert "lsp_incomplete" in automatic["degradation"]
+        hits = automatic["results"]
+        if mode in {"symbol-hang", "unsupported"}:
+            status = "timeout" if mode == "symbol-hang" else "unsupported"
+            assert automatic["retrieval_components"] == ["live_text"]
+            expected = {"server": "fixture", "status": status, "count": 0}
+            if mode == "unsupported":
+                expected["definition_status"] = "unsupported"
+            assert automatic["language_servers"] == [expected]
+            assert [hit["file_path"] for hit in hits] == ["src/a_use.py", "src/z_def.py"]
+            if mode == "symbol-hang":
+                assert not navigator.active
+        else:
+            declaration, use = hits
+            assert (declaration["strategy"], declaration["file_path"], declaration["column"]) == (
+                "lsp", "src/z_def.py", DECLARATION.index(SYMBOL),
+            )
+            assert declaration["next_read"]["expected_revision"] == byte_revision(DECLARATION.encode())
+            assert use["strategy"] == "lexical" and use["file_path"] == "src/a_use.py"
+            if mode == "definition-only":
+                assert declaration["symbol"] == {"server": "fixture", "method": "definition", "kind": None}
+                assert automatic["retrieval_components"] == ["lsp_definition", "live_text"]
+                assert automatic["language_servers"][0]["definition_status"] == "success"
+            else:
+                assert declaration["symbol"] == {"server": "fixture", "method": "workspace_symbol", "kind": 13}
+                assert automatic["retrieval_components"] == ["workspace_symbol", "live_text"]
+                assert automatic["language_servers"] == [{
+                    "server": "fixture", "status": "success", "omitted": 4, "truncated": False, "count": 1,
+                }]
+            process = navigator.active["fixture"][0].process
+            narrowed = await search.search_code(SYMBOL, top_k=1)
+            assert narrowed["results"] == [declaration]
+            assert navigator.active["fixture"][0].process is process
+
+        registry.disable("lsp")
+        disabled = await search.search_code(SYMBOL, top_k=1)
+        assert disabled["strategy_selected"] == "lexical"
+        assert disabled["results"][0]["file_path"] == "src/a_use.py"
+    finally:
+        await registry.shutdown()
+
+
+def test_cli_ranks_verified_symbol_without_a_model_or_index(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    symbol_project(workspace)
+    config = tmp_path / "wairu.toml"
+    config.write_text('[wairu.plugins.semantiscan]\ntarget_path = "src"\n' + profile_toml("symbol"))
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("WAIRU_", "LLMCORE_", "SEMANTISCAN_", "XDG_"))
+    }
+    env["HOME"] = str(tmp_path)
+    run = subprocess.run(
+        [sys.executable, "-P", "-m", "wairu.cli.main", "--config", str(config), "index", "search", SYMBOL, "--top", "1"],
+        cwd=workspace, env=env, capture_output=True, text=True, timeout=20, check=True,
+    )
+    report = json.loads(run.stdout)
+    assert report["strategy_selected"] == "lsp+lexical" and report["generation"] is None
+    result, = report["results"]
+    assert (result["strategy"], result["file_path"]) == ("lsp", "src/z_def.py")
+
+
+async def test_native_acp_code_search_reopens_the_symbol_revision(plan_host):
+    workspace, connect, model, transport, command, _ = plan_host
+    await asyncio.to_thread(symbol_project, workspace)
+    config = Path(command[-1])
+    original = await asyncio.to_thread(config.read_text)
+    await asyncio.to_thread(
+        config.write_text, original + '\n[wairu.plugins.semantiscan]\ntarget_path = "src"\n' + profile_toml("symbol"),
+    )
+    seen = []
+
+    def answer(body):
+        messages = body["messages"]
+        if transport.TITLE in json.dumps(messages) and not body.get("tools"):
+            return "Search the current checkout"
+        if feedback := transport.native_feedback(messages, "reopen"):
+            report = json.loads(feedback[1][1])
+            assert feedback[0] == ("call", "read_file_lines")
+            assert report["lines"] == ["1|" + DECLARATION.rstrip()]
+            seen.append(report["revision"])
+            return "Found and reopened the declaration."
+        if feedback := transport.native_feedback(messages, "lookup"):
+            assert feedback[0] == ("call", "search_code")
+            match, = json.loads(feedback[1][1])["results"]
+            assert match["strategy"] == "lsp" and match["file_path"] == "src/z_def.py"
+            return "reopen", "read_file_lines", match["next_read"]
+        tools = {x["function"]["name"] for x in body["tools"]}
+        assert {"search_code", "read_file_lines"} <= tools
+        return "lookup", "search_code", {"query": SYMBOL, "top_k": 1}
+
+    model.answer = answer
+    async with connect(EditorClient(workspace)) as (connection, _):
+        result = await _prompt(connection, await _new(connection, workspace), "Find and reopen the declaration.")
+        assert result.stop_reason == "end_turn"
+    assert seen == [byte_revision(DECLARATION.encode())]
 
 
 @pytest.mark.parametrize("mode", ["pull", "push", "utf-32"])

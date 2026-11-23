@@ -257,3 +257,22 @@ def display_lines(payload: bytes) -> Iterator[str]:
         start = ending.end()
     if start < len(text):
         yield text[start:]
+
+
+def line_match(path: Path, line: int, text: str, revision: str, column: int, end_column: int) -> dict:
+    """Make the same bounded, revision-pinned line preview for each live search route."""
+    width = 500
+    offset = max(0, min(column - 100, len(text) - width))
+    return {
+        "file": str(path),
+        "line": line,
+        "content": text[offset:offset + width],
+        "revision": revision,
+        "column": column,
+        "end_column": end_column,
+        "content_offset": offset,
+        "next_read": {
+            "path": str(path), "offset": line, "limit": 1, "column_offset": offset,
+            "expected_revision": revision, "max_chars": 1024,
+        },
+    }

@@ -61,7 +61,8 @@ def search(
     query: str,
     collection: str = typer.Option("", "--collection"),
     strategy: str = typer.Option(
-        "", "--strategy", help="Auto uses live text for identifiers and hybrid ranking otherwise. "
+        "", "--strategy", help="Auto finds identifiers in live text and configured language servers. "
+        "Other queries use hybrid ranking. "
         "Use lexical for one identifier or sparse for indexed keyword search."
     ),
     top_k: int = typer.Option(0, "--top", min=0, max=50),

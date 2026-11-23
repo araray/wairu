@@ -23,7 +23,7 @@ def send(**message):
 
 
 mode = sys.argv[1]
-encoding = "utf-32" if mode == "utf-32" else "utf-8"
+encoding = "utf-32" if mode.endswith("utf-32") else "utf-8"
 version = 0
 document = None
 while (message := receive()) is not None:
@@ -39,9 +39,35 @@ while (message := receive()) is not None:
         }
         if mode == "pull":
             caps["diagnosticProvider"] = {"identifier": "fixture"}
+        if mode == "unsupported":
+            caps["definitionProvider"] = False
+        if mode.startswith("symbol"):
+            caps["workspaceSymbolProvider"] = True
         result = {"capabilities": caps}
     elif method == "initialized":
         continue
+    elif method == "workspace/symbol":
+        assert mode.startswith("symbol") and document is None
+        if mode == "symbol-hang":
+            time.sleep(60)
+        name = params["query"]
+        result = []
+        for relative in ("outside.py", "src/hidden.py", "src/stale.py", "src/alias.py", "src/z_def.py"):
+            path = Path.cwd() / relative
+            if not path.exists():
+                continue
+            text = path.read_text().splitlines()[0]
+            if name not in text:
+                continue
+            prefix = text[:text.index(name)]
+            offset = len(prefix.encode()) if encoding == "utf-8" else len(prefix)
+            location = {"uri": path.as_uri(), "range": {
+                "start": {"line": 0, "character": offset},
+                "end": {"line": 0, "character": offset + len(name)},
+            }}
+            result.append({"name": "package." + name, "kind": 13, "location": location})
+        if result:
+            result.append(result[-1])
     elif method == "textDocument/didOpen":
         assert document is None
         document = params["textDocument"]
@@ -72,6 +98,17 @@ while (message := receive()) is not None:
         assert document is not None and params["textDocument"]["uri"] == uri
         if mode == "hang":
             time.sleep(60)
+        if mode == "definition-only" and method == "textDocument/definition":
+            assert params["position"] == {"line": 0, "character": 9}
+            path = Path.cwd() / "src/z_def.py"
+            name = "analyzePacket"
+            text = path.read_text().splitlines()[0]
+            offset = len(text[:text.index(name)].encode())
+            send(id=message["id"], result={"uri": path.as_uri(), "range": {
+                "start": {"line": 0, "character": offset},
+                "end": {"line": 0, "character": offset + len(name)},
+            }})
+            continue
         if method in {"textDocument/definition", "textDocument/references",
                       "textDocument/implementation", "textDocument/hover"}:
             assert params["position"] == extent["start"]

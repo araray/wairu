@@ -16,9 +16,10 @@ from contextlib import ExitStack, asynccontextmanager
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from wairu.plugins.lexical_search import SearchBudget, inherited_ignore_rules
 from wairu.plugins.text_edits import byte_revision
 from wairu.plugins.workspace import open_canonical_file
 from wairu.sessions.journal import (
@@ -30,6 +31,10 @@ from wairu.sessions.journal import (
     contract_digest,
     default_journal,
 )
+
+if TYPE_CHECKING:
+    from wairu.plugins.builtin.files import FilesPlugin
+    from wairu.sessions.lsp_navigation import WorkspaceNavigator
 
 logger = logging.getLogger(__name__)
 _CATEGORY = "workspace-code-index"
@@ -68,7 +73,7 @@ def _search_report(query: str, collection: str, strategy: str) -> dict[str, Any]
     }
 
 
-def _lexical_evidence(root: Path, match: dict) -> dict:
+def _live_evidence(root: Path, match: dict, *, symbol: dict | None = None) -> dict:
     path = Path(match["file"]).relative_to(root).as_posix()
     line = match["line"]
     revision = match["revision"]
@@ -85,9 +90,10 @@ def _lexical_evidence(root: Path, match: dict) -> dict:
         "file_revision": revision,
         "excerpt_revision": byte_revision(excerpt.encode()),
         "score": 1.0,
-        "strategy": "lexical",
+        "strategy": "lsp" if symbol else "lexical",
         "source_kind": "working_tree",
         "next_read": match["next_read"],
+        **({"symbol": {**symbol, "kind": match["kind"]}} if symbol else {}),
         "citation": {
             "source": path,
             "start_line": line,
@@ -574,6 +580,7 @@ class WorkspaceCodeIndex:
 
     async def search_live(
         self, query: str, collection: str, *, top_k: int, target_path: str, files_config: dict,
+        navigator: WorkspaceNavigator | None = None,
     ) -> dict:
         from wairu.plugins.builtin.files import FilesPlugin
 
@@ -598,50 +605,113 @@ class WorkspaceCodeIndex:
             **files_config, "allowed_dirs": [str(root) for root in grants], "_canonical_search": True,
         })
         await files.initialize()
-        identifier = re.escape(query.strip())
-        pattern = rf"(?<![\p{{XID_Continue}}$]){identifier}(?![\p{{XID_Continue}}$])"
+        name = query.strip()
+        pattern = rf"(?<![\p{{XID_Continue}}$]){re.escape(name)}(?![\p{{XID_Continue}}$])"
         limit = max(1, min(top_k, _MAX_HITS))
-        results: list[dict] = []
-        skipped: Counter[str] = Counter()
-        degraded = report["degradation"]
+        if navigator is not None and navigator.profiles:
+            async with asyncio.TaskGroup() as group:
+                text_search = group.create_task(self._live_text(files, pattern, roots, max(limit, 4)))
+                symbol_search = group.create_task(self._live_symbols(
+                    navigator, source, grants, name, pattern, text_search,
+                ))
+            text, (servers, profile_limit) = text_search.result(), symbol_search.result()
+        else:
+            text, servers, profile_limit = await self._live_text(files, pattern, roots, limit), [], False
+
+        definitions = []
+        degradation = [*text["degradation"]]
+        components = [] if "error" in text else ["live_text"]
+        if servers:
+            report["language_servers"] = []
+            for server in servers:
+                matches = server.pop("matches", [])
+                source_symbol = {"server": server["server"], "method": server.get("method", "workspace_symbol")}
+                definitions.extend(_live_evidence(self.root, row, symbol=source_symbol) for row in matches)
+                report["language_servers"].append({**server, "count": len(matches)})
+            if any(row["status"] == "success" for row in servers):
+                components.insert(0, "workspace_symbol")
+            if any(row.get("definition_status") == "success" for row in servers):
+                components.insert(0, "lsp_definition")
+            if profile_limit:
+                degradation.append("lsp_server_limit")
+            if any(row["status"] != "success" or row.get("truncated") or row.get("omitted")
+                   or row.get("definition_status", "success") != "success" for row in servers):
+                degradation.append("lsp_incomplete")
+
+        seen = set()
         budget = _MAX_EXCERPT_BYTES
-        try:
-            async with asyncio.timeout(files.search_timeout):
-                for root in roots:
-                    if "output_budget" in degraded:
-                        break
-                    if len(results) == limit:
-                        if "result_limit" not in degraded:
-                            degraded.append("result_limit")
-                        break
-                    page = await files.grep(pattern, str(root), max_results=limit - len(results), include_ignored=False)
-                    if "error" in page:
-                        return {
-                            **report, "status": "error", "error": page["error"],
-                            "degradation": [page.get("code", "lexical_unavailable")],
-                        }
-                    skipped.update(page.get("skipped", {}))
-                    if page["truncated"] and "result_limit" not in degraded:
-                        degraded.append("result_limit")
-                    for match in page["matches"]:
-                        evidence = _lexical_evidence(self.root, match)
-                        cost = len(json.dumps(evidence, ensure_ascii=False).encode("utf-8"))
-                        if cost > budget:
-                            degraded.append("output_budget")
-                            break
-                        results.append(evidence)
-                        budget -= cost
-        except TimeoutError:
-            return {**report, "status": "error", "degradation": ["search_timeout"]}
+        results = []
+        for hit in (*definitions, *(_live_evidence(self.root, row) for row in text["matches"])):
+            locator = hit["file_path"], hit["start_line"], hit["file_revision"]
+            if locator in seen:
+                continue
+            if len(results) == limit:
+                degradation.append("result_limit")
+                break
+            cost = len(json.dumps(hit, ensure_ascii=False).encode("utf-8"))
+            if cost > budget:
+                degradation.append("output_budget")
+                break
+            seen.add(locator)
+            budget -= cost
+            results.append(hit)
         return {
             **report,
             "source_root": source.relative_to(self.root).as_posix(),
             "count": len(results),
             "results": results,
-            "strategies_observed": ["lexical"] if results else [],
-            "retrieval_components": ["live_text"],
-            **({"skipped": dict(skipped)} if skipped else {}),
+            "strategies_observed": list(dict.fromkeys(row["strategy"] for row in results)),
+            "retrieval_components": components,
+            "degradation": list(dict.fromkeys(degradation)),
+            **({"skipped": text["skipped"]} if text["skipped"] else {}),
+            **({"status": "error", "error": text["error"]} if "error" in text and not results else {}),
         }
+
+    @staticmethod
+    async def _live_symbols(navigator, source, grants, name, pattern, text_search):
+        deadline = asyncio.get_running_loop().time() + navigator.timeout
+        budget = SearchBudget(navigator.timeout)
+
+        def accepts_path(path: Path) -> bool:
+            if not path.is_relative_to(source) or any(
+                part.lower() in {".git", ".hg", ".svn"} for part in path.relative_to(source).parts
+            ):
+                return False
+            grant = next((root for root in grants if path.is_relative_to(root)), None)
+            return grant is not None and inherited_ignore_rules(grant, path, directory=False, budget=budget) is not None
+
+        try:
+            reports, limited = await navigator.workspace_symbols(name, pattern, accepts_path, deadline)
+            matches = (await text_search)["matches"]
+            await navigator.find_definitions(reports, matches, pattern, accepts_path, deadline)
+            return reports, limited
+        finally:
+            budget.stop.set()
+
+    @staticmethod
+    async def _live_text(files: FilesPlugin, pattern: str, roots: list[Path], limit: int) -> dict:
+        matches: list[dict] = []
+        skipped: Counter[str] = Counter()
+        truncated = False
+        failure = {"matches": [], "skipped": {}}
+        try:
+            async with asyncio.timeout(files.search_timeout):
+                for root in roots:
+                    if len(matches) == limit:
+                        truncated = True
+                        break
+                    page = await files.grep(pattern, str(root), max_results=limit - len(matches), include_ignored=False)
+                    if "error" in page:
+                        return {
+                            **failure, "error": page["error"],
+                            "degradation": [page.get("code", "lexical_unavailable")],
+                        }
+                    matches.extend(page["matches"])
+                    skipped.update(page.get("skipped", {}))
+                    truncated |= page["truncated"]
+        except TimeoutError:
+            return {**failure, "error": "The live search ran out of time", "degradation": ["search_timeout"]}
+        return {"matches": matches, "skipped": dict(skipped), "degradation": ["result_limit"] if truncated else []}
 
     async def search(
         self,

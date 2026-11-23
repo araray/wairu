@@ -51,6 +51,7 @@ from wairu.plugins.lexical_search import (
     discover_files,
     display_lines,
     inherited_ignore_rules,
+    line_match,
     snapshot_text,
 )
 from wairu.plugins.line_reader import MAX_TAIL_LINES, read_line_page
@@ -71,7 +72,6 @@ _DEFAULT_MAX_GREP: int = 200  # max matching lines returned by grep
 _DEFAULT_MAX_GREP_FILE_BYTES: int = 5_000_000  # skip files larger than this in grep
 _DEFAULT_MAX_GLOB: int = 1_000  # max paths returned by glob
 _SEARCH_REPLY_BYTES = 64 * 1024
-_GREP_PREVIEW_CHARS = 500
 _SEARCH_SECONDS = 30.0
 PRE_PAGE_GLOB_DESCRIPTION = (
     "Find files whose name matches a glob pattern (e.g. '**/*.py', "
@@ -385,14 +385,7 @@ class FilesPlugin(WairuPlugin):
                 if (found := budget.match(pattern_regex, line)) is None:
                     continue
                 revision = revision or byte_revision(payload)
-                start = max(0, min(found.start() - 100, len(line) - _GREP_PREVIEW_CHARS))
-                match = {
-                    "file": str(file_path), "line": lineno, "content": line[start:start + _GREP_PREVIEW_CHARS],
-                    "revision": revision, "column": found.start(), "end_column": found.end(), "content_offset": start,
-                    "next_read": {"path": str(file_path), "offset": lineno, "limit": 1, "column_offset": start,
-                                  "expected_revision": revision, "max_chars": 1024},
-                }
-                if not page.add(match):
+                if not page.add(line_match(file_path, lineno, line, revision, found.start(), found.end())):
                     break
             if page.truncated:
                 break

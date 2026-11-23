@@ -95,7 +95,11 @@ class PluginRegistry:
     async def _load_builtin_plugins(self) -> None:
         """Load built-in plugins from ``wairu.plugins.builtin``."""
         try:
-            from wairu.plugins.builtin import BUILTIN_PLUGINS
+            from wairu.plugins.builtin import (
+                BUILTIN_PLUGINS,
+                LanguageNavigationPlugin,
+                SemantiscanPlugin,
+            )
 
             for plugin_class in BUILTIN_PLUGINS:
                 config = None
@@ -109,6 +113,11 @@ class PluginRegistry:
                 await self._load_plugin_class(plugin_class, source="builtin", config=config)
                 if self.auto_enable_builtin:
                     self._enabled.add(plugin_class.name)
+
+            search = self._plugins.get("semantiscan")
+            navigation = self._plugins.get("lsp")
+            if isinstance(search, SemantiscanPlugin) and isinstance(navigation, LanguageNavigationPlugin):
+                search.set_navigator(lambda: navigation.navigator if self.is_enabled("lsp") else None)
         except ImportError:
             logger.debug("No built-in plugins found (wairu.plugins.builtin import failed)")
         except Exception as e:

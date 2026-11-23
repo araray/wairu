@@ -8,6 +8,7 @@ import math
 import os
 import re
 import shutil
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import lru_cache
@@ -15,6 +16,9 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from urllib.request import url2pathname
 
+import regex
+
+from wairu.plugins.lexical_search import line_match
 from wairu.plugins.text_edits import byte_revision, decode_editable
 from wairu.plugins.workspace import resolve_workspace_path
 from wairu.sessions.lsp_transport import LspError, StdioLanguageServer
@@ -34,6 +38,8 @@ _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _SUFFIX = re.compile(r"\.[a-z0-9][a-z0-9_+-]{0,31}")
 _REVISION = re.compile(r"sha256:[0-9a-f]{64}")
 _ENCODINGS = ("utf-16", "utf-8", "utf-32")
+_WORKSPACE_SYMBOL_SERVERS = 4
+_EXTRA_SEARCH_NEWLINE = re.compile(r"[\v\f\x1c-\x1e\x85\u2028\u2029]")
 
 
 @dataclass(frozen=True)
@@ -170,6 +176,22 @@ def _has_provider(value):
     return value is True or isinstance(value, dict)
 
 
+def _symbol_match(path, document, bounds, pattern, kind=None):
+    if _EXTRA_SEARCH_NEWLINE.search(document.text):
+        raise ValueError("Workspace symbol line numbers differ from numbered reads")
+    start, end = bounds["start"], bounds["end"]
+    line = start["line"]
+    text = document.lines[line - 1]
+    stop = end["column_offset"] if end["line"] == line else len(text)
+    match = pattern.search(text, pos=start["column_offset"], timeout=0.1)
+    if match is None or match.end() > stop:
+        raise ValueError("Workspace symbol does not match the current source at its location")
+    return {
+        **line_match(path, line, text, document.revision, match.start(), match.end()),
+        "kind": kind if type(kind) is int and 1 <= kind <= 26 else None,
+    }
+
+
 class WorkspaceNavigator:
     def __init__(self, workspace, settings, *, allowed_dirs=()):
         self.root = Path(workspace).resolve(strict=True)
@@ -199,7 +221,7 @@ class WorkspaceNavigator:
             raise LspError("invalid_path", "Supply a workspace source file")
         return path
 
-    def _uri(self, uri):
+    def _uri(self, uri, *, canonical=False):
         if not isinstance(uri, str):
             raise ValueError("Missing file URI")
         parsed = urlsplit(uri)
@@ -211,7 +233,10 @@ class WorkspaceNavigator:
             value = unquote(parsed.path, errors="strict")
         if not Path(value).is_absolute():
             raise ValueError("Location is not an absolute file URI")
-        return self._resolve(value)
+        path = self._resolve(value)
+        if canonical and Path(value) != path:
+            raise ValueError("This search requires a canonical source path")
+        return path
 
     async def _read(self, source, path, read_buffer):
         if source == "disk":
@@ -243,7 +268,8 @@ class WorkspaceNavigator:
                 "processId": os.getpid(), "rootUri": self.root.as_uri(), "workspaceFolders": [connection.folder],
                 "initializationOptions": profile.initialization_options,
                 "capabilities": {"general": {"positionEncodings": list(_ENCODINGS)},
-                                 "workspace": {"configuration": True, "workspaceFolders": True, "applyEdit": False},
+                                 "workspace": {"configuration": True, "workspaceFolders": True, "applyEdit": False,
+                                               "symbol": {"dynamicRegistration": False}},
                                  "textDocument": {"documentSymbol": {"hierarchicalDocumentSymbolSupport": True},
                                                   "publishDiagnostics": {"versionSupport": True},
                                                   "diagnostic": {"relatedDocumentSupport": False},
@@ -274,8 +300,114 @@ class WorkspaceNavigator:
             for connection, _, _ in states.values():
                 await connection.close()
 
+    async def workspace_symbols(
+        self, name: str, pattern: str, accepts_path: Callable[[Path], bool], deadline: float,
+    ) -> tuple[list[dict], bool]:
+        """Find exact disk-backed workspace symbols within the caller's search scope."""
+        profiles = list({profile.name: profile for profile in self.profiles.values()}.values())
+        selected = profiles[:_WORKSPACE_SYMBOL_SERVERS]
+        if not selected:
+            return [], False
+        try:
+            async with asyncio.timeout_at(deadline):
+                await self.lock.acquire()
+        except TimeoutError:
+            return [{"server": profile.name, "status": "busy"} for profile in selected], len(profiles) > len(selected)
+        try:
+            async with asyncio.TaskGroup() as group:
+                requests = [
+                    group.create_task(self._workspace_symbols_for(profile, name, pattern, accepts_path, deadline))
+                    for profile in selected
+                ]
+            reports = [request.result() for request in requests]
+        finally:
+            self.lock.release()
+        return reports, len(profiles) > len(selected)
+
+    async def _workspace_symbols_for(self, profile, name, pattern, accepts_path, deadline):
+        try:
+            async with asyncio.timeout_at(deadline):
+                server, caps, encoding = await self._server(profile)
+                if not _has_provider(caps.get("workspaceSymbolProvider")):
+                    return {"server": profile.name, "status": "unsupported"}
+                raw = await server.request("workspace/symbol", {"query": name})
+                results = await asyncio.to_thread(
+                    self._workspace_symbol_results, raw, name, pattern, encoding, accepts_path,
+                )
+        except TimeoutError:
+            await self._drop(profile.name)
+            return {"server": profile.name, "status": "timeout"}
+        except asyncio.CancelledError:
+            await self._drop(profile.name)
+            raise
+        except LspError as exc:
+            if exc.code == "transport":
+                await self._drop(profile.name)
+            return {"server": profile.name, "status": exc.code}
+        return {"server": profile.name, "status": "success", **results}
+
+    def _workspace_symbol_results(self, raw, name, pattern, encoding, accepts_path):
+        exact = regex.compile(pattern, regex.VERSION0)
+        snapshots = lru_cache(maxsize=8)(_disk_document)
+
+        def named(rows):
+            for row in rows:
+                label = row.get("name") if isinstance(row, dict) else None
+                if isinstance(label, str) and label.rsplit(".", 1)[-1].rsplit("::", 1)[-1] == name:
+                    yield row
+
+        def symbol(row):
+            location = row.get("location")
+            if not isinstance(location, dict):
+                raise ValueError("Missing workspace symbol location")
+            path = self._uri(location.get("uri"), canonical=True)
+            if not accepts_path(path):
+                raise ValueError("Workspace symbol is outside the search scope")
+            document = snapshots(path)
+            return _symbol_match(path, document, _range(location.get("range"), document, encoding), exact, row.get("kind"))
+
+        return self._collect("matches", raw, symbol, walk=named)
+
+    async def find_definitions(
+        self, reports: list[dict], matches: list[dict], pattern: str, accepts_path, deadline: float,
+    ) -> None:
+        """Ask a cold or workspace-symbol-limited server about current text hits."""
+        if not matches:
+            return
+        lookup = (regex.compile(pattern, regex.VERSION0), accepts_path)
+        for report in reports:
+            if report["status"] not in {"success", "unsupported"} or report.get("matches"):
+                continue
+            candidates = [
+                row for row in matches
+                if (profile := self.profiles.get(Path(row["file"]).suffix.lower())) and profile.name == report["server"]
+                and Path(row["file"]).is_relative_to(self.root)
+            ]
+            try:
+                async with asyncio.timeout_at(deadline):
+                    for row in candidates[:2]:
+                        try:
+                            response = await self.query(
+                                "definition", row["file"], row["line"], row["column"],
+                                expected_revision=row["revision"], source="disk", symbol_lookup=lookup,
+                            )
+                        except LspError as exc:
+                            report["definition_status"] = exc.code
+                            if exc.code in {"outside_workspace", "stale_document", "invalid_position"}:
+                                continue
+                            break
+                        report["definition_status"] = "success"
+                        report["omitted"] = report.get("omitted", 0) + response["omitted"]
+                        report["truncated"] = report.get("truncated", False) or response["truncated"]
+                        if response["locations"]:
+                            report["matches"] = response["locations"]
+                            report["method"] = "definition"
+                            break
+            except TimeoutError:
+                report["definition_status"] = "timeout"
+
     async def query(self, operation, file_path, line=None, character=None, *,
-                    expected_revision="", source="auto", read_buffer=None):
+                    expected_revision="", source="auto", read_buffer=None, symbol_lookup=None):
         if not isinstance(operation, str) or operation not in OPERATIONS:
             raise LspError("invalid_operation", "Choose definition, references, implementation, hover, symbols or diagnostics")
         if source not in ("auto", "editor", "disk"):
@@ -283,6 +415,8 @@ class WorkspaceNavigator:
         if not isinstance(expected_revision, str) or (expected_revision and not _REVISION.fullmatch(expected_revision)):
             raise LspError("invalid_revision", "Use a sha256 document revision from a previous read")
         path = self._resolve(file_path)
+        if symbol_lookup is not None and path != Path(file_path):
+            raise LspError("outside_workspace", "The text match path changed")
         if not (profile := self.profiles.get(path.suffix.lower())):
             raise LspError("unavailable", "No configured language server handles this file type")
         source = ("editor" if read_buffer is not None else "disk") if source == "auto" else source
@@ -298,9 +432,14 @@ class WorkspaceNavigator:
                 document = await self._read(source, path, read_buffer)
                 if expected_revision and expected_revision != document.revision:
                     raise LspError("stale_document", "The document changed. Read the current revision and retry.")
+                if symbol_lookup is not None:
+                    if (_EXTRA_SEARCH_NEWLINE.search(document.text) or not 1 <= line <= len(document.lines)
+                            or not 0 <= character < len(document.lines[line - 1])):
+                        raise LspError("invalid_position", "The text match does not address this document")
+                    character = _units(document.lines[line - 1][:character], "utf-16") + 1
                 if operation in _POSITIONAL:
                     _position(document, line, character, "utf-16")
-                result = await self._query(profile, operation, path, document, line, character)
+                result = await self._query(profile, operation, path, document, line, character, symbol_lookup)
                 try:
                     same = (self._resolve(file_path) == path
                             and (await self._read(source, path, read_buffer)).revision == document.revision)
@@ -322,7 +461,7 @@ class WorkspaceNavigator:
         finally:
             self.lock.release()
 
-    async def _query(self, profile, operation, path, document, line, character):
+    async def _query(self, profile, operation, path, document, line, character, symbol_lookup):
         server, caps, encoding = await self._server(profile)
         sync = caps.get("textDocumentSync")
         if not ((type(sync) is int and sync in (1, 2)) or (isinstance(sync, dict) and sync.get("openClose") is True)):
@@ -359,13 +498,13 @@ class WorkspaceNavigator:
             with suppress(LspError):
                 async with asyncio.timeout(0.2):
                     await server.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
-        report = await asyncio.to_thread(self._result, operation, raw, path, document, encoding)
+        report = await asyncio.to_thread(self._result, operation, raw, path, document, encoding, symbol_lookup)
         return {"operation": operation, "server": profile.name, "position_encoding": encoding, "document": {
             "path": path.relative_to(self.root).as_posix(), "revision": document.revision,
             "source": document.source, "version": version,
         }, **report}
 
-    def _result(self, operation, raw, source_path, document, encoding):
+    def _result(self, operation, raw, source_path, document, encoding, symbol_lookup=None):
         if operation == "hover":
             if raw is None:
                 return {"hover": None}
@@ -390,11 +529,14 @@ class WorkspaceNavigator:
 
         def location(row):
             link = "targetUri" in row
-            path = self._uri(row.get("targetUri" if link else "uri"))
+            path = self._uri(row.get("targetUri" if link else "uri"), canonical=symbol_lookup is not None)
+            if symbol_lookup is not None and not symbol_lookup[1](path):
+                raise ValueError("Definition is outside the search scope")
             current = document if path == source_path else target_snapshot(path)
-            return {"path": path.relative_to(self.root).as_posix(), "range": _range(
-                row.get("targetSelectionRange" if link else "range"), current, encoding,
-            ), "observed_revision": current.revision}
+            bounds = _range(row.get("targetSelectionRange" if link else "range"), current, encoding)
+            if symbol_lookup is not None:
+                return _symbol_match(path, current, bounds, symbol_lookup[0])
+            return {"path": path.relative_to(self.root).as_posix(), "range": bounds, "observed_revision": current.revision}
 
         if operation == "symbols":
             def symbols(rows, depth=0):
