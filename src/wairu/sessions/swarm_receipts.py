@@ -39,6 +39,7 @@ from wairu.sessions.swarm_streams import (
     GUARDED_WORKER_TRANSPORT,
     RecordedWorker,
 )
+from wairu.sessions.swarm_submissions import operator_admission
 from wairu.sessions.swarm_wake import admit_wake
 from wairu.sessions.swarm_worktrees import (
     member_worktrees,
@@ -82,6 +83,7 @@ class SwarmReceipts(JournalWriter):
                 raise ValueError("Invalid guarded worker steering admission")
             if body.get("worker_transport") and body.get("steering") and "guarded_inputs" not in body:
                 raise ValueError("Guarded worker steering requires an input binding")
+            operator_admission(body, self.workspace)
             _buffered_checkpoint(body)
             _worker_compaction(body)
             _nested_binding(body)
@@ -270,7 +272,7 @@ def _buffered_checkpoint(body: dict[str, Any]) -> dict | None:
         or type(checkpoint["version"]) is not int or checkpoint["version"] != BUFFERED_WORKER_CHECKPOINT
         or not isinstance(checkpoint["readers"], list)
         or not all(isinstance(checkpoint[key], str) and checkpoint[key] for key in ("store", "system"))
-        or not body.get("parent_effect") or body.get("route_schedule") != 1
+        or not (body.get("parent_effect") or body.get("operator_submission")) or body.get("route_schedule") != 1
         or any(field in body for field in ("worker_transport", "budget_id", "peer_messages", "peer_group", "wake_request"))
     ):
         raise ValueError("Invalid buffered worker checkpoint admission")
@@ -399,6 +401,7 @@ def read_swarm(
         raise ValueError("Missing swarm admission record")
     opened = events[0]["body"]
     transport = opened.get("worker_transport")
+    operator = operator_admission(opened, workspace)
     checkpoint = _buffered_checkpoint(opened)
     compaction = _worker_compaction(opened)
     nesting = _nested_binding(opened)
@@ -568,6 +571,7 @@ def read_swarm(
     effect = opened.get("parent_effect") or {}
     workflow = effect.get("workflow")
     return {
+        **({"submission": "operator"} if operator else {}),
         **({"workflow": {"run": workflow, "step": opened["parent_effect"]["step"]}} if workflow else {}),
         **({"goal": {"id": effect["goal"], "round": effect["ordinal"], "at": effect["at"]}} if "goal" in effect else {}),
         **({"peer_messages": opened["peer_messages"], "peer_messages_revoked": peer_revoked(

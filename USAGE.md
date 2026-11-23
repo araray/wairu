@@ -867,6 +867,46 @@ Recover an interrupted child through the original root reviewer with
 `/swarm recover ROOT --generation G --member N`. Inspect an unconfirmed child
 request before authorizing the root retry with `--retry-unknown`.
 
+### Run exact swarm assignments from a file
+
+Use `wairu swarm run` when you already know what each reviewer should do.
+Save a manifest as `reviews.json` using a configured route and workspace paths.
+
+```json
+{
+  "description": "Review parser and formatter changes",
+  "prompt_template": "Review {{item}} for regressions and cite the relevant lines.",
+  "items": ["src/parser.py", "src/formatter.py"],
+  "model": "deepseek/deepseek-flash",
+  "member_roles": ["wairu/subagents/roles/regression", null]
+}
+```
+
+```sh
+wairu swarm run --manifest reviews.json
+wairu swarm status BATCH_ID
+wairu swarm attach BATCH_ID
+wairu swarm resume BATCH_ID --generation 1 --member 2
+```
+
+The command sends the assignments directly to the workers. Replace `BATCH_ID`
+with the `batch_id` from the JSON report or find it in `wairu swarm list` while
+the batch runs.
+Each worker uses built-in readers within the current workspace and any narrower
+configured roots. The manifest accepts a single `model` or one `member_models`
+route per fresh item. A concrete Wairu default provider and model can supply the
+route when both fields are omitted. Use `--budget ID` for guarded streaming or
+for a `pool:NAME` route. The unbudgeted path uses persistent llmcore storage for
+native recovery.
+
+Supply `--request-id UUID` if you want repeat invocation to return the same
+batch from the journal. A different manifest under that ID fails. For recovery,
+inspect the current `generation` and select unfinished members explicitly or
+use `--failed`. `--retry-unknown` authorizes a retry when a previous request
+may already have reached the provider. A new assignment for an existing worker
+uses `resume_agent_ids` in a fresh manifest. Copy the `agent_id` from a prior
+operator batch in the same workspace and reuse its budget if it had one.
+
 ### Give a previous reviewer a new assignment
 
 In the same lite parent session, enable `/swarm on` and ask Wairu to follow up

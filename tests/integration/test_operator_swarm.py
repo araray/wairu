@@ -1,0 +1,162 @@
+"""Submit and recover an exact worker roster from the real CLI and a local adapter."""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+import wairu
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.swarm_receipts import read_swarm
+
+REQUEST_ID = "84a006c9-189a-47c6-84ff-6ca867226790"
+ROLE = "wairu/subagents/roles/regression"
+
+
+class DirectReviews:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.requests = []
+        self.failures = []
+        self.held = threading.Event()
+        self.release = threading.Event()
+        self.beta_deliveries = []
+
+    def answer(self, body):
+        messages = body["messages"]
+        tools = {tool["function"]["name"] for tool in body.get("tools", [])}
+        if not tools <= {"list_dir", "grep", "glob", "read_file", "read_file_lines"}:
+            raise ValueError(f"Unexpected direct swarm tool catalog {tools}")
+        assignment = next(row["content"] for row in messages if row["role"] == "user").removeprefix("Task: ")
+        system = next(row["content"] for row in messages if row["role"] == "system")
+        if ("Trace the changed behavior" in system) != (assignment == "Inspect alpha.txt for review."):
+            raise ValueError("Unexpected role assigned to a worker")
+        last = messages[-1]
+        if last["content"] == (
+            "Continue your previous review with this new assignment.\n\n"
+            "Task: Recheck your original evidence and keep attribution."
+        ):
+            if "1|Alpha source" not in json.dumps(messages):
+                raise ValueError("Continuation lost its original read")
+            return "Alpha follow-up verified. GOAL_COMPLETE"
+        expected = {"Inspect alpha.txt for review.": "alpha.txt", "Inspect beta.txt for review.": "beta.txt"}
+        name = expected[assignment]
+        if last["content"] == f"Task: {assignment}":
+            if "read_file_lines" not in tools:
+                raise ValueError("Worker cannot access its native reader")
+            return "inspect", "read_file_lines", {"path": name, "offset": 1, "limit": 1}
+        feedback = next(row["content"] for row in reversed(messages) if row["role"] == "tool")
+        rows = json.loads(feedback)["lines"]
+        if rows != [f"1|{name.split('.')[0].title()} source"]:
+            raise ValueError(f"Unexpected native read {rows}")
+        if name == "beta.txt":
+            self.beta_deliveries.append(feedback)
+            if len(self.beta_deliveries) == 1:
+                def hold():
+                    self.held.set()
+                    self.release.wait(30)
+                    return "Interrupted beta result. GOAL_COMPLETE"
+
+                return hold
+        return f"Verified {name}. GOAL_COMPLETE"
+
+
+@pytest.mark.parametrize("guarded", [False, True], ids=["buffered", "guarded"])
+def test_operator_swarm_reuses_submission_and_recovers_only_the_selected_worker(tmp_path, monkeypatch, guarded):
+    pytest.importorskip("openai")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "alpha.txt").write_text("Alpha source\n")
+    (workspace / "beta.txt").write_text("Beta source\n")
+    manifest = tmp_path / "review.json"
+    spec = {
+        "description": "Direct review",
+        "prompt_template": "Inspect {{item}} for review.",
+        "items": ["alpha.txt", "beta.txt"],
+        "model": f"deepseek/{fixture.MODEL}",
+        "member_roles": [ROLE, None],
+    }
+    manifest.write_text(json.dumps(spec))
+    script = DirectReviews()
+    with fixture.serve(script) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        prefix = ["-c", "from wairu.cli.main import main; main()", "--config", str(tmp_path / "wairu.toml"), "swarm"]
+
+        def cli(*args, ok=True, cwd=workspace):
+            code, expired, output, error = fixture.invoke(sys.executable, [*prefix, *args], env, cwd, 35)
+            assert not expired
+            assert (code == 0) == ok, error.decode(errors="replace")
+            return json.loads(output) if ok else error.decode(errors="replace")
+
+        duplicate = tmp_path / "duplicate.json"
+        duplicate.write_text('{"description":"a","description":"b"}')
+        assert "Duplicate swarm manifest key" in cli("run", "--manifest", str(duplicate), ok=False)
+        assert not script.requests and cli("list") == []
+
+        options = ()
+        if guarded:
+            code, expired, output, error = fixture.invoke(
+                sys.executable, [*prefix[:-1], "budget", "create", "--usd", "1", "--max-output-tokens", "320"],
+                env, workspace, 20,
+            )
+            assert code == 0 and not expired, error.decode(errors="replace")
+            options = ("--budget", json.loads(output)["budget_id"])
+        launch = ("run", "--manifest", str(manifest), "--request-id", REQUEST_ID, *options)
+        with subprocess.Popen([sys.executable, *prefix, *launch], cwd=workspace, env=env, start_new_session=True,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            try:
+                deadline = time.monotonic() + 30
+                while not script.held.wait(.05):
+                    if process.poll() is not None:
+                        output, error = process.communicate()
+                        pytest.fail((error or output).decode(errors="replace"))
+                    assert time.monotonic() < deadline, script.failures
+                [row] = journal.streams(str(workspace), "swarm")
+                batch = row["id"]
+                deadline = time.monotonic() + 20
+                while (first := read_swarm(journal, str(workspace), batch))["members"][0]["state"] != "completed":
+                    assert process.poll() is None and time.monotonic() < deadline
+                    time.sleep(0.025)
+                before = len(script.requests)
+                readback = cli(*launch)
+                assert readback["batch_id"] == batch and readback["submission_reused"]
+                assert len(script.requests) == before == 4
+            finally:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGKILL)
+                _, error = process.communicate(timeout=10)
+                script.release.set()
+            assert process.returncode == -signal.SIGKILL, error.decode(errors="replace")
+
+        manifest.write_text(json.dumps({**spec, "items": ["beta.txt", "alpha.txt"]}))
+        assert "different swarm submission" in cli(*launch, ok=False)
+        assert "Stale generation" in cli("resume", batch, "--generation", "2", "--member", "2", ok=False)
+        assert "in this workspace" in cli("resume", batch, "--generation", "1", ok=False, cwd=tmp_path)
+        assert len(script.requests) == before
+
+        after = cli("resume", batch, "--generation", "1", "--member", "2", "--retry-unknown")
+        assert after["generation"] == 2 and after["state"] == "completed"
+        assert after["members"][0] == first["members"][0]
+        assert after["members"][1]["result"]["summary"] == "Verified beta.txt."
+        assert len(script.requests) == before + 1 and len(set(script.beta_deliveries)) == 1
+
+        alpha = after["members"][0]["agent_id"]
+        manifest.write_text(json.dumps({
+            "description": "Continue alpha", "resume_agent_ids": {alpha: "Recheck your original evidence and keep attribution."},
+        }))
+        continued = cli("run", "--manifest", str(manifest), *options)
+        [reviewer] = continued["members"]
+        assert reviewer["agent_id"] == alpha and reviewer["role"] == after["members"][0]["role"]
+        assert reviewer["result"]["summary"] == "Alpha follow-up verified."
+        assert len(script.requests) == before + 2 and not script.failures

@@ -71,6 +71,7 @@ from wairu.sessions.swarm_streams import (
     GUARDED_WORKER_TRANSPORT,
     RecordedWorker,
 )
+from wairu.sessions.swarm_submissions import OperatorSubmission, operator_manifest
 from wairu.sessions.swarm_wake import block_wake, list_wakes, read_wake, request_wake, wake_compaction
 from wairu.sessions.swarm_worktrees import ASSIGNMENT_ID, WorkerCheckout, member_worktrees, worker_settlement
 from wairu.sessions.verified_goals import GoalConversationBusy, GoalRevisionChanged
@@ -799,6 +800,7 @@ class LocalSwarm:
         _goal_at: int | None = None,
         _delegating_worker: RecordedWorker | None = None,
         _delegated_system: str | None = None,
+        _operator_submission: OperatorSubmission | None = None,
     ) -> dict[str, Any]:
         if reason := self._unavailable():
             return {"ok": False, "error": reason}
@@ -911,14 +913,22 @@ class LocalSwarm:
             )
             receipt = SwarmReceipts(
                 self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id,
-                _parent_effect["batch"] if _parent_effect else None,
+                _operator_submission.batch if _operator_submission else _parent_effect["batch"] if _parent_effect else None,
                 goal_at=_goal_at,
             )
             with receipt.claim():
+                if _operator_submission and await asyncio.to_thread(
+                    operator_manifest, self.journal, receipt.workspace, receipt.id, submission=_operator_submission,
+                ):
+                    return {"ok": True, "batch_id": receipt.id, "reused": True}
                 scoped, policy = await asyncio.to_thread(self.plugin.review_scope)
                 worker_store = None
-                if (_parent_effect or assignments) and not (budget_id or self.allow_peers or self.peer_group or _wake_request):
+                if (_parent_effect or assignments or _operator_submission) and not (
+                    budget_id or self.allow_peers or self.peer_group or _wake_request
+                ):
                     worker_store = self.plugin.buffered_worker_store()
+                if _operator_submission and not (guarded or worker_store):
+                    raise ValueError("Operator swarms require a persistent llmcore session store for recovery")
                 checkout_mounts, worktree_scope, worktree_manifest = {}, None, {}
                 if any(selected_roles) or requests or worker_store or self.nested_reviewers or nested_parent:
                     scoped = freeze_readers(scoped)
@@ -1058,6 +1068,7 @@ class LocalSwarm:
                         **({"peer_wake_tools": wake_tools} if wake_tools else {}),
                         **({"wake_request": _wake_request} if _wake_request else {}),
                         **({"parent_effect": _parent_effect} if _parent_effect else {}),
+                        **({"operator_submission": _operator_submission.record()} if _operator_submission else {}),
                         **({"worker_checkpoint": worker_checkpoint} if worker_checkpoint else {}),
                         **({"worker_compaction": compaction, "worker_compaction_binding": contract_digest(compaction)}
                            if compaction else {}),

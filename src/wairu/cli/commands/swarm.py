@@ -1,5 +1,6 @@
-"""Inspect the durable roster for local review batches from a second terminal."""
+"""Run, recover and inspect durable local review batches."""
 
+import asyncio
 import json
 import sqlite3
 import uuid
@@ -28,11 +29,124 @@ from wairu.sessions.swarm_peers import revoke_peers
 from wairu.sessions.swarm_reads import inspect_read_evidence, inspect_read_page
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import batch_retries, read_retry, request_retry
+from wairu.sessions.swarm_submissions import (
+    OperatorSubmission,
+    bootstrap_route,
+    continuation_routes,
+    fresh_routes,
+    operator_manifest,
+    operator_swarm,
+    read_submission,
+)
 from wairu.sessions.swarm_wake import list_wakes, read_wake, request_wake
 from wairu.sessions.swarm_wake_history import MAX_SEQUENCE, format_batch_wakes, read_batch_wakes
 
-app = typer.Typer(help="Inspect persisted review swarms in the current workspace.")
+app = typer.Typer(help="Run and inspect review swarms in the current workspace.")
 app.add_typer(board_app, name="board")
+
+
+async def _coordinate_operator(ctx, journal, workspace, routes, budget, action, *, roles=()):
+    from llmcore.exceptions import LLMCoreError
+
+    from wairu.cli.commands.print_cmd import _create_llmcore
+    from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+
+    options = ctx.obj or {}
+    config = options.get("early_config", {})
+    runtime = await asyncio.to_thread(build_grimoire_runtime, config.get("wairu", {}).get("grimoire", {}))
+    provider, model = bootstrap_route(routes)
+    try:
+        client = await _create_llmcore(options.get("config_path"), provider, model, grimoire_instance=runtime.grimoire)
+        try:
+            swarm = await operator_swarm(client, journal, workspace, config, runtime, routes=routes, budget=budget, roles=roles)
+            return await action(swarm)
+        finally:
+            await client.close()
+    except LLMCoreError as exc:
+        raise ValueError("The review worker model client could not be used") from exc
+
+
+@app.command("run")
+def run_swarm(
+    ctx: typer.Context,
+    manifest: Path = typer.Option(..., "--manifest", exists=True, dir_okay=False),
+    budget: str | None = typer.Option(None, "--budget", help="Use this workspace budget with native guarded streaming."),
+    request_id: str | None = typer.Option(None, "--request-id", help="Reuse this UUID to read the same batch."),
+) -> None:
+    """Run the exact read-only assignments in a JSON manifest without a parent model call."""
+    try:
+        journal, workspace = default_journal(), str(Path.cwd().resolve())
+        args = read_submission(manifest)
+        submission = OperatorSubmission.bind(workspace, request_id, args, budget)
+        if operator_manifest(journal, workspace, submission.batch, submission=submission):
+            reused = True
+        else:
+            config = (ctx.obj or {}).get("early_config", {})
+            routes = fresh_routes(args, config) + continuation_routes(journal, workspace, args.get("resume_agent_ids", {}))
+            roles = [role for role in args.get("member_roles", [args.get("role")]) if role]
+            if not roles:
+                args.pop("member_roles", None)
+
+            async def launch(swarm):
+                pins = {selector.split("@", 1)[0]: selector for selector in swarm.role_grants}
+                if "role" in args:
+                    args["role"] = pins[args["role"].split("@", 1)[0]]
+                elif "member_roles" in args:
+                    args["member_roles"] = [pins[role.split("@", 1)[0]] if role else None for role in args["member_roles"]]
+                return await swarm.run(**args, _operator_submission=submission)
+
+            result = asyncio.run(_coordinate_operator(ctx, journal, workspace, routes, budget, launch, roles=roles))
+            if not operator_manifest(journal, workspace, submission.batch, submission=submission):
+                raise ValueError(result.get("error", "Swarm submission was refused"))
+            reused = result.get("reused", False) or "batch_id" not in result
+        report = read_swarm(journal, workspace, submission.batch)
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps({**report, "submission_reused": reused}))
+
+
+@app.command("resume")
+def resume_swarm(
+    ctx: typer.Context,
+    batch_id: str,
+    generation: int = typer.Option(..., "--generation", min=1, help="Generation inspected in swarm status."),
+    member: list[int] | None = typer.Option(None, "--member", help="Repeat to select unfinished members."),
+    failed: bool = typer.Option(False, "--failed", help="Select only failed members."),
+    retry_unknown: bool = typer.Option(False, "--retry-unknown", help="Authorize retry when an earlier request might have run."),
+    restart: bool = typer.Option(False, "--restart", help="Start fresh sessions for explicitly selected buffered members."),
+) -> None:
+    """Recover a manifest-submitted batch from its saved route, role and reader scope."""
+    from wairu.sessions.swarm_retry import retry_candidate
+    from wairu.sessions.swarm_routes import manifest_routes
+
+    try:
+        journal, workspace = default_journal(), str(Path.cwd().resolve())
+        batch = uuid.UUID(batch_id).hex
+        opening = operator_manifest(journal, workspace, batch)
+        if opening is None:
+            raise ValueError("Unknown operator swarm in this workspace")
+        roster = read_swarm(journal, workspace, batch)
+        if roster["generation"] != generation:
+            raise ValueError(f"Stale generation {generation}. This swarm is on generation {roster['generation']}")
+        if failed:
+            if member or restart:
+                raise ValueError("Use --failed or select workers explicitly with --member")
+            member = [row["ordinal"] for row in roster["members"] if row["state"] == "failed" and retry_candidate(row)]
+            if not member:
+                raise ValueError("There are no failed members to resume")
+        routes = [route.grant for route in manifest_routes(opening) if route]
+
+        async def recover(swarm):
+            return await swarm.resume(batch, generation=generation, members=member or None,
+                                      retry_unknown=retry_unknown, restart=restart)
+
+        result = asyncio.run(_coordinate_operator(ctx, journal, workspace, routes, opening.get("budget_id"), recover))
+        if "batch_id" not in result:
+            raise ValueError(result.get("error", "Swarm recovery was refused"))
+        report = read_swarm(journal, workspace, batch)
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(report))
 
 
 @app.command("roles")
@@ -425,8 +539,6 @@ def attach(
     socket_path: Path | None = typer.Option(None, "--socket", help="Use a shared local Wairu host."),
 ) -> None:
     """Open the live AVUI member graph in this terminal."""
-    import asyncio
-
     try:
         from wairu.tui.swarm_inspector import SwarmInspector
     except ImportError as exc:
