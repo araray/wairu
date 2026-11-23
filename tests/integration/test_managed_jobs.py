@@ -252,8 +252,29 @@ raise SystemExit(7)
         file.write_bytes(b"newer local bytes")
         assert "File exists" in cli(*export, *pin, fail=True)
         assert file.read_bytes() == b"newer local bytes"
+        (tmp_path / "alias.bin").symlink_to(file)
+        assert "File exists" in cli("export", "artifact", "build/blob", "alias.bin", *pin, fail=True)
+        assert file.read_bytes() == b"newer local bytes" and (tmp_path / "alias.bin").is_symlink()
         assert cli("export", "artifact", "empty", "empty.bin", *pin)["artifact"]["byte_count"] == 0
     finally:
+        cli("remove", "artifact")
+
+    replacement = cli(
+        "start", "artifact", "--artifact", "pending", "--", "python3", "-c",
+        "import os,pathlib,time; "
+        "(pathlib.Path(os.environ['LLMCORE_ARTIFACT_DIR'])/'pending').write_bytes(b'partial'); time.sleep(60)",
+    )
+    current = ("--generation", replacement["handle"]["generation"])
+    try:
+        assert current != pin and "changed" in cli("artifacts", "artifact", *pin, fail=True)
+        assert "settle" in cli("artifacts", "artifact", *current, fail=True)
+        assert cli("stop", "artifact")["cancellation"] == "accepted"
+        assert cli("wait", "artifact")["state"] == "cancelled"
+        assert cli("artifacts", "artifact", *current)["artifacts"][0]["state"] == "unavailable"
+    finally:
+        if cli("show", "artifact")["state"] == "running":
+            cli("stop", "artifact")
+            cli("wait", "artifact")
         cli("remove", "artifact")
 
 
