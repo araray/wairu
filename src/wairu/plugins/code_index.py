@@ -594,7 +594,9 @@ class WorkspaceCodeIndex:
             roots = [root for root in grants if root.is_relative_to(source)]
         if not roots:
             return {**report, "status": "error", "error": "The search directory is outside the permitted directories"}
-        files = FilesPlugin({**files_config, "allowed_dirs": [str(root) for root in grants]})
+        files = FilesPlugin({
+            **files_config, "allowed_dirs": [str(root) for root in grants], "_canonical_search": True,
+        })
         await files.initialize()
         identifier = re.escape(query.strip())
         pattern = rf"(?<![\p{{XID_Continue}}$]){identifier}(?![\p{{XID_Continue}}$])"
@@ -618,8 +620,6 @@ class WorkspaceCodeIndex:
                             **report, "status": "error", "error": page["error"],
                             "degradation": [page.get("code", "lexical_unavailable")],
                         }
-                    if page["path"] != str(root):
-                        return {**report, "status": "error", "degradation": ["search_root_changed"]}
                     skipped.update(page.get("skipped", {}))
                     if page["truncated"] and "result_limit" not in degraded:
                         degraded.append("result_limit")

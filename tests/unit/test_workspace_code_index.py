@@ -98,6 +98,14 @@ async def test_auto_identifier_uses_live_bytes_with_grants_and_no_backend(reposi
     assert (await plugin.search_code("two words", strategy="lexical"))["status"] == "error"
     assert (await plugin.search_code("mySymbol", collection="../other"))["status"] == "error"
 
+    monkeypatch.chdir(workspace)
+    source.rename(workspace / "moved")
+    source.symlink_to(other, target_is_directory=True)
+    redirected = await plugin.search_code("mySymbol")
+    assert redirected["status"] == "error"
+    assert redirected["degradation"] == ["search_root_changed"]
+    assert redirected["results"] == []
+
 
 @pytest.mark.asyncio
 async def test_auto_search_preserves_index_scope_and_hybrid_ranking(repositories, backend, monkeypatch):

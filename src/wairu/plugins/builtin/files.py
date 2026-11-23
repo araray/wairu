@@ -327,6 +327,8 @@ class FilesPlugin(WairuPlugin):
             resolved = self._resolve(path)
         except PermissionError as exc:
             return {"error": str(exc)}
+        if self.config.get("_canonical_search") and resolved != Path(path):
+            return {"error": "The search directory changed since it was selected", "code": "search_root_changed"}
 
         if not resolved.exists():
             return {"error": f"Path not found: {path}"}
