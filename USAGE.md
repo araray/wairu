@@ -1057,6 +1057,26 @@ sender that already influenced another worker, or dispatching a recipient
 whose last request has an unknown outcome, requires `--retry-unknown`.
 The original receipt and its attempts stay visible.
 
+### Steer a whole swarm generation
+
+In the owner AVUI terminal, enter `/swarm broadcast TEXT` while a batch is
+running. In an attached swarm graph, use `/broadcast GENERATION TEXT` with
+the generation shown in the roster. Each open inbox gets one instruction.
+Closed or stopped inboxes are listed as skipped.
+
+From a shell, send and inspect a broadcast with the same ID.
+
+```sh
+wairu swarm broadcast BATCH_ID "Check the revised requirement" \
+  --parent SESSION_ID --generation 1 --broadcast-id revised-check
+wairu swarm broadcast-status BATCH_ID revised-check --parent SESSION_ID
+```
+
+The attached graph also accepts `/broadcast-status ID`. Each recipient moves
+from queued to delivered independently. Repeating the original broadcast with
+the same ID returns its original receipt, even after the swarm moves to a new
+generation.
+
 ### Steer a reviewer by its stable worker ID
 
 Copy the reviewer's `agent_id` and parent session from the swarm roster. A

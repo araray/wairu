@@ -49,6 +49,7 @@ from wairu.sessions.swarm_addresses import (
     read_worker_message,
     submit_worker_message,
 )
+from wairu.sessions.swarm_broadcast import broadcast_message, read_broadcast
 from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_control import request_member_stop
 from wairu.sessions.swarm_inbox import submit_message, validate_message_id, validate_message_text
@@ -77,13 +78,13 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "question.form.pending", "question.form.read",
          "question.background.list", "question.background.page", "question.background.read",
          "swarm.list", "swarm.tree", "swarm.read", "swarm.retry.status",
-         "swarm.address", "swarm.steer.status", "swarm.wake.status", "swarm.wake.history", "swarm.peer_authority.preview",
+         "swarm.address", "swarm.steer.status", "swarm.broadcast.status", "swarm.wake.status", "swarm.wake.history", "swarm.peer_authority.preview",
          "swarm.view", "swarm.view.page", "swarm.board.view", "swarm.board.history", "swarm.board.timeline", "swarm.board.page",
          "swarm.board.proposals", "swarm.board.proposal")
 _CONTROL = ("turn.submit", "turn.cancel", "turn.steer", "interaction.decide", "question.answer", "question.form.answer",
             "job.stop", "job.detach",
             "question.background.answer", "question.background.withdraw", "turn.provider_retry.authorize", "turn.archive",
-            "swarm.stop", "swarm.retry", "swarm.steer", "swarm.wake",
+            "swarm.stop", "swarm.retry", "swarm.steer", "swarm.wake", "swarm.broadcast",
             "swarm.steer.member", "swarm.peers.revoke", "swarm.peer_group.revoke", "swarm.peer_wake.revoke",
             "swarm.peer_authority.apply", "workflow.approval.decide", "swarm.board.decide", "swarm.board.decide_proposal")
 _MAX_CURSOR = 2**63 - 1
@@ -493,6 +494,23 @@ class HostService:
                 message, text = self._instruction(params)
                 parent = self._scope("swarm", batch)["parent"]
                 return submit_message(self.journal, self.workspace, parent, batch, member, generation, message, text)
+            case "swarm.broadcast" | "swarm.broadcast.status":
+                is_write = method == "swarm.broadcast"
+                require_fields(params, ("batch_id", "broadcast_id", "generation", "text") if is_write else
+                               ("batch_id", "broadcast_id"))
+                batch = _stream_id(params["batch_id"], "batch_id")
+                parent = self._scope("swarm", batch)["parent"]
+                broadcast = params["broadcast_id"]
+                try:
+                    validate_message_id(broadcast)
+                    if is_write:
+                        validate_message_text(params["text"])
+                except ValueError as exc:
+                    raise HostError("invalid_params", str(exc)) from exc
+                if is_write:
+                    generation = _number(params["generation"], "generation", 1)
+                    return broadcast_message(self.journal, self.workspace, parent, batch, generation, broadcast, params["text"])
+                return read_broadcast(self.journal, self.workspace, parent, batch, broadcast)
             case "swarm.peers.revoke":
                 require_fields(params, ("batch_id", "generation"))
                 batch = _stream_id(params["batch_id"], "batch_id")

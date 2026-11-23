@@ -14,6 +14,7 @@ from wairu.sessions.swarm_addresses import (
     read_worker_message,
     submit_worker_message,
 )
+from wairu.sessions.swarm_broadcast import broadcast_message, read_broadcast
 from wairu.sessions.swarm_control import request_member_stop
 from wairu.sessions.swarm_inbox import read_message, submit_message
 from wairu.sessions.swarm_peer_groups import (
@@ -194,6 +195,30 @@ def steer(
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(receipt))
+
+
+@app.command("broadcast")
+def broadcast(
+    batch_id: str, text: str, generation: int = typer.Option(..., min=1), parent: str = typer.Option(...),
+    broadcast_id: str | None = typer.Option(None, help="Reuse this ID to recover the same broadcast."),
+) -> None:
+    """Send one instruction to every active member of the reviewed generation."""
+    try:
+        receipt = broadcast_message(default_journal(), str(Path.cwd().resolve()), parent, batch_id, generation,
+                                    broadcast_id if broadcast_id is not None else uuid.uuid4().hex, text)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(receipt, ensure_ascii=False))
+
+
+@app.command("broadcast-status")
+def broadcast_status(batch_id: str, broadcast_id: str, parent: str = typer.Option(...)) -> None:
+    """Read the delivery state of each original broadcast recipient."""
+    try:
+        receipt = read_broadcast(default_journal(), str(Path.cwd().resolve()), parent, batch_id, broadcast_id)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(receipt, ensure_ascii=False))
 
 
 @app.command("address")

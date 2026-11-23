@@ -33,6 +33,7 @@ from wairu.host.client import HostConnectionError
 from wairu.host.service import HostService
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_addresses import worker_message_args
+from wairu.sessions.swarm_broadcast import format_broadcast
 from wairu.sessions.swarm_peer_authority import (
     PEER_AUTHORITY_PLAN,
     format_peer_authority,
@@ -62,6 +63,7 @@ _COMMAND_IDS = {
     "swarm.retry": "request_id",
     "swarm.steer": "message_id",
     "swarm.steer.member": "message_id",
+    "swarm.broadcast": "broadcast_id",
     "swarm.wake": "message_id",
     _PEER_APPLY: "command_id",
 }
@@ -134,6 +136,10 @@ class SwarmInspector(AgentTaskActionService):
             if self.last_roster.get("steering")
             else "Tab · /retry GEN CURSOR MEMBER … [--retry-unknown]"
         )
+        if self._permits("swarm.broadcast"):
+            hint += " · /broadcast GEN TEXT"
+        elif self._permits("swarm.broadcast.status"):
+            hint += " · /broadcast-status ID"
         if self.last_roster.get("peer_messages"):
             hint += " · /revoke-peers GENERATION"
         self.root.add_child(Label(hint))
@@ -182,6 +188,20 @@ class SwarmInspector(AgentTaskActionService):
                 return
             method = "swarm.wake" if parts[0] == "/wake-worker" else "swarm.steer"
             params = {"worker_id": worker, "target": target, "generation": generation, "text": text, "batch_id": self.batch}
+        elif parts[:1] == ["/broadcast"]:
+            if len(parts) != 3 or not parts[1].isascii() or not parts[1].isdecimal():
+                self._reject(done, "Enter /broadcast GENERATION TEXT")
+                return
+            target = self.batch
+            method = "swarm.broadcast"
+            params = {"batch_id": self.batch, "generation": int(parts[1]), "text": parts[2]}
+        elif parts[:1] == ["/broadcast-status"]:
+            if len(parts) != 2:
+                self._reject(done, "Enter /broadcast-status ID")
+                return
+            target = self.batch
+            method = "swarm.broadcast.status"
+            params = {"batch_id": self.batch, "broadcast_id": parts[1]}
         elif parts[:1] == ["/revoke-peer-wake"]:
             if len(parts) != 3 or parts[1] != self.last_roster.get("peer_group") or len(parts[2].split()) != 1:
                 self._reject(done, "Enter /revoke-peer-wake GROUP GRANT for the inspected group")
@@ -230,7 +250,9 @@ class SwarmInspector(AgentTaskActionService):
             except (ValueError, OSError, sqlite3.Error) as exc:
                 self._reject(done, str(exc))
             else:
-                if receipt.get("peer_messages") == "revoked":
+                if "broadcast_id" in receipt:
+                    self.status.set_text(format_broadcast(receipt))
+                elif receipt.get("peer_messages") == "revoked":
                     self.status.set_text(f"Peer messaging revoked for generation {receipt['generation']}")
                 elif receipt.get("revoked") and "activation_limit" in receipt:
                     self.status.set_text(f"Wake grant {receipt['id']} revoked")
@@ -553,7 +575,10 @@ class SwarmInspector(AgentTaskActionService):
         self.eligible = {key: tuple(value) for key, value in view["eligible"].items()}
         self.retryable = {key: tuple(value) for key, value in view["retryable"].items()}
         self.last_roster = view
-        if self.composer is None and (view["composer"] or _PEER_APPLY in optional):
+        if self.composer is None and (
+            view["composer"] or _PEER_APPLY in optional
+            or (view.get("steering") and self._permits("swarm.broadcast.status"))
+        ):
             self._show_composer()
         if (notice := view["retry_notice"]) and notice != (previous or {}).get("retry_notice"):
             self.status.set_text(notice)

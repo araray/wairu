@@ -24,6 +24,80 @@ def require_steering():
         pytest.skip("requires feedback forks")
 
 
+async def test_live_broadcast_tracks_two_workers_and_a_closed_inbox(tmp_path, monkeypatch):
+    require_steering()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    (tmp_path / "notes.txt").write_text("current evidence\n")
+    guidance = "Inspect the revised requirement."
+    entered = {name: asyncio.Event() for name in ("alpha", "beta")}
+    release = {name: asyncio.Event() for name in entered}
+    seen = []
+
+    async def generate(*, context, **kwargs):
+        last = context[-1].content
+        if last.startswith("Task: Review "):
+            name = last.removeprefix("Task: Review ")
+            if name in entered:
+                entered[name].set()
+                await release[name].wait()
+                return {"content": "", "model": "review", "message": {"content": "", "tool_calls": [{
+                    "id": name, "type": "function", "function": {
+                        "name": "read_file_lines", "arguments": json.dumps({"path": str(tmp_path / "notes.txt")}),
+                    },
+                }]}}
+        elif guidance in last:
+            tool = context[-2]
+            assert tool.role == "tool" and context[-3].tool_calls[0]["id"] == tool.tool_call_id
+            assert "current evidence" in tool.content and last.count(guidance) == 1
+            seen.append(tool.tool_call_id)
+        return {"content": "Reviewed. GOAL_COMPLETE", "model": "review"}
+
+    client, swarm = await open_swarm(tmp_path, generate_override=generate, max_parallel=3)
+    swarm.journal = default_journal()
+    work = asyncio.create_task(swarm.run("Review", "Review {{item}}", ["alpha", "beta", "completed"]))
+    try:
+        await asyncio.wait_for(asyncio.gather(*(event.wait() for event in entered.values())), 12)
+        [row] = swarm.journal.streams(str(tmp_path), "swarm")
+        batch = row["id"]
+        async with asyncio.timeout(12):
+            while True:
+                roster = await asyncio.to_thread(read_swarm, swarm.journal, str(tmp_path), batch)
+                if roster["members"][2]["state"] == "completed":
+                    break
+                await asyncio.sleep(0.025)
+        async with (connect_host(tmp_path, command=COMMAND) as writer,
+                    connect_host(tmp_path, command=COMMAND, read_only=True) as reader):
+            with pytest.raises(HostError) as denied:
+                await reader.broadcast_swarm(batch, "check", 1, guidance)
+            assert denied.value.error["code"] == "forbidden"
+            admitted = await writer.broadcast_swarm(batch, "check", 1, guidance)
+            assert [member["state"] for member in admitted["recipients"]] == ["queued", "queued", "skipped"]
+            release["alpha"].set()
+            async with asyncio.timeout(12):
+                while True:
+                    partial = await reader.swarm_broadcast(batch, "check")
+                    if partial["recipients"][0]["state"] == "delivered":
+                        break
+                    await asyncio.sleep(0.025)
+            assert [row["state"] for row in partial["recipients"]] == ["delivered", "queued", "skipped"]
+            assert guidance not in json.dumps(partial)
+            assert await writer.broadcast_swarm(batch, "check", 1, guidance) == admitted
+            release["beta"].set()
+            assert (await asyncio.wait_for(work, 12))["ok"]
+            end = await reader.swarm_broadcast(batch, "check")
+            assert [row["state"] for row in end["recipients"]] == ["delivered", "delivered", "skipped"]
+        assert seen == ["alpha", "beta"]
+    finally:
+        for event in release.values():
+            event.set()
+        if not work.done():
+            work.cancel()
+        await asyncio.gather(work, return_exceptions=True)
+        await client.close()
+
+
 async def steering_host(root, started=None, release=None, seen=None, *, pressure=False):
     pending_file = False
 

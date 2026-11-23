@@ -15,10 +15,66 @@ import pytest
 from tests.integration.test_companion_socket import local_host
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_control import member_stops
-from wairu.sessions.swarm_inbox import read_message
+from wairu.sessions.swarm_inbox import WorkerInbox, read_message
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 
 pytestmark = pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
+
+
+async def test_socket_avui_broadcast_and_inspect_original_recipients(tmp_path):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+    from wairu.sessions.swarm_broadcast import read_broadcast
+
+    workspace, home, observer = (tmp_path / name for name in ("workspace", "host", "observer"))
+    workspace.mkdir()
+    observer.mkdir()
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+    batch = SwarmReceipts(journal, str(workspace), "owner")
+    await batch.record("open", "batch.opened", {
+        "version": 1, "session_id": "owner", "description": "Review", "items": ["alpha", "beta"],
+        "steering": 1, "member_control": 1, "generation_deadline": time.time() + 300,
+    })
+
+    def check_and_read():
+        with journal.transaction() as db:
+            [row] = db.execute("SELECT id FROM swarm_broadcasts WHERE batch=?", (batch.id,)).fetchall()
+        receipt = read_broadcast(journal, str(workspace), "owner", batch.id, row["id"])
+        assert [target["member"] for target in receipt["recipients"]] == [1, 2]
+        for target in receipt["recipients"]:
+            message = read_message(journal, str(workspace), "owner", batch.id, target["message_id"])
+            assert message["text"] == "Check the updated fixture"
+        inbox = WorkerInbox(journal, str(workspace), "owner", batch.id, 1, 1, lambda service: None)
+        inbox._record_dispatch(receipt["recipients"][0]["sequence"], {})
+        inbox.confirm()
+        return f"/broadcast-status {row['id']}\r".encode()
+
+    with TemporaryDirectory(prefix="wairu-sock-") as directory, batch.claim():
+        endpoint = Path(directory) / "host.sock"
+        with local_host(workspace, home, endpoint):
+            command = [sys.executable, "-c", "from wairu.cli.main import main; main()",
+                       "swarm", "attach", batch.id, "--socket", str(endpoint)]
+            await asyncio.to_thread(
+                run_terminal_case, command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
+                [
+                    (b"roster verified", b"\t/broadcast 1 Check the updated fixture\r"),
+                    (b"2 queued", check_and_read),
+                    (b"1 delivered, 1 queued", b"\x11"),
+                ],
+                cwd=workspace, dimensions=(24, 106), line_input=False,
+            )
+    assert not (observer / ".local/share/wairu/journal").exists()
+    with journal.transaction() as db:
+        [row] = db.execute("SELECT id FROM swarm_broadcasts WHERE batch=?", (batch.id,)).fetchall()
+    cli = await asyncio.create_subprocess_exec(
+        *command[:3], "swarm", "broadcast", batch.id, "Check the updated fixture",
+        "--generation", "1", "--parent", "owner", "--broadcast-id", row["id"],
+        cwd=workspace, env={**os.environ, "HOME": str(home)}, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    out, err = await asyncio.wait_for(cli.communicate(), timeout=15)
+    assert cli.returncode == 0, err.decode()
+    assert [target["state"] for target in json.loads(out)["recipients"]] == ["queued", "queued"]
 
 
 async def test_socket_attachment_keeps_selection_and_draft_across_generation_change(tmp_path):

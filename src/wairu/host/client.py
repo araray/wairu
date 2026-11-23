@@ -443,6 +443,13 @@ class HostClient:
                 through = None
                 await asyncio.sleep(0.25)
 
+    async def broadcast_swarm(self, batch_id: str, broadcast_id: str, generation: int, text: str) -> dict[str, Any]:
+        return await self.call("swarm.broadcast", batch_id=batch_id, broadcast_id=broadcast_id,
+                               generation=generation, text=text)
+
+    async def swarm_broadcast(self, batch_id: str, broadcast_id: str) -> dict[str, Any]:
+        return await self.call("swarm.broadcast.status", batch_id=batch_id, broadcast_id=broadcast_id)
+
     async def read_swarm_view(self, batch_id: str) -> dict[str, Any]:
         """Read one immutable presentation across bounded frames on this pipe."""
         return await self._read_view("swarm.view", "swarm.view.page", batch_id=batch_id)

@@ -5,7 +5,8 @@ import time
 
 import pytest
 
-from wairu.sessions.journal import SessionJournal
+from wairu.sessions.journal import JournalConflict, SessionJournal
+from wairu.sessions.swarm_broadcast import broadcast_message, read_broadcast
 from wairu.sessions.swarm_control import StopBeforeDispatch, request_member_stop
 from wairu.sessions.swarm_inbox import WorkerInbox, read_message, submit_message
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
@@ -86,3 +87,37 @@ async def test_atomic_close_and_submission_have_one_winner(tmp_path):
             request_member_stop(db, "tree", receipt.id, 1, 1)
     else:
         assert sent["sequence"] and not inbox.close_if_empty()
+
+
+async def test_broadcast_deduplicates_across_a_close_and_generation_change(tmp_path):
+    journal, swarm = await open_inbox(tmp_path)
+    scope = (journal, "tree", "parent", swarm.id)
+    first = WorkerInbox(*scope, 1, 1, lambda service: None)
+    second = WorkerInbox(*scope, 2, 1, lambda service: None)
+    closed, sent, replay = await asyncio.gather(
+        asyncio.to_thread(second.close_if_empty),
+        asyncio.to_thread(broadcast_message, *scope, 1, "exact", "New instruction"),
+        asyncio.to_thread(broadcast_message, *scope, 1, "exact", "New instruction"),
+    )
+    assert sent == replay
+    a, b = sent["recipients"]
+    assert (a["member"], a["state"], b["member"], b["state"]) == (1, "queued", 2, "skipped" if closed else "queued")
+    with pytest.raises(JournalConflict, match="different instruction"):
+        broadcast_message(*scope, 1, "exact", "Modified text")
+    with pytest.raises(ValueError, match="Unknown swarm"):
+        read_broadcast(journal, "tree", "unrelated", swarm.id, "exact")
+    first._record_dispatch(a["sequence"], {})
+    first.confirm()
+    assert read_broadcast(*scope, "exact")["recipients"][0]["delivered_generation"] == 1
+    swarm.generation = 2
+    await swarm.record("resume", "batch.resumed", {
+        "ordinals": [2], "steering": 1, "member_control": 1, "generation_deadline": time.time() + 300,
+    })
+    assert broadcast_message(*scope, 1, "exact", "New instruction") == sent
+    assert [row["state"] for row in read_broadcast(*scope, "exact")["recipients"]] == [
+        "delivered", "skipped" if closed else "parked",
+    ]
+    with pytest.raises(ValueError, match="Stale generation"):
+        broadcast_message(*scope, 1, "new", "New instruction")
+    with journal.transaction() as db:
+        assert db.execute("SELECT count(*) FROM swarm_messages").fetchone()[0] == (1 if closed else 2)

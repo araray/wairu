@@ -21,6 +21,7 @@ from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.journal import CoordinatorBusy, SessionJournal, contract_digest, default_journal
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_addresses import inspect_worker_address, submit_worker_message
+from wairu.sessions.swarm_broadcast import broadcast_message
 from wairu.sessions.swarm_continuations import continuation_records, current_member, member_ref
 from wairu.sessions.swarm_control import member_stops, request_member_stop
 from wairu.sessions.swarm_history import ParentHistory
@@ -487,6 +488,13 @@ class LocalSwarm:
         receipt, _ = self._active_batch
         return asyncio.to_thread(submit_message, self.journal, receipt.workspace, receipt.parent,
                                  receipt.id, ordinal, receipt.generation, uuid.uuid4().hex, text)
+
+    def broadcast_active_members(self, text: str) -> Awaitable[dict]:
+        if not self.enabled or self._active_batch is None:
+            raise ValueError("No active swarm in this session")
+        receipt, _ = self._active_batch
+        return asyncio.to_thread(broadcast_message, self.journal, receipt.workspace, receipt.parent,
+                                 receipt.id, receipt.generation, uuid.uuid4().hex, text)
 
     def worker_address(self, worker: str) -> Awaitable[dict]:
         return asyncio.to_thread(

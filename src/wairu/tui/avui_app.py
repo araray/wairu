@@ -31,6 +31,7 @@ from rich.text import Text
 from wairu.host.job_access import JobNotices, LocalJobAccess, job_notice, run_job_command
 from wairu.sessions.journal import default_journal
 from wairu.sessions.process_jobs import ProcessJobs
+from wairu.sessions.swarm_broadcast import format_broadcast
 from wairu.sessions.user_questions import (
     FORM_COMMANDS,
     QuestionFormDraft,
@@ -316,7 +317,7 @@ class WairuAvui:
             if self.inspection is None or self.inspection.done():
                 self.inspection = asyncio.create_task(self._inspect_swarm_board(command.split()[2:]))
         elif command.split()[:2] in (
-            ["/swarm", "steer"], ["/swarm", "revoke-peers"],
+            ["/swarm", "steer"], ["/swarm", "broadcast"], ["/swarm", "revoke-peers"],
             ["/swarm", "address"], ["/swarm", "steer-worker"], ["/swarm", "wake-worker"],
             ["/swarm", "revoke-peer-group"], ["/swarm", "revoke-peer-wake"],
         ):
@@ -325,7 +326,12 @@ class WairuAvui:
             try:
                 if swarm is None:
                     raise ValueError("Local swarm unavailable")
-                if tokens[1] == "revoke-peers":
+                if tokens[1] == "broadcast":
+                    payload = command.split(maxsplit=2)
+                    if len(payload) != 3:
+                        raise ValueError("Usage: /swarm broadcast TEXT")
+                    request = swarm.broadcast_active_members(payload[2])
+                elif tokens[1] == "revoke-peers":
                     if len(tokens) != 3 or not tokens[2].isascii() or not tokens[2].isdecimal():
                         raise ValueError("Usage: /swarm revoke-peers GENERATION")
                     request = swarm.revoke_active_peers(int(tokens[2]))
@@ -556,7 +562,9 @@ class WairuAvui:
             self._append(TranscriptRole.SYSTEM, str(exc), TranscriptStatus.FAILED)
             done(False, str(exc))
             return
-        if receipt.get("peer_messages") == "revoked":
+        if "broadcast_id" in receipt:
+            text = format_broadcast(receipt)
+        elif receipt.get("peer_messages") == "revoked":
             text = f"Peer messaging revoked for generation {receipt['generation']}."
         elif receipt.get("revoked") and "activation_limit" in receipt:
             text = f"Wake grant {receipt['id']} revoked."
