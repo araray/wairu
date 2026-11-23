@@ -1,0 +1,339 @@
+"""Revisioned task dependencies and worker claims for an enrolled local swarm."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from uuid import uuid4
+
+from wairu.plugins.base import ToolDefinition
+from wairu.sessions.journal import JournalConflict
+from wairu.sessions.spending import BudgetLedger
+from wairu.sessions.swarm_continuations import continuation_records, stable_worker_head
+from wairu.sessions.turn_cancellation import require_no_cancel
+
+CATEGORY = "swarm-tasks"
+PROTOCOL = 1
+MAX_TASKS = 64
+MAX_DEPENDENCIES = 16
+_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
+_BOARD = re.compile(r"[0-9a-f]{32}")
+
+
+def validate_binding(binding):
+    if (not isinstance(binding, dict) or binding.keys() != {"id", "version"}
+        or type(binding["version"]) is not int or binding["version"] != PROTOCOL
+        or not isinstance(binding["id"], str) or not _BOARD.fullmatch(binding["id"])):
+        raise ValueError("Invalid swarm task board binding")
+
+
+def _board_in(db, workspace, parent, board, *, active=False):
+    if not isinstance(board, str) or not _BOARD.fullmatch(board):
+        raise ValueError("Use the board ID returned by Wairu")
+    row = db.execute("""SELECT s.tail, e.body FROM streams s
+        JOIN events e ON e.stream=s.id AND e.seq=1 AND e.kind='board.opened'
+        WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category=?""",
+        (board, workspace, parent, CATEGORY)).fetchone()
+    if row is None:
+        raise ValueError("Unknown task board in this workspace and conversation")
+    validate_binding(json.loads(row["body"]))
+    revoked = db.execute("SELECT 1 FROM events WHERE stream=? AND kind='board.revoked'", (board,)).fetchone()
+    if active and revoked:
+        raise ValueError("This task board has been revoked")
+    return {"id": board, "at": row["tail"], "revoked": bool(revoked), "version": PROTOCOL}
+
+
+def bind_board(db, workspace, parent, binding):
+    validate_binding(binding)
+    return _board_in(db, workspace, parent, binding["id"], active=True)
+
+
+def create_board(journal, workspace, parent):
+    if not isinstance(parent, str) or not parent.strip():
+        raise ValueError("A task board requires the owning conversation ID")
+    board = uuid4().hex
+    journal.append(stream=board, workspace=workspace, parent=parent, category=CATEGORY,
+                   expected_tail=0, command="open", kind="board.opened", body={"id": board, "version": PROTOCOL})
+    return {"id": board, "at": 1, "revoked": False, "version": PROTOCOL, "tasks": []}
+
+
+def revoke_board(journal, workspace, parent, board):
+    with journal.transaction(write=True) as db:
+        head = _board_in(db, workspace, parent, board)
+        if not head["revoked"]:
+            head["at"] = journal.append_in_transaction(
+                db, stream=board, workspace=workspace, parent=parent, category=CATEGORY,
+                expected_tail=head["at"], command="revoke", kind="board.revoked", body={},
+            )
+            head["revoked"] = True
+        return head
+
+
+def _tasks_in(db, board):
+    rows = db.execute("""SELECT body FROM events WHERE stream=? AND seq IN (
+        SELECT max(seq) FROM events WHERE stream=? AND kind='task.changed'
+        GROUP BY json_extract(body,'$.id')) ORDER BY json_extract(body,'$.created')""", (board, board))
+    tasks = [json.loads(row["body"]) for row in rows]
+    return {task["id"]: task for task in tasks}
+
+
+def _blockers(tasks, task):
+    return [key for key in task["depends"] if tasks[key]["state"] != "completed"]
+
+
+def _project(tasks, task):
+    blockers = _blockers(tasks, task)
+    return {**task, "blocked_by": blockers, "ready": task["state"] == "pending" and not blockers}
+
+
+def read_board(journal, workspace, parent, board):
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        head = _board_in(db, workspace, parent, board)
+        tasks = _tasks_in(db, board)
+        return {**head, "tasks": [_project(tasks, task) for task in tasks.values()]}
+
+
+def read_board_history(journal, workspace, parent, board, *, after=0, limit=50):
+    if type(after) is not int or after < 0 or type(limit) is not int or not 1 <= limit <= 128:
+        raise ValueError("Use a nonnegative cursor and a page size of 1 to 128")
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        head = _board_in(db, workspace, parent, board)
+        if after > head["at"]:
+            raise ValueError("The history cursor is beyond the recorded board")
+        rows = db.execute("SELECT seq,kind,at,body FROM events WHERE stream=? AND seq>? ORDER BY seq LIMIT ?",
+                          (board, after, limit))
+        events = [{"sequence": row["seq"], "kind": row["kind"], "time": row["at"], **(
+            {"task": json.loads(row["body"])} if row["kind"] == "task.changed" else {}
+        )} for row in rows]
+        return {**head, "events": events, "next_after": events[-1]["sequence"] if events else after}
+
+
+def _text(value, field, limit):
+    if (not isinstance(value, str) or not value.strip() or len(value.encode()) > limit
+        or any((ord(char) < 32 and char not in "\n\t") or 127 <= ord(char) <= 159 for char in value)):
+        raise ValueError(f"Supply {field} with up to {limit} UTF-8 bytes")
+    return value.strip()
+
+
+def _validate_dependencies(tasks, key, depends):
+    if (not isinstance(depends, list) or len(depends) > MAX_DEPENDENCIES
+        or any(not isinstance(dep, str) or dep not in tasks for dep in depends)
+        or len(set(depends)) != len(depends) or any(tasks[dep]["state"] == "cancelled" for dep in depends)):
+        raise ValueError("Select distinct existing, non-cancelled dependencies from this board")
+    visited = set()
+    pending = list(depends)
+    while pending:
+        dep = pending.pop()
+        if dep == key:
+            raise ValueError("This change would create a task dependency cycle")
+        if dep not in visited:
+            visited.add(dep)
+            pending.extend(tasks[dep]["depends"])
+
+
+def _append_task(journal, db, workspace, parent, head, task, command):
+    return journal.append_in_transaction(
+        db, stream=head["id"], workspace=workspace, parent=parent, category=CATEGORY,
+        expected_tail=head["at"], command=command, kind="task.changed", body=task,
+    )
+
+
+def add_task(journal, workspace, parent, board, key, subject, description, depends):
+    if not isinstance(key, str) or not _ID.fullmatch(key):
+        raise ValueError("Use a task ID of up to 64 ASCII letters, digits, underscores or hyphens")
+    subject = _text(subject, "a subject", 200)
+    if len(subject.splitlines()) != 1:
+        raise ValueError("Use one line for the subject")
+    description = _text(description, "a description", 4096)
+    with journal.transaction(write=True) as db:
+        head = _board_in(db, workspace, parent, board, active=True)
+        tasks = _tasks_in(db, board)
+        if key in tasks or len(tasks) >= MAX_TASKS:
+            raise ValueError("Choose an unused task ID within the board's task limit")
+        _validate_dependencies(tasks, key, depends)
+        task = {"id": key, "subject": subject, "description": description, "depends": depends,
+                "state": "pending", "revision": 1, "created": head["at"] + 1}
+        _append_task(journal, db, workspace, parent, head, task, f"create/{key}")
+        return _project(tasks, task)
+
+
+def _at_revision(tasks, key, expected):
+    if not isinstance(key, str) or key not in tasks:
+        raise ValueError("Unknown task in this board")
+    task = tasks[key]
+    if type(expected) is not int or task["revision"] != expected:
+        raise JournalConflict(f"Task {key} is at revision {task['revision']}. Read it and retry.")
+    return {**task, "revision": expected + 1}
+
+
+def update_task(journal, workspace, parent, board, key, expected, action, *, depends=None, reason=None):
+    if action not in ("dependencies", "accept", "return", "release", "cancel"):
+        raise ValueError("Choose a task board action")
+    with journal.transaction(write=True) as db:
+        head = _board_in(db, workspace, parent, board, active=True)
+        tasks = _tasks_in(db, board)
+        task = _at_revision(tasks, key, expected)
+        state = task["state"]
+        if action == "dependencies" and state == "pending":
+            _validate_dependencies(tasks, key, depends)
+            task["depends"] = depends
+        elif (action, state) in {("accept", "submitted"), ("return", "submitted"), ("release", "claimed")}:
+            task["decision"] = {"action": action, "reason": _text(reason, "a decision reason", 1024)}
+            task["state"] = "completed" if action == "accept" else "pending"
+            if task["state"] == "pending":
+                task.pop("owner")
+                task.pop("submission", None)
+        elif action == "cancel" and state in {"pending", "claimed", "submitted"}:
+            if any(key in other["depends"] and other["state"] != "cancelled" for other in tasks.values()):
+                raise ValueError("Remove active dependencies on this task before cancelling it")
+            task["decision"] = {"action": action, "reason": _text(reason, "a cancellation reason", 1024)}
+            task["state"] = "cancelled"
+        else:
+            raise ValueError(f"Action {action} is unavailable for a {state} task")
+        _append_task(journal, db, workspace, parent, head, task, f"operator/{key}/{task['revision']}")
+        return _project(tasks, task)
+
+
+async def _needs_recorded_worker(**_arguments):
+    raise ValueError("Swarm task tools require their admitted recorded worker")
+
+
+_KEY_SCHEMA = {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$"}
+TASK_LIST = ToolDefinition(
+    "team_task_list", "List tasks on this swarm's board. Pass ready=true to find unclaimed work with no blockers, "
+    "or pass id to read one task in full. Use the displayed revision for updates.",
+    {"type": "object", "additionalProperties": False,
+     "properties": {"id": _KEY_SCHEMA, "ready": {"type": "boolean"}}},
+    _needs_recorded_worker, idempotent=True,
+)
+TASK_UPDATE = ToolDefinition(
+    "team_task_update", "Claim a ready task, adopt your own claim after recovery, release it, or submit it for "
+    "operator review. Supply a report with submit. This tool does not grant file, command or model permissions.",
+    {"type": "object", "additionalProperties": False, "required": ["id", "expected_revision", "action"],
+     "properties": {"id": _KEY_SCHEMA, "expected_revision": {"type": "integer", "minimum": 1},
+                    "action": {"type": "string", "enum": ["claim", "adopt", "release", "submit"]},
+                    "report": {"type": "string", "maxLength": 4096}}},
+    _needs_recorded_worker, exclusive=True,
+)
+BOARD_TOOLS = (TASK_LIST, TASK_UPDATE)
+
+
+def _worker_in(db, worker, *, active):
+    worker.require_current(db)
+    manifest = json.loads(db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (worker.batch,)).fetchone()[0])
+    turn = manifest["parent_effect"]["turn"]
+    require_no_cancel(db, worker.workspace, turn, "effect.started")
+    if db.execute("SELECT 1 FROM events WHERE stream=? AND kind IN ('archive.requested','turn.closed')", (turn,)).fetchone():
+        raise JournalConflict("The swarm's recorded parent turn is closed or archived")
+    continuations = continuation_records(manifest)
+    position = f"{worker.batch}/{worker.member}"
+    identity = continuations[worker.member - 1]["agent_id"] if worker.member <= len(continuations) else position
+    if stable_worker_head(db, worker.workspace, worker.parent, identity) != position:
+        raise JournalConflict("This worker position was superseded")
+    binding = worker.task_board
+    validate_binding(binding)
+    return _board_in(db, worker.workspace, worker.parent, binding["id"], active=active), {
+        "worker_id": identity, "batch": worker.batch, "member": worker.member,
+        "generation": worker.generation, "origin": worker.origin,
+    }
+
+
+def _worker_change(tasks, arguments, position, invocation):
+    if (not isinstance(arguments, dict) or arguments.keys() - {"id", "expected_revision", "action", "report"}
+        or (arguments.get("action") != "submit" and "report" in arguments)):
+        raise ValueError("Use the task ID, revision and action, with a report for submission")
+    task = _at_revision(tasks, arguments.get("id"), arguments.get("expected_revision"))
+    action = arguments.get("action")
+    state = task["state"]
+    owner = task.get("owner", {})
+    owns_claim = state == "claimed" and all(owner.get(key) == value for key, value in position.items())
+    if action == "claim" and state == "pending" and not _blockers(tasks, task):
+        task.update(state="claimed", owner={**position, **invocation})
+    elif (action == "adopt" and state == "claimed" and not owns_claim
+          and owner["worker_id"] == position["worker_id"]):
+        task["owner"] = {**position, **invocation}
+    elif action == "release" and owns_claim:
+        task["state"] = "pending"
+        task.pop("owner")
+    elif action == "submit" and owns_claim:
+        report = _text(arguments.get("report"), "a task report", 4096)
+        task.update(state="submitted", submission={"report": report, **invocation})
+    else:
+        raise ValueError("Task is blocked, in the wrong state, or owned by a different worker position")
+    task["last_worker_action"] = {"action": action, **position, **invocation}
+    return task
+
+
+def _worker_list(head, tasks, arguments):
+    if (not isinstance(arguments, dict) or arguments.keys() - {"id", "ready"}
+        or ("ready" in arguments and type(arguments["ready"]) is not bool)
+        or ("id" in arguments and "ready" in arguments)):
+        raise ValueError("Use an optional task ID or readiness filter")
+    if "id" in arguments:
+        key = arguments["id"]
+        if not isinstance(key, str) or key not in tasks:
+            raise ValueError("Unknown task in this board")
+        return {**head, "task": _project(tasks, tasks[key])}
+    rows = []
+    for task in tasks.values():
+        item = _project(tasks, task)
+        if not arguments.get("ready") or item["ready"]:
+            rows.append({key: value for key, value in item.items() if key in {
+                "id", "subject", "revision", "state", "ready", "blocked_by", "owner",
+            }})
+    return {**head, "tasks": rows}
+
+
+async def record_board_call(turn, step, call, definition):
+    worker = turn.worker
+    journal = worker.journal
+    write = definition is TASK_UPDATE
+    arguments = call["arguments"]
+    invocation = {"turn": turn.id, "step": step, "call_id": call["id"]}
+    proposal = turn.steps[step]
+    if not any(saved == call for saved in proposal["calls"]) or call["name"] != definition.name:
+        raise ValueError("The task tool differs from its recorded native proposal")
+
+    def prepare():
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            head, position = _worker_in(db, worker, active=write)
+            tasks = _tasks_in(db, head["id"])
+            if write:
+                change = _worker_change(tasks, arguments, position, invocation)
+                return {"board": head["id"], "task": _project(tasks, change)}, change
+            return _worker_list(head, tasks, arguments), None
+
+    payload, change = await asyncio.to_thread(prepare)
+
+    def admit(db):
+        head, position = _worker_in(db, worker, active=write)
+        turn.check_spend(BudgetLedger(journal, worker.workspace), proposal["spend"], db=db)
+        if write:
+            tasks = _tasks_in(db, head["id"])
+            if change != _worker_change(tasks, arguments, position, invocation):
+                raise JournalConflict("Task authority changed before publication")
+            _append_task(journal, db, worker.workspace, worker.parent, head, change,
+                         f"worker/{turn.id}/{step}/{call['id']}")
+
+    result = {"tool_name": call["name"], "call_id": call["id"], "success": True, "result": payload}
+    await turn.add_call("tool.result", step, call["id"], result=result, executed=True, pending=None, before_insert=admit)
+    return result
+
+
+def format_board(view):
+    heading = f"Swarm tasks · revision {view['at']}" + (" · revoked" if view["revoked"] else "")
+    lines = [heading]
+    for task in view["tasks"]:
+        line = f"{task['id']} · r{task['revision']} · {task['state']} · {task['subject']}"
+        if task["ready"]:
+            line += " · ready"
+        if task["blocked_by"]:
+            line += f" · waits for {', '.join(task['blocked_by'])}"
+        if owner := task.get("owner"):
+            line += f" · {owner['worker_id']} g{owner['generation']}"
+        lines.append(line)
+    return "\n".join(lines)

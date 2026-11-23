@@ -1,0 +1,83 @@
+"""Operator controls for a local swarm's shared task board."""
+
+import json
+import sqlite3
+from pathlib import Path
+
+import typer
+
+from wairu.sessions.journal import default_journal
+from wairu.sessions.swarm_tasks import (
+    add_task,
+    create_board,
+    read_board,
+    read_board_history,
+    revoke_board,
+    update_task,
+)
+
+app = typer.Typer(help="Create, inspect and review tasks shared by guarded swarm workers.", no_args_is_help=True)
+
+
+def _command(operation, parent, *args, **kwargs):
+    try:
+        result = operation(default_journal(), str(Path.cwd().resolve()), parent, *args, **kwargs)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(result, ensure_ascii=False))
+
+
+@app.command()
+def create(parent: str = typer.Option(..., help="Owning recorded conversation ID.")) -> None:
+    """Create a board that the owning conversation can enroll in a swarm."""
+    _command(create_board, parent)
+
+
+@app.command()
+def show(board: str, parent: str = typer.Option(...)) -> None:
+    """List tasks, dependency readiness and exact worker claim receipts."""
+    _command(read_board, parent, board)
+
+
+@app.command()
+def history(
+    board: str,
+    parent: str = typer.Option(...),
+    after: int = typer.Option(0, min=0),
+    limit: int = typer.Option(50, min=1, max=128),
+) -> None:
+    """Read claim, submission and operator decision receipts in journal order."""
+    _command(read_board_history, parent, board, after=after, limit=limit)
+
+
+@app.command()
+def add(
+    board: str,
+    task_id: str,
+    subject: str,
+    description: str = typer.Option(...),
+    parent: str = typer.Option(...),
+    depends: list[str] = typer.Option(None, "--depends", help="An existing task ID. Repeat for multiple dependencies."),
+) -> None:
+    """Publish a task on the board."""
+    _command(add_task, parent, board, task_id, subject, description, depends or [])
+
+
+@app.command()
+def update(
+    board: str,
+    task_id: str,
+    revision: int,
+    action: str = typer.Argument(..., help="accept, return, release, cancel or dependencies"),
+    parent: str = typer.Option(...),
+    reason: str | None = typer.Option(None),
+    depends: list[str] = typer.Option(None, "--depends"),
+) -> None:
+    """Review an exact submission or change a pending task's dependencies."""
+    _command(update_task, parent, board, task_id, revision, action, reason=reason, depends=depends or [])
+
+
+@app.command()
+def revoke(board: str, parent: str = typer.Option(...)) -> None:
+    """Freeze a board and retain its claims and submissions for inspection."""
+    _command(revoke_board, parent, board)

@@ -960,6 +960,14 @@ class REPLCommandHandler:
                 console.print(await swarm.status_text(), markup=False, highlight=False)
             except (ValueError, OSError, sqlite3.Error) as exc:
                 console.print(f"Could not inspect swarm: {exc}", markup=False)
+        elif choice.split()[:1] == ["board"]:
+            tokens = args.split()
+            try:
+                if len(tokens) != 2:
+                    raise ValueError("Usage: /swarm board ID")
+                console.print(await swarm.board_status_text(tokens[1]), markup=False, highlight=False)
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                console.print(str(exc), markup=False)
         elif choice.split()[:1] == ["roles"]:
             tokens = args.split()
             try:
@@ -1072,7 +1080,7 @@ class REPLCommandHandler:
                 tokens = args.split()[1:]
                 budget_id, allow_fork, allow_peers, accept_retries = None, False, False, False
                 accept_wakes = guarded_streams = False
-                peer_group = None
+                peer_group = board = None
                 nested_reviewers = nested_depth = None
                 routes, roles, worktrees = [], [], []
                 try:
@@ -1084,6 +1092,8 @@ class REPLCommandHandler:
                             allow_peers = True
                         elif option == "--peer-group" and peer_group is None and tokens and not tokens[0].startswith("-"):
                             peer_group = tokens.pop(0)
+                        elif option == "--board" and board is None and tokens and not tokens[0].startswith("-"):
+                            board = tokens.pop(0)
                         elif option == "--accept-retries" and not accept_retries:
                             accept_retries = True
                         elif option == "--accept-wakes" and not accept_wakes:
@@ -1103,7 +1113,9 @@ class REPLCommandHandler:
                         elif option == "--worktree" and tokens and not tokens[0].startswith("-"):
                             worktrees.append(tokens.pop(0))
                         else:
-                            raise ValueError("Usage: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--route INSTANCE/MODEL|pool:NAME] [--role ROLE] [--worktree ASSIGNMENT]")
+                            raise ValueError("Usage: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--board ID] [--accept-retries] [--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--route INSTANCE/MODEL|pool:NAME] [--role ROLE] [--worktree ASSIGNMENT]")
+                    from wairu.sessions.swarm_tasks import PROTOCOL as BOARD_PROTOCOL
+
                     await asyncio.to_thread(
                         swarm.set_enabled, True, allow_fork=allow_fork, budget_id=budget_id,
                         **({"routes": routes} if routes else {}),
@@ -1111,6 +1123,7 @@ class REPLCommandHandler:
                         **({"worktree_grants": worktrees} if worktrees else {}),
                         **({"allow_peers": True} if allow_peers else {}),
                         **({"peer_group": peer_group} if peer_group else {}),
+                        **({"task_board": {"id": board, "version": BOARD_PROTOCOL}} if board else {}),
                         **({"accept_attached_retries": True} if accept_retries else {}),
                         **({"accept_worker_wakes": True} if accept_wakes else {}),
                         **({"guarded_streams": True} if guarded_streams else {}),

@@ -167,6 +167,7 @@ class LocalSwarm:
         self.allow_fork = False
         self.allow_peers = False
         self.peer_group: str | None = None
+        self.task_board: dict | None = None
         self.accept_attached_retries = False
         self.accept_worker_wakes = False
         self._peer_wake_task: asyncio.Task | None = None
@@ -223,6 +224,7 @@ class LocalSwarm:
         allow_fork: bool = False,
         allow_peers: bool = False,
         peer_group: str | None = None,
+        task_board: dict | None = None,
         accept_attached_retries: bool = False,
         accept_worker_wakes: bool = False,
         budget_id: str | None = None,
@@ -267,6 +269,13 @@ class LocalSwarm:
             peer_group = read_peer_group(
                 self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id, peer_group,
             )["id"]
+        if enabled and task_board is not None:
+            from wairu.sessions.swarm_tasks import read_board, validate_binding
+
+            validate_binding(task_board)
+            if not guarded_streams or not self.dispatcher.coding_loop:
+                raise ValueError("Task boards require a recorded Lite parent and guarded native workers")
+            read_board(self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id, task_board["id"])
         pins = {}
         for selector in roles or []:
             bound = bind_worker(self.runtime, selector)
@@ -279,6 +288,7 @@ class LocalSwarm:
         self.nested_reviewers = nested_reviewers if enabled else None
         self.nested_depth = nested_depth if enabled else None
         self.peer_group = peer_group if enabled else None
+        self.task_board = task_board if enabled else None
         self.accept_attached_retries = enabled and accept_attached_retries
         self.accept_worker_wakes = enabled and accept_worker_wakes
         self.route_grants = tuple(dict.fromkeys(routes or [])) if enabled else ()
@@ -290,6 +300,8 @@ class LocalSwarm:
         self._history = None
         properties = self._tool.parameters["properties"]
         description = _SWARM_DESCRIPTION
+        if self.task_board:
+            description += f" Workers can claim and submit tasks on the enrolled board {self.task_board['id']}."
         if self.worktree_grants:
             description += " Assign a granted worktree to a fresh item to authorize scoped file edits."
             properties["member_worktrees"] = {
@@ -356,6 +368,13 @@ class LocalSwarm:
         scoped, _ = self.plugin.review_scope()
         return worker_info(self.runtime, selector, scoped=scoped)
 
+    async def board_status_text(self, board: str) -> str:
+        from wairu.sessions.swarm_tasks import format_board, read_board
+
+        view = await asyncio.to_thread(read_board, self.journal, str(Path.cwd().resolve()),
+                                       self.dispatcher.session_id, board)
+        return format_board(view)
+
     async def status_text(self) -> str:
         """Snapshot the active batch and workspace ledger without taking the coordinator lease."""
         if not self.enabled:
@@ -367,6 +386,8 @@ class LocalSwarm:
             lines.append("New batches can exchange peer observations.")
         if self.peer_group:
             lines.append(f"Peer group {self.peer_group}.")
+        if self.task_board:
+            lines.append(f"Enrolled task board {self.task_board['id']}.")
         if self.route_grants:
             lines.append("Granted routes: " + ", ".join(self.route_grants))
         if self.guarded_streams:
@@ -522,6 +543,7 @@ class LocalSwarm:
             **({"worker_compaction": self.worker_compaction} if self.worker_compaction else {}),
             **({"nested_reviewers": self.nested_reviewers} if self.nested_reviewers else {}),
             **({"nested_depth": self.nested_depth} if self.nested_depth is not None else {}),
+            **({"task_board": self.task_board} if self.task_board else {}),
         }
 
     def restore_recorded_scope(self, scope: dict) -> None:
@@ -759,6 +781,9 @@ class LocalSwarm:
         workflow_review = (_parent_effect or {}).get("review")
         goal_round = (_parent_effect or {}).get("goal")
         nested_parent = _parent_effect if _delegating_worker else None
+        if self.task_board and (not _parent_effect or "turn" not in _parent_effect or workflow_review
+                                or goal_round or nested_parent or _wake_request):
+            return {"ok": False, "error": "Task boards require an approved swarm call from the recorded parent"}
         if self.nested_reviewers and (_parent_effect is None or workflow_review or nested_parent or goal_round):
             return {"ok": False, "error": "Nested reviewers require a recorded coding parent and approved swarm request"}
         try:
@@ -1004,6 +1029,7 @@ class LocalSwarm:
                         **({"steering": 1} if steering else {}),
                         **({"peer_messages": peers} if peers else {}),
                         **({"peer_group": group} if group else {}),
+                        **({"task_board": self.task_board} if self.task_board else {}),
                         **({"peer_wake_tools": wake_tools} if wake_tools else {}),
                         **({"wake_request": _wake_request} if _wake_request else {}),
                         **({"parent_effect": _parent_effect} if _parent_effect else {}),
@@ -1051,6 +1077,7 @@ class LocalSwarm:
                     nested_parent=nested_parent,
                     guarded_steering=guarded and steering,
                     guarded_peers=guarded_peers,
+                    task_board=self.task_board,
                     workflow_review=workflow_review,
                     guarded_wake=bool(guarded and _wake_request),
                     recorded_parent=_parent_effect is not None,
@@ -1310,6 +1337,9 @@ class LocalSwarm:
                 group = manifest.get("peer_group")
                 if group and (not steering or self.peer_group != group):
                     raise ValueError("Resume this batch with its original /swarm on --peer-group ID")
+                task_board = manifest.get("task_board")
+                if task_board and (not guarded or self.task_board != task_board):
+                    raise ValueError("Resume this batch with its original task board enrollment")
                 inboxes = None
                 wake = manifest.get("wake_request")
                 wake_tools = manifest.get("peer_wake_tools")
@@ -1331,6 +1361,7 @@ class LocalSwarm:
                             **({"steering": 1} if steering else {}),
                             **({"peer_messages": peers} if peers else {}),
                             **({"peer_group": group} if group else {}),
+                            **({"task_board": task_board} if task_board else {}),
                             **({"peer_wake_tools": wake_tools} if wake_tools else {}),
                             **({"wake_request": wake, "wake_protocol": 1} if wake else {}),
                             **({"member_control": 1} if controls else {}),
@@ -1391,6 +1422,7 @@ class LocalSwarm:
                     recover_existing=attached is not None,
                     guarded_steering=guarded_steering,
                     guarded_peers=guarded_peers,
+                    task_board=task_board,
                     guarded_wake=guarded_wake,
                     recorded_parent=parent_effect is not None,
                     workflow_review=workflow_review,
@@ -1638,6 +1670,7 @@ class LocalSwarm:
         recover_existing: bool = False,
         guarded_steering: bool = False,
         guarded_peers: bool = False,
+        task_board: dict | None = None,
         guarded_wake: bool = False,
         recorded_parent: bool = False,
         checkouts: dict[int, WorkerCheckout] | None = None,
@@ -1712,6 +1745,7 @@ class LocalSwarm:
                     retry_unknown=retry_unknown, forked=prefix is not None, attached_retry=attached_retry,
                     steering=guarded_steering or (buffered_checkpoint and inboxes is not None),
                     peer_effects=guarded_peers, wake_inputs=guarded_wake,
+                    task_board=task_board,
                     checkout=(checkouts or {}).get(ordinal),
                     capture=self.worker_capture,
                     compaction=worker_compaction,

@@ -132,6 +132,7 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
             journal, receipt.workspace, receipt.parent, receipt.id, ordinal, origin, origin,
             manifest.get("budget_id"), routes[ordinal - 1], forked=forked,
             wake_inputs=manifest.get("guarded_wake_inputs") == GUARDED_WAKE_INPUTS,
+            task_board=manifest.get("task_board"),
         )
         worktree = worktrees[ordinal - 1]
         if (

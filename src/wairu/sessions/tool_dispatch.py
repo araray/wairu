@@ -98,6 +98,7 @@ from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
 from wairu.sessions.swarm_parent import recorded_swarm_result, swarm_effect
 from wairu.sessions.swarm_peers import PeerMessenger
+from wairu.sessions.swarm_tasks import BOARD_TOOLS, record_board_call
 from wairu.sessions.swarm_reads import confirm_reads, prepare_reads, verify_buffered_feedback, verify_worktree_feedback
 from wairu.sessions.swarm_streams import PEER_GUIDANCE, STEERING_GUIDANCE, RecordedWorkerTurn
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError
@@ -1594,6 +1595,12 @@ class ToolDispatcher:
         if planning:
             tool_entries = [(td, source) for td, source in tool_entries if trusted_plan_read(td)]
             tool_entries.append((plan_tool, None))
+        if worker_turn and worker_turn.worker.task_board:
+            names = {tool.name for tool in BOARD_TOOLS}
+            if (any(td.name in names for td, _ in tool_entries)
+                or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))):
+                raise UnsettledTurn("contract_changed", "The recorded task board requires native tools without tool hooks or name collisions")
+            tool_entries.extend((tool, None) for tool in BOARD_TOOLS)
         if receipts and (recorded_tasks := receipts.opened.get("task_policy")):
             from wairu.sessions.session_tasks import TASK_READ, TASK_WRITE
 
@@ -2828,6 +2835,24 @@ class ToolDispatcher:
             await self._emit_tool_activity(call["name"], call["arguments"], "success" if payload.get("ok") else "error")
             result = {"tool_name": call["name"], "call_id": call_id, "success": True, "result": payload}
             executed.append(result)
+        elif (
+            isinstance(receipts, RecordedWorkerTurn) and receipts.worker.task_board
+            and source is None and any(definition is tool for tool in BOARD_TOOLS)
+            and self._is_tool_allowed(call["name"]) and call["name"] in (advertised_names or ())
+        ):
+            if moderation_reason is not None:
+                (result,) = await self._moderation_blocked_round([call], moderation_reason)
+            else:
+                await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)
+                try:
+                    result = await record_board_call(receipts, step, call, definition)
+                except StopBeforeDispatch:
+                    raise asyncio.CancelledError(MEMBER_STOP) from None
+                except ValueError as exc:
+                    result = {"tool_name": call["name"], "call_id": call_id, "success": False,
+                              "result": None, "error": str(exc)}
+                else:
+                    executed.append(result)
         elif (
             isinstance(receipts, RecordedWorkerTurn) and receipts.worker.peer_effects
             and isinstance(source, PeerMessenger) and moderation_reason is None

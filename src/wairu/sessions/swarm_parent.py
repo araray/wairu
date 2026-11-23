@@ -23,7 +23,7 @@ def validate_swarm_scope(scope, session):
     flags = {"allow_fork", "allow_peers", "guarded_streams"}
     grants = {"routes", "roles"}
     selectors = {"peer_group", "budget_id"}
-    optional = {"worktree_grants", "worker_compaction", "nested_reviewers", "nested_depth"}
+    optional = {"worktree_grants", "worker_compaction", "nested_reviewers", "nested_depth", "task_board"}
     if not isinstance(scope, dict) or set(scope) - optional != flags | grants | selectors | {"history"}:
         raise ValueError("Invalid recorded swarm scope")
     if "worker_compaction" in scope:
@@ -40,6 +40,12 @@ def validate_swarm_scope(scope, session):
             raise ValueError("Invalid recorded worktree grants")
     if any(type(scope[key]) is not bool for key in flags):
         raise ValueError("Invalid recorded swarm switches")
+    if "task_board" in scope:
+        from wairu.sessions.swarm_tasks import validate_binding
+
+        validate_binding(scope["task_board"])
+        if not scope["guarded_streams"] or not scope["budget_id"]:
+            raise ValueError("Task boards require a guarded workspace budget")
     if any(not isinstance(scope[key], list) or any(not isinstance(item, str) or not item for item in scope[key])
            for key in grants):
         raise ValueError("Invalid recorded swarm grants")
@@ -100,6 +106,7 @@ def _check_workflow_batch(effect, opened, request):
         or any(
             key in opened for key in (
                 "steering", "peer_messages", "peer_group", "worktree_binding", "fork", "continuations", "worker_compaction",
+                "task_board",
             )
         )
     ):
@@ -155,6 +162,8 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
             raise ValueError("Worker compaction differs from the recorded parent grant")
         if any(opened.get(field) != scope.get(field) for field in ("nested_reviewers", "nested_depth")):
             raise ValueError("Nested capacity or depth differs from the recorded parent grant")
+        if opened.get("task_board") != scope.get("task_board"):
+            raise ValueError("Task board differs from the recorded parent grant")
     return started["seq"]
 
 

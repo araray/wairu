@@ -128,6 +128,7 @@ def _worker(db, receipt, effect, *, current, retry_unknown=False):
         nested_reviewers=grant,
         nested_depth=depth_limit,
         nested_parent=ancestry,
+        task_board=manifest.get("task_board"),
     )
     if source.turn_id(iteration) != effect["turn"]:
         raise ValueError("Nested review belongs to a different worker turn")
@@ -195,7 +196,7 @@ def nested_parent_start(db, receipt, effect, opened=None, *, current=False, retr
             or opened.get("nested_depth") != source.nested_depth
             or opened.get("nested_reviewers") != (source.nested_reviewers if source.nested_depth is not None else None)
             or any(name in opened for name in (
-                "peer_group", "peer_messages", "fork", "continuations", "member_worktrees",
+                "peer_group", "peer_messages", "fork", "continuations", "member_worktrees", "task_board",
                 "wake_request", "worker_compaction",
             ))
         ):

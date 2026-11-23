@@ -65,6 +65,7 @@ class RecordedWorker:
     nested_depth: int | None = None
     nested_parent: dict | None = None
     attached_retry: bool = False
+    task_board: dict | None = None
 
     @property
     def review_depth(self) -> int:
@@ -91,6 +92,7 @@ class RecordedWorker:
             "batch": self.batch, "member": self.member, "origin": self.origin,
             "iteration": iteration, "route": self.route.record() if self.route else None,
             **({"worktree": worktree} if worktree is not None else {}),
+            **({"task_board": self.task_board} if self.task_board is not None else {}),
         }
 
     def owner(self, generation: int) -> str:
@@ -112,6 +114,7 @@ class RecordedWorker:
             or admission.get("guarded_inputs") != (GUARDED_WORKER_INPUTS if self.guarded and self.steering else None)
             or admission.get("guarded_peer_effects") != (GUARDED_PEER_EFFECTS if self.peer_effects else None)
             or admission.get("guarded_wake_inputs") != (GUARDED_WAKE_INPUTS if self.wake_inputs else None)
+            or admission.get("task_board") != self.task_board
             or time.time() >= admission["generation_deadline"]
         ):
             raise ValueError("This recorded worker no longer has the current generation")
@@ -142,6 +145,7 @@ class RecordedWorker:
             or manifest.get("worker_compaction") != self.compaction
             or manifest.get("nested_reviewers") != self.nested_reviewers
             or manifest.get("nested_depth") != self.nested_depth
+            or manifest.get("task_board") != self.task_board
             or ((manifest.get("parent_effect") or {}).get("root_batch") is not None
                 and manifest["parent_effect"] != self.nested_parent)
             or worktree != (self.checkout.binding if self.checkout else None)

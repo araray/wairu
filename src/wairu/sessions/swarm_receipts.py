@@ -149,6 +149,19 @@ class SwarmReceipts(JournalWriter):
                 if body.get("steering") != 1:
                     raise ValueError("A peer group requires native steering")
                 bind_peer_group(db, self.workspace, self.parent, body["peer_group"])
+            if kind == "batch.opened" and "task_board" in body:
+                from wairu.sessions.swarm_tasks import bind_board
+
+                if body.get("worker_transport") != GUARDED_WORKER_TRANSPORT or not (
+                    (body.get("parent_effect") or {}).keys() >= {"batch", "step", "call_id", "turn", "scope_sha256"}
+                ) or "root_batch" in body["parent_effect"]:
+                    raise ValueError("Task boards require a guarded batch joined to its recorded coding parent")
+                bind_board(db, self.workspace, self.parent, body["task_board"])
+                db.execute("""CREATE TRIGGER IF NOT EXISTS require_swarm_task_board BEFORE INSERT ON events
+                    WHEN NEW.kind='batch.resumed' AND EXISTS(SELECT 1 FROM events WHERE stream=NEW.stream
+                      AND kind='batch.opened' AND json_extract(body,'$.task_board')
+                          IS NOT json_extract(NEW.body,'$.task_board'))
+                    BEGIN SELECT RAISE(ABORT,'This batch requires the original task board'); END""")
             if kind == "batch.opened" and "peer_wake_tools" in body:
                 require_wake_tools_on_resume(db)
             if kind == "batch.opened" and body.get("steering") == 1:
@@ -372,6 +385,7 @@ def read_swarm(
     guarded_peers = _guarded_peer_protocol(opened)
     guarded_wake = _guarded_wake_protocol(opened)
     native_wakes = _wake_tool_protocol(opened)
+    board = opened.get("task_board")
     if transport is not None and transport != GUARDED_WORKER_TRANSPORT:
         raise ValueError("Unsupported swarm worker transport")
     if guarded_inputs is not None and (guarded_inputs != GUARDED_WORKER_INPUTS or not transport):
@@ -429,6 +443,7 @@ def read_swarm(
                 or body.get("worker_checkpoint") != (checkpoint or {}).get("version")
                 or body.get("worker_compaction_binding") != opened.get("worker_compaction_binding")
                 or body.get("nested_binding") != nesting
+                or body.get("task_board") != board
             ):
                 raise ValueError("The resumed batch changed its worker protocol")
             state = "open"
@@ -552,6 +567,7 @@ def read_swarm(
         **({"peer_group": opened["peer_group"], "peer_group_revoked": not peer_group_active(
             journal, workspace, opened["session_id"], opened["peer_group"]
         )} if "peer_group" in opened else {}),
+        **({"task_board": board} if board is not None else {}),
         "batch_id": batch,
         "session_id": opened["session_id"],
         "description": opened["description"],

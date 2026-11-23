@@ -815,6 +815,46 @@ interrupted during a follow-up can be retried from the new batch with
 `/swarm resume BATCH_ID --retry-unknown`. Wairu reuses the admitted instruction
 and prefix. The earlier uncertain charge stays visible.
 
+### Share a task board across swarm workers
+
+From the workspace, create a board for the recorded conversation and add
+tasks. `--depends` names a prerequisite on the same board and can be repeated.
+
+```sh
+wairu swarm board create --parent "$session"
+wairu swarm board add "$board" inspect "Inspect the changes" \
+  --description "Summarize the behavior change and cite the relevant files." --parent "$session"
+wairu swarm board add "$board" review "Review the findings" \
+  --description "Review the submitted evidence." --depends inspect --parent "$session"
+```
+
+In the recorded Lite conversation, enroll that board in the guarded swarm.
+Use the ID from `board create` and your existing workspace budget and route.
+
+```text
+/swarm on --board BOARD_ID --guarded-stream --budget BUDGET_ID --route INSTANCE/MODEL
+```
+
+Ask the coordinator to start a swarm and have workers use `team_task_list`
+and `team_task_update`. Workers claim ready tasks by revision and submit
+reports for review. If a worker recovers, it adopts its original claim at the
+new generation before submitting. A newer claim or task revision fences old
+updates. Use `/swarm board BOARD_ID` in AVUI while a batch is running.
+
+From a second terminal, inspect the task report and accept its submitted
+revision to unlock its dependents. Use `return` with a reason to send it back
+to the ready queue. Each update requires the task's current revision.
+
+```sh
+wairu swarm board show "$board" --parent "$session"
+wairu swarm board update "$board" inspect "$revision" accept \
+  --reason "Checked the report against the diff." --parent "$session"
+wairu swarm board history "$board" --parent "$session"
+```
+
+The board tracks assignments and review decisions. Files and commands still
+use the authority from each worker's separate approval or worktree grant.
+
 ### Choose different models for review workers
 
 In the lite REPL, grant the routes that this session may use. Replace the example names

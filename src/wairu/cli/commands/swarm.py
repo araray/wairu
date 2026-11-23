@@ -7,6 +7,7 @@ from pathlib import Path
 
 import typer
 
+from wairu.cli.commands.swarm_board import app as board_app
 from wairu.sessions.journal import default_journal
 from wairu.sessions.swarm_addresses import (
     inspect_worker_address,
@@ -29,6 +30,7 @@ from wairu.sessions.swarm_wake import list_wakes, read_wake, request_wake
 from wairu.sessions.swarm_wake_history import MAX_SEQUENCE, format_batch_wakes, read_batch_wakes
 
 app = typer.Typer(help="Inspect persisted review swarms in the current workspace.")
+app.add_typer(board_app, name="board")
 
 
 @app.command("roles")

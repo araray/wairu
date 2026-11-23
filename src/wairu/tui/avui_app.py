@@ -274,6 +274,9 @@ class WairuAvui:
         elif command.split() == ["/swarm", "status"]:
             if self.inspection is None or self.inspection.done():
                 self.inspection = asyncio.create_task(self._inspect_swarm())
+        elif command.split()[:2] == ["/swarm", "board"]:
+            if self.inspection is None or self.inspection.done():
+                self.inspection = asyncio.create_task(self._inspect_swarm_board(command.split()[2:]))
         elif command.split()[:2] in (
             ["/swarm", "steer"], ["/swarm", "revoke-peers"],
             ["/swarm", "address"], ["/swarm", "steer-worker"], ["/swarm", "wake-worker"],
@@ -600,6 +603,15 @@ class WairuAvui:
             self._append(
                 TranscriptRole.SYSTEM, f"Could not inspect swarm: {exc}", TranscriptStatus.FAILED
             )
+
+    async def _inspect_swarm_board(self, arguments) -> None:
+        swarm = getattr(self.session, "_swarm", None)
+        try:
+            if not swarm or len(arguments) != 1:
+                raise ValueError("Use /swarm board ID in a Lite session")
+            self._append(TranscriptRole.SYSTEM, await swarm.board_status_text(arguments[0]))
+        except Exception as exc:
+            self._append(TranscriptRole.SYSTEM, str(exc), TranscriptStatus.FAILED)
 
     async def _council(self, command: str, picker=None) -> None:
         from wairu.cli.commands.council import council_command
