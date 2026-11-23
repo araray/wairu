@@ -128,14 +128,23 @@ def test_cli_ranks_verified_symbol_without_a_model_or_index(tmp_path):
         if not key.startswith(("WAIRU_", "LLMCORE_", "SEMANTISCAN_", "XDG_"))
     }
     env["HOME"] = str(tmp_path)
+    receipt = tmp_path / "symbol.json"
     run = subprocess.run(
-        [sys.executable, "-P", "-m", "wairu.cli.main", "--config", str(config), "index", "search", SYMBOL, "--top", "1"],
+        [sys.executable, "-P", "-m", "wairu.cli.main", "--config", str(config), "index", "search",
+         SYMBOL, "--top", "1", "--receipt", str(receipt)],
         cwd=workspace, env=env, capture_output=True, text=True, timeout=20, check=True,
     )
     report = json.loads(run.stdout)
     assert report["strategy_selected"] == "lsp+lexical" and report["generation"] is None
     result, = report["results"]
     assert (result["strategy"], result["file_path"]) == ("lsp", "src/z_def.py")
+    from wairu.sessions.code_search_receipt import verify_code_search_receipt
+
+    checked = verify_code_search_receipt(receipt, expect=report["receipt"]["sha256"], source_root=workspace)
+    assert checked["source_verified"] and checked["scope"]["source_root"] == "src"
+    assert checked["hits"][0]["symbol"] == {
+        "server_sha256": byte_revision(b"fixture"), "method": "workspace_symbol", "kind": 13,
+    }
 
 
 async def test_native_acp_code_search_reopens_the_symbol_revision(plan_host):

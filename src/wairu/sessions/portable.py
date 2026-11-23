@@ -8,10 +8,11 @@ import json
 import os
 import re
 import stat
+from itertools import pairwise
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from uuid import NAMESPACE_URL, uuid5
 
+from wairu.plugins.workspace import write_new_private_file
 from wairu.sessions.coding_archive import storage_binding
 from wairu.sessions.journal import JournalWriter, contract_digest, default_journal
 
@@ -88,7 +89,7 @@ def _validate_messages(rows):
     if any(message.model_dump(mode="json", include={"timestamp"})["timestamp"] != row["timestamp"]
            for row, message in zip(rows, messages, strict=True)):
         raise ValueError("Session archive timestamps must use the canonical UTC representation")
-    if any(a.timestamp > b.timestamp for a, b in zip(messages, messages[1:])):
+    if any(a.timestamp > b.timestamp for a, b in pairwise(messages)):
         raise ValueError("Session archive messages are out of order")
     if messages != sanitize_tool_message_pairs(messages):
         raise ValueError("Session archive contains an incomplete native tool exchange")
@@ -137,15 +138,7 @@ def _write_archive(path: Path, payload: dict) -> None:
     raw = _encode(payload) + b"\n"
     if len(raw) > MAX_BYTES:
         raise ValueError("Session archive exceeds 16 MiB")
-    with NamedTemporaryFile(dir=path.parent, prefix=".wairu-session-", delete=False) as stream:
-        temporary = Path(stream.name)
-        try:
-            stream.write(raw)
-            stream.flush()
-            os.fsync(stream.fileno())
-            os.link(temporary, path)
-        finally:
-            temporary.unlink(missing_ok=True)
+    write_new_private_file(path, raw)
 
 
 def _require_producer(client):

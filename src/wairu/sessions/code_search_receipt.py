@@ -1,0 +1,298 @@
+"""Portable evidence captured directly from a verified workspace search."""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from collections import Counter
+from datetime import UTC, datetime
+from functools import lru_cache
+from pathlib import Path, PurePosixPath
+from threading import Event
+
+from wairu.plugins.lexical_search import SearchSkip, display_lines, indexed_lines, snapshot_text
+from wairu.plugins.text_edits import byte_revision
+from wairu.plugins.workspace import write_new_private_file
+from wairu.sessions.journal import contract_bytes
+
+SCHEMA = "wairu.code-search-receipt.v1"
+_MAX_BYTES = 128 * 1024
+_MAX_SOURCE = 5_000_000
+_MAX_HITS = 50
+_REVISION = re.compile(r"sha256:[a-f0-9]{64}")
+_GENERATION = re.compile(r"[a-f0-9]{32}")
+_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+:-]{0,127}")
+_COLLECTION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
+_PATH_CONTROL = re.compile(r"[\x00-\x1f\x7f\\:]")
+
+
+def _check(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+def _matches(value, pattern) -> bool:
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def _integer(value, minimum: int = 0) -> bool:
+    return type(value) is int and value >= minimum
+
+
+def _path(value, *, root: bool = False) -> PurePosixPath:
+    _check(isinstance(value, str) and 0 < len(value.encode()) <= 4096
+           and _PATH_CONTROL.search(value) is None, "Invalid portable source path")
+    result = PurePosixPath(value)
+    _check(not result.is_absolute() and ".." not in result.parts and result.as_posix() == value
+           and (root or bool(result.parts)), "Invalid portable source path")
+    return result
+
+
+def _fields(value, required: set[str], optional: frozenset[str] = frozenset()) -> bool:
+    return isinstance(value, dict) and required <= value.keys() <= required | optional
+
+
+def _portable_chunk_id(chunk_id: str, path: str, source: str) -> bool:
+    relative = PurePosixPath(path).relative_to(PurePosixPath(source)).as_posix()
+    prefix = relative + ":"
+    return _matches(chunk_id, _LABEL) or (
+        chunk_id.startswith(prefix) and _matches(chunk_id[len(prefix):].lstrip(":"), _LABEL)
+    )
+
+
+def _hit(row: dict, rank: int, *, indexed: bool, source: str) -> dict:
+    _check(row["status"] == "current", "Only current search evidence can be saved")
+    text = row["content"]
+    start = row.get("content_offset", 0)
+    end = len(text.rsplit("\n", 1)[-1]) + (start if row["start_line"] == row["end_line"] else 0)
+    result = {
+        "rank": rank,
+        "path": row["file_path"],
+        "file_revision": row["file_revision"],
+        "excerpt_revision": row["excerpt_revision"],
+        "excerpt": text,
+        "locator": {
+            "normalization": "indexed-lines-v1" if indexed else "numbered-lines-v1",
+            "start_line": row["start_line"], "end_line": row["end_line"],
+            "start_column": start, "end_column": end,
+        },
+        "strategy": row["strategy"],
+        "score": row["score"],
+    }
+    if "chunk_id" in row:
+        chunk_id = row["chunk_id"]
+        result["chunk_id_sha256"] = byte_revision(chunk_id.encode())
+        if _portable_chunk_id(chunk_id, row["file_path"], source):
+            result["chunk_id"] = chunk_id
+    for key in ("candidate_rank", "excerpt_truncated"):
+        if key in row:
+            result[key] = row[key]
+    if "column" in row:
+        result["match_columns"] = [row["column"], row["end_column"]]
+    if "symbol" in row:
+        symbol = row["symbol"]
+        result["symbol"] = {
+            "server_sha256": byte_revision(symbol["server"].encode()),
+            "method": symbol["method"], "kind": symbol["kind"],
+        }
+    if "relationships" in row:
+        result["relationships"] = [{key: edge[key] for key in (
+            "kind", "importer", "imported", "imported_revision", "depth",
+        )} for edge in row["relationships"]]
+    return result
+
+
+def _validate_hit(hit, rank: int, source: PurePosixPath, *, indexed: bool) -> None:
+    _check(_fields(
+        hit, {"rank", "path", "file_revision", "excerpt_revision", "locator", "excerpt", "score", "strategy"},
+        frozenset({"chunk_id", "chunk_id_sha256", "candidate_rank", "excerpt_truncated", "match_columns", "symbol", "relationships"}),
+    ), "Invalid receipt hit")
+    path = _path(hit["path"])
+    score = hit["score"]
+    _check(path.is_relative_to(source) and type(hit["rank"]) is int and hit["rank"] == rank
+           and (type(score) is int or (type(score) is float and math.isfinite(score)))
+           and _matches(hit["strategy"], _LABEL) and _matches(hit["file_revision"], _REVISION),
+           "Invalid receipt hit provenance")
+    text, span = hit["excerpt"], hit["locator"]
+    _check(isinstance(text, str) and _matches(hit["excerpt_revision"], _REVISION)
+           and byte_revision(text.encode()) == hit["excerpt_revision"], "Receipt excerpt checksum mismatch")
+    _check(_fields(span, {"normalization", "start_line", "end_line", "start_column", "end_column"}),
+           "Invalid receipt locator")
+    _check(span["normalization"] == ("indexed-lines-v1" if indexed else "numbered-lines-v1")
+           and _integer(span["start_line"], 1) and _integer(span["end_line"], span["start_line"])
+           and _integer(span["start_column"]) and _integer(span["end_column"])
+           and text.count("\n") == span["end_line"] - span["start_line"]
+           and span["end_column"] == len(text.rsplit("\n", 1)[-1])
+           + (span["start_column"] if span["start_line"] == span["end_line"] else 0), "Invalid receipt span")
+    if "chunk_id" in hit:
+        _check(indexed and isinstance(hit["chunk_id"], str) and _portable_chunk_id(hit["chunk_id"], hit["path"], str(source))
+               and hit.get("chunk_id_sha256") == byte_revision(hit["chunk_id"].encode()),
+               "Invalid receipt chunk ID")
+    if "chunk_id_sha256" in hit:
+        _check(indexed and _matches(hit["chunk_id_sha256"], _REVISION), "Invalid receipt chunk digest")
+    if "candidate_rank" in hit:
+        _check(indexed and _integer(hit["candidate_rank"], rank), "Invalid receipt candidate rank")
+    if "excerpt_truncated" in hit:
+        _check(hit["excerpt_truncated"] is True, "Invalid receipt truncation marker")
+    if "match_columns" in hit:
+        match = hit["match_columns"]
+        _check(span["start_line"] == span["end_line"] and isinstance(match, list) and len(match) == 2
+               and _integer(match[0], span["start_column"]) and _integer(match[1], match[0] + 1)
+               and match[1] <= span["end_column"], "Invalid receipt match columns")
+    if "symbol" in hit:
+        symbol = hit["symbol"]
+        _check(hit["strategy"] == "lsp" and _fields(symbol, {"server_sha256", "method", "kind"})
+               and _matches(symbol["server_sha256"], _REVISION)
+               and symbol["method"] in ("workspace_symbol", "definition")
+               and (symbol["kind"] is None or (_integer(symbol["kind"], 1) and symbol["kind"] <= 26)),
+               "Invalid receipt symbol")
+    if "relationships" in hit:
+        edges = hit["relationships"]
+        _check(hit["strategy"] == "dependency" and isinstance(edges, list) and 1 <= len(edges) <= _MAX_HITS,
+               "Invalid receipt relationships")
+        for edge in edges:
+            _check(_fields(edge, {"kind", "importer", "imported", "imported_revision", "depth"})
+                   and edge["kind"] == "imports" and edge["importer"] == hit["path"]
+                   and _path(edge["imported"]).is_relative_to(source)
+                   and _matches(edge["imported_revision"], _REVISION) and _integer(edge["depth"], 1),
+                   "Invalid receipt relationship")
+
+
+def _validate(payload: dict) -> None:
+    _check(_fields(payload, {"schema", "scope", "search", "hits", "sha256"}) and payload["schema"] == SCHEMA,
+           "Unsupported code search receipt")
+    scope, search, hits = payload["scope"], payload["search"], payload["hits"]
+    _check(_fields(scope, {"workspace_sha256", "source_root", "collection", "generation"})
+           and _matches(scope["workspace_sha256"], _REVISION) and _matches(scope["collection"], _COLLECTION)
+           and (scope["generation"] is None or _matches(scope["generation"], _GENERATION)),
+           "Invalid receipt workspace or generation scope")
+    source = _path(scope["source_root"], root=True)
+    _check(_fields(search, {"query_sha256", "strategy_requested", "strategy_selected", "strategies_observed",
+                           "retrieval_components", "degradation", "withheld", "observed_at", "elapsed_ms"})
+           and all(_matches(search[field], _LABEL) for field in ("strategy_requested", "strategy_selected"))
+           and _matches(search["query_sha256"], _REVISION) and _integer(search["elapsed_ms"]),
+           "Invalid receipt search metadata")
+    _check(isinstance(search["observed_at"], str) and len(search["observed_at"]) == 29
+           and search["observed_at"].endswith("+00:00"), "Invalid receipt observation time")
+    observed = datetime.fromisoformat(search["observed_at"])
+    _check(observed.isoformat(timespec="milliseconds") == search["observed_at"], "Invalid receipt observation time")
+    _check(isinstance(search["withheld"], dict) and len(search["withheld"]) <= 16
+           and all(_matches(status, _LABEL) and _integer(count, 1) for status, count in search["withheld"].items()),
+           "Invalid receipt withheld counts")
+    for field in ("strategies_observed", "retrieval_components", "degradation"):
+        values = search[field]
+        _check(isinstance(values, list) and len(values) <= 64 and all(_matches(value, _LABEL) for value in values),
+               "Invalid receipt retrieval components")
+    _check(isinstance(hits, list) and len(hits) <= _MAX_HITS, "Invalid receipt result count")
+    for rank, hit in enumerate(hits, 1):
+        _validate_hit(hit, rank, source, indexed=scope["generation"] is not None)
+    checksum = byte_revision(contract_bytes({key: value for key, value in payload.items() if key != "sha256"}))
+    _check(payload["sha256"] == checksum, "Code search receipt checksum mismatch")
+
+
+def save_code_search_receipt(path: Path, workspace: Path, report: dict, *, elapsed_ms: int) -> dict:
+    _check(report["status"] == "success" and len(report["results"]) == report["count"],
+           "A receipt requires a successful workspace search")
+    scope = {
+        "workspace_sha256": byte_revision(contract_bytes({"workspace": str(workspace)})),
+        "source_root": report["source_root"], "collection": report["collection"], "generation": report["generation"],
+    }
+    search = {
+        **{key: report[key] for key in ("strategy_requested", "strategies_observed", "retrieval_components", "degradation")},
+        "strategy_selected": report.get("strategy_selected", report["strategy_requested"]),
+        "query_sha256": byte_revision(report["query"].encode()),
+        "withheld": dict(Counter(row["status"] for row in report["withheld"])),
+        "observed_at": datetime.now(UTC).isoformat(timespec="milliseconds"),
+        "elapsed_ms": elapsed_ms,
+    }
+    payload = {
+        "schema": SCHEMA, "scope": scope, "search": search,
+        "hits": [_hit(row, rank, indexed=scope["generation"] is not None, source=scope["source_root"])
+                 for rank, row in enumerate(report["results"], 1)],
+    }
+    payload["sha256"] = byte_revision(contract_bytes(payload))
+    _validate(payload)
+    data = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False).encode() + b"\n"
+    _check(len(data) <= _MAX_BYTES, "Code search receipt exceeds 128 KiB")
+    write_new_private_file(path, data)
+    return {"schema": SCHEMA, "sha256": payload["sha256"], "count": len(payload["hits"])}
+
+
+def _unique_fields(pairs) -> dict:
+    fields = dict(pairs)
+    _check(len(fields) == len(pairs), "Duplicate receipt field")
+    return fields
+
+
+def _source_checks(root: Path, hits: list[dict]) -> list[dict]:
+    root = root.expanduser().resolve(strict=True)
+    _check(root.is_dir(), "Choose a receipt source directory")
+    stop = Event()
+
+    @lru_cache(maxsize=8)
+    def snapshot(relative: str):
+        path = root.joinpath(*PurePosixPath(relative).parts)
+        try:
+            if path.resolve(strict=True) != path:
+                return "unverifiable", None, None
+            data = snapshot_text(path, _MAX_SOURCE, stop)
+        except FileNotFoundError:
+            return "missing", None, None
+        except (OSError, RuntimeError, SearchSkip):
+            return "unverifiable", None, None
+        return "current", byte_revision(data), data
+
+    def check(relative, revision):
+        status, current, data = snapshot(relative)
+        return ("stale" if status == "current" and current != revision else status), data
+
+    results = []
+    for hit in hits:
+        status, data = check(hit["path"], hit["file_revision"])
+        row = {"rank": hit["rank"], "path": hit["path"], "status": status}
+        if status == "current":
+            span = hit["locator"]
+            lines = (indexed_lines(data) if span["normalization"] == "indexed-lines-v1"
+                     else list(display_lines(data)))
+            part = lines[span["start_line"] - 1:span["end_line"]]
+            start, end = span["start_column"], span["end_column"]
+            if (len(part) != span["end_line"] - span["start_line"] + 1
+                    or start > len(part[0]) or end > len(part[-1])):
+                row["status"] = "span_mismatch"
+            else:
+                part[-1] = part[-1][:end]
+                part[0] = part[0][start:]
+                if "\n".join(part) != hit["excerpt"]:
+                    row["status"] = "span_mismatch"
+        if "relationships" in hit:
+            row["imported_sources"] = [
+                {"path": edge["imported"], "status": check(edge["imported"], edge["imported_revision"])[0]}
+                for edge in hit["relationships"]
+            ]
+        results.append(row)
+    return results
+
+
+def verify_code_search_receipt(path: Path, *, expect: str = "", source_root: Path | None = None) -> dict:
+    path = path.expanduser()
+    canonical = path.parent.resolve(strict=True) / path.name
+    try:
+        raw = snapshot_text(canonical, _MAX_BYTES, Event())
+        payload = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields)
+    except (SearchSkip, UnicodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError("Expected a regular code search receipt of at most 128 KiB") from exc
+    _validate(payload)
+    if expect:
+        _check(_matches(expect, _REVISION), "Use a sha256 receipt digest from an earlier observation")
+        _check(payload["sha256"] == expect, "Receipt differs from the expected digest")
+    checks = _source_checks(source_root, payload["hits"]) if source_root is not None else None
+    verified = None if not checks else all(
+        row["status"] == "current" and all(edge["status"] == "current" for edge in row.get("imported_sources", []))
+        for row in checks
+    )
+    return {
+        **payload, "status": "source_mismatch" if verified is False else "success",
+        "receipt_verified": True, "expected_digest_matched": True if expect else None,
+        "source_verified": verified, "source_checks": checks,
+    }

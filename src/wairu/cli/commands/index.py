@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from pathlib import Path
 
 import typer
 
@@ -66,6 +67,7 @@ def search(
         "Use lexical, dependency, or sparse to select a specific route."
     ),
     top_k: int = typer.Option(0, "--top", min=0, max=50),
+    receipt: Path | None = typer.Option(None, "--receipt", help="Save the verified results to a new private file."),
 ):
     """Find live identifiers or search verified chunks from the published index."""
     from wairu.sessions.code_index_job import run_index_search
@@ -78,9 +80,22 @@ def search(
                 collection=collection,
                 strategy=strategy,
                 top_k=top_k,
+                receipt=receipt,
             )
         )
     )
+
+
+@index_app.command("verify")
+def verify(
+    receipt: Path = typer.Argument(help="Portable code-search receipt."),
+    expect: str = typer.Option("", "--expect", help="SHA-256 printed by the original search."),
+    checkout: Path | None = typer.Option(None, "--checkout", help="Compare source revisions in this checkout."),
+):
+    """Verify and reopen a saved search receipt without loading an index."""
+    from wairu.sessions.code_search_receipt import verify_code_search_receipt
+
+    _report(lambda: verify_code_search_receipt(receipt, expect=expect, source_root=checkout))
 
 
 @index_app.command("prune")

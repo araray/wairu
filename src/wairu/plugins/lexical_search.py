@@ -259,6 +259,12 @@ def display_lines(payload: bytes) -> Iterator[str]:
         yield text[start:]
 
 
+def indexed_lines(data: bytes) -> list[str]:
+    """The code index's inclusive UTF-8 line coordinate system."""
+    text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    return text.removesuffix("\n").split("\n")
+
+
 def line_match(path: Path, line: int, text: str, revision: str, column: int, end_column: int) -> dict:
     """Make the same bounded, revision-pinned line preview for each live search route."""
     width = 500

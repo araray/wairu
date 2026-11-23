@@ -180,6 +180,8 @@ def test_background_index_can_be_observed_stopped_and_rebuilt(tmp_path):
                     "sparse",
                     "--collection",
                     "review",
+                    "--receipt",
+                    str(tmp_path / "original-search.json"),
                 )
                 assert (
                     old["generation"] == original and old["results"][0]["file_path"] == "first.py"
@@ -220,6 +222,25 @@ def test_background_index_can_be_observed_stopped_and_rebuilt(tmp_path):
                 }
             ]
             assert not archived.exists()
+            receipt = tmp_path / "original-search.json"
+            old_digest = old["receipt"]["sha256"]
+            confirmed = cli("index", "verify", str(receipt), "--expect", old_digest, "--checkout", ".")
+            assert confirmed["source_verified"] and confirmed["scope"]["generation"] == original
+            hit, = confirmed["hits"]
+            assert hit["candidate_rank"] == 1 and hit["path"] == "first.py"
+            assert hit["excerpt"] == "def stableSymbol(): return 1"
+            (workspace / "first.py").write_text("def stableSymbol(): return 9\n")
+            elsewhere = tmp_path / "isolated"
+            elsewhere.mkdir()
+            portable = subprocess.run(
+                [sys.executable, "-P", "-m", "wairu.cli.main", "index", "verify", str(receipt), "--expect", old_digest],
+                cwd=elsewhere, env={**env, "HOME": str(elsewhere)}, capture_output=True, text=True, timeout=30,
+            )
+            assert portable.returncode == 0, (portable.stdout, portable.stderr)
+            historical = json.loads(portable.stdout)
+            assert historical["source_verified"] is None and historical["hits"] == [hit]
+            stale = invoke("index", "verify", str(receipt), "--checkout", ".")
+            assert stale.returncode == 1 and json.loads(stale.stdout)["status"] == "source_mismatch"
             assert (
                 cli("index", "prune", "--collection", "review", "--keep", "1")["generations"] == []
             )

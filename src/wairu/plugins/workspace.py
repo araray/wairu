@@ -3,6 +3,7 @@
 import os
 from contextlib import contextmanager
 from pathlib import Path
+from uuid import uuid4
 
 
 def resolve_workspace_path(path: str, allowed_dirs: list[str]) -> Path:
@@ -50,3 +51,23 @@ def open_canonical_file(path: Path):
             fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
             with os.fdopen(fd, "rb") as stream:
                 yield stream
+
+
+def write_new_private_file(path: Path, data: bytes) -> None:
+    """Publish a complete owner-only file without replacing a destination."""
+    path = path.expanduser()
+    directory = path.parent.resolve(strict=True)
+    name = f".wairu-{uuid4().hex}"
+    with open_canonical_directory(directory) as parent:
+        temporary = directory / name if parent is None else name
+        destination = directory / path.name if parent is None else path.name
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                if stream.write(data) != len(data):
+                    raise OSError("Short write to portable file")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.link(temporary, destination, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+        finally:
+            os.unlink(temporary, dir_fd=parent)

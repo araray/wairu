@@ -272,6 +272,7 @@ async def run_index_search(
     collection: str = "",
     strategy: str = "",
     top_k: int = 0,
+    receipt: Path | None = None,
 ) -> dict:
     from wairu.plugins.builtin.lsp import LanguageNavigationPlugin
     from wairu.plugins.builtin.semantiscan import SemantiscanPlugin
@@ -282,6 +283,7 @@ async def run_index_search(
     selected = plugin.search_strategy(query, strategy)
     client = navigation = None
     invalid_navigation = False
+    started = time.monotonic()
 
     async def start_client():
         nonlocal client
@@ -291,10 +293,10 @@ async def run_index_search(
     plugin.set_search_client(start_client)
     try:
         if selected == "lexical" and (strategy or plugin.strategy) == "auto":
-            settings = workspace_plugin_config(effective.values.get("wairu", {}).get("plugins")).get("lsp", {})
-            if settings.get("servers"):
+            navigation_settings = workspace_plugin_config(effective.values.get("wairu", {}).get("plugins")).get("lsp", {})
+            if navigation_settings.get("servers"):
                 try:
-                    navigation = LanguageNavigationPlugin(settings)
+                    navigation = LanguageNavigationPlugin(navigation_settings)
                     await navigation.initialize()
                 except (OSError, ValueError):
                     navigation = None
@@ -306,6 +308,13 @@ async def run_index_search(
         )
         if invalid_navigation and "degradation" in report:
             report["degradation"].append("lsp_invalid_configuration")
+        if receipt is not None and report.get("status") == "success":
+            from wairu.sessions.code_search_receipt import save_code_search_receipt
+
+            report["receipt"] = await asyncio.to_thread(
+                save_code_search_receipt, receipt, settings["_workspace_scope"][0], report,
+                elapsed_ms=round((time.monotonic() - started) * 1000),
+            )
         return report
     finally:
         try:

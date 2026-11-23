@@ -20,7 +20,12 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from wairu.plugins.code_dependencies import find_dependencies, parse_dependency_query
-from wairu.plugins.lexical_search import SearchBudget, SearchPageError, inherited_ignore_rules
+from wairu.plugins.lexical_search import (
+    SearchBudget,
+    SearchPageError,
+    indexed_lines,
+    inherited_ignore_rules,
+)
 from wairu.plugins.text_edits import byte_revision
 from wairu.plugins.workspace import open_canonical_file
 from wairu.sessions.journal import (
@@ -813,6 +818,7 @@ class WorkspaceCodeIndex:
                 "status": "error",
                 "error": "Indexed root is outside the permitted directories",
             }
+        report["source_root"] = active.source_root
         if not active.chunks:
             return report
         limit = max(1, min(top_k, _MAX_HITS))
@@ -832,7 +838,7 @@ class WorkspaceCodeIndex:
         )
         budget = _MAX_EXCERPT_BYTES
         seen = set()
-        for chunk in results[:limit]:
+        for rank, chunk in enumerate(results[:limit], 1):
             evidence = await asyncio.to_thread(self._verify, source_root, chunk)
             if evidence["status"] != "current":
                 report["withheld"].append(evidence)
@@ -846,6 +852,7 @@ class WorkspaceCodeIndex:
             if locator in seen:
                 continue
             seen.add(locator)
+            evidence["candidate_rank"] = rank
             cost = len(json.dumps(evidence, ensure_ascii=False).encode("utf-8"))
             if cost > budget:
                 if "output_budget" not in report["degradation"]:
@@ -975,10 +982,7 @@ class WorkspaceCodeIndex:
                 "file_revision": current,
             }
         start, end = metadata.get("start_line"), metadata.get("end_line")
-        normalized = (
-            data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
-        )
-        lines = normalized.removesuffix("\n").split("\n")
+        lines = indexed_lines(data)
         if type(start) is not int or type(end) is not int or not 1 <= start <= end <= len(lines):
             return {**entry, "status": "unverifiable", "reason": "invalid_span"}
         excerpt = "\n".join(lines[start - 1 : end])
