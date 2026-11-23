@@ -129,15 +129,67 @@ async def test_compact_file_page_preserves_row_and_original_clip_boundaries(read
     assert unchanged_cursor["next_read"] == clipped["next_read"]
 
 
+@pytest.mark.parametrize("block_size", [1, 2, 3, 7, 65536])
+async def test_tail_rows_use_the_same_utf8_and_newline_boundaries_as_forward_reads(reader, tmp_path, monkeypatch, block_size):
+    monkeypatch.setattr(line_reader, "_BLOCK_BYTES", block_size)
+    path = tmp_path / "log"
+    reader.max_read_size = 1000
+    for raw in (b"", b"\r\n", b"a\r\nb\r\n", "a\rb\v漢字\x85é\u2028\u2029😀".encode() + b"\xe2\x82"):
+        path.write_bytes(raw)
+        rows = raw.decode(errors="replace").splitlines()
+        for count in (1, 3, 10_000):
+            page = await reader.read_file_lines(str(path), tail_lines=count)
+            first = max(1, len(rows) - count + 1)
+            assert page["lines"] == [f"{i}|{row}" for i, row in enumerate(rows[first - 1:], first)]
+            assert (page["offset"], page["total_lines"], page["limit"]) == (first, len(rows), count)
+            assert page["revision"] == "sha256:" + hashlib.sha256(raw).hexdigest()
+            assert not page["truncated"] and "next_read" not in page
+
+
+async def test_tail_delivers_newest_rows_then_recovers_omissions_in_forward_order(reader, tmp_path):
+    path = tmp_path / "log"
+    path.write_bytes(b"first\na\nbbb\nc\n")
+    page = await reader.read_file_lines(str(path), tail_lines=3, max_chars=6)
+    assert page["lines"] == ["4|c"] and page["offset"] == 4
+    assert page["next_read"] == {
+        "path": str(path), "offset": 2, "limit": 2, "column_offset": 0,
+        "expected_revision": page["revision"], "max_chars": 6,
+    }
+    old = await reader.read_file_lines(**page["next_read"])
+    assert old["lines"] == ["2|a"] and old["next_read"]["offset"] == 3
+    assert (await reader.read_file_lines(**old["next_read"]))["lines"] == ["3|bbb"]
+    path.write_bytes(b"first\na\nbbb\nc\nappended\n")
+    assert "revision changed" in (await reader.read_file_lines(**page["next_read"]))["error"]
+    for kwargs in ({"tail_lines": -1}, {"tail_lines": 10_001}, {"tail_lines": True}, {"tail_lines": 2, "offset": 2},
+                   {"tail_lines": 2, "limit": 1}, {"tail_lines": 2, "column_offset": 1}):
+        assert "error" in await reader.read_file_lines(str(path), **kwargs)
+
+
+async def test_tail_compaction_keeps_already_omitted_rows_in_the_recovery_range(reader, tmp_path):
+    path = tmp_path / "log"
+    lines = [str(n) * 300 for n in range(1, 6)]
+    path.write_text("\n".join(lines))
+    reader.max_read_size = 950
+    page = await reader.read_file_lines(str(path), tail_lines=4)
+    assert page["offset"] == 3 and page["next_read"]["limit"] == 1
+    smaller = line_reader.compact_line_page(page)
+    assert smaller["lines"] == [f"5|{lines[-1]}"] and smaller["offset"] == 5
+    assert smaller["next_read"] == {
+        "path": str(path), "offset": 2, "limit": 3, "column_offset": 0,
+        "expected_revision": page["revision"], "max_chars": 512,
+    }
+
+
 @pytest.mark.parametrize("shape", ["one_line", "short_lines"])
-async def test_page_and_continuation_have_bounded_peak_memory(reader, tmp_path, shape):
+@pytest.mark.parametrize("tail", [False, True], ids=["forward", "tail"])
+async def test_page_and_continuation_have_bounded_peak_memory(reader, tmp_path, shape, tail):
     path = tmp_path / shape
     block = b"a" * 65536 if shape == "one_line" else (b"a" * 63 + b"\n") * 1024
     with path.open("wb") as output:
         for _ in range(128):
             output.write(block)
     reader.max_read_size = 256
-    args = {"path": str(path)}
+    args = {"path": str(path), **({"tail_lines": 500} if tail else {})}
     # Warm up the executor before measuring allocations made during a single scan.
     await asyncio.to_thread(lambda: None)
     for _ in range(2):
@@ -149,6 +201,11 @@ async def test_page_and_continuation_have_bounded_peak_memory(reader, tmp_path, 
             tracemalloc.stop()
         assert peak < 2 * 1024 * 1024
         assert page["total_lines"] == (1 if shape == "one_line" else 128 * 1024)
+        if tail and "tail_lines" in args:
+            if shape == "one_line":
+                assert page["lines"] == [] and page["next_read"]["offset"] == 1
+            else:
+                assert page["lines"][-1] == f"{page['total_lines']}|" + "a" * 63
         args = page["next_read"]
 
 

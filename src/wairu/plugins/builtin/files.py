@@ -53,7 +53,7 @@ from wairu.plugins.lexical_search import (
     inherited_ignore_rules,
     snapshot_text,
 )
-from wairu.plugins.line_reader import read_line_page
+from wairu.plugins.line_reader import MAX_TAIL_LINES, read_line_page
 from wairu.plugins.text_edits import (
     apply_text_edits,
     byte_revision,
@@ -91,6 +91,9 @@ REVISION_LINE_READER_DESCRIPTION = (
     "Read a text file with optional line offset and limit. Returns lines "
     "numbered from 1. If the result is truncated, call again with its "
     "next_read arguments to continue on the same revision, including within a long line."
+)
+FORWARD_LINE_READER_DESCRIPTION = (
+    "Read numbered text lines. Limit each page with max_chars and continue the same revision with next_read."
 )
 
 
@@ -423,7 +426,7 @@ class FilesPlugin(WairuPlugin):
             return False
 
     @tool(
-        description="Read numbered text lines. Limit each page with max_chars and continue the same revision with next_read.",
+        description="Read numbered lines or tail_lines. Cap with max_chars and continue with next_read.",
         risk_level="low",
         idempotent=True,
         owasp=["A01:2021-Broken Access Control"],
@@ -436,6 +439,7 @@ class FilesPlugin(WairuPlugin):
         column_offset: int = 0,
         expected_revision: str = "",
         max_chars: int = 0,
+        tail_lines: int = 0,
     ) -> dict[str, Any]:
         """Read a range of lines from a text file.
 
@@ -446,6 +450,7 @@ class FilesPlugin(WairuPlugin):
             column_offset: Zero-based Unicode character position in the first line.
             expected_revision: File byte revision from a previous read of this range.
             max_chars: Returned character cap including line prefixes. Zero uses the configured limit.
+            tail_lines: Read this many rows from the end (1 to 10000). Use with default offset, limit and column_offset.
 
         Returns:
             Dict with ``path``, ``offset``, ``limit``, ``total_lines`` and
@@ -453,11 +458,15 @@ class FilesPlugin(WairuPlugin):
         """
         if type(max_chars) is not int or max_chars < 0:
             return {"error": "max_chars must be a nonnegative integer."}
+        if type(tail_lines) is not int or not 0 <= tail_lines <= MAX_TAIL_LINES:
+            return {"error": f"tail_lines must be an integer between 0 and {MAX_TAIL_LINES}."}
+        if tail_lines and (offset, limit, column_offset) != (1, 500, 0):
+            return {"error": "Use tail_lines with the default offset, limit and column_offset."}
         budget = min(max_chars, self.max_read_size) if max_chars else self.max_read_size
         stop = Event()
         try:
             page = await asyncio.to_thread(
-                self._read_line_page, path, offset, limit, column_offset, expected_revision, budget, stop,
+                self._read_line_page, path, offset, limit, column_offset, expected_revision, budget, stop, tail_lines,
             )
         finally:
             stop.set()
@@ -466,7 +475,7 @@ class FilesPlugin(WairuPlugin):
         return page
 
     def _read_line_page(
-        self, path: str, offset: int, limit: int, column: int, expected: str, budget: int, stop: Event,
+        self, path: str, offset: int, limit: int, column: int, expected: str, budget: int, stop: Event, tail_lines: int,
     ) -> dict[str, Any]:
         """Resolve the grant and open its target in the same worker that scans it."""
         try:
@@ -484,7 +493,7 @@ class FilesPlugin(WairuPlugin):
                 return {"error": "This review requires its admitted file revision"}
             expected = pinned
         try:
-            return read_line_page(resolved, offset, limit, column, expected, budget, stop)
+            return read_line_page(resolved, offset, limit, column, expected, budget, stop, tail_lines=tail_lines)
         except OSError as exc:
             return {"error": f"Could not read file: {exc}"}
 

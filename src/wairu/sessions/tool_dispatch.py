@@ -345,9 +345,8 @@ def convert_tools_to_llmcore(
     return llmcore_tools
 
 
-def _catalog_before_character_cap(definitions: list[Any]) -> list[Any]:
-    """Reconstruct the revision-aware reader shipped without a per-call cap."""
-    from wairu.plugins.builtin.files import REVISION_LINE_READER_DESCRIPTION, FilesPlugin
+def _catalog_before_tail_reads(definitions: list[Any]) -> list[Any]:
+    from wairu.plugins.builtin.files import FORWARD_LINE_READER_DESCRIPTION, FilesPlugin
 
     catalog = []
     for td in definitions:
@@ -355,6 +354,27 @@ def _catalog_before_character_cap(definitions: list[Any]) -> list[Any]:
             td.name == "read_file_lines"
             and getattr(getattr(td, "handler", None), "__func__", None) is FilesPlugin.read_file_lines
             and td.description == FilesPlugin.read_file_lines._tool_definition.description
+            and isinstance(td.parameters, dict)
+            and td.parameters.get("tail_lines") == {"type": "integer", "default": 0}
+        ):
+            td = replace(
+                td, description=FORWARD_LINE_READER_DESCRIPTION,
+                parameters={k: v for k, v in td.parameters.items() if k != "tail_lines"},
+            )
+        catalog.append(td)
+    return catalog
+
+
+def _catalog_before_character_cap(definitions: list[Any]) -> list[Any]:
+    """Reconstruct the revision-aware reader shipped without a per-call cap."""
+    from wairu.plugins.builtin.files import FORWARD_LINE_READER_DESCRIPTION, REVISION_LINE_READER_DESCRIPTION, FilesPlugin
+
+    catalog = []
+    for td in _catalog_before_tail_reads(definitions):
+        if (
+            td.name == "read_file_lines"
+            and getattr(getattr(td, "handler", None), "__func__", None) is FilesPlugin.read_file_lines
+            and td.description == FORWARD_LINE_READER_DESCRIPTION
             and isinstance(td.parameters, dict)
             and td.parameters.get("max_chars") == {"type": "integer", "default": 0}
         ):
@@ -447,13 +467,17 @@ def _catalog_before_search_ignores(definitions: list[Any]) -> list[Any]:
 
 
 def _historical_file_catalogs(definitions: list[Any]) -> Iterable[list[Any]]:
-    for prior in (_catalog_before_search_ignores(definitions), _catalog_before_search_pages(definitions)):
-        if any(current is not old for current, old in zip(definitions, prior, strict=True)):
-            yield prior
-            yield _catalog_before_character_cap(prior)
-            yield _catalog_before_column_reads(prior)
-    yield _catalog_before_character_cap(definitions)
-    yield _catalog_before_column_reads(definitions)
+    search_catalogs = (definitions, _catalog_before_search_ignores(definitions), _catalog_before_search_pages(definitions))
+    for search_catalog in search_catalogs:
+        if search_catalog is not definitions and all(
+            current is old for current, old in zip(definitions, search_catalog, strict=True)
+        ):
+            continue
+        if search_catalog is not definitions:
+            yield search_catalog
+        yield _catalog_before_tail_reads(search_catalog)
+        yield _catalog_before_character_cap(search_catalog)
+        yield _catalog_before_column_reads(search_catalog)
 
 
 def _legacy_search_names(tools) -> set[str]:

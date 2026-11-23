@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import codecs
 import hashlib
+from collections import deque
 from os import fstat
 from pathlib import Path
 from threading import Event
@@ -14,6 +15,7 @@ _LINE_ENDS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
 _CHANGED = "File changed during read. Start a new read to inspect the current file."
 _COLUMN_ERROR = "Column offset is outside the starting line."
 COMPACT_LINE_PAGE_CHARS = 512
+MAX_TAIL_LINES = 10_000
 
 
 class _Page:
@@ -85,13 +87,72 @@ class _Page:
         }
 
 
+class _TailPage:
+    """Keep the newest consecutive whole rows within both page ceilings."""
+
+    def __init__(self, count: int, budget: int):
+        self.count = count
+        self.budget = budget
+        self.lines: deque[str] = deque()
+        self._size = 0
+        self._number = 0
+        self._remaining = 0
+        self._pieces: list[str] = []
+
+    def add(self, number: int, piece: str, *, complete: bool) -> None:
+        if number != self._number:
+            self._number = number
+            prefix = f"{number}|"
+            self._remaining = self.budget - len(prefix)
+            self._pieces = [prefix]
+        self._remaining -= len(piece)
+        if self._remaining >= 0:
+            self._pieces.append(piece)
+        else:
+            self._pieces.clear()
+        if not complete:
+            return
+        if self._remaining < 0:
+            # An oversized row separates any older rows from the newest suffix.
+            self.lines.clear()
+            self._size = 0
+            return
+        line = "".join(self._pieces)
+        self._pieces.clear()
+        self.lines.append(line)
+        self._size += len(line)
+        while len(self.lines) > self.count or self._size > self.budget:
+            self._size -= len(self.lines.popleft())
+
+
+def _tail_result(path: str, revision: str, total: int, count: int, lines: list[str]) -> dict:
+    first_requested = max(1, total - count + 1)
+    first_rendered = total - len(lines) + 1
+    omitted = first_rendered - first_requested
+    return {
+        "path": path,
+        "revision": revision,
+        "offset": first_rendered if lines else first_requested,
+        "limit": count,
+        "total_lines": total,
+        "tail_lines": count,
+        "lines": lines,
+        "truncated": omitted > 0,
+        **({"next_read": {
+            "path": path, "offset": first_requested, "limit": omitted,
+            "column_offset": 0, "expected_revision": revision,
+        }} if omitted else {}),
+    }
+
+
 def read_line_page(
-    path: Path, offset: int, limit: int, column: int, expected: str, budget: int, stop: Event
+    path: Path, offset: int, limit: int, column: int, expected: str, budget: int, stop: Event, *, tail_lines: int = 0,
 ) -> dict:
     """Read one display page and fingerprint its entire input on the same descriptor."""
     digest = hashlib.sha256()
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-    page = _Page(offset, limit, column, budget)
+    page = _Page(offset, limit, column, budget) if not tail_lines else None
+    tail = _TailPage(tail_lines, budget) if tail_lines else None
     finished_rows = 0
     open_row = previous_cr = False
     with path.open("rb") as stream:
@@ -119,14 +180,22 @@ def read_line_page(
                 finished_rows += sum(block.count(end) for end in _LINE_ENDS if end in block)
                 if "\r" in block:
                     finished_rows -= block.count("\r\n")
-                start = max(first, page.first)
-                last = min(finished_rows + int(open_row), page.last)
-                if start <= last and not page.error and page.continuation is None:
-                    parts = block.splitlines()
-                    for number in range(start, last + 1):
-                        page.add(number, parts[number - first], complete=number <= finished_rows)
-                        if page.error or page.continuation:
-                            break
+                last = finished_rows + int(open_row)
+                if tail is not None:
+                    start = max(first, finished_rows - tail.count + 1)
+                    if start <= last:
+                        parts = block.splitlines()
+                        for number in range(start, last + 1):
+                            tail.add(number, parts[number - first], complete=number <= finished_rows)
+                elif page is not None and not page.error and page.continuation is None:
+                    start = max(first, page.first)
+                    last = min(last, page.last)
+                    if start <= last:
+                        parts = block.splitlines()
+                        for number in range(start, last + 1):
+                            page.add(number, parts[number - first], complete=number <= finished_rows)
+                            if page.error or page.continuation:
+                                break
             if not raw:
                 break
         final = fstat(stream.fileno())
@@ -140,6 +209,11 @@ def read_line_page(
     if expected and revision != expected:
         return {"error": "File revision changed. Start a new read to inspect the current file."}
     total = finished_rows + int(open_row)
+    if tail is not None:
+        if open_row:
+            tail.add(total, "", complete=True)
+        return _tail_result(str(path), revision, total, tail.count, list(tail.lines))
+    assert page is not None
     if open_row and page.first <= total <= page.last and not page.error and not page.continuation:
         page.add(total, "", complete=True)
     return page.result(path, revision, total, limit)
@@ -147,6 +221,21 @@ def read_line_page(
 
 def compact_line_page(page: dict) -> dict | None:
     """Project a settled page and point to the first omitted display character."""
+    if count := page.get("tail_lines"):
+        remaining = COMPACT_LINE_PAGE_CHARS
+        retained = 0
+        for line in reversed(page["lines"]):
+            remaining -= len(line)
+            if remaining < 0:
+                break
+            retained += 1
+        if retained == len(page["lines"]):
+            return None
+        lines = page["lines"][len(page["lines"]) - retained:]
+        smaller = _tail_result(page["path"], page["revision"], page["total_lines"], count, lines)
+        prior_cap = page.get("next_read", {}).get("max_chars", COMPACT_LINE_PAGE_CHARS)
+        smaller["next_read"]["max_chars"] = min(prior_cap, COMPACT_LINE_PAGE_CHARS)
+        return {**smaller, "compacted": True}
     remaining = COMPACT_LINE_PAGE_CHARS
     lines = []
     for line in page["lines"]:

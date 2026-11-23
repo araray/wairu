@@ -27,29 +27,32 @@ from wairu.sessions.trace_timeline import format_timeline, inspect_timeline
 
 PROMPT = "Read the file, update the value, and run the verifier."
 WIDE_ROW = "pad" + "word " * 102 + "😀é " + "word " * 7000
+PREVIOUS_READER_DIGESTS = {
+    "": "b41258886b553d68d68a1f0d1a1afe15217f5016ec7e22fee538365fc02e0633",
+    "revision": "259574a7e66da06da7b65fc509140a202520d5ee3882456f96da00fc165f8115",
+    "forward": "6d32698a5e99a65152e202de700e3dc0997d179bbe67f6619519a84db33be955",
+}
 
 
-def install_pre_column_reader(*, revision_aware=False):
+def install_historic_reader(version):
     """Start a fixture host with an exact older provider-visible reader."""
     from wairu.plugins.builtin.files import FilesPlugin
     from wairu.sessions.journal import contract_digest
     from wairu.sessions.tool_dispatch import (
         _catalog_before_character_cap,
         _catalog_before_column_reads,
+        _catalog_before_tail_reads,
         convert_tools_to_llmcore,
     )
 
     get_tools = FilesPlugin.get_tools
+    restore = {"": _catalog_before_column_reads, "revision": _catalog_before_character_cap,
+               "forward": _catalog_before_tail_reads}[version]
 
     def tools(self):
-        restore = _catalog_before_character_cap if revision_aware else _catalog_before_column_reads
         original = restore(get_tools(self))
         (reader,) = convert_tools_to_llmcore([td for td in original if td.name == "read_file_lines"])
-        expected = (
-            "259574a7e66da06da7b65fc509140a202520d5ee3882456f96da00fc165f8115" if revision_aware
-            else "b41258886b553d68d68a1f0d1a1afe15217f5016ec7e22fee538365fc02e0633"
-        )
-        assert contract_digest(reader.model_dump(mode="json")) == expected
+        assert contract_digest(reader.model_dump(mode="json")) == PREVIOUS_READER_DIGESTS[version]
         return original
 
     FilesPlugin.get_tools = tools
@@ -57,6 +60,8 @@ def install_pre_column_reader(*, revision_aware=False):
 
 def file_feedback_fixture(case, append_line):
     """One wide read, an optional sibling result and a revision-bound continuation."""
+    tail = case.startswith("tail-")
+
     def proposal(wire_id, args):
         return {"id": wire_id, "type": "function", "function": {
             "name": "read_file_lines", "arguments": json.dumps(args),
@@ -67,18 +72,23 @@ def file_feedback_fixture(case, append_line):
         feedback = [m for m in context if m.role == "tool"]
         source = next((m for m in reversed(context) if m.tool_calls), None)
         if not feedback:
-            calls = [proposal("page", {"path": "wide.txt", "offset": 2, "column_offset": 3, "limit": 2})]
+            window = {"tail_lines": 2} if tail else {"offset": 2, "column_offset": 3, "limit": 2}
+            schema = next(t.parameters for t in tools if t.name == "read_file_lines")
+            assert "tail_lines" in schema["properties"]
+            calls = [proposal("page", {"path": "wide.txt", **window})]
             if case == "mixed":
                 calls.append(proposal("sibling", {"path": "answer.py"}))
         # A small context can drop the earlier exchange after the continuation settles.
         elif "expected_revision" not in json.loads(source.tool_calls[0]["function"]["arguments"]):
             assert [call["id"] for call in source.tool_calls] == [m.tool_call_id for m in feedback]
             page = json.loads(feedback[0].content)
-            assert page["compacted"] and page["lines"] == ["2|" + WIDE_ROW[3:513]]
+            assert page["compacted"]
+            assert page["lines"] == (["3|last row"] if tail else ["2|" + WIDE_ROW[3:513]])
             if case == "mixed":
                 assert json.loads(feedback[1].content)["lines"] == ["1|value = 1"]
             after = page["next_read"]
-            assert (after["offset"], after["column_offset"], after["limit"], after["max_chars"]) == (2, 513, 2, 512)
+            expected = (2, 0, 1, 512) if tail else (2, 513, 2, 512)
+            assert (after["offset"], after["column_offset"], after["limit"], after["max_chars"]) == expected
             assert after["expected_revision"] == page["revision"]
             schema = next(t.parameters for t in tools if t.name == "read_file_lines")
             assert "max_chars" in schema["properties"]
@@ -86,9 +96,12 @@ def file_feedback_fixture(case, append_line):
         else:
             assert feedback[-1].tool_call_id == "page"
             continuation = json.loads(feedback[-1].content)
-            if case == "changed":
+            if case.endswith("changed"):
                 assert list(continuation) == ["error"] and "revision changed" in continuation["error"]
                 assert "new contents" not in feedback[-1].content
+            elif tail:
+                assert continuation["lines"] == ["2|" + WIDE_ROW[:510]]
+                assert continuation["next_read"]["column_offset"] == 510
             else:
                 assert continuation["column_offset"] == 513
                 assert continuation["lines"] == ["2|" + WIDE_ROW[513:1023]]
@@ -114,16 +127,16 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     historic_reader = workspace / "historic-reader"
     historic_search = workspace / "historic-search"
     search_version = historic_search.read_text() if historic_search.exists() else None
-    revision_aware = historic_reader.exists() and historic_reader.read_text() == "revision"
-    if crash and historic_reader.exists():
-        install_pre_column_reader(revision_aware=revision_aware)
+    reader_version = historic_reader.read_text() if historic_reader.exists() else None
+    if crash and reader_version is not None:
+        install_historic_reader(reader_version)
     if crash and search_version is not None:
         from wairu.plugins.builtin.files import FilesPlugin
 
         get_tools = FilesPlugin.get_tools
         restore = (tool_dispatch._catalog_before_search_ignores if search_version == "paged"
                    else tool_dispatch._catalog_before_search_pages)
-        FilesPlugin.get_tools = lambda self: restore(get_tools(self))
+        FilesPlugin.get_tools = lambda self: restore(tool_dispatch._catalog_before_tail_reads(get_tools(self)))
     get_context_window = MemoryManager._get_precise_context_length
     spill_fixture = (workspace / "feedback-spill").exists()
     reject_compact = (workspace / "reject-compact").exists()
@@ -149,7 +162,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     async def context_window(self, adapter, model):
         actions = workspace / "handlers"
         if file_case and actions.exists():
-            return 4096
+            # Leave room for the advertised schemas and the bounded continuation.
+            return 4352
         if (spill_fixture or reader_case == "compact") and actions.exists() and "run_command" in actions.read_text():
             return 512 if reject_compact else 4096
         if (workspace / "feedback-small").exists() and actions.exists() and "patch_file" in actions.read_text():
@@ -179,12 +193,11 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
 
     async def respond(*, context, tools, **kwargs):
         append_line("requests", "request")
-        if (workspace / "historic-reader").exists() and tools:
+        if reader_version is not None and tools:
+            from wairu.sessions.journal import contract_digest
+
             reader = next(t for t in tools if t.name == "read_file_lines")
-            expected = {"path", "offset", "limit"}
-            if revision_aware:
-                expected.update({"column_offset", "expected_revision"})
-            assert set(reader.parameters["properties"]) == expected
+            assert contract_digest(reader.model_dump(mode="json")) == PREVIOUS_READER_DIGESTS[reader_version]
         if search_version is not None and tools:
             from wairu.sessions.journal import contract_digest
 
@@ -714,7 +727,7 @@ def test_shell_receipt_storage_failure_does_not_emit_a_tool_result(workspace):
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
 
 
-@pytest.mark.parametrize("case", ["original", "mixed", "restart", "changed"])
+@pytest.mark.parametrize("case", ["original", "mixed", "restart", "changed", "tail-restart", "tail-changed"])
 def test_compact_file_feedback_resumes_from_a_unicode_column_on_the_same_revision(workspace, case):
     from llmcore.api import LLMCore
 
@@ -725,12 +738,12 @@ def test_compact_file_feedback_resumes_from_a_unicode_column_on_the_same_revisio
     (workspace / "file-case").write_text(case)
     flags = ["--record-turn", "-p", PROMPT]
     saved_projection = None
-    if case in {"restart", "changed"}:
+    if case.endswith(("restart", "changed")):
         turn = interrupted(workspace, "feedback.compacted")
         assert turn.rejections == {1: 1} and turn.inflight is None
         saved_projection = turn.compact_feedback[1]
         assert (workspace / "requests").read_text().splitlines() == ["request"]
-        if case == "changed":
+        if case.endswith("changed"):
             path.write_text("new contents on a different revision\n")
         flags = ["--resume-turn", turn.id]
     code, result, stderr = run_host(workspace, [*flags, "--trace-file", "file-compact.jsonl"])
@@ -979,7 +992,7 @@ def test_recover_edit_then_verify_once_and_replay_without_a_provider(workspace, 
     assert turn.closed == payload
 
 
-@pytest.mark.parametrize("historic", ["", "revision"])
+@pytest.mark.parametrize("historic", ["", "revision", "forward"])
 def test_saved_coding_catalog_uses_its_previous_reader_after_upgrade(workspace, historic):
     (workspace / "historic-reader").write_text(historic)
     turn = interrupted(workspace, "patch_file")
