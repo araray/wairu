@@ -1555,4 +1555,21 @@ async def test_acp_companion_steering_moves_to_the_next_native_step(workspace):
         delivered = host.call("turn.steer.status", command)
         assert delivered["state"] == "delivered" and delivered["step"] == 1
         assert "Applied first correction." in _messages(client, "agent_message_chunk")
+        identity = f"{turn.id}/steering/{command['command_id']}"
+        messages = [update for _, update in client.updates
+                    if update.session_update in ("user_message_chunk", "agent_message_chunk")]
+        assert all(update.session_update == "agent_message_chunk" for update in messages[:-1])
+        assert (messages[-1].session_update, messages[-1].message_id, messages[-1].content.text) == (
+            "user_message_chunk", identity, f"Steer · {FIRST_STEER}",
+        )
+    cold = EditorClient(workspace)
+    async with _connection(workspace, cold) as (connection, _):
+        await _initialize(connection)
+        await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        assert [(update.message_id, update.content.text) for _, update in cold.updates
+                if update.session_update in ("user_message_chunk", "agent_message_chunk")] == [
+            (f"{turn.id}/turn.opened", NEXT_PROMPT),
+            (identity, f"Steer · {FIRST_STEER}"),
+            (f"{turn.id}/turn.closed", "Applied first correction."),
+        ]
     assert (workspace / "requests").read_text().splitlines() == ["after archive", FIRST_STEER]

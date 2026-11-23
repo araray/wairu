@@ -157,6 +157,7 @@ class EditorTurn:
         self.cancel_id = None
         self.tools = {}
         self.stream = []
+        self.steering = []
         self.stream_id = None
         self.visible = VisibleResponse()
         self.error_message = None
@@ -196,6 +197,12 @@ class EditorTurn:
             await self.connection.session_update(
                 self.session_id, model(content=TextContentBlock(text=text[offset:offset + _CHUNK_CHARS]), message_id=message_id),
             )
+
+    def recorded_steering(self, row):
+        self.steering.append(row)
+
+    async def send_steering(self, turn, command_id, text):
+        await self.send_text(f"Steer · {text}", user=True, message_id=f"{turn}/steering/{command_id}")
 
     async def token(self, delta):
         await self.sync_tools()
@@ -644,6 +651,8 @@ class WairuAcp:
             for row in page["records"]:
                 turn, seq, kind = row["turn_id"], row["seq"], row["kind"]
                 if kind in ("turn.opened", "turn.closed"):
+                    for entry in row.get("steering", ()):
+                        await bridge.send_steering(turn, entry["command_id"], entry["text"])
                     text = row["text"]
                     if len(text.encode()) < row["text_bytes"]:
                         text = await self._full_text(turn, seq)
@@ -1228,6 +1237,8 @@ class WairuAcp:
                 await bridge.send_text(response[len(streamed):], message_id=bridge.stream_id)
             else:
                 await bridge.send_text(response, message_id=f"{receipts.id}/turn.closed")
+        for row in bridge.steering:
+            await bridge.send_steering(row["turn_id"], row["command_id"], row["content"])
         if receipts.background_questions and (
             any("answer_window_seconds" in question for question in receipts.questions.values())
             or await self._next_background(bridge.session_id)

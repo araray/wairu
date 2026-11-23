@@ -221,7 +221,7 @@ class HostService:
                     tail = self._scope_in(db, "coding", turn)["tail"]
                     if after > tail or (through is not None and through > tail):
                         raise HostError("cursor_ahead", "Cursor is ahead of the committed stream", through_seq=tail)
-                    return read_transcript_page(db, turn, after, tail if through is None else through, limit)
+                    return read_transcript_page(db, self.workspace, turn, after, tail if through is None else through, limit)
             case "conversation.transcript":
                 require_fields(params, ("anchor_turn_id",), ("after_position", "through_position", "limit"))
                 anchor = _stream_id(params["anchor_turn_id"], "anchor_turn_id")

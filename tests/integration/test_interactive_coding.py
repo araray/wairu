@@ -1533,6 +1533,11 @@ def test_attached_steering_pins_a_natural_stop_continuation_across_owner_death(w
                     ("delivered", 1), ("delivered", 2),
                 ]
                 assert predecessor["attempt_seq"] == admitted_at
+                run_terminal_case(
+                    command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
+                    [(SECOND_STEER.encode(), b"\x11")],
+                    cwd=workspace, dimensions=(30, 105), line_input=False,
+                )
     finally:
         _stop(owner, output)
     turn.load()

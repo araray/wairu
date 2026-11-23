@@ -4,6 +4,7 @@ import json
 import sqlite3
 from base64 import b64decode
 from io import BytesIO
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -11,6 +12,12 @@ import pytest
 from wairu.host.protocol import MAX_FRAME, serve_stdio
 from wairu.host.service import HostService
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.turn_steering import (
+    MAX_STEER_BYTES,
+    MAX_STEERS_PER_TURN,
+    bind_steering,
+    queue_steering,
+)
 
 
 def _request(identifier, method, *, major=1, **params):
@@ -204,6 +211,44 @@ def test_transcript_page_stops_at_the_wire_budget_and_advances(tmp_path):
         seqs.extend(record["seq"] for record in page["records"])
         cursor = page["next_after"]
     assert seqs == list(range(1, 101))
+
+
+def test_steering_is_projected_at_close_and_fits_on_its_own_wire_page(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    workspace, turn = str(tmp_path), uuid4().hex
+    service = HostService(journal, workspace, read_only=True)
+    scope = {"stream": turn, "workspace": workspace, "parent": "owner", "category": "coding"}
+    large = "\x01" * 8192
+    journal.append(**scope, expected_tail=0, command="open", kind="turn.opened", body={
+        "parent_session": "owner", "display_prompt": large, "attached_steering": True,
+    })
+    messages = [{"command_id": uuid4().hex, "text": str(i) + "\x01" * (MAX_STEER_BYTES - 1)}
+                for i in range(MAX_STEERS_PER_TURN)]
+    for message in messages:
+        queue_steering(journal, workspace, turn, message["command_id"], 1, message["text"])
+    receipts = SimpleNamespace(workspace=workspace, id=turn, tail=1)
+    journal.append(**scope, expected_tail=1, command="admit", kind="attempt.started",
+                   body={"step": 0, "steering": messages},
+                   before_insert=lambda db: bind_steering(db, receipts, 0, messages))
+    journal.append(**scope, expected_tail=2, command="settle", kind="attempt.reconciled", body={"step": 0})
+    journal.append(**scope, expected_tail=3, command="close", kind="turn.closed", body={"response": large})
+
+    _, pinned, first, last, conversation = _responses(
+        service, HELLO,
+        _request("pinned", "conversation.transcript", anchor_turn_id=turn, through_position=3),
+        _request("first", "session.transcript", turn_id=turn),
+        _request("last", "session.transcript", turn_id=turn, after_seq=3),
+        _request("conversation", "conversation.transcript", anchor_turn_id=turn, after_position=3),
+    )
+    [opened] = first["result"]["records"]
+    assert pinned["result"]["records"] == [opened | {"position": 1, "turn_id": turn}]
+    assert "steering" not in opened
+    assert first["result"]["next_after"] == 3 and first["result"]["has_more"]
+    [closed] = last["result"]["records"]
+    at = journal.events(workspace, "coding", turn, after=2, limit=1)[0]["at"]
+    assert closed["steering"] == [entry | {"timestamp": at} for entry in messages]
+    assert closed["text"] == large and last["result"]["next_after"] == 4 and not last["result"]["has_more"]
+    assert conversation["result"]["records"] == [closed | {"position": 4, "turn_id": turn}]
 
 
 def test_conversation_positions_survive_legacy_upgrade_and_keep_scope(tmp_path):

@@ -4075,6 +4075,8 @@ the companion prompt at that conversation position.
 
 While the editor is running a turn under that profile, use `/steer TEXT` in
 the attached terminal to send a correction to the next native model step.
+Delivered corrections appear as **Steer** messages when the turn closes. On
+reopen, the editor replays them before the saved reply in the original turn.
 
 #### Inspect an editor turn across reconnects
 
@@ -4291,6 +4293,8 @@ step in the same turn. Use the regular composer after the turn closes.
 The terminal displays whether the latest correction is queued, included in an
 admitted request, or delivered. Delivered means that Wairu settled the model
 step that carried it. An interrupted turn can leave delivery unconfirmed.
+When a turn closes, attached transcripts show its delivered corrections
+before the saved reply. They reappear when you attach to that history later.
 Repeat the exact `/steer` command if its reply is lost. Each turn accepts up
 to eight corrections of up to 4,096 UTF-8 bytes each. From Python, get the
 exact turn ID and sequence with `cancellation_target`, submit with `steer_turn`,

@@ -10,6 +10,7 @@ from wairu.sessions.conversation_index import (
     conversation_tail,
 )
 from wairu.sessions.tool_outcomes import shell_detached, tool_outcome_ok
+from wairu.sessions.turn_steering import delivered_steering
 
 TEXT_RANGE_LIMIT = 64 * 1024
 _PREVIEW_LIMIT = 8 * 1024
@@ -86,7 +87,7 @@ def _record(row):
     return record
 
 
-def read_page(db, turn, after, through, limit):
+def read_page(db, workspace, turn, after, through, limit):
     """Project a contiguous journal interval inside the host's read transaction."""
     state = db.execute(
         "SELECT kind FROM events WHERE stream=? AND seq<=? "
@@ -101,7 +102,7 @@ def read_page(db, turn, after, through, limit):
     return {
         "turn_id": turn, "through_seq": through,
         "turn_state": _TURN_STATES[state["kind"]] if state else "open",
-        **_project(rows, after, end, through, position_key="seq"),
+        **_project(db, workspace, rows, after, end, through, turn=turn),
     }
 
 
@@ -129,20 +130,25 @@ def read_conversation(db, workspace, anchor, after, through, limit):
     )
     return {
         "anchor_turn_id": anchor, "through_position": through,
-        **_project(rows, after, end, through, position_key="position"),
+        **_project(db, workspace, rows, after, end, through),
     }
 
 
-def _project(rows, cursor, end, through, *, position_key):
+def _project(db, workspace, rows, cursor, end, through, *, turn=None):
     records, used = [], 0
+    position_key = "seq" if turn is not None else "position"
     for row in rows:
         position = row[position_key]
         if position != cursor + 1 or row["kind"] is None:
             raise HostError("cursor_gone", "Committed events are missing from the requested range")
         record = _record(row)
         if record is not None:
-            if position_key == "position":
-                record.update(position=position, turn_id=row["turn_id"])
+            turn_id = turn if turn is not None else row["turn_id"]
+            if turn is None:
+                record.update(position=position, turn_id=turn_id)
+            if record["kind"] == "turn.closed":
+                if steering := delivered_steering(db, workspace, [turn_id]).get(turn_id):
+                    record["steering"] = steering
             size = len(json.dumps(record, separators=(",", ":"))) + 1
             if used + size > _PAGE_BUDGET:
                 break
