@@ -36,6 +36,14 @@ from wairu.sessions.journal import (
     contract_digest,
 )
 from wairu.sessions.live_response import live_response_supported, read_live_snapshot
+from wairu.sessions.process_jobs import (
+    COMPLETION_LIMIT,
+    PAGE_BYTES,
+    STREAMS,
+    JobCursorError,
+    JobError,
+    ProcessJobs,
+)
 from wairu.sessions.swarm_addresses import (
     inspect_worker_address,
     read_worker_message,
@@ -60,6 +68,7 @@ from wairu.sessions.turn_submissions import queue_submission, submission_status,
 from wairu.sessions.user_questions import question_status, resolve_question
 
 _READ = ("session.list", "session.load", "session.read", "session.transcript", "session.transcript.text",
+         "job.list", "job.read", "job.completions",
          "artifact.list", "artifact.open", "workflow.view", "workflow.view.page",
          "workflow.approval.read", "workflow.approval.status", "workflow.timeline",
          "conversation.transcript", "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
@@ -72,6 +81,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "swarm.view", "swarm.view.page", "swarm.board.view", "swarm.board.history", "swarm.board.timeline", "swarm.board.page",
          "swarm.board.proposals", "swarm.board.proposal")
 _CONTROL = ("turn.submit", "turn.cancel", "turn.steer", "interaction.decide", "question.answer", "question.form.answer",
+            "job.stop",
             "question.background.answer", "question.background.withdraw", "turn.provider_retry.authorize", "turn.archive",
             "swarm.stop", "swarm.retry", "swarm.steer", "swarm.wake",
             "swarm.steer.member", "swarm.peers.revoke", "swarm.peer_group.revoke", "swarm.peer_wake.revoke",
@@ -531,6 +541,8 @@ class HostService:
                 return apply_peer_authority(self.journal, self.workspace, batch, params["request"], expected, command_id)
             case "artifact.list" | "artifact.open":
                 return self._artifact(method, params)
+            case "job.list" | "job.read" | "job.completions" | "job.stop":
+                return self._job(method, params)
             case "workflow.view" | "workflow.approval.read" | "workflow.approval.status" | "workflow.approval.decide" | "workflow.timeline":
                 return self._workflow(method, params)
         raise HostError("unknown_method", "The negotiated host does not provide that method")
@@ -709,6 +721,44 @@ class HostService:
         if listing:
             return artifact_catalog(kind, stream, directory, tail, records, after=after, through=through, limit=limit)
         return artifact_range(kind, stream, directory, records, artifact, offset=offset, limit=limit, expected=expected)
+
+    def _job(self, method, params):
+        required, optional = {
+            "job.list": ((), ()),
+            "job.completions": ((), ("after", "limit")),
+            "job.read": (("job_id",), ("stream", "offset", "limit")),
+            "job.stop": (("job_id",), ()),
+        }[method]
+        fields = ("turn_id", "anchor_turn_id")
+        require_fields(params, required, (*fields, *optional))
+        scope = [field for field in fields if field in params]
+        if len(scope) != 1:
+            raise HostError("invalid_params", "Supply a turn ID or conversation anchor for local jobs")
+        field = scope[0]
+        turn = _stream_id(params[field], field)
+        owner = self._parent(turn) if field == "anchor_turn_id" else self._scope("coding", turn)["parent"] or f"headless-{turn}"
+        jobs = ProcessJobs(self.journal, self.workspace, owner)
+        if method == "job.list":
+            return {"jobs": jobs.list()}
+        if method == "job.completions":
+            after = _number(params["after"], "after", 0) if "after" in params else None
+            try:
+                return jobs.completions(after, _number(params.get("limit", COMPLETION_LIMIT), "limit", 1, COMPLETION_LIMIT))
+            except JobCursorError as exc:
+                raise HostError("cursor_ahead", str(exc), through=exc.through) from exc
+        job = _stream_id(params["job_id"], "job_id")
+        try:
+            if method == "job.stop":
+                return {"job": jobs.stop(job)}
+            stream = params.get("stream", "stdout")
+            if not isinstance(stream, str) or stream not in STREAMS:
+                raise HostError("invalid_params", "Choose stdout or stderr")
+            offset = _number(params.get("offset", 0), "offset", 0)
+            limit = _number(params.get("limit", 4096), "limit", 1, PAGE_BYTES)
+            page, data = jobs.read(job, stream, offset, limit)
+            return {**page, "base64": b64encode(data).decode("ascii")}
+        except JobError as exc:
+            raise HostError("job_unavailable", str(exc)) from exc
 
     def _workflow(self, method, params):
         from wairu.sessions.workflow_views import workflow_graph, workflow_timeline

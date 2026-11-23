@@ -17,13 +17,34 @@ from uuid import UUID
 from wairu.host.artifacts import CATALOG_LIMIT, CATALOG_SCHEMA, RANGE_SCHEMA
 from wairu.host.protocol import MAJOR, MAX_FRAME, MAX_VIEW_BYTES, MINOR, VIEW_CHUNK, HostError
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, COMPLETION_LIMIT, STREAMS
 
 _HANDLE = re.compile(r"[0-9a-f]{32}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_TERMINAL_JOBS = frozenset(("exited", "cancelled", "timed_out", "failed"))
 
 
 class HostConnectionError(ConnectionError):
     """The connection lost framing, timed out, or stopped responding."""
+
+
+def _validate_job(row, identifier=None):
+    if (
+        not isinstance(row, dict)
+        or not isinstance(row.get("id"), str) or not _HANDLE.fullmatch(row["id"])
+        or (identifier is not None and row["id"] != identifier)
+        or not isinstance(row.get("state"), str)
+        or row["state"] not in (ACTIVE_JOB_STATES | _TERMINAL_JOBS | {"unknown"})
+        or not isinstance(row.get("label"), str) or not isinstance(row.get("owner"), str)
+        or any(type(row.get(key)) is not int or row[key] < 0 for key in ("stdout_bytes", "stderr_bytes"))
+        or (row.get("returncode") is not None and type(row["returncode"]) is not int)
+    ):
+        raise HostConnectionError("Invalid local job result")
+    return row
+
+
+def _job_scope(turn, conversation):
+    return {"anchor_turn_id" if conversation else "turn_id": UUID(turn).hex}
 
 
 def _artifact_record(record):
@@ -213,6 +234,63 @@ class HostClient:
             params["expected"] = expected
         reply = await self.call("artifact.open", **params)
         return decode_artifact_range(reply, kind, stream, identifier, offset, limit, expected)
+
+    async def list_jobs(self, turn_id, *, conversation=False):
+        reply = await self.call("job.list", **_job_scope(turn_id, conversation))
+        rows = reply.get("jobs")
+        if not isinstance(rows, list) or len(rows) > 50:
+            raise HostConnectionError("Invalid local job list")
+        return [_validate_job(row) for row in rows]
+
+    async def read_job(self, turn_id, job_id, *, conversation=False, stream="stdout", offset=0, limit=4096):
+        identifier = UUID(job_id).hex
+        reply = await self.call(
+            "job.read", **_job_scope(turn_id, conversation), job_id=identifier, stream=stream, offset=offset, limit=limit,
+        )
+        row = _validate_job(reply.get("job"), identifier)
+        start, end, total = (reply.get(key) for key in ("offset", "next_offset", "total_bytes"))
+        if (
+            reply.get("stream") != stream or stream not in STREAMS
+            or any(type(value) is not int for value in (start, end, total))
+            or not offset <= start <= end <= total or end - start > limit
+            or total != row[f"{stream}_bytes"]
+            or reply.get("gap") != ([offset, start] if start > offset else None)
+        ):
+            raise HostConnectionError("Invalid job output range")
+        raw = reply.pop("base64", None)
+        try:
+            if not isinstance(raw, str):
+                raise ValueError("Missing output bytes")
+            data = b64decode(raw, validate=True)
+        except ValueError as exc:
+            raise HostConnectionError("Invalid job output bytes") from exc
+        if len(data) != end - start:
+            raise HostConnectionError("Incorrect job output length")
+        return reply, data
+
+    async def stop_job(self, turn_id, job_id, *, conversation=False):
+        identifier = UUID(job_id).hex
+        reply = await self.call("job.stop", **_job_scope(turn_id, conversation), job_id=identifier)
+        return _validate_job(reply.get("job"), identifier)
+
+    async def job_completions(self, turn_id, *, conversation=False, after=None, limit=COMPLETION_LIMIT):
+        args = _job_scope(turn_id, conversation)
+        if after is not None:
+            args["after"] = after
+        reply = await self.call("job.completions", **args, limit=limit)
+        rows, cursor, through = (reply.get(key) for key in ("records", "next_after", "through"))
+        baseline = through if after is None else after
+        if (
+            type(cursor) is not int or type(through) is not int or not 0 <= baseline <= cursor <= through
+            or not isinstance(rows, list) or len(rows) > limit or cursor != baseline + len(rows)
+            or reply.get("has_more") is not (cursor < through)
+        ):
+            raise HostConnectionError("Invalid job completion cursor")
+        for sequence, row in enumerate(rows, baseline + 1):
+            _validate_job(row)
+            if row["state"] not in _TERMINAL_JOBS or row.get("sequence") != sequence:
+                raise HostConnectionError("Invalid job completion order")
+        return reply
 
     async def submit_turn(self, anchor_turn_id: str, command_id: str, *, at: int, text: str) -> dict[str, Any]:
         """Queue text at a settled conversation cursor using a caller-owned command ID."""

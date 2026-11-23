@@ -24,12 +24,20 @@ RETAIN_BYTES = 512 * 1024
 PAGE_BYTES = 32 * 1024
 START_GRACE = 10
 MAX_ACTIVE = 4
+COMPLETION_LIMIT = 24
+ACTIVE_JOB_STATES = frozenset(("queued", "running", "stopping"))
 _ID = re.compile(r"[a-f0-9]{32}")
 _ACTIVE = frozenset(("queued", "running"))
 
 
 class JobError(ValueError):
     pass
+
+
+class JobCursorError(JobError):
+    def __init__(self, through):
+        super().__init__("Job cursor is ahead of the retained completion history")
+        self.through = through
 
 
 def recorded_job_id(turn: str, step: int, call_id: str) -> str:
@@ -76,6 +84,23 @@ class ProcessJobs:
                         offset INTEGER NOT NULL, data BLOB NOT NULL,
                         PRIMARY KEY(job, fd, offset)
                     ) WITHOUT ROWID
+                """)
+                db.execute("""
+                    CREATE TABLE IF NOT EXISTS local_job_completions (
+                        workspace TEXT NOT NULL, owner TEXT NOT NULL, sequence INTEGER NOT NULL,
+                        job TEXT NOT NULL UNIQUE REFERENCES local_jobs(id),
+                        PRIMARY KEY(workspace, owner, sequence)
+                    ) WITHOUT ROWID
+                """)
+                db.execute("""
+                    CREATE TRIGGER IF NOT EXISTS record_local_job_completion
+                    AFTER UPDATE OF finished ON local_jobs
+                    WHEN OLD.finished IS NULL AND NEW.finished IS NOT NULL
+                    BEGIN
+                        INSERT INTO local_job_completions
+                        SELECT NEW.workspace, NEW.owner, coalesce(max(sequence), 0) + 1, NEW.id
+                        FROM local_job_completions WHERE workspace=NEW.workspace AND owner=NEW.owner;
+                    END
                 """)
             elif not db.execute("SELECT 1 FROM sqlite_schema WHERE name='local_jobs'").fetchone():
                 raise FileNotFoundError("No local jobs database")
@@ -216,6 +241,45 @@ class ProcessJobs:
         except FileNotFoundError as exc:
             raise JobError("Unknown local job in this scope") from exc
 
+    def inspect_many(self, job_ids):
+        try:
+            with self._db() as db:
+                db.execute("BEGIN")
+                rows = [self._row(db, job_id) for job_id in job_ids]
+        except FileNotFoundError as exc:
+            raise JobError("Unknown local job in this scope") from exc
+        return [self._view(row) for row in rows]
+
+    def completions(self, after=None, limit=COMPLETION_LIMIT):
+        """Read committed outcomes at a conversation cursor. None starts at the current tip."""
+        if self.owner is None:
+            raise JobError("A completion cursor belongs to one conversation")
+        if ((after is not None and (type(after) is not int or not 0 <= after <= 2**63 - 1))
+                or type(limit) is not int or not 1 <= limit <= COMPLETION_LIMIT):
+            raise JobError("Use a nonnegative completion cursor and a bounded page")
+        rows, through = [], 0
+        try:
+            with self._db() as db:
+                db.execute("BEGIN")
+                if db.execute("SELECT 1 FROM sqlite_schema WHERE name='local_job_completions'").fetchone():
+                    scope = self.workspace, self.owner
+                    through = db.execute("""
+                        SELECT coalesce(max(sequence),0) FROM local_job_completions WHERE workspace=? AND owner=?
+                    """, scope).fetchone()[0]
+                    if after is not None and after < through:
+                        rows = db.execute("""
+                            SELECT j.*, c.sequence FROM local_job_completions c
+                            JOIN local_jobs j ON j.id=c.job
+                            WHERE c.workspace=? AND c.owner=? AND c.sequence>? ORDER BY c.sequence LIMIT ?
+                        """, (*scope, after, limit)).fetchall()
+        except FileNotFoundError:
+            pass
+        if after is not None and after > through:
+            raise JobCursorError(through)
+        cursor = rows[-1]["sequence"] if rows else through
+        return {"records": [{**self._view(row), "sequence": row["sequence"]} for row in rows],
+                "next_after": cursor, "through": through, "has_more": cursor < through}
+
     def read(self, job_id, stream, offset, limit):
         if not isinstance(stream, str) or stream not in STREAMS:
             raise JobError("Choose stdout or stderr")
@@ -330,8 +394,29 @@ async def wait_for_job_output(jobs, job_id, stream, offset, limit, wait_seconds)
     deadline = loop.time() + wait_seconds
     while True:
         page, data = await asyncio.to_thread(jobs.read, job_id, stream, offset, limit)
-        if data or page["gap"] or page["job"]["state"] not in ("queued", "running", "stopping"):
+        if data or page["gap"] or page["job"]["state"] not in ACTIVE_JOB_STATES:
             return page, data
         if (remaining := deadline - loop.time()) <= 0:
             return page, data
+        await asyncio.sleep(min(0.1, remaining))
+
+
+async def wait_for_jobs(jobs, job_ids, wait_seconds, *, mode="all"):
+    if (not isinstance(job_ids, list) or not 1 <= len(job_ids) <= MAX_ACTIVE
+            or any(not isinstance(job_id, str) or not _ID.fullmatch(job_id) for job_id in job_ids)
+            or len(set(job_ids)) != len(job_ids)):
+        raise JobError(f"Supply one to {MAX_ACTIVE} distinct local job IDs")
+    if type(wait_seconds) not in (int, float) or not 0 <= wait_seconds <= 10:
+        raise JobError("Wait must be between 0 and 10 seconds")
+    if mode not in ("all", "any"):
+        raise JobError("Wait for all or any named jobs")
+    settled = all if mode == "all" else any
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + wait_seconds
+    while True:
+        rows = await asyncio.to_thread(jobs.inspect_many, job_ids)
+        if settled(row["state"] not in ACTIVE_JOB_STATES for row in rows):
+            return {"jobs": rows, "timed_out": False}
+        if (remaining := deadline - loop.time()) <= 0:
+            return {"jobs": rows, "timed_out": True}
         await asyncio.sleep(min(0.1, remaining))

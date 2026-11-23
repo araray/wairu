@@ -10,6 +10,7 @@ import sqlite3
 import sys
 from base64 import b64decode
 from contextlib import suppress
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
@@ -58,6 +59,7 @@ from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn, pendin
 from wairu.sessions.conversation_index import conversation_parent
 from wairu.sessions.journal import JournalConflict, contract_digest, default_journal
 from wairu.sessions.live_response import VisibleResponse
+from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.session_plans import format_plan, plan_address, plan_command, read_plan
 from wairu.sessions.tool_outcomes import tool_outcome_ok
 from wairu.sessions.turn_cancellation import queue_cancel
@@ -464,6 +466,7 @@ class WairuAcp:
         self.replayed_tools = {}
         self.inbox_monitor = None
         self.noticed_followups = {}
+        self.job_notices = {}
         self.goal_drivers = {}
         self.goal_notices = False
         self.closing = False
@@ -530,12 +533,14 @@ class WairuAcp:
             AvailableCommand(name="plan", description="Enter read-only planning or review an exact plan revision"),
             AvailableCommand(name="goal", description="Track, run and verify an accepted worktree plan"),
             AvailableCommand(name="todos", description="Inspect recorded tasks and linked criterion evidence"),
+            AvailableCommand(name="jobs", description="List, read, or stop local background jobs"),
         ]))
 
     async def new_session(self, cwd, additional_directories=None, mcp_servers=None, **kwargs):
         self._check_scope(cwd, additional_directories, mcp_servers)
         session_id = uuid4().hex
         await asyncio.to_thread(self._register, session_id)
+        await self._prime_job_notices(session_id)
         self.sessions.add(session_id)
         await self._command_palette(session_id)
         return NewSessionResponse(session_id=session_id)
@@ -551,6 +556,7 @@ class WairuAcp:
                 anchor = await asyncio.to_thread(self._anchor, session_id)
             except (FileNotFoundError, ValueError) as exc:
                 raise RequestError.resource_not_found() from exc
+            await self._prime_job_notices(session_id)
             self.replayed_tools.pop(session_id, None)
             meta = {}
             if anchor:
@@ -702,10 +708,46 @@ class WairuAcp:
             raise _invalid("That turn is no longer ready in this Wairu session. Reload the session before resuming")
         raise _invalid("There is no pending turn, queued background answer or companion prompt to resume")
 
+    def _job_access(self, session_id):
+        from wairu.host.job_access import LocalJobAccess
+
+        return LocalJobAccess(ProcessJobs(self.journal, self.workspace, session_id))
+
+    async def _prime_job_notices(self, session_id):
+        if self.inbox_monitor is None or session_id in self.job_notices:
+            return
+        from wairu.host.job_access import JobNotices
+
+        notices = self.job_notices[session_id] = JobNotices()
+        try:
+            tip = await self._job_access(session_id).completions(None)
+        except (OSError, ValueError, sqlite3.Error):
+            return
+        notices.cursor = tip["next_after"]
+
+    async def _job_notice(self, session_id, row):
+        from wairu.host.job_access import job_notice
+
+        if session_id in self.sessions and not self.closing:
+            await self.connection.session_update(session_id, SessionUpdateNotice(
+                severity="info",
+                title=job_notice(row),
+                description="Use /jobs to inspect background output.",
+                field_meta={"wairu.dev/jobCompletion": row} if row is not None else None,
+            ))
+            return True
+        return False
+
     async def _watch_inbox(self):
         # Advisory only. Prompt and load handlers read the durable queue again.
         while True:
             await asyncio.sleep(1)
+            for session_id in tuple(self.sessions):
+                if notices := self.job_notices.get(session_id):
+                    try:
+                        await notices.poll(self._job_access(session_id), partial(self._job_notice, session_id))
+                    except (OSError, ValueError, RequestError, sqlite3.Error):
+                        continue
             for session_id in tuple(self.sessions - self.active.keys()):
                 try:
                     answer = await self._next_background(session_id)
@@ -939,6 +981,15 @@ class WairuAcp:
                     raise _invalid(str(exc)) from exc
                 await bridge.send_text(format_tasks(tasks))
                 return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/todos": tasks})
+            if command == "/jobs":
+                from wairu.host.job_access import run_job_command
+
+                try:
+                    message = await run_job_command(self._job_access(session_id), parts[1:])
+                except (ValueError, OSError, sqlite3.Error) as exc:
+                    raise _invalid(str(exc)) from exc
+                await bridge.send_text(message)
+                return PromptResponse(stop_reason="end_turn")
             if command == "/plan":
                 try:
                     view = await plan_command(self.journal, self.workspace, session_id, " ".join(parts[1:]))

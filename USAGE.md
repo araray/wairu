@@ -1598,6 +1598,7 @@ wairu jobs start --label "Run tests" -- python -m pytest
 wairu jobs list
 wairu jobs read JOB_ID --wait 5
 wairu jobs read JOB_ID --stream stderr
+wairu jobs wait JOB_ID --wait 5
 wairu jobs stop JOB_ID
 ```
 
@@ -1620,6 +1621,14 @@ and the terminal's `/jobs`, `/jobs read ID` and `/jobs stop ID` commands see
 jobs owned by the current conversation. The CLI can also see jobs started
 from other conversations in the current workspace. To give a CLI-started job
 to a specific conversation, pass `--session CONVERSATION_ID` on launch.
+
+In AVUI, `/jobs follow JOB_ID` opens live stdout. Add `stderr` to follow
+diagnostics. Press Esc to return to chat. The same command works when you
+attach to a recorded conversation through a local host. AVUI and ACP editors
+that advertise notices display job completions while connected. To revisit
+the committed sequence, use `wairu jobs completions --session CONVERSATION_ID
+--after 0`. Pass additional IDs to `wairu jobs wait` to wait for all of them,
+or add `--any` to return when the first one settles.
 
 The local supervisor runs under your account and has the same workspace
 access as a local command. If it disappears before recording an exit, you

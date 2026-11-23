@@ -28,6 +28,9 @@ from avui.widgets import (
 )
 from rich.text import Text
 
+from wairu.host.job_access import JobNotices, LocalJobAccess, job_notice, run_job_command
+from wairu.sessions.journal import default_journal
+from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.user_questions import (
     FORM_COMMANDS,
     QuestionFormDraft,
@@ -85,6 +88,7 @@ class WairuAvui:
         self.trace_browser = None
         self.question_inbox = None
         self.swarm_board = None
+        self.job_output = None
         self.turn: asyncio.Task | None = None
         self.inspection: asyncio.Task | None = None
         self.member_actions: set[asyncio.Task] = set()
@@ -230,6 +234,11 @@ class WairuAvui:
             if problem := self._open_questions():
                 done(False, problem)
                 return
+        elif command.split()[:1] == ["/jobs"]:
+            if self.inspection is not None and not self.inspection.done():
+                done(False, "Inspection in progress")
+                return
+            self.inspection = asyncio.create_task(self._job_command(command.split()[1:]))
         elif command.split()[:1] in (["/allow"], ["/deny"]):
             if (
                 self.pending is None
@@ -373,7 +382,48 @@ class WairuAvui:
 
     def _inspection_open(self):
         return any(view is not None for view in (self.picker, self.evidence, self.trace_browser, self.question_inbox,
-                                                self.swarm_board))
+                                                self.swarm_board, self.job_output))
+
+    def _job_access(self):
+        if not (session := getattr(self.session, "session_id", None)):
+            raise ValueError("No open Wairu conversation")
+        return LocalJobAccess(ProcessJobs(default_journal(), Path.cwd(), session))
+
+    async def _job_command(self, args):
+        from wairu.tui.job_output import open_job_output
+
+        try:
+            access = self._job_access()
+            if args[:1] == ["follow"]:
+                view = await open_job_output(access, args[1:], self._close_job_output)
+                self._mount_view(view, view.body)
+                self.job_output = view
+            else:
+                self._append(TranscriptRole.SYSTEM, await run_job_command(access, args))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self._append(TranscriptRole.SYSTEM, str(exc), TranscriptStatus.FAILED)
+
+    def _close_job_output(self):
+        if self.job_output is not None and self.surface.tree is not None:
+            self._unmount_view(self.job_output)
+            self.job_output = None
+
+    async def _follow_jobs(self):
+        try:
+            access = self._job_access()
+        except ValueError:
+            return
+        notices = JobNotices()
+
+        async def display(row):
+            self._append(TranscriptRole.SYSTEM, job_notice(row))
+
+        while True:
+            try:
+                await notices.poll(access, display)
+            except (OSError, ValueError, sqlite3.Error):
+                pass
+            await asyncio.sleep(0.4)
 
     def _background_enabled(self):
         return getattr(self.session, "accepts_background_replies", False) is True
@@ -846,6 +896,7 @@ class WairuAvui:
         follow_retries = asyncio.create_task(self._follow_retry_requests())
         follow_prompts = asyncio.create_task(self._follow_attached_prompts())
         follow_questions = asyncio.create_task(self._follow_question_offers())
+        follow_jobs = asyncio.create_task(self._follow_jobs())
         try:
             if getattr(self.session, "has_turn_to_resume", False):
                 self.turn = asyncio.create_task(self.session.resume_recorded_turn())
@@ -855,7 +906,8 @@ class WairuAvui:
             follow_retries.cancel()
             follow_prompts.cancel()
             follow_questions.cancel()
-            await asyncio.gather(follow_retries, follow_prompts, follow_questions, return_exceptions=True)
+            follow_jobs.cancel()
+            await asyncio.gather(follow_retries, follow_prompts, follow_questions, follow_jobs, return_exceptions=True)
             if self.picker is not None:
                 self.picker.cancel()
             if self.question_inbox is not None:
@@ -870,6 +922,8 @@ class WairuAvui:
                 await asyncio.gather(self.inspection, return_exceptions=True)
             if self.swarm_board is not None:
                 await self.swarm_board.shutdown()
+            if self.job_output is not None:
+                await self.job_output.shutdown()
             if self.member_actions:
                 await asyncio.gather(*self.member_actions, return_exceptions=True)
             self.session.attach_ui(None)

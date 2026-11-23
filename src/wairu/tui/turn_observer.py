@@ -23,6 +23,7 @@ from avui.widgets import (
 )
 
 from wairu.host.client import attach_host
+from wairu.host.job_access import HostJobAccess, JobNotices, job_notice, run_job_command
 from wairu.host.protocol import HostError
 from wairu.sessions.coding_archive import describe_archive
 from wairu.sessions.user_questions import (
@@ -84,6 +85,9 @@ class TurnObserver:
         self.live_offset = 0
         self.live_visible = False
         self.artifact_browser = None
+        self.job_output = None
+        self.job_notices = JobNotices()
+        self.jobs = HostJobAccess(self._connected, turn_id, conversation=conversation)
         self.model = AgentTranscriptModel()
         self.transcript = AgentTranscript(WidgetConfig("turn-transcript", tab_index=2), model=self.model)
         self.composer = AgentComposer(
@@ -212,6 +216,8 @@ class TurnObserver:
                         hint = hint.replace("Ctrl+Q", "/recovery · Ctrl+Q")
                     if "artifact.list" in methods:
                         hint = hint.replace("Ctrl+Q", "/artifacts · Ctrl+Q")
+                    if "job.list" in methods:
+                        hint = hint.replace("Ctrl+Q", "/jobs · Ctrl+Q")
                     self.help.set_text(hint)
                     while True:
                         async for page in self._pages(client):
@@ -242,6 +248,8 @@ class TurnObserver:
                                 self._show_live()
                             if "question.pending" in methods and not self.action:
                                 await self._refresh_question(client, reconnect=changed)
+                            if "job.completions" in methods and not self.action:
+                                await self.job_notices.poll(self.jobs, self._job_notice)
                             if self.submission and self.submission["state"] == "queued" and not self.action:
                                 current = await client.turn_submission(self.turn_id, self.submission["command_id"])
                                 if current != self.submission:
@@ -323,6 +331,8 @@ class TurnObserver:
                 if len(rest) > 1:
                     raise ValueError("Use /artifacts [TURN_ID]")
                 await self._open_artifacts(rest[0] if rest else self.turn_id)
+            elif command == "/jobs":
+                await self._job_command(rest)
             elif self.conversation and (not command.startswith("/") or (command == "/send" and rest)):
                 text = draft.split(maxsplit=1)[1] if command == "/send" else draft
                 await self._send_prompt(text)
@@ -351,7 +361,7 @@ class TurnObserver:
         if self.client is None:
             raise ValueError("Wait for the shared host to reconnect")
         if method not in self.client.hello["capabilities"]:
-            if method == "interaction.decide":
+            if method in ("interaction.decide", "job.stop"):
                 raise ValueError("Shared host is read-only")
             if method == "turn.submit":
                 raise ValueError("Prompt submission unavailable on this host")
@@ -369,10 +379,39 @@ class TurnObserver:
             raise ValueError("Review unavailable")
         return self.client
 
+    async def _job_notice(self, row):
+        self.model.append_block(TranscriptRole.SYSTEM, job_notice(row), 0, TranscriptStatus.COMPLETE)
+
+    async def _job_command(self, args):
+        if args[:1] != ["follow"]:
+            self.model.append_block(TranscriptRole.SYSTEM, await run_job_command(self.jobs, args), 0, TranscriptStatus.COMPLETE)
+            return
+        if self.artifact_browser is not None or self.job_output is not None:
+            raise ValueError("Close the current inspection view first")
+        from wairu.tui.job_output import open_job_output
+
+        view = await open_job_output(self.jobs, args[1:], self._close_job_output)
+        tree = self.surface.tree
+        tree.mount(self.surface, view)
+        self.surface.set_tracks([Length.cells(0), Length.fill()])
+        tree.focus_manager.request_focus(view.body, "follow-job")
+        self.root.set_visibility(Visibility.HIDDEN)
+        self.job_output = view
+
+    def _close_job_output(self):
+        if self.job_output is not None and (tree := self.surface.tree) is not None:
+            self.root.set_visibility(Visibility.VISIBLE)
+            tree.focus_manager.request_focus(self.composer, "close-job")
+            tree.unmount(self.job_output.identifier)
+            self.surface.set_tracks([Length.fill()])
+            self.job_output = None
+
     async def _open_artifacts(self, turn):
         from wairu.host.artifact_access import ArtifactAccess
         from wairu.tui.artifact_browser import ArtifactBrowser
 
+        if self.job_output is not None:
+            raise ValueError("Close the job output first")
         self._connected("artifact.list")
         access = ArtifactAccess(self.workspace, "turn", turn, socket_path=self.endpoint)
         catalog = await access.catalog()
@@ -812,3 +851,5 @@ class TurnObserver:
                 await asyncio.gather(self.action, return_exceptions=True)
             update.cancel()
             await asyncio.gather(update, return_exceptions=True)
+            if self.job_output is not None:
+                await self.job_output.shutdown()

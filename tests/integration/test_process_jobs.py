@@ -1,5 +1,6 @@
-"""Exercise detached process jobs through independent CLI and ACP processes."""
+"""Exercise detached processes and their durable status across clients."""
 
+import asyncio
 import base64
 import json
 import os
@@ -13,7 +14,14 @@ from pathlib import Path
 import pytest
 
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.process_jobs import PAGE_BYTES, RETAIN_BYTES, JobError, ProcessJobs
+from wairu.sessions.process_jobs import (
+    PAGE_BYTES,
+    RETAIN_BYTES,
+    JobCursorError,
+    JobError,
+    ProcessJobs,
+    wait_for_jobs,
+)
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
 
@@ -65,6 +73,8 @@ def test_cli_detaches_and_reads_both_streams_through_new_processes(tmp_path):
         first = cli("read", job_id, "--wait", "5")
         assert first["text"] == "one" and first["next_offset"] == 3
         assert first["job"]["state"] == "running"
+        waiting = cli("wait", job_id, "--wait", "0")
+        assert waiting["timed_out"] and waiting["jobs"][0]["id"] == job_id
         with pytest.raises(JobError, match="in this scope"):
             ProcessJobs(journal, workspace, "different-conversation").read(job_id, "stdout", 0, 1)
         with pytest.raises(JobError, match="in this scope"):
@@ -77,6 +87,8 @@ def test_cli_detaches_and_reads_both_streams_through_new_processes(tmp_path):
     assert base64.b64decode(second["base64"]) + base64.b64decode(third["base64"]) == "😀two".encode()
     assert cli("read", job_id, "--stream", "stderr")["text"] == "warning"
     assert cli("stop", job_id)["returncode"] == 7
+    [completion] = cli("completions", "--session", "conversation", "--after", "0")["records"]
+    assert (completion["id"], completion["sequence"], completion["returncode"]) == (job_id, 1, 7)
 
 
 def test_retains_exact_tail_and_reports_gap_after_large_output(tmp_path):
@@ -165,3 +177,34 @@ def test_timed_out_and_failed_to_spawn_have_distinct_results(tmp_path):
     missing = jobs.start([str(tmp_path / "missing-executable")])["job_id"]
     assert settled(jobs, slow)["state"] == "timed_out"
     assert settled(jobs, missing)["state"] == "failed"
+
+
+async def test_wait_for_named_jobs_and_page_committed_outcomes(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    jobs = ProcessJobs(journal, tmp_path, "owner")
+    other = ProcessJobs(journal, tmp_path, "other")
+    assert jobs.completions() == {"records": [], "next_after": 0, "through": 0, "has_more": False}
+    assert not jobs.journal.path.exists()
+    command = "import time; from pathlib import Path\nwhile not Path('release').exists(): time.sleep(.03)"
+    slow = (await asyncio.to_thread(jobs.start, [PYTHON, "-c", command]))["job_id"]
+    foreign = (await asyncio.to_thread(other.start, [PYTHON, "-c", "raise SystemExit(4)"]))["job_id"]
+    fast = (await asyncio.to_thread(jobs.start, [PYTHON, "-c", "raise SystemExit(7)"]))["job_id"]
+    try:
+        first = await wait_for_jobs(jobs, [slow, fast], 8, mode="any")
+        assert not first["timed_out"] and [row["id"] for row in first["jobs"]] == [slow, fast]
+        assert first["jobs"][1]["returncode"] == 7
+        assert (await wait_for_jobs(jobs, [slow, fast], 0.05))["timed_out"]
+        with pytest.raises(JobError, match="in this scope"):
+            await wait_for_jobs(jobs, [fast, foreign], 0)
+        await asyncio.to_thread(settled, other, foreign)
+    finally:
+        await asyncio.to_thread((tmp_path / "release").touch)
+    final = await wait_for_jobs(jobs, [slow, fast], 8)
+    assert not final["timed_out"] and [row["returncode"] for row in final["jobs"]] == [0, 7]
+    page = await asyncio.to_thread(jobs.completions, 0, 1)
+    assert page["has_more"] and [(row["id"], row["sequence"]) for row in page["records"]] == [(fast, 1)]
+    page = await asyncio.to_thread(jobs.completions, page["next_after"])
+    assert not page["has_more"] and [(row["id"], row["sequence"]) for row in page["records"]] == [(slow, 2)]
+    assert (await asyncio.to_thread(other.completions, 0))["through"] == 1
+    with pytest.raises(JobCursorError):
+        await asyncio.to_thread(other.completions, 2)

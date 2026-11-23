@@ -8,7 +8,13 @@ from pathlib import Path
 import typer
 
 from wairu.sessions.journal import default_journal
-from wairu.sessions.process_jobs import PAGE_BYTES, JobError, ProcessJobs, wait_for_job_output
+from wairu.sessions.process_jobs import (
+    PAGE_BYTES,
+    JobError,
+    ProcessJobs,
+    wait_for_job_output,
+    wait_for_jobs,
+)
 
 jobs_app = typer.Typer(help="Run and inspect persistent local commands.")
 
@@ -77,3 +83,23 @@ def read_job(
 def stop_job(job_id: str, session: str | None = typer.Option(None, "--session")):
     """Stop a job in the current workspace."""
     _print(_store(session).stop, job_id)
+
+
+@jobs_app.command("wait")
+def wait_jobs(
+    job_ids: list[str] = typer.Argument(),
+    seconds: float = typer.Option(10.0, "--wait", min=0, max=10),
+    any_job: bool = typer.Option(False, "--any", help="Return after the first named job settles."),
+    session: str | None = typer.Option(None, "--session"),
+):
+    """Wait for the named jobs and return their states in the requested order."""
+    _print(lambda: asyncio.run(wait_for_jobs(_store(session), job_ids, seconds, mode="any" if any_job else "all")))
+
+
+@jobs_app.command("completions")
+def completions(
+    session: str = typer.Option(..., "--session", help="Conversation ID, or local for CLI-owned jobs."),
+    after: int | None = typer.Option(None, "--after", min=0, help="Resume an earlier cursor. Omit to read the current tip."),
+):
+    """Read committed job completions for a conversation cursor."""
+    _print(_store(session).completions, after)

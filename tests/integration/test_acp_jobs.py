@@ -32,6 +32,36 @@ main()
 """
 
 
+async def test_acp_job_completion_goes_only_to_the_subscribed_session(plan_host):
+    workspace, connect, model, _, _, _ = plan_host
+    informed, silent = EditorClient(workspace), EditorClient(workspace)
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    async with connect(informed) as (connection, _), connect(silent) as (other, _):
+        session = await _new(connection, workspace, notices=True)
+        unrelated = (await connection.new_session(cwd=str(workspace), mcp_servers=[])).session_id
+        await _initialize(other)
+        await other.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+        jobs = ProcessJobs(journal, workspace, session)
+        job = (await asyncio.to_thread(jobs.start, [PYTHON, "-c", "print('build log'); raise SystemExit(3)"],
+                                       label="Build docs"))["job_id"]
+        await asyncio.wait_for(informed.background_notice.wait(), timeout=10)
+        observed = [(sid, item) for sid, item in informed.updates if item.session_update == "notice"]
+        [(destination, notice)] = observed
+        assert destination == session and "Build docs" in notice.title
+        completion = notice.field_meta["wairu.dev/jobCompletion"]
+        assert (completion["id"], completion["sequence"], completion["returncode"]) == (job, 1, 3)
+        reply = await _prompt(other, session, f"/jobs read {job}")
+        assert reply.stop_reason == "end_turn"
+        assert any(update.session_update == "agent_message_chunk" and "build log" in update.content.text
+                   for _, update in silent.updates)
+        with pytest.raises(acp.RequestError):
+            await _prompt(connection, unrelated, f"/jobs stop {job}")
+        await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+        await asyncio.sleep(1.15)
+        assert len([item for _, item in informed.updates if item.session_update == "notice"]) == 1
+        assert not silent.background_notice.is_set() and not model.requests
+
+
 @pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
 @pytest.mark.parametrize("interrupted", [False, True])
 async def test_native_job_approval_and_receipt_survive_agent_restart(plan_host, interrupted):
