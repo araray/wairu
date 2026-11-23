@@ -283,3 +283,125 @@ def test_restart_reuses_the_saved_retry_after_a_process_kill(routes, monkeypatch
         assert before == after
     status = _command(["turn", "show", turn])
     assert status["closed"] and len(status["calls"]) == 1
+
+
+@pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
+@pytest.mark.parametrize("mode", ["older-image", "retained-image", "current-attachment"])
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX process kill")
+def test_serialized_image_limit_offloads_only_selected_older_history(routes, monkeypatch, mode):
+    from llmcore.api import LLMCore
+    from llmcore.context import ContextRecovery
+    from llmcore.memory.manager import MemoryManager
+
+    from wairu.repl import session
+    from wairu.sessions import reactive_compaction
+    from wairu.sessions.journal import JournalWriter
+    from wairu.sessions.trace_timeline import format_timeline_entry, project_coding_timeline
+
+    if not hasattr(ContextRecovery, "image_limits"):
+        pytest.skip("requires llmcore native image limits")
+    profile, start, calls, source, transcript, _ = prepare(
+        routes, monkeypatch,
+        'auto="literal"\nthreshold=0.99\nreactive=true\noffload_images=true\nmax_request_images=1\n'
+        'retry_target="deepseek:deepseek-fixture"',
+        historical_image=True,
+    )
+    if mode == "current-attachment":
+        image = routes[0].parent / "current.png"
+        image.write_bytes(b"new")
+
+        class AttachmentPrompt:
+            def __init__(self, **kwargs):
+                self.inputs = iter(("/image current.png", "Please request a file.", "/quit"))
+
+            async def prompt_async(self, label):
+                return next(self.inputs)
+
+        monkeypatch.setattr(session, "PromptSession", AttachmentPrompt)
+    else:
+        transcript.messages[-2].metadata["inline_images"] = [{"data": "bmV3", "media_type": "image/png"}]
+        store = routes[0].parent / "sessions/owner.json"
+        store.write_text(transcript.model_dump_json())
+    original = LLMCore.get_model_card
+
+    def larger_card(self, provider, model):
+        card = original(self, provider, model)
+        return card.model_copy(update={
+            "context": card.context.model_copy(update={"max_input_tokens": 65536}),
+            "capabilities": card.capabilities.model_copy(update={"vision": True}),
+        })
+
+    monkeypatch.setattr(LLMCore, "get_model_card", larger_card)
+    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=65536))
+    if mode == "retained-image":
+        config = routes[0]
+        config.write_text(config.read_text().replace("keep_recent=2", "keep_recent=6"))
+        assert "changing recent or unsupported attachments" in " ".join(run(start).split())
+        assert calls == []
+        [pending, _] = _command(["turn", "list"])
+        status = _command(["turn", "show", pending["id"]])
+        assert status["context_retry_stop"] and status["unsettled_model_step"] is None
+        assert status["last_context_rejection"]["request_not_sent"] is True
+        assert "context_retry" not in status
+        return
+
+    context = multiprocessing.get_context("fork")
+    reached = context.Event()
+    record = JournalWriter.record
+
+    async def stop_after_preparation(self, command, kind, body, **kwargs):
+        sequence = await record(self, command, kind, body, **kwargs)
+        if kind == "context.retry.prepared":
+            assert calls == []
+            reached.set()
+            await asyncio.Event().wait()
+        return sequence
+
+    monkeypatch.setattr(JournalWriter, "record", stop_after_preparation)
+    host = context.Process(target=run, args=(start,))
+    host.start()
+    try:
+        assert reached.wait(15), f"host failed before preparing the image retry, exit code {host.exitcode}"
+        turn = _command(["turn", "list"])[0]["id"]
+        events = _command(["turn", "show", turn, "--events"])
+        refusal, retry = events[-2:]
+        assert refusal["kind"] == "attempt.context_rejected" and refusal["body"]["request_not_sent"] is True
+        assert refusal["body"]["rejection"]["image_source_ids"] == ["constraint"]
+        assert retry["kind"] == "context.retry.prepared" and retry["body"]["rejection_sequence"] == refusal["seq"]
+        cut = retry["body"]["handoff"]
+        assert cut["source_ids"] == ["constraint"]
+        assert [entry["message_id"] for entry in cut["offloaded_images"]] == ["constraint"]
+        status = _command(["turn", "show", turn])
+        assert status["context_pressure"]["outcome"] == "below_watermark"
+        assert "image_source_ids" not in status["last_context_rejection"]["rejection"]
+        entries, _, _ = project_coding_timeline(events)
+        label, totals = format_timeline_entry(entries[refusal["seq"]]).splitlines()
+        assert "Native image limit before send" in label and "2 present · 1 to offload" in totals
+    finally:
+        if host.is_alive():
+            host.kill()
+        host.join(10)
+    assert host.exitcode == -9
+
+    class ExitPrompt:
+        def __init__(self, **kwargs):
+            pass
+
+        async def prompt_async(self, label):
+            return "/quit"
+
+    monkeypatch.setattr(session, "PromptSession", ExitPrompt)
+    monkeypatch.setattr(JournalWriter, "record", record)
+    monkeypatch.setattr(reactive_compaction, "_candidate", AsyncMock(side_effect=AssertionError("Repeated image cut")))
+    assert "Checked." in run([*profile, "--resume-turn", turn])
+    first, feedback = [body for _, body in calls]
+    assert first["model"] == feedback["model"] == "kimi-fixture"
+    assert first["messages"][-1]["content"].endswith("Please request a file.")
+    assert any(message["content"] == cut["text"] for message in first["messages"])
+    for wire in (first, feedback):
+        images = [part["image_url"]["url"] for message in wire["messages"] if isinstance(message["content"], list)
+                  for part in message["content"] if part["type"] == "image_url"]
+        assert images == ["data:image/png;base64,bmV3"]
+    _tool_projection(feedback)
+    stream, = source.journal.streams(source.workspace, CATEGORY)
+    assert source.journal.events(source.workspace, CATEGORY, stream["id"])[0]["body"] == cut

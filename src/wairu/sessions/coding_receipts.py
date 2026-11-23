@@ -699,8 +699,13 @@ class CodingReceipts(JournalWriter):
                 self.pending_provider_retry = retry
         elif kind == "attempt.context_rejected" and self.reactive_context:
             step = body.get("step")
-            if type(step) is not int or step != self.inflight or not isinstance(body.get("rejection"), dict):
+            rejection = body.get("rejection")
+            if type(step) is not int or step != self.inflight or not isinstance(rejection, dict):
                 raise ValueError("Invalid native context rejection receipt")
+            if "limits" in rejection or "request_not_sent" in body:
+                if (body.get("request_not_sent") is not True or not self.image_limits
+                        or rejection.get("limits") != self.image_limits):
+                    raise ValueError("The image rejection changed the recorded request limits")
             self.context_rejections[step] = self.context_rejections.get(step, 0) + 1
             self.last_context_rejection = {**body, "sequence": sequence}
             self.inflight = None
@@ -708,7 +713,7 @@ class CodingReceipts(JournalWriter):
             rejected = self.last_context_rejection
             proposal = body.get("handoff")
             authorized = self.opened.get("context_retry_target")
-            if authorized:
+            if authorized and not (rejected and rejected.get("request_not_sent")):
                 valid = body.get("target") == authorized and "handoff" not in body
             else:
                 valid = ("target" not in body and isinstance(proposal, dict)
@@ -727,9 +732,13 @@ class CodingReceipts(JournalWriter):
                 retry and retry.get("target") and type(step) is int and step > retry["step"]
                 and self.inflight == step and body.get("not_sent") is True
             )
+            image_route_refusal = (not self.last_context_rejection and self.image_limits
+                                   and type(step) is int and self.inflight == step and body.get("not_sent") is True)
             if (
-                not self.last_context_rejection or self.context_retry_stop
-                or (step != self.last_context_rejection["step"] and not bound_continuation)
+                self.context_retry_stop
+                or (not image_route_refusal and (not self.last_context_rejection or (
+                    step != self.last_context_rejection["step"] and not bound_continuation
+                )))
                 or not isinstance(body.get("reason"), str)
                 or (self.inflight is not None and (self.inflight != body["step"] or not body.get("not_sent")))
             ):
@@ -741,9 +750,12 @@ class CodingReceipts(JournalWriter):
             required, available = body.get("required_input_tokens"), body.get("available_input_tokens")
             source = body.get("context_source")
             attempt = self.provider_attempt or {}
+            options = self.opened.get("options", {})
             valid_source = (
                 source is None or (source == "history_handoff" and self.active_handoff)
-                or (source == "inline_images" and step == 0 and self.opened.get("options", {}).get("attachment_references"))
+                or (source == "inline_images" and step == 0 and (
+                    options.get("attachment_references") or (self.image_limits and options.get("attachments"))
+                ))
                 or (source == "request_guidance" and (
                     self.opened.get("workspace_instructions")
                     or (self.stream_category == "swarm-turn" and (
@@ -1499,6 +1511,12 @@ class CodingReceipts(JournalWriter):
         return self.version in _REACTIVE_VERSIONS
 
     @property
+    def image_limits(self):
+        compaction = self.opened.get("compaction", {})
+        count, size = compaction.get("max_request_images"), compaction.get("max_encoded_image_bytes")
+        return {"max_count": count, "max_encoded_bytes": size} if count is not None or size is not None else None
+
+    @property
     def active_handoff(self) -> dict | None:
         return (self.context_pressure or {}).get("handoff") or self.opened.get("history_handoff")
 
@@ -1793,7 +1811,9 @@ class CodingReceipts(JournalWriter):
             **({"context_retry_target": self.opened["context_retry_target"]}
                if "context_retry_target" in self.opened else {}),
             **({"last_context_rejection": {
-                key: value for key, value in self.last_context_rejection.items() if key != "request"
+                **{key: value for key, value in self.last_context_rejection.items() if key not in ("request", "rejection")},
+                "rejection": {key: value for key, value in self.last_context_rejection["rejection"].items()
+                              if key != "image_source_ids"},
             }} if self.last_context_rejection else {}),
             **({"context_retry": {
                 **{key: self.context_retry[key] for key in ("step", "sequence", "rejection_sequence")},

@@ -29,11 +29,16 @@ def compaction_policy(settings):
     mode = settings.get("auto")
     reactive = settings.get("reactive", False)
     offload = settings.get("offload_images", False)
+    image_bounds = {key: settings[key] for key in ("max_request_images", "max_encoded_image_bytes") if key in settings}
     retry_target = settings.get("retry_target")
     if type(reactive) is not bool:
         raise ValueError("wairu.compaction.reactive must be a boolean")
     if type(offload) is not bool:
         raise ValueError("wairu.compaction.offload_images must be a boolean")
+    if any(type(value) is not int or value <= 0 for value in image_bounds.values()):
+        raise ValueError("Native image limits must be positive integers")
+    if image_bounds and not (reactive and offload):
+        raise ValueError("Native image limits require reactive compaction and offload_images")
     if retry_target is not None and (not reactive or not isinstance(retry_target, str) or not retry_target.strip()):
         raise ValueError("wairu.compaction.retry_target needs reactive compaction and an exact configured target")
     if mode is None or mode is False:
@@ -48,7 +53,7 @@ def compaction_policy(settings):
         raise ValueError("wairu.compaction.threshold must be between zero and one")
     if type(keep) is not int or keep < 1:
         raise ValueError("wairu.compaction.keep_recent must be a positive message count")
-    policy = {"auto": mode, "threshold": float(threshold), "keep_recent": keep}
+    policy = {"auto": mode, "threshold": float(threshold), "keep_recent": keep, **image_bounds}
     if reactive:
         policy["reactive"] = True
     if offload:

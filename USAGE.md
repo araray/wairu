@@ -520,6 +520,14 @@ for the exact message, image index and reference. `keep_recent` still protects
 recent attachments. Set `offload_images = true` under `[wairu.compaction]` to
 allow the same selection in automatic handoffs and enabled history retries.
 
+With `reactive = true` and `offload_images = true`, set either
+`max_request_images` or `max_encoded_image_bytes` to guard a native Kimi or
+DeepSeek Chat Completions request. The byte limit counts serialized inline
+data URLs. Wairu checks the limit before sending and can retry on that route
+after offloading the needed older images. `turn show` reports the counts and
+whether the refusal happened before send. Current attachments and the
+retained suffix still need to fit.
+
 In the same recorded Lite session, enter `/image-ref REF [message]` on a
 direct vision route. A reference alone queues the image for your next prompt.
 An inline message sends that prompt with the image. Wairu verifies the saved

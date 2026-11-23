@@ -956,10 +956,11 @@ class REPLSession:
             if compaction and compaction.get("reactive"):
                 from wairu.sessions.reactive_compaction import pin_retry_target, require_reactive_context
 
+                require_reactive_context(self._llmcore, image_limits=bool(
+                    compaction.get("max_request_images") or compaction.get("max_encoded_image_bytes"),
+                ))
                 if route := compaction.get("retry_target"):
                     context_options["context_retry_target"] = pin_retry_target(self._llmcore, route)
-                else:
-                    require_reactive_context(self._llmcore)
             instruction_options = {}
             if self._scoped_recorded_instructions():
                 from wairu.workspace_instructions import capture_workspace_instructions

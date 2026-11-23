@@ -152,7 +152,7 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512, wor
     return "\n".join(lines), excerpts
 
 
-def _select_sources(messages, keep_recent, *, offload_images=False):
+def _select_sources(messages, keep_recent, *, offload_images=False, through_images=frozenset()):
     from llmcore.context.messages import tool_exchange_spans
 
     # Skip initial authority. Only explicitly selected self-contained images
@@ -161,6 +161,7 @@ def _select_sources(messages, keep_recent, *, offload_images=False):
     start = next((i for i, message in enumerate(messages) if message.role in text_roles), len(messages))
     end = start
     images, image_bytes = [], 0
+    seen_images = set()
     for first, last in tool_exchange_spans(messages):
         if first < start:
             continue
@@ -176,6 +177,10 @@ def _select_sources(messages, keep_recent, *, offload_images=False):
             break
         images.extend(refs)
         end = last
+        if through_images:
+            seen_images.update(entry["message_id"] for entry in refs)
+            if through_images <= seen_images:
+                break
     return messages[start:end], len(messages) - end, images
 
 

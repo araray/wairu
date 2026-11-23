@@ -2002,28 +2002,33 @@ class ToolDispatcher:
 
         # F12: an image/media attachment rides the FIRST chat of the turn as an
         # extra user message carrying inline_images metadata (None otherwise).
-        if attachment_references:
+        required_images = attachment_references or bool(attachments and receipts and receipts.image_limits)
+        if required_images:
             from llmcore.routing.models import Target
 
             from wairu.sessions.coding_handoff import restore_offloaded_images
             from wairu.sessions.handoff_images import require_vision_route
 
-            pin = receipts.opened.get("history_handoff") if receipts and receipts.interactive else None
-            if (not pin or self._coding_pool or self._spend_guard or not self._extra_messages_supported()
+            if (not receipts or not receipts.interactive or self._coding_pool or self._spend_guard
+                    or not self._extra_messages_supported()
                     or not self._supports_chat_field("require_inline_images")):
-                raise UnsettledTurn("image_unavailable", "The recorded attachment requires its original handoff and a direct vision route")
-            refs = [image["saved_ref"] for image in attachments or () if "saved_ref" in image]
+                raise UnsettledTurn("image_unavailable", "Required recorded images need a compatible direct vision route")
             try:
                 require_vision_route(self._llmcore, provider or self._provider, model or self._model)
                 if retry := receipts.opened.get("context_retry_target"):
                     target = Target.parse(retry)
                     require_vision_route(self._llmcore, target.instance or target.provider, target.model)
-                images = iter(await restore_offloaded_images(
-                    self._llmcore, receipts.journal, receipts.workspace, receipts.parent, self._session_id, refs, pin=pin,
-                ))
+                if attachment_references:
+                    pin = receipts.opened.get("history_handoff")
+                    if not pin:
+                        raise ValueError("The recorded attachment requires its original handoff")
+                    refs = [image["saved_ref"] for image in attachments or () if "saved_ref" in image]
+                    images = iter(await restore_offloaded_images(
+                        self._llmcore, receipts.journal, receipts.workspace, receipts.parent, self._session_id, refs, pin=pin,
+                    ))
+                    attachments = [next(images) if "saved_ref" in image else image for image in attachments]
             except (OSError, ValueError) as exc:
                 raise UnsettledTurn("image_unavailable", str(exc)) from exc
-            attachments = [next(images) if "saved_ref" in image else image for image in attachments]
         attachment_messages = self._build_attachment_messages(attachments)
 
         if self.coding_loop and max_tool_rounds <= 0:
@@ -2045,7 +2050,7 @@ class ToolDispatcher:
                         break
         request_text = message
         request_options: dict[str, Any] = {"extra_messages": attachment_messages}
-        if attachment_references:
+        if required_images:
             request_options["require_inline_images"] = True
         if (
             worker_inbox and worker_inbox.checkpoint and "required_feedback_start" in worker_inbox.checkpoint
@@ -2784,6 +2789,7 @@ class ToolDispatcher:
                 if reactive and isinstance(exc, ContextRequestRejected):
                     await receipts.add(
                         "attempt.context_rejected", attempt, step=step, request=request, rejection=asdict(exc.receipt),
+                        **({"request_not_sent": True} if getattr(exc, "request_not_sent", False) else {}),
                     )
                     continue
                 if reactive and isinstance(exc, ContextRetryRefused):

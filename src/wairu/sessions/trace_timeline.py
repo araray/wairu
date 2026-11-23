@@ -170,6 +170,12 @@ def project_coding_timeline(rows, needed=()):
         elif kind in ("question.resolved", "question.form.resolved", "question.background.resolved"):
             if body.get("state") in ("answered", "expired", "pending"):
                 entry["outcome"] = body["state"]
+        elif kind == "attempt.context_rejected" and body.get("request_not_sent") is True:
+            entry["request_not_sent"] = True
+            if isinstance(rejection := body.get("rejection"), dict):
+                for field in ("image_count", "image_encoded_bytes", "offload_count"):
+                    if type(rejection.get(field)) is int and 0 <= rejection[field] <= 2**63 - 1:
+                        entry[field] = rejection[field]
         if kind in ("attempt.reconciled", "attempt.owner_retry", "attempt.undispatched_retry"):
             source = body.get("attempt_sequence")
             if _same_model_start(entries, source, step):
@@ -433,7 +439,10 @@ def format_timeline_capture(capture):
 
 
 def format_timeline_entry(entry):
-    title = f"Journal #{entry['sequence']} · {_LABELS[entry['kind']]}"
+    label = _LABELS[entry["kind"]]
+    if entry["kind"] == "attempt.context_rejected" and entry.get("request_not_sent") is True:
+        label = "Native image limit before send"
+    title = f"Journal #{entry['sequence']} · {label}"
     for key, label in (("step", "step "), ("invocation", "call "), ("tool", ""), ("outcome", "")):
         if key in entry:
             title += f" · {label}{entry[key]}"
@@ -444,6 +453,8 @@ def format_timeline_entry(entry):
     if "exit_code" in entry:
         title += f" · shell exit {entry['exit_code']}" + (" · timed out" if entry["timed_out"] else "")
     lines = [title]
+    if "image_count" in entry and "offload_count" in entry:
+        lines.append(f"  Image occurrences · {entry['image_count']} present · {entry['offload_count']} to offload")
     if entry["kind"] == "context.pressure":
         if "summary_outcome" in entry:
             lines.append(f"  Summary · {entry['summary_outcome'].replace('_', ' ')}")

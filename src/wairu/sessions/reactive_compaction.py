@@ -23,13 +23,14 @@ from wairu.sessions.handoff_recovery import capture_footer, render_footer, requi
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
 
 
-def require_reactive_context(client, *, targeted=False):
+def require_reactive_context(client, *, targeted=False, image_limits=False):
     try:
         from llmcore.context import ContextRecovery
 
         if (
             all("context_recovery" in inspect.signature(getattr(client, name)).parameters
                 for name in ("chat", "chat_with_usage"))
+            and (not image_limits or hasattr(ContextRecovery, "image_limits"))
             and (not targeted or (hasattr(ContextRecovery, "target")
                                   and callable(getattr(client, "preview_context_retry_target", None))))
         ):
@@ -64,9 +65,16 @@ async def _candidate(client, receipts, rejection, active):
     session = await client.get_session(source)
     prefix = verified_prefix(session.messages, receipts.opened)
     policy = receipts.opened["compaction"]
+    image_proof = rejection["rejection"]
+    targets = frozenset(image_proof.get("image_source_ids", ()))
+    if "limits" in image_proof and not targets:
+        raise ValueError("The image limit needs more eligible older images than this handoff can offload")
     covered, _, images = await asyncio.to_thread(
         _select_sources, prefix, policy["keep_recent"], offload_images=policy.get("offload_images", False),
+        through_images=targets,
     )
+    if targets and not targets <= {entry["message_id"] for entry in images}:
+        raise ValueError("The image limit cannot be met without changing recent or unsupported attachments")
     if not covered:
         raise ValueError("No eligible settled history precedes the retained messages")
     ids = [m.id for m in covered]
@@ -89,7 +97,7 @@ async def _candidate(client, receipts, rejection, active):
     tokens = await LocalMessageCounter().count_message_tokens(replaced)
     tokens += IMAGE_TOKEN_ESTIMATE * sum(record["message_id"] not in prior_ids for record in images)
     estimate = await _local_estimate(covered, text, source_tokens=tokens)
-    if estimate["handoff_tokens"] >= tokens:
+    if not targets and estimate["handoff_tokens"] >= tokens:
         raise ValueError("No smaller settled history handoff is available")
     prior = receipts.active_handoff
     result = {
@@ -114,17 +122,24 @@ async def recovery_options(client, receipts, step, request, options):
     from llmcore.context import ChatInputRejection
 
     authorized = receipts.opened.get("context_retry_target")
-    policy = require_reactive_context(client, targeted=bool(authorized))
+    limits = receipts.image_limits
+    policy = require_reactive_context(client, targeted=bool(authorized), image_limits=limits is not None)
+    policy_options = {}
+    if limits is not None:
+        from llmcore.context import ImageRequestLimits
+
+        policy_options["image_limits"] = ImageRequestLimits(**limits)
     rejected = receipts.last_context_rejection
     retry = receipts.context_retry
     proof = None
     if rejected and rejected["step"] == step:
+        image_rejection = "limits" in rejected["rejection"]
         if retry and retry["rejection_sequence"] != rejected["sequence"]:
             await stop_context_retry(receipts, step, "The recorded turn exhausted its context retry")
         if request != rejected["request"]:
             await stop_context_retry(receipts, step, "The coding request changed after the context rejection")
         if not retry:
-            if authorized:
+            if authorized and not image_rejection:
                 projection = {"target": authorized}
             else:
                 try:
@@ -139,13 +154,24 @@ async def recovery_options(client, receipts, step, request, options):
                 **projection,
             )
             retry = receipts.context_retry
-        proof = ChatInputRejection(**rejected["rejection"])
+        if image_rejection:
+            from llmcore.context import ImageLimitRejection, ImageRequestLimits
+
+            fields = rejected["rejection"]
+            proof = ImageLimitRejection(**{
+                **fields, "limits": ImageRequestLimits(**fields["limits"]),
+                "image_source_ids": tuple(fields["image_source_ids"]),
+            })
+        else:
+            proof = ChatInputRejection(**rejected["rejection"])
     if retry and (handoff := retry.get("handoff")):
         if handoff["storage"] != storage_binding(client):
             raise UnsettledTurn("handoff_changed", "The context retry's saved conversation store changed")
         options = {**options, "history_handoff": _handoff(handoff)}
     target = retry.get("target") if retry else None
-    return {**options, "context_recovery": policy(retry_after=proof, **({"target": target} if target else {}))}
+    return {**options, "context_recovery": policy(
+        retry_after=proof, **policy_options, **({"target": target} if target else {}),
+    )}
 
 
 async def publish_recovered_handoff(client, receipts):
