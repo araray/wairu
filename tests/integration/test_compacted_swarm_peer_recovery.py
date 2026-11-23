@@ -17,12 +17,15 @@ from wairu.sessions.swarm_receipts import read_swarm
 
 PAUSE_BEFORE_SEND = """
 import asyncio
+import os
 from pathlib import Path
 
 from wairu.cli.main import main
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
+from wairu.tui.avui_app import WairuAvui
 
 add = RecordedWorkerTurn.add
+process = WairuAvui._process
 
 async def record(self, kind, key, **body):
     await add(self, kind, key, **body)
@@ -30,7 +33,12 @@ async def record(self, kind, key, **body):
         Path('receiver-admitted').touch()
         await asyncio.Future()
 
+async def acknowledge_turn(self, draft):
+    await process(self, draft)
+    Path(os.environ['TEST_COMPACTED_PEER_TURN_READY']).write_text(draft)
+
 RecordedWorkerTurn.add = record
+WairuAvui._process = acknowledge_turn
 main()
 """
 
@@ -179,10 +187,12 @@ def test_compacted_worker_recovers_native_peer_sender_and_read(tmp_path, monkeyp
     evidence.write_text("Evidence before the cut.\n")
     traces = tmp_path / "private captures"
     traces.mkdir()
+    turn_ready = tmp_path / "recorded-turn-ready"
     script = CompactedPeerScript()
     with fixture.serve(script) as endpoint:
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
+        env["TEST_COMPACTED_PEER_TURN_READY"] = str(turn_ready)
         path = tmp_path / "wairu.toml"
         cli_prefix = [sys.executable, "-c", "from wairu.cli.main import main; main()", "--config", str(path)]
 
@@ -207,10 +217,14 @@ def test_compacted_worker_recovers_native_peer_sender_and_read(tmp_path, monkeyp
             peer.send((f"/swarm on --fork --peer-messages --guarded-stream --budget {budget} "
                        f"--route deepseek/{fixture.MODEL}\r").encode())
             peer.terminal(b"Local swarm on.")
-            peer.send(OLD_PROMPT.encode() + b"\r")
-            peer.terminal(b"Q06_PEER_BASELINE")
-            peer.send(RECENT_PROMPT.encode() + b"\r")
-            peer.terminal(RECENT_REPLY.encode())
+            # The reply can render before the recorded turn finishes.
+            for prompt, reply in [(OLD_PROMPT, "Q06_PEER_BASELINE"), (RECENT_PROMPT, RECENT_REPLY)]:
+                peer.send(prompt.encode() + b"\r")
+                peer.terminal(reply.encode())
+                deadline = time.monotonic() + 15
+                while not turn_ready.exists() or turn_ready.read_text() != prompt:
+                    assert peer.process.poll() is None and time.monotonic() < deadline
+                    time.sleep(.025)
             peer.send(DELEGATE.encode() + b"\r")
             peer.terminal(b"/allow 1")
             peer.send(b"/allow 1\r")
