@@ -32,6 +32,7 @@ from wairu.sessions.journal import (
 )
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, mutation_target_path
 from wairu.sessions.batch_patch import PATCH_FILES, valid_patch_manifest, valid_patch_proof
+from wairu.sessions.managed_jobs import START_MANAGED_JOB, valid_admission, valid_review
 from wairu.sessions.process_jobs import (
     FOREGROUND_TOOL,
     MAX_JOB_WAIT_SECONDS,
@@ -918,12 +919,19 @@ class CodingReceipts(JournalWriter):
                 or (self.interactive and (self.requests.get(key) or {}).get("index_job") != body["index_job"])
             ):
                 raise ValueError("Invalid approval for a background code index")
+            if "managed_job" in body and (
+                not self._valid_managed_review(body)
+                or (self.interactive and (self.requests.get(key) or {}).get("managed_job") != body["managed_job"])
+            ):
+                raise ValueError("Invalid approval for a managed job")
             self.approvals[key] = body
             self.approval_sequences[key] = sequence
         elif kind == "approval.requested" and self.interactive:
             key = self.call_key(body["step"], body["call_id"])
             if "index_job" in body and (body["tool"] != START_CODE_INDEX or not _valid_index_review(body["index_job"])):
                 raise ValueError("Invalid review for a background code index")
+            if "managed_job" in body and (body["tool"] != START_MANAGED_JOB or not self._valid_managed_review(body)):
+                raise ValueError("Invalid review for a managed job")
             self.requests[key] = {**body, "sequence": sequence}
         elif kind in ("question.requested", "question.form.requested", "question.background.requested"):
             self._apply_question(body, sequence, kind.rsplit(".", 1)[0])
@@ -1013,6 +1021,13 @@ class CodingReceipts(JournalWriter):
                         raise ValueError("Recorded index job differs from its approval")
                 elif set(proof) != {"process_job"}:
                     raise ValueError("Invalid recorded background command")
+            if isinstance(proof, dict) and "managed_job" in proof:
+                decision = self.approvals.get(key, {})
+                review = decision.get("managed_job")
+                if (key in self.effects or key in self.results or set(proof) != {"managed_job"}
+                        or decision.get("approved") is not True or review is None
+                        or proof["managed_job"] != contract_digest(review)):
+                    raise ValueError("Recorded managed job differs from its approval")
             if isinstance(proof, dict) and "foreground_job" in proof:
                 step = body.get("step")
                 if (not self.step_scoped or self.stream_category != "coding" or key in self.effects
@@ -1074,6 +1089,14 @@ class CodingReceipts(JournalWriter):
                         or not isinstance(job["label"], str)
                         or job["owner"] != (self.parent or f"headless-{self.id}")):
                     raise ValueError("Recorded background job result differs from its admission")
+            decision = self.approvals.get(key, {})
+            review = decision.get("managed_job")
+            if review is not None and result.get("success"):
+                if (key in self.results or body.get("executed") is not True or body.get("pending") is not None
+                        or decision.get("approved") is not True or key not in self.effects
+                        or result.get("tool_name") != START_MANAGED_JOB
+                        or not valid_admission(result.get("result"), review, self.parent or f"headless-{self.id}")):
+                    raise ValueError("Recorded managed job result differs from its approval")
             if (job_id := (self.effects.get(key, {}).get("proof") or {}).get("foreground_job")) and result.get("success"):
                 payload = result.get("result")
                 if (
@@ -1595,8 +1618,17 @@ class CodingReceipts(JournalWriter):
             body["step"] = step
         await self.add(kind, self.call_key(step, wire_id), **body)
 
+    def _valid_managed_review(self, body):
+        if not self.step_scoped or self.stream_category != "coding" or self.planning:
+            return False
+        step, wire = body.get("step"), body["call_id"]
+        call = next((row for row in self.steps.get(step, {}).get("calls", ())
+                     if row["id"] == wire and row["name"] == START_MANAGED_JOB), None)
+        return call is not None and valid_review(body["managed_job"], recorded_job_id(self.id, step, wire), call["arguments"])
+
     async def approval(
         self, call_id: str, approved: bool, preview: Any, *, step: int = 0, index_job: dict | None = None,
+        managed_job: dict | None = None,
     ) -> None:
         files = getattr(preview, "files", None)
         decision = {
@@ -1612,6 +1644,7 @@ class CodingReceipts(JournalWriter):
             else None,
             **({"files": files} if files is not None else {}),
             **({"index_job": index_job} if index_job is not None else {}),
+            **({"managed_job": managed_job} if managed_job is not None else {}),
         }
         key = self.call_key(step, call_id)
         if key in self.approvals:
@@ -1623,7 +1656,7 @@ class CodingReceipts(JournalWriter):
             return
         await self.add("approval.decided", key, **decision)
 
-    async def interactive_approval(self, call, step: int, preview, prompt, *, index_job=None) -> bool:
+    async def interactive_approval(self, call, step: int, preview, prompt, *, index_job=None, managed_job=None) -> bool:
         key = self.call_key(step, call["id"])
         identity = {"turn_id": self.id, "step": step, "call_id": call["id"]}
         files = getattr(preview, "files", None)
@@ -1635,6 +1668,7 @@ class CodingReceipts(JournalWriter):
             } if preview and files is None else None,
             **({"files": files} if files is not None else {}),
             **({"index_job": index_job} if index_job is not None else {}),
+            **({"managed_job": managed_job} if managed_job is not None else {}),
             "diff": preview.diff if preview else None,
         }
         if saved := self.requests.get(key):
@@ -1999,8 +2033,9 @@ def decide_interactive_approval(
     body = {field: request[field] for field in ("request_id", "step", "call_id", "file")}
     if "files" in request:
         body["files"] = request["files"]
-    if "index_job" in request:
-        body["index_job"] = request["index_job"]
+    for binding in ("index_job", "managed_job"):
+        if binding in request:
+            body[binding] = request[binding]
     body.update(approved=approved, reviewed_at=cursor)
     if key in turn.approvals:
         if body != turn.approvals[key]:

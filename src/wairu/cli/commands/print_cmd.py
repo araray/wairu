@@ -224,7 +224,10 @@ def print_command(
     memory_section = wairu_config.get("memory", {}) if isinstance(wairu_config, dict) else {}
     from wairu.plugins.registry import workspace_plugin_config
 
-    plugin_config = workspace_plugin_config(wairu_config.get("plugins"))
+    plugin_config = workspace_plugin_config(
+        wairu_config.get("plugins"),
+        managed_execution=wairu_config.get("managed_execution") if record_turn or resume_turn is not None else None,
+    )
     if "jobs" in plugin_config:
         plugin_config["jobs"]["_index_config_scope"] = "cli"
     if isinstance(memory_section, dict) and memory_section:

@@ -345,10 +345,10 @@ class PluginRegistry:
         return f"<PluginRegistry loaded={len(self._plugins)} enabled={len(self._enabled)}>"
 
 
-def workspace_plugin_config(section: Any) -> dict[str, dict[str, Any]]:
+def workspace_plugin_config(section: Any, *, managed_execution=None) -> dict[str, dict[str, Any]]:
     """Read filesystem and code-search settings from the effective plugins section."""
     if not isinstance(section, dict):
-        return {}
+        section = {}
     config = {
         name: dict(section[name])
         for name in ("files", "shell", "semantiscan", "lsp", "jobs")
@@ -358,6 +358,10 @@ def workspace_plugin_config(section: Any) -> dict[str, dict[str, Any]]:
         config["lsp"]["files_allowed_dirs"] = config.get("files", {}).get("allowed_dirs", ())
     if "jobs" in config and "blocked_commands" in config.get("shell", {}):
         config["jobs"]["blocked_commands"] = config["shell"]["blocked_commands"]
+    if isinstance(managed_execution, dict) and managed_execution.get("enabled") is True:
+        config["managed_jobs"] = dict(managed_execution)
+        if "blocked_commands" in config.get("shell", {}):
+            config["managed_jobs"]["blocked_commands"] = config["shell"]["blocked_commands"]
     if config.get("jobs", {}).get("enabled") is True and config["jobs"].get("foreground") is True:
         config.setdefault("shell", {}).update(
             managed_foreground=True, detach_after_seconds=config["jobs"].get("detach_after_seconds", 0),

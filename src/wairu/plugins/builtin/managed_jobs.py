@@ -1,0 +1,79 @@
+"""Native controls for an opted-in, conversation-owned Docker execution target."""
+
+from __future__ import annotations
+
+import base64
+from dataclasses import asdict
+from pathlib import Path
+from typing import Literal
+
+from wairu.plugins.base import WairuPlugin, tool
+from wairu.sessions.managed_jobs import ManagedJobError, ManagedJobScope, find_managed_job
+
+
+class ManagedJobsPlugin(WairuPlugin):
+    name = "managed_jobs"
+    version = "1.0.0"
+    description = "Run approved managed jobs in the configured Docker image"
+
+    async def initialize(self):
+        self.enabled = self.config.get("enabled") is True and self.config.get("native", True) is True
+        self.scope: ManagedJobScope | None = None
+
+    async def on_session_start(self, session_id: str):
+        if self.enabled:
+            self.scope = ManagedJobScope(self.config, str(Path.cwd().resolve()), session_id)
+
+    def get_tools(self):
+        return super().get_tools() if self.scope else []
+
+    @tool(
+        description="Start approved exact argv in the configured Docker image, with closed stdin and no host checkout. "
+        "cwd is relative to the image workspace. Returns an operation key and generation for read_managed_job and "
+        "wait_managed_job. Use in a recorded Lite turn.",
+        requires_approval=True, risk_level="high", permissions=["exec"], execution_target="sandbox",
+    )
+    async def start_managed_job(
+        self, argv: list[str], cwd: str = ".", timeout_seconds: int = 60, output_limit: int = 512 * 1024,
+    ) -> dict:
+        raise ManagedJobError("Start a managed job through an approved recorded Lite turn.")
+
+    @tool(
+        description="Read managed Docker stdout or stderr for an operation key and generation in this conversation. "
+        "Use next_offset to page and inspect dropped_bytes after settlement.",
+        idempotent=True, execution_target="sandbox",
+    )
+    async def read_managed_job(
+        self, operation_key: str, generation: str, stream: Literal["stdout", "stderr"] = "stdout",
+        offset: int = 0, limit: int = 4096, encoding: Literal["text", "base64"] = "text",
+    ) -> dict:
+        if encoding not in ("text", "base64"):
+            raise ManagedJobError("Choose text or base64 for managed output.")
+        async with self.scope.backend() as backend:
+            status = await find_managed_job(backend, operation_key, generation)
+            page = asdict(await backend.read_output(status.handle, stream, offset, min(limit, 8192)))
+        data = page.pop("data")
+        page[encoding] = base64.b64encode(data).decode("ascii") if encoding == "base64" else data.decode(
+            "utf-8", errors="replace",
+        )
+        return page
+
+    @tool(
+        description="Wait up to ten seconds for a managed Docker job identified by operation key and generation. "
+        "Check state and returncode. An unfinished job keeps running when the wait ends.",
+        idempotent=True, execution_target="sandbox",
+    )
+    async def wait_managed_job(self, operation_key: str, generation: str, wait_seconds: float = 10) -> dict:
+        async with self.scope.backend() as backend:
+            status = await find_managed_job(backend, operation_key, generation)
+            return asdict(await backend.wait_process(status.handle, wait_seconds))
+
+    @tool(
+        description="Request cancellation of an approved managed Docker job in this conversation. "
+        "Use wait_managed_job to observe settlement.",
+        requires_approval=True, risk_level="high", permissions=["exec"], execution_target="sandbox",
+    )
+    async def stop_managed_job(self, operation_key: str, generation: str) -> dict:
+        async with self.scope.backend() as backend:
+            status = await find_managed_job(backend, operation_key, generation)
+            return {"cancellation": await backend.cancel_process(status.handle)}

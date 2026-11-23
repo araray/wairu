@@ -1436,7 +1436,12 @@ class REPLSession:
             # honors --config), not from its own user-config fallback.
             from wairu.plugins.registry import workspace_plugin_config
 
-            plugin_config = workspace_plugin_config(self._wairu_config_section("plugins"))
+            plugin_config = workspace_plugin_config(
+                self._wairu_config_section("plugins"),
+                managed_execution=(
+                    self._wairu_config_section("managed_execution") if self._record_coding_turns else None
+                ),
+            )
             memory_section = self._wairu_config_section("memory")
             if memory_section:
                 plugin_config["memory"] = dict(memory_section)

@@ -60,6 +60,7 @@ from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn, pendin
 from wairu.sessions.conversation_index import conversation_parent
 from wairu.sessions.journal import JournalConflict, contract_digest, default_journal
 from wairu.sessions.live_response import VisibleResponse
+from wairu.sessions.managed_jobs import START_MANAGED_JOB
 from wairu.sessions.process_jobs import START_TERMINAL, TERMINAL_CONTROL_TOOLS, ProcessJobs
 from wairu.sessions.session_plans import format_plan, plan_address, plan_command, read_plan
 from wairu.sessions.tool_outcomes import tool_effect_ok
@@ -123,7 +124,7 @@ def _tool_id(turn, step, wire_id):
 def _tool_kind(name):
     if name in ("patch_file", "edit_file", "write_file", PATCH_FILES):
         return "edit"
-    if name in ("run_command", START_TERMINAL) or name in TERMINAL_CONTROL_TOOLS:
+    if name in ("run_command", START_TERMINAL, START_MANAGED_JOB, "stop_managed_job") or name in TERMINAL_CONTROL_TOOLS:
         return "execute"
     if name.startswith(("read_", "list_")):
         return "read"
@@ -256,6 +257,11 @@ class EditorTurn:
                         and isinstance(admission.get("job_id"), str)
                     ):
                         meta = {"wairu.dev/job": {"id": admission["job_id"], "terminal": "pty"}}
+                if name == START_MANAGED_JOB and status == "completed":
+                    admission = result["result"]["result"]
+                    fields = ("operation_key", "generation", "owner")
+                    if isinstance(admission, dict) and all(isinstance(admission.get(field), str) for field in fields):
+                        meta = {"wairu.dev/managedJob": {field: admission[field] for field in fields}}
                 await self._publish_tool(identifier, name, status, detail, meta=meta)
                 if (proof := (receipts.effects.get(key, {}).get("proof") or {}).get("program")) and (
                     prior != status or status == "in_progress"

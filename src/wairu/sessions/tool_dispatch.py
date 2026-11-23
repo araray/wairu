@@ -94,6 +94,14 @@ from wairu.sessions.live_response import (
     record_live_text,
 )
 from wairu.sessions.batch_patch import PATCH_FILES, PATCH_OBSERVED, BatchPatch, bound_patch
+from wairu.sessions.managed_jobs import (
+    MANAGED_ADOPTED,
+    MANAGED_JOB_READS,
+    MANAGED_JOB_TOOLS,
+    START_MANAGED_JOB,
+    ManagedJobError,
+    review_arguments,
+)
 from wairu.sessions.mutation_preview import (
     MUTATING_FILE_TOOLS,
     MutationPreview,
@@ -109,6 +117,7 @@ from wairu.sessions.process_jobs import (
     TERMINAL_CONTROL_TOOLS,
     TERMINAL_TOOLS,
     WAIT_JOBS,
+    recorded_job_id,
     valid_job_wait_seconds,
 )
 from wairu.sessions.resilience import RetryPolicy, retry_call
@@ -509,9 +518,9 @@ def _historical_coding_catalogs(advertised, system_prompt, job_wait):
     index = next((td for td in advertised if td.name == START_CODE_INDEX
                   and _native_job_plugin(td, START_CODE_INDEX)), None)
     terminal = tuple(td for td in advertised if td.name in TERMINAL_TOOLS and _native_job_plugin(td, td.name))
+    managed = tuple(td for td in advertised if td.name in MANAGED_JOB_TOOLS and _native_managed_plugin(td))
     additions = [(tool,) for tool in (job_wait, index) if tool is not None]
-    if terminal:
-        additions.append(terminal)
+    additions.extend(group for group in (terminal, managed) if group)
     for added in additions:
         names = {td.name for td in added}
         for active, prompt in tuple(catalogs):
@@ -592,6 +601,28 @@ def _recorded_job_store(definition, receipts, method):
     owner = receipts.parent or f"headless-{receipts.id}"
     if jobs and jobs.workspace == receipts.workspace and jobs.owner == owner:
         return jobs
+    return None
+
+
+def _native_managed_plugin(definition):
+    from wairu.plugins.builtin.managed_jobs import ManagedJobsPlugin
+
+    handler = getattr(definition, "handler", None)
+    plugin = getattr(handler, "__self__", None)
+    if (type(plugin) is ManagedJobsPlugin and definition.name in MANAGED_JOB_TOOLS
+            and getattr(handler, "__func__", None) is getattr(ManagedJobsPlugin, definition.name)
+            and definition.execution_target == "sandbox"):
+        return plugin
+    return None
+
+
+def _recorded_managed_scope(definition, receipts):
+    if not receipts or not receipts.step_scoped or receipts.stream_category != "coding" or receipts.planning:
+        return None
+    plugin = _native_managed_plugin(definition)
+    scope = plugin.scope if plugin else None
+    if scope and scope.workspace == receipts.workspace and scope.owner == (receipts.parent or f"headless-{receipts.id}"):
+        return scope
     return None
 
 
@@ -1923,6 +1954,12 @@ class ToolDispatcher:
             self._aggregate_tools, **({"guarded_peers": True} if guarded_peers else {}),
             **({"local_only": True} if planning else {}),
         )
+        tool_entries = [
+            (td, source) for td, source in tool_entries
+            if td.name not in MANAGED_JOB_TOOLS or not _native_managed_plugin(td) or (
+                source is None and self.coding_loop and _recorded_managed_scope(td, receipts)
+            )
+        ]
         job_wait, job_wait_source = self._resolve_tool(WAIT_JOBS, tool_entries)
         if job_wait_source is not None or _native_job_plugin(job_wait, WAIT_JOBS) is None:
             job_wait = None
@@ -3445,6 +3482,21 @@ class ToolDispatcher:
                           **await self._recorded_swarm_call(source, receipts, call, swarm, retry=options)}
                 if self._recorder:
                     self._recorder.receipt("effect.reconciled", receipts.effect_sequences[key])
+            elif "managed_job" in proof:
+                scope = _recorded_managed_scope(definition, receipts)
+                if scope is None or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool)):
+                    raise UnsettledTurn("outcome_unknown", "Current policy blocks managed job recovery")
+                operation = recorded_job_id(receipts.id, step, call_id)
+                try:
+                    admitted = await scope.launch(
+                        operation, call["arguments"], receipts.approvals[key]["managed_job"], recover=True,
+                    )
+                except (ValueError, OSError) as exc:
+                    raise UnsettledTurn("outcome_unknown", f"Could not verify the original Docker job {operation}") from exc
+                result = {
+                    "tool_name": call["name"], "call_id": call_id, "success": True,
+                    "result": admitted, "recovery": MANAGED_ADOPTED,
+                }
             elif job_id := proof.get("process_job"):
                 jobs = _recorded_job_store(definition, receipts, call["name"])
                 if jobs is None or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool)):
@@ -3537,7 +3589,7 @@ class ToolDispatcher:
             recorder.tool_event(
                 "effect.succeeded" if tool_effect_ok(call["name"], result) else "effect.failed", ref, **link,
             )
-        if recorder and result.get("recovery") in ("post_image_observed", PATCH_OBSERVED, TERMINAL_ADOPTED):
+        if recorder and result.get("recovery") in ("post_image_observed", PATCH_OBSERVED, TERMINAL_ADOPTED, MANAGED_ADOPTED):
             recorder.receipt("effect.reconciled", receipts.result_sequences[key])
         tools_executed.extend(executed)
         pending_approvals.extend(pending)
@@ -3707,6 +3759,25 @@ class ToolDispatcher:
             preview = None
             index_launch = None
             index_review = {}
+            managed_scope = _recorded_managed_scope(tool_def, receipts) if (
+                tool_source is None and call["name"] in MANAGED_JOB_TOOLS
+            ) else None
+            managed_review = None
+            if managed_scope and call["name"] == START_MANAGED_JOB:
+                operation = recorded_job_id(receipts.id, step, call["id"])
+                try:
+                    if not tool_def.requires_approval:
+                        raise ManagedJobError("Managed job launch requires the execution approval policy.")
+                    managed_review = await managed_scope.prepare(operation, execution_arguments)
+                except (ValueError, OSError) as exc:
+                    key = receipts.call_key(step, call["id"])
+                    if key in receipts.requests or key in receipts.approvals:
+                        raise UnsettledTurn("approval_changed", "The reviewed Docker target is unavailable") from exc
+                    round_results.append({
+                        "tool_name": call["name"], "call_id": call["id"], "success": False, "result": None,
+                        "error": str(exc),
+                    })
+                    continue
             if tool_source is None and call["name"] == START_CODE_INDEX:
                 plugin = _native_job_plugin(tool_def, START_CODE_INDEX)
                 if plugin is not None:
@@ -3724,6 +3795,7 @@ class ToolDispatcher:
                         })
                         continue
                     index_review = {"index_job": index_launch.review}
+            review_binding = {"managed_job": managed_review} if managed_review is not None else index_review
             batch = bound_patch(tool_def)
             plan = token = None
             editor_mode = receipts.opened.get("editor_patch") if receipts else None
@@ -3753,6 +3825,8 @@ class ToolDispatcher:
                 preview = context.preview
                 if index_launch is not None:
                     context.review_arguments = index_review["index_job"]["arguments"]
+                if managed_review is not None:
+                    context.review_arguments = review_arguments(managed_review)
                 if (preview and preview.revision is not None and tool_source is None
                         and "expected_revision" in (getattr(tool_def, "parameters", {}) or {})):
                     requested = execution_arguments.get("expected_revision")
@@ -3773,12 +3847,12 @@ class ToolDispatcher:
                     approved = await receipts.interactive_approval(
                         call, step, preview,
                         lambda: self._request_approval(tool_def, call["arguments"], context),
-                        **index_review,
+                        **review_binding,
                     )
                 else:
                     approved = await self._request_approval(tool_def, call["arguments"], context)
                     if receipts:
-                        await receipts.approval(call["id"], approved, preview, step=step, **index_review)
+                        await receipts.approval(call["id"], approved, preview, step=step, **review_binding)
                 if recorder:
                     link = {}
                     if not approved and receipts and receipts.step_scoped:
@@ -3921,13 +3995,14 @@ class ToolDispatcher:
             foreground = None
             if (receipts and tool_source is None and call["name"] in JOB_START_TOOLS
                     and _recorded_job_store(tool_def, receipts, call["name"])):
-                from wairu.sessions.process_jobs import recorded_job_id
-
                 job_id = recorded_job_id(receipts.id, step, call["id"])
             if receipts and tool_source is None and call["name"] == "run_command":
                 foreground = self._foreground_binding(tool_def, receipts, step, call)
             job_wait_until = (repeat_read or {}).get("job_wait_until")
-            if receipts and not (pure_output_read or pure_catalog_read or pure_worker_read or planning_read or repeat_read):
+            pure_managed_read = managed_scope and call["name"] in MANAGED_JOB_READS and not has_tool_hooks
+            if receipts and not (
+                pure_output_read or pure_catalog_read or pure_worker_read or pure_managed_read or planning_read or repeat_read
+            ):
                 # A pre/post hook can have its own external effects. In that case
                 # file bytes alone cannot establish the outcome of the invocation.
                 proof = {"swarm": recorded_swarm} if recorded_swarm else None
@@ -3945,6 +4020,8 @@ class ToolDispatcher:
                     proof = {"process_job": job_id}
                     if index_launch is not None:
                         proof["command_sha256"] = index_review["index_job"]["command_sha256"]
+                if managed_review is not None and not has_tool_hooks:
+                    proof = {"managed_job": contract_digest(managed_review)}
                 if foreground and not has_tool_hooks:
                     proof = {"foreground_job": foreground.job_id}
                 if (
@@ -4015,6 +4092,19 @@ class ToolDispatcher:
                                                                             before_install=before_install)}
             elif recorded_swarm:
                 exec_result = await self._recorded_swarm_call(tool_source, receipts, call, recorded_swarm)
+            elif managed_review is not None:
+                from llmcore.agents.sandbox.managed import ManagedStartUnknown
+
+                try:
+                    admitted = await managed_scope.launch(operation, execution_arguments, managed_review)
+                except ManagedStartUnknown as exc:
+                    raise UnsettledTurn("outcome_unknown", f"Docker could not confirm managed job {operation}") from exc
+                except ManagedJobError as exc:
+                    raise UnsettledTurn("approval_changed", str(exc)) from exc
+                except (ValueError, OSError) as exc:
+                    exec_result = {"success": False, "result": None, "error": str(exc)}
+                else:
+                    exec_result = {"success": True, "result": admitted}
             elif job_id or index_launch is not None:
                 from wairu.plugins.builtin.jobs import job_binding
                 from wairu.sessions.code_index_job import approved_index_launch

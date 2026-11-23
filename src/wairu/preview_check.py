@@ -83,7 +83,10 @@ def _managed_docker() -> bool:
     from docker import DockerClient
     from llmcore.agents.sandbox.managed_docker import DockerManagedExecution
 
-    return callable(DockerClient) and callable(DockerManagedExecution.start_process)
+    return (
+        callable(DockerClient) and callable(DockerManagedExecution.start_process)
+        and callable(DockerManagedExecution.lookup_start)
+    )
 
 
 def _layered_config() -> bool:

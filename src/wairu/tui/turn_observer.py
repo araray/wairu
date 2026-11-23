@@ -808,7 +808,12 @@ class TurnObserver:
             or record["request_id"] != request_id or record["turn_id"] != turn_id
         ):
             raise ValueError("Approval has changed. Wait for the transcript to refresh")
-        review = (record.get("index_job") or {}).get("arguments", record["arguments"])
+        if managed := record.get("managed_job"):
+            from wairu.sessions.managed_jobs import review_arguments
+
+            review = review_arguments(managed)
+        else:
+            review = (record.get("index_job") or {}).get("arguments", record["arguments"])
         arguments = json.dumps(review, indent=2)
         text = f"{record['tool']} review {seq}\n{arguments}"
         if diff := record.get("diff"):

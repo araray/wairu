@@ -8,6 +8,7 @@ from pathlib import Path
 from wairu.sessions.batch_patch import PATCH_FILES, PATCH_OBSERVED
 from wairu.sessions.coding_receipts import editor_handoff_result, valid_editor_patch_offer
 from wairu.sessions.journal import SessionJournal, default_journal
+from wairu.sessions.managed_jobs import MANAGED_ADOPTED, START_MANAGED_JOB
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS
 from wairu.sessions.process_jobs import START_TERMINAL, TERMINAL_ADOPTED, WAIT_JOBS
 from wairu.sessions.tool_outcomes import shell_detached, tool_effect_ok
@@ -107,6 +108,11 @@ def _reconciled(kind, body, sequence):
             if not isinstance(payload, dict) or payload.get("terminal") != "pty":
                 raise ValueError("Recovery receipt lacks a terminal admission")
             disposition = "Saved terminal admission reused"
+        elif tool == START_MANAGED_JOB and result.get("recovery") == MANAGED_ADOPTED and step is not None:
+            payload = result.get("result")
+            if not isinstance(payload, dict) or not isinstance(payload.get("generation"), str):
+                raise ValueError("Recovery receipt lacks a managed job admission")
+            disposition = "Saved Docker admission reused"
         else:
             raise ValueError("Receipt does not identify a reconciled effect")
     else:
@@ -175,6 +181,8 @@ def verify_effect_link(event, link):
         else:
             detail["disposition"] = "Editor acknowledged the saved revision"
     payload = result.get("result")
+    if name == START_MANAGED_JOB and result.get("success") is True and approval and approval.get("managed_job"):
+        detail["disposition"] = "Docker job admitted"
     if name == WAIT_JOBS and isinstance(payload, dict) and payload.get("interrupted") == "steering":
         detail["disposition"] = "Job wait interrupted by steering"
     if shell_detached(name, result):

@@ -1835,6 +1835,21 @@ receipt reports how many additional bytes were dropped. Use `stop` to request
 cancellation and `wait` to observe settlement. `remove` clears the container
 and its retained output and releases the operation key.
 
+With the same profile, a recorded Lite turn can use `start_managed_job`,
+`read_managed_job`, `wait_managed_job`, and `stop_managed_job`. The launch
+approval shows the immutable image ID, container workspace root, argv and
+deadline. The job belongs to the conversation. Use its owner and operation
+key from the result to inspect it from a separate terminal.
+
+```sh
+wairu jobs managed --session CONVERSATION_ID show OPERATION_KEY
+wairu jobs managed --session CONVERSATION_ID read OPERATION_KEY
+```
+
+On restart, Wairu checks the exact Docker admission before continuing the
+native tool exchange. An unconfirmed launch stays uncertain. Set
+`native = false` in the profile to keep just the operator commands.
+
 #### Reconnect to an interactive job
 
 Use `--pty` to run an interactive command on a POSIX terminal owned by the

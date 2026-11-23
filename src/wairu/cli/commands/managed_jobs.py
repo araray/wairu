@@ -9,7 +9,17 @@ from pathlib import Path
 
 import typer
 
+from wairu.sessions.managed_jobs import ManagedJobError, ManagedJobScope, find_managed_job
+
 managed_jobs_app = typer.Typer(help="Run and inspect jobs in the configured managed Docker target.")
+
+
+@managed_jobs_app.callback()
+def managed_scope(
+    ctx: typer.Context,
+    session: str | None = typer.Option(None, "--session", help="Access managed jobs owned by this conversation."),
+):
+    ctx.obj = {**(ctx.obj or {}), "managed_owner": session}
 
 
 def _run(ctx, action, *arguments):
@@ -18,46 +28,26 @@ def _run(ctx, action, *arguments):
     if not isinstance(settings, dict) or settings.get("enabled") is not True:
         typer.echo("Enable [wairu.managed_execution] to use managed jobs.", err=True)
         raise typer.Exit(1)
-    image = settings.get("image")
-    if not isinstance(image, str) or not image:
-        typer.echo("Set an explicit image in [wairu.managed_execution].", err=True)
-        raise typer.Exit(1)
     try:
         from llmcore.agents.sandbox.managed import ManagedExecutionError, ManagedStartUnknown
-        from llmcore.agents.sandbox.managed_docker import DockerManagedExecution
     except ImportError as exc:
         typer.echo("Use an llmcore build with managed Docker execution.", err=True)
         raise typer.Exit(1) from exc
 
     async def operation():
-        backend = await asyncio.to_thread(
-            DockerManagedExecution.connect, image=image, scope=str(Path.cwd().resolve()),
-            root=settings.get("workspace_root", "/tmp"),
-            socket_path=settings.get("socket_path", "/var/run/docker.sock"),
-        )
-        try:
+        scope = ManagedJobScope(settings, str(Path.cwd().resolve()), ctx.obj["managed_owner"])
+        async with scope.backend() as backend:
             return await action(backend, *arguments)
-        finally:
-            await backend.close()
 
     try:
         result = asyncio.run(operation())
     except ManagedStartUnknown as exc:
         typer.echo(json.dumps({"state": "unknown_start", "operation_key": arguments[0], "detail": str(exc)}))
         raise typer.Exit(1) from exc
-    except (ManagedExecutionError, OSError) as exc:
+    except (ManagedExecutionError, ManagedJobError, OSError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
     typer.echo(json.dumps(result, ensure_ascii=False))
-
-
-async def _find(backend, key):
-    from llmcore.agents.sandbox.managed import ManagedExecutionError
-
-    status = await backend.lookup_operation(key)
-    if status is None:
-        raise ManagedExecutionError("No managed job found for this operation key in the configured workspace")
-    return status
 
 
 @managed_jobs_app.command("environment")
@@ -100,7 +90,7 @@ def start_job(
 def show_job(ctx: typer.Context, key: str):
     """Look up the original job in the configured workspace."""
     async def show(backend, operation_key):
-        return asdict(await _find(backend, operation_key))
+        return asdict(await find_managed_job(backend, operation_key))
 
     _run(ctx, show, key)
 
@@ -115,7 +105,7 @@ def read_job(
 ):
     """Read a bounded page from a managed job."""
     async def read(backend, operation_key):
-        status = await _find(backend, operation_key)
+        status = await find_managed_job(backend, operation_key)
         page = asdict(await backend.read_output(status.handle, stream, offset, limit))
         data = page.pop("data")
         if raw:
@@ -129,7 +119,7 @@ def read_job(
 def wait_job(ctx: typer.Context, key: str, seconds: float = typer.Option(10.0, "--wait", min=0, max=10)):
     """Wait briefly while leaving an unfinished job running."""
     async def wait(backend, operation_key):
-        status = await _find(backend, operation_key)
+        status = await find_managed_job(backend, operation_key)
         return asdict(await backend.wait_process(status.handle, seconds))
 
     _run(ctx, wait, key)
@@ -139,7 +129,7 @@ def wait_job(ctx: typer.Context, key: str, seconds: float = typer.Option(10.0, "
 def stop_job(ctx: typer.Context, key: str):
     """Request cancellation of the original job generation."""
     async def stop(backend, operation_key):
-        status = await _find(backend, operation_key)
+        status = await find_managed_job(backend, operation_key)
         return {"handle": asdict(status.handle), "cancellation": await backend.cancel_process(status.handle)}
 
     _run(ctx, stop, key)
@@ -149,7 +139,7 @@ def stop_job(ctx: typer.Context, key: str):
 def remove_job(ctx: typer.Context, key: str):
     """Remove an unstarted or stopped job and its retained container files."""
     async def remove(backend, operation_key):
-        status = await _find(backend, operation_key)
+        status = await find_managed_job(backend, operation_key)
         await backend.remove_process(status.handle)
         return {"handle": asdict(status.handle), "removed": True}
 

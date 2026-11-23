@@ -10,6 +10,7 @@ PUBLIC_TOOLS = frozenset({
     "read_file", "read_file_lines", "write_file", "patch_file", "patch_files", "edit_file", "list_dir", "glob", "grep",
     "run_command", "search_code", "index_code", "get_context", "task", "batch_task", "agent_swarm", "delegate_review",
     "start_terminal", "send_terminal", "signal_terminal",
+    "start_managed_job", "read_managed_job", "wait_managed_job", "stop_managed_job",
     "team_task_list", "team_task_update", "team_task_board", "team_task_create", "team_task_propose", "team_task_assign",
 })
 _ROLES = frozenset({"system", "developer", "user", "assistant", "tool", "other"})
