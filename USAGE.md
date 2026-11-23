@@ -1798,6 +1798,43 @@ The local supervisor runs under your account and has the same workspace
 access as a local command. If it disappears before recording an exit, you
 will see `unknown` and any output captured so far.
 
+#### Run managed Docker jobs
+
+With an available Linux Docker engine, install llmcore's
+`sandbox-docker` extra and configure a locally available Python 3.10+
+image without declared volumes. An image ID keeps the target stable when a
+tag changes.
+
+```toml
+[wairu.managed_execution]
+enabled = true
+image = "python:3.11-slim-bookworm"
+workspace_root = "/tmp"
+```
+
+```sh
+wairu jobs managed environment
+wairu jobs managed start build-check -- python3 -c 'print("ready")'
+wairu jobs managed show build-check
+wairu jobs managed read build-check --base64
+wairu jobs managed wait build-check
+wairu jobs managed remove build-check
+```
+
+Each operation runs in a separate container with its network disabled,
+closed stdin, and no mounted host checkout. `--cwd` is relative to the
+configured root inside the image. Use the same workspace, image, and
+operation key to reconnect after losing a reply. `show` reports the
+reservation and known state. Repeating an identical start adopts its
+existing generation when startup is confirmed. Wairu reports uncertainty
+for a reservation whose startup could not be confirmed.
+
+`read` pages exact bytes or decoded text using `next_offset`. Stdout and
+stderr have independent cursors and retain a bounded prefix. The completed
+receipt reports how many additional bytes were dropped. Use `stop` to request
+cancellation and `wait` to observe settlement. `remove` clears the container
+and its retained output and releases the operation key.
+
 #### Reconnect to an interactive job
 
 Use `--pty` to run an interactive command on a POSIX terminal owned by the

@@ -79,6 +79,13 @@ def _indexed_evidence() -> bool:
     )
 
 
+def _managed_docker() -> bool:
+    from docker import DockerClient
+    from llmcore.agents.sandbox.managed_docker import DockerManagedExecution
+
+    return callable(DockerClient) and callable(DockerManagedExecution.start_process)
+
+
 def _layered_config() -> bool:
     from confy.loader import Config
 
@@ -133,6 +140,7 @@ def preview_report() -> dict:
             ("avui_workflow", _terminal),
             ("exact_index_apis", _indexed_evidence),
             ("mcp_sdk", _mcp),
+            ("managed_docker", _managed_docker),
         )
     }
     available = all(row["status"] == "available" for row in capabilities.values())

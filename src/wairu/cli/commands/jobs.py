@@ -9,6 +9,7 @@ from pathlib import Path
 
 import typer
 
+from wairu.cli.commands.managed_jobs import managed_jobs_app
 from wairu.sessions.journal import default_journal
 from wairu.sessions.process_jobs import (
     MAX_JOB_WAIT_SECONDS,
@@ -20,6 +21,7 @@ from wairu.sessions.process_jobs import (
 )
 
 jobs_app = typer.Typer(help="Run and inspect persistent local commands.")
+jobs_app.add_typer(managed_jobs_app, name="managed")
 
 
 def _store(session=None):
