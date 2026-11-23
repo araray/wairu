@@ -27,10 +27,10 @@ auto-approved / risk ``"low"``.  Tools are namespaced ``<server>__<tool>``
 to avoid collisions between servers and with plugin tools.
 
 Connection model: **lazy connect on first use**.  Construction never spawns
-the server.  The first :meth:`MCPToolSource.get_tool_definitions` (or
-:meth:`MCPToolSource.execute`) call connects; a server that fails to start
-logs one warning and the source degrades to an empty tool set — never a
-crash.  All MCP I/O runs on a dedicated background thread with its own
+the server. The first :meth:`MCPToolSource.get_tool_definitions` (or
+:meth:`MCPToolSource.execute`) call connects. A lost connection withdraws
+its catalog and subsequent discovery reconnects after a capped delay.
+All MCP I/O runs on a dedicated background thread with its own
 event loop so the anyio-scoped stdio transport is opened, used, and closed
 on a single loop regardless of which asyncio task drives the dispatcher.
 
@@ -589,9 +589,8 @@ class MCPToolSource:
 
     The stdio transport and MCP client session live on a dedicated
     background thread with a private event loop, opened lazily on first use
-    and torn down by :meth:`close`.  A server that fails to start (or a
-    missing ``mcp`` SDK) degrades the source to an empty tool set after a
-    single warning — sessions keep working.
+    and torn down by :meth:`close`. A failed startup produces an empty tool
+    set for that source. The next eligible lookup can retry after backoff.
 
     Args:
         server: The server's parsed config.
@@ -868,6 +867,13 @@ class MCPToolSource:
         self._retry_at = time.monotonic() + RECONNECT_INITIAL_DELAY
         self._transport_lost = True
 
+    def _http_session_expired(self, exc: Exception) -> bool:
+        # The Streamable HTTP SDK maps a rejected session ID (HTTP 404)
+        # to this MCP error while its local receive stream stays open.
+        error = getattr(exc, "error", None)
+        return (self._server.transport == "http"
+                and getattr(error, "code", None) == 32600 and getattr(error, "message", None) == "Session terminated")
+
     async def _catalog_notification(self, notification):
         # The SDK receives replies and notifications on the same loop. Mark
         # the catalog dirty here and let the next listing or call refresh it.
@@ -898,7 +904,9 @@ class MCPToolSource:
                             self._list_retry_at = 0.0
                             return catalog
                     raise ValueError("Catalog changed during discovery")
-            except Exception:
+            except Exception as exc:
+                if self._http_session_expired(exc):
+                    self._mark_disconnected()
                 if initial:
                     raise
                 self._list_retry_at = time.monotonic() + CATALOG_RETRY_DELAY
@@ -982,7 +990,7 @@ class MCPToolSource:
         except Exception as exc:
             from anyio import BrokenResourceError, ClosedResourceError
 
-            if not self._transport_lost and not isinstance(
+            if not (self._transport_lost or self._http_session_expired(exc)) and not isinstance(
                 exc, (ConnectionError, EOFError, BrokenResourceError, ClosedResourceError),
             ):
                 raise

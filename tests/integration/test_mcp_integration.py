@@ -17,7 +17,9 @@ import json
 import os
 import signal
 import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 from typing import Any
 
 import pytest
@@ -70,6 +72,79 @@ class ScriptedLLMCore:
 
 
 class TestMCPEndToEnd:
+    async def test_expired_http_session_reconnects_for_fresh_calls(self):
+        sessions = []
+        expired = set()
+        effects = []
+        rejections = []
+
+        class Endpoint(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def respond(self, status, *, value=b"", session=None):
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(value)))
+                self.send_header("Content-Type", "application/json")
+                if session:
+                    self.send_header("MCP-Session-Id", session)
+                self.end_headers()
+                self.wfile.write(value)
+
+            def do_GET(self):
+                self.respond(405)
+
+            def do_DELETE(self):
+                self.respond(204)
+
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                method = request["method"]
+                session = self.headers.get("MCP-Session-Id")
+                if method == "initialize":
+                    session = str(len(sessions) + 1)
+                    sessions.append(session)
+                    result = {"protocolVersion": request["params"]["protocolVersion"],
+                              "capabilities": {"tools": {}}, "serverInfo": {"name": "fixture", "version": "1"}}
+                elif session in expired:
+                    rejections.append((session, method))
+                    self.respond(404)
+                    return
+                elif method == "notifications/initialized":
+                    self.respond(202)
+                    return
+                elif method == "tools/list":
+                    result = {"tools": [{"name": "record", "inputSchema": {"type": "object", "properties": {}}}]}
+                else:
+                    assert method == "tools/call"
+                    effects.append((session, request["params"]["name"]))
+                    result = {"content": [{"type": "text", "text": "recorded"}]}
+                value = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode()
+                self.respond(200, value=value, session=session)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
+            listener = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+            listener.start()
+            source = MCPToolSource(MCPServerConfig(
+                name="http", transport="http", url=f"http://127.0.0.1:{server.server_port}/mcp",
+            ))
+            try:
+                [old] = await asyncio.to_thread(source.get_tool_definitions)
+                expired.add(sessions[0])
+                with pytest.raises(RuntimeError, match="outcome is unknown"):
+                    await asyncio.wait_for(old.handler(), timeout=8)
+                assert source.state == "disconnected" and effects == []
+                await asyncio.sleep(source.health()["retry_in_seconds"] + 0.05)
+                [new] = await asyncio.to_thread(source.get_tool_definitions)
+                with pytest.raises(LookupError, match="reconnected"):
+                    await old.handler()
+                assert await new.handler() == {"text": "recorded"}
+                assert rejections == [("1", "tools/call")] and effects == [("2", "record")]
+            finally:
+                await source.close()
+                await asyncio.to_thread(server.shutdown)
+                await asyncio.to_thread(listener.join)
+
     @pytest.mark.skipif(os.name != "posix", reason="checks an idle stdio child exit")
     async def test_transport_loss_recovers_for_new_work_without_replaying_a_call(self, tmp_path):
         calls = tmp_path / "calls.jsonl"
