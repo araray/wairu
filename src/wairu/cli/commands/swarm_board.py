@@ -15,6 +15,7 @@ from wairu.sessions.swarm_tasks import (
     read_board,
     read_board_history,
     revoke_board,
+    task_evidence,
     update_task,
 )
 
@@ -90,6 +91,12 @@ def add(
 
 
 @app.command()
+def evidence(board: str, task_id: str, revision: int, parent: str = typer.Option(...)) -> None:
+    """Inspect the exact worktree verification for a submitted revision."""
+    _command(task_evidence, parent, board, task_id, revision)
+
+
+@app.command()
 def update(
     board: str,
     task_id: str,
@@ -98,9 +105,11 @@ def update(
     parent: str = typer.Option(...),
     reason: str | None = typer.Option(None),
     depends: list[str] = typer.Option(None, "--depends"),
+    evidence_sha256: str | None = typer.Option(None, "--evidence", help="Accept only this inspected verification digest."),
 ) -> None:
     """Review an exact submission or change a pending task's dependencies."""
-    _command(update_task, parent, board, task_id, revision, action, reason=reason, depends=depends or [])
+    _command(update_task, parent, board, task_id, revision, action, reason=reason, depends=depends or [],
+             evidence_sha256=evidence_sha256)
 
 
 @app.command()

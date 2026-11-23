@@ -80,7 +80,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "swarm.list", "swarm.tree", "swarm.read", "swarm.retry.status",
          "swarm.address", "swarm.steer.status", "swarm.broadcast.status", "swarm.wake.status", "swarm.wake.history", "swarm.peer_authority.preview",
          "swarm.view", "swarm.view.page", "swarm.board.view", "swarm.board.history", "swarm.board.timeline", "swarm.board.page",
-         "swarm.board.proposals", "swarm.board.proposal")
+         "swarm.board.proposals", "swarm.board.proposal", "swarm.board.evidence")
 _CONTROL = ("turn.submit", "turn.cancel", "turn.steer", "interaction.decide", "question.answer", "question.form.answer",
             "job.stop", "job.detach",
             "question.background.answer", "question.background.withdraw", "turn.provider_retry.authorize", "turn.archive",
@@ -448,7 +448,7 @@ class HostService:
                     batch, read_swarm_roster(self.journal, self.workspace, batch),
                 ))
             case ("swarm.board.view" | "swarm.board.history" | "swarm.board.timeline" | "swarm.board.decide" | "swarm.board.assign"
-                  | "swarm.board.proposals" | "swarm.board.proposal" | "swarm.board.decide_proposal"):
+                  | "swarm.board.proposals" | "swarm.board.proposal" | "swarm.board.decide_proposal" | "swarm.board.evidence"):
                 return self._swarm_board(method.rpartition(".")[2], params)
             case "swarm.board.page":
                 require_fields(params, ("snapshot_id", "offset"))
@@ -573,11 +573,13 @@ class HostService:
     def _swarm_board(self, action, params):
         from wairu.sessions.swarm_task_proposals import decide_proposal, list_proposals, read_proposal
         from wairu.sessions.swarm_task_views import task_history, task_worker_timeline
-        from wairu.sessions.swarm_tasks import assign_task, read_board, update_task
+        from wairu.sessions.swarm_tasks import assign_task, read_board, task_evidence, update_task
 
         extra, optional = {
             "view": ((), ("if_at",)), "history": (("task_id",), ("before", "through")),
-            "timeline": (("task_id", "sequence"), ()), "decide": (("task_id", "revision", "action", "reason"), ()),
+            "timeline": (("task_id", "sequence"), ()),
+            "evidence": (("task_id", "revision"), ()),
+            "decide": (("task_id", "revision", "action", "reason"), ("evidence_sha256",)),
             "assign": (("task_id", "revision", "worker_id"), ()),
             "proposals": ((), ()), "proposal": (("proposal_id",), ()),
             "decide_proposal": (("proposal_id", "digest", "action", "reason"), ()),
@@ -598,6 +600,8 @@ class HostService:
             result = task_history(*scope, key, **cursor)
         elif action == "timeline":
             result = task_worker_timeline(*scope, key, _number(params["sequence"], "sequence", 1))
+        elif action == "evidence":
+            result = task_evidence(*scope, key, _number(params["revision"], "revision", 1))
         elif action == "proposals":
             result = list_proposals(*scope)
         elif action == "proposal":
@@ -611,8 +615,9 @@ class HostService:
         else:
             if params["action"] not in ("accept", "return", "release"):
                 raise HostError("invalid_params", "Choose accept, return or release")
+            evidence = _digest(params["evidence_sha256"], "evidence_sha256") if "evidence_sha256" in params else None
             return update_task(*scope, key, _number(params["revision"], "revision", 1), params["action"],
-                               reason=params["reason"])
+                               reason=params["reason"], evidence_sha256=evidence)
         return self._open_view("swarm board", result)
 
     def _parent(self, anchor):

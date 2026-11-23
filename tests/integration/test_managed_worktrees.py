@@ -564,13 +564,17 @@ def approval_args(assignment, base, head, *verification):
 
 
 def test_verifier_runs_from_pinned_clean_snapshot_and_gates_publication(workspace, tmp_path, monkeypatch):
-    origin, _ = workspace
+    origin, journal = workspace
     (origin / "owner-note").write_text("keep")
     path = tmp_path / "candidate"
     assignment = command("create", path, "--target", "main", "--owns", "left.txt", "--require-verification")
     aid, base = assignment["assignment"], assignment["base"]
     assert assignment["version"] == 2 and assignment["require_verification"]
     assert command("list")[0]["assignment"] == aid
+    worktrees = Worktrees(journal, origin)
+    binding = worktrees.bind_worker(aid)
+    (path / "left.txt").write_text("verified candidate\n")
+    submission = worktrees.seal_task_submission(binding)
     head = write_commit(path, "left.txt", "verified candidate\n")
     missing = call(*approval_args(aid, base, head), "--check", "operator said yes")
     assert missing.exit_code != 0 and "passing verification" in missing.output
@@ -586,6 +590,9 @@ def test_verifier_runs_from_pinned_clean_snapshot_and_gates_publication(workspac
             "raise SystemExit(int(os.getenv('WAIRU_CHECK_FAIL', '0')))", "$KEEP;literal")
     passed = command(*verification_args(aid, base, head, *argv))
     assert passed["state"] == "passed" and passed["returncode"] == 0
+    with worktrees.task_verification(submission) as evidence:
+        assert evidence["state"] == "passed"
+        assert evidence["checks"] == [{"run": passed["run"], "state": "passed", "seq": passed["seq"]}]
     assert passed["argv"] == list(argv)
     assert passed["stdout"].startswith("verifier marker") and "truncated at" in passed["stdout"]
     assert command("verification", aid, passed["run"]) == passed
@@ -601,6 +608,8 @@ def test_verifier_runs_from_pinned_clean_snapshot_and_gates_publication(workspac
     assert failed.exit_code == 1
     failure = json.loads(failed.output)
     assert failure["returncode"] == 7
+    with worktrees.task_verification(submission) as evidence:
+        assert evidence["state"] == "failed" and evidence["checks"][0]["seq"] == failure["seq"]
     stale = call("prepare", aid, "--review", first["seq"])
     assert stale.exit_code != 0 and "Verification is stale" in stale.output
     assert not git(origin, "branch", "--list", "wairu/reviewed/*")

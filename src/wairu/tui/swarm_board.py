@@ -41,6 +41,7 @@ class _Review:
     key: str
     revision: int | str  # Task revision or exact proposal digest.
     actions: tuple[str, ...]
+    evidence_sha256: str | None = None
 
 
 def _text_view(identifier):
@@ -64,8 +65,12 @@ def _detail(task):
     if submission := task.get("submission"):
         lines.extend(("", "Submitted report", submission["report"],
                       f"Worker turn {submission['turn']} · step {submission['step']} · {submission['call_id']}"))
+        if worktree := submission.get("worktree"):
+            lines.append(f"Worktree · {worktree['assignment']}")
     if decision := task.get("decision"):
         lines.extend(("", f"Operator · {decision['action']}", decision["reason"]))
+        if verification := decision.get("verification"):
+            lines.extend(_verification_lines(verification))
     if proposal := task.get("proposal"):
         lines.extend(("", f"Proposed graph · {proposal['id']}", f"Coordinator turn · {proposal['turn']}"))
     if owner := task.get("coordinator"):
@@ -75,6 +80,19 @@ def _detail(task):
         if criterion := task.get("criterion"):
             lines.extend((criterion["description"], "Checks · " + ", ".join(criterion["checks"])))
     return "\n".join(lines)
+
+
+def _verification_lines(verification):
+    lines = ["", f"Worktree verification · {verification['state']}"]
+    if "head" in verification:
+        lines.extend((f"Base {verification['base']}", f"Head {verification['head']}"))
+    if reason := verification.get("reason"):
+        lines.append(reason)
+    for check in verification["checks"]:
+        label = check.get("name") or f"Check {check['run'][:8]}"
+        receipt = f" · receipt #{check['seq']}" if "seq" in check else ""
+        lines.append(f"{label} · {check['state']}{receipt}")
+    return lines
 
 
 def _proposal_detail(proposal):
@@ -252,7 +270,11 @@ class SwarmBoardView(Stack):
         self._show_pane(self.overview, self.graph)
 
     def _review(self, task):
-        if not self.online or self.access.read_only or self.snapshot["revoked"]:
+        writable = self.online and not (self.access.read_only or self.snapshot["revoked"])
+        if self.online and task["state"] == "submitted" and task["submission"].get("worktree"):
+            self._start(self._review_worktree(task, writable))
+            return
+        if not writable:
             self.feedback.set_text("The task board is read-only")
             return
         actions = _DECISIONS.get(task["state"], ())
@@ -267,6 +289,22 @@ class SwarmBoardView(Stack):
             return
         self._show_review(f"{title} {task['id']} · revision {task['revision']}", _detail(task),
                           _Review(task["id"], task["revision"], actions))
+
+    async def _review_worktree(self, task, writable):
+        detail = _detail(task)
+        digest = None
+        actions = ("return",)
+        try:
+            evidence = await self.access.evidence(task["id"], task["revision"])
+            verification = evidence["verification"]
+            detail += "\n".join(["", *_verification_lines(verification)])
+            if not verification["required"] or verification["state"] == "passed":
+                actions = ("accept", "return")
+                digest = evidence["sha256"]
+        except _ERRORS as exc:
+            detail += f"\n\nWorktree verification unavailable · {exc}"
+        self._show_review(f"Review {task['id']} · revision {task['revision']}", detail,
+                          _Review(task["id"], task["revision"], actions, digest) if writable else None)
 
     def _show_review(self, title, detail, offer):
         self.offer = offer
@@ -307,12 +345,14 @@ class SwarmBoardView(Stack):
         try:
             if action in {"offer", "withdraw"}:
                 decision = await self.access.assign(offer.key, offer.revision, argument or None)
+            elif is_proposal:
+                decision = await self.access.decide_proposal(offer.key, offer.revision, action, argument)
             else:
-                operation = self.access.decide_proposal if is_proposal else self.access.decide
-                decision = await operation(offer.key, offer.revision, action, argument)
+                evidence = offer.evidence_sha256 if action == "accept" else None
+                decision = await self.access.decide(offer.key, offer.revision, action, argument, evidence_sha256=evidence)
         except _ERRORS as exc:
             if isinstance(exc, JournalConflict) or (isinstance(exc, HostError) and exc.error["code"] == "conflict"):
-                feedback = str(exc) if is_proposal else "Task changed · review the current revision"
+                feedback = str(exc) if is_proposal or offer.evidence_sha256 else "Task changed · review the current revision"
             elif isinstance(exc, OSError):
                 feedback = "Decision reply unconfirmed · inspect board history"
             else:

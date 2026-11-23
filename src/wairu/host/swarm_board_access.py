@@ -6,7 +6,7 @@ from wairu.host.client import attach_host
 from wairu.host.protocol import HostError
 from wairu.sessions.swarm_task_proposals import decide_proposal, list_proposals, read_proposal
 from wairu.sessions.swarm_task_views import task_history, task_worker_timeline
-from wairu.sessions.swarm_tasks import assign_task, read_board, update_task
+from wairu.sessions.swarm_tasks import assign_task, read_board, task_evidence, update_task
 
 
 class LocalBoardAccess:
@@ -26,8 +26,12 @@ class LocalBoardAccess:
     async def timeline(self, task, sequence):
         return await asyncio.to_thread(task_worker_timeline, *self.scope, task, sequence)
 
-    async def decide(self, task, revision, action, reason):
-        return await asyncio.to_thread(update_task, *self.scope, task, revision, action, reason=reason)
+    async def evidence(self, task, revision):
+        return await asyncio.to_thread(task_evidence, *self.scope, task, revision)
+
+    async def decide(self, task, revision, action, reason, *, evidence_sha256=None):
+        return await asyncio.to_thread(update_task, *self.scope, task, revision, action, reason=reason,
+                                       evidence_sha256=evidence_sha256)
 
     async def assign(self, task, revision, worker_id):
         return await asyncio.to_thread(assign_task, *self.scope, task, revision, worker_id)
@@ -50,11 +54,11 @@ class SocketBoardAccess:
         self.can_review_proposals = False
         self.can_assign = False
 
-    def _connect(self):
-        return attach_host(self.path, workspace=self.workspace, request_timeout=3)
+    def _connect(self, request_timeout=3):
+        return attach_host(self.path, workspace=self.workspace, request_timeout=request_timeout)
 
-    async def _read(self, name, **params):
-        async with self._connect() as client:
+    async def _read(self, name, *, request_timeout=3, **params):
+        async with self._connect(request_timeout) as client:
             method = f"swarm.board.{name}"
             if method not in client.hello["capabilities"]:
                 raise HostError("unsupported", "This companion host does not offer task board inspection")
@@ -75,10 +79,14 @@ class SocketBoardAccess:
     async def timeline(self, task, sequence):
         return await self._read("timeline", task_id=task, sequence=sequence)
 
-    async def decide(self, task, revision, action, reason):
-        async with self._connect() as client:
+    async def evidence(self, task, revision):
+        return await self._read("evidence", request_timeout=30, task_id=task, revision=revision)
+
+    async def decide(self, task, revision, action, reason, *, evidence_sha256=None):
+        evidence = {"evidence_sha256": evidence_sha256} if evidence_sha256 is not None else {}
+        async with self._connect(30 if action == "accept" else 3) as client:
             return await client.call("swarm.board.decide", **self.scope, task_id=task, revision=revision,
-                                     action=action, reason=reason)
+                                     action=action, reason=reason, **evidence)
 
     async def proposals(self):
         return await self._read("proposals")

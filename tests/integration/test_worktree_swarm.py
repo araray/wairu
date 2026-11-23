@@ -2,9 +2,14 @@
 
 import json
 import signal
+import socket
+import sqlite3
 import sys
 import threading
+import time
+from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -64,6 +69,7 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
     from replacement_interactive import Peer
 
     from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.swarm_tasks import _update_task
 
     first, stale, follow = (
         "Delegate the first assigned edit.",
@@ -124,7 +130,10 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
                 return call, "agent_swarm", args
             if not any("Work on part writer." in user for user in users):
                 return "Observed the surrounding files. GOAL_COMPLETE"
-            assert names == {"read_file_lines", "patch_file", "edit_file"}
+            expected = {"read_file_lines", "patch_file", "edit_file"}
+            if guarded:
+                expected |= {"team_task_list", "team_task_update"}
+            assert names == expected
             if any(instructions in user for user in users):
                 self.writer_requests.append("continuation")
                 prior = fixture.native_feedback(messages, "original-edit")
@@ -136,7 +145,16 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
                     "path": "answer.txt", "old_string": "value = 2", "new_string": "value = 3",
                 }
             self.writer_requests.append("original")
+            if guarded and not fixture.native_feedback(messages, "claim-build"):
+                return "claim-build", "team_task_update", {"id": "build", "expected_revision": 1, "action": "claim"}
             if fixture.native_feedback(messages, "original-edit"):
+                if guarded:
+                    submission = fixture.native_feedback(messages, "submit-build")
+                    if not submission:
+                        return "submit-build", "team_task_update", {"id": "build", "expected_revision": 2, "action": "submit",
+                                                                   "report": "Updated the assigned answer."}
+                    captured = json.loads(submission[-1][1])["task"]["submission"]["worktree"]
+                    assert captured["assignment"] == self.assignment and captured["required"] is True
                 return "Made the original edit. GOAL_COMPLETE"
             return "original-edit", "patch_file", {
                 "path": "answer.txt", "old_string": "value = 1", "new_string": "value = 2",
@@ -151,17 +169,28 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
         launch = [*config, "run", "--engine", "lite", "--tui-backend", "avui",
                   "--provider", "deepseek", "--model", fixture.MODEL]
 
-        def cli(*args):
+        def cli(*args, ok=True):
             code, expired, output, error = fixture.invoke(host, [*config, *args], env, origin, timeout)
-            assert not expired and code == 0, (output + error).decode(errors="replace")
-            return json.loads(output)
+            message = (output + error).decode(errors="replace")
+            assert not expired and (code == 0) == ok, message
+            return json.loads(output) if ok else message
 
-        assignment = cli("worktree", "create", str(checkout), "--target", "main", "--owns", "answer.txt")
+        profile_options = []
+        if guarded:
+            profile = tmp_path / "checks.toml"
+            argv = [sys.executable, "-c", "from pathlib import Path; assert Path('answer.txt').read_text() == 'value = 2\\n'"]
+            profile.write_text(f'version = 1\n[[checks]]\nname = "exact-answer"\nargv = {json.dumps(argv)}\ntimeout_seconds = 10\n')
+            profile_options = ["--verifier-profile", str(profile)]
+        assignment = cli("worktree", "create", str(checkout), "--target", "main", "--owns", "answer.txt", *profile_options)
         script.assignment = assignment["assignment"]
         grant = f"/swarm on --worktree {script.assignment}"
         if guarded:
             budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "200")["budget_id"]
-            grant += f" --budget {budget} --guarded-stream --route deepseek/{fixture.MODEL}"
+            board = cli("swarm", "board", "create", "--parent", "owner")["id"]
+            cli("swarm", "board", "add", board, "build", "Build answer", "--description", first, "--parent", "owner")
+            cli("swarm", "board", "add", board, "follow-up", "Review answer", "--description", "Inspect result.",
+                "--depends", "build", "--parent", "owner")
+            grant += f" --budget {budget} --guarded-stream --route deepseek/{fixture.MODEL} --board {board}"
 
         def admit(peer, prompt, number=1):
             peer.send(prompt.encode() + b"\r")
@@ -184,6 +213,67 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
         script.worker = writer["agent_id"]
         seal = writer["result"]["worktree_checkpoint"]
         assert seal["head"] == assignment["base"]
+        if guarded:
+            board_cli = ("swarm", "board")
+            scope = ("--parent", "owner")
+            inspect = (*board_cli, "evidence", board, "build", "3", *scope)
+            accept = (*board_cli, "update", board, "build", "3", "accept", "--reason", "Checked answer.", *scope)
+            sealed, dependent = cli(*board_cli, "show", board, *scope)["tasks"]
+            assert sealed["submission"]["worktree"]["checkpoint"] == seal and not dependent["ready"]
+            assert cli(*inspect)["verification"]["state"] == "unavailable"
+            fixture.git(checkout, "add", "answer.txt")
+            fixture.git(checkout, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "-qm", "worker's first edit")
+            head = fixture.git(checkout, "rev-parse", "HEAD").strip()
+            verify = ("worktree", "verify-profile", script.assignment, "--base", assignment["base"], "--head", head)
+            assert cli(*inspect)["verification"]["state"] == "pending"
+            assert "requires passing worktree verification" in cli(*accept, ok=False)
+            board_journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+            with pytest.raises(sqlite3.IntegrityError, match="requires passing worktree verification"):
+                _update_task(board_journal, str(origin), "owner", board, "build", 3, "accept", reason="Older owner")
+            first_verification = cli(*verify)
+            preview = cli(*inspect)
+            assert preview["verification"]["checks"] == first_verification["checks"]
+            fixture.git(checkout, "update-index", "--assume-unchanged", "answer.txt")
+            (checkout / "answer.txt").write_text("value = different\n")
+            assert not fixture.git(checkout, "status", "--porcelain").strip()
+            changed = cli(*inspect)["verification"]
+            assert changed["state"] == "unavailable" and "differs from the submitted files" in changed["reason"]
+            (checkout / "answer.txt").write_text("value = 2\n")
+            fixture.git(checkout, "update-index", "--no-assume-unchanged", "answer.txt")
+            newest = cli(*verify, "--round-id", "c" * 32)
+            assert "verification changed" in cli(*accept, "--evidence", preview["sha256"], ok=False)
+            with ExitStack() as attach:
+                transport = []
+                if hasattr(socket, "SO_PEERCRED"):
+                    from tests.integration.test_companion_socket import local_host
+
+                    directory = attach.enter_context(TemporaryDirectory(prefix="wairu-proof-"))
+                    endpoint = Path(directory) / "board.sock"
+                    listener = attach.enter_context(local_host(origin, Path(env["HOME"]), endpoint,
+                                                               command=[str(host), *config, "host"]))
+                    deadline = time.monotonic() + 15
+                    while not endpoint.is_socket():
+                        assert listener.poll() is None and time.monotonic() < deadline
+                        time.sleep(0.025)
+                    transport = ["--socket", str(endpoint)]
+                peer = attach.enter_context(Peer([str(host), *config, *board_cli, "attach", board, *scope, *transport],
+                                                 env, origin, timeout, tmp_path / "verify-board.log"))
+                peer.terminal(b"r3 submitted")
+                peer.send(b"a")
+                peer.terminal(b"Worktree verification")
+                peer.terminal(b"exact-answer")
+                peer.send(b"/accept Verified the submitted checkout.\r")
+                peer.terminal(b"Decision recorded")
+            accepted, dependent = cli(*board_cli, "show", board, *scope)["tasks"]
+            verification = accepted["decision"]["verification"]
+            assert accepted["revision"] == 4 and dependent["ready"]
+            assert verification["checks"] == newest["checks"] and verification["head"] == head
+            assert verification["round"] == newest["round"] and verification["base"] == assignment["base"]
+            assert not fixture.git(origin, "branch", "--list", "wairu/reviewed/*").strip()
+
+        original_requests = ["original"] * (4 if guarded else 2)
+        assignment_at = cli("worktree", "show", script.assignment)["through_seq"] if guarded else assignment["through_seq"]
 
         with Peer([str(host), *launch, "--record-turns", "--session", "owner"],
                   {**env, "CUT_WRITER_CONTINUATION": "1"}, origin, timeout, tmp_path / "transfer.log") as peer:
@@ -193,12 +283,8 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
             (checkout / "answer.txt").write_text("value = outside\n")
             admit(peer, stale)
             peer.terminal(done[stale].encode())
-            assert len(cli("swarm", "list")) == 1 and script.writer_requests == ["original", "original"]
+            assert len(cli("swarm", "list")) == 1 and script.writer_requests == original_requests
             (checkout / "answer.txt").write_text("value = 2\n")
-            if guarded:
-                fixture.git(checkout, "add", "answer.txt")
-                fixture.git(checkout, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
-                            "commit", "-qm", "worker's first edit")
             expected_head = fixture.git(checkout, "rev-parse", "HEAD").strip()
             admit(peer, follow, number=2)
             assert peer.process.wait(timeout=timeout) == -signal.SIGKILL
@@ -217,7 +303,7 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
             ).fetchone()
         assert tuple(owner) == (destination_id, 1)
         code, expired, output, error = fixture.invoke(
-            host, [*config, "worktree", "retire", script.assignment, "--at", str(assignment["through_seq"]),
+            host, [*config, "worktree", "retire", script.assignment, "--at", str(assignment_at),
                    "--head", expected_head], env, origin, timeout,
         )
         assert code != 0 and not expired and b"swarm batch is still open" in output + error
@@ -244,14 +330,14 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
         assert (checkout / "answer.txt").read_text() == "value = 3\n"
         assert (checkout / "outside.txt").read_text() == "outside assignment\n"
         assert (fixture.snapshot(origin), fixture.git_state(origin)) == before
-        assert script.writer_requests == ["original"] * 2 + ["continuation"] * 2
+        assert script.writer_requests == original_requests + ["continuation"] * 2
         assert not script.failures
         if guarded:
             fixture.git(checkout, "add", "answer.txt")
             fixture.git(checkout, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
                         "commit", "-qm", "worker's continued edit")
             retained = fixture.git(checkout, "rev-parse", "HEAD").strip()
-            retired = cli("worktree", "retire", script.assignment, "--at", str(assignment["through_seq"]),
+            retired = cli("worktree", "retire", script.assignment, "--at", str(assignment_at),
                           "--head", retained)
             assert not checkout.exists() and retired["state"] == "retired"
             assert fixture.git(origin, "show", f"{retired['retirement']['ref']}:answer.txt").strip() == "value = 3"

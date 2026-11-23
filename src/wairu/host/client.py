@@ -455,7 +455,7 @@ class HostClient:
         return await self._read_view("swarm.view", "swarm.view.page", batch_id=batch_id)
 
     async def swarm_board_view(self, view: str, **scope) -> dict[str, Any]:
-        if view not in {"view", "history", "timeline", "proposals", "proposal"}:
+        if view not in {"view", "history", "timeline", "evidence", "proposals", "proposal"}:
             raise ValueError("Unknown task board view")
         return await self._read_view(f"swarm.board.{view}", "swarm.board.page", **scope)
 

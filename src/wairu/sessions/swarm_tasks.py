@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from contextlib import contextmanager
+from pathlib import Path
 from uuid import uuid4
 
 from wairu.plugins.base import ToolDefinition
-from wairu.sessions.journal import JournalConflict
+from wairu.sessions.journal import JournalConflict, contract_digest
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_continuations import continuation_records, member_ref, stable_worker_head
 from wairu.sessions.turn_cancellation import require_no_cancel
@@ -226,9 +228,54 @@ def assign_task(journal, workspace, parent, board, key, expected, worker_id):
         return projection
 
 
-def update_task(journal, workspace, parent, board, key, expected, action, *, depends=None, reason=None):
+def _submitted_task(journal, workspace, parent, board, key, expected):
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        _board_in(db, workspace, parent, board)
+        task = _at_revision(_tasks_in(db, board), key, expected)
+        if task["state"] != "submitted":
+            raise ValueError("Choose a submitted task for review")
+        return task
+
+
+@contextmanager
+def _submission_verification(journal, workspace, task):
+    if not (worktree := task["submission"].get("worktree")):
+        yield None
+        return
+    from wairu.sessions.worktrees import Worktrees
+
+    with Worktrees(journal, Path(workspace)).task_verification(worktree) as verification:
+        yield verification
+
+
+def task_evidence(journal, workspace, parent, board, key, expected):
+    task = _submitted_task(journal, workspace, parent, board, key, expected)
+    with _submission_verification(journal, workspace, task) as verification:
+        return {"task_id": key, "revision": expected, "verification": verification,
+                "sha256": contract_digest(verification) if verification is not None else None}
+
+
+def update_task(journal, workspace, parent, board, key, expected, action, *, depends=None, reason=None,
+                evidence_sha256=None):
     if action not in ("dependencies", "accept", "return", "release", "cancel"):
         raise ValueError("Choose a task board action")
+    if action == "accept":
+        task = _submitted_task(journal, workspace, parent, board, key, expected)
+        with _submission_verification(journal, workspace, task) as verification:
+            if evidence_sha256 is not None and evidence_sha256 != contract_digest(verification):
+                raise JournalConflict("Worktree verification changed. Reopen the task review.")
+            if verification is not None and verification["required"] and verification["state"] != "passed":
+                detail = verification.get("reason") or f"Verification is {verification['state']}"
+                raise ValueError(f"Task acceptance requires passing worktree verification. {detail}")
+            passed = verification if verification is not None and verification["state"] == "passed" else None
+            return _update_task(journal, workspace, parent, board, key, expected, action, reason=reason, verification=passed)
+    if evidence_sha256 is not None:
+        raise ValueError("An evidence digest applies to task acceptance")
+    return _update_task(journal, workspace, parent, board, key, expected, action, depends=depends, reason=reason)
+
+
+def _update_task(journal, workspace, parent, board, key, expected, action, *, depends=None, reason=None, verification=None):
     with journal.transaction(write=True) as db:
         head = _board_in(db, workspace, parent, board, active=True)
         tasks = _tasks_in(db, board)
@@ -239,6 +286,8 @@ def update_task(journal, workspace, parent, board, key, expected, action, *, dep
             task["depends"] = depends
         elif (action, state) in {("accept", "submitted"), ("return", "submitted"), ("release", "claimed")}:
             task["decision"] = {"action": action, "reason": _text(reason, "a decision reason", 1024)}
+            if verification is not None:
+                task["decision"]["verification"] = verification
             task["state"] = "completed" if action == "accept" else "pending"
             if task["state"] == "pending":
                 task.pop("owner")
@@ -369,13 +418,22 @@ async def record_board_call(turn, step, call, definition):
             return _worker_list(head, tasks, arguments, position["worker_id"]), None
 
     payload, change = await asyncio.to_thread(prepare)
+    worktree = None
+    if write and arguments["action"] == "submit" and worker.checkout:
+        worktree = await asyncio.to_thread(worker.checkout.worktrees.seal_task_submission, worker.checkout.binding)
+        change["submission"]["worktree"] = worktree
 
     def admit(db):
         head, position = _worker_in(db, worker, active=write)
         turn.check_spend(BudgetLedger(journal, worker.workspace), proposal["spend"], db=db)
         if write:
             tasks = _tasks_in(db, head["id"])
-            if change != _worker_change(tasks, arguments, position, invocation):
+            current = _worker_change(tasks, arguments, position, invocation)
+            if worktree:
+                current["submission"]["worktree"] = worktree
+                if worktree["required"]:
+                    _protect_worktree_approval(db)
+            if change != current:
                 raise JournalConflict("Task authority changed before publication")
             _append_task(journal, db, worker.workspace, worker.parent, head, change,
                          f"worker/{turn.id}/{step}/{call['id']}")
@@ -383,6 +441,16 @@ async def record_board_call(turn, step, call, definition):
     result = {"tool_name": call["name"], "call_id": call["id"], "success": True, "result": payload}
     await turn.add_call("tool.result", step, call["id"], result=result, executed=True, pending=None, before_insert=admit)
     return result
+
+
+def _protect_worktree_approval(db):
+    # Existing owner processes can still review text reports, but cannot accept
+    # a sealed verified submission without recording its passing evidence.
+    db.execute("""CREATE TRIGGER IF NOT EXISTS require_swarm_task_verification BEFORE INSERT ON events
+        WHEN NEW.kind='task.changed' AND json_extract(NEW.body,'$.state')='completed'
+          AND json_extract(NEW.body,'$.submission.worktree.required')=1
+          AND json_extract(NEW.body,'$.decision.verification.state') IS NOT 'passed'
+        BEGIN SELECT RAISE(ABORT,'Task acceptance requires passing worktree verification'); END""")
 
 
 def format_board(view):
@@ -398,5 +466,9 @@ def format_board(view):
             line += f" · waits for {', '.join(task['blocked_by'])}"
         if owner := task.get("owner"):
             line += f" · {owner['worker_id']} g{owner['generation']}"
+        if task.get("decision", {}).get("verification"):
+            line += " · verified"
+        elif task["state"] == "submitted" and task["submission"].get("worktree", {}).get("required"):
+            line += " · verification required"
         lines.append(line)
     return "\n".join(lines)

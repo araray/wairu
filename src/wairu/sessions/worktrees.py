@@ -163,7 +163,7 @@ def _checkout_content(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _check_retirable_content(path: Path, head: str) -> None:
+def _check_committed_content(path: Path, head: str) -> None:
     # A clean Git status can hide ignored files, index flags and checkout filters.
     pointer = (path / ".git").lstat()
     if not stat.S_ISREG(pointer.st_mode) or pointer.st_nlink != 1:
@@ -171,7 +171,7 @@ def _check_retirable_content(path: Path, head: str) -> None:
     for operation in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START",
                       "rebase-apply", "rebase-merge", "sequencer", "index.lock"):
         if _git_path(path, "--git-path", operation).exists():
-            raise ValueError("Finish the outstanding Git operation before retiring this checkout")
+            raise ValueError("Finish the outstanding Git operation before inspecting the committed checkout")
     if _git(path, "diff", "--cached", *_PATH_DIFF, head, "--").stdout:
         raise ValueError("The checkout contains staged changes")
     entries = {}
@@ -180,7 +180,7 @@ def _check_retirable_content(path: Path, head: str) -> None:
             entry, name = row.split(b"\t", 1)
             mode, _, oid = entry.decode("ascii").split()
             if mode == "160000":
-                raise ValueError("A checkout containing submodules cannot be retired")
+                raise ValueError("Cannot verify physical contents of a checkout containing submodules")
             entries[os.fsdecode(name)] = mode, oid
     root = path.lstat()
     for file, info in _physical_entries(path, skip_nested_git=False):
@@ -238,6 +238,26 @@ def _check_verifiers(events, base, head, sequences, *, required, approving=True)
         requirement = "passing" if approving else "finished"
         raise ValueError(f"Verification is stale or lacks a {requirement} receipt for the exact base and head")
     return [eligible[seq] for seq in sorted(sequences)]
+
+
+def _profile_verification(events, profile, base, head):
+    latest = next((entry for entry in reversed(profile_rounds(events))
+                   if (entry["base"], entry["head"]) == (base, head)), None)
+    if latest is None:
+        return {"base": base, "head": head, "state": "pending",
+                "checks": [{"name": check["name"], "state": "pending"} for check in profile["checks"]]}
+    summary = round_summary(profile, latest, verifier_runs(events))
+    passing = [check["seq"] for check in summary["checks"] if check["state"] == "passed"]
+    if passing:
+        runs = check_profile_receipts(
+            events, profile, base, head, passing, approving=True, required=summary["state"] == "passed",
+        )
+        expected = {check["name"]: check for check in profile["checks"]}
+        if any(run["argv"] != expected[run["check"]]["argv"]
+               or run["timeout_seconds"] != expected[run["check"]]["timeout_seconds"]
+               or run["returncode"] != 0 or run["timed_out"] is not False for run in runs):
+            raise ValueError("The verifier receipts differ from the pinned checks")
+    return summary
 
 
 class Worktrees:
@@ -505,7 +525,7 @@ class Worktrees:
         identity = [info.st_dev, info.st_ino]
         if location is not None and identity != location:
             raise ValueError("The worktree directory was replaced after retirement was requested")
-        _check_retirable_content(path, head)
+        _check_committed_content(path, head)
         return identity
 
     def _retirement_leases(self, stack, assignment, events, owner):
@@ -671,6 +691,58 @@ class Worktrees:
             raise ValueError("Unknown verifier run for this assignment")
         return runs[run]
 
+    def seal_task_submission(self, binding):
+        assignment = binding["assignment"]
+        manifest = self._events(assignment)[0]["body"]
+        return {
+            "assignment": assignment, "checkpoint": self.worker_checkpoint(binding),
+            "required": bool(manifest.get("require_verification")),
+        }
+
+    @contextmanager
+    def task_verification(self, submission):
+        """Inspect check receipts for the exact contents sealed when the worker submitted."""
+        assignment = submission["assignment"]
+        with self.coordinator.claim(wait_seconds=10):
+            events = self._events(assignment)
+            manifest = events[0]["body"]
+            info = {"assignment": assignment, "required": bool(manifest.get("require_verification"))}
+            if submission["required"] != info["required"]:
+                raise ValueError("The submitted worktree verification policy changed")
+            try:
+                checkpoint = submission["checkpoint"]
+                base = self._ref(manifest["target"])
+                _, head, _ = self._live_tree(manifest, status=False)
+                if not base or not head:
+                    raise ValueError("The assignment or its target has no current commit")
+                self._check_revisions(manifest, base, head)
+                self._check_ancestry(manifest, base, head)
+                self._changed_paths(manifest, base, head)
+                current = self.worker_checkpoint({**manifest, "common": self.workspace, "checkpoint": checkpoint},
+                                                 advance=True)
+                if current["head"] != head or current["content_sha256"] != checkpoint["content_sha256"]:
+                    raise ValueError("The current checkout differs from the submitted files")
+                _check_committed_content(Path(manifest["path"]), head)
+                self._transaction(f"verify {manifest['branch']} {head}", f"verify {manifest['target']} {base}")
+            except (ValueError, OSError) as exc:
+                yield {**info, "state": "unavailable", "reason": str(exc), "checks": []}
+                return
+            if profile := manifest.get("verification_profile"):
+                summary = _profile_verification(events, profile, base, head)
+            else:
+                latest = {tuple(run["argv"]): run for run in verifier_runs(events).values()
+                          if (run["base"], run["head"]) == (base, head)}
+                checks = [{key: run[key] for key in ("run", "state", "seq") if key in run}
+                          for run in latest.values()]
+                passing = [check["seq"] for check in checks if check["state"] == "passed"]
+                if passing:
+                    _check_verifiers(events, base, head, passing, required=True)
+                state = "passed" if passing else "pending" if not checks else "unconfirmed" if any(
+                    check["state"] == "unconfirmed" for check in checks
+                ) else "failed"
+                summary = {"base": base, "head": head, "state": state, "checks": checks}
+            yield {**info, **summary}
+
     @contextmanager
     def current_verification(self, assignment: str, base: str, head: str, profile_sha256: str):
         """Hold the workspace coordinator while a caller adopts the latest exact verifier round."""
@@ -685,27 +757,7 @@ class Worktrees:
             self._check_revisions(manifest, base, head)
             self._check_ancestry(manifest, base, head)
             self._changed_paths(manifest, base, head)
-            latest = next((entry for entry in reversed(profile_rounds(events))
-                           if (entry["base"], entry["head"]) == (base, head)), None)
-            if latest is None:
-                yield {"base": base, "head": head, "state": "pending",
-                       "checks": [{"name": check["name"], "state": "pending"} for check in profile["checks"]]}
-                return
-            summary = round_summary(profile, latest, verifier_runs(events))
-            passing = [check["seq"] for check in summary["checks"] if check["state"] == "passed"]
-            if passing:
-                runs = check_profile_receipts(
-                    events, profile, base, head, passing, approving=True, required=summary["state"] == "passed",
-                )
-                expected = {check["name"]: check for check in profile["checks"]}
-                if any(
-                    run["argv"] != expected[run["check"]]["argv"]
-                    or run["timeout_seconds"] != expected[run["check"]]["timeout_seconds"]
-                    or run["returncode"] != 0 or run["timed_out"] is not False
-                    for run in runs
-                ):
-                    raise ValueError("The verifier receipts differ from the pinned checks")
-            yield summary
+            yield _profile_verification(events, profile, base, head)
 
     def verify(
         self, assignment: str, base: str, head: str, argv: list[str], timeout: int, run: str | None = None,

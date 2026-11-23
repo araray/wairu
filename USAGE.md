@@ -884,6 +884,20 @@ wairu swarm board update "$board" inspect "$revision" accept \
 wairu swarm board history "$board" --parent "$session"
 ```
 
+When a writable worker submits a report, Wairu records its checkout contents.
+Commit those same changes in the assigned worktree and run its verification.
+Press **a** on the report to see the exact commit, check states and receipt
+numbers. If the worktree requires verification, passing checks unlock
+`/accept`. A newer check round requires reopening the review.
+
+```sh
+wairu worktree verify-profile "$assignment" --base "$base" --head "$head"
+wairu swarm board evidence "$board" inspect "$revision" --parent "$session"
+```
+
+`board update … accept` records the passing receipts with the decision. Add
+`--evidence DIGEST` to require the snapshot returned by `board evidence`.
+
 The board tracks assignments and review decisions. Files and commands still
 use the authority from each worker's separate approval or worktree grant.
 
