@@ -32,17 +32,20 @@ Security
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
-from collections.abc import Iterable
+from collections import Counter
 from pathlib import Path
 from threading import Event
 from typing import Any, ClassVar
 
 from wairu.plugins.base import WairuPlugin, tool
+from wairu.plugins.lexical_search import SearchSkip, discover_files, display_lines, snapshot_text
 from wairu.plugins.line_reader import read_line_page
 from wairu.plugins.text_edits import (
     apply_text_edits,
+    byte_revision,
     decode_editable,
     replace_unique_text,
     write_revision,
@@ -56,6 +59,8 @@ _DEFAULT_MAX_READ: int = 1_000_000  # characters per read_file_lines call
 _DEFAULT_MAX_GREP: int = 200  # max matching lines returned by grep
 _DEFAULT_MAX_GREP_FILE_BYTES: int = 5_000_000  # skip files larger than this in grep
 _DEFAULT_MAX_GLOB: int = 1_000  # max paths returned by glob
+_SEARCH_REPLY_BYTES = 64 * 1024
+_GREP_PREVIEW_CHARS = 500
 
 REVISION_LINE_READER_DESCRIPTION = (
     "Read a text file with optional line offset and limit. Returns lines "
@@ -85,8 +90,8 @@ class FilesPlugin(WairuPlugin):
         """Read configuration."""
         self.allowed_dirs: list[str] = self.config.get("allowed_dirs", [])
         self.max_read_size: int = int(self.config.get("max_read_size", _DEFAULT_MAX_READ))
-        self.max_grep_results: int = int(self.config.get("max_grep_results", _DEFAULT_MAX_GREP))
-        self.max_glob_results: int = int(self.config.get("max_glob_results", _DEFAULT_MAX_GLOB))
+        self.max_grep_results: int = max(1, int(self.config.get("max_grep_results", _DEFAULT_MAX_GREP)))
+        self.max_glob_results: int = max(1, int(self.config.get("max_glob_results", _DEFAULT_MAX_GLOB)))
         self._initialized = True
 
     # ------------------------------------------------------------------
@@ -209,39 +214,38 @@ class FilesPlugin(WairuPlugin):
 
         if not resolved.exists():
             return {"error": f"Path not found: {path}"}
+        if not resolved.is_dir():
+            return {"error": f"Not a directory: {path}"}
 
         matches: list[str] = []
-        seen: set[str] = set()
-        if Path(pattern).is_absolute() or ".." in Path(pattern).parts:
+        parsed = Path(pattern)
+        if not parsed.parts or parsed.anchor or ".." in parsed.parts:
             return {"error": "Glob pattern must be relative and stay under the search directory"}
-        for found in resolved.glob(pattern):
-            if stop.is_set():
-                raise asyncio.CancelledError
-            if self.allowed_dirs:
-                try:
-                    self._resolve(str(found))
-                except (OSError, RuntimeError):
-                    continue
+        skipped = Counter()
+        remaining = _SEARCH_REPLY_BYTES
+        truncated = False
+        for found in discover_files(resolved, parsed, recursive=len(parsed.parts) == 1, stop=stop, skipped=skipped):
             try:
-                rel = str(found.relative_to(resolved)) if found != resolved else found.name
-            except ValueError:
-                rel = str(found)
-            if rel in seen:
+                if not self._search_path_current(found):
+                    skipped["unavailable_file"] += 1
+                    continue
+                path_bytes = len(json.dumps(str(found), ensure_ascii=False).encode("utf-8")) + 1
+            except UnicodeEncodeError:
+                skipped["invalid_path_encoding"] += 1
                 continue
-            seen.add(rel)
-            matches.append(str(found))
-            if len(matches) >= self.max_glob_results:
+            if len(matches) == self.max_glob_results or path_bytes > remaining:
                 truncated = True
                 break
-        else:
-            truncated = False
+            remaining -= path_bytes
+            matches.append(str(found))
 
         return {
             "pattern": pattern,
             "path": str(resolved),
             "count": len(matches),
             "matches": sorted(matches),
-            "truncated": truncated if "truncated" in locals() else False,
+            "truncated": truncated,
+            **({"skipped": dict(skipped)} if skipped else {}),
         }
 
     @tool(
@@ -267,11 +271,11 @@ class FilesPlugin(WairuPlugin):
             pattern: Regular expression to search for.
             path: File or directory to search.
             include: Glob pattern to filter files (default: all files).
-            max_results: Cap on number of matches (0 = use configured default).
+            max_results: Match cap up to the configured ceiling (0 uses the ceiling).
 
         Returns:
             Dict with ``pattern``, ``count`` and ``matches``. Each match is
-            ``{file, line, content}``.
+            ``{file, line, content, revision, column, end_column, content_offset, next_read}``.
         """
         stop = Event()
         try:
@@ -293,51 +297,66 @@ class FilesPlugin(WairuPlugin):
         except re.error as exc:
             return {"error": f"Invalid regex: {exc}"}
 
-        if Path(include).is_absolute() or ".." in Path(include).parts:
+        parsed = Path(include or "*")
+        if not parsed.parts or parsed.anchor or ".." in parsed.parts:
             return {"error": "Include pattern must be relative and stay under the search directory"}
-        cap = max_results if max_results > 0 else self.max_grep_results
-
-        # Iterate lazily so a cancellation or match cap stops walking the tree.
-        recursive = not resolved.is_file()
-        files: Iterable[Path] = resolved.rglob(include) if recursive else [resolved]
+        cap = min(max_results, self.max_grep_results) if max_results > 0 else self.max_grep_results
+        skipped = Counter()
+        if resolved.is_file():
+            files = iter((resolved,))
+        elif resolved.is_dir():
+            files = discover_files(resolved, parsed, recursive=True, stop=stop, skipped=skipped)
+        else:
+            return {"error": f"Search path is not a regular file or directory: {path}"}
 
         matches: list[dict[str, Any]] = []
         files_searched = 0
+        remaining = _SEARCH_REPLY_BYTES
+        truncated = False
+        pinned = getattr(getattr(self, "worker_checkout", None), "read_revision", None)
         for file_path in files:
             if stop.is_set():
                 raise asyncio.CancelledError
             try:
-                if recursive and (not file_path.is_file() or file_path.is_symlink() or ".git" in file_path.parts):
-                    continue
-                if self.allowed_dirs:
-                    file_path = self._resolve(str(file_path))
-                if file_path.stat().st_size > _DEFAULT_MAX_GREP_FILE_BYTES:
-                    continue
-                files_searched += 1
-                text = file_path.read_text(encoding="utf-8", errors="replace")
-            except (OSError, RuntimeError, UnicodeDecodeError):
+                str(file_path).encode("utf-8")
+                if not self._search_path_current(file_path):
+                    raise SearchSkip("unavailable_file")
+                payload = snapshot_text(file_path, _DEFAULT_MAX_GREP_FILE_BYTES, stop)
+                revision = byte_revision(payload) if pinned else None
+                if pinned and revision != pinned:
+                    raise SearchSkip("admitted_revision_changed")
+            except SearchSkip as exc:
+                skipped[str(exc)] += 1
+                continue
+            except UnicodeEncodeError:
+                skipped["invalid_path_encoding"] += 1
+                continue
+            except (OSError, RuntimeError):
+                skipped["unavailable_file"] += 1
                 continue
 
-            for lineno, line in enumerate(text.splitlines(), start=1):
+            files_searched += 1
+            for lineno, line in enumerate(display_lines(payload), start=1):
                 if stop.is_set():
                     raise asyncio.CancelledError
-                if regex.search(line):
-                    matches.append(
-                        {
-                            "file": str(file_path),
-                            "line": lineno,
-                            "content": line[:500],
-                        }
-                    )
-                    if len(matches) >= cap:
-                        return {
-                            "pattern": pattern,
-                            "path": str(resolved),
-                            "count": len(matches),
-                            "files_searched": files_searched,
-                            "matches": matches,
-                            "truncated": True,
-                        }
+                if (found := regex.search(line)) is None:
+                    continue
+                revision = revision or byte_revision(payload)
+                start = max(0, min(found.start() - 100, len(line) - _GREP_PREVIEW_CHARS))
+                match = {
+                    "file": str(file_path), "line": lineno, "content": line[start:start + _GREP_PREVIEW_CHARS],
+                    "revision": revision, "column": found.start(), "end_column": found.end(), "content_offset": start,
+                    "next_read": {"path": str(file_path), "offset": lineno, "limit": 1, "column_offset": start,
+                                  "expected_revision": revision, "max_chars": 1024},
+                }
+                row_bytes = len(json.dumps(match, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
+                if len(matches) == cap or row_bytes > remaining:
+                    truncated = True
+                    break
+                matches.append(match)
+                remaining -= row_bytes
+            if truncated:
+                break
 
         return {
             "pattern": pattern,
@@ -345,8 +364,17 @@ class FilesPlugin(WairuPlugin):
             "count": len(matches),
             "files_searched": files_searched,
             "matches": matches,
-            "truncated": False,
+            "truncated": truncated,
+            **({"skipped": dict(skipped)} if skipped else {}),
         }
+
+    def _search_path_current(self, path: Path) -> bool:
+        try:
+            if self.allowed_dirs or getattr(self, "worker_checkout", None):
+                return self._resolve(str(path)) == path
+            return path.resolve(strict=True) == path
+        except (OSError, RuntimeError):
+            return False
 
     @tool(
         description="Read numbered text lines. Limit each page with max_chars and continue the same revision with next_read.",

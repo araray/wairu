@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -97,6 +98,25 @@ class TestGlob:
         assert result["count"] == 0
         assert result["matches"] == []
 
+    async def test_glob_prunes_links_and_vcs_directories_and_reports_exact_cap(self, plugin, tmp_path):
+        plugin.config["max_glob_results"] = 2
+        await plugin.initialize()
+        for name in ("src", "src/deep", ".git", "keep.txt"):
+            (tmp_path / name).mkdir()
+        for name in ("src/a.txt", "src/deep/b.txt", ".git/c.txt"):
+            (tmp_path / name).write_text("hit")
+        (tmp_path / "src/link.txt").symlink_to(tmp_path / "src/a.txt")
+        (tmp_path / "alias").symlink_to(tmp_path / "src", target_is_directory=True)
+        result = await plugin.glob("*.txt", str(tmp_path))
+        assert result["matches"] == [str(tmp_path / "src/a.txt"), str(tmp_path / "src/deep/b.txt")]
+        assert result["truncated"] is False
+        assert (await plugin.glob("src/*.txt", str(tmp_path)))["count"] == 1
+        assert (await plugin.glob("alias/*.txt", str(tmp_path)))["matches"] == []
+        (tmp_path / "later.txt").write_text("hit")
+        result = await plugin.glob("*.txt", str(tmp_path))
+        assert result["truncated"] is True
+        assert result["matches"] == [str(tmp_path / "later.txt"), str(tmp_path / "src/a.txt")]
+
 
 class TestGrep:
     async def test_grep_finds_matches(self, initialized_plugin, tmp_path):
@@ -122,6 +142,99 @@ class TestGrep:
     async def test_grep_invalid_regex(self, initialized_plugin, tmp_path):
         result = await initialized_plugin.grep(pattern="(unclosed", path=str(tmp_path))
         assert "error" in result
+
+    async def test_grep_reports_clamped_caps_binary_and_meaningful_long_line_excerpt(self, plugin, tmp_path):
+        plugin.config["max_grep_results"] = 1
+        await plugin.initialize()
+        (tmp_path / ".blob").write_bytes(b"\x00hit")
+        (tmp_path / "a-ignored.txt").write_text("hit")
+        (tmp_path / ".gitignore").write_text("a-ignored.txt\n")
+        (tmp_path / "b.txt").write_text("hit")
+        path = tmp_path / "source.live"
+        path.write_bytes(("old\r\n" + "é" * 900 + "hit\u2028last").encode())
+        hit, = (await plugin.grep("hit", str(path)))["matches"]
+        assert hit["line"] == 2 and hit["column"] == 900 and hit["end_column"] == 903
+        assert hit["content"][900 - hit["content_offset"]:] == "hit"
+        reread = await plugin.read_file_lines(**hit["next_read"])
+        assert reread["revision"] == hit["revision"] and reread["lines"] == [f"2|{hit['content']}"]
+        selection = await plugin.grep("hit", str(tmp_path), max_results=2000)
+        assert selection["count"] == 1 and selection["truncated"] is True
+        assert selection["matches"][0]["file"].endswith("a-ignored.txt")
+        assert selection["skipped"] == {"binary": 1}
+        exact = await plugin.grep("hit", str(tmp_path), include="source.live")
+        assert exact["count"] == 1 and exact["truncated"] is False
+        path.write_text("hit changed")
+        assert "revision changed" in (await plugin.read_file_lines(**hit["next_read"]))["error"]
+
+    async def test_grep_discards_bytes_if_the_file_changes_during_the_snapshot(self, initialized_plugin, tmp_path, monkeypatch):
+        from contextlib import contextmanager
+
+        from wairu.plugins import lexical_search
+
+        target = tmp_path / "live.txt"
+        target.write_text("old visible hit")
+        open_file = lexical_search.open_canonical_file
+
+        @contextmanager
+        def replace_after_open(path):
+            with open_file(path) as source:
+                class ChangingFile:
+                    def fileno(self):
+                        return source.fileno()
+
+                    def read(self, limit):
+                        old = source.read(limit)
+                        target.write_text("new unrelated bytes with a different size")
+                        return old
+
+                yield ChangingFile()
+
+        monkeypatch.setattr(lexical_search, "open_canonical_file", replace_after_open)
+        result = await initialized_plugin.grep("hit", str(target))
+        assert result["matches"] == [] and result["files_searched"] == 0
+        assert result["skipped"] == {"changed_during_search": 1}
+
+    async def test_grep_stops_at_the_byte_budget_with_complete_hits(self, initialized_plugin, tmp_path, monkeypatch):
+        from wairu.plugins.builtin import files
+
+        path = tmp_path / "live.txt"
+        path.write_text("hit α\nhit β\n")
+        first = (await initialized_plugin.grep("hit", str(path)))["matches"][0]
+        limit = len(json.dumps(first, ensure_ascii=False, separators=(",", ":")).encode()) + 1
+        monkeypatch.setattr(files, "_SEARCH_REPLY_BYTES", limit)
+        result = await initialized_plugin.grep("hit", str(path))
+        assert result["matches"] == [first] and result["truncated"] is True
+
+    async def test_grep_refuses_an_ancestor_replaced_with_a_link_during_open(self, tmp_path, monkeypatch):
+        import os
+
+        real_open = os.open
+        if real_open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+            pytest.skip("requires directory-relative no-follow opens")
+        root = tmp_path / "workspace"
+        original = root / "source"
+        outside = tmp_path / "other"
+        original.mkdir(parents=True)
+        outside.mkdir()
+        (original / "test.txt").write_text("original hit")
+        (outside / "test.txt").write_text("unrelated outside hit")
+        tool = FilesPlugin({"allowed_dirs": [str(root)]})
+        await tool.initialize()
+        swapped = False
+
+        def replace_directory(name, *args, **kwargs):
+            nonlocal swapped
+            if name == "source" and kwargs.get("dir_fd") is not None and not swapped:
+                original.rename(root / "displaced")
+                original.symlink_to(outside, target_is_directory=True)
+                swapped = True
+            return real_open(name, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", replace_directory)
+        monkeypatch.setattr(os, "supports_dir_fd", os.supports_dir_fd | {replace_directory})
+        result = await tool.grep("hit", str(original / "test.txt"))
+        assert swapped and result["matches"] == []
+        assert result["skipped"] == {"unavailable_file": 1}
 
 
 class TestReadFileLines:

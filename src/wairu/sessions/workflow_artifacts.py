@@ -9,6 +9,7 @@ import stat
 from pathlib import Path
 
 from wairu.plugins.text_edits import byte_revision
+from wairu.plugins.workspace import open_canonical_file
 from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR, build_post_tool_summary
 from wairu.sessions.tool_artifacts import (
     ArtifactExpired,
@@ -27,17 +28,7 @@ def read_workflow_source(path: Path, *, limit: int = SOURCE_LIMIT) -> bytes:
     """Open a canonical workspace path without following replacements in its ancestry."""
     if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
         raise ValueError("Workflow snapshots require filesystem support for no-follow opens")
-    directories = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    parent = os.open(path.anchor, directories)
-    try:
-        for component in path.parts[1:-1]:
-            child = os.open(component, directories, dir_fd=parent)
-            os.close(parent)
-            parent = child
-        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-    finally:
-        os.close(parent)
-    with os.fdopen(fd, "rb") as stream:
+    with open_canonical_file(path) as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
             raise ValueError("Choose a regular workspace file up to 16 MiB")
