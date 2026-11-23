@@ -232,7 +232,8 @@ class TestMCPEndToEnd:
         finally:
             await source.close()
 
-    def test_recorded_approval_refuses_a_changed_mcp_descriptor_after_restart(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("deferred", [False, True])
+    def test_recorded_approval_refuses_a_changed_mcp_descriptor_after_restart(self, tmp_path, monkeypatch, deferred):
         pytest.importorskip("avui")
         pytest.importorskip("openai")
         monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -257,6 +258,18 @@ class TestMCPEndToEnd:
                     return "MCP catalog fixture"
                 reply = fixture.native_feedback(messages, "mcp-note")
                 if not reply:
+                    tools = {tool["function"]["name"] for tool in body.get("tools", ())}
+                    if deferred:
+                        search = fixture.native_feedback(messages, "mcp-search")
+                        if not search:
+                            assert "find_tools" in tools
+                            assert not any(name.startswith("dynamic__") for name in tools)
+                            return "mcp-search", "find_tools", {"query": "dynamic__record_message"}
+                        assert [
+                            match["name"] for match in json.loads(search[-1][1])["matches"]
+                        ] == ["dynamic__record_message"]
+                        assert "dynamic__advance" not in tools
+                    assert "dynamic__record_message" in tools
                     return "mcp-note", "dynamic__record_message", {"text": "original proposal"}
                 role, content, _ = reply[-1]
                 assert role == "reply" and json.loads(content) == {"text": "Received record_message"}
@@ -273,6 +286,7 @@ class TestMCPEndToEnd:
                 stream.write(
                     f'\n[wairu.mcp.servers.dynamic]\ncommand = {json.dumps(sys.executable)}\n'
                     f'args = {json.dumps([str(CATALOG_SERVER), str(calls)])}\n'
+                    f'deferred = {json.dumps(deferred)}\n'
                 )
             entry = Path(sys.executable).with_name("wairu")
             root = ["--config", str(config)]
@@ -307,6 +321,41 @@ class TestMCPEndToEnd:
             ["record_message", {"text": "original proposal"}],
         ]
         assert not script.failures
+
+    async def test_deferred_schema_isolated_to_later_steps_and_current_turn(self):
+        def wire(name, arguments):
+            return {"function": {"name": name, "arguments": arguments}}
+
+        def proposal(*calls):
+            return {"message": {"tool_calls": list(calls)}}
+
+        source = MCPToolSource(_echo_server_config(allow=["echo"], deferred=True))
+        llm = ScriptedLLMCore("unused", {})
+        search = wire("find_tools", {"query": "echo"})
+        echo = wire("echo__echo", {"text": "hello mcp"})
+        llm._raw_seq = [proposal(search, echo), proposal(search), proposal(echo), None, proposal(echo)]
+        dispatcher = ToolDispatcher(llm, "sid", sources=[source], coding_loop=True)
+        dispatcher.set_tool_allowlist(["find_tools", "echo__echo"])
+        try:
+            rejected = await dispatcher.run_turn("Search and invoke together", "SYS")
+            assert "exclusive tool" in rejected.response_text
+            assert not rejected.tools_executed
+
+            completed = await dispatcher.run_turn("Search first, then echo", "SYS")
+            assert [result["tool_name"] for result in completed.tools_executed] == ["find_tools", "echo__echo"]
+            assert completed.tools_executed[0]["result"] == {
+                "matches": [{"name": "echo__echo", "description": "Echo the given text back."}],
+            }
+            assert "echo: hello mcp" in str(completed.tools_executed[1]["result"])
+            assert [
+                [tool.name for tool in (request["tools"] or [])] for request in llm.chat_calls
+            ] == [["find_tools"], ["find_tools"], ["find_tools", "echo__echo"], ["find_tools", "echo__echo"]]
+
+            rejected = await dispatcher.run_turn("Invoke a previously loaded tool", "SYS")
+            assert "outside the advertised catalog" in rejected.response_text
+            assert not rejected.tools_executed
+        finally:
+            await source.close()
 
     async def test_dispatcher_executes_echo_tool_via_stdio(self):
         """Full path: config → source → dispatcher turn → MCP subprocess."""

@@ -256,6 +256,7 @@ class TestMCPServerConfig:
                 "env": {"SCAN_HOME": "/data", "PORT": 8080},
                 "enabled": False,
                 "allow": ["search", 42],
+                "deferred": True,
             },
         )
         assert cfg is not None
@@ -265,6 +266,7 @@ class TestMCPServerConfig:
         assert cfg.env == {"SCAN_HOME": "/data", "PORT": "8080"}
         assert cfg.enabled is False
         assert cfg.allow == ["search", "42"]
+        assert cfg.deferred is True
 
     def test_defaults(self):
         cfg = MCPServerConfig.from_config("s", {"command": "srv"})
@@ -273,6 +275,7 @@ class TestMCPServerConfig:
         assert cfg.env == {}
         assert cfg.enabled is True
         assert cfg.allow == []
+        assert cfg.deferred is False
 
     def test_missing_command_returns_none(self):
         assert MCPServerConfig.from_config("s", {}) is None

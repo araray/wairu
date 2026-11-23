@@ -4521,6 +4521,13 @@ updated list. Wairu checks the tool's advertised definition before asking for
 approval and again before dispatch. If the definition changes while a turn
 is open, start a new turn to use the current one.
 
+Set `deferred = true` on a server to keep its schemas out of the initial
+request in the native coding loop. Wairu gives the model `find_tools` to
+search by capability or qualified name. A match enables the schema on the
+next step of that turn and follows the normal approval policy when called.
+If your persona restricts tools, include `find_tools` among its allowed
+tools to use discovery. The server inventory is still fetched at turn start.
+
 Use `/mcp` to see live server status, available tools and the remaining retry
 delay. If a connection drops, a new turn can reconnect after the delay. A call
 that lost its reply reports an unknown outcome. The next connection accepts
@@ -4679,7 +4686,7 @@ config. API keys are always environment variables, never config values.
 | `[wairu.persona]` | `default`; custom personas as `[wairu.personas.<name>]` |
 | `[wairu.memory]` | `long_term`, `namespace`, `recall_top_k`, `[wairu.memory.metastore]` (F6) |
 | `[wairu.semantiscan]` | `enabled`, `collection`, `strategy`, `top_k`, rerank/retrieval knobs (Darwin external memory) |
-| `[wairu.mcp.servers.<name>]` | `transport`, `command`/`args`/`env` (stdio) or `url`/`headers` (sse/http), `enabled`, `allow`, `expose_resources` |
+| `[wairu.mcp.servers.<name>]` | `transport`, `command`/`args`/`env` (stdio) or `url`/`headers` (sse/http), `enabled`, `allow`, `expose_resources`, `deferred` |
 | `[wairu.mcp.serve]` | `allow` (mutating tools exposed by `wairu mcp serve`) |
 | `[wairu.plugins.media]` | `enabled`, `max_bytes` (multimodal tools — F12) |
 | `[wairu.plugins.web]` | `native_search` (`auto`/`on`/`off` search routing) |

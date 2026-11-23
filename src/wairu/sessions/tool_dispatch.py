@@ -80,6 +80,7 @@ from wairu.sessions.context_window import (
     count_text_tokens,
     elision_marker,
 )
+from wairu.sessions.deferred_tools import FIND_TOOLS, DeferredTools
 from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR, build_post_tool_summary
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.journal import JournalConflict, contract_digest
@@ -1706,7 +1707,36 @@ class ToolDispatcher:
         # real definition and is blocked with a typed error there, not merely
         # reported as "unknown".
         advertised = [td for td, _src in tool_entries if self._is_tool_allowed(td.name) or td is plan_tool]
-        llmcore_tools = convert_tools_to_llmcore(advertised) if advertised else None
+        deferred = None
+        if (
+            self.coding_loop and max_tool_rounds > 1 and self._is_tool_allowed(FIND_TOOLS)
+            and all(td.name != FIND_TOOLS for td, _ in tool_entries)
+        ):
+            candidates = [
+                td for td, source in tool_entries
+                if isinstance(source, MCPToolSource) and source.deferred and self._is_tool_allowed(td.name)
+            ]
+            if candidates:
+                deferred = DeferredTools(candidates, self._is_tool_allowed)
+                search = deferred.definition()
+                tool_entries.append((search, None))
+                advertised.append(search)
+                if receipts:
+                    # The latest saved proposal still has to pass preflight with
+                    # its original catalog. Only earlier results can activate tools.
+                    for step in range(max(receipts.steps, default=0)):
+                        deferred.observe(
+                            receipts.results[receipts.call_key(step, call["id"])]["result"]
+                            for call in receipts.steps[step]["calls"]
+                        )
+
+        def active_catalog(definitions):
+            if deferred:
+                definitions = [td for td in definitions if td.name not in deferred.definitions]
+                definitions.extend(deferred.active_definitions())
+            return convert_tools_to_llmcore(definitions) or None
+
+        llmcore_tools = active_catalog(advertised)
         if llmcore_tools:
             logger.debug("Passing %d native tools to LLMCore", len(llmcore_tools))
 
@@ -1767,6 +1797,8 @@ class ToolDispatcher:
                 "exclusive": sorted(exclusive),
                 "tools": _runtime_tool_contract(advertised),
             }
+            if deferred:
+                runtime["deferred_tools"] = {"version": 1, "names": sorted(deferred.definitions)}
             if response_schema:
                 runtime["response_repair_request"] = response_repair_instruction
             legacy_digest = contract_digest(runtime)
@@ -1794,7 +1826,7 @@ class ToolDispatcher:
                         system_prompt = prior_prompt
                         runtime_digest = prior_digest
                         if llmcore_tools:
-                            llmcore_tools = convert_tools_to_llmcore(prior)
+                            llmcore_tools = active_catalog(prior)
                         break
                 else:
                     raise UnsettledTurn(
@@ -2148,6 +2180,10 @@ class ToolDispatcher:
             # turn can take dependent steps until its last execution round.
             # Honor any allowlist revocation since the previous advertisement.
             if self.coding_loop and _round + 1 < max_tool_rounds:
+                if deferred and deferred.observe(round_results):
+                    llmcore_tools = [
+                        tool for tool in llmcore_tools or [] if tool.name not in deferred.definitions
+                    ] + convert_tools_to_llmcore(deferred.active_definitions())
                 llmcore_tools = [
                     tool for tool in llmcore_tools or [] if self._is_tool_allowed(tool.name)
                     and (tool.name != OUTPUT_READER_TOOL or output_reader is None or output_reader.allowed())
@@ -3448,6 +3484,7 @@ class ToolDispatcher:
                 tool_source is None and type(handler_owner) is RecordedOutputReader
                 and handler_owner.turn is receipts and not has_tool_hooks
             )
+            pure_tool_search = tool_source is None and type(handler_owner) is DeferredTools and not has_tool_hooks
             pure_worker_read = False
             if isinstance(receipts, RecordedWorkerTurn) and not receipts.worker.guarded and not has_tool_hooks:
                 from wairu.plugins.builtin.files import FilesPlugin
@@ -3474,7 +3511,7 @@ class ToolDispatcher:
             if receipts and tool_source is None and call["name"] == "run_command":
                 foreground = self._foreground_binding(tool_def, receipts, step, call)
             job_wait_until = (repeat_read or {}).get("job_wait_until")
-            if receipts and not (pure_output_read or pure_worker_read or planning_read or repeat_read):
+            if receipts and not (pure_output_read or pure_tool_search or pure_worker_read or planning_read or repeat_read):
                 # A pre/post hook can have its own external effects. In that case
                 # file bytes alone cannot establish the outcome of the invocation.
                 proof = {"swarm": recorded_swarm} if recorded_swarm else None

@@ -579,6 +579,8 @@ retrieval_config = {}
 # allow = []
 # # Offer namespaced resource listing, template listing, and read tools.
 # expose_resources = false
+# # In the native coding loop, load matching schemas through find_tools.
+# deferred = false
 #
 # Example remote server over SSE (or "http" for streamable HTTP):
 # [wairu.mcp.servers.remote]

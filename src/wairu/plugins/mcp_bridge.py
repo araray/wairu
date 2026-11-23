@@ -188,6 +188,8 @@ class MCPServerConfig:
             (values stringified).
         expose_resources: Offer namespaced read-only resource inventory and
             resource read tools when the server supports them. Default false.
+        deferred: In the coding loop, advertise tool schemas after a
+            matching find_tools call. Default false.
     """
 
     name: str
@@ -200,6 +202,7 @@ class MCPServerConfig:
     url: str = ""
     headers: dict[str, str] = field(default_factory=dict)
     expose_resources: bool = False
+    deferred: bool = False
 
     @classmethod
     def from_config(cls, name: str, section: Any) -> MCPServerConfig | None:
@@ -275,6 +278,7 @@ class MCPServerConfig:
             url=url,
             headers=headers,
             expose_resources=bool(section.get("expose_resources", False)),
+            deferred=section.get("deferred") is True,
         )
 
 
@@ -584,6 +588,7 @@ class MCPToolSource:
     ) -> None:
         self._server = server
         self.name = f"mcp:{server.name}"
+        self.deferred = server.deferred
         self._connect_timeout = connect_timeout
         self._catalog: dict[str, _CatalogTool] = {}
         self._catalog_version = 0
