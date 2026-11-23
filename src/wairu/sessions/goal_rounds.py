@@ -3,6 +3,7 @@
 from uuid import UUID, uuid5
 
 from wairu.sessions.journal import JournalConflict, contract_digest
+from wairu.sessions.session_plans import plan_document
 from wairu.sessions.verified_goals import (
     _CATEGORY,
     GoalRevisionChanged,
@@ -39,7 +40,7 @@ def _request(goal, plan, ordinal, limit, previous, feedback=None):
         "Read the current files and keep changes within the assignment's owned paths. If the candidate "
         "already satisfies the plan, inspect it and report that without making unnecessary edits. Leave "
         "the candidate for the operator to verify. Report changes, remaining work, and uncertainties.\n\n"
-        f"Accepted plan:\n{plan['markdown']}"
+        f"Accepted plan:\n{plan_document(plan)}"
     )
     if feedback:
         status = "\n".join(f"- {row['name']}: {row['state']}" for row in feedback["checks"])

@@ -1569,18 +1569,20 @@ class ToolDispatcher:
         # the loop (fly/daemon heartbeats, monitors) for the whole connect.
         guarded_peers = bool(worker_turn and worker_turn.worker.peer_effects)
         planning = bool(receipts and receipts.planning)
+        plan_tool = None
         if planning:
-            from wairu.sessions.session_plans import SUBMIT_PLAN, trusted_plan_read
+            from wairu.sessions.session_plans import plan_proposal_tool, trusted_plan_read
 
             if not self.supports_planning():
                 raise UnsettledTurn("contract_changed", "Planning requires recorded native tool feedback")
+            plan_tool = plan_proposal_tool(receipts.opened["version"])
         tool_entries = await asyncio.to_thread(
             self._aggregate_tools, **({"guarded_peers": True} if guarded_peers else {}),
             **({"local_only": True} if planning else {}),
         )
         if planning:
             tool_entries = [(td, source) for td, source in tool_entries if trusted_plan_read(td)]
-            tool_entries.append((SUBMIT_PLAN, None))
+            tool_entries.append((plan_tool, None))
         if receipts and receipts.interactive_questions:
             question_tools = (QUESTION_TOOL, QUESTION_FORM_TOOL) if receipts.question_forms else (QUESTION_TOOL,)
             if receipts.background_questions:
@@ -1612,7 +1614,7 @@ class ToolDispatcher:
         # the execution round so a disallowed tool called anyway resolves to a
         # real definition and is blocked with a typed error there, not merely
         # reported as "unknown".
-        advertised = [td for td, _src in tool_entries if self._is_tool_allowed(td.name) or (planning and td is SUBMIT_PLAN)]
+        advertised = [td for td, _src in tool_entries if self._is_tool_allowed(td.name) or td is plan_tool]
         llmcore_tools = convert_tools_to_llmcore(advertised) if advertised else None
         if llmcore_tools:
             logger.debug("Passing %d native tools to LLMCore", len(llmcore_tools))
@@ -2727,9 +2729,9 @@ class ToolDispatcher:
             receipts.planning and call["name"] == "submit_plan" and call["name"] in (advertised_names or ())
             and moderation_reason is None
         ):
-            from wairu.sessions.session_plans import SUBMIT_PLAN, record_plan_proposal
+            from wairu.sessions.session_plans import plan_proposal_tool, record_plan_proposal
 
-            if definition is not SUBMIT_PLAN:
+            if definition is not plan_proposal_tool(receipts.opened["version"]):
                 raise UnsettledTurn("contract_changed", "The plan proposal handler changed")
             if receipts.budget_id:
                 await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)

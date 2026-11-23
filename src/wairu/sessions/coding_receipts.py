@@ -32,7 +32,8 @@ from wairu.sessions.journal import (
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, mutation_target_path
 from wairu.sessions.response_schema import AnswerCheck, ResponseSchema
 from wairu.sessions.session_plans import (
-    PLAN_TURN_VERSION,
+    CRITERIA_PLAN_TURN_VERSION,
+    PLAN_TURN_VERSIONS,
     require_plan_pin,
     valid_execution_pin,
     valid_pin,
@@ -329,7 +330,7 @@ class CodingReceipts(JournalWriter):
             self.blocked = None
         if kind == "turn.opened":
             version = body.get("version")
-            if version == PLAN_TURN_VERSION:
+            if version in PLAN_TURN_VERSIONS:
                 version = body.get("plan_profile_version")
                 if (
                     self.stream_category != "coding" or not body.get("parent_session") or version not in _INTERACTIVE_VERSIONS
@@ -1168,7 +1169,7 @@ class CodingReceipts(JournalWriter):
             if version not in _INTERACTIVE_VERSIONS or not valid_pin(body["plan_policy"]):
                 raise ValueError("Invalid planning admission")
             body["plan_profile_version"] = version
-            version = PLAN_TURN_VERSION
+            version = CRITERIA_PLAN_TURN_VERSION
 
         followup = submission if isinstance(submission, BackgroundFollowup) else None
         if followup is not None:
@@ -1227,7 +1228,7 @@ class CodingReceipts(JournalWriter):
 
     @property
     def planning(self) -> bool:
-        return self.opened.get("version") == PLAN_TURN_VERSION
+        return self.opened.get("version") in PLAN_TURN_VERSIONS
 
     @property
     def interactive(self) -> bool:

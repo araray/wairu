@@ -50,7 +50,7 @@ from wairu.sessions.coding_receipts import (
 )
 from wairu.sessions.correlation import correlation_scope
 from wairu.sessions.journal import contract_digest, default_journal
-from wairu.sessions.session_plans import format_plan, plan_command, plan_pin, planning_instruction, read_plan
+from wairu.sessions.session_plans import format_plan, plan_command, plan_document, plan_pin, planning_instruction, read_plan
 from wairu.sessions.spending import bind_coding_spend
 from wairu.sessions.tool_dispatch import (
     ToolDispatcher,
@@ -818,7 +818,7 @@ class REPLSession:
                     )
                 prompt = f"{planning_instruction(plan)}\n\nUser request:\n{prompt}"
             elif accepted:
-                prompt = f"Accepted plan revision {accepted['revision']}\n\n{plan['markdown']}\n\nUser request:\n{prompt}"
+                prompt = f"Accepted plan revision {accepted['revision']}\n\n{plan_document(plan)}\n\nUser request:\n{prompt}"
             compaction = compaction_policy(self._wairu_config_section("compaction"))
             swarm_scope = self._swarm.recorded_scope() if self._swarm is not None and not planning else None
             spending = None

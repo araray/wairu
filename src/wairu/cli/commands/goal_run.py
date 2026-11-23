@@ -13,7 +13,7 @@ def goal_run_command(context, journal, session, revision, rounds, route, budget,
     from llmcore.exceptions import LLMCoreError
 
     from wairu.sessions.goal_runner import goal_model_client, run_verified_goal
-    from wairu.sessions.verified_goals import _revision
+    from wairu.sessions.verified_goals import _revision, goal_view
 
     connect = partial(goal_model_client, context.get("config_path"))
     config = context.get("early_config", {})
@@ -26,6 +26,6 @@ def goal_run_command(context, journal, session, revision, rounds, route, budget,
         raise typer.BadParameter("The goal worker model client could not be initialized or recovered") from exc
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
-    typer.echo(json.dumps(response, ensure_ascii=False))
+    typer.echo(json.dumps({**response, "goal": goal_view(response["goal"])}, ensure_ascii=False))
     if response["outcome"] in {"failed", "pending", "blocked"}:
         raise typer.Exit(1)

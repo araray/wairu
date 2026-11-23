@@ -157,11 +157,25 @@ accept, send a new prompt to begin implementation. The first execution turn
 receives the accepted plan, and tools that require approval still ask for it.
 The same `/plan` commands work in an ACP session.
 
+##### Link acceptance criteria to verifier checks
+
+When drafting the plan, give the planner the check names from the managed
+worktree's verifier profile and ask for acceptance criteria. A criterion can
+require several checks, such as `syntax` and `behavior` for one observable
+result. `/plan show` displays the mapping and includes mapping changes in
+the revision diff. Accept the revision and digest that covers both.
+
+After you track the plan, `/goal status` shows the named criteria and their
+supporting checks. With `--verify-rounds`, it also shows the criteria observed
+on the writer's candidate. The committed check receipts and eligible waivers
+govern goal completion. Use `/goal history` to see how a new verifier round
+or an operator waiver changed a criterion.
+
 #### Complete a goal with worktree verification
 
 Accept a plan in a recorded session and choose a managed worktree assignment
-created with `--verifier-profile`. The profile's named checks are the goal's
-required criteria. Use the plan revision and digest shown by `/plan show`.
+created with `--verifier-profile`. Every check in the pinned profile is
+required for completion. Use the plan revision and digest shown by `/plan show`.
 
 ```sh
 wairu goal track "$assignment" "$plan_revision" "$plan_digest" --session "$session"

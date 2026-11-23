@@ -5,18 +5,24 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from dataclasses import replace
 from difflib import unified_diff
 from uuid import NAMESPACE_URL, uuid5
 
 from wairu.plugins.base import ToolDefinition
 from wairu.sessions.journal import JournalConflict, UninitializedJournal, contract_digest
+from wairu.sessions.worktree_verifiers import valid_check_name
 
 PLAN_TURN_VERSION = 21
+CRITERIA_PLAN_TURN_VERSION = 22
+PLAN_TURN_VERSIONS = (PLAN_TURN_VERSION, CRITERIA_PLAN_TURN_VERSION)
 _CATEGORY = "session-plan"
 _ACTIVE = frozenset({"drafting", "review", "changes_requested"})
 _FILE_READS = frozenset({"list_dir", "glob", "grep", "read_file_lines"})
 _MAX_PLAN = 16 * 1024
 _MAX_FEEDBACK = 4096
+_MAX_CRITERIA = 16
+_MAX_CRITERION_DESCRIPTION = 512
 _TERMINAL_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
 
@@ -38,6 +44,72 @@ SUBMIT_PLAN = ToolDefinition(
     handler=_requires_plan_turn,
     exclusive=True,
 )
+
+_SUBMIT_PLAN_WITH_CRITERIA = replace(
+    SUBMIT_PLAN,
+    description=SUBMIT_PLAN.description + " Include acceptance criteria linked to named verifier checks when known.",
+    parameters={
+        **SUBMIT_PLAN.parameters,
+        "properties": {
+            **SUBMIT_PLAN.parameters["properties"],
+            "criteria": {
+                "type": "array", "minItems": 1, "maxItems": _MAX_CRITERIA,
+                "description": "Acceptance criteria. Every listed check must provide evidence for its criterion.",
+                "items": {
+                    "type": "object", "additionalProperties": False, "required": ["id", "description", "checks"],
+                    "properties": {
+                        "id": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,39}$"},
+                        "description": {"type": "string", "maxLength": _MAX_CRITERION_DESCRIPTION},
+                        "checks": {"type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": True,
+                                   "items": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,39}$"}},
+                    },
+                },
+            },
+        },
+    },
+)
+
+
+def plan_proposal_tool(version):
+    return _SUBMIT_PLAN_WITH_CRITERIA if version == CRITERIA_PLAN_TURN_VERSION else SUBMIT_PLAN
+
+
+def validate_plan_criteria(criteria):
+    if not isinstance(criteria, list) or not 1 <= len(criteria) <= _MAX_CRITERIA:
+        raise ValueError(f"Supply between 1 and {_MAX_CRITERIA} plan criteria")
+    ids = set()
+    for item in criteria:
+        if not isinstance(item, dict) or set(item) != {"id", "description", "checks"}:
+            raise ValueError("Each plan criterion needs an id, a description and named checks")
+        identifier, description, checks = item["id"], item["description"], item["checks"]
+        if not valid_check_name(identifier) or identifier in ids:
+            raise ValueError("Plan criterion IDs must be distinct lowercase identifiers")
+        ids.add(identifier)
+        if (not isinstance(description, str) or not description or description != description.strip()
+            or len(description.splitlines()) != 1 or len(description.encode()) > _MAX_CRITERION_DESCRIPTION
+            or "\t" in description or _TERMINAL_CONTROL.search(description)):
+            raise ValueError("Plan criteria need a one-line description up to 512 bytes")
+        if (not isinstance(checks, list) or not 1 <= len(checks) <= 8
+            or not all(valid_check_name(check) for check in checks) or len(set(checks)) != len(checks)):
+            raise ValueError("Each plan criterion needs one to eight distinct verifier check names")
+
+
+def _proposal_payload(view):
+    payload = {"markdown": view["markdown"]}
+    if "criteria" in view:
+        validate_plan_criteria(view["criteria"])
+        payload["criteria"] = view["criteria"]
+    return payload
+
+
+def plan_document(view):
+    markdown = view["markdown"]
+    if not (criteria := view.get("criteria")):
+        return markdown
+    lines = ["## Acceptance criteria", ""]
+    lines.extend(f"- {item['id']} · {item['description']} · checks {', '.join(item['checks'])}" for item in criteria)
+    separator = "\n" if markdown.endswith("\n") else "\n\n"
+    return markdown + separator + "\n".join(lines) + "\n"
 
 
 def trusted_plan_read(definition):
@@ -80,8 +152,15 @@ def read_plan_in(db, workspace, session):
         if proposal["digest"] != view["digest"]:
             raise JournalConflict("The reviewed plan differs from its proposal")
         view.update({key: proposal[key] for key in ("markdown", "turn", "step", "call_id")})
-    if revision and contract_digest({"markdown": view["markdown"]}) != view["digest"]:
-        raise JournalConflict("The recorded plan content differs from its digest")
+        if "criteria" in proposal:
+            view["criteria"] = proposal["criteria"]
+    if revision:
+        try:
+            digest = contract_digest(_proposal_payload(view))
+        except ValueError as exc:
+            raise JournalConflict("The recorded plan criteria are invalid") from exc
+        if digest != view["digest"]:
+            raise JournalConflict("The recorded plan content differs from its digest")
     return view
 
 
@@ -99,7 +178,7 @@ def read_plan(journal, workspace, session, *, diff=False, execution=False):
                 ).fetchone()
                 if previous and (base := json.loads(previous["body"])).get("markdown"):
                     view["diff"] = "".join(unified_diff(
-                        base["markdown"].splitlines(keepends=True), view["markdown"].splitlines(keepends=True),
+                        plan_document(base).splitlines(keepends=True), plan_document(view).splitlines(keepends=True),
                         fromfile=f"revision {base['revision']}", tofile=f"revision {revision}",
                     ))
             return view
@@ -146,33 +225,37 @@ def require_plan_pin(db, workspace, session, pin, execution):
     view = read_plan_in(db, workspace, session)
     if plan_pin(view) != pin or _execution_pin(db, workspace, session, view) != execution:
         raise JournalConflict("Plan mode changed during admission. Submit the prompt again.")
+    if pin is not None:
+        _protect_plan_mode(db)
 
 
 def _protect_plan_mode(db):
     # Pre-plan writers can open ordinary turns in the same journal. The admission fence
     # also applies to those writers, before they can send a model request.
     db.execute("""
-        CREATE TRIGGER IF NOT EXISTS protect_session_plan BEFORE INSERT ON events
+        CREATE TRIGGER IF NOT EXISTS protect_session_plan_v2 BEFORE INSERT ON events
         WHEN NEW.kind='turn.opened' AND EXISTS (
             SELECT 1 FROM streams AS turn
             JOIN streams AS plan ON plan.workspace=turn.workspace AND plan.parent=turn.parent
             JOIN events AS latest ON latest.stream=plan.id AND latest.seq=plan.tail
             WHERE turn.id=NEW.stream AND turn.category='coding' AND plan.category='session-plan'
               AND json_extract(latest.body,'$.state') IN ('drafting','review','changes_requested')
-              AND (json_extract(NEW.body,'$.version') IS NOT 21
+              AND (coalesce(json_extract(NEW.body,'$.version'), 0) NOT IN (21,22)
                    OR json_extract(NEW.body,'$.plan_policy.version') IS NOT 1
                    OR json_extract(NEW.body,'$.plan_policy.at') IS NOT latest.seq)
         )
         BEGIN SELECT RAISE(ABORT,'An active plan requires a recorded read-only turn'); END
     """)
     db.execute("""
-        CREATE TRIGGER IF NOT EXISTS protect_planning_effects BEFORE INSERT ON events
+        CREATE TRIGGER IF NOT EXISTS protect_planning_effects_v2 BEFORE INSERT ON events
         WHEN NEW.kind IN ('effect.started', 'session_hook.started') AND EXISTS (
             SELECT 1 FROM events WHERE stream=NEW.stream AND seq=1 AND kind='turn.opened'
-                                  AND json_extract(body,'$.version')=21
+                                  AND json_extract(body,'$.version') IN (21,22)
         )
         BEGIN SELECT RAISE(ABORT,'Planning turns cannot start workspace effects'); END
     """)
+    db.execute("DROP TRIGGER IF EXISTS protect_session_plan")
+    db.execute("DROP TRIGGER IF EXISTS protect_planning_effects")
 
 
 def _append(journal, db, workspace, session, view, kind, body):
@@ -219,18 +302,21 @@ def planning_instruction(view):
         "Plan mode is active for this turn. Use local reads to investigate. "
         "Publish the complete plan with submit_plan before asking the operator to review it. "
         "Workspace effects are disabled until acceptance at a subsequent turn boundary.",
+        "When the operator's verifier check names are known, link them to observable acceptance criteria. "
+        "Keep each criterion ID stable across revisions.",
     ]
-    if markdown := view.get("markdown"):
-        chunks.extend(("", "Previous proposal:", markdown))
+    if view.get("markdown"):
+        chunks.extend(("", "Previous proposal:", plan_document(view)))
     if feedback := view.get("feedback"):
         chunks.extend(("", "Operator's requested changes:", feedback))
     return "\n".join(chunks)
 
 
-def _plan_text(args):
-    if set(args) == {"markdown"} and isinstance(markdown := args["markdown"], str):
+def _submitted_proposal(args, *, criteria_allowed):
+    allowed = {"markdown", "criteria"} if criteria_allowed else {"markdown"}
+    if set(args) <= allowed and isinstance(markdown := args.get("markdown"), str):
         if re.match(r"^# [^\r\n]+", markdown) and len(markdown.encode()) <= _MAX_PLAN and not _TERMINAL_CONTROL.search(markdown):
-            return markdown
+            return _proposal_payload(args)
     raise ValueError("Submit up to 16 KiB of Markdown beginning with a level-one heading")
 
 
@@ -238,7 +324,7 @@ async def record_plan_proposal(receipts, step, call):
     from wairu.sessions.coding_receipts import pending_interactive_in
     from wairu.sessions.turn_cancellation import require_no_cancel
 
-    markdown = _plan_text(call["arguments"])
+    payload = _submitted_proposal(call["arguments"], criteria_allowed=receipts.opened.get("version") == CRITERIA_PLAN_TURN_VERSION)
     journal, workspace, session = receipts.journal, receipts.workspace, receipts.parent
     view = await asyncio.to_thread(read_plan, journal, workspace, session)
     if view.get("turn") == receipts.id:
@@ -246,9 +332,9 @@ async def record_plan_proposal(receipts, step, call):
     if plan_pin(view) != receipts.opened.get("plan_policy"):
         raise JournalConflict("Plan mode changed before proposal publication")
     revision = view["at"] + 1
-    address = {"revision": revision, "digest": contract_digest({"markdown": markdown})}
+    address = {"revision": revision, "digest": contract_digest(payload)}
     body = {
-        "state": "review", **address, "markdown": markdown,
+        "state": "review", **address, **payload,
         "turn": receipts.id, "step": step, "call_id": call["id"],
     }
 
@@ -294,8 +380,8 @@ def format_plan(view):
         lines.append(f"Plan revision {revision} · {digest}")
         if view["state"] == "review":
             lines.extend((f"/plan accept {revision} {digest}", f"/plan revise {revision} {digest} FEEDBACK"))
-    if markdown := view.get("markdown"):
-        lines.extend(("", markdown))
+    if view.get("markdown"):
+        lines.extend(("", plan_document(view)))
     if feedback := view.get("feedback"):
         lines.extend(("", "Requested changes", feedback))
     if diff := view.get("diff"):
@@ -304,4 +390,4 @@ def format_plan(view):
 
 
 def plan_address(view):
-    return {key: view[key] for key in ("id", "at", "state", "revision", "digest") if key in view}
+    return {key: view[key] for key in ("id", "at", "state", "revision", "digest", "criteria") if key in view}

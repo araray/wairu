@@ -5,7 +5,12 @@ import logging
 import sqlite3
 from functools import partial
 
-from wairu.sessions.verified_goals import GoalRevisionChanged, _revision, read_verified_goal
+from wairu.sessions.verified_goals import (
+    GoalRevisionChanged,
+    _revision,
+    goal_view,
+    read_verified_goal,
+)
 
 logger = logging.getLogger(__name__)
 _FLAGS = {"--rounds": "limit", "--route": "route", "--budget": "budget"}
@@ -65,7 +70,7 @@ class ForegroundGoalDriver:
         self.view = {"state": outcome or "armed", "goal_id": goal["id"], "requested_at": at}
         if outcome is None:
             self.task = asyncio.create_task(self._run(at, request))
-        return goal, self.view
+        return goal_view(goal), self.view
 
     async def _run(self, at, request):
         from llmcore.exceptions import LLMCoreError

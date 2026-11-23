@@ -5,9 +5,20 @@ from uuid import uuid4
 
 import pytest
 
+from wairu.sessions import coding_receipts
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import JournalConflict, SessionJournal
-from wairu.sessions.session_plans import change_plan, plan_pin, read_plan, record_plan_proposal
+from wairu.sessions.session_plans import (
+    CRITERIA_PLAN_TURN_VERSION,
+    PLAN_TURN_VERSION,
+    change_plan,
+    plan_pin,
+    plan_proposal_tool,
+    read_plan,
+    record_plan_proposal,
+    validate_plan_criteria,
+)
+from wairu.sessions.verified_goals import _bind_criteria
 
 
 async def test_plan_admission_fences_old_openings_effects_and_concurrent_review(tmp_path):
@@ -68,3 +79,51 @@ async def test_plan_admission_fences_old_openings_effects_and_concurrent_review(
     inspected.load()
     assert inspected.status()["accepted_plan"] == execution
     assert read_plan(journal, workspace, session, execution=True)["execution"] is None
+
+
+async def test_structured_planning_upgrades_the_fence_and_preserves_an_open_legacy_turn(tmp_path, monkeypatch):
+    journal = SessionJournal(tmp_path / "journal")
+    workspace, session = str(tmp_path), "owner"
+    state = change_plan(journal, workspace, session, "on")
+    original = CodingReceipts(journal, workspace, parent=session)
+    with monkeypatch.context() as previous:
+        previous.setattr(coding_receipts, "CRITERIA_PLAN_TURN_VERSION", PLAN_TURN_VERSION)
+        await original.open_interactive(llmcore_session_id=session, plan_policy=plan_pin(state))
+    resumed = CodingReceipts(journal, workspace, original.id, parent=session)
+    resumed.load()
+    assert resumed.planning and resumed.opened["version"] == PLAN_TURN_VERSION
+    assert set(plan_proposal_tool(resumed.opened["version"]).parameters["properties"]) == {"markdown"}
+    criteria = [{"id": "compile", "description": "The result compiles.", "checks": ["syntax"]}]
+    call = {"id": "publish", "name": "submit_plan", "arguments": {"markdown": "# Existing plan"}}
+    with pytest.raises(ValueError, match="Markdown"):
+        await record_plan_proposal(resumed, 0, {**call, "arguments": {**call["arguments"], "criteria": criteria}})
+    await record_plan_proposal(resumed, 0, call)
+    await resumed.add("turn.closed", "", response="Ready", turn_id=resumed.id, session_id=session)
+
+    # Simulate a database that still has the version 21 admission trigger.
+    with journal.transaction(write=True) as db:
+        db.execute("DROP TRIGGER protect_session_plan_v2")
+        db.execute("""CREATE TRIGGER protect_session_plan BEFORE INSERT ON events
+            WHEN NEW.kind='turn.opened' AND json_extract(NEW.body, '$.version') IS NOT 21
+            BEGIN SELECT RAISE(ABORT, 'Old planning admission'); END""")
+    current = read_plan(journal, workspace, session)
+    upgraded = CodingReceipts(journal, workspace, parent=session)
+    await upgraded.open_interactive(llmcore_session_id=session, plan_policy=plan_pin(current))
+    assert upgraded.planning and upgraded.opened["version"] == CRITERIA_PLAN_TURN_VERSION
+    assert "criteria" in plan_proposal_tool(upgraded.opened["version"]).parameters["properties"]
+    with pytest.raises(sqlite3.IntegrityError, match="cannot start workspace effects"):
+        await upgraded.add("effect.started", "0/write", step=0, call_id="write", proof=None)
+    revised = {**call, "arguments": {**call["arguments"], "criteria": criteria}}
+    await record_plan_proposal(upgraded, 0, revised)
+    assert read_plan(journal, workspace, session)["criteria"] == criteria
+
+
+def test_plan_mapping_requires_unique_criteria_and_checks_from_the_enrolled_profile():
+    compile_check = {"id": "compile", "description": "The result compiles.", "checks": ["syntax"]}
+    with pytest.raises(ValueError, match="distinct lowercase"):
+        validate_plan_criteria([compile_check, compile_check])
+    with pytest.raises(ValueError, match="distinct verifier"):
+        validate_plan_criteria([{**compile_check, "checks": ["syntax", "syntax"]}])
+    with pytest.raises(ValueError, match="outside the pinned verifier profile: syntax"):
+        _bind_criteria([compile_check], ["behavior"])
+    assert _bind_criteria([compile_check], ["syntax", "behavior"]) == [compile_check]

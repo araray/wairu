@@ -14,6 +14,10 @@ _PROFILE_FILE_LIMIT = 32_768
 _CHECK_NAME = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 
 
+def valid_check_name(name: object) -> bool:
+    return isinstance(name, str) and _CHECK_NAME.fullmatch(name) is not None
+
+
 def _profile_payload(document):
     if set(document) != {"version", "checks"} or type(document["version"]) is not int or document["version"] != 1:
         raise ValueError("A verifier profile requires version = 1 and an ordered checks array")
@@ -25,7 +29,7 @@ def _profile_payload(document):
         if not isinstance(check, dict) or set(check) != {"name", "argv", "timeout_seconds"}:
             raise ValueError("Each verifier check requires name, argv and timeout_seconds")
         name, argv, timeout = check["name"], check["argv"], check["timeout_seconds"]
-        if not isinstance(name, str) or not _CHECK_NAME.fullmatch(name) or name in seen:
+        if not valid_check_name(name) or name in seen:
             raise ValueError("Verifier check names must be unique lowercase identifiers")
         seen.add(name)
         if (not isinstance(argv, list) or not 1 <= len(argv) <= 64

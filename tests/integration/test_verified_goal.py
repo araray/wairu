@@ -38,7 +38,7 @@ assert state.read_text() == "pass" and Path("answer.py").read_text() == "value =
 
 
 @pytest.fixture
-def candidate(plan_host):
+def candidate(plan_host, request):
     workspace, _, _, transport, command, env = plan_host
     git(workspace, "init", "-q", "-b", "main")
     git(workspace, "config", "user.name", "Goal Fixture")
@@ -54,6 +54,11 @@ def candidate(plan_host):
         ("syntax", [sys.executable, "-c", "compile(open('answer.py').read(), 'answer.py', 'exec')"]),
         ("behavior", [sys.executable, "check.py", str(state), str(entered)]),
     ]
+    if getattr(request, "param", None) == "independent-check":
+        gate = workspace.parent / "smoke-state"
+        gate.write_text("pass")
+        checks.append(("smoke", [sys.executable, "-c",
+                                 "from pathlib import Path; import sys; assert Path(sys.argv[1]).read_text() == 'pass'", str(gate)]))
     profile.write_text("version = 1\n" + "".join(
         f'\n[[checks]]\nname = "{name}"\nargv = {json.dumps(argv)}\ntimeout_seconds = 30\n'
         for name, argv in checks
@@ -109,6 +114,109 @@ def _goal_snapshot(plan_host, session):
     workspace, _, _, _, _, env = plan_host
     journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
     return read_verified_goal(journal, str(workspace), session)
+
+
+@pytest.mark.parametrize("candidate", ["independent-check"], indirect=True)
+async def test_structured_plan_criteria_follow_exact_candidate_receipts_and_waivers(plan_host, candidate):
+    workspace, connect, model, transport, _, _ = plan_host
+    cli, assignment, checkout, behavior_state, _ = candidate
+    smoke_state = workspace.parent / "smoke-state"
+    criteria = [
+        {"id": "answer", "description": "The result returns exactly two.", "checks": ["syntax", "behavior"]},
+        {"id": "readable", "description": "The updated file compiles.", "checks": ["syntax"]},
+    ]
+    draft = [{**criteria[0], "checks": ["syntax"]}, criteria[1]]
+    selected = draft
+    mapping = "answer · The result returns exactly two. · checks syntax, behavior"
+
+    def answer(body):
+        messages = body["messages"]
+        if transport.TITLE in json.dumps(messages) and not body.get("tools"):
+            return "Criterion approval fixture"
+        tools = {row["function"]["name"]: row["function"] for row in body["tools"]}
+        if "submit_plan" in tools:
+            assert "criteria" in tools["submit_plan"]["parameters"]["properties"]
+            call = "criteria-draft" if selected is draft else "criteria-reviewed"
+            if not transport.native_feedback(messages, call):
+                return call, "submit_plan", {"markdown": DRAFT, "criteria": selected}
+            return "The criteria are ready for review."
+        users = [m["content"] for m in messages if m["role"] == "user"]
+        if "Accepted plan revision" in users[-1]:
+            assert mapping in users[-1]
+            return "The approved requirements are visible."
+        prompts = [prompt for prompt in users if "Accepted plan:\n" in prompt]
+        assert mapping in prompts[-1]
+        if not transport.native_feedback(messages, "criterion-edit"):
+            return "criterion-edit", "patch_file", {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2"}
+        return "The candidate is ready. GOAL_COMPLETE"
+
+    model.answer = answer
+    author = EditorClient(workspace)
+    async with connect(author) as (connection, _):
+        session = await _new(connection, workspace)
+        await _prompt(connection, session, "/plan on")
+        first = (await _prompt(connection, session, "Draft the criteria.")).field_meta["wairu.dev/plan"]
+        assert first["criteria"] == draft
+        await _prompt(connection, session, f"/plan revise {first['revision']} {first['digest']} Add the behavior check")
+        selected = criteria
+        proposal = (await _prompt(connection, session, "Apply the requested mapping.")).field_meta["wairu.dev/plan"]
+        assert proposal["criteria"] == criteria and proposal["digest"] != first["digest"]
+        await _prompt(connection, session, "/plan show")
+        assert f"+- {mapping}" in _messages(author, "agent_message_chunk")
+        with pytest.raises(acp.RequestError):
+            await _prompt(connection, session, f"/plan accept {proposal['revision']} {first['digest']}")
+        await _prompt(connection, session, f"/plan accept {proposal['revision']} {proposal['digest']}")
+        tracked = (await _prompt(
+            connection, session, f"/goal track {assignment['assignment']} {proposal['revision']} {proposal['digest']}",
+        )).field_meta["wairu.dev/goal"]
+        await _prompt(connection, session, "Summarize the approved requirements before editing.")
+        assert "The approved requirements are visible." in _messages(author, "agent_message_chunk")
+    assert tracked["plan_criteria"] == criteria
+    assert [row["state"] for row in tracked["criterion_status"]] == ["pending", "pending"]
+    assert tracked["criteria"] == ["syntax", "behavior", "smoke"]
+
+    async def goal_cli(*items, code=0):
+        return await asyncio.to_thread(cli, "goal", *items, "--session", session, code=code)
+
+    budget = await asyncio.to_thread(cli, "budget", "create", "--usd", "1", "--max-output-tokens", "240")
+    run = await goal_cli("run", tracked["at"], "--rounds", 1, "--route", f"deepseek/{transport.MODEL}",
+                         "--budget", budget["budget_id"], "--verify-rounds")
+    assert run["outcome"] == "ready_for_review"
+    goal = run["goal"]
+    assert [row["state"] for row in goal["candidate_criterion_status"]["criteria"]] == ["passed", "passed"]
+    assert [row["state"] for row in goal["criterion_status"]] == ["pending", "pending"]
+
+    head = await asyncio.to_thread(write_commit, checkout, "answer.py", "value = 2\n")
+    await asyncio.to_thread(behavior_state.write_text, "fail")
+    await asyncio.to_thread(smoke_state.write_text, "fail")
+    verify = ("worktree", "verify-profile", assignment["assignment"], "--base", assignment["base"], "--head", head)
+    failed = await asyncio.to_thread(cli, *verify, code=1)
+    observed = await goal_cli("complete", goal["at"], assignment["base"], head, code=1)
+    assert [row["state"] for row in observed["criterion_status"]] == ["failed", "passed"]
+    behavior = observed["criterion_status"][0]["checks"][1]
+    assert behavior == failed["checks"][1]
+    waived = await goal_cli("waive", observed["at"], "behavior", "Reviewed this check failure.")
+    assert waived["criterion_status"][0]["state"] == "waived"
+    assert waived["criterion_status"][0]["checks"][1] == {**behavior, "waiver_at": waived["at"]}
+    still_active = await goal_cli("complete", waived["at"], assignment["base"], head, code=1)
+    assert still_active["state"] == "active"
+
+    await asyncio.to_thread(smoke_state.write_text, "pass")
+    await asyncio.to_thread(cli, *verify, "--round-id", uuid4().hex, code=1)
+    refreshed = await goal_cli("complete", still_active["at"], assignment["base"], head, code=1)
+    assert refreshed["criterion_status"][0]["state"] == "failed"
+    assert "waiver_at" not in refreshed["criterion_status"][0]["checks"][1]
+    renewed = await goal_cli("waive", refreshed["at"], "behavior", "Reviewed the current check failure.")
+    complete = await goal_cli("complete", renewed["at"], assignment["base"], head)
+    assert complete["state"] == "completed" and complete["criterion_status"][0]["state"] == "waived"
+    history = await goal_cli("history")
+    assert history["events"][-1]["criterion_status"] == complete["criterion_status"]
+
+    async with connect(EditorClient(workspace)) as (connection, _):
+        await _initialize(connection)
+        await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+        restored = (await _prompt(connection, session, "/goal status")).field_meta["wairu.dev/goal"]
+        assert restored["criterion_status"] == complete["criterion_status"]
 
 
 @pytest.mark.parametrize("repair", [True, False], ids=["repair", "unchanged"])

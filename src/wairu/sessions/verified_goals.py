@@ -17,7 +17,7 @@ from wairu.sessions.goal_waiver_signatures import (
 )
 from wairu.sessions.journal import JournalConflict, UninitializedJournal
 from wairu.sessions.schedule_rules import local_owner_uid
-from wairu.sessions.session_plans import read_plan_in
+from wairu.sessions.session_plans import read_plan_in, validate_plan_criteria
 from wairu.sessions.worktrees import Worktrees
 
 _CATEGORY = "verified-goal"
@@ -61,13 +61,16 @@ def _goal_in(db, workspace, session):
 
 
 def _version(body):
+    if "plan_criteria" in body:
+        return 5
     if "execution" in body:
         return 4 if body["execution"].get("verify_rounds") is True else 3
     return 2 if "waiver_signing" in body else 1
 
 
 def _snapshot(row):
-    body = json.loads(row["body"])
+    raw = row["body"]
+    body = dict(raw) if isinstance(raw, dict) else json.loads(raw)
     version = body.pop("version", None)
     has_policy = "waiver_signing" in body
     if (
@@ -75,6 +78,11 @@ def _snapshot(row):
         or (has_policy and not valid_policy(body["waiver_signing"]))
     ):
         raise JournalConflict("Unsupported verified goal contract")
+    if "plan_criteria" in body:
+        try:
+            _bind_criteria(body["plan_criteria"], body["criteria"])
+        except ValueError as exc:
+            raise JournalConflict("The recorded goal criteria differ from its required checks") from exc
     body.pop("decision", None)
     return {**body, "at": row["seq"]}
 
@@ -110,6 +118,14 @@ def _require_plan(db, workspace, session, revision, digest, *, at=None):
     return plan
 
 
+def _bind_criteria(criteria, names):
+    validate_plan_criteria(criteria)
+    missing = sorted({name for item in criteria for name in item["checks"]} - set(names))
+    if missing:
+        raise ValueError("Plan criteria reference checks outside the pinned verifier profile: " + ", ".join(missing))
+    return criteria
+
+
 def _track(journal, workspace, session, assignment, revision, digest):
     worktrees = Worktrees(journal, Path(workspace))
     with worktrees.coordinator.claim(wait_seconds=10):
@@ -130,10 +146,12 @@ def _track(journal, workspace, session, assignment, revision, digest):
                 return goal
             if goal["state"] in {"active", "paused"}:
                 raise JournalConflict("Complete or cancel the current verified goal before tracking a new one")
+            required = [check["name"] for check in profile["checks"]]
             body = {
                 **binding, "id": uuid4().hex, "state": "active",
                 "objective": plan["markdown"].splitlines()[0][2:].strip(),
-                "criteria": [check["name"] for check in profile["checks"]],
+                "criteria": required,
+                **({"plan_criteria": _bind_criteria(plan["criteria"], required)} if "criteria" in plan else {}),
             }
             return _append(journal, db, workspace, session, goal, "goal.tracked", body)
 
@@ -302,6 +320,43 @@ def _completion(goal, evidence):
     return {"state": "waived", "criteria": criteria}
 
 
+def _criterion_state(checks):
+    open_states = {check["state"] for check in checks if "waiver_at" not in check and check["state"] != "passed"}
+    if open_states - {"pending", "unconfirmed"}:
+        return "failed"
+    if open_states:
+        return "unconfirmed" if "unconfirmed" in open_states else "pending"
+    return "waived" if any("waiver_at" in check for check in checks) else "passed"
+
+
+def _criteria_status(criteria, observed):
+    result = []
+    for criterion in criteria:
+        checks = [observed.get(name, {"name": name, "state": "pending"}) for name in criterion["checks"]]
+        result.append({"id": criterion["id"], "description": criterion["description"],
+                       "state": _criterion_state(checks), "checks": checks})
+    return result
+
+
+def goal_view(goal):
+    """Project requirements against the same receipts and waiver rules as goal completion."""
+    if not (criteria := goal.get("plan_criteria")):
+        return goal
+    evidence = goal.get("evidence", {})
+    committed = {}
+    for check in evidence.get("checks", []):
+        waiver = None if check["state"] == "passed" else _eligible_waiver(goal, evidence, check)
+        committed[check["name"]] = {**check, **({"waiver_at": waiver["at"]} if waiver else {})}
+    view = {**goal, "criterion_status": _criteria_status(criteria, committed)}
+    candidate = goal.get("execution", {}).get("round", {}).get("verification", {})
+    if checks := candidate.get("checks"):
+        view["candidate_criterion_status"] = {
+            "verification": candidate["id"], "state": candidate["state"],
+            "criteria": _criteria_status(criteria, {check["name"]: check for check in checks}),
+        }
+    return view
+
+
 def _complete(journal, workspace, session, at, base, head):
     goal = _require_active(journal, workspace, session, at)
     worktrees = Worktrees(journal, Path(workspace))
@@ -337,6 +392,11 @@ def _history(journal, workspace, session, after):
             event["completion"] = body["completion"]
         if row["kind"] in {"goal.round.opened", "goal.round.settled"}:
             event["round"] = body["execution"]["round"]
+        if "plan_criteria" in body:
+            view = goal_view(_snapshot(row))
+            event["criterion_status"] = view["criterion_status"]
+            if "candidate_criterion_status" in view:
+                event["candidate_criterion_status"] = view["candidate_criterion_status"]
         events.append(event)
     return {"events": events, "next_after": events[-1]["at"] if len(rows) > _HISTORY_PAGE else None}
 
@@ -348,6 +408,10 @@ def _revision(value):
 
 
 def verified_goal_command(journal, workspace, session, arguments):
+    return goal_view(_verified_goal_command(journal, workspace, session, arguments))
+
+
+def _verified_goal_command(journal, workspace, session, arguments):
     action, *rest = (arguments.strip() or "status").split(maxsplit=1)
     if action == "waive" and rest:
         parts = rest[0].split(maxsplit=2)
@@ -390,6 +454,8 @@ def format_verified_goal(goal):
                 line += f" · round {round_['ordinal']} {round_['state']} · batch {round_['batch']}"
                 if candidate := round_.get("verification"):
                     line += f" · candidate checks {candidate['state']} · {candidate['id']}"
+            if criteria := event.get("criterion_status"):
+                line += " · " + ", ".join(f"{item['id']} {item['state']}" for item in criteria)
             lines.append(line)
         if goal["next_after"] is not None:
             lines.append(f"More history · /goal history {goal['next_after']}")
@@ -420,6 +486,16 @@ def format_verified_goal(goal):
             lines.append(f"Verifier round {evidence['round']}")
     if goal.get("completion", {}).get("state") == "waived":
         lines.append("Completion includes operator waivers")
+    view = goal_view(goal)
+    sections = (("Acceptance criteria", view.get("criterion_status")),
+                ("Candidate criteria", view.get("candidate_criterion_status", {}).get("criteria")))
+    for label, criteria in sections:
+        if not criteria:
+            continue
+        lines.append(label)
+        for item in criteria:
+            check_names = ", ".join(check["name"] for check in item["checks"])
+            lines.append(f"  {item['id']} · {item['state']} · {item['description']} · {check_names}")
     checks = {check["name"]: check for check in evidence.get("checks", [])}
     for name in goal["criteria"]:
         check = checks.get(name, {})
