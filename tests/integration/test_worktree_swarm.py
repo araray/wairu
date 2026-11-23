@@ -64,7 +64,7 @@ record = JournalWriter.record
 async def before_memo(self, command, kind, body, **options):
     if os.getenv("CUT_COUNCIL_MEMO") and kind == "council.closed":
         os.killpg(os.getpid(), signal.SIGKILL)
-    await record(self, command, kind, body, **options)
+    return await record(self, command, kind, body, **options)
 
 JournalWriter.record = before_memo
 from wairu.sessions.swarm_receipts import SwarmReceipts

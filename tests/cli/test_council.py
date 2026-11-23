@@ -181,6 +181,7 @@ def test_latest_ballots_keep_transitive_source_grants(tmp_path, monkeypatch):
     subprocess.run(["git", "init", "-q"], check=True)
     secret = "PRIVATE_EVIDENCE_FOR_FIRST_TWO_VOTERS"
     (tmp_path / "private.txt").write_text(secret + "\n")
+    capture = tmp_path / "ballots.jsonl"
 
     def echo(brief, target):
         route, _, instance = target.partition("#")
@@ -199,7 +200,7 @@ def test_latest_ballots_keep_transitive_source_grants(tmp_path, monkeypatch):
         tmp_path, monkeypatch, ["one=p/a", "two=q/b", "three=t/c"],
         {"p:a#p": echo, "q:b#q": echo, "t:c#t": ("B", "c")},
         "--source-workspace", "--cite", "one=private.txt:1-1", "--cite", "two=private.txt:1-1",
-        "--order", "fixed", "--knowledge", "latest", "--max-rounds", "2",
+        "--order", "fixed", "--knowledge", "latest", "--max-rounds", "2", "--trace-file", str(capture),
     )
     assert run.exit_code == 0, (run.output, run.exception)
     memo = json.loads(run.stdout)
@@ -213,6 +214,15 @@ def test_latest_ballots_keep_transitive_source_grants(tmp_path, monkeypatch):
             assert brief["earlier_ballots"] == withheld and brief["source_passages"] == []
             if "previous_round" in brief:
                 assert brief["previous_round"][:2] == withheld
+    trace = CliRunner().invoke(app, ["trace", "timeline", str(capture)])
+    assert trace.exit_code == 0 and secret not in trace.stdout, (trace.output, trace.exception)
+    third_starts = [row for row in json.loads(trace.stdout)["events"]
+                    if row["kind"] == "seat.started" and row["ordinal"] == 3]
+    assert len(third_starts) == 2
+    for row in third_starts:
+        assert [(ballot["ordinal"], ballot["state"]) for ballot in row["peer_ballots"]] == [
+            (1, "withheld"), (2, "withheld"),
+        ]
 
 
 def test_council_uses_selected_swarm_evidence_and_sealed_previous_round(tmp_path, monkeypatch):
