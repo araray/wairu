@@ -31,6 +31,7 @@ def prepare(routes, monkeypatch, settings, *, recovery=False, historical_image=F
     with path.open("a") as stream:
         stream.write('\n[wairu.compaction]\nkeep_recent=2\n' + settings + '\n')
         stream.write('\n[wairu.project]\nscoped_instructions=true\n')
+    (root / ".git").mkdir()
     (root / "AGENTS.md").write_text("Keep the current workspace scope.")
     (root / "example.py").write_text("value = 42\n")
     (root / "sessions").mkdir()
