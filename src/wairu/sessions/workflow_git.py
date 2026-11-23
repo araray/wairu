@@ -1,12 +1,11 @@
 """Use a bounded, immutable Git comparison as a workflow file roster."""
 
 import asyncio
-import hashlib
 import os
 import re
 from pathlib import Path
 
-from wairu.git_environment import GitOutputLimit, read_git_output
+from wairu.git_environment import GitOutputLimit, git_blob_hasher, read_git_output
 from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.workflow_artifacts import SOURCE_LIMIT
@@ -89,8 +88,7 @@ def _parse_diff(raw, *, repo, root, scope, oid_width, max_items):
 
 
 def _blob_revision(blob, content):
-    digest = hashlib.sha256() if len(blob) == 64 else hashlib.sha1(usedforsecurity=False)
-    digest.update(f"blob {len(content)}\0".encode("ascii"))
+    digest = git_blob_hasher(blob, len(content))
     digest.update(content)
     if digest.hexdigest() != blob:
         raise ValueError("Git returned bytes that differ from the selected blob identity")

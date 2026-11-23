@@ -1,8 +1,13 @@
 """Discover Git state from the selected checkout instead of inherited overrides."""
 
 import asyncio
+import hashlib
 import os
+import subprocess
+from contextlib import contextmanager
 from pathlib import Path
+from threading import Event, Thread
+from time import monotonic
 
 _REPO_ENV = frozenset(
     {
@@ -34,6 +39,73 @@ def repository_environment() -> dict[str, str]:
 
 class GitOutputLimit(ValueError):
     """A command exceeded the complete output budget."""
+
+
+def git_blob_hasher(oid: str, size: int):
+    digest = hashlib.sha256() if len(oid) == 64 else hashlib.sha1(usedforsecurity=False)
+    digest.update(f"blob {size}\0".encode("ascii"))
+    return digest
+
+
+@contextmanager
+def git_blob_blocks(cwd: Path, oid: str, size: int, *, stop: Event | None = None, timeout: float = 10):
+    """Own one bounded Git process and verify its complete object on exhaustion."""
+    if len(oid) not in (40, 64) or any(c not in "0123456789abcdef" for c in oid) or size < 0:
+        raise ValueError("Expected a complete Git blob identity and byte count")
+    deadline = monotonic() + timeout
+    finished = Event()
+    if stop is not None and stop.is_set():
+        raise InterruptedError("Git blob read cancelled")
+    try:
+        process = subprocess.Popen(
+            ["git", "--no-pager", "--no-replace-objects", "-C", str(cwd), "cat-file", "blob", oid],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env={**repository_environment(), "LC_ALL": "C", "GIT_ALLOW_PROTOCOL": ""},
+        )
+    except OSError as exc:
+        raise ValueError("Could not start Git in the selected workspace") from exc
+
+    def kill():
+        if process.poll() is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+
+    def watch():
+        while not finished.wait(max(0, min(0.05, deadline - monotonic()))):
+            if (stop is not None and stop.is_set()) or monotonic() >= deadline:
+                kill()
+                return
+
+    def blocks():
+        assert process.stdout is not None
+        digest = git_blob_hasher(oid, size)
+        count = 0
+        while block := process.stdout.read(min(65536, size - count + 1)):
+            count += len(block)
+            if count > size:
+                raise ValueError("Git returned more bytes than the selected object length")
+            digest.update(block)
+            yield block
+        status = process.wait()
+        if stop is not None and stop.is_set():
+            raise InterruptedError("Git blob read cancelled")
+        if monotonic() >= deadline:
+            raise ValueError("Git blob read did not complete within its time limit")
+        if status or count != size or digest.hexdigest() != oid:
+            raise ValueError("Git returned bytes that differ from the selected blob identity")
+
+    watcher = Thread(target=watch, daemon=True)
+    watcher.start()
+    try:
+        yield blocks()
+    finally:
+        finished.set()
+        kill()
+        with process:
+            pass
+        watcher.join()
 
 
 async def read_git_output(cwd: Path, *args: str, limit: int) -> bytes:

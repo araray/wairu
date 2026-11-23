@@ -29,6 +29,7 @@ from wairu.sessions.council_sources import (
     packet_at,
     prepare_comparison,
     refresh_arguments,
+    scan_evidence_in_thread,
     select_claim_pair,
 )
 from wairu.sessions.journal import CoordinatorBusy, JournalConflict, JournalWriter, default_journal
@@ -362,7 +363,7 @@ async def consult_options(
     else:
         evidence = await asyncio.to_thread(swarm_evidence, swarm, member) if swarm else None
     source_packet = (
-        await asyncio.to_thread(
+        await scan_evidence_in_thread(
             freeze_evidence, cite, cite_read, cite_index, [s.name for s in seats], source_ref or "HEAD",
             cite_search=cite_search,
         ) if cite or cite_read or cite_index or cite_search else None
@@ -676,7 +677,7 @@ async def _continue_council(
                 if accepted:
                     refresh = accepted["body"]["applied_sources"]
                 else:
-                    preview, refresh = await asyncio.to_thread(
+                    preview, refresh = await scan_evidence_in_thread(
                         prepare_comparison,
                         council_id,
                         saved.events,
@@ -1304,7 +1305,7 @@ async def council_evidence_snapshot(args: str) -> tuple[dict, bool]:
         options = dict(context.params)
     as_json = options.pop("json_output")
     claims = options.pop("claims")
-    snapshot = await asyncio.to_thread(inspect_sources, **options)
+    snapshot = await scan_evidence_in_thread(inspect_sources, **options)
     return select_claim_pair(snapshot, claims), as_json
 
 
@@ -1351,7 +1352,7 @@ async def council_command(session: REPLSession, args: str) -> str:
                 for r in rows
             ) or "No matching worker reads."
         if verb == "sources":
-            report = await asyncio.to_thread(compare_sources, **context.params)
+            report = await scan_evidence_in_thread(compare_sources, **context.params)
             lines = [f"Source comparison · round {report['round']} · seal {report['seal_seq']}"]
             if index := report.get("compared_index"):
                 lines.append(f"Compared index · {index['id']} · {index['seal_scope']}")

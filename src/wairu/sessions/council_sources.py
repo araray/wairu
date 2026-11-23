@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
 import subprocess
 from dataclasses import asdict
 from pathlib import Path, PurePosixPath
+from threading import Event
 
-from wairu.git_environment import repository_environment
+from wairu.git_environment import git_blob_blocks, repository_environment
 from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.swarm_reads import read_receipts
@@ -17,6 +19,16 @@ from wairu.sessions.swarm_reads import read_receipts
 GIT_SCHEMA = "wairu.council.git-passages.v1"
 INDEX_SCHEMA = "wairu.council.index-passages.v1"
 MIXED_SCHEMA = "wairu.council.mixed-passages.v1"
+_GIT_BLOB_LIMIT = 8 * 1024 * 1024
+_PASSAGE_BYTES = 65_536
+
+
+async def scan_evidence_in_thread(operation, *args, **kwargs):
+    stop = Event()
+    try:
+        return await asyncio.to_thread(operation, *args, stop=stop, **kwargs)
+    finally:
+        stop.set()
 
 
 def source_origin(row: dict) -> str:
@@ -42,7 +54,7 @@ def _git(*args: str) -> bytes:
             capture_output=True,
             timeout=10,
             check=True,
-            env=repository_environment(),
+            env={**repository_environment(), "LC_ALL": "C", "GIT_ALLOW_PROTOCOL": ""},
         )
     except (subprocess.SubprocessError, FileNotFoundError) as exc:
         raise ValueError("Could not read the selected Git revision in this workspace") from exc
@@ -60,22 +72,54 @@ class UnsupportedSource(ValueError):
     """The entry exists but cannot supply a bounded regular text blob."""
 
 
-def _blob(commit: str, source: str) -> tuple[bytes | None, str | None]:
+def _blob(commit: str, source: str) -> tuple[int | None, str | None]:
     listing = _git("ls-tree", "-z", commit, "--", source)
     if not listing:
         return None, None
     record, _, name = listing.removesuffix(b"\0").partition(b"\t")
     mode, kind, oid = record.split()
-    if name != os.fsencode(source) or kind != b"blob" or mode not in (b"100644", b"100755"):
+    if (name != os.fsencode(source) or kind != b"blob" or mode not in (b"100644", b"100755")
+            or len(oid) != len(commit) or not re.fullmatch(rb"[0-9a-f]+", oid)):
         raise UnsupportedSource(f"Expected a regular Git file for {source}")
     revision = oid.decode("ascii")
-    if int(_git("cat-file", "-s", revision)) > 8 * 1024 * 1024:
+    length = int(_git("cat-file", "-s", revision))
+    if length < 0 or length > _GIT_BLOB_LIMIT:
         raise UnsupportedSource(f"Cited file exceeds 8 MiB: {source}")
-    content = _git("cat-file", "blob", revision)
+    return length, revision
+
+
+def _scan_blob(source, revision, size, windows, comparisons=(), *, stop=None, expected_revision=None):
+    try:
+        from semantiscan.indexing.passage_stream import (
+            PassageWindow, SourceChanged, SourceLimit, SourceNotText, scan_source,
+        )
+    except ImportError:
+        return _scan_resident_blob(source, revision, size, windows, comparisons, stop, expected_revision)
+    try:
+        with git_blob_blocks(Path.cwd(), revision, size, stop=stop) as blocks:
+            result = scan_source(
+                source, revision, blocks, windows=[PassageWindow(*coords) for coords in windows],
+                comparisons=comparisons, input_limit=_GIT_BLOB_LIMIT, passage_limit=_PASSAGE_BYTES,
+                expected_revision=expected_revision,
+            )
+    except SourceChanged as exc:
+        raise ValueError(f"Worker read belongs to a different file revision: {source}") from exc
+    except SourceNotText as exc:
+        raise UnsupportedSource(f"Citation requires a text file in {source}") from exc
+    except UnicodeDecodeError as exc:
+        raise UnsupportedSource(f"Citation requires UTF-8 text in {source}") from exc
+    except SourceLimit as exc:
+        raise ValueError("Selected source passages exceed 64 KiB") from exc
+    return result.passages, result.comparisons
+
+
+def _scan_resident_blob(source, revision, size, windows, comparisons, stop, expected_revision):
+    """Older Semantiscan installations keep the bounded resident-blob behavior."""
+    with git_blob_blocks(Path.cwd(), revision, size, stop=stop) as blocks:
+        content = b"".join(blocks)
     try:
         from semantiscan.indexing.passages import validate_utf8_source
     except ImportError:
-        # Earlier source-passage producers can still qualify a bounded Git blob.
         validate_utf8_source = bytes.decode
     try:
         validate_utf8_source(content)
@@ -83,7 +127,17 @@ def _blob(commit: str, source: str) -> tuple[bytes | None, str | None]:
         raise UnsupportedSource(f"Citation requires UTF-8 text in {source}") from exc
     if b"\0" in content:
         raise UnsupportedSource(f"Citation requires a text file in {source}")
-    return content, revision
+    if expected_revision is not None and byte_revision(content) != expected_revision:
+        raise ValueError(f"Worker read belongs to a different file revision: {source}")
+    span_type = passage_type()
+    passages = []
+    for coords in windows:
+        locate = span_type.from_lines if len(coords) == 2 else getattr(span_type, "from_display_window", None)
+        if not callable(locate):
+            raise ValueError("Worker citations require Semantiscan with display window support")
+        passages.append(locate(source, revision, content, *coords))
+    observed = [span.compare(granted=True, current=content, revision=revision) for span in comparisons]
+    return passages, observed
 
 
 def _checked_read(batch: str, address: str) -> dict:
@@ -104,33 +158,25 @@ def _checked_read(batch: str, address: str) -> dict:
     return row
 
 
-def _read_passage(span_type, row, revision, content, file_digest):
-    if file_digest != row["revision"]:
-        raise ValueError(f"Worker read belongs to a different file revision: {row['source']}")
-    locate = getattr(span_type, "from_display_window", None)
-    if not callable(locate):
-        raise ValueError("Worker citations require Semantiscan with display window support")
-    span = locate(
-        row["source"],
-        revision,
-        content,
-        row["first"],
-        row["last"],
-        row["first_column"],
-        row["end_column"],
-    )
+def _verify_read_passage(row, span):
     # Keep empty trailing display rows when the selected span ends at column zero.
     lines = re.split(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]", span.text)
     numbered = [f"{n}|{line}" for n, line in enumerate(lines, row["first"])]
     if contract_digest({"lines": numbered}) != row["rows_sha256"]:
         raise ValueError("Git passage differs from the worker's displayed rows")
-    return span
+
+
+def _coordinates(selection, receipts):
+    if not isinstance(selection, str):
+        return selection
+    row = receipts[selection]
+    return row["first"], row["last"], row["first_column"], row["end_column"]
 
 
 def freeze_sources(
-    specs: list[str], seats: list[str], ref: str, reads: list[str] | None = None
+    specs: list[str], seats: list[str], ref: str, reads: list[str] | None = None, *, stop=None,
 ) -> dict:
-    span_type = passage_type()
+    passage_type()
     commit = _commit(ref)
     by_source = {}
     grants = {seat: [] for seat in seats}
@@ -162,17 +208,19 @@ def freeze_sources(
     entries = {}
     packet_bytes = 0
     for source, ranges in by_source.items():
-        content, revision = _blob(commit, source)
-        if content is None:
+        size, revision = _blob(commit, source)
+        if size is None:
             raise ValueError(f"Missing cited source {source}")
-        file_digest = (
-            byte_revision(content) if any(isinstance(key, str) for key in ranges) else None
+        expected = {receipts[key]["revision"] for key in ranges if isinstance(key, str)}
+        if len(expected) > 1:
+            raise ValueError(f"Worker reads reference different file revisions: {source}")
+        passages, _ = _scan_blob(
+            source, revision, size, [_coordinates(selection, receipts) for selection in ranges], stop=stop,
+            expected_revision=next(iter(expected), None),
         )
-        for selection in ranges:
+        for selection, span in zip(ranges, passages, strict=True):
             if isinstance(selection, str):
-                span = _read_passage(span_type, receipts[selection], revision, content, file_digest)
-            else:
-                span = span_type.from_lines(source, revision, content, *selection)
+                _verify_read_passage(receipts[selection], span)
             entry_id = span.entry_id
             ranges[selection] = entry_id
             if entry_id in entries:
@@ -269,9 +317,9 @@ def freeze_index_sources(specs: list[str], seats: list[str], search_specs=None) 
                    search_hits=search_origins)
 
 
-def freeze_evidence(cite, cite_read, cite_index, seats, source_ref, cite_search=None):
+def freeze_evidence(cite, cite_read, cite_index, seats, source_ref, cite_search=None, *, stop=None):
     """Resolve both sources before any provider or council admission."""
-    git = freeze_sources(cite or [], seats, source_ref, cite_read) if cite or cite_read else None
+    git = freeze_sources(cite or [], seats, source_ref, cite_read, stop=stop) if cite or cite_read else None
     indexed = freeze_index_sources(cite_index or [], seats, cite_search) if cite_index or cite_search else None
     if git is None:
         return indexed
@@ -406,11 +454,12 @@ def compare_sources(
     show_passages: bool = False,
     *,
     against_index: str | None = None,
+    stop=None,
 ) -> dict:
     events = list(default_journal().replay(str(Path.cwd().resolve()), "council", council_id))
     report, successor = prepare_comparison(
         council_id, events, against, allow_source, number, replace or [],
-        against_index=against_index,
+        against_index=against_index, stop=stop,
     )
     if show_passages:
         original = packet_at(events, report["seal_seq"])
@@ -452,7 +501,7 @@ def refresh_arguments(report, allow_source, replace):
 
 
 def inspect_sources(
-    council_id, against, allow_source, number, replace, *, recorded_only=False, against_index=None,
+    council_id, against, allow_source, number, replace, *, recorded_only=False, against_index=None, stop=None,
 ):
     """Project one sealed round, preserving the comparison's disclosure and approval scope."""
     from wairu.sessions.council_review import OWNER_VERSIONS, CouncilReview
@@ -460,7 +509,7 @@ def inspect_sources(
     events = list(default_journal().replay(str(Path.cwd().resolve()), "council", council_id))
     report, successor = prepare_comparison(
         council_id, events, against, allow_source, number, replace, recorded_only=recorded_only,
-        against_index=against_index,
+        against_index=against_index, stop=stop,
     )
     packet = packet_at(events, report["seal_seq"])
     passages = _visible_passages(report, packet, successor["packet"])
@@ -614,13 +663,7 @@ def _claim_excerpt(span, claim):
     return excerpt
 
 
-def _inspect_claim(span, claim, content, revision, granted, unsupported, successor):
-    excerpt = _claim_excerpt(span, claim)
-    observed = (
-        {"status": "unverifiable"}
-        if unsupported
-        else excerpt.compare(granted=granted, current=content, revision=revision)
-    )
+def _inspect_claim(claim, observed, successor):
     return {
         "field": claim["field"],
         "entry_id": claim["entry_id"],
@@ -692,7 +735,7 @@ def _comparison_index_id(packet, against, against_index):
 
 def prepare_comparison(
     council_id, events, against, allow_source, number, replace, *, recorded_only=False,
-    against_index=None,
+    against_index=None, stop=None,
 ):
     """Freeze the successor from exactly the source bytes inspected in the comparison."""
     seals = [
@@ -738,23 +781,46 @@ def prepare_comparison(
         unsupported = False
         origin = "index" if chunk is not None else "git"
         granted = (origin, source) in grants
+        observations = None
+        selected = {}
+        originals = {key: _restore(row) for key, row in rows}
+        claim_spans = {
+            key: [(seat, claim, _claim_excerpt(originals[key], claim))
+                  for seat, claim in claims_by_entry.get(key, [])]
+            for key, _ in rows
+        } if not recorded_only else {}
         if chunk is not None:
             content, revision = indexed.get(chunk, (None, None))
         elif granted and not recorded_only:
             try:
-                content, revision = _blob(commit, source)
+                size, revision = _blob(commit, source)
+                if size is not None:
+                    probes = []
+                    for key in originals:
+                        probes.append(originals[key])
+                        probes.extend(span for _, _, span in claim_spans[key])
+                    windows = {key: replacements[key] for key in originals if key in replacements}
+                    passages, scanned = _scan_blob(
+                        source, revision, size, list(windows.values()), probes, stop=stop,
+                    )
+                    selected = dict(zip(windows, passages, strict=True))
+                    observations = iter(scanned)
             except UnsupportedSource:
                 unsupported = True
+
+        def observe(span):
+            if unsupported:
+                return {"status": "unverifiable"}
+            if observations is not None:
+                return next(observations)
+            return span.compare(granted=granted, current=content, revision=revision)
+
         for key, row in rows:
-            span = _restore(row)
+            span = originals[key]
             if recorded_only:
                 comparisons[key] = {"status": "recorded" if granted else "withdrawn"}
-            elif unsupported:
-                comparisons[key] = {"status": "unverifiable"}
             else:
-                comparisons[key] = span.compare(
-                    granted=granted, current=content, revision=revision
-                )
+                comparisons[key] = observe(span)
             item = comparisons[key]
             item["entry_id"] = key
             if mixed:
@@ -763,11 +829,14 @@ def prepare_comparison(
                 item["source"] = source
             successor = None
             if key in replacements:
-                if content is None:
+                if key in selected:
+                    successor = selected[key]
+                elif content is not None:
+                    successor = span_type.from_lines(source, revision, content, *replacements[key])
+                else:
                     raise ValueError(
                         "Replacement needs readable text at the compared revision"
                     )
-                successor = span_type.from_lines(source, revision, content, *replacements[key])
                 item.update(status="replaced", start=successor.start, end=successor.end)
             elif item["status"] in {"unchanged", "reanchored"}:
                 successor = span_type(source, revision, item["start"], item["end"], span.text)
@@ -786,17 +855,16 @@ def prepare_comparison(
                 item.update(successor_id=next_id, content_sha256=successor.content_sha256)
                 successor_entries[next_id] = entry
                 mapping[key] = next_id
-            for seat, claim in claims_by_entry.get(key, []):
-                if recorded_only:
+            if recorded_only:
+                for seat, claim in claims_by_entry.get(key, []):
                     check = {
                         "field": claim["field"], "entry_id": key,
                         "status": item["status"], "in_successor": False,
                     }
-                else:
-                    check = _inspect_claim(
-                        span, claim, content, revision, granted, unsupported, successor
-                    )
-                claim_checks[seat].append(check)
+                    claim_checks[seat].append(check)
+            else:
+                for seat, claim, excerpt in claim_spans[key]:
+                    claim_checks[seat].append(_inspect_claim(claim, observe(excerpt), successor))
     seats = []
     for member in events[0]["body"]["roster"]:
         seat = member["seat"]
