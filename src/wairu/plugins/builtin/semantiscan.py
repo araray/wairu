@@ -269,9 +269,9 @@ class SemantiscanPlugin(WairuPlugin):
 
     @tool(
         description=(
-            "Search the indexed codebase for code chunks relevant to a "
-            "query. Returns ranked code snippets with file paths and "
-            "relevance scores."
+            "Search indexed code for relevant chunks with paths and line numbers. "
+            "Use strategy='sparse' for keyword search without embeddings, "
+            "or 'hybrid' to combine keyword and semantic ranking."
         ),
         risk_level="low",
         idempotent=True,
@@ -281,16 +281,17 @@ class SemantiscanPlugin(WairuPlugin):
         query: str,
         top_k: int = 0,
         collection: str = "",
+        strategy: str = "",
     ) -> dict[str, Any]:
         """Search indexed code for relevant chunks.
 
-        Performs semantic search over the vector store and returns the
-        top-k most relevant code chunks.
+        Returns the top-k code chunks for the selected ranking strategy.
 
         Args:
             query: Natural language search query.
             top_k: Number of results to return (0 = use default).
             collection: Collection name (default: configured collection).
+            strategy: Ranking strategy (default: configured strategy).
 
         Returns:
             Dict with ``status``, ``query``, ``results`` list, and
@@ -298,17 +299,18 @@ class SemantiscanPlugin(WairuPlugin):
             ``score``, ``start_line``, ``end_line``.
         """
         target = collection or self.collection
+        strategy = strategy or self.strategy
         try:
             if self._workspace_index is not None:
                 return await self._workspace_index.search(
                     self._get_api(), query, target, top_k=top_k if top_k > 0 else self.top_k,
-                    strategy=self.strategy, retrieval_config=self._get_config_dict().get("retrieval"),
+                    strategy=strategy, retrieval_config=self._get_config_dict().get("retrieval"),
                 )
             batch = await self._get_api().retrieve(
                 query,
                 collection=target,
                 top_k=top_k if top_k > 0 else self.top_k,
-                strategy=self.strategy,
+                strategy=strategy,
                 retrieval_config=self._get_config_dict().get("retrieval"),
             )
 

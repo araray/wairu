@@ -47,7 +47,7 @@ async def main():
         api.index_codebase = park_after_write
     if mode == "observe":
         result = await index.search(api, "example", "default", top_k=1,
-                                    strategy="vector", retrieval_config=None)
+                                    strategy="hybrid", retrieval_config=None)
     else:
         result = await index.build(api, ".", "default", {})
     print(json.dumps({"result": result, "stored": await api.list_collections()}), flush=True)
@@ -102,6 +102,7 @@ def test_interrupted_build_is_reclaimed_and_the_old_index_remains_searchable(tmp
 
     observed = run("observe")
     assert observed["result"]["generation"] == active
+    assert observed["result"]["retrieval_components"] == ["bm25", "vector"]
     assert observed["result"]["results"][0]["file_path"] == "sample.py"
     assert set(observed["stored"]) == {active_name, staged_name}
 
@@ -109,6 +110,8 @@ def test_interrupted_build_is_reclaimed_and_the_old_index_remains_searchable(tmp
     other_store[4] = str(tmp_path / "other-chroma")
     elsewhere = run("build", command=other_store)
     assert elsewhere["result"]["staging_reclaimed"] == 0
+    keywords = tmp_path / "journal" / "keyword-index"
+    assert not (keywords / f"{staged_name.removeprefix('wairu-code-')}.sqlite3").exists()
 
     recovered = run("build")
     assert recovered["result"]["status"] == "success"

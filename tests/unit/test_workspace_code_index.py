@@ -82,7 +82,8 @@ async def test_checkout_isolation_dirty_rename_and_verified_prompt(
     assert first_index["chunks_stored"] == 2
     first_hits = await first_plugin.search_code("symbol", collection="review")
     assert first_hits["count"] == 2, first_hits
-    assert first_hits["degradation"] == ["sparse_unavailable"], first_hits
+    assert first_hits["degradation"] == [], first_hits
+    assert first_hits["retrieval_components"] == ["bm25", "vector"]
     hit = next(hit for hit in first_hits["results"] if hit["file_path"] == "sample.py")
     assert (hit["file_revision"], hit["start_line"], hit["end_line"]) == (
         byte_revision(original),
@@ -110,6 +111,88 @@ async def test_checkout_isolation_dirty_rename_and_verified_prompt(
     current = await first_plugin.search_code("symbol", collection="review")
     assert {hit["file_path"] for hit in current["results"]} == {"current.py", "renamed.py"}
     assert current["withheld"] == []
+
+
+@pytest.mark.asyncio
+async def test_keyword_only_candidates_survive_hybrid_ranking_and_vector_outages(
+    repositories,
+    backend,
+    monkeypatch,
+):
+    from semantiscan.exceptions import RetrievalError
+    from semantiscan.models.queries import RetrievalBatch
+
+    workspace, second = repositories
+    source = workspace / "config.py"
+    source.write_text("def loadProjectConfig(): return 1\n")
+    (workspace / "elsewhere.py").write_text("def ignore_this(): return 2\n")
+    (second / "foreign.py").write_text("def loadProjectConfig(): return 9\n")
+    other, _ = await plugin_for(second, backend, monkeypatch)
+    assert (await other.index_code())["status"] == "success"
+    plugin, chat = await plugin_for(workspace, backend, monkeypatch)
+    index = await plugin.index_code()
+    assert index["status"] == "success" and index["keyword_index"]
+
+    physical = f"wairu-code-{index['generation']}"
+    hits = await backend.retrieve("irrelevant", collection=physical, strategy="vector")
+    unrelated = next(hit for hit in hits.results if hit.source_file == "elsewhere.py")
+    retrieval = AsyncMock(return_value=RetrievalBatch(results=[unrelated]))
+    monkeypatch.setattr(backend, "retrieve", retrieval)
+    hybrid = await plugin.search_code("loadProjectConfig", top_k=1)
+    assert hybrid["retrieval_components"] == ["bm25", "vector"]
+    assert [(hit["file_path"], hit["strategy"]) for hit in hybrid["results"]] == [
+        ("config.py", "hybrid_rrf"),
+    ]
+
+    retrieval.side_effect = RetrievalError("embeddings unavailable")
+    degraded = await plugin.search_code("loadProjectConfig", top_k=1)
+    assert degraded["degradation"] == ["vector_unavailable"]
+    assert degraded["results"][0]["strategy"] == "bm25"
+    retrieval.reset_mock()
+    sparse = await plugin.search_code("loadProjectConfig", strategy="sparse")
+    assert sparse["degradation"] == [] and sparse["retrieval_components"] == ["bm25"]
+    assert [hit["file_path"] for hit in sparse["results"]] == ["config.py"]
+    retrieval.assert_not_awaited()
+
+    source.write_text("def loadProjectConfig(): return 3\n")
+    context = await plugin.get_context("loadProjectConfig")
+    assert context["chunks_used"] == 0
+    assert context["withheld"][0]["status"] == "stale"
+    chat.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_keyword_capability_absent_or_failed_leaves_a_searchable_index(
+    repositories,
+    backend,
+    monkeypatch,
+):
+    from semantiscan.retrieval.keyword_snapshot import KeywordIndexUnavailableError, KeywordSnapshot
+
+    workspace, _ = repositories
+    (workspace / "source.py").write_text("def ready(): return True\n")
+    plugin, _ = await plugin_for(workspace, backend, monkeypatch)
+
+    def missing_fts(path):
+        raise KeywordIndexUnavailableError("SQLite FTS5 is unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(KeywordSnapshot, "create", missing_fts)
+        first = await plugin.index_code()
+    assert first["status"] == "success" and not first["keyword_index"]
+    dense = await plugin.search_code("ready")
+    assert dense["degradation"] == ["sparse_unavailable"]
+    assert dense["results"][0]["file_path"] == "source.py"
+
+    def failed_write(self, chunks):
+        raise OSError("keywords could not be saved")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(KeywordSnapshot, "add_chunks", failed_write)
+        failed = await plugin.index_code()
+    assert failed["status"] == "error" and failed["generation"] == first["generation"]
+    assert (await plugin.search_code("ready"))["generation"] == first["generation"]
+    assert await backend.list_collections() == [f"wairu-code-{first['generation']}"]
 
 
 @pytest.mark.asyncio
@@ -229,6 +312,8 @@ async def test_persistent_chroma_through_llmcore_adapter(repositories, monkeypat
         await reopened_storage.delete_collection(physical, force=True)
         missing = await plugin.search_code("example")
         assert missing["degradation"] == ["generation_unavailable"], missing
+        sparse = await plugin.search_code("example", strategy="sparse")
+        assert sparse["results"][0]["file_path"] == "sample.py"
         assert physical not in await reopened_storage.list_collections()
     finally:
         await plugin.shutdown()

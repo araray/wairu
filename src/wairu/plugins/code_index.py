@@ -45,6 +45,7 @@ class CodeGeneration:
     generation: str
     source_root: str
     chunks: int
+    keyword_index: bool = False
 
     @property
     def physical_collection(self) -> str:
@@ -53,6 +54,15 @@ class CodeGeneration:
 
 def _physical_collection(generation: str) -> str:
     return f"wairu-code-{generation}"
+
+
+def _keyword_path(journal: SessionJournal, generation: str) -> Path:
+    return journal.path.parent / "keyword-index" / f"{generation}.sqlite3"
+
+
+def _drop_keyword_index(path: Path) -> None:
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        path.with_name(path.name + suffix).unlink(missing_ok=True)
 
 
 def _read_source(path: Path) -> bytes | None:
@@ -172,12 +182,12 @@ class WorkspaceCodeIndex:
             present = set(await api.list_collections())
         except Exception as exc:
             logger.debug("Could not list unpublished code collections: %s", type(exc).__name__)
-            return 0
+            present = set()
         reclaimed = 0
         for generation in staged:
             name = _physical_collection(generation)
-            if name not in present:
-                # This process may use a different vector store from the failed build.
+            keyword_path = _keyword_path(journal, generation)
+            if name not in present and not keyword_path.is_file():
                 continue
             try:
                 with JournalWriter(
@@ -186,7 +196,9 @@ class WorkspaceCodeIndex:
                     if not _still_staged(journal, stream, generation):
                         # The builder may have published while storage was being listed.
                         continue
-                    if await _delete_unpublished(api, name):
+                    _drop_keyword_index(keyword_path)
+                    # Absence may mean this process uses a different vector store.
+                    if name in present and await _delete_unpublished(api, name):
                         with journal.transaction(write=True) as db:
                             _retire_stage(db, stream, generation)
                         reclaimed += 1
@@ -222,9 +234,15 @@ class WorkspaceCodeIndex:
         api: Any,
         config: dict,
     ) -> dict:
+        from semantiscan.retrieval.keyword_snapshot import (
+            KeywordIndexUnavailableError,
+            KeywordSnapshot,
+        )
+
         previous_tail, previous = self._active(journal, stream)
         source_root = path.relative_to(self.root).as_posix()
         physical = _physical_collection(generation)
+        keyword_path = _keyword_path(journal, generation)
         with journal.transaction(write=True) as db:
             db.execute(_STAGING_SCHEMA)
             db.execute("INSERT INTO code_index_staging VALUES (?, ?)", (stream, generation))
@@ -235,13 +253,27 @@ class WorkspaceCodeIndex:
             "generation": previous.generation if previous else None,
         }
         try:
+            try:
+                keyword = KeywordSnapshot.create(keyword_path)
+            except KeywordIndexUnavailableError:
+                keyword = None
+
+            async def store_keywords(chunks):
+                await asyncio.to_thread(keyword.add_chunks, chunks)
+
             stats = await api.index_codebase(
                 str(path),
                 collection=physical,
                 config=config,
                 snapshot_reader=partial(_read_for_index, path),
+                snapshot_sink=store_keywords if keyword is not None else None,
             )
-            report = {**stats.to_dict(), **report, "chunks_stored": stats.chunks_embedded}
+            report = {
+                **stats.to_dict(),
+                **report,
+                "chunks_stored": stats.chunks_embedded,
+                "keyword_index": keyword is not None,
+            }
             if stats.has_errors or stats.chunks_created != stats.chunks_embedded:
                 return {
                     **report,
@@ -256,7 +288,15 @@ class WorkspaceCodeIndex:
                         "status": "error",
                         "error": "Stored chunk count differs from the build",
                     }
-            pointer = CodeGeneration(generation, source_root, stats.chunks_embedded)
+            if keyword is not None and keyword.count() != stats.chunks_embedded:
+                return {
+                    **report,
+                    "status": "error",
+                    "error": "Keyword chunk count differs from the build",
+                }
+            pointer = CodeGeneration(
+                generation, source_root, stats.chunks_embedded, keyword is not None
+            )
             try:
                 with journal.transaction(write=True) as db:
                     journal.append_in_transaction(
@@ -283,6 +323,7 @@ class WorkspaceCodeIndex:
             return {**report, "status": "success", "generation": generation}
         finally:
             if not published and _still_staged(journal, stream, generation):
+                _drop_keyword_index(keyword_path)
                 if await _delete_unpublished(api, physical):
                     with journal.transaction(write=True) as db:
                         _retire_stage(db, stream, generation)
@@ -297,9 +338,8 @@ class WorkspaceCodeIndex:
         strategy: str,
         retrieval_config: dict | None,
     ) -> dict:
-        from semantiscan.exceptions import CollectionNotFoundError
-
-        _, active = self._active(default_journal(), self._stream(collection))
+        journal = default_journal()
+        _, active = self._active(journal, self._stream(collection))
         report: dict[str, Any] = {
             "status": "success",
             "query": query,
@@ -310,6 +350,7 @@ class WorkspaceCodeIndex:
             "withheld": [],
             "strategy_requested": strategy,
             "strategies_observed": [],
+            "retrieval_components": [],
             "degradation": [],
         }
         if active is None:
@@ -323,29 +364,23 @@ class WorkspaceCodeIndex:
             }
         if not active.chunks:
             return report
-        try:
-            info = await api.collection_info(active.physical_collection)
-            if info.count != active.chunks:
-                return {**report, "status": "error", "degradation": ["generation_changed"]}
-            batch = await api.retrieve(
-                query,
-                collection=active.physical_collection,
-                top_k=min(top_k, _MAX_HITS),
-                strategy=strategy,
-                retrieval_config=retrieval_config,
-            )
-        except CollectionNotFoundError:
-            return {**report, "status": "error", "degradation": ["generation_unavailable"]}
-
-        observed = sorted(
-            {chunk.strategy for chunk in batch.results if chunk.strategy != "unknown"}
+        limit = max(1, min(top_k, _MAX_HITS))
+        results = await self._rank(
+            journal,
+            active,
+            api,
+            query,
+            limit,
+            strategy,
+            retrieval_config or {},
+            report,
         )
-        report["strategies_observed"] = observed
-        if strategy == "hybrid" and observed == ["vector"]:
-            report["degradation"].append("sparse_unavailable")
+        report["strategies_observed"] = sorted(
+            {chunk.strategy for chunk in results if chunk.strategy != "unknown"}
+        )
         budget = _MAX_EXCERPT_BYTES
         seen = set()
-        for chunk in batch.results[:_MAX_HITS]:
+        for chunk in results[:limit]:
             evidence = await asyncio.to_thread(self._verify, source_root, chunk)
             if evidence["status"] != "current":
                 report["withheld"].append(evidence)
@@ -368,6 +403,77 @@ class WorkspaceCodeIndex:
             report["results"].append(evidence)
         report["count"] = len(report["results"])
         return report
+
+    async def _rank(
+        self,
+        journal: SessionJournal,
+        active: CodeGeneration,
+        api: Any,
+        query: str,
+        limit: int,
+        strategy: str,
+        config: dict,
+        report: dict,
+    ) -> list:
+        from semantiscan.exceptions import CollectionNotFoundError, SemantiscanError
+        from semantiscan.retrieval.fusion import reciprocal_rank_fusion
+        from semantiscan.retrieval.keyword_snapshot import KeywordSnapshot
+
+        components = report["retrieval_components"]
+        degraded = report["degradation"]
+        fetch = 3 * limit if strategy == "hybrid" else limit
+        keywords = []
+        if strategy in ("sparse", "hybrid"):
+            if active.keyword_index:
+                try:
+                    keyword_index = KeywordSnapshot(_keyword_path(journal, active.generation))
+                    keywords = await asyncio.to_thread(
+                        keyword_index.search,
+                        query,
+                        top_k=fetch,
+                        expected_count=active.chunks,
+                    )
+                    components.append("bm25")
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    logger.debug("Keyword search unavailable: %s", type(exc).__name__)
+            if not components:
+                degraded.append("sparse_unavailable")
+            if strategy == "sparse":
+                if not components:
+                    report["status"] = "error"
+                return keywords
+
+        dense = []
+        dense_strategy = "vector" if strategy == "hybrid" else strategy
+        try:
+            info = await api.collection_info(active.physical_collection)
+            if info.count != active.chunks:
+                degraded.append("generation_changed")
+            else:
+                batch = await api.retrieve(
+                    query,
+                    collection=active.physical_collection,
+                    top_k=fetch,
+                    strategy=dense_strategy,
+                    retrieval_config=config,
+                )
+                dense = batch.results
+                components.append(dense_strategy)
+        except CollectionNotFoundError:
+            degraded.append("generation_unavailable")
+        except (OSError, SemantiscanError):
+            degraded.append("vector_unavailable")
+        if not components:
+            report["status"] = "error"
+        if not (keywords and dense):
+            return (keywords or dense)[:limit]
+        return reciprocal_rank_fusion(
+            keywords,
+            dense,
+            k=config.get("rrf_k", 60),
+            weights=[config.get("keyword_weight", 0.5), config.get("semantic_weight", 0.5)],
+            strategy_name="hybrid_rrf",
+        )[:limit]
 
     def _verify(self, source_root: Path, chunk: Any) -> dict:
         metadata = chunk.metadata
