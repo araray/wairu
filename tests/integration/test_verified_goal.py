@@ -117,6 +117,7 @@ def _goal_snapshot(plan_host, session):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="inspects tasks in a real AVUI terminal")
+@pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
 async def test_recorded_tasks_reopen_with_exact_criterion_evidence(plan_host, candidate):
     from replacement_interactive import Peer
 

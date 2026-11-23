@@ -26,7 +26,7 @@ FORGED = {"path": "answer.py", "old_string": "value = 1", "new_string": "value =
 
 
 @pytest.fixture
-def plan_host(tmp_path, monkeypatch):
+def plan_host(tmp_path, monkeypatch, request):
     pytest.importorskip("openai")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     import replacement as transport
@@ -46,12 +46,11 @@ def plan_host(tmp_path, monkeypatch):
         env, _ = transport.configure("wairu", tmp_path, endpoint)
         if (pythonpath := os.environ.get("PYTHONPATH")) is not None:
             env["PYTHONPATH"] = pythonpath
-        config.write_text(
-            config.read_text()
-            + f'[wairu]\ndefault_provider="deepseek"\ndefault_model="{transport.MODEL}"\n'
-            + '[wairu.hooks]\nsession_start="touch startup"\n'
-            + 'pre_tool="touch before-tool"\npost_tool="touch after-tool"\n',
-        )
+        config_source = config.read_text() + f'[wairu]\ndefault_provider="deepseek"\ndefault_model="{transport.MODEL}"\n'
+        config_source += '[wairu.hooks]\nsession_start="touch startup"\n'
+        if getattr(request, "param", None) != "without-tool-hooks":
+            config_source += 'pre_tool="touch before-tool"\npost_tool="touch after-tool"\n'
+        config.write_text(config_source)
         (workspace / "answer.py").write_text("value = 1\n")
         command = [str(Path(sys.executable).with_name("wairu")), "--config", str(config)]
 
@@ -74,7 +73,8 @@ async def test_reviewed_plan_survives_editor_restart_and_fences_native_effects(p
         messages = body["messages"]
         if transport.TITLE in json.dumps(messages) and not body.get("tools"):
             return "Plan review fixture"
-        names = {row["function"]["name"] for row in body.get("tools", [])}
+        catalog = {row["function"]["name"]: row["function"]["parameters"] for row in body.get("tools", [])}
+        names = set(catalog)
         primary.append(names)
         attempt = len(primary)
 
@@ -107,6 +107,7 @@ async def test_reviewed_plan_survives_editor_restart_and_fences_native_effects(p
                 return "The revised plan is ready."
         if "patch_file" not in names or "submit_plan" in names:
             raise ValueError("Expected ordinary execution after exact acceptance")
+        assert catalog["todo_write"]["required"] == ["todos"]
         if attempt == 7:
             if "Accepted plan revision" not in json.dumps(messages) or "exactly 2" not in json.dumps(messages):
                 raise ValueError("Execution did not receive the exact accepted plan")

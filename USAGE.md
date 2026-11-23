@@ -187,6 +187,9 @@ Keep each item's `id` stable. When linking an item by `criterion_id`, copy
 the plan is approved again, a link to the old acceptance displays as `stale`
 until a fresh write explicitly links it to the current plan.
 
+If the configuration uses pre-tool or post-tool hooks, the builtin todo tools
+use their in-memory list so those hooks keep running.
+
 #### Complete a goal with worktree verification
 
 Accept a plan in a recorded session and choose a managed worktree assignment
