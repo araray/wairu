@@ -579,6 +579,15 @@ class CodingReceipts(JournalWriter):
                     or type(provenance["at"]) is not int or provenance["at"] < 1
                 ):
                     raise ValueError("Invalid background answer provenance")
+            if "memory_recall" in body:
+                from wairu.sessions.memory_recall import validate_recorded_recall
+
+                if version not in _INTERACTIVE_VERSIONS:
+                    raise ValueError("Recorded memory recall requires an interactive turn")
+                validate_recorded_recall(
+                    body["memory_recall"],
+                    query=body.get("display_prompt"), prompt=body.get("prompt"), system_prompt=body.get("system_prompt"),
+                )
             self.opened = body
         elif kind == "program.admitted":
             if (
@@ -1359,6 +1368,14 @@ class CodingReceipts(JournalWriter):
         from wairu.sessions.turn_submissions import bind_submission
         from wairu.sessions.user_questions import protect_question_profile
 
+        if "memory_recall" in body:
+            from wairu.sessions.memory_recall import validate_recorded_recall
+
+            validate_recorded_recall(
+                body["memory_recall"], query=body.get("display_prompt"), prompt=body.get("prompt"),
+                system_prompt=body.get("system_prompt"),
+            )
+
         current = body["llmcore_session_id"]
 
         def read_pin():
@@ -1865,6 +1882,7 @@ class CodingReceipts(JournalWriter):
                if instructions else {}),
             **({"file_instruction_scopes": scoped, "instruction_sequence": self.instruction_sequence}
                if self.tracks_file_instructions else {}),
+            **({"memory_recall": self.opened["memory_recall"]} if "memory_recall" in self.opened else {}),
             **({"tool_output": outputs} if outputs else {}),
             "calls": calls,
             **{key: self.opened[key] for key in ("plan_policy", "accepted_plan", "task_policy") if key in self.opened},

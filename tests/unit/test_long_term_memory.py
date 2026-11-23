@@ -228,6 +228,15 @@ class TestRecall:
     async def test_recall_no_results(self, memory):
         assert await memory.recall("anything") == []
 
+    async def test_recall_explanation_withholds_out_of_scope_backend_rows(self, memory, service):
+        private = _make_item("foreign history", workspace_id="other")
+        own = _make_item("the local design")
+        service.search_response = _make_response([(private, 0.99), (own, 0.65)])
+        batch = await memory.recall_with_explanation("design", top_k=2)
+        assert [item["text"] for item in batch.memories] == ["the local design"]
+        assert batch.observation["items"][0]["rank"] == 2
+        assert private.id not in str(batch.observation)
+
 
 @requires_semantiscan
 class TestRecentAndForget:

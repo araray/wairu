@@ -10,9 +10,14 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import pytest
+
+from wairu.long_term_memory import LongTermMemory
+from wairu.repl.commands import REPLCommandHandler
 from wairu.repl.session import REPLSession
 from wairu.sessions.long_term_memory_source import LongTermMemoryContextSource
 from wairu.sessions.manager import AutonomousSession
+from wairu.sessions.memory_recall import validate_recorded_recall
 
 # ---------------------------------------------------------------------------
 # Fakes
@@ -269,3 +274,55 @@ class TestREPLPerTurnDelivery:
 
         message, _prompt = dispatcher.calls[0]
         assert message == "plain question"
+
+    async def test_explain_last_and_preview_share_ranking_without_recalling_twice(self, capsys):
+        models = pytest.importorskip("semantiscan.memory.models")
+        item = models.MemoryItem(
+            text="private memory body", id="design-choice", tenant_id="wairu", workspace_id="wairu",
+            session_id="original-session",
+        )
+        queries = []
+
+        class Service:
+            async def search(self, query):
+                queries.append(("search", query.text))
+                return self.response(query)
+
+            async def preview_search(self, query):
+                queries.append(("preview", query.text))
+                return self.response(query)
+
+            @staticmethod
+            def response(query):
+                return models.MemorySearchResponse(
+                    query=query, strategy_used="vector", eligible_candidates=1,
+                    results=[models.MemorySearchResult(
+                        item=item, score=0.72, vector_score=1.0, importance_score=0.6,
+                    )],
+                )
+
+        session = _repl_session(LongTermMemory(Service()))
+        dispatcher = FakeDispatcher()
+        session._tool_dispatcher = dispatcher
+        for query, slot in (("first question", "system_prompt"), ("second question", "prompt")):
+            await session._run_cognitive_cycle(query)
+            observed = session._last_memory_recall
+            assert observed["placement"]["slot"] == slot
+            prompt, system = dispatcher.calls[-1]
+            validate_recorded_recall(observed, query=query, prompt=prompt, system_prompt=system)
+            assert observed["items"][0]["contributions"]["relevance"] == 0.6
+        altered = {**observed, "placement": {**observed["placement"], "end": observed["placement"]["end"] + 1}}
+        with pytest.raises(ValueError, match="Invalid recorded memory recall"):
+            validate_recorded_recall(altered, query=query, prompt=prompt, system_prompt=system)
+
+        handler = REPLCommandHandler(session)
+        await handler.handle("/memory explain")
+        shown = capsys.readouterr().out
+        assert "design-choice" in shown and "user prompt" in shown
+        assert "private memory body" not in shown
+        await handler.handle("/memory explain what should I use?")
+        assert "Memory recall preview" in capsys.readouterr().out
+        assert session._last_memory_recall is observed
+        assert queries == [
+            ("search", "first question"), ("search", "second question"), ("preview", "what should I use?"),
+        ]

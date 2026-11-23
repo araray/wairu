@@ -36,6 +36,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from wairu.sessions.memory_recall import (
+    MemoryRecall,
+    finite_score,
+    format_recall_block,
+    recall_observation,
+)
+
 logger = logging.getLogger(__name__)
 
 #: Fixed tenant for all wairu-owned memories (isolates wairu's collections).
@@ -46,9 +53,6 @@ DEFAULT_RECALL_TOP_K = 3
 
 #: Cap on stored memory text (keeps episodes/prompt injection bounded).
 MAX_MEMORY_TEXT_CHARS = 4000
-
-#: Cap on each memory line rendered into the context block.
-_RECALL_LINE_CHARS = 400
 
 _NAMESPACE_SAFE = re.compile(r"[^a-z0-9_-]+")
 
@@ -256,29 +260,43 @@ class LongTermMemory:
 
     async def recall(self, query: str, top_k: int = 5) -> list[dict[str, Any]]:
         """Semantic search scoped to this namespace; list of plain dicts."""
+        return (await self.recall_with_explanation(query, top_k=top_k)).memories
+
+    async def recall_with_explanation(self, query: str, *, top_k: int, preview: bool = False) -> MemoryRecall:
+        """Project the actual scored results and the bounded context they can supply."""
         from semantiscan.memory.models import MemoryQuery
 
         text = str(query or "").strip()
         if not text:
-            return []
-        response = await self._service.search(
-            MemoryQuery(
-                text=text,
-                limit=max(1, int(top_k)),
-                tenant_id=MEMORY_TENANT,
-                workspace_id=self.namespace,
-            )
+            return MemoryRecall([], None)
+        search = getattr(self._service, "preview_search", None) if preview else self._service.search
+        if not callable(search):
+            raise ValueError("Read-only explanations require Semantiscan with preview search support")
+        request = MemoryQuery(
+            text=text,
+            limit=max(1, min(100, int(top_k))),
+            tenant_id=MEMORY_TENANT,
+            workspace_id=self.namespace,
         )
+        response = await search(request)
         results = getattr(response, "results", None) or []
-        recalled: list[dict[str, Any]] = []
-        for result in results:
+        recalled = []
+        evidence = []
+        for rank, result in enumerate(results[:request.limit], 1):
             item = getattr(result, "item", None)
-            if item is None:
+            if not self._owns(item):
                 continue
             entry = self._item_to_dict(item)
-            entry["score"] = round(float(getattr(result, "score", 0.0)), 4)
+            entry["score"] = round(finite_score(getattr(result, "score", None)) or 0.0, 4)
             recalled.append(entry)
-        return recalled
+            evidence.append((rank, item, result, entry))
+        return MemoryRecall(recalled, recall_observation(
+            request, response, evidence, mode="preview" if preview else "automatic",
+        ))
+
+    def _owns(self, item: Any) -> bool:
+        return (getattr(item, "tenant_id", None) == MEMORY_TENANT
+                and getattr(item, "workspace_id", None) == self.namespace)
 
     async def recent(self, limit: int = 10) -> list[dict[str, Any]]:
         """Most recently created memories in this namespace (newest first).
@@ -321,8 +339,11 @@ class LongTermMemory:
         return [self._item_to_dict(item) for item in items[:limit]]
 
     async def forget(self, entity_id: str, *, hard: bool = False) -> bool:
-        """Tombstone (or hard-delete) one memory item by id."""
-        return bool(await self._service.forget(str(entity_id), hard=hard))
+        """Tombstone a memory from this namespace."""
+        item = await self._service.get(str(entity_id))
+        if not self._owns(item):
+            return False
+        return bool(await self._service.forget(getattr(item, "entity_id", None) or str(entity_id), hard=hard))
 
     async def close(self) -> None:
         """Release backend resources (owning API facade or bare service)."""
@@ -385,29 +406,13 @@ async def long_term_memory_from_registry(plugin_registry: Any) -> LongTermMemory
         return None
 
 
-def format_recall_block(memories: list[dict[str, Any]]) -> str:
-    """Render recalled memories as a delimited system-prompt section.
-
-    Empty input → empty string (nothing is injected).
-    """
-    if not memories:
-        return ""
-    lines = [
-        "--- Long-term memory (recalled) ---",
-        "Relevant memories from previous sessions. They may be stale — verify "
-        "against the current state before relying on them.",
-    ]
-    for memory in memories:
-        text = " ".join(str(memory.get("text", "")).split())
-        if not text:
-            continue
-        if len(text) > _RECALL_LINE_CHARS:
-            text = text[: _RECALL_LINE_CHARS - 1] + "…"
-        lines.append(f"- {text}")
-    if len(lines) == 2:
-        return ""
-    lines.append("--- End long-term memory ---")
-    return "\n".join(lines)
+async def prepare_turn_recall(memory: Any, query: str) -> tuple[str, dict | None]:
+    """Return the exact block and the result of its single automatic lookup."""
+    if isinstance(memory, LongTermMemory):
+        selection = await memory.recall_with_explanation(query, top_k=memory.recall_top_k)
+        return format_recall_block(selection.memories), selection.observation
+    results = await memory.recall(query, top_k=memory.recall_top_k)
+    return format_recall_block(results), None
 
 
 def build_episode_text(

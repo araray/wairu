@@ -157,3 +157,21 @@ class TestSqliteRoundTrip:
         other = LongTermMemory(memory._service, namespace="other")
         assert await other.recent(limit=10) == []
         assert await other.recall("visible", top_k=5) == []
+
+    async def test_preview_explains_actual_scores_without_changing_recall_frequency(self, memory):
+        saved = await memory.store("important SQLite choice", importance=0.8, session_id="design-session")
+        lookup = await memory.recall_with_explanation("SQLite choice", top_k=1, preview=True)
+        chosen, = lookup.observation["items"]
+        assert lookup.observation["mode"] == "preview" and lookup.observation["strategy"] == "vector"
+        assert lookup.observation["eligible_candidates"] == 1
+        assert chosen["id"] == saved["id"] and chosen["source_session"] == "design-session"
+        assert chosen["contributions"]["importance"] == 0.16
+        assert chosen["score"] == pytest.approx(sum(chosen["contributions"].values()), abs=0.000005)
+        assert "SQLite choice" not in str(lookup.observation)
+        assert (await memory._service.get(saved["id"])).access_count == 0
+
+    async def test_forget_rejects_foreign_scope(self, memory):
+        saved = await memory.store("keep this account detail")
+        foreign = LongTermMemory(memory._service, namespace="another-checkout")
+        assert await foreign.forget(saved["id"]) is False
+        assert (await memory.recall("account detail"))[0]["id"] == saved["id"]

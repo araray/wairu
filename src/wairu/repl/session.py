@@ -274,6 +274,7 @@ class REPLSession:
         # F3: project context (WAIRU.md) block, computed once at session
         # start and appended to every system prompt.
         self._project_context_block: str = ""
+        self._last_memory_recall: dict | None = None
         self._recorded_project_context: str = ""
         # F3: pre-image snapshot store backing /undo (set with the
         # dispatcher; None when tool calling is unavailable).
@@ -911,9 +912,12 @@ class REPLSession:
         )
         return format_context(details, tools=tools, omissions=omissions, show_text=show_text)
 
-    async def _open_recorded_turn(self, display_prompt, prompt, system_prompt, options, *, submission=None):
+    async def _open_recorded_turn(
+        self, display_prompt, prompt, system_prompt, options, *, submission=None, memory_recall=None,
+    ):
         from wairu.sessions.automatic_compaction import compaction_policy
         from wairu.sessions.coding_receipts import EDITOR_HANDOFF_VERSION
+        from wairu.sessions.memory_recall import bind_recall
 
         receipts = CodingReceipts(
             default_journal(), str(Path.cwd().resolve()), parent=self.session_id,
@@ -928,6 +932,9 @@ class REPLSession:
                     "planning_unavailable", "Planning requires native tool feedback from the configured llmcore route",
                 )
             prompt = self._with_plan(prompt, plan, planning)
+            observation = (
+                bind_recall(*memory_recall, prompt=prompt, system_prompt=system_prompt) if memory_recall else None
+            )
             compaction = compaction_policy(self._wairu_config_section("compaction"))
             swarm_scope = self._swarm.recorded_scope() if self._swarm is not None and not planning else None
             spending = None
@@ -1004,7 +1011,9 @@ class REPLSession:
                 **({"plan_policy": planning} if planning else {}),
                 **({"accepted_plan": accepted} if accepted else {}),
                 **({"task_policy": task_policy} if task_policy else {}),
+                **({"memory_recall": observation} if observation is not None else {}),
             )
+            self._last_memory_recall = observation
             if submission is not None:
                 from wairu.sessions.background_questions import (
                     BackgroundFollowup,
@@ -1199,6 +1208,7 @@ class REPLSession:
             self._recorded_notice(f"Reopening recorded turn {receipts.id}")
             async with AsyncExitStack() as capture, receipts.coordinate_interactive():
                 await asyncio.to_thread(receipts.load)
+                self._last_memory_recall = receipts.opened.get("memory_recall")
                 self._recorded_pool = receipts.pool
                 if receipts.archived:
                     unknown = receipts.archived["unconfirmed"]
@@ -1273,6 +1283,7 @@ class REPLSession:
         # "handle normally" — gate off, turn not complex, or Darwin
         # unavailable/failed before producing an answer.
         task = user_message
+        self._last_memory_recall = None
         if selected_skill is not None:
             task += (
                 "\n\nExplicitly selected skill. Apply its instructions under the task above "
@@ -1302,12 +1313,15 @@ class REPLSession:
                 # second turn on the block must ride the user message to
                 # reach the model at all.
                 memory_block = await self._build_long_term_memory_block(user_message)
+                observation = self._last_memory_recall
+                recalled_block, recall_slot = memory_block, "system_prompt"
                 message = task
                 if memory_block and getattr(
                     self._tool_dispatcher, "system_message_sent", False
                 ):
                     message = f"{memory_block}\n\n{message}"
                     memory_block = ""
+                    recall_slot = "prompt"
                 # F7: deliver a freshly-applied persona overlay.  The system
                 # prompt only goes out on the first chat of a session (P5), so
                 # a mid-session /persona switch must ride the user message to
@@ -1338,11 +1352,17 @@ class REPLSession:
                     self._pending_attachments = []
                 if self._swarm is not None and self._swarm.enabled and self._swarm.allow_fork:
                     await self._swarm.prepare_parent_turn(run_kwargs["provider"], run_kwargs["model"])
+                recall = (observation, recalled_block, recall_slot) if isinstance(observation, dict) else None
                 if self._record_coding_turns:
                     return await self._open_recorded_turn(
                         user_message, message, system_prompt, run_kwargs,
                         **({"submission": submission} if submission is not None else {}),
+                        **({"memory_recall": recall} if recall else {}),
                     )
+                if recall:
+                    from wairu.sessions.memory_recall import bind_recall
+
+                    self._last_memory_recall = bind_recall(*recall, prompt=message, system_prompt=system_prompt)
                 turn = await self._tool_dispatcher.run_turn(
                     message, system_prompt, **run_kwargs
                 )
@@ -2524,17 +2544,18 @@ class REPLSession:
         returned results.  Failures degrade silently — recall must never
         break a turn.
         """
+        self._last_memory_recall = None
         try:
             from wairu.long_term_memory import (
-                format_recall_block,
                 long_term_memory_from_registry,
+                prepare_turn_recall,
             )
 
             memory = await long_term_memory_from_registry(self._plugin_registry)
             if memory is None:
                 return ""
-            results = await memory.recall(user_message, top_k=memory.recall_top_k)
-            return format_recall_block(results)
+            block, self._last_memory_recall = await prepare_turn_recall(memory, user_message)
+            return block
         except Exception as e:
             logger.debug(f"Long-term memory recall skipped: {e}")
             return ""

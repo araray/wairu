@@ -1507,12 +1507,13 @@ class REPLCommandHandler:
         help=(
             "Inspect long-term memory (F6)\n"
             "/memory search <query>  Search stored memories\n"
+            "/memory explain [query]  Inspect the latest recall or preview a query\n"
             "/memory recent          Show the most recent memories\n"
             "/memory forget <id>     Forget a memory by id"
         ),
     )
     async def _cmd_memory(self, args: str) -> bool:
-        """Search / list / forget long-term memories (F6).
+        """Search, explain, list or forget long-term memories.
 
         Requires ``[wairu.memory] long_term = true`` (and semantiscan); when
         disabled, prints how to enable instead of failing.
@@ -1521,10 +1522,17 @@ class REPLCommandHandler:
         action = parts[0].lower() if parts else ""
         rest = parts[1].strip() if len(parts) > 1 else ""
 
-        if action not in ("search", "recent", "forget"):
+        if action not in ("search", "explain", "recent", "forget"):
             console.print(
-                "[dim]Usage: /memory search <query> | /memory recent | /memory forget <id>[/dim]"
+                "[dim]Usage: /memory search <query> | /memory explain [query] | /memory recent | /memory forget <id>[/dim]"
             )
+            return True
+        if action == "explain" and not rest:
+            observation = getattr(self.session, "_last_memory_recall", None)
+            if isinstance(observation, dict):
+                self._render_memory_recall(observation)
+            else:
+                console.print("[dim]No automatic memory recall available for this session.[/dim]")
             return True
 
         memory = await self._get_long_term_memory()
@@ -1537,7 +1545,10 @@ class REPLCommandHandler:
             return True
 
         try:
-            if action == "search":
+            if action == "explain":
+                preview = await memory.recall_with_explanation(rest, top_k=memory.recall_top_k, preview=True)
+                self._render_memory_recall(preview.observation)
+            elif action == "search":
                 if not rest:
                     console.print("[dim]Usage: /memory search <query>[/dim]")
                     return True
@@ -1557,7 +1568,7 @@ class REPLCommandHandler:
                     console.print("[dim]Usage: /memory forget <id>[/dim]")
                     return True
                 if await memory.forget(rest):
-                    console.print(f"[green]✓ Forgot memory {rest}[/green]")
+                    console.print(Text(f"✓ Forgot memory {rest} for future recall.", style="green"))
                 else:
                     console.print(f"[yellow]No memory found with id '{rest}'[/yellow]")
         except Exception as e:
@@ -1943,6 +1954,48 @@ class REPLCommandHandler:
         except Exception as e:
             logger.debug("Long-term memory unavailable: %s", e)
             return None
+
+    @staticmethod
+    def _render_memory_recall(observation: dict) -> None:
+        preview = observation["mode"] == "preview"
+        title = "Memory recall preview" if preview else "Latest automatic memory recall"
+        console.print(Text(title, style="bold"))
+        strategy = observation["strategy"].replace("_", " ")
+        details = f"Namespace {observation['namespace']} · {strategy} · limit {observation['limit']}"
+        if observation["eligible_candidates"] is not None:
+            details += f" · {observation['eligible_candidates']} eligible"
+        if observation["retrieval_time_ms"] is not None:
+            details += f" · {observation['retrieval_time_ms']} ms"
+        console.print(Text(details, style="dim"))
+        if placement := observation["placement"]:
+            field = "system prompt" if placement["slot"] == "system_prompt" else "user prompt"
+            console.print(Text(f"Prepared in the {field}.", style="dim"))
+        if strategy.startswith("metastore"):
+            console.print(Text("The relevance term uses the metadata-search baseline.", style="dim"))
+        if not observation["items"]:
+            console.print("[dim]No memories matched.[/dim]")
+            return
+        table = Table(box=None)
+        table.add_column("Rank", justify="right")
+        table.add_column("Memory")
+        table.add_column("Score", justify="right")
+        table.add_column("Weighted contributions")
+        table.add_column("Selection")
+        for item in observation["items"]:
+            identity = [item["id"] or "unknown"]
+            identity.extend(value for value in (item["tier"], item["source"]) if value)
+            if item["source_session"]:
+                identity.append(f"session {item['source_session']}")
+            if item["expires_at"]:
+                identity.append(f"expires {item['expires_at']}")
+            scores = ", ".join(f"{key} {value:.4f}" for key, value in item["contributions"].items())
+            status = "Previewed" if preview else "Selected"
+            table.add_row(
+                str(item["rank"]), Text("\n".join(identity)),
+                f"{item['score']:.4f}" if item["score"] is not None else "Unavailable",
+                scores or "Unavailable", status if item["excerpt_sha256"] else "Empty excerpt",
+            )
+        console.print(table)
 
     @staticmethod
     def _render_memories(memories: list[dict[str, Any]], title: str) -> None:
