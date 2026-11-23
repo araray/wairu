@@ -11,7 +11,7 @@ from contextlib import contextmanager, redirect_stdout, suppress
 from wairu.sessions.coding_program_contract import EXIT_PROGRAM_APPROVAL_REQUIRED
 from wairu.sessions.live_response import VisibleResponse
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE
-from wairu.sessions.tool_outcomes import detached_shell_summary, tool_outcome_ok
+from wairu.sessions.tool_outcomes import EXIT_TOOL_STALLED, detached_shell_summary, tool_outcome_ok
 
 logger = logging.getLogger(__name__)
 
@@ -75,12 +75,13 @@ class HeadlessJsonl:
     def finish(self, exit_code):
         statuses = {
             0: "ok", 3: "provider_unavailable", EXIT_INVALID_RESPONSE: "invalid_response",
+            EXIT_TOOL_STALLED: "stalled",
             EXIT_PROGRAM_APPROVAL_REQUIRED: "approval_required", 130: "interrupted",
         }
         fields = {"status": statuses.get(exit_code, "error"), "exit_code": exit_code}
         if exit_code == 1 and self.state is not None:
             fields.update(status="unsettled", state=self.state)
-        if exit_code in (0, EXIT_INVALID_RESPONSE) and self.payload is not None:
+        if exit_code in (0, EXIT_INVALID_RESPONSE, EXIT_TOOL_STALLED) and self.payload is not None:
             fields.update(result=self.payload, replayed=self.replayed)
         if exit_code == EXIT_PROGRAM_APPROVAL_REQUIRED:
             fields["approval"] = self.program_approval
@@ -119,6 +120,8 @@ class HeadlessJsonl:
             profile = body["profile"]
             self.emit("program.admitted", available=profile is not None, bindings=profile["bindings"] if profile else [],
                       **origin)
+        elif kind == "tools.stalled":
+            self.emit(kind, step=body["step"], **origin)
         elif kind == "response.repair_requested":
             self.emit(kind, step=body["step"], reason=body["reason"], **origin)
         elif kind == "attempt.started":

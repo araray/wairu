@@ -9,7 +9,7 @@ from wairu.sessions.conversation_index import (
     conversation_positions,
     conversation_tail,
 )
-from wairu.sessions.tool_outcomes import shell_detached, tool_outcome_ok
+from wairu.sessions.tool_outcomes import TOOL_STALLED, shell_detached, tool_outcome_ok
 from wairu.sessions.turn_steering import delivered_steering
 
 TEXT_RANGE_LIMIT = 64 * 1024
@@ -27,6 +27,7 @@ _TEXT_COLUMN = """
 """
 _RECORD_COLUMNS = f"""
     seq, at, kind, {_TEXT_COLUMN} AS text,
+    CASE WHEN kind='turn.closed' THEN json_extract(body,'$.tool_stop') END AS tool_stop,
     CASE WHEN kind='turn.opened' THEN json_type(body,'$.background_reply')='object' END AS background_reply,
     CASE WHEN kind IN ('approval.requested','approval.decided')
          THEN json_extract(body,'$.request_id') END AS request_id,
@@ -52,6 +53,8 @@ def _record(row):
         )
         if row["background_reply"]:
             record["background_reply"] = True
+        if row["tool_stop"] == TOOL_STALLED:
+            record["tool_stop"] = TOOL_STALLED
     elif kind in ("approval.requested", "approval.decided") and row["request_id"]:
         record["request_id"] = row["request_id"]
         if kind == "approval.requested":

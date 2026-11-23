@@ -141,7 +141,16 @@ from wairu.sessions.tool_artifacts import (
     WorkspaceOutputQuota,
     read_artifact,
 )
-from wairu.sessions.tool_outcomes import shell_detached, tool_effect_ok, tool_outcome_ok
+from wairu.sessions.tool_outcomes import (
+    REPEATED_TOOL_FAILURE_POLICY,
+    TOOL_STALLED,
+    TOOL_STALL_MESSAGE,
+    TOOL_STALL_SYNTHESIS,
+    failed_tool_round,
+    shell_detached,
+    tool_effect_ok,
+    tool_outcome_ok,
+)
 from wairu.sessions.turn_steering import (
     CONTINUE_STEERED_TURN,
     MAX_GUIDANCE_BYTES,
@@ -1186,6 +1195,7 @@ class ToolTurnResult:
     #: other turn.  Typed as ``Any`` to avoid importing llmcore at module load.
     moderation: Optional[Any] = None
     structured_output: dict[str, Any] | None = None
+    tool_stop: str | None = None
 
 
 class ToolDispatcher:
@@ -1339,6 +1349,7 @@ class ToolDispatcher:
         self._local_skills = local_skills
         self._skilldocs = skilldocs
         self._observe_result_ids: tuple[str, ...] = ()
+        self._suppress_model_text = False
         self._observed_results: tuple = ()
         self.last_service: dict | None = None
         self._assistant_message_id: str | None = None
@@ -2183,6 +2194,8 @@ class ToolDispatcher:
                 }
             if response_schema:
                 runtime["response_repair_request"] = response_repair_instruction
+            if policy := receipts.opened.get("repeated_tool_failure"):
+                runtime["repeated_tool_failure"] = policy
             legacy_digest = contract_digest(runtime)
             if self._retains_tool_requests():
                 runtime["retain_tool_requests"] = True
@@ -2290,11 +2303,18 @@ class ToolDispatcher:
         attached_steering = bool(receipts and receipts.attached_steering)
         legacy_searches = _legacy_search_names(llmcore_tools) if receipts else set()
         repair_step = receipts.response_repair["step"] if receipts and receipts.response_repair else None
+        stop_on_repeat = self.coding_loop and (receipts is None or
+            receipts.opened.get("repeated_tool_failure") == REPEATED_TOOL_FAILURE_POLICY)
+        tool_stall = receipts.tool_stall if receipts else None
+        previous_failure = receipts.failed_tool_round(start - 1) if stop_on_repeat and receipts and start else None
         structured_output = None
         round_limit = max(0, max_tool_rounds) + 1 + (MAX_STEERS_PER_TURN if attached_steering else 0)
         if response_schema:
             round_limit += 1
         for _round in range(start, round_limit):
+            input_changed = False
+            if tool_stall and _round > tool_stall["step"]:
+                llmcore_tools = None
             if _round == repair_step:
                 request_text, request_options, llmcore_tools = response_repair_instruction, {}, None
             peer_input = worker_turn.peer_input(_round) if guarded_peers else None
@@ -2349,6 +2369,7 @@ class ToolDispatcher:
                 guard = self._spend_guard if steered else None
                 admissions = guard.admissions if guard else None
                 self._observe_result_ids = tuple(pending_reads)
+                self._suppress_model_text = tool_stall is not None
                 try:
                     chat_options = {
                         "tools": llmcore_tools, "provider": provider, "model": model, **request_options,
@@ -2378,6 +2399,7 @@ class ToolDispatcher:
                     raise
                 finally:
                     self._observe_result_ids = ()
+                    self._suppress_model_text = False
                 if pending_reads and not worker_turn:
                     await asyncio.to_thread(
                         confirm_reads, worker_inbox, pending_reads, self._observed_results,
@@ -2386,6 +2408,7 @@ class ToolDispatcher:
                 pending_reads = {}
                 if steered:
                     await asyncio.to_thread(worker_inbox.confirm)
+                    input_changed = True
                 response_text = str(response) if response else ""
             else:
                 response_text = cached["text"]
@@ -2589,10 +2612,22 @@ class ToolDispatcher:
                 )
                 break
 
+            if stop_on_repeat and tool_stall is None:
+                if receipts:
+                    input_changed = receipts.has_step_input(_round)
+                failure = receipts.failed_tool_round(_round) if receipts else failed_tool_round(tool_calls, round_results)
+                if failure and failure == previous_failure and not input_changed:
+                    tool_stall = {"step": _round, "sha256": failure}
+                    if receipts:
+                        await receipts.add("tools.stalled", str(_round), **tool_stall)
+                        if self._recorder:
+                            self._recorder.receipt("tools.stalled", receipts.tail)
+                previous_failure = failure
+
             # The legacy profile reserves feedback for the answer. A coding
             # turn can take dependent steps until its last execution round.
             # Honor any allowlist revocation since the previous advertisement.
-            if self.coding_loop and _round + 1 < max_tool_rounds:
+            if self.coding_loop and tool_stall is None and _round + 1 < max_tool_rounds:
                 if deferred and deferred.observe(round_results):
                     llmcore_tools = [
                         tool for tool in llmcore_tools or [] if tool.name not in deferred.definitions
@@ -2626,11 +2661,10 @@ class ToolDispatcher:
                 pending_reads = await asyncio.to_thread(
                     prepare_reads, worker_inbox, self._session_id, request_id, round_results, feedback_messages[1:]
                 )
-            results_text = format_tool_results_as_message(
-                round_results, continuation=self._continuation
-            )
+            continuation = TOOL_STALL_SYNTHESIS if tool_stall else self._continuation
+            results_text = format_tool_results_as_message(round_results, continuation=continuation)
             if feedback_messages is not None:
-                request_text = self._continuation
+                request_text = continuation
                 request_options = {
                     "extra_messages": feedback_messages,
                     "window_record_text": results_text,
@@ -2646,10 +2680,11 @@ class ToolDispatcher:
                 request_options = {}
 
         return ToolTurnResult(
-            response_text=response_text,
+            response_text=TOOL_STALL_MESSAGE if tool_stall else response_text,
             tools_executed=tools_executed,
             pending_approvals=pending_approvals,
             structured_output=structured_output,
+            tool_stop=TOOL_STALLED if tool_stall else None,
         )
 
     async def _prepare_file_guidance(self, receipts: CodingReceipts, step: int, tool_entries: list) -> str | None:
@@ -5162,10 +5197,11 @@ class ToolDispatcher:
             if not text:
                 continue
             parts.append(text)
-            record_live_text(text)
-            if self._on_stream_preview is not None:
-                self._on_stream_preview(text)
-            await self._emit_token(text)
+            if not self._suppress_model_text:
+                record_live_text(text)
+                if self._on_stream_preview is not None:
+                    self._on_stream_preview(text)
+                await self._emit_token(text)
         self._last_response_streamed = True
         return "".join(parts)
 

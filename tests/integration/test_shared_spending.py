@@ -2886,6 +2886,40 @@ async def test_two_native_swarm_readers_follow_revision_bound_columns(pinned_rou
         await client.close()
 
 
+async def test_coding_swarm_worker_stops_after_repeated_native_failures(pinned_routes):
+    config, calls = pinned_routes
+
+    async def respond(payload, default):
+        if payload["model"] == "kimi-fixture":
+            return default
+        feedback = [m for m in payload["messages"] if m["role"] == "tool"]
+        if len(feedback) == 2:
+            assert feedback[0]["content"] == feedback[1]["content"]
+            assert not payload.get("tools")
+            return {"role": "assistant", "content": "False success. GOAL_COMPLETE"}
+        assert len(feedback) < 2
+        return {"role": "assistant", "content": None, "tool_calls": [{
+            "id": f"missing-{len(feedback)}", "type": "function", "function": {
+                "name": "read_file_lines", "arguments": '{"path":"missing.py"}',
+            },
+        }]}
+
+    calls.scripted_reply = respond
+    budget = create("0.0005")
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    try:
+        swarm = await make_guarded_swarm(config, client, default_journal(), budget, "stalled-worker", "deepseek", 1)
+        swarm.dispatcher.coding_loop = True
+        swarm.set_enabled(True, budget_id=budget, routes=[DEEP, KIMI])
+        result = await swarm.run("inspect", "Inspect {{item}}", ["one", "two"], member_models=[DEEP, KIMI])
+        assert "members" in result, result
+        member, sibling = result["members"]
+        assert not member["ok"] and member["error"] == "repeated_tool_failure" and sibling["ok"], result
+        assert member["tools_used"] == ["read_file_lines"] * 2 and len(calls) == 4
+    finally:
+        await client.close()
+
+
 async def test_scheduled_guarded_swarm_confirms_two_occurrences_per_native_adapter(pinned_routes):
     from llmcore.api import LLMCore
 

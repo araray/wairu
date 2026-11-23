@@ -29,6 +29,7 @@ from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads
 from wairu.sessions.swarm_retry import attached_retry_admission
 from wairu.sessions.swarm_routes import WorkerRoute
 from wairu.sessions.swarm_worktrees import WorkerCheckout
+from wairu.sessions.tool_outcomes import REPEATED_TOOL_FAILURE_POLICY
 from wairu.sessions.worktree_retirement import require_active_assignment
 
 if TYPE_CHECKING:
@@ -342,6 +343,7 @@ class RecordedWorkerTurn(CodingReceipts):
                 context["history_handoff"] = pin
         await self.add(
             "turn.opened", "", version=self._receipt_version(),
+            repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
             **({"budget_id": self.worker.budget} if self.worker.guarded else {}),
             llmcore_session_id=self.worker.session, worker=self._identity(),
             **({"pool_name": pool.name} if pool else {}),
@@ -369,6 +371,9 @@ class RecordedWorkerTurn(CodingReceipts):
             await super().add(kind, key, before_insert=authorize, **body)
         except StopBeforeDispatch:
             raise asyncio.CancelledError(MEMBER_STOP) from None
+
+    def has_step_input(self, step: int) -> bool:
+        return bool(self._step_inputs.get(step))
 
     def steering_input(self, step):
         """Select the admitted wake cohort or the oldest queued instruction."""

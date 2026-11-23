@@ -2,6 +2,33 @@
 
 from typing import Any
 
+from wairu.sessions.journal import contract_digest
+
+REPEATED_TOOL_FAILURE_POLICY = 1
+EXIT_TOOL_STALLED = 6
+TOOL_STALLED = "repeated_tool_failure"
+TOOL_STALL_MESSAGE = "Tool loop stopped after two identical failed rounds."
+TOOL_STALL_SYNTHESIS = (
+    "The last two tool rounds failed in the same way. Explain the blocker and any verified progress. "
+    "Do not call tools or claim that the failed operations succeeded."
+)
+
+
+def failed_tool_round(calls: list[dict], results: list[dict]) -> str | None:
+    """Identify an ordered all-failed round independently of its provider call IDs."""
+    if not calls or len(calls) != len(results):
+        return None
+    entries = []
+    for call, result in zip(calls, results, strict=True):
+        name = call["name"]
+        if result.get("call_id") != call["id"] or tool_effect_ok(name, result) or result.get("output_artifacts"):
+            return None
+        payload = result.get("result")
+        if name == "run_command" and isinstance(payload, dict):
+            payload = {key: value for key, value in payload.items() if key not in {"job_id", "duration_ms"}}
+        entries.append({"name": name, "arguments": call["arguments"], "error": result.get("error"), "result": payload})
+    return contract_digest({"failures": entries})
+
 
 def shell_detached(tool_name: str, execution: dict) -> bool:
     payload = execution.get("result")

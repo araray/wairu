@@ -188,6 +188,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     foreign_id = (workspace / "foreign-id").read_text() if reader_case == "foreign" else None
     file_config = workspace / "file-case"
     file_case = file_config.read_text() if file_config.exists() else ""
+    repeat = workspace / "repeat-failure"
+    repeat_case = repeat.read_text() if repeat.exists() else None
     editor_handoff = workspace / "acp-edit-handoff"
     handoff_tool = (editor_handoff.read_text().strip() or "patch_file") if editor_handoff.exists() else None
     dispatcher = None
@@ -273,6 +275,24 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     }]
                 return {"message": reply}
         feedback = [m for m in context if m.role == "tool"]
+        if repeat_case is not None:
+            changed = repeat_case == "recover"
+            paths = ("missing.py", "different.py", "answer.py") if changed else ("missing.py", "missing.py")
+            if len(feedback) < len(paths):
+                assert any(tool.name == "read_file_lines" for tool in tools)
+                return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                    "id": f"read-{len(feedback)}", "type": "function", "function": {
+                        "name": "read_file_lines", "arguments": json.dumps({"path": paths[len(feedback)]}),
+                    },
+                }]}}
+            if changed:
+                assert [row.tool_call_id for row in feedback] == ["read-0", "read-1", "read-2"]
+                assert "value = 1" in feedback[2].content
+                return {"message": {"role": "assistant", "content": "Found the file."}}
+            assert [row.tool_call_id for row in feedback] == ["read-0", "read-1"]
+            assert feedback[0].content == feedback[1].content and "missing.py" in feedback[0].content
+            assert not tools and context[-1].content.startswith("The last two tool rounds failed in the same way.")
+            return {"message": {"role": "assistant", "content": "Incorrect completion claim. GOAL_COMPLETE"}}
         if not feedback:
             if crash == "model":
                 reached.set()
@@ -418,6 +438,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     if load_race.exists() or feedback_race.exists() or crash in {
         "attempt.not_sent", "feedback.compacted", "shell-before-receipt", "shell-receipt-error", "attempt.reconciled",
         "response.repair_requested",
+        "tools.stalled",
+        "before-tool-stall",
     } or saved_step is not None:
         add = CodingReceipts.add
 
@@ -444,7 +466,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 stored["metadata"]["out_of_band"] = True
                 session_file.write_text(json.dumps(stored))
                 feedback_race.unlink()
-            if kind == crash:
+            if kind == crash or (crash == "before-tool-stall" and kind == "tool.result" and kwargs.get("step") == 1):
                 reached.set()
                 await asyncio.Event().wait()
 
@@ -461,6 +483,8 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
         allowed += ",glob,grep"
     if (workspace / "patch-group.json").exists():
         allowed += ",patch_files"
+    if (workspace / "repeat-failure").exists():
+        allowed += ",read_file_lines"
     response = CliRunner().invoke(
         app,
         [
@@ -531,6 +555,59 @@ def interrupted(workspace, name, *, legacy_feedback=False):
     turn.load()
     assert turn.closed is None
     return turn
+
+
+@pytest.mark.parametrize("cut", ["before-tool-stall", "tools.stalled"])
+def test_repeated_failed_rounds_survive_a_kill_and_report_a_stalled_turn(workspace, cut):
+    (workspace / "repeat-failure").touch()
+    turn = interrupted(workspace, cut)
+    assert (turn.tool_stall or {}).get("step") == (1 if cut == "tools.stalled" else None)
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"] * 2
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
+
+    entry = """
+from pathlib import Path
+from tests.integration.test_coding_recovery import install_coding_provider
+from wairu.cli.main import main
+install_coding_provider(Path.cwd(), None, None)
+main()
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", entry, "--config", "fixture.toml", "--allowed-tools",
+         "run_command,patch_file,read_file_lines", "--resume-turn", turn.id,
+         "--output-format", "jsonl", "--trace-file", "stall-resume.jsonl"],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, (
+            str(Path(__file__).resolve().parents[2]), os.environ.get("PYTHONPATH"),
+        )))},
+        cwd=workspace, capture_output=True, timeout=30,
+    )
+    assert completed.returncode == 6, (completed.stdout, completed.stderr)
+    frames = [json.loads(line) for line in completed.stdout.splitlines()]
+    assert frames[-1]["status"] == "stalled"
+    [boundary] = [frame for frame in frames if frame["type"] == "tools.stalled"]
+    assert boundary["step"] == 1 and boundary["replayed"] is (cut == "tools.stalled")
+    if cut == "before-tool-stall":
+        trace = inspect_trace(workspace / "stall-resume.jsonl")
+        assert trace["counts"]["tools.stalled"] == 1
+    payload = frames[-1]["result"]
+    assert payload["tool_stop"] == "repeated_tool_failure"
+    assert payload["response"] == "Tool loop stopped after two identical failed rounds."
+    assert [call["ok"] for call in payload["tool_calls"]] == [False, False]
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"] * 2
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+
+    code, replay, _ = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 6 and replay == payload
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+
+
+def test_changed_failed_arguments_allow_a_repair_in_the_same_turn(workspace):
+    (workspace / "repeat-failure").write_text("recover")
+    code, result, stderr = run_host(workspace, ["--record-turn", "-p", PROMPT])
+    assert code == 0, (result, stderr)
+    assert result["response"] == "Found the file." and "tool_stop" not in result
+    assert [call["ok"] for call in result["tool_calls"]] == [False, False, True]
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
 
 
 def test_jsonl_resumes_an_edit_started_in_legacy_output_mode(workspace):

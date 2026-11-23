@@ -30,6 +30,7 @@ from wairu.sessions.trace_worker_inputs import (
 _RECEIPT_TARGETS = {
     "attempt.reconciled": "attempt.reconciled",
     "feedback.compacted": "feedback.compacted",
+    "tools.stalled": "tools.stalled",
     "turn.suspended": "recovery.blocked",
     "turn.replayed": "turn.closed",
 }
@@ -56,6 +57,7 @@ _CODING_LABELS = {
     "question.background.resolved": "Background question resolved",
     "effect.started": "Invocation start recorded",
     "tool.result": "Tool result recorded",
+    "tools.stalled": "Repeated tool failure stopped the loop",
     "recovery.blocked": "Turn suspended",
     "turn.closed": "Turn settled",
     "turn.cancelled": "Turn cancelled",

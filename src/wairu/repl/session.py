@@ -1215,6 +1215,7 @@ class REPLSession:
                         "turn.closed", "", response=response, turn_id=receipts.id, session_id=self.llmcore_session_id,
                         **({"budget_id": receipts.budget_id} if receipts.budget_id else {}),
                         **receipts.question_markers,
+                        **({"tool_stop": turn.tool_stop} if turn.tool_stop else {}),
                         **({"before_insert": lambda db: require_steering_drained(db, receipts)}
                            if receipts.attached_steering else {}),
                     )

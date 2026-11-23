@@ -641,6 +641,10 @@ class SubagentRunner:
                     result.tools_used.append(str(name))
 
             text = turn.response_text or ""
+            if turn.tool_stop:
+                result.summary = text
+                result.error = turn.tool_stop
+                break
             if self._recorded_worker and (_COMPLETE_RE.search(text) or _ESCALATE_RE.search(text)):
                 if self._recorded_worker.steering and await asyncio.to_thread(self._recorded_worker.turn(turns).started):
                     # A later closed or reserved turn already claimed the next instruction.
@@ -728,6 +732,7 @@ class SubagentRunner:
                     return (ToolTurnResult(
                         response_text=receipts.closed["response"],
                         tools_executed=[entry["result"] for entry in receipts.results.values() if entry["executed"]],
+                        tool_stop=receipts.closed.get("tool_stop"),
                     ), receipts.closed["output_pin"])
             else:
                 pin = asdict(await self._llmcore.get_session_input_pin(self._recorded_worker.session))
@@ -748,7 +753,8 @@ class SubagentRunner:
                         prompt, system, max_tool_rounds=self._max_tool_rounds, receipts=receipts, worker_inbox=self._inbox,
                     )
                 output = asdict(await self._llmcore.get_session_input_pin(self._recorded_worker.session))
-                await receipts.add("turn.closed", "", response=result.response_text, output_pin=output)
+                await receipts.add("turn.closed", "", response=result.response_text, output_pin=output,
+                                   **({"tool_stop": result.tool_stop} if result.tool_stop else {}))
             return result, output
 
     async def _ensure_session(self, child_session_id: str) -> None:

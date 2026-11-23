@@ -56,6 +56,7 @@ from wairu.sessions.session_tasks import TASK_TURN_VERSION, valid_task_policy
 from wairu.sessions.swarm_parent import swarm_effect, validate_swarm_scope
 from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, read_artifact
+from wairu.sessions.tool_outcomes import REPEATED_TOOL_FAILURE_POLICY, TOOL_STALLED, TOOL_STALL_MESSAGE, failed_tool_round
 
 CODING_RECEIPT_VERSION = 2
 EDITOR_HANDOFF_VERSION = 1
@@ -351,6 +352,7 @@ class CodingReceipts(JournalWriter):
         self.compact_sequences: dict[int, int] = {}
         self.last_preflight: dict[str, Any] | None = None
         self.session_hook: str | None = None
+        self.tool_stall: dict[str, Any] | None = None
         self.closed: dict[str, Any] | None = None
         self.cancelled: dict[str, Any] | None = None
         self.steering_steps: dict[int, list[dict[str, str]]] = {}
@@ -380,6 +382,10 @@ class CodingReceipts(JournalWriter):
         if kind not in {"recovery.blocked", "archive.requested", "turn.archived"}:
             self.blocked = None
         if kind == "turn.opened":
+            if "repeated_tool_failure" in body and (
+                type(body["repeated_tool_failure"]) is not int or body["repeated_tool_failure"] != REPEATED_TOOL_FAILURE_POLICY
+            ):
+                raise ValueError("Unsupported repeated tool failure policy")
             version = body.get("version")
             if version == TASK_TURN_VERSION:
                 version = body.get("task_profile_version")
@@ -841,6 +847,8 @@ class CodingReceipts(JournalWriter):
             self.compact_sequences[step] = sequence
             self.last_preflight["compacted_feedback"] = True
         elif kind in {"attempt.settled", "attempt.reconciled"}:
+            if self.tool_stall and body["calls"]:
+                raise ValueError("A stalled coding turn cannot admit more tools")
             if "fork_boundary" in body:
                 boundary = body["fork_boundary"]
                 if (not self.interactive or body["calls"] or not isinstance(boundary, dict)
@@ -1208,12 +1216,27 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Invalid workspace instruction activation")
             self.instruction_activations[key] = {**body, "sequence": sequence}
             self.instruction_sequence = sequence
+        elif kind == "tools.stalled":
+            step = body.get("step")
+            if (set(body) != {"step", "sha256"} or type(step) is not int or step < 1 or self.tool_stall
+                    or self.opened.get("repeated_tool_failure") != REPEATED_TOOL_FAILURE_POLICY
+                    or self.inflight is not None or step != max(self.steps, default=-1)
+                    or self.has_step_input(step)
+                    or not body["sha256"] or any(
+                        self.failed_tool_round(number) != body["sha256"] for number in (step - 1, step)
+                    )):
+                raise ValueError("Invalid repeated tool failure receipt")
+            self.tool_stall = {**body, "sequence": sequence}
         elif kind == "turn.closed":
             if self.cancelled:
                 raise ValueError("A cancelled turn cannot settle a final response")
             self._check_question_boundary(body)
             if self.response_schema:
                 self._check_structured_result(body)
+            if body.get("tool_stop") != (TOOL_STALLED if self.tool_stall else None):
+                raise ValueError("The closed result differs from the tool failure receipt")
+            if self.tool_stall and not self.response_schema and body.get("response") != TOOL_STALL_MESSAGE:
+                raise ValueError("The closed response differs from the tool failure outcome")
             self.closed = body
         elif kind == "turn.cancelled" and self.interactive:
             if (
@@ -1233,6 +1256,19 @@ class CodingReceipts(JournalWriter):
             self.session_hook = kind
         else:
             raise ValueError("Unknown required coding turn transition")
+
+    def has_step_input(self, step: int) -> bool:
+        return bool(self.steering_steps.get(step))
+
+    def failed_tool_round(self, step: int) -> str | None:
+        calls = self.steps.get(step, {}).get("calls", [])
+        results = []
+        for call in calls:
+            settled = self.results.get(self.call_key(step, call["id"]))
+            if settled is None:
+                return None
+            results.append(settled["result"])
+        return failed_tool_round(calls, results)
 
     def _check_structured_result(self, body):
         previous = self.steps[max(self.steps)] if self.steps else {}
@@ -1506,6 +1542,7 @@ class CodingReceipts(JournalWriter):
 
         await self.add(
             "turn.opened", "", version=version,
+            repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
             parent_session=self.parent, output_reader=OUTPUT_READER_VERSION, before_insert=require_idle,
             **({"history_handoff": pin} if pin else {}),
             **({"submission_id": submission.command_id} if submission is not None else {}), **body,

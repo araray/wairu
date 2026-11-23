@@ -74,7 +74,11 @@ from wairu.sessions.tool_dispatch import (
     tool_outcome_ok,
     tool_role_mode_from_config,
 )
-from wairu.sessions.tool_outcomes import detached_shell_summary
+from wairu.sessions.tool_outcomes import (
+    EXIT_TOOL_STALLED,
+    REPEATED_TOOL_FAILURE_POLICY,
+    detached_shell_summary,
+)
 from wairu.sessions.trace import TraceRecorder
 
 if TYPE_CHECKING:
@@ -390,6 +394,7 @@ def print_command(
                             "turn.opened",
                             "",
                             version=version,
+                            repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
                             **({"program_profile_version": profile_version} if program_opt_in else {}),
                             **({"budget_id": budget} if budget is not None else {}),
                             **({"pool_name": pool} if pool is not None else {}),
@@ -657,6 +662,7 @@ async def _run_headless(
                 "turns": 1,
                 "tokens_used": await _tokens_used(llmcore, dispatcher.session_id),
                 "tool_calls": _summarize_tool_calls(turn),
+                **({"tool_stop": turn.tool_stop} if turn.tool_stop else {}),
             }
             if receipts:
                 payload["turn_id"] = receipts.id
@@ -667,7 +673,7 @@ async def _run_headless(
                 await receipts.add("turn.closed", "", **payload)
             return _emit_headless(payload, output_format, stream)
         print(answer["response"])
-        return EXIT_OK
+        return EXIT_TOOL_STALLED if turn.tool_stop else EXIT_OK
     finally:
         if mcp_sources:
             await asyncio.gather(*(source.close() for source in mcp_sources), return_exceptions=True)
@@ -694,7 +700,9 @@ def _emit_headless(payload: dict[str, Any], output_format: str, stream: Headless
         print(json.dumps(payload, ensure_ascii=False))
     elif not invalid:
         print(payload["response"])
-    return EXIT_INVALID_RESPONSE if invalid else EXIT_OK
+    if invalid:
+        return EXIT_INVALID_RESPONSE
+    return EXIT_TOOL_STALLED if payload.get("tool_stop") else EXIT_OK
 
 
 def _resolve_persona_tool_allow(early_config: Optional[dict[str, Any]]) -> Optional[list[str]]:

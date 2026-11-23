@@ -163,6 +163,8 @@ class TurnObserver:
         role, status = TranscriptRole.SYSTEM, TranscriptStatus.COMPLETE
         if kind in ("turn.opened", "turn.closed"):
             role = TranscriptRole.USER if kind == "turn.opened" else TranscriptRole.ASSISTANT
+            if row.get("tool_stop"):
+                status = TranscriptStatus.FAILED
             for entry in row.get("steering", ()):
                 timestamp = int(datetime.fromisoformat(entry["timestamp"]).timestamp() * 1000)
                 self.model.append_block(TranscriptRole.USER, f"Steer · {entry['text']}", timestamp)

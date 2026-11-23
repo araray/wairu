@@ -4301,6 +4301,12 @@ original workspace with the original approval flags and configuration.
 Unrecorded Lite exposes live text where supported and reports local
 tool activity. Darwin returns its final structured result.
 
+In the Lite coding profile, two consecutive tool rounds with the same
+arguments and failures stop further tool calls for that turn. JSONL shows a
+`tools.stalled` receipt for recorded turns and a final `status: stalled`.
+The result has `tool_stop: repeated_tool_failure` and the process exits with
+code 6. Reopening a closed turn returns the same outcome.
+
 ### Require a JSON Schema for the answer
 
 ```sh
@@ -4861,6 +4867,7 @@ approved" tool result and still produces a final answer.
 | 0 | Success |
 | 1 | Fatal error (bad flags, empty prompt, turn failure) |
 | 3 | Provider / llmcore unavailable |
+| 6 | Coding loop stopped after two identical failed tool rounds |
 | 130 | Interrupted (Ctrl-C) |
 
 ```bash
