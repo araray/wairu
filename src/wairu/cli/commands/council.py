@@ -18,9 +18,19 @@ from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.sessions.council import Seat, deliberate, parse_seats
 from wairu.sessions.council_presets import preset_names, resolve_preset, restore_preset
 from wairu.sessions.council_review import (
-    OWNER_VERSIONS, CouncilReview, owner_decision, pause_council, pause_decision,
+    OWNER_VERSIONS,
+    CouncilReview,
+    owner_decision,
+    pause_council,
+    pause_decision,
 )
-from wairu.sessions.council_roles import BASE_SPELL, bind_voter, role_catalog, seat_roles, voter_roles
+from wairu.sessions.council_roles import (
+    BASE_SPELL,
+    bind_voter,
+    role_catalog,
+    seat_roles,
+    voter_roles,
+)
 from wairu.sessions.council_search import revoke_search, search_index
 from wairu.sessions.council_sources import (
     compare_sources,
@@ -31,8 +41,15 @@ from wairu.sessions.council_sources import (
     refresh_arguments,
     scan_evidence_in_thread,
     select_claim_pair,
+    source_origin,
 )
-from wairu.sessions.journal import CoordinatorBusy, JournalConflict, JournalWriter, default_journal
+from wairu.sessions.journal import (
+    CoordinatorBusy,
+    JournalConflict,
+    JournalWriter,
+    contract_digest,
+    default_journal,
+)
 from wairu.sessions.swarm_reads import read_confirmation_label, read_receipts
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.trace import TraceRecorder
@@ -95,6 +112,26 @@ def swarm_evidence(batch: str, ordinals: list[int]) -> dict:
     if len(encoded) > 65_536:
         raise ValueError("Review evidence exceeds 64 KiB. Select fewer ordinals with --member.")
     return {**packet, "sha256": hashlib.sha256(encoded).hexdigest()}
+
+
+def preview_evidence(evidence: dict | None, packet: dict | None) -> dict:
+    """Identify the prepared inputs without printing passage or summary text."""
+    result: dict = {"sha256": contract_digest({"version": 1, "swarm": evidence, "sources": packet})}
+    if evidence is not None:
+        members = [{key: value for key, value in row.items() if key != "summary"} for row in evidence["members"]]
+        result["swarm"] = {
+            **evidence, "members": members,
+        }
+    if packet is not None:
+        entries = {
+            entry_id: {
+                **{field: value for field, value in row.items() if field != "text"},
+                "origin": source_origin(row),
+            }
+            for entry_id, row in packet["entries"].items()
+        }
+        result["sources"] = {**packet, "entries": entries}
+    return result
 
 
 def recorded_councils() -> list[dict]:
@@ -253,6 +290,7 @@ async def consult_options(
     source_ref: str | None = None,
     preview_only: bool = False,
     expected_roster: str | None = None,
+    expected_evidence: str | None = None,
     seat_role: list[str] | None = None,
     guarded_stream: bool = False,
     worktree: str | None = None,
@@ -330,6 +368,24 @@ async def consult_options(
         raise ValueError("Review between rounds requires two or three rounds")
     if source_ref is not None and not (cite or cite_read):
         raise ValueError("--source-ref requires --cite or --cite-read")
+    evidence = await asyncio.to_thread(swarm_evidence, swarm, member) if swarm else None
+    source_packet = (
+        await scan_evidence_in_thread(
+            freeze_evidence, cite, cite_read, cite_index, [s.name for s in seats], source_ref or "HEAD",
+            cite_search=cite_search,
+            config_path=config if config is not None else getattr(session, "config_path", None),
+        ) if cite or cite_read or cite_index or cite_search else None
+    )
+    evidence_preview = (
+        preview_evidence(evidence, source_packet)
+        if (preview_only or expected_evidence is not None) and (evidence is not None or source_packet is not None)
+        else None
+    )
+    if expected_evidence is not None:
+        if evidence_preview is None:
+            raise ValueError("--expect-evidence requires swarm summaries or cited passages")
+        if evidence_preview["sha256"] != expected_evidence:
+            raise ValueError("Council evidence changed since preview. Run --preview-roster again.")
     if preview_only:
         from wairu.cli.commands.print_cmd import _create_llmcore
 
@@ -355,20 +411,14 @@ async def consult_options(
         finally:
             if session is None:
                 await client.close()
-        return {"roster_preview": result, "question": brief, "options": options}
+        return {
+            "roster_preview": result, "question": brief, "options": options,
+            **({"evidence_preview": evidence_preview} if evidence_preview else {}),
+        }
     if worktrees is not None:
         evidence = await asyncio.to_thread(
             worktrees.council_packet, worktree, worktree_base, worktree_head, verification or [],
         )
-    else:
-        evidence = await asyncio.to_thread(swarm_evidence, swarm, member) if swarm else None
-    source_packet = (
-        await scan_evidence_in_thread(
-            freeze_evidence, cite, cite_read, cite_index, [s.name for s in seats], source_ref or "HEAD",
-            cite_search=cite_search,
-            config_path=config if config is not None else getattr(session, "config_path", None),
-        ) if cite or cite_read or cite_index or cite_search else None
-    )
     parent = (
         review_owner(session)
         if review_between_rounds or pooled
@@ -1036,8 +1086,11 @@ def run(
     preset: str | None = typer.Option(
         None, "--preset", help="Configured roster NAME or NAME@SHA256."
     ),
-    preview_only: bool = typer.Option(False, "--preview-roster", help="Show exact seats and local card prices before voting."),
+    preview_only: bool = typer.Option(False, "--preview-roster", help="Preview seats, prices and evidence grants without voting."),
     expected_roster: str | None = typer.Option(None, "--expect-roster", help="Require the inspected roster digest."),
+    expected_evidence: str | None = typer.Option(
+        None, "--expect-evidence", help="Require the previewed digest for swarm summaries and cited passages.",
+    ),
     seat_role: list[str] = typer.Option([], "--seat-role", help="Assign a Grimoire role with NAME=QUALIFIED_ID[@SHA256]."),
     seat: list[str] = typer.Option([], "--seat", help="Repeat NAME=PROVIDER/MODEL or NAME=pool:NAME for each seat."),
     option: list[str] = typer.Option([], "--option", help="Repeat for each alternative."),

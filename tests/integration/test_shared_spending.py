@@ -3259,8 +3259,27 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
                         cwd=config.parent, dimensions=(29, 110), line_input=False,
                     )
             assert not (observer / ".local/share/wairu/journal").exists()
-    denied = CliRunner().invoke(app, args)
-    assert denied.exit_code != 0 and "different file revision" in denied.output
+    for command in (args, [*args, "--preview-roster"]):
+        denied = CliRunner().invoke(app, command)
+        assert denied.exit_code != 0 and "different file revision" in denied.output
+    ref = ["--source-ref", original]
+    preflight = cli([*args, *ref, "--preview-roster"])
+    evidence_preview = preflight["evidence_preview"]
+    packet = evidence_preview["sources"]
+    assert packet["commit"] == original
+    for seat, model in zip(("reader", "critic"), markers, strict=True):
+        [key] = packet["seats"][seat]
+        assert packet["entries"][key]["source"] == model
+        assert packet["entries"][key]["start"] == starts[model]
+        assert "text" not in packet["entries"][key]
+        [origin] = packet["worker_reads"][seat][key]
+        assert origin["id"] == seen[model]["id"]
+    binding = ["--expect-roster", preflight["roster_preview"]["sha256"],
+               "--expect-evidence", evidence_preview["sha256"]]
+    swapped = ["--cite-read", f"reader={batch}/{seen['deepseek-fixture']['id']}",
+               "--cite-read", f"critic={batch}/{seen['kimi-fixture']['id']}"]
+    denied = CliRunner().invoke(app, [*args[:-len(grants)], *swapped, *ref, *binding])
+    assert denied.exit_code == 2 and "evidence changed since preview" in denied.output
     assert len(calls) == 4 and cli([*base, "list"]) == []
 
     async def vote(payload, default):
@@ -3282,7 +3301,7 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
         return {"role": "assistant", "content": json.dumps(ballot)}
 
     calls.scripted_reply = vote
-    first = cli([*args, "--source-ref", original])
+    first = cli([*args, *ref, *binding])
     assert first["source_commit"] == original and len(calls) == 6
     for seat, model in zip(first["seats"], markers, strict=True):
         [key] = seat["source_delivery"]["entries"]
@@ -4012,6 +4031,11 @@ def test_ranked_citations_verify_scope_content_and_revocation_before_open(ranked
     fail([*search, *vector_args, "--allow-source", "nonexistent.md"], "paths present")
     fail([*consult, "--cite-search", f"reader={identifier}/3"], "outside the recorded search")
     fail([*consult, *cite, "--cite-index", f"reader={fixture.index_id}/lead"], "Duplicate indexed")
+    packet = cli([*consult, *cite, "--preview-roster"])["evidence_preview"]
+    [key] = packet["sources"]["seats"]["reader"]
+    [rank] = packet["sources"]["search_hits"]["reader"][key]
+    assert rank["search_id"] == identifier and rank["rank"] == 1
+    pinned = [*consult, *cite, "--expect-evidence", packet["sha256"]]
 
     other = fixture.workspace / "different-workspace"
     other.mkdir()
@@ -4034,8 +4058,8 @@ def test_ranked_citations_verify_scope_content_and_revocation_before_open(ranked
 
     with monkeypatch.context() as ctx:
         ctx.setattr(command, "freeze_evidence", cut_between_freeze_and_admission)
-        fail([*consult, *cite], "revoked before council admission")
-    fail([*consult, *cite], "ranked search grant was revoked")
+        fail(pinned, "revoked before council admission")
+    fail(pinned, "ranked search grant was revoked")
     assert cli([*base, "index-search-revoke", identifier])["status"] == "revoked"
     assert not [body for path, body in fixture.calls if path.endswith("/chat/completions")]
     assert cli([*base, "list"]) == []

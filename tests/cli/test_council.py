@@ -19,6 +19,11 @@ class Provider:
     async def chat(self, *, target):
         raise AssertionError("Council should invoke the metered call")
 
+    def preview_chat_target(self, target, *, guarded_output_tokens=None):
+        route, _, instance = target.partition("#")
+        provider, _, model = route.partition(":")
+        return SimpleNamespace(provider=provider, model=model, instance=instance)
+
     async def chat_with_usage(self, brief, *, target, **kwargs):
         self.calls.append((brief, target, kwargs))
         value = self.outcomes[target]
@@ -108,6 +113,10 @@ def test_invalid_roster_makes_no_calls(tmp_path, monkeypatch):
 
 
 def test_council_uses_selected_swarm_evidence_and_sealed_previous_round(tmp_path, monkeypatch):
+    import asyncio
+    import shlex
+
+    from wairu.cli.commands.council import council_command
     from wairu.sessions.journal import default_journal
 
     monkeypatch.chdir(tmp_path)
@@ -136,18 +145,30 @@ def test_council_uses_selected_swarm_evidence_and_sealed_previous_round(tmp_path
     for i, (kind, body) in enumerate(rows):
         journal.append(**scope, expected_tail=i, command=str(i), kind=kind, body=body)
 
+    seats = ["one=p/a", "two=q/b"]
+    outcomes = {"p:a": ("A", "a"), "q:b": ("B", "b")}
+    args = ["--swarm-evidence", batch, "--member", "1", "--max-rounds", "2", "--record"]
+    result, provider = run_council(tmp_path, monkeypatch, seats, outcomes, *args, "--preview-roster")
+    assert result.exit_code == 0 and not provider.calls, result.output
+    preview = json.loads(result.stdout)["evidence_preview"]
+    assert preview["swarm"]["through_seq"] == 4
+    [selected] = preview["swarm"]["members"]
+    assert selected["id"] == f"{batch}/1" and "summary" not in selected
+    slash = ["run", "--question", "Which migration?", "--option", "A", "--option", "B",
+             "--seat", seats[0], "--seat", seats[1], *args, "--preview-roster"]
+    shown = asyncio.run(council_command(SimpleNamespace(_llmcore=provider), shlex.join(slash)))
+    assert json.loads(shown)["evidence_preview"] == preview and not provider.calls
+
+    wrong_selection = ["--swarm-evidence", batch, "--member", "2", "--record"]
+    stale = ["--expect-evidence", preview["sha256"]]
+    result, provider = run_council(tmp_path, monkeypatch, seats, outcomes, *wrong_selection, *stale)
+    assert result.exit_code == 2 and "evidence changed since preview" in result.output and not provider.calls
+    result, provider = run_council(tmp_path, monkeypatch, seats, outcomes, *stale)
+    assert result.exit_code == 2 and "requires swarm summaries or cited passages" in result.output
+    assert not provider.calls and json.loads(CliRunner().invoke(app, ["council", "list"]).stdout) == []
+
     result, provider = run_council(
-        tmp_path,
-        monkeypatch,
-        ["one=p/a", "two=q/b"],
-        {"p:a": ("A", "a"), "q:b": ("B", "b")},
-        "--swarm-evidence",
-        batch,
-        "--member",
-        "1",
-        "--max-rounds",
-        "2",
-        "--record",
+        tmp_path, monkeypatch, seats, outcomes, *args, *stale,
     )
     assert result.exit_code == 0, (result.output, result.exception)
     report = json.loads(result.stdout)
