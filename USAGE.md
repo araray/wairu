@@ -2497,6 +2497,16 @@ Enter when ready to vote. The draft includes the inspected text of a
 `--question-file` and the exact revision of a selected preset. Managed worktree
 reviews use exact `--base` and `--head` object IDs.
 
+### Cite a swarm read from the AVUI council picker
+
+Open `/council`, choose a roster, then open **Worker reads** to pick a recent
+swarm. Select a receipt to see the delivered lines. Use **Grant to** for each
+voter you want to receive the passage. Return to the brief and choose
+**Preview council** to check the Git revision and byte ranges before voting.
+
+Use `/council pick BATCH` to open a known batch. To use a historical read, add
+`--source-ref COMMIT` to `/council pick`, with or without a batch ID.
+
 ### Stream budgeted council ballots
 
 Add `--guarded-stream` to a council with an existing `--budget ID`. Use it on

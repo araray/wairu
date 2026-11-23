@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shlex
 from functools import partial
+from pathlib import Path
 
 from avui.core import Visibility
 from avui.layout import Length
@@ -19,11 +21,17 @@ from avui.widgets import (
     TextWrap,
 )
 
-from wairu.cli.commands.council import preview_roster
+from wairu.cli.commands.council import preview_evidence, preview_roster
 from wairu.sessions.council import TEXT_COUNCIL_TYPES, Seat, parse_seats
 from wairu.sessions.council_presets import preset_names, resolve_preset
 from wairu.sessions.council_roles import BASE_SPELL, bind_voter, role_catalog
+from wairu.sessions.council_sources import freeze_evidence, scan_evidence_in_thread
+from wairu.sessions.journal import default_journal
 from wairu.sessions.spending import format_usd
+from wairu.sessions.swarm_reads import inspect_read_evidence, read_confirmation_label, read_receipts
+from wairu.tui.worker_read_view import format_worker_read
+
+_READS_PER_PAGE = 20
 
 
 class _Menu(ListView):
@@ -43,7 +51,7 @@ class _Menu(ListView):
 
 
 class CouncilPicker:
-    def __init__(self, session, section, close):
+    def __init__(self, session, section, close, *, read_batch=None, source_ref=None):
         self.session = session
         self.llm = session._llmcore
         self.section = section
@@ -58,6 +66,8 @@ class CouncilPicker:
         self.pause_rounds = False
         self.budget = None
         self.guarded_stream = False
+        self.read_batch, self.source_ref = read_batch, source_ref
+        self.cite_reads = []
         self.pending = None
         self.title = Label("")
         self.list = _Menu()
@@ -79,6 +89,7 @@ class CouncilPicker:
         self.budget, self.pause_rounds = prior.budget, prior.pause_rounds
         self.guarded_stream = prior.guarded_stream
         self.seats, self.rounds, self.moderator = list(prior.seats), prior.rounds, prior.moderator
+        self.cite_reads = list(prior.cite_reads)
         if prior.selected is None:
             self.custom()
         else:
@@ -341,7 +352,94 @@ class CouncilPicker:
             )
         choices.append(("Preview council", self.start_preview))
         choices.append(("Change roster", self.home if self.selected else self.custom))
+        choices.append((f"Worker reads · {len(self.cite_reads)} selected",
+                        self.choose_reads if self.read_batch else self.choose_read_batch))
         self.menu("Council brief", choices)
+
+    def choose_read_batch(self):
+        self.menu("Loading recent swarms", [])
+        self.pending = asyncio.create_task(self.load_read_batches())
+
+    async def load_read_batches(self):
+        try:
+            batches = await asyncio.to_thread(default_journal().streams, str(Path.cwd().resolve()), "swarm", limit=30)
+        except FileNotFoundError:
+            batches = []
+        except Exception as exc:
+            self.brief()
+            self.hint.set_text(str(exc))
+            return
+        choices = [
+            (f"{batch['created'][:16].replace('T', ' ')} · {batch['id']}", partial(self.select_read_batch, batch["id"]))
+            for batch in batches
+        ]
+        self.menu("Recent swarms" if batches else "No recorded swarms", [*choices, ("Back to brief", self.brief)])
+
+    def select_read_batch(self, batch):
+        self.read_batch = batch
+        self.choose_reads()
+
+    def choose_reads(self, after=0):
+        self.menu("Loading worker reads", [])
+        self.pending = asyncio.create_task(self.load_reads(after))
+
+    async def load_reads(self, after):
+        try:
+            rows = await asyncio.to_thread(
+                read_receipts, default_journal(), str(Path.cwd().resolve()), self.read_batch,
+                after=after, limit=_READS_PER_PAGE + 1,
+            )
+            choices = [
+                (f"#{row['sequence']} · worker {row['member']} · {json.dumps(row['source'], ensure_ascii=True)}"
+                 f" · {read_confirmation_label(row)}", partial(self.open_read, row["id"], after))
+                for row in rows[:_READS_PER_PAGE]
+            ]
+            if len(rows) > _READS_PER_PAGE:
+                choices.append(("More reads", partial(self.choose_reads, rows[_READS_PER_PAGE - 1]["sequence"])))
+            if after:
+                choices.append(("First reads", self.choose_reads))
+            choices.extend((("Change batch", self.choose_read_batch), ("Back to brief", self.brief)))
+            self.menu("Worker reads" if rows else "No worker reads", choices)
+        except Exception as exc:
+            self.brief()
+            self.hint.set_text(str(exc))
+
+    def open_read(self, receipt, after):
+        self.menu("Verifying worker read", [])
+        self.pending = asyncio.create_task(self.load_read(receipt, after))
+
+    async def load_read(self, receipt, after):
+        try:
+            report = await asyncio.to_thread(
+                inspect_read_evidence, default_journal(), str(Path.cwd().resolve()), self.read_batch, receipt,
+            )
+            self.read_review(report, after)
+        except Exception as exc:
+            self.menu("Worker read unavailable", [("Back to reads", partial(self.choose_reads, after))])
+            self.hint.set_text(str(exc))
+
+    def read_review(self, report, after):
+        choices = []
+        address = f"{self.read_batch}/{report['receipt']['id']}"
+        if report["status"] == "verified":
+            seats = self.selected.seats if self.selected else self.seats
+            for seat in seats:
+                grant = f"{seat.name}={address}"
+                if grant not in self.cite_reads:
+                    choices.append((f"Grant to {seat.name}", partial(self.toggle_read, grant, report, after)))
+        for grant in self.cite_reads:
+            voter, _, selected = grant.partition("=")
+            if selected == address:
+                choices.insert(0, (f"Remove grant from {voter}", partial(self.toggle_read, grant, report, after)))
+        choices.extend((("Back to reads", partial(self.choose_reads, after)), ("Back to brief", self.brief)))
+        self.menu("Worker read evidence", choices, details=format_worker_read(report))
+
+    def toggle_read(self, grant, report, after):
+        if grant in self.cite_reads:
+            self.cite_reads.remove(grant)
+        else:
+            self.cite_reads.append(grant)
+        self.read_review(report, after)
 
     def toggle_pause(self):
         self.pause_rounds = not self.pause_rounds
@@ -441,6 +539,17 @@ class CouncilPicker:
                 args.extend(("--budget", self.budget))
             if self.guarded_stream:
                 args.append("--guarded-stream")
+            packet = None
+            if self.cite_reads:
+                packet = await scan_evidence_in_thread(
+                    freeze_evidence, None, self.cite_reads, None, [seat.name for seat in seats],
+                    self.source_ref or "HEAD", config_path=self.session.config_path,
+                )
+                for grant in self.cite_reads:
+                    args.extend(("--cite-read", grant))
+                if self.source_ref:
+                    args.extend(("--source-ref", self.source_ref))
+                args.extend(("--expect-evidence", preview_evidence(None, packet)["sha256"]))
             report = await preview_roster(
                 self.llm,
                 seats,
@@ -504,6 +613,13 @@ class CouncilPicker:
                 )
             if selectors:
                 lines.extend(["", "Common voting instructions", report["ballot_instructions"]])
+            if packet:
+                lines.extend(("", f"Worker evidence · Git {packet['commit']}"))
+                for seat, entries in packet["seats"].items():
+                    for entry_id in entries:
+                        row = packet["entries"][entry_id]
+                        path = json.dumps(row["source"], ensure_ascii=True)
+                        lines.append(f"{seat} · {path} · bytes [{row['start']}, {row['end']})")
             command = shlex.join(args)
             self.menu(
                 "Review council",

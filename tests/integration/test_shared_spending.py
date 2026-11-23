@@ -3361,6 +3361,35 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
     ledger = cli(["budget", "show", budget, "--attempts"])
     assert len(ledger["attempts"]) == 7 and ledger["held"] == 0 and len(calls) == 7
 
+    if coding_loop and importlib.util.find_spec("avui"):
+        with config.open("a") as handle:
+            handle.write('\n[wairu.council.presets.picker]\nrevision=1\n'
+                         'seats=["reader=fixture/one","critic=fixture/two"]\n')
+        down = b"\x1b[B"
+        selected_read = seen["deepseek-fixture"]
+        position = [row["id"] for row in rows].index(selected_read["id"])
+        test_avui_app.run_terminal_case(
+            [sys.executable, test_avui_app.__file__, "--config", str(config),
+             "run", "--tui-backend", "avui", "--engine", "lite", "--provider", "fixture", "--model", "model"],
+            {**os.environ, "TERM": "xterm-256color"},
+            [(b"Enter sends", f"/council pick --source-ref {original}\r".encode()),
+             (b"Preset", b"\r"), (b"brief", b"\r"), (b"Decision question", b"Picker brief\r"),
+             (b"brief", down + b"\r"), (b"Decision option", b"A\r"),
+             (b"brief", down * 2 + b"\r"), (b"Decision option", b"B\r"),
+             (b"0 selected", down * 7 + b"\r"), (batch.encode(), b"\r"),
+             (f"#{selected_read['sequence']}".encode(), down * position + b"\r"),
+             (b"Verified native read", b"\r"), (b"Remove grant from reader", down * 3 + b"\r"),
+             (b"1 selected", down * 5 + b"\r"), (b"Worker evidence", down + b"\r"),
+             (b"Recommendation", b"/quit\r")], cwd=config.parent, dimensions=(24, 80), line_input=False,
+        )
+        [picked] = [row for row in cli([*base, "list"]) if row["id"] != identifier]
+        memo = cli([*base, "show", picked["id"]])
+        assert memo["question"] == "Picker brief" and memo["source_commit"] == original
+        reader, critic = memo["seats"]
+        [passage] = reader["source_delivery"]["entries"]
+        [grant] = reader["source_delivery"]["worker_reads"][passage]
+        assert grant["id"] == selected_read["id"] and not critic["source_delivery"]["entries"]
+
     # An early preview recorded a returned context without certifying the assistant/tool pair.
     # Its response stays inspectable. It cannot authorize a new vote on the historical worker.
     journal = default_journal()

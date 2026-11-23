@@ -411,8 +411,9 @@ class WairuAvui:
                 return
             query = command[len("/sessions"):].strip() or None
             self.inspection = asyncio.create_task(self._open_session_browser(query))
-        elif command in ("/council", "/council pick"):
-            self.turn = asyncio.create_task(self._open_picker())
+        elif command == "/council" or command.split()[:2] == ["/council", "pick"]:
+            read_args = command.split(maxsplit=2)[2:]
+            self.turn = asyncio.create_task(self._open_picker(read_args=read_args[0] if read_args else ""))
         elif command.split(maxsplit=1)[:1] == ["/context"]:
             self.turn = asyncio.create_task(self._process(draft))
         elif command:
@@ -618,14 +619,29 @@ class WairuAvui:
         if arguments:
             self.composer.set_text(shlex.join(["/council", *arguments]))
 
-    async def _open_picker(self, prior=None, reason=None) -> None:
+    async def _open_picker(self, prior=None, reason=None, *, read_args="") -> None:
         from wairu.cli.main import _load_toml_config
         from wairu.tui.council_picker import CouncilPicker
 
         try:
+            batch = source_ref = None
+            if prior is not None:
+                batch, source_ref = prior.read_batch, prior.source_ref
+            else:
+                match shlex.split(read_args):
+                    case []:
+                        pass
+                    case [batch]:
+                        pass
+                    case ["--source-ref", source_ref]:
+                        pass
+                    case [batch, "--source-ref", source_ref]:
+                        pass
+                    case _:
+                        raise ValueError("Use /council pick [BATCH] [--source-ref COMMIT]")
             config = await asyncio.to_thread(_load_toml_config, self.session.config_path)
             section = config.get("wairu", {}).get("council", {})
-            picker = CouncilPicker(self.session, section, self._close_picker)
+            picker = CouncilPicker(self.session, section, self._close_picker, read_batch=batch, source_ref=source_ref)
             if prior is not None:
                 picker.restore(prior, reason)
             self._mount_view(picker.root, picker.list)
