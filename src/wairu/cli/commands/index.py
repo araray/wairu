@@ -62,8 +62,8 @@ def search(
     collection: str = typer.Option("", "--collection"),
     strategy: str = typer.Option(
         "", "--strategy", help="Auto finds identifiers in live text and configured language servers. "
-        "Other queries use hybrid ranking. "
-        "Use lexical for one identifier or sparse for indexed keyword search."
+        "Python dependency questions use the live import graph. Other queries use hybrid ranking. "
+        "Use lexical, dependency, or sparse to select a specific route."
     ),
     top_k: int = typer.Option(0, "--top", min=0, max=50),
 ):

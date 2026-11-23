@@ -282,6 +282,13 @@ async def run_index_search(
     selected = plugin.search_strategy(query, strategy)
     client = navigation = None
     invalid_navigation = False
+
+    async def start_client():
+        nonlocal client
+        client = await _client(path, effective.values)
+        return client
+
+    plugin.set_search_client(start_client)
     try:
         if selected == "lexical" and (strategy or plugin.strategy) == "auto":
             settings = workspace_plugin_config(effective.values.get("wairu", {}).get("plugins")).get("lsp", {})
@@ -294,9 +301,6 @@ async def run_index_search(
                     invalid_navigation = True
                 else:
                     plugin.set_navigator(lambda: navigation.navigator)
-        if selected not in {"lexical", "sparse"}:
-            client = await _client(path, effective.values)
-            plugin.set_llmcore(client)
         report = await plugin.search_code(
             query, top_k=top_k, collection=collection, strategy=strategy
         )

@@ -132,6 +132,25 @@ async def test_auto_search_preserves_index_scope_and_hybrid_ranking(repositories
 
 
 @pytest.mark.asyncio
+async def test_unresolved_dependency_falls_back_to_keywords_when_vector_start_fails(repositories, backend, monkeypatch):
+    root, _ = repositories
+    (root / "service.py").write_text("def legacyLoader():\n    return 'ready'\n")
+    plugin, _ = await plugin_for(root, backend, monkeypatch, strategy="auto")
+    build = await plugin.build_workspace_index(".", "default")
+
+    async def offline():
+        raise RuntimeError("offline profile")
+
+    monkeypatch.setattr(plugin, "_get_search_api", offline)
+    report = await plugin.search_code("what imports legacyLoader?")
+    assert report["status"] == "success" and report["generation"] == build["generation"]
+    assert report["strategy_selected"] == "hybrid"
+    assert report["retrieval_components"] == ["python_import_graph", "bm25"]
+    assert report["degradation"] == ["dependency_target_missing", "vector_unavailable"]
+    assert report["results"][0]["file_path"] == "service.py"
+
+
+@pytest.mark.asyncio
 async def test_checkout_isolation_dirty_rename_and_verified_prompt(
     repositories, backend, monkeypatch
 ):

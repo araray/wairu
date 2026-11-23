@@ -37,6 +37,34 @@ def test_cli_finds_new_identifier_with_no_configured_backend(tmp_path):
     assert not (home / ".local/share/wairu/journal").exists()
 
 
+def test_cli_answers_import_questions_without_a_model_or_published_index(tmp_path):
+    pytest.importorskip("semantiscan.analysis")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    subprocess.run(["git", "init", "--quiet", str(workspace)], check=True)
+    (workspace / "store.py").write_text("class Store: pass\n")
+    (workspace / "service.py").write_text("from store import Store\n")
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("WAIRU_", "LLMCORE_", "SEMANTISCAN_", "XDG_"))
+    }
+    env["HOME"] = str(home)
+    result = subprocess.run(
+        [sys.executable, "-P", "-m", "wairu.cli.main", "index", "search", "what imports store?"],
+        cwd=workspace, env=env, capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    report = json.loads(result.stdout)
+    assert report["strategy_selected"] == "dependency" and report["generation"] is None
+    hit, = report["results"]
+    assert hit["content"] == "from store import Store"
+    assert hit["relationships"][0]["imported"] == "store.py"
+    assert not (home / ".local/share/wairu/journal").exists()
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX local jobs")
 def test_background_index_can_be_observed_stopped_and_rebuilt(tmp_path):
     pytest.importorskip("chromadb")

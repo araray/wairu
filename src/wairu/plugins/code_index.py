@@ -11,7 +11,7 @@ import re
 import sqlite3
 import stat
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import asdict, dataclass
 from functools import partial
@@ -19,7 +19,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from wairu.plugins.lexical_search import SearchBudget, inherited_ignore_rules
+from wairu.plugins.code_dependencies import find_dependencies, parse_dependency_query
+from wairu.plugins.lexical_search import SearchBudget, SearchPageError, inherited_ignore_rules
 from wairu.plugins.text_edits import byte_revision
 from wairu.plugins.workspace import open_canonical_file
 from wairu.sessions.journal import (
@@ -578,15 +579,7 @@ class WorkspaceCodeIndex:
             raise ValueError("Choose a current directory inside this checkout")
         return source
 
-    async def search_live(
-        self, query: str, collection: str, *, top_k: int, target_path: str, files_config: dict,
-        navigator: WorkspaceNavigator | None = None,
-    ) -> dict:
-        from wairu.plugins.builtin.files import FilesPlugin
-
-        report = _search_report(query, collection, "lexical")
-        if not is_code_identifier(query):
-            return {**report, "status": "error", "error": "Lexical code search takes one identifier"}
+    async def _live_scope(self, collection: str, target_path: str) -> tuple[Path, list[Path], list[Path]]:
         source = await asyncio.to_thread(self._live_source_root, collection, target_path)
         grants: list[Path] = []
         for root in sorted(self.allowed_dirs or (self.root,)):
@@ -600,7 +593,63 @@ class WorkspaceCodeIndex:
         else:
             roots = [root for root in grants if root.is_relative_to(source)]
         if not roots:
-            return {**report, "status": "error", "error": "The search directory is outside the permitted directories"}
+            raise ValueError("The search directory is outside the permitted directories")
+        return source, roots, grants
+
+    async def search_dependencies(
+        self, query: str, collection: str, *, top_k: int, target_path: str, files_config: dict,
+    ) -> dict:
+        from wairu.plugins.builtin.files import FilesPlugin
+
+        report = _search_report(query, collection, "dependency")
+        request = parse_dependency_query(query, explicit=True)
+        if request is None:
+            return {**report, "status": "error", "error": "Supply a Python module, path, or dependency question"}
+        source, roots, grants = await self._live_scope(collection, target_path)
+        files = FilesPlugin(files_config)
+        await files.initialize()
+        budget = SearchBudget(files.search_timeout)
+        try:
+            async with asyncio.timeout(files.search_timeout):
+                dependency = await asyncio.to_thread(
+                    find_dependencies, self.root, source, roots, grants, request,
+                    max(1, min(top_k, _MAX_HITS)), budget,
+                )
+        except ImportError:
+            return {**report, "status": "unavailable", "degradation": ["dependency_reader_unavailable"]}
+        except TimeoutError:
+            return {**report, "status": "unavailable", "degradation": ["dependency_search_timeout"]}
+        except SearchPageError as exc:
+            return {**report, "status": "unavailable", "degradation": [exc.code]}
+        finally:
+            budget.stop.set()
+        report.update(dependency)
+        report["source_root"] = source.relative_to(self.root).as_posix()
+        hits = report["results"]
+        remaining = _MAX_EXCERPT_BYTES
+        count = 0
+        for hit in hits:
+            remaining -= len(json.dumps(hit, ensure_ascii=False).encode("utf-8"))
+            if remaining < 0:
+                report["degradation"].append("output_budget")
+                break
+            count += 1
+        report["results"] = hits[:count]
+        report["count"] = count
+        report["strategies_observed"] = ["dependency"] if count else []
+        report["degradation"] = list(dict.fromkeys(report["degradation"]))
+        return report
+
+    async def search_live(
+        self, query: str, collection: str, *, top_k: int, target_path: str, files_config: dict,
+        navigator: WorkspaceNavigator | None = None,
+    ) -> dict:
+        from wairu.plugins.builtin.files import FilesPlugin
+
+        report = _search_report(query, collection, "lexical")
+        if not is_code_identifier(query):
+            return {**report, "status": "error", "error": "Lexical code search takes one identifier"}
+        source, roots, grants = await self._live_scope(collection, target_path)
         files = FilesPlugin({
             **files_config, "allowed_dirs": [str(root) for root in grants], "_canonical_search": True,
         })
@@ -722,6 +771,7 @@ class WorkspaceCodeIndex:
         top_k: int,
         strategy: str,
         retrieval_config: dict | None,
+        api_factory: Callable[[], Awaitable[Any]] | None = None,
     ) -> dict:
         journal = default_journal()
         report = _search_report(query, collection, strategy)
@@ -739,6 +789,7 @@ class WorkspaceCodeIndex:
                     strategy,
                     retrieval_config or {},
                     report,
+                    api_factory,
                 )
         except CoordinatorBusy:
             return {**report, "status": "error", "degradation": ["generation_busy"]}
@@ -753,6 +804,7 @@ class WorkspaceCodeIndex:
         strategy,
         retrieval_config,
         report,
+        api_factory,
     ) -> dict:
         source_root = self.root / active.source_root
         if not self._allowed(source_root):
@@ -773,6 +825,7 @@ class WorkspaceCodeIndex:
             strategy,
             retrieval_config,
             report,
+            api_factory,
         )
         report["strategies_observed"] = sorted(
             {chunk.strategy for chunk in results if chunk.strategy != "unknown"}
@@ -813,6 +866,7 @@ class WorkspaceCodeIndex:
         strategy: str,
         config: dict,
         report: dict,
+        api_factory: Callable[[], Awaitable[Any]] | None,
     ) -> list:
         from semantiscan.exceptions import CollectionNotFoundError, SemantiscanError
         from semantiscan.retrieval.fusion import reciprocal_rank_fusion
@@ -845,6 +899,16 @@ class WorkspaceCodeIndex:
         dense = []
         dense_strategy = "vector" if strategy == "hybrid" else strategy
         try:
+            if api is None and api_factory is not None:
+                try:
+                    api = await api_factory()
+                except Exception as exc:
+                    logger.debug("Could not open code search backend: %s", type(exc).__name__)
+            if api is None:
+                degraded.append("vector_unavailable")
+                if not components:
+                    report["status"] = "error"
+                return keywords[:limit]
             info = await api.collection_info(active.physical_collection)
             if info.count != active.chunks:
                 degraded.append("generation_changed")

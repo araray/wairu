@@ -15,7 +15,7 @@ Configuration (via ``[wairu.plugins.semantiscan]``)::
     collection = "default"           # vector collection name
     target_path = "."                # default path to index
     top_k = 10                       # default number of chunks to retrieve
-    strategy = "auto"                # lexical for identifiers, hybrid for other queries
+    strategy = "auto"                # identifiers, Python dependencies, or hybrid retrieval
     rewrite_queries = true           # enable query rewriting
     max_context_tokens = 8000        # max tokens for context assembly
 
@@ -31,11 +31,12 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from wairu.plugins.base import WairuPlugin, tool
+from wairu.plugins.code_dependencies import parse_dependency_query
 from wairu.plugins.code_index import WorkspaceCodeIndex, is_code_identifier
 
 if TYPE_CHECKING:
@@ -114,6 +115,7 @@ class SemantiscanPlugin(WairuPlugin):
 
         self._api: Any = None
         self._llmcore: Any = None
+        self._search_client: Callable[[], Awaitable[Any]] | None = None
         self._navigator: Callable[[], WorkspaceNavigator | None] | None = None
 
         self._initialized = True
@@ -129,6 +131,7 @@ class SemantiscanPlugin(WairuPlugin):
         """Release the facade. Wairu owns the shared LLMCore client."""
         api, self._api = self._api, None
         self._llmcore = None
+        self._search_client = None
         self._navigator = None
         if api is not None:
             await api.close()
@@ -151,7 +154,12 @@ class SemantiscanPlugin(WairuPlugin):
     def search_strategy(self, query: str, strategy: str) -> str:
         requested = strategy or self.strategy
         if requested == "auto":
-            return "lexical" if self._workspace_index is not None and is_code_identifier(query) else "hybrid"
+            if self._workspace_index is not None:
+                if is_code_identifier(query):
+                    return "lexical"
+                if parse_dependency_query(query) is not None:
+                    return "dependency"
+            return "hybrid"
         return requested
 
     def _get_config_dict(self) -> dict[str, Any]:
@@ -170,7 +178,7 @@ class SemantiscanPlugin(WairuPlugin):
         # model only accepts its own literals, so translate — and skip
         # config injection entirely for untranslatable values (they are
         # still passed explicitly to retrieve()).
-        configured = self.strategy if self.strategy not in {"auto", "lexical"} else "hybrid"
+        configured = self.strategy if self.strategy not in {"auto", "lexical", "dependency"} else "hybrid"
         config_strategy = _to_config_strategy(configured)
         if config_strategy is not None:
             retrieval = dict(base.get("retrieval") or {})
@@ -205,6 +213,15 @@ class SemantiscanPlugin(WairuPlugin):
         if llmcore is not self._llmcore:
             self._llmcore = llmcore
             self._api = None
+
+    def set_search_client(self, start: Callable[[], Awaitable[Any]]) -> None:
+        """Let a standalone search lazily borrow a client when it reaches vector retrieval."""
+        self._search_client = start
+
+    async def _get_search_api(self) -> Any:
+        if self._llmcore is None and self._search_client is not None:
+            self.set_llmcore(await self._search_client())
+        return self._get_api()
 
     def set_navigator(self, get_navigator: Callable[[], WorkspaceNavigator | None]) -> None:
         """Use the host's already configured language navigation service."""
@@ -338,26 +355,45 @@ class SemantiscanPlugin(WairuPlugin):
         limit = top_k if top_k > 0 else self.top_k
         try:
             if self._workspace_index is not None:
+                files = self.config.get("_files_search", {})
+                graph = None
+                if strategy == "dependency":
+                    graph = await self._workspace_index.search_dependencies(
+                        query, target, top_k=limit, target_path=self.target_path, files_config=files,
+                    )
+                    if requested == "auto" and graph["status"] == "unavailable":
+                        strategy = "hybrid"
                 if strategy == "lexical":
                     report = await self._workspace_index.search_live(
                         query, target, top_k=limit, target_path=self.target_path,
-                        files_config=self.config.get("_files_search", {}),
+                        files_config=files,
                         navigator=self._navigator() if requested == "auto" and self._navigator else None,
                     )
+                elif strategy == "dependency" and graph is not None:
+                    report = graph
                 else:
                     report = await self._workspace_index.search(
-                        None if strategy == "sparse" else self._get_api(),
+                        None,
                         query, target, top_k=limit, strategy=strategy,
                         retrieval_config=self._get_config_dict().get("retrieval"),
+                        api_factory=self._get_search_api,
                     )
+                    if graph is not None:
+                        report["degradation"][:0] = graph["degradation"]
+                        report["retrieval_components"][:0] = graph["retrieval_components"]
+                        report["withheld"][:0] = graph["withheld"]
+                        if "skipped" in graph:
+                            report["skipped"] = graph["skipped"]
+                        if "dependency" in graph:
+                            report["dependency"] = graph["dependency"]
                 if requested == "auto":
                     report.update(
                         strategy_requested=requested,
                         strategy_selected="lsp+lexical" if "language_servers" in report else strategy,
                     )
                 return report
-            if strategy == "lexical":
-                return {"status": "error", "error": "Lexical code search requires a workspace", "query": query}
+            if strategy in {"lexical", "dependency"}:
+                return {"status": "error", "error": "Live code search requires a workspace", "query": query}
             batch = await self._get_api().retrieve(
                 query,
                 collection=target,
@@ -481,6 +517,7 @@ class SemantiscanPlugin(WairuPlugin):
                 "start_line": source["start_line"],
                 "end_line": source["end_line"],
                 "content": chunk["content"],
+                **({"relationships": source["relationships"]} if "relationships" in source else {}),
             }, ensure_ascii=False)
             cost = count_tokens(excerpt + "\n")
             if cost <= remaining:
