@@ -1798,6 +1798,32 @@ The local supervisor runs under your account and has the same workspace
 access as a local command. If it disappears before recording an exit, you
 will see `unknown` and any output captured so far.
 
+#### Reconnect to an interactive job
+
+Use `--pty` to run an interactive command on a POSIX terminal owned by the
+job supervisor.
+
+```sh
+wairu jobs start --pty -- bash -i
+wairu jobs attach JOB_ID
+wairu jobs attach JOB_ID --offset NEXT_OFFSET
+wairu jobs resize JOB_ID 40 120
+printf 'pwd\n' | wairu jobs send JOB_ID
+```
+
+Press Ctrl+] to disconnect. The process keeps its working directory, shell
+state and original timeout. While attached, Wairu forwards keystrokes and
+resizes the job's PTY when your terminal size changes. Use
+`wairu jobs stop JOB_ID` to stop the supervised job. For scripted input,
+`jobs send` reads up to 16 KiB from stdin. The terminal's echo setting
+determines whether typed input also appears in the retained output.
+
+PTY jobs report `terminal: pty`. Both output descriptors share the
+`stdout` byte cursor and `stderr` is empty. Attach replays retained terminal
+bytes from the selected cursor. `jobs read` still supports exact base64
+pages. Start with `--session CONVERSATION_ID` to inspect that output with
+the conversation's job tools or AVUI's `/jobs follow JOB_ID`.
+
 #### Detach a running shell command
 
 To make approved `run_command` calls detachable in recorded Lite turns, set both

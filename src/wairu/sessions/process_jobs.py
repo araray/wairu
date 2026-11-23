@@ -83,7 +83,8 @@ class ProcessJobs:
                         cancel_requested INTEGER NOT NULL DEFAULT 0, returncode INTEGER, detail TEXT,
                         stdout_bytes INTEGER NOT NULL DEFAULT 0, stderr_bytes INTEGER NOT NULL DEFAULT 0,
                         foreground_turn TEXT, detached_at REAL,
-                        detach_after_seconds INTEGER NOT NULL DEFAULT 0, detach_reason TEXT
+                        detach_after_seconds INTEGER NOT NULL DEFAULT 0, detach_reason TEXT,
+                        terminal INTEGER NOT NULL DEFAULT 0
                     ) WITHOUT ROWID
                 """)
                 columns = {row["name"] for row in db.execute("PRAGMA table_info(local_jobs)")}
@@ -95,6 +96,8 @@ class ProcessJobs:
                     db.execute("ALTER TABLE local_jobs ADD COLUMN detach_after_seconds INTEGER NOT NULL DEFAULT 0")
                 if "detach_reason" not in columns:
                     db.execute("ALTER TABLE local_jobs ADD COLUMN detach_reason TEXT")
+                if "terminal" not in columns:
+                    db.execute("ALTER TABLE local_jobs ADD COLUMN terminal INTEGER NOT NULL DEFAULT 0")
                 db.execute("""
                     CREATE INDEX IF NOT EXISTS local_jobs_scope ON local_jobs(workspace, owner, created DESC, id)
                 """)
@@ -150,6 +153,8 @@ class ProcessJobs:
             "id", "owner", "label", "state", "created", "started", "finished", "returncode",
             "detail", "stdout_bytes", "stderr_bytes",
         )}
+        if "terminal" in row.keys() and row["terminal"]:
+            data["terminal"] = "pty"
         if "foreground_turn" in row.keys() and row["foreground_turn"] is not None:
             data["turn_id"] = row["foreground_turn"]
             data["attachment"] = "foreground" if row["detached_at"] is None else "detached"
@@ -188,10 +193,12 @@ class ProcessJobs:
 
     def start(
         self, argv, *, cwd=".", label="", timeout_seconds=1800, blocked=(), job_id=None,
-        foreground_turn=None, detach_after_seconds=0,
+        foreground_turn=None, detach_after_seconds=0, terminal=False,
     ):
         if os.name != "posix":
             raise JobError("Persistent local jobs require POSIX process groups")
+        if type(terminal) is not bool or (terminal and foreground_turn is not None):
+            raise JobError("Terminal mode requires a background job")
         if not self.owner:
             raise JobError("A job must belong to a session")
         if (not isinstance(argv, list) or not 1 <= len(argv) <= 128
@@ -222,8 +229,8 @@ class ProcessJobs:
             if previous:
                 row = self._row(db, job_id)
                 if (row["argv"], row["cwd"], row["label"], row["seconds"], row["foreground_turn"],
-                    row["detach_after_seconds"]) != (
-                    args, requested, label, timeout_seconds, foreground_turn, detach_after_seconds,
+                    row["detach_after_seconds"], row["terminal"]) != (
+                    args, requested, label, timeout_seconds, foreground_turn, detach_after_seconds, terminal,
                 ):
                     raise JobError("The job ID already refers to different arguments")
                 return self._admission(row)
@@ -239,10 +246,11 @@ class ProcessJobs:
             if active >= MAX_ACTIVE:
                 raise JobError(f"This workspace already has {MAX_ACTIVE} active local jobs")
             db.execute("""INSERT INTO local_jobs (
-                            id,workspace,owner,argv,cwd,label,seconds,state,created,foreground_turn,detach_after_seconds
-                          ) VALUES (?,?,?,?,?,?,?,'queued',?,?,?)""",
+                            id,workspace,owner,argv,cwd,label,seconds,state,created,foreground_turn,
+                            detach_after_seconds,terminal
+                          ) VALUES (?,?,?,?,?,?,?,'queued',?,?,?,?)""",
                        (job_id, self.workspace, self.owner, args, requested, label, timeout_seconds,
-                        time.time(), foreground_turn, detach_after_seconds))
+                        time.time(), foreground_turn, detach_after_seconds, terminal))
         try:
             proc = subprocess.Popen(
                 [sys.executable, "-P", "-m", "wairu.sessions.job_worker", str(self.journal.path.parent), job_id],
@@ -253,20 +261,24 @@ class ProcessJobs:
             self._settle(job_id, "queued", "failed", detail="Could not launch the local job supervisor.")
         else:
             Thread(target=proc.wait, daemon=True).start()
-        return {"job_id": job_id, "owner": self.owner, "label": label}
+        return self._admission({"id": job_id, "owner": self.owner, "label": label, "terminal": terminal})
 
     @staticmethod
     def _admission(row):
-        return {"job_id": row["id"], "owner": row["owner"], "label": row["label"]}
+        admission = {"job_id": row["id"], "owner": row["owner"], "label": row["label"]}
+        if "terminal" in row.keys() and row["terminal"]:
+            admission["terminal"] = "pty"
+        return admission
 
     def admission(self, job_id, *, command_digest=None):
         try:
             with self._db() as db:
                 row = self._row(db, job_id)
-                if command_digest is not None and command_digest != job_command_digest(
-                    json.loads(row["argv"]), row["cwd"], row["label"], row["seconds"],
-                ):
-                    raise JobError("The job differs from the approved command")
+                if command_digest is not None:
+                    if ("terminal" in row.keys() and row["terminal"]) or command_digest != job_command_digest(
+                        json.loads(row["argv"]), row["cwd"], row["label"], row["seconds"],
+                    ):
+                        raise JobError("The job differs from the approved command")
                 return self._admission(row)
         except FileNotFoundError as exc:
             raise JobError("Unknown local job in this scope") from exc

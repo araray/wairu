@@ -61,15 +61,22 @@ async def supervise(jobs, job_id, row, output_connection):
         nonlocal started_at
         started_at = loop.time()
 
-    token = shell_output_sink.set(output)
-    try:
-        task = asyncio.create_task(run_local_command(
-            json.loads(row["argv"]), cwd=cwd, timeout_seconds=row["seconds"],
-            output_limit=0, termination_grace=0.5,
-            on_started=arm_detach if 0 < detach_after < row["seconds"] else None,
+    argv = json.loads(row["argv"])
+    if row["terminal"]:
+        from wairu.sessions.job_terminal import run_terminal
+
+        task = asyncio.create_task(run_terminal(
+            jobs, job_id, argv, cwd=cwd, timeout_seconds=row["seconds"], output=output,
         ))
-    finally:
-        shell_output_sink.reset(token)
+    else:
+        token = shell_output_sink.set(output)
+        try:
+            task = asyncio.create_task(run_local_command(
+                argv, cwd=cwd, timeout_seconds=row["seconds"], output_limit=0, termination_grace=0.5,
+                on_started=arm_detach if 0 < detach_after < row["seconds"] else None,
+            ))
+        finally:
+            shell_output_sink.reset(token)
     try:
         while not task.done():
             await asyncio.wait((task,), timeout=0.1)

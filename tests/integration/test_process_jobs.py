@@ -92,6 +92,158 @@ def test_cli_detaches_and_reads_both_streams_through_new_processes(tmp_path):
     assert (completion["id"], completion["sequence"], completion["returncode"]) == (job_id, 1, 7)
 
 
+def test_cli_terminal_input_resize_and_reattach_preserve_the_process(tmp_path):
+    import fcntl
+    import select
+    import struct
+    import termios
+    from contextlib import contextmanager
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+    jobs = ProcessJobs(journal, workspace, "conversation")
+    command = [str(Path(PYTHON).with_name("wairu")), "jobs"]
+    options = {"cwd": workspace, "env": {**os.environ, "HOME": str(home)}}
+
+    def cli(*arguments, data=None):
+        return subprocess.run([*command, *arguments], **options, input=data, capture_output=True, timeout=15)
+
+    def read_until(master, marker):
+        output = bytearray()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if select.select([master], [], [], 0.1)[0]:
+                output.extend(os.read(master, 4096))
+                if marker in output:
+                    return bytes(output)
+        pytest.fail(f"Terminal did not produce {marker!r}. Received {bytes(output)!r}")
+
+    code = (
+        "import os,signal,sys,termios\n"
+        "assert os.isatty(0) and os.isatty(1) and os.isatty(2)\n"
+        "assert os.tcgetpgrp(0) == os.getpgrp()\n"
+        "flags=termios.tcgetattr(0); flags[3] &= ~termios.ECHO; termios.tcsetattr(0,termios.TCSANOW,flags)\n"
+        "def resized(*_):\n"
+        " size=os.get_terminal_size(0); os.write(1, f'resized {size.lines}x{size.columns}\\n'.encode())\n"
+        "signal.signal(signal.SIGWINCH,resized)\n"
+        "print('ready', flush=True)\n"
+        "for i in range(3):\n"
+        " line=input(); size=os.get_terminal_size(0)\n"
+        " assert line == ('fixture', 'first', 'second')[i]\n"
+        " print(f'answer-{i} {size.lines}x{size.columns}',file=sys.stderr,flush=True)\n"
+        "raise SystemExit(7)\n"
+    )
+    start = cli("start", "--pty", "--session", "conversation", "--timeout", "45", "--", PYTHON, "-c", code)
+    start.check_returncode()
+    admission = json.loads(start.stdout)
+    assert admission["terminal"] == "pty"
+    job_id = admission["job_id"]
+
+    @contextmanager
+    def attach(rows, columns, offset=0):
+        master, slave = os.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+        settings = termios.tcgetattr(slave)
+        with subprocess.Popen(
+            [*command, "attach", job_id, "--offset", str(offset), "--session", "conversation"],
+            **options, stdin=slave, stdout=slave, stderr=slave,
+        ) as process:
+            try:
+                yield master
+                assert process.wait(timeout=10) == 0
+                assert termios.tcgetattr(slave) == settings
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                os.close(master)
+                os.close(slave)
+
+    try:
+        until(lambda: b"ready" in jobs.read(job_id, "stdout", 0, 200)[1])
+        wrong_owner = cli("send", job_id, "--session", "other", data=b"unwanted\n")
+        assert wrong_owner.returncode == 1 and b"in this scope" in wrong_owner.stderr
+        with pytest.raises(JobError, match="in this scope"):
+            ProcessJobs(journal, tmp_path).inspect(job_id)
+        cli("resize", job_id, "29", "98").check_returncode()
+        sent = cli("send", job_id, data=b"fixture\n")
+        sent.check_returncode()
+        assert json.loads(sent.stdout)["sent_bytes"] == 8
+        until(lambda: b"answer-0 29x98" in jobs.read(job_id, "stdout", 0, 200)[1])
+        with attach(33, 93) as terminal:
+            read_until(terminal, b"answer-0 29x98")
+            os.write(terminal, b"first\n")
+            read_until(terminal, b"answer-1 33x93")
+            os.write(terminal, b"\x1d")
+        live = jobs.inspect(job_id)
+        assert live["state"] == "running"
+        with attach(34, 94, offset=live["stdout_bytes"]) as terminal:
+            initial = read_until(terminal, b"resized 34x94")
+            assert b"answer-1" not in initial
+            fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 37, 103, 0, 0))
+            read_until(terminal, b"resized 37x103")
+            os.write(terminal, b"second\n")
+            read_until(terminal, b"answer-2 37x103")
+        assert settled(jobs, job_id)["returncode"] == 7
+        page, data = jobs.read(job_id, "stdout", 0, 200)
+        assert page["job"]["terminal"] == "pty"
+        assert [line for line in data.split(b"\r\n") if not line.startswith(b"resized ")] == [
+            b"ready", b"answer-0 29x98", b"answer-1 33x93", b"answer-2 37x103", b"",
+        ]
+        assert jobs.read(job_id, "stderr", 0, 200)[1] == b""
+        assert cli("send", job_id, data=b"late").returncode == 1
+        [completed] = jobs.completions(0)["records"]
+        assert completed["returncode"] == 7
+    finally:
+        if jobs.inspect(job_id)["state"] in ACTIVE:
+            jobs.stop(job_id)
+            settled(jobs, job_id)
+
+
+def test_stop_terminal_targets_its_foreground_group_and_leaves_a_sibling(tmp_path):
+    import fcntl
+
+    jobs = ProcessJobs(SessionJournal(tmp_path / "journal"), tmp_path, "owner")
+    foreground = (
+        "import fcntl,signal,time\nfrom pathlib import Path\n"
+        "signal.signal(signal.SIGTERM,signal.SIG_IGN)\n"
+        "lock=open('foreground.lock','w'); fcntl.flock(lock,fcntl.LOCK_EX)\n"
+        "Path('ready').touch(); time.sleep(60)\n"
+    )
+    leader = (
+        "import os,signal,subprocess,sys\nfrom pathlib import Path\n"
+        f"child=subprocess.Popen([sys.executable,'-c',{foreground!r}],process_group=0)\n"
+        "os.tcsetpgrp(0,child.pid); Path('foreground').touch(); child.wait()\n"
+    )
+    terminal = jobs.start([PYTHON, "-c", leader], timeout_seconds=30, terminal=True)["job_id"]
+    sibling = jobs.start([PYTHON, "-c", "print('sibling',flush=True); input()"],
+                         timeout_seconds=30, terminal=True)["job_id"]
+    try:
+        until(lambda: (tmp_path / "ready").exists() and (tmp_path / "foreground").exists())
+        jobs.stop(terminal)
+        assert settled(jobs, terminal)["state"] == "cancelled"
+        assert jobs.inspect(sibling)["state"] == "running"
+        with (tmp_path / "foreground.lock").open() as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        for job_id in (terminal, sibling):
+            jobs.stop(job_id)
+            settled(jobs, job_id)
+
+
+def test_terminal_timeout_commits_one_completion(tmp_path):
+    jobs = ProcessJobs(SessionJournal(tmp_path / "journal"), tmp_path, "owner")
+    job_id = jobs.start([PYTHON, "-c", "print('waiting', flush=True); input()"],
+                        timeout_seconds=1, terminal=True)["job_id"]
+    result = settled(jobs, job_id)
+    assert result["state"] == "timed_out" and result["returncode"] is None
+    assert jobs.read(job_id, "stdout", 0, 100)[1] == b"waiting\r\n"
+    [completion] = jobs.completions(0)["records"]
+    assert completion["id"] == job_id and completion["state"] == "timed_out"
+
+
 def test_retains_exact_tail_and_reports_gap_after_large_output(tmp_path):
     jobs = ProcessJobs(SessionJournal(tmp_path / "journal"), tmp_path, "owner")
     code = "import os; os.write(1,b'A'*600000+b'TAIL'); os.write(2,b'retained')"

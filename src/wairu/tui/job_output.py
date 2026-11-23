@@ -26,7 +26,9 @@ class JobOutputView(Stack):
         self.body.set_follow(True)
         self.body.set_selectable(True)
         self.body.set_wrap(TextWrap.CHAR)
-        self.title = Label(f"{first[0]['job']['label']} · {stream} · Esc Close")
+        job = first[0]["job"]
+        output_name = "terminal output" if job.get("terminal") == "pty" and stream == "stdout" else stream
+        self.title = Label(f"{job['label']} · {output_name} · Esc Close")
         super().__init__(self.title, self.body, self.status, id="job-output-view")
         self.set_tracks([Length.cells(1), Length.fill(), Length.cells(1)])
         self._worker = self._router = self._key_handler = None
