@@ -289,6 +289,7 @@ async def consult_options(
     cite_index: list[str] | None = None,
     cite_search: list[str] | None = None,
     source_ref: str | None = None,
+    source_workspace: bool = False,
     preview_only: bool = False,
     expected_roster: str | None = None,
     expected_evidence: str | None = None,
@@ -319,7 +320,7 @@ async def consult_options(
         if policy:
             if any((question_file, question is not None, seat, option, preset, seat_role, rounds is not None,
                     facilitator, budget, expected_roster, review_between_rounds, cite, cite_read, cite_index,
-                    cite_search, source_ref, seat_seconds != 120)):
+                    cite_search, source_ref, source_workspace, seat_seconds != 120)):
                 raise ValueError("The pinned reviewer profile supplies the roster, brief, sources and budget")
             budget, expected_roster = policy["budget"], policy["roster_sha256"]
             guarded_stream = True
@@ -369,11 +370,14 @@ async def consult_options(
         raise ValueError("Review between rounds requires two or three rounds")
     if source_ref is not None and not (cite or cite_read):
         raise ValueError("--source-ref requires --cite or --cite-read")
+    if source_workspace and (source_ref is not None or not (cite or cite_read)):
+        raise ValueError("Use --source-workspace with --cite or --cite-read and without --source-ref")
     evidence = await asyncio.to_thread(swarm_evidence, swarm, member) if swarm else None
     source_packet = (
         await scan_evidence_in_thread(
             freeze_evidence, cite, cite_read, cite_index, [s.name for s in seats], source_ref or "HEAD",
             cite_search=cite_search,
+            workspace=source_workspace,
             config_path=config if config is not None else getattr(session, "config_path", None),
         ) if cite or cite_read or cite_index or cite_search else None
     )
@@ -1072,6 +1076,9 @@ def run(
     source_ref: str | None = typer.Option(
         None, "--source-ref", help="Git revision for all selected passages. Defaults to HEAD."
     ),
+    source_workspace: bool = typer.Option(
+        False, "--source-workspace", help="Cite exact bytes from the current workspace, including uncommitted files.",
+    ),
     trace_file: Path | None = typer.Option(
         None, "--trace-file", help="Write a new metadata-only council trace."
     ),
@@ -1248,6 +1255,8 @@ def format_memo(report: dict) -> str:
             lines.append(f"  Source index · {index['id']} · {index['seal_scope']}")
         if result.get("source_commit"):
             lines.append(f"  Source commit · {result['source_commit']}")
+        if result.get("source_workspace"):
+            lines.append("  Sources · workspace snapshot")
         if "brief_revision" in result:
             lines.append(f"  Brief {result['brief_revision']} · {result['question']}")
         if (decision := result.get("owner_decision")) and decision["action"] == "redirect":
@@ -1305,10 +1314,11 @@ def format_memo(report: dict) -> str:
             if support.get("diversity_shortfall"):
                 lines.append(f"{option} has a seat majority with insufficient distinct model identities.")
     lines.append(f"Recommendation · {report['recommendation'] or 'unresolved'}")
+    prefix = "workspace" if report.get("source_workspace") else "git"
     if identifier := report.get("council_id"):
         lines.append(f"Council ID · {identifier}")
         if "source_packet_sha256" in report:
-            selector = "git:PATH" if report.get("mixed_sources") else "PATH"
+            selector = f"{prefix}:PATH" if report.get("mixed_sources") else "PATH"
             lines.append(
                 f"/council inspect {identifier} --allow-source {selector} opens evidence in AVUI."
             )
@@ -1319,7 +1329,7 @@ def format_memo(report: dict) -> str:
         if "source_packet_sha256" in report:
             if report.get("mixed_sources"):
                 lines.append(
-                    "Use /council sources with --allow-source git:PATH or index:PATH "
+                    f"Use /council sources with --allow-source {prefix}:PATH or index:PATH "
                     "for each origin to preview a selective refresh."
                 )
             else:
@@ -1444,6 +1454,8 @@ async def council_command(
                 lines.append(f"Compared index · {index['id']} · {index['seal_scope']}")
             if commit := report["compared_commit"]:
                 lines.append(f"Compared commit · {commit}")
+            if report.get("workspace_sources"):
+                lines.append("Compared source · current workspace")
             for entry in report["entries"]:
                 location = (
                     f" · bytes [{entry['start']}, {entry['end']})" if "start" in entry else ""

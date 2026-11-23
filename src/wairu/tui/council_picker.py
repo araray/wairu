@@ -51,7 +51,7 @@ class _Menu(ListView):
 
 
 class CouncilPicker:
-    def __init__(self, session, section, close, *, read_batch=None, source_ref=None):
+    def __init__(self, session, section, close, *, read_batch=None, source_ref=None, source_workspace=False):
         self.session = session
         self.llm = session._llmcore
         self.section = section
@@ -67,6 +67,7 @@ class CouncilPicker:
         self.budget = None
         self.guarded_stream = False
         self.read_batch, self.source_ref = read_batch, source_ref
+        self.source_workspace = source_workspace
         self.cite_reads = []
         self.pending = None
         self.title = Label("")
@@ -398,11 +399,17 @@ class CouncilPicker:
                 choices.append(("More reads", partial(self.choose_reads, rows[_READS_PER_PAGE - 1]["sequence"])))
             if after:
                 choices.append(("First reads", self.choose_reads))
+            source = "current workspace" if self.source_workspace else self.source_ref or "Git HEAD"
+            choices.append((f"Source · {source}", partial(self.toggle_source, after)))
             choices.extend((("Change batch", self.choose_read_batch), ("Back to brief", self.brief)))
             self.menu("Worker reads" if rows else "No worker reads", choices)
         except Exception as exc:
             self.brief()
             self.hint.set_text(str(exc))
+
+    def toggle_source(self, after):
+        self.source_workspace = not self.source_workspace
+        self.choose_reads(after)
 
     def open_read(self, receipt, after):
         self.menu("Verifying worker read", [])
@@ -543,11 +550,13 @@ class CouncilPicker:
             if self.cite_reads:
                 packet = await scan_evidence_in_thread(
                     freeze_evidence, None, self.cite_reads, None, [seat.name for seat in seats],
-                    self.source_ref or "HEAD", config_path=self.session.config_path,
+                    self.source_ref or "HEAD", config_path=self.session.config_path, workspace=self.source_workspace,
                 )
                 for grant in self.cite_reads:
                     args.extend(("--cite-read", grant))
-                if self.source_ref:
+                if self.source_workspace:
+                    args.append("--source-workspace")
+                elif self.source_ref:
                     args.extend(("--source-ref", self.source_ref))
                 args.extend(("--expect-evidence", preview_evidence(None, packet)["sha256"]))
             report = await preview_roster(
@@ -614,7 +623,8 @@ class CouncilPicker:
             if selectors:
                 lines.extend(["", "Common voting instructions", report["ballot_instructions"]])
             if packet:
-                lines.extend(("", f"Worker evidence · Git {packet['commit']}"))
+                label = "workspace snapshot" if self.source_workspace else f"Git {packet['commit']}"
+                lines.extend(("", f"Worker evidence · {label}"))
                 for seat, entries in packet["seats"].items():
                     for entry_id in entries:
                         row = packet["entries"][entry_id]

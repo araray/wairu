@@ -136,7 +136,7 @@ class CouncilEvidence:
         for index, row in enumerate(self.rows):
             field = _FIELDS.get(row.get("field"), "Passage")
             outcome = row.get("claim_status", row["entry_status"])
-            origin = {"git": "Git", "index": "Index"}.get(row.get("origin"))
+            origin = {"git": "Git", "workspace": "Workspace", "index": "Index"}.get(row.get("origin"))
             rank = ", ".join(f"rank {hit['rank']}" for hit in row.get("search_hits", []))
             marker = "Pinned" if self.pinned_claim and self.pinned_claim == row.get("claim_id") else ""
             label = " · ".join(part for part in (row["seat"], origin, field, outcome, rank, marker) if part)

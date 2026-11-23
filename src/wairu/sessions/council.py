@@ -25,7 +25,8 @@ from wairu.sessions.council_review import (
 from wairu.sessions.council_roles import BASE_SPELL, voter_roles
 from wairu.sessions.council_search import check_search_grants
 from wairu.sessions.council_sources import (
-    MIXED_SCHEMA, bind_citations, granted_references, passage_type, scoped_material, source_origin,
+    MIXED_SCHEMA, WORKSPACE_SCHEMA, WORKSPACE_SOURCE_PROTOCOL, bind_citations, granted_references,
+    mixed_sources, passage_type, scoped_material, source_origin,
 )
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest, default_journal
 from wairu.sessions.spending import BudgetGuard, BudgetLedger, require_guarded_chat
@@ -829,6 +830,8 @@ async def deliberate(
             review_version = 8 if source_packet["schema"] == MIXED_SCHEMA else 7
         if source_packet and source_packet.get("search_hits"):
             review_version = 9
+        if source_packet and source_packet["schema"] == WORKSPACE_SCHEMA:
+            review_version = WORKSPACE_SOURCE_PROTOCOL
         if workflow_owned:
             opening_version = WORKFLOW_POOL_COUNCIL_VERSION if pooled else WORKFLOW_COUNCIL_VERSION
         elif profiled:
@@ -1096,7 +1099,7 @@ async def deliberate(
             }
             seal["seat_brief_sha256"] = decision["seat_brief_sha256"]
         if source_packet:
-            mixed = source_packet["schema"] == MIXED_SCHEMA
+            mixed = mixed_sources(source_packet)
             if mixed:
                 decision["mixed_sources"] = True
             index = source_packet.get("index")
@@ -1106,6 +1109,8 @@ async def deliberate(
             ):
                 decision["source_index"] = index
             decision["source_commit"] = source_packet["commit"]
+            if source_packet["schema"] == WORKSPACE_SCHEMA:
+                decision["source_workspace"] = True
             decision["source_packet_sha256"] = source_packet["sha256"]
         if owner_review:
             decision["brief_revision"] = revision

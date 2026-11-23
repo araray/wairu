@@ -2507,6 +2507,22 @@ voter you want to receive the passage. Return to the brief and choose
 Use `/council pick BATCH` to open a known batch. To use a historical read, add
 `--source-ref COMMIT` to `/council pick`, with or without a batch ID.
 
+### Cite uncommitted workspace files
+
+Add `--source-workspace` to `wairu council run` with `--cite` or `--cite-read`.
+In AVUI, switch **Source** to **current workspace** under **Worker reads**, or
+start with `/council pick --source-workspace`. A confirmed worker read requires
+the same full-file digest and display rows as the original read. Preview
+shows the byte ranges and binds the full-file revisions when you send the
+pinned draft.
+
+Use `--allow-source PATH` to inspect or compare a workspace-only council. When
+workspace and indexed sources share a council, use
+`--allow-source workspace:PATH` or `--allow-source index:PATH`. Comparisons read current files.
+`council inspect --recorded` reads the admitted passages from the journal.
+Files must be regular UTF-8 files, up to 8 MiB by default. Trusted config can
+set `wairu.council.workspace_source_max_mib` to an integer from 1 to 64.
+
 ### Stream budgeted council ballots
 
 Add `--guarded-stream` to a council with an existing `--budget ID`. Use it on

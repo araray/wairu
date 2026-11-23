@@ -1,4 +1,4 @@
-"""Seat-scoped evidence from a pinned Git commit or exact index generation."""
+"""Seat-scoped evidence from a Git commit, workspace snapshot or exact index generation."""
 
 from __future__ import annotations
 
@@ -7,19 +7,23 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path, PurePosixPath
 from threading import Event
 
 from wairu.git_environment import git_blob_blocks, repository_environment
 from wairu.plugins.text_edits import byte_revision
+from wairu.plugins.workspace import open_canonical_file
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.swarm_reads import inspect_read_evidence, read_receipts
 
 GIT_SCHEMA = "wairu.council.git-passages.v1"
 INDEX_SCHEMA = "wairu.council.index-passages.v1"
 MIXED_SCHEMA = "wairu.council.mixed-passages.v1"
+WORKSPACE_SCHEMA = "wairu.council.workspace-passages.v1"
+WORKSPACE_SOURCE_PROTOCOL = 10
 _MIB = 1024 * 1024
 _DEFAULT_GIT_SOURCE_MIB = 8
 _MAX_GIT_SOURCE_MIB = 64
@@ -35,7 +39,13 @@ async def scan_evidence_in_thread(operation, *args, **kwargs):
 
 
 def source_origin(row: dict) -> str:
-    return "index" if "chunk_id" in row else "git"
+    if "chunk_id" in row:
+        return "index"
+    return "workspace" if row.get("origin") == "workspace" else "git"
+
+
+def mixed_sources(packet: dict) -> bool:
+    return packet["schema"] == MIXED_SCHEMA or (packet["schema"] == WORKSPACE_SCHEMA and "index" in packet)
 
 
 def passage_type():
@@ -75,15 +85,23 @@ class UnsupportedSource(ValueError):
     """The entry exists but cannot supply a bounded regular text blob."""
 
 
-def _git_source_max_mib(config_path: Path | None) -> int:
+def _relative_source(source: str) -> PurePosixPath:
+    path = PurePosixPath(source)
+    if path.is_absolute() or ".." in path.parts or not path.parts or path.as_posix() != source:
+        raise ValueError("Cited paths must be relative to this workspace")
+    return path
+
+
+def _source_max_mib(config_path: Path | None, *, workspace=False) -> int:
     from wairu.config.resolver import resolve_config
 
-    present, value = resolve_config(config_path).lookup(("wairu", "council", "git_source_max_mib"))
+    key = "workspace_source_max_mib" if workspace else "git_source_max_mib"
+    present, value = resolve_config(config_path).lookup(("wairu", "council", key))
     if not present:
         return _DEFAULT_GIT_SOURCE_MIB
     if type(value) is not int or not 1 <= value <= _MAX_GIT_SOURCE_MIB:
         raise ValueError(
-            f"wairu.council.git_source_max_mib must be an integer from 1 to {_MAX_GIT_SOURCE_MIB}"
+            f"wairu.council.{key} must be an integer from 1 to {_MAX_GIT_SOURCE_MIB}"
         )
     return value
 
@@ -160,6 +178,64 @@ def _scan_resident_blob(source, revision, size, windows, comparisons, stop, expe
     return passages, observed
 
 
+def _scan_workspace(source, windows, comparisons=(), *, max_mib, stop=None, expected_revision=None):
+    """Return a bounded snapshot only after the complete open file has been verified."""
+    try:
+        from semantiscan.indexing.passage_stream import (
+            SOURCE_BLOCK_BYTES,
+            PassageWindow,
+            SourceChanged,
+            SourceLimit,
+            SourceNotText,
+            scan_source,
+        )
+    except ImportError as exc:
+        raise ValueError("Workspace citations require Semantiscan with streaming passage support") from exc
+    if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+        raise ValueError("Workspace citations require filesystem support for no-follow opens")
+    path = Path.cwd().resolve().joinpath(*_relative_source(source).parts)
+    try:
+        with open_canonical_file(path) as stream:
+            before = os.fstat(stream.fileno())
+            if not stat.S_ISREG(before.st_mode) or before.st_size > max_mib * _MIB:
+                raise UnsupportedSource(f"Choose a regular workspace file up to {max_mib} MiB: {source}")
+
+            def blocks():
+                while True:
+                    if stop is not None and stop.is_set():
+                        raise InterruptedError("Workspace source scan cancelled")
+                    block = stream.read(SOURCE_BLOCK_BYTES)
+                    if not block:
+                        break
+                    yield block
+                after = os.fstat(stream.fileno())
+                if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                    after.st_size, after.st_mtime_ns, after.st_ctime_ns,
+                ) or not os.path.samestat(after, path.stat(follow_symlinks=False)):
+                    raise SourceChanged("Workspace path changed during the scan")
+
+            result = scan_source(
+                source, "workspace", blocks(), windows=[PassageWindow(*coords) for coords in windows],
+                comparisons=comparisons, input_limit=before.st_size, passage_limit=_PASSAGE_BYTES,
+                expected_revision=expected_revision,
+            )
+    except FileNotFoundError:
+        return None, (), ()
+    except InterruptedError:
+        raise
+    except SourceChanged as exc:
+        raise ValueError(f"Workspace file changed or differs from the worker read: {source}") from exc
+    except (OSError, SourceNotText, UnicodeDecodeError) as exc:
+        raise UnsupportedSource(f"Cannot verify workspace text file: {source}") from exc
+    except SourceLimit as exc:
+        raise UnsupportedSource(f"Workspace file changed or selected passages exceed 64 KiB: {source}") from exc
+    return (
+        result.revision,
+        tuple(replace(span, revision=result.revision) for span in result.passages),
+        tuple({**item, "revision": result.revision} for item in result.comparisons),
+    )
+
+
 def _checked_read(batch: str, address: str) -> dict:
     sequence = int(address[1:]) if address.startswith("#") else None
     if sequence is not None and not 0 < sequence < 2**63:
@@ -187,7 +263,7 @@ def _verified_display_rows(row, text):
     lines = re.split(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]", text)
     numbered = [f"{n}|{line}" for n, line in enumerate(lines, row["first"])]
     if contract_digest({"lines": numbered}) != row["rows_sha256"]:
-        raise ValueError("Git passage differs from the worker's displayed rows")
+        raise ValueError("Source passage differs from the worker's displayed rows")
     return numbered
 
 
@@ -218,11 +294,11 @@ def _coordinates(selection, receipts):
 
 def freeze_sources(
     specs: list[str], seats: list[str], ref: str, reads: list[str] | None = None, *,
-    config_path: Path | None = None, stop=None,
+    config_path: Path | None = None, stop=None, workspace=False,
 ) -> dict:
     passage_type()
-    max_mib = _git_source_max_mib(config_path)
-    commit = _commit(ref)
+    max_mib = _source_max_mib(config_path, workspace=workspace)
+    commit = None if workspace else _commit(ref)
     by_source = {}
     grants = {seat: [] for seat in seats}
     selections = []
@@ -245,24 +321,26 @@ def freeze_sources(
     for seat, source, selection in selections:
         if seat not in grants:
             raise ValueError(f"Unknown citation recipient {seat}")
-        path = PurePosixPath(source)
-        if path.is_absolute() or ".." in path.parts or not path.parts or path.as_posix() != source:
-            raise ValueError("Cited paths must be relative to this workspace")
+        _relative_source(source)
         by_source.setdefault(source, {})[selection] = None
 
     entries = {}
     packet_bytes = 0
     for source, ranges in by_source.items():
-        size, revision = _blob(commit, source, max_mib=max_mib)
-        if size is None:
-            raise ValueError(f"Missing cited source {source}")
         expected = {receipts[key]["revision"] for key in ranges if isinstance(key, str)}
         if len(expected) > 1:
             raise ValueError(f"Worker reads reference different file revisions: {source}")
-        passages, _ = _scan_blob(
-            source, revision, size, [_coordinates(selection, receipts) for selection in ranges], stop=stop,
-            expected_revision=next(iter(expected), None),
-        )
+        windows = [_coordinates(selection, receipts) for selection in ranges]
+        scan_options = {"stop": stop, "expected_revision": next(iter(expected), None)}
+        if workspace:
+            revision, passages, _ = _scan_workspace(source, windows, max_mib=max_mib, **scan_options)
+            if revision is None:
+                raise ValueError(f"Missing cited source {source}")
+        else:
+            size, revision = _blob(commit, source, max_mib=max_mib)
+            if size is None:
+                raise ValueError(f"Missing cited source {source}")
+            passages, _ = _scan_blob(source, revision, size, windows, **scan_options)
         for selection, span in zip(ranges, passages, strict=True):
             if isinstance(selection, str):
                 _verify_read_passage(receipts[selection], span)
@@ -271,6 +349,8 @@ def freeze_sources(
             if entry_id in entries:
                 continue
             fields = {**asdict(span), "entry_id": entry_id, "content_sha256": span.content_sha256}
+            if workspace:
+                fields["origin"] = "workspace"
             packet_bytes += len(json.dumps(fields, ensure_ascii=False).encode())
             if packet_bytes > 65_536:
                 raise ValueError("Selected source passages exceed 64 KiB")
@@ -294,9 +374,9 @@ def freeze_sources(
                 for k in ("batch", "id", "member", "generation", "request", "call", "confirmation")
             }
             origins.setdefault(seat, {}).setdefault(entry_id, []).append(
-                {**origin, "commit": commit}
+                {**origin, **({"revision": row["revision"]} if workspace else {"commit": commit})}
             )
-    return _packet(commit, order, entries, grants, origins)
+    return _packet(commit, order, entries, grants, origins, schema=WORKSPACE_SCHEMA if workspace else GIT_SCHEMA)
 
 
 def _indexed_entry(span, key, selected):
@@ -362,24 +442,26 @@ def freeze_index_sources(specs: list[str], seats: list[str], search_specs=None) 
                    search_hits=search_origins)
 
 
-def freeze_evidence(cite, cite_read, cite_index, seats, source_ref, cite_search=None, *, config_path=None, stop=None):
+def freeze_evidence(
+    cite, cite_read, cite_index, seats, source_ref, cite_search=None, *, config_path=None, stop=None, workspace=False,
+):
     """Resolve both sources before any provider or council admission."""
-    git = (
-        freeze_sources(cite or [], seats, source_ref, cite_read, config_path=config_path, stop=stop)
+    files = (
+        freeze_sources(cite or [], seats, source_ref, cite_read, config_path=config_path, stop=stop, workspace=workspace)
         if cite or cite_read else None
     )
     indexed = freeze_index_sources(cite_index or [], seats, cite_search) if cite_index or cite_search else None
-    if git is None:
+    if files is None:
         return indexed
     if indexed is None:
-        return git
-    if git["entries"].keys() & indexed["entries"].keys():
-        raise ValueError("Git and indexed passages have colliding identifiers")
+        return files
+    if files["entries"].keys() & indexed["entries"].keys():
+        raise ValueError("File and indexed passages have colliding identifiers")
     entries = {k: {**v, "origin": source_origin(v)}
-               for packet in (git, indexed) for k, v in packet["entries"].items()}
-    seat_entries = {seat: [*git["seats"][seat], *indexed["seats"][seat]] for seat in seats}
-    return _packet(git["commit"], [*git["order"], *indexed["order"]], entries, seat_entries,
-                   git.get("worker_reads"), index=indexed["index"], schema=MIXED_SCHEMA,
+               for packet in (files, indexed) for k, v in packet["entries"].items()}
+    seat_entries = {seat: [*files["seats"][seat], *indexed["seats"][seat]] for seat in seats}
+    return _packet(files["commit"], [*files["order"], *indexed["order"]], entries, seat_entries,
+                   files.get("worker_reads"), index=indexed["index"], schema=WORKSPACE_SCHEMA if workspace else MIXED_SCHEMA,
                    search_hits=indexed.get("search_hits"))
 
 
@@ -411,19 +493,23 @@ def packet_at(events, through):
             break
     opening = events[0]["body"]
     version = opening.get("source_protocol", opening.get("version"))
-    expected = {7: INDEX_SCHEMA, 8: MIXED_SCHEMA}.get(version)
-    if version == 9 or expected or (packet and packet.get("schema") in {INDEX_SCHEMA, MIXED_SCHEMA}):
+    expected = {7: INDEX_SCHEMA, 8: MIXED_SCHEMA, WORKSPACE_SOURCE_PROTOCOL: WORKSPACE_SCHEMA}.get(version)
+    schemas = {INDEX_SCHEMA, MIXED_SCHEMA, WORKSPACE_SCHEMA}
+    if version == 9 or expected or (packet and packet.get("schema") in schemas):
         body = {key: value for key, value in (packet or {}).items() if key != "sha256"}
         schema = body.get("schema")
-        if (schema not in {INDEX_SCHEMA, MIXED_SCHEMA}
+        if (schema not in schemas
                 or (expected and schema != expected)
-                or not body.get("index")
+                or (version == 9 and schema == WORKSPACE_SCHEMA)
+                or (schema != WORKSPACE_SCHEMA and not body.get("index"))
+                or (schema == WORKSPACE_SCHEMA and body.get("commit") is not None)
                 or contract_digest(body) != (packet or {}).get("sha256")):
             raise ValueError("Recorded source packet differs from the admitted receipt")
-        if schema == MIXED_SCHEMA and any(
-            row.get("origin") != source_origin(row) for row in packet["entries"].values()
-        ):
-            raise ValueError("Recorded mixed passage has an invalid source origin")
+        if schema in {MIXED_SCHEMA, WORKSPACE_SCHEMA}:
+            file_origin = "workspace" if schema == WORKSPACE_SCHEMA else "git"
+            if any(row.get("origin") != ("index" if "chunk_id" in row else file_origin)
+                   or ("chunk_id" in row and not body.get("index")) for row in packet["entries"].values()):
+                raise ValueError("Recorded passage has an invalid source origin")
     return packet
 
 
@@ -623,6 +709,7 @@ def inspect_sources(
            if "original_index" in report else {}),
         **({"recorded_only": True} if recorded_only else {}),
         **({"mixed_sources": True} if report.get("mixed_sources") else {}),
+        **({"workspace_sources": True} if report.get("workspace_sources") else {}),
         "rows": rows,
         "refresh_arguments": refresh,
     }
@@ -671,16 +758,17 @@ def _evidence_row(seat, record, role, entry, passages):
 
 def _comparison_grants(packet, selectors):
     available = {(source_origin(row), row["source"]) for row in packet["entries"].values()}
-    mixed = packet["schema"] == MIXED_SCHEMA
+    mixed = mixed_sources(packet)
+    file_origin = "workspace" if packet["schema"] == WORKSPACE_SCHEMA else "git"
     grants = set()
     for selector in selectors:
         if mixed:
             origin, separator, path = selector.partition(":")
-            if not separator or origin not in {"git", "index"}:
-                raise ValueError("Mixed evidence requires --allow-source git:PATH or index:PATH")
+            if not separator or origin not in {file_origin, "index"}:
+                raise ValueError(f"Mixed evidence requires --allow-source {file_origin}:PATH or index:PATH")
             scope = (origin, path)
         else:
-            scope = ("index" if packet.get("index") else "git", selector)
+            scope = ("index" if packet.get("index") else file_origin, selector)
         if scope not in available:
             raise ValueError("A comparison grant names a source outside the recorded packet")
         grants.add(scope)
@@ -766,11 +854,16 @@ def _compare_index(identifier, packet, grants):
 def _comparison_index_id(packet, against, against_index):
     if against_index is not None and not re.fullmatch(r"[a-f0-9]{64}", against_index):
         raise ValueError("--against-index requires a registered index ID")
-    if packet["schema"] == MIXED_SCHEMA:
+    if packet["schema"] == WORKSPACE_SCHEMA:
+        if against not in {"HEAD", "workspace"}:
+            raise ValueError("Workspace evidence compares the current files. Use --against workspace or omit it.")
+        if packet.get("index"):
+            return against_index or packet["index"]["id"]
+    elif packet["schema"] == MIXED_SCHEMA:
         if against.startswith("index:"):
             raise ValueError("Use --against for Git and --against-index INDEX_ID for mixed evidence")
         return against_index or packet["index"]["id"]
-    if packet.get("index"):
+    elif packet.get("index"):
         if against_index and against != "HEAD":
             raise ValueError("Choose --against index:INDEX_ID or --against-index INDEX_ID")
         if against == "HEAD":
@@ -805,15 +898,18 @@ def prepare_comparison(
     if recorded_only and (against != "HEAD" or against_index is not None or replace):
         raise ValueError("--recorded cannot be combined with --against, --against-index or --replace")
     replacements = _replacements(replace, packet, grants)
-    mixed = packet["schema"] == MIXED_SCHEMA
+    mixed = mixed_sources(packet)
+    workspace = packet["schema"] == WORKSPACE_SCHEMA
     index_id = _comparison_index_id(packet, against, against_index)
     current_index, indexed, selection_id = (None, {}, None)
     commit = None
     max_mib = _DEFAULT_GIT_SOURCE_MIB
     if not recorded_only:
         if any(origin == "git" for origin, _ in grants):
-            max_mib = _git_source_max_mib(config_path)
+            max_mib = _source_max_mib(config_path)
             commit = _commit(against)
+        elif any(origin == "workspace" for origin, _ in grants):
+            max_mib = _source_max_mib(config_path, workspace=True)
         if any(origin == "index" for origin, _ in grants):
             current_index, indexed, selection_id = _compare_index(index_id, packet, grants)
     span_type = passage_type()
@@ -831,7 +927,7 @@ def prepare_comparison(
     for (source, chunk), rows in by_source.items():
         content = revision = None
         unsupported = False
-        origin = "index" if chunk is not None else "git"
+        origin = source_origin(rows[0][1])
         granted = (origin, source) in grants
         observations = None
         selected = {}
@@ -845,16 +941,20 @@ def prepare_comparison(
             content, revision = indexed.get(chunk, (None, None))
         elif granted and not recorded_only:
             try:
-                size, revision = _blob(commit, source, max_mib=max_mib)
-                if size is not None:
-                    probes = []
-                    for key in originals:
-                        probes.append(originals[key])
-                        probes.extend(span for _, _, span in claim_spans[key])
-                    windows = {key: replacements[key] for key in originals if key in replacements}
-                    passages, scanned = _scan_blob(
-                        source, revision, size, list(windows.values()), probes, stop=stop,
+                probes = []
+                for key in originals:
+                    probes.append(originals[key])
+                    probes.extend(span for _, _, span in claim_spans[key])
+                windows = {key: replacements[key] for key in originals if key in replacements}
+                if workspace:
+                    revision, passages, scanned = _scan_workspace(
+                        source, list(windows.values()), probes, max_mib=max_mib, stop=stop,
                     )
+                else:
+                    size, revision = _blob(commit, source, max_mib=max_mib)
+                    if size is not None:
+                        passages, scanned = _scan_blob(source, revision, size, list(windows.values()), probes, stop=stop)
+                if revision is not None:
                     selected = dict(zip(windows, passages, strict=True))
                     observations = iter(scanned)
             except UnsupportedSource:
@@ -875,7 +975,7 @@ def prepare_comparison(
                 comparisons[key] = observe(span)
             item = comparisons[key]
             item["entry_id"] = key
-            if mixed:
+            if mixed or workspace:
                 item["origin"] = origin
             if granted:
                 item["source"] = source
@@ -897,7 +997,7 @@ def prepare_comparison(
                     **asdict(successor), "entry_id": successor.entry_id,
                     "content_sha256": successor.content_sha256,
                 })
-                if mixed:
+                if mixed or workspace:
                     entry["origin"] = origin
                 next_id = entry["entry_id"]
                 if next_id not in successor_entries:
@@ -945,6 +1045,7 @@ def prepare_comparison(
         "compared_commit": commit,
         **({"original_index": packet["index"], "compared_index": current_index} if index_id is not None else {}),
         **({"mixed_sources": True} if mixed else {}),
+        **({"workspace_sources": True} if workspace else {}),
         "entries": [comparisons[key] for key in packet["order"]],
         "seats": seats,
         "review_seats": [seat["seat"] for seat in seats if seat["needs_review"]],

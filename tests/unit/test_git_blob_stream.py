@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import os
 import subprocess
 import sys
 import tracemalloc
@@ -117,7 +119,7 @@ def test_configured_council_cap_requires_bounded_integer_mib(tmp_path, monkeypat
     config = tmp_path / "trusted.toml"
     config.write_text(f"[wairu.council]\ngit_source_max_mib = {value}\n")
     with pytest.raises(ValueError, match="must be an integer from 1 to 64"):
-        council_sources._git_source_max_mib(config)
+        council_sources._source_max_mib(config)
 
 
 def test_above_default_requires_streaming_producer_before_opening_blob(monkeypatch):
@@ -129,3 +131,45 @@ def test_above_default_requires_streaming_producer_before_opening_blob(monkeypat
     monkeypatch.setattr(council_sources, "git_blob_blocks", forbidden)
     with pytest.raises(council_sources.UnsupportedSource, match="above 8 MiB require Semantiscan"):
         council_sources._scan_blob("source.txt", "0" * 40, 8 * 1024 * 1024 + 1, [(1, 1)])
+
+
+def test_workspace_citation_hashes_untracked_bytes_and_rejects_symlinks(tmp_path, monkeypatch):
+    pytest.importorskip("semantiscan.indexing.passage_stream")
+    if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+        pytest.skip("requires no-follow workspace file opens")
+    monkeypatch.chdir(tmp_path)
+    source = tmp_path / "untracked.txt"
+    content = "private prefix\r\ncité😀\r\n".encode()
+    source.write_bytes(content)
+    packet = council_sources.freeze_sources(["lead=untracked.txt:2-2"], ["lead", "peer"], "HEAD", workspace=True)
+    assert packet["commit"] is None and not packet["seats"]["peer"]
+    [entry] = packet["entries"].values()
+    assert (entry["origin"], entry["text"]) == ("workspace", "cité😀\r\n")
+    assert entry["revision"] == "sha256:" + hashlib.sha256(content).hexdigest()
+    (tmp_path / "link.txt").symlink_to(source)
+    with pytest.raises(ValueError, match="Cannot verify workspace text file"):
+        council_sources.freeze_sources(["lead=link.txt:2-2"], ["lead"], "HEAD", workspace=True)
+
+
+def test_workspace_citation_refuses_a_replacement_during_the_scan(tmp_path, monkeypatch):
+    stream = pytest.importorskip("semantiscan.indexing.passage_stream")
+    if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+        pytest.skip("requires no-follow workspace file opens")
+    monkeypatch.chdir(tmp_path)
+    source = tmp_path / "source.txt"
+    source.write_bytes(b"old\n")
+    replacement = tmp_path / "replacement.txt"
+    replacement.write_bytes(b"new\n")
+    actual = stream.scan_source
+
+    def replace_during_scan(name, revision, blocks, **kwargs):
+        def changed():
+            yield next(blocks)
+            replacement.replace(source)
+            yield from blocks
+
+        return actual(name, revision, changed(), **kwargs)
+
+    monkeypatch.setattr(stream, "scan_source", replace_during_scan)
+    with pytest.raises(ValueError, match="Workspace file changed"):
+        council_sources.freeze_sources(["lead=source.txt:1-1"], ["lead"], "HEAD", workspace=True)

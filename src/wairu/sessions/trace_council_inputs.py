@@ -9,7 +9,7 @@ MAX_PASSAGES = 24
 MAX_RANKS_PER_PASSAGE = 4
 MAX_BALLOTS = 24
 _SLOTS = ("system", "query")
-_ORIGINS = ("git", "worker_read", "exact_index", "ranked_index")
+_ORIGINS = ("git", "worker_read", "workspace", "workspace_worker_read", "exact_index", "ranked_index")
 _STATUSES = ("matched", "changed", "absent", "unavailable")
 
 
@@ -25,10 +25,11 @@ def council_input_basis(sequence: int, bound: bool, packet, seat, entries) -> di
         for key in entries[:MAX_PASSAGES]:
             row = packet["entries"][key]
             hits = searches.get(key, ())
-            if source_origin(row) == "index":
+            origin = source_origin(row)
+            if origin == "index":
                 origin = "ranked_index" if hits else "exact_index"
-            else:
-                origin = "worker_read" if key in reads else "git"
+            elif key in reads:
+                origin = "workspace_worker_read" if origin == "workspace" else "worker_read"
             passages.append({
                 "origin": origin, "start": row["start"], "end": row["end"],
                 "rank_count": len(hits), "ranks": [hit["rank"] for hit in hits[:MAX_RANKS_PER_PASSAGE]],
@@ -122,7 +123,7 @@ def validate_facilitator_input_basis(basis):
     for row in passages:
         if (
             not isinstance(row, dict) or row.keys() != {"origin", "start", "end"}
-            or row["origin"] not in ("git", "index") or not _count(row["start"])
+            or row["origin"] not in ("git", "workspace", "index") or not _count(row["start"])
             or not _count(row["end"], 1) or row["start"] >= row["end"]
         ):
             raise ValueError("Invalid facilitator common passage")

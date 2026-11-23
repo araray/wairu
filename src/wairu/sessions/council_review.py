@@ -6,7 +6,7 @@ import hashlib
 import re
 from dataclasses import dataclass
 
-from wairu.sessions.council_sources import packet_at
+from wairu.sessions.council_sources import WORKSPACE_SOURCE_PROTOCOL, packet_at
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
 
 
@@ -144,7 +144,7 @@ class CouncilReview:
         ):
             raise ValueError("This council was not opened for owner review")
         version = self.opened.get("source_protocol") if self.live else self.opened["version"]
-        if self.live and version not in range(3, LIVE_VERSION):
+        if self.live and version not in range(3, WORKSPACE_SOURCE_PROTOCOL + 1):
             raise ValueError("Recorded council is missing its source protocol")
         if transport := self.stream_transport:
             roster = self.opened.get("roster_preview")
@@ -197,7 +197,7 @@ class CouncilReview:
                 or any({key: row.get(key) for key in pin} != pin for pin, row in zip(pins, rows, strict=True))
             ):
                 raise ValueError("Recorded council pool differs from its reviewed roster")
-        if version in {7, 8, 9}:
+        if version in {7, 8, 9, WORKSPACE_SOURCE_PROTOCOL}:
             opening_packet = packet_at(self.events, self.events[0]["seq"])
             if version == 9 and not opening_packet.get("search_hits"):
                 raise ValueError("Recorded ranked evidence packet has no search origins")

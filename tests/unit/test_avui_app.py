@@ -1450,8 +1450,9 @@ def test_keyboard_council_picker_runs_exact_preset_and_returns_to_chat(tmp_path,
     assert memo["roster_preview"]["seats"][1]["model"] == ("three" if change_preset else "two")
 
 
-@pytest.mark.parametrize("change_source", [False, True], ids=["original", "changed-after-preview"])
-def test_council_evidence_preview_stages_a_pinned_run_in_avui(tmp_path, monkeypatch, change_source):
+@pytest.mark.parametrize("change_source, workspace", [(False, False), (True, False), (True, True)],
+                         ids=["original", "git-changed", "workspace-changed"])
+def test_council_evidence_preview_stages_a_pinned_run_in_avui(tmp_path, monkeypatch, change_source, workspace):
     import os
     import subprocess
     import sys
@@ -1480,14 +1481,16 @@ def test_council_evidence_preview_stages_a_pinned_run_in_avui(tmp_path, monkeypa
         '[wairu.council.presets.pair]\nrevision=2\nseats=["reader=fixture/one","critic=fixture/two"]\n'
     )
     preview = (b'/council run --question-file brief.md --preset pair --option A --option B '
-               b'--cite="reader=decision notes.md:1-1" --preview-roster\r')
+               b'--cite="reader=decision notes.md:1-1" --preview-roster')
+    preview += b" --source-workspace\r" if workspace else b"\r"
     updated = "Version two with logs\n"
 
     def send_pinned_draft():
         assert recorded_councils() == []
         if change_source:
             source.write_text(updated)
-            git("commit", "-qam", "Changed passage")
+            if not workspace:
+                git("commit", "-qam", "Changed passage")
         else:
             Path("brief.md").write_text("This replacement must not enter the run.")
         return b"\r"
@@ -1510,7 +1513,8 @@ def test_council_evidence_preview_stages_a_pinned_run_in_avui(tmp_path, monkeypa
     [row] = recorded_councils()
     memo = recorded_memo(row["id"])
     assert memo["question"] == question and memo["recommendation"] == "A"
-    assert memo["source_commit"] == git("rev-parse", "HEAD")
+    assert memo["source_commit"] == (None if workspace else git("rev-parse", "HEAD"))
+    assert memo.get("source_workspace", False) == workspace
     reader, critic = memo["seats"]
     assert len(reader["source_delivery"]["entries"]) == 1 and not critic["source_delivery"]["entries"]
 

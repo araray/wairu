@@ -625,12 +625,17 @@ class WairuAvui:
 
         try:
             batch = source_ref = None
+            source_workspace = False
             if prior is not None:
                 batch, source_ref = prior.read_batch, prior.source_ref
+                source_workspace = prior.source_workspace
             else:
                 match shlex.split(read_args):
                     case []:
                         pass
+                    case [*batches, "--source-workspace"] if len(batches) <= 1:
+                        batch = batches[0] if batches else None
+                        source_workspace = True
                     case [batch]:
                         pass
                     case ["--source-ref", source_ref]:
@@ -638,10 +643,11 @@ class WairuAvui:
                     case [batch, "--source-ref", source_ref]:
                         pass
                     case _:
-                        raise ValueError("Use /council pick [BATCH] [--source-ref COMMIT]")
+                        raise ValueError("Use /council pick [BATCH] [--source-ref COMMIT | --source-workspace]")
             config = await asyncio.to_thread(_load_toml_config, self.session.config_path)
             section = config.get("wairu", {}).get("council", {})
-            picker = CouncilPicker(self.session, section, self._close_picker, read_batch=batch, source_ref=source_ref)
+            picker = CouncilPicker(self.session, section, self._close_picker, read_batch=batch, source_ref=source_ref,
+                                   source_workspace=source_workspace)
             if prior is not None:
                 picker.restore(prior, reason)
             self._mount_view(picker.root, picker.list)

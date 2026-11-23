@@ -3390,6 +3390,44 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
         [grant] = reader["source_delivery"]["worker_reads"][passage]
         assert grant["id"] == selected_read["id"] and not critic["source_delivery"]["entries"]
 
+    expected_calls = 7
+    if not coding_loop:
+        source = Path("kimi-fixture")
+        worker_bytes = subprocess.check_output(["git", "show", f"{original}:{source}"])
+        head = git("rev-parse", "HEAD")
+        source.write_bytes(worker_bytes)
+        workspace = [*args, "--source-workspace"]
+        snapshot = cli([*workspace, "--preview-roster"])["evidence_preview"]
+        packet = snapshot["sources"]
+        assert packet["commit"] is None
+        assert {p["origin"] for p in packet["entries"].values()} == {"workspace"}
+        assert {p["revision"] for p in packet["entries"].values()} == {row["revision"] for row in seen.values()}
+        pinned = [*workspace, "--expect-evidence", snapshot["sha256"]]
+        source.write_bytes(worker_bytes + b"Different full file, same selected rows")
+        denied = CliRunner().invoke(app, pinned)
+        assert denied.exit_code == 2 and "differs from the worker read" in denied.output and len(calls) == 7
+        source.write_bytes(worker_bytes)
+        trace = config.parent / "workspace-trace.jsonl"
+        vote_on_workspace = cli([*pinned, "--trace-file", str(trace), "--trace-context"])
+        assert vote_on_workspace["source_workspace"] and vote_on_workspace["source_commit"] is None
+        assert len(calls) == 9 and "workspace_worker_read" in trace.read_text()
+        changed_council = vote_on_workspace["council_id"]
+        [read_key] = vote_on_workspace["seats"][0]["source_delivery"]["entries"]
+        source.write_text("replacement-only\n")
+        sources = ["--allow-source", "kimi-fixture", "--allow-source", "deepseek-fixture", "--replace", f"{read_key}=1-1"]
+        compared = cli([*base, "sources", changed_council, *sources])
+        assert compared["workspace_sources"] and compared["review_seats"] == ["reader"]
+        refresh = [*base, "review", changed_council, "refresh", *sources, "--revision", "1",
+                   "--seal", str(compared["seal_seq"]), "--comparison", compared["comparison_sha256"]]
+        with stopped_command(config.parent, refresh, "owner.decided"):
+            assert len(calls) == 9
+        source.write_text("Later workspace edit\n")
+        completed = cli([*base, "resume", changed_council])
+        assert completed["source_workspace"] and completed["seats"][1]["carried_from"]["round"] == 1
+        assert completed["seats"][0]["ballot"]["rationale"] == "replacement-only"
+        assert git("rev-parse", "HEAD") == head and source.read_text() == "Later workspace edit\n"
+        expected_calls = 10
+
     # An early preview recorded a returned context without certifying the assistant/tool pair.
     # Its response stays inspectable. It cannot authorize a new vote on the historical worker.
     journal = default_journal()
@@ -3404,7 +3442,7 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
     with pytest.raises(ValueError, match="no confirmed"):
         freeze_sources([], ["voter"], original, [f"voter={batch}/{old}"])
     assert cli(["swarm", "status", batch])["members"][0]["file_reads"] == {"confirmed": 0, "unconfirmed": 1}
-    assert cli([*base, "show", identifier]) == final and len(calls) == 7
+    assert cli([*base, "show", identifier]) == final and len(calls) == expected_calls
 
 
 async def test_worker_retries_changed_file_without_granting_the_failed_read(pinned_routes, monkeypatch):
@@ -4012,6 +4050,45 @@ def ranked_council(pinned_routes):
         index_id=index_id, calls=calls, workspace=config.parent, generation=generation,
         store_path=store_path, embedder=embedder,
     )
+
+
+def test_workspace_council_keeps_ranked_index_and_dirty_file_grants_separate(ranked_council):
+    from pathlib import Path
+
+    fixture = ranked_council
+    lookup = cli([*fixture.search, "--vector-file", str(fixture.vector_file)])
+    Path("receipt.md").write_text("Untracked local evidence\n")
+    args = [*fixture.consult, "--budget", create("0.0005"), "--source-workspace", "--cite", "critic=receipt.md:1-1",
+            "--cite-search", f"reader={lookup['search_id']}/1"]
+
+    async def vote(payload, default):
+        brief = json.loads(payload["messages"][-1]["content"])
+        [entry] = brief["source_passages"]
+        assert "source_commit" not in brief
+        if payload["model"] == "kimi-fixture":
+            assert entry["origin"] == "index" and "Untracked" not in entry["text"]
+            assert brief["source_index"]["id"] == fixture.index_id
+        else:
+            assert entry["origin"] == "workspace" and "source_index" not in brief
+            assert entry["text"] == "Untracked local evidence\n"
+        return default
+
+    fixture.calls.scripted_reply = vote
+    preview = cli([*args, "--preview-roster"])["evidence_preview"]
+    pinned = [*args, "--expect-evidence", preview["sha256"]]
+    Path("receipt.md").write_text("Untracked local evidence\nNew unselected material\n")
+    denied = CliRunner().invoke(app, pinned)
+    assert denied.exit_code == 2 and "evidence changed since preview" in denied.output
+    assert not fixture.calls and cli([*fixture.base, "list"]) == []
+    Path("receipt.md").write_text("Untracked local evidence\n")
+    memo = cli(pinned)
+    assert memo["mixed_sources"] and memo["source_workspace"]
+    assert [row["status"] for row in memo["seats"]] == ["voted", "voted"], memo["seats"]
+    compared = cli([*fixture.base, "sources", memo["council_id"], "--allow-source", "workspace:receipt.md"])
+    assert compared["compared_index"] is None
+    assert [(r["origin"], r["status"]) for r in compared["entries"]] == [
+        ("workspace", "unchanged"), ("index", "withdrawn"),
+    ]
 
 
 def test_ranked_citations_verify_scope_content_and_revocation_before_open(ranked_council, monkeypatch):
