@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shlex
 import sqlite3
 import time
@@ -12,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from avui import Application
+from avui import Application, LifecycleError
 from avui.core import Visibility
 from avui.layout import Length
 from avui.widget import WidgetConfig
@@ -480,10 +481,28 @@ class WairuAvui:
                 view = await open_job_output(access, args[1:], self._close_job_output)
                 self._mount_view(view, view.body)
                 self.job_output = view
+            elif args[:1] == ["attach"]:
+                await self._attach_job(access.store, args[1:])
             else:
                 self._append(TranscriptRole.SYSTEM, await run_job_command(access, args))
-        except (OSError, ValueError, sqlite3.Error) as exc:
+        except (LifecycleError, OSError, ValueError, sqlite3.Error) as exc:
             self._append(TranscriptRole.SYSTEM, str(exc), TranscriptStatus.FAILED)
+
+    async def _attach_job(self, jobs, args):
+        if len(args) not in (1, 2):
+            raise ValueError("Use /jobs attach ID [OFFSET]")
+        if self._inspection_open():
+            raise ValueError("Close the current view before attaching to a terminal")
+        suspend = getattr(self.app, "suspend_for", None)
+        if not callable(suspend) or os.name != "posix":
+            raise ValueError("Terminal takeover requires AVUI terminal handoff on POSIX. Use wairu jobs attach.")
+        from wairu.sessions.job_terminal import attach_terminal, terminal_job
+
+        job_id = args[0]
+        offset = int(args[1]) if len(args) == 2 else 0
+        await asyncio.to_thread(terminal_job, jobs, job_id)
+        await asyncio.to_thread(jobs.read, job_id, "stdout", offset, 1)
+        await suspend(lambda: attach_terminal(jobs, job_id, offset))
 
     def _close_job_output(self):
         if self.job_output is not None and self.surface.tree is not None:

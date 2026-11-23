@@ -218,6 +218,77 @@ def test_exit_before_foreground_deadline_keeps_shell_result(tmp_path):
 
 
 @pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
+def test_owner_avui_takes_over_a_model_terminal_and_returns_to_chat(plan_host):
+    avui = pytest.importorskip("avui")
+    if not hasattr(avui.Application, "suspend_for"):
+        pytest.skip("requires AVUI terminal handoff")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    workspace, _, model, transport, command, env = plan_host
+    profile = Path(command[-1])
+    profile.write_text(profile.read_text() + "\n[wairu.plugins.jobs]\nenabled=true\n")
+    code = (
+        "print('PTY shell ready',flush=True)\n"
+        "assert input() == 'first'\n"
+        "print('\\x1b[?1049h\\x1b[?25l' + 'First input delivered',flush=True)\n"
+        "assert input() == 'second'\n"
+        "print('Second input delivered',flush=True); raise SystemExit(6)\n"
+    )
+    delivered = []
+
+    def answer(body):
+        messages = body["messages"]
+        if transport.TITLE in json.dumps(messages) and not body.get("tools"):
+            return "AVUI terminal takeover fixture"
+        if transport.native_feedback(messages, "open-pty"):
+            if not delivered:
+                delivered.append(json.loads(transport.native_feedback(messages, "open-pty")[1][1]))
+            if any(row["role"] == "user" and row["content"] == "Chat after terminal." for row in messages):
+                return "The same conversation is still open."
+            return "The interactive job is ready."
+        return "open-pty", "start_terminal", {"argv": [PYTHON, "-c", code], "label": "Interactive fixture"}
+
+    model.answer = answer
+    jobs = ProcessJobs(SessionJournal(workspace / ".local/share/wairu/journal"), workspace)
+
+    def attach():
+        [job] = delivered
+        return f"/jobs attach {job['job_id']}\r".encode()
+
+    def reattach():
+        [job] = delivered
+        row = jobs.inspect(job["job_id"])
+        assert row["state"] == "running"
+        return f"/jobs attach {job['job_id']} {row['stdout_bytes']}\r".encode()
+
+    try:
+        run_terminal_case(
+            [*command, "run", "--engine", "lite", "--tui-backend", "avui", "--record-turns"],
+            {**env, "TERM": "xterm-256color", "LC_ALL": "C"},
+            [
+                (b"Enter sends", b"Open the terminal.\r"),
+                (b"/allow 1", b"/allow 1\r"),
+                (b"The interactive job is ready.", attach),
+                (b"PTY shell ready", b"first\r"),
+                (b"First input delivered", b"\x1d"),
+                (b"The interactive job is ready.", reattach),
+                (b"disconnects from this job", b"second\r"),
+                (b"Job exited", b"Chat after terminal.\r"),
+                (b"The same conversation is still open.", b"/quit\r"),
+            ],
+            cwd=workspace, dimensions=(27, 110), line_input=False,
+        )
+        [job] = delivered
+        row = settled(jobs, job["job_id"])
+        assert row["returncode"] == 6
+        assert jobs.read(row["id"], "stdout", 0, 4096)[1].count(b"input delivered") == 2
+    finally:
+        for row in jobs.list():
+            jobs.stop(row["id"])
+            settled(jobs, row["id"])
+
+
+@pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
 @pytest.mark.parametrize("automatic", [False, True], ids=["manual", "deadline"])
 def test_owner_avui_detaches_running_shell(plan_host, automatic):
     pytest.importorskip("avui")

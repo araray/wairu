@@ -1831,6 +1831,11 @@ with `send_terminal` or interrupt the foreground process with
 approval. Wairu can use the existing list, read, wait and stop tools on the
 same job. You can take over with `jobs attach`.
 
+In the owner AVUI chat, type `/jobs attach JOB_ID` to take over in the
+same terminal. Append a byte offset to resume from that point. Press
+Ctrl+] or let the command exit to return to the conversation. The
+attached view opened with `/jobs follow JOB_ID` shows output for the job.
+
 Model-supplied input is stored as a tool argument. Use your attached
 terminal for secrets. If a recorded turn stops after sending input or a
 signal without saving the result, inspect the job before continuing.

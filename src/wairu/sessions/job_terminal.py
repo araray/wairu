@@ -7,6 +7,7 @@ import errno
 import fcntl
 import hashlib
 import os
+import select
 import signal
 import socket
 import stat
@@ -14,10 +15,11 @@ import struct
 import sys
 import termios
 import time
+import tty
 from contextlib import suppress
 from pathlib import Path
 
-from wairu.sessions.process_jobs import JobError
+from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, PAGE_BYTES, JobError
 
 MAX_INPUT = 16 * 1024
 _SIZE = struct.Struct("!HH")
@@ -59,11 +61,11 @@ def _resize(master, rows, columns):
     fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
 
 
-async def _write_input(master, data):
+async def _write_bytes(fd, data):
     remaining = memoryview(data)
     while remaining:
         try:
-            remaining = remaining[os.write(master, remaining):]
+            remaining = remaining[os.write(fd, remaining):]
         except BlockingIOError:
             await asyncio.sleep(0.01)
 
@@ -74,7 +76,7 @@ async def _handle_input(master, reader, lock):
     if operation == b"I" and 0 < first <= MAX_INPUT and second == 0:
         data = await reader.readexactly(first)
         async with lock:
-            await _write_input(master, data)
+            await _write_bytes(master, data)
     elif operation == b"R":
         _resize(master, first, second)
     elif operation == b"S" and first in _SIGNALS.values() and second == 0:
@@ -256,3 +258,82 @@ def signal_foreground(jobs, job_id, name):
     if signum is None:
         raise JobError("Use interrupt or terminate for the terminal foreground")
     _request(jobs, job_id, b"S" + _SIZE.pack(signum, 0))
+
+
+async def _read_keys(fd, *, wait):
+    if not select.select([fd], [], [], 0)[0]:
+        if not wait:
+            return None
+        loop = asyncio.get_running_loop()
+        readable = asyncio.Event()
+        loop.add_reader(fd, readable.set)
+        try:
+            async with asyncio.timeout(0.1):
+                await readable.wait()
+        except TimeoutError:
+            return None
+        finally:
+            loop.remove_reader(fd)
+    try:
+        return os.read(fd, 4096)
+    except BlockingIOError:
+        return None
+
+
+async def attach_terminal(jobs, job_id, offset=0):
+    """Bridge the operator's terminal until disconnect or job settlement."""
+    await asyncio.to_thread(terminal_job, jobs, job_id)
+    input_fd, output_fd = sys.stdin.fileno(), sys.stdout.fileno()
+    if not (os.isatty(input_fd) and os.isatty(output_fd)):
+        raise JobError("Use a terminal for jobs attach")
+    saved = termios.tcgetattr(input_fd)
+    blocking = os.get_blocking(output_fd)
+    size = None
+    try:
+        tty.setraw(input_fd)
+        os.set_blocking(output_fd, False)
+        await _write_bytes(output_fd, b"\r\n[Ctrl+] disconnects from this job]\r\n")
+        while True:
+            page, data = await asyncio.to_thread(jobs.read, job_id, "stdout", offset, PAGE_BYTES)
+            offset = page["next_offset"]
+            if gap := page["gap"]:
+                await _write_bytes(output_fd, f"\r\n[Wairu output bytes {gap[0]} through {gap[1] - 1} expired]\r\n".encode())
+            await _write_bytes(output_fd, data)
+            more = offset < page["total_bytes"]
+            state = page["job"]["state"]
+            if state not in ACTIVE_JOB_STATES:
+                if more:
+                    continue
+                return
+            if state in {"queued", "running"}:
+                dimensions = os.get_terminal_size(output_fd)
+                if dimensions != size and dimensions.lines and dimensions.columns:
+                    try:
+                        await asyncio.to_thread(resize_terminal, jobs, job_id, dimensions.lines, dimensions.columns)
+                    except JobError:
+                        if (await asyncio.to_thread(terminal_job, jobs, job_id))["state"] in {"queued", "running"}:
+                            raise
+                        continue
+                    size = dimensions
+            keys = await _read_keys(input_fd, wait=not more)
+            if keys is None:
+                continue
+            if not keys:
+                return
+            send, escape, _ = keys.partition(b"\x1d")
+            if send and state in {"queued", "running"}:
+                try:
+                    await asyncio.to_thread(send_input, jobs, job_id, send)
+                except JobError:
+                    if (await asyncio.to_thread(terminal_job, jobs, job_id))["state"] in {"queued", "running"}:
+                        raise
+            if escape:
+                return
+    finally:
+        # A detached full-screen program may have left display modes enabled.
+        with suppress(OSError):
+            os.write(output_fd, b"\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[0m")
+        with suppress(OSError):
+            os.set_blocking(output_fd, blocking)
+        with suppress(termios.error):
+            termios.tcsetattr(input_fd, termios.TCSAFLUSH, saved)

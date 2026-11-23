@@ -59,7 +59,7 @@ def _terminal() -> bool:
         fixture_id = "0" * 32
         backend = HeadlessBackend(HeadlessConfig(Size(80, 24)))
         inspector = WorkflowInspector(store, fixture_id, backend=backend)
-        return inspector.app is not None and inspector.graph is not None
+        return inspector.graph is not None and callable(getattr(inspector.app, "suspend_for", None))
 
 
 def _indexed_evidence() -> bool:

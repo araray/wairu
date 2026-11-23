@@ -100,70 +100,13 @@ def attach_job(
     session: str | None = typer.Option(None, "--session"),
 ):
     """Attach your terminal to a PTY job. Press Ctrl+] to disconnect."""
-    _invoke(_attach_terminal, _store(session), job_id, offset)
+    def attach():
+        _require_terminal_support()
+        from wairu.sessions.job_terminal import attach_terminal
 
+        asyncio.run(attach_terminal(_store(session), job_id, offset))
 
-def _attach_terminal(jobs, job_id, offset):
-    _require_terminal_support()
-    import select
-    import termios
-    import tty
-    from contextlib import suppress
-
-    from wairu.sessions.job_terminal import resize_terminal, send_input, terminal_job
-    from wairu.sessions.process_jobs import ACTIVE_JOB_STATES
-
-    terminal_job(jobs, job_id)
-    input_fd, output_fd = sys.stdin.fileno(), sys.stdout.fileno()
-    if not (os.isatty(input_fd) and os.isatty(output_fd)):
-        raise JobError("Use a terminal for jobs attach")
-    saved = termios.tcgetattr(input_fd)
-    size = None
-    try:
-        tty.setraw(input_fd)
-        while True:
-            page, data = jobs.read(job_id, "stdout", offset, PAGE_BYTES)
-            offset = page["next_offset"]
-            if gap := page["gap"]:
-                sys.stdout.buffer.write(f"\r\n[Wairu output bytes {gap[0]} through {gap[1] - 1} expired]\r\n".encode())
-            sys.stdout.buffer.write(data)
-            sys.stdout.buffer.flush()
-            more = offset < page["total_bytes"]
-            state = page["job"]["state"]
-            if state not in ACTIVE_JOB_STATES:
-                if more:
-                    continue
-                return
-            if state in {"queued", "running"}:
-                dimensions = os.get_terminal_size(output_fd)
-                if dimensions != size and dimensions.lines and dimensions.columns:
-                    try:
-                        resize_terminal(jobs, job_id, dimensions.lines, dimensions.columns)
-                    except JobError:
-                        if terminal_job(jobs, job_id)["state"] in {"queued", "running"}:
-                            raise
-                        continue
-                    size = dimensions
-            if select.select([input_fd], [], [], 0 if more else 0.1)[0]:
-                data = os.read(input_fd, 4096)
-                if not data:
-                    return
-                send, escape, _ = data.partition(b"\x1d")
-                if send and state in {"queued", "running"}:
-                    try:
-                        send_input(jobs, job_id, send)
-                    except JobError:
-                        if terminal_job(jobs, job_id)["state"] in {"queued", "running"}:
-                            raise
-                if escape:
-                    return
-    finally:
-        # A detached full-screen program may have left display modes enabled.
-        with suppress(OSError):
-            sys.stdout.buffer.write(b"\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[0m")
-            sys.stdout.buffer.flush()
-        with suppress(termios.error):
-            termios.tcsetattr(input_fd, termios.TCSAFLUSH, saved)
+    _invoke(attach)
 
 
 @jobs_app.command("list")
