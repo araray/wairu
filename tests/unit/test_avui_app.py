@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -1466,8 +1467,11 @@ async def test_council_evidence_keeps_claim_on_resize_and_only_drafts_refresh(mo
             compared_index={"id": index_id, "seal_scope": "api-custody"},
         )
 
-    def load(council_id, against, allow_source, number, replace, *, recorded_only, against_index, stop):
+    fixture_config = Path("trusted-council.toml")
+
+    def load(council_id, against, allow_source, number, replace, *, recorded_only, against_index, config_path, stop):
         assert not stop.is_set()
+        assert config_path == fixture_config
         calls.append((council_id, against, allow_source, number, replace, recorded_only, against_index))
         return snapshot
 
@@ -1483,7 +1487,9 @@ async def test_council_evidence_keeps_claim_on_resize_and_only_drafts_refresh(mo
             await release.wait()
             self.ui.assistant_message("Response arrived during evidence inspection.")
 
-    host = WairuAvui(Session(), backend)
+    session = Session()
+    session.config_path = fixture_config
+    host = WairuAvui(session, backend)
     mounted = asyncio.create_task(host.run())
     try:
         await wait_for(lambda: "Earlier message" in backend.plain_text())

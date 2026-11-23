@@ -540,7 +540,9 @@ class WairuAvui:
         from wairu.tui.council_evidence import CouncilEvidence
 
         try:
-            snapshot, as_json = await council_evidence_snapshot(args)
+            snapshot, as_json = await council_evidence_snapshot(
+                args, config_path=getattr(self.session, "config_path", None),
+            )
             if as_json:
                 self._append(TranscriptRole.SYSTEM, json.dumps(snapshot, ensure_ascii=True, indent=2))
                 return

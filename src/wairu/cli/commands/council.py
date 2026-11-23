@@ -366,6 +366,7 @@ async def consult_options(
         await scan_evidence_in_thread(
             freeze_evidence, cite, cite_read, cite_index, [s.name for s in seats], source_ref or "HEAD",
             cite_search=cite_search,
+            config_path=config if config is not None else getattr(session, "config_path", None),
         ) if cite or cite_read or cite_index or cite_search else None
     )
     parent = (
@@ -686,6 +687,7 @@ async def _continue_council(
                         last["round"],
                         intent["replacements"],
                         against_index=intent.get("against_index"),
+                        config_path=config if config is not None else getattr(session, "config_path", None),
                     )
                     if preview["comparison_sha256"] != intent["comparison"]:
                         raise ValueError(
@@ -875,6 +877,7 @@ def index_register(
 
 @app.command("sources")
 def sources(
+    ctx: typer.Context,
     council_id: str,
     against: str = typer.Option("HEAD", "--against", help="Git ref or index:INDEX_ID."),
     against_index: str | None = typer.Option(
@@ -899,7 +902,7 @@ def sources(
     try:
         report = compare_sources(
             council_id, against, allow_source, number, replace, show_passages,
-            against_index=against_index,
+            against_index=against_index, config_path=(ctx.obj or {}).get("config_path"),
         )
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
@@ -908,6 +911,7 @@ def sources(
 
 @app.command("inspect")
 def inspect_evidence(
+    ctx: typer.Context,
     council_id: str,
     against: str = typer.Option("HEAD", "--against", help="Git ref or index:INDEX_ID."),
     against_index: str | None = typer.Option(
@@ -924,7 +928,7 @@ def inspect_evidence(
     try:
         snapshot = inspect_sources(
             council_id, against, allow_source, number, replace, recorded_only=recorded_only,
-            against_index=against_index,
+            against_index=against_index, config_path=(ctx.obj or {}).get("config_path"),
         )
         snapshot = select_claim_pair(snapshot, claims)
         if json_output:
@@ -1296,7 +1300,7 @@ def _council_context(tokens):
     return verb, context
 
 
-async def council_evidence_snapshot(args: str) -> tuple[dict, bool]:
+async def council_evidence_snapshot(args: str, *, config_path: Path | None = None) -> tuple[dict, bool]:
     """Read the shared inspect options without taking a model or journal lease."""
     verb, context = _council_context(shlex.split(args))
     if verb != "inspect":
@@ -1305,7 +1309,7 @@ async def council_evidence_snapshot(args: str) -> tuple[dict, bool]:
         options = dict(context.params)
     as_json = options.pop("json_output")
     claims = options.pop("claims")
-    snapshot = await scan_evidence_in_thread(inspect_sources, **options)
+    snapshot = await scan_evidence_in_thread(inspect_sources, **options, config_path=config_path)
     return select_claim_pair(snapshot, claims), as_json
 
 
@@ -1327,7 +1331,7 @@ async def council_command(session: REPLSession, args: str) -> str:
     if tokens[0] == "index-register":
         raise ValueError("Run wairu council index-register from the workspace terminal")
     if tokens[0] == "inspect":
-        snapshot, _ = await council_evidence_snapshot(args)
+        snapshot, _ = await council_evidence_snapshot(args, config_path=getattr(session, "config_path", None))
         return json.dumps(snapshot, ensure_ascii=True, indent=2)
     verb, context = _council_context(tokens)
     with context:
@@ -1352,7 +1356,9 @@ async def council_command(session: REPLSession, args: str) -> str:
                 for r in rows
             ) or "No matching worker reads."
         if verb == "sources":
-            report = await scan_evidence_in_thread(compare_sources, **context.params)
+            report = await scan_evidence_in_thread(
+                compare_sources, **context.params, config_path=getattr(session, "config_path", None),
+            )
             lines = [f"Source comparison · round {report['round']} · seal {report['seal_seq']}"]
             if index := report.get("compared_index"):
                 lines.append(f"Compared index · {index['id']} · {index['seal_scope']}")

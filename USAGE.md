@@ -2505,7 +2505,14 @@ After a crash, the AVUI read listing and council evidence view can show a saved 
 
 Use `--cite SEAT=PATH:FIRST-LAST` to send selected lines of a committed Git file to a seat. Lines are one-based and inclusive. Paths are relative to the current workspace. The source defaults to `HEAD`; use `--source-ref REF` to select a branch, tag or commit. Wairu resolves that name once for the whole packet and records the exact UTF-8 bytes in its private journal. This feature uses the Semantiscan source-passage API. The example assumes the migration preset above and two committed Markdown files.
 
-Git sources can be up to 8 MiB each, with a 64 KiB encoded evidence packet. With Semantiscan's streaming passage API, Wairu reads and verifies each granted blob in blocks and retains the selected evidence. The same scan checks quotes and replacement lines during refresh.
+Git sources default to 8 MiB each, with a 64 KiB encoded evidence packet. Set `git_source_max_mib` in trusted user config or in a profile passed with `--config`. It accepts integers from 1 through 64. Sources above 8 MiB require Semantiscan's streaming passage API.
+
+```toml
+[wairu.council]
+git_source_max_mib = 64
+```
+
+The setting applies to new citations and live comparisons in the CLI, REPL, and AVUI. Accepted refreshes resume from the frozen packet. The streaming path verifies each granted blob in blocks and checks quotes and replacement lines in the same scan.
 
 ```sh
 first=$(wairu council run --preset migration --question "Which migration should we ship?" \

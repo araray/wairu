@@ -19,7 +19,9 @@ from wairu.sessions.swarm_reads import read_receipts
 GIT_SCHEMA = "wairu.council.git-passages.v1"
 INDEX_SCHEMA = "wairu.council.index-passages.v1"
 MIXED_SCHEMA = "wairu.council.mixed-passages.v1"
-_GIT_BLOB_LIMIT = 8 * 1024 * 1024
+_MIB = 1024 * 1024
+_DEFAULT_GIT_SOURCE_MIB = 8
+_MAX_GIT_SOURCE_MIB = 64
 _PASSAGE_BYTES = 65_536
 
 
@@ -72,7 +74,20 @@ class UnsupportedSource(ValueError):
     """The entry exists but cannot supply a bounded regular text blob."""
 
 
-def _blob(commit: str, source: str) -> tuple[int | None, str | None]:
+def _git_source_max_mib(config_path: Path | None) -> int:
+    from wairu.config.resolver import resolve_config
+
+    present, value = resolve_config(config_path).lookup(("wairu", "council", "git_source_max_mib"))
+    if not present:
+        return _DEFAULT_GIT_SOURCE_MIB
+    if type(value) is not int or not 1 <= value <= _MAX_GIT_SOURCE_MIB:
+        raise ValueError(
+            f"wairu.council.git_source_max_mib must be an integer from 1 to {_MAX_GIT_SOURCE_MIB}"
+        )
+    return value
+
+
+def _blob(commit: str, source: str, *, max_mib: int) -> tuple[int | None, str | None]:
     listing = _git("ls-tree", "-z", commit, "--", source)
     if not listing:
         return None, None
@@ -83,8 +98,8 @@ def _blob(commit: str, source: str) -> tuple[int | None, str | None]:
         raise UnsupportedSource(f"Expected a regular Git file for {source}")
     revision = oid.decode("ascii")
     length = int(_git("cat-file", "-s", revision))
-    if length < 0 or length > _GIT_BLOB_LIMIT:
-        raise UnsupportedSource(f"Cited file exceeds 8 MiB: {source}")
+    if length < 0 or length > max_mib * _MIB:
+        raise UnsupportedSource(f"Cited file exceeds {max_mib} MiB: {source}")
     return length, revision
 
 
@@ -93,13 +108,17 @@ def _scan_blob(source, revision, size, windows, comparisons=(), *, stop=None, ex
         from semantiscan.indexing.passage_stream import (
             PassageWindow, SourceChanged, SourceLimit, SourceNotText, scan_source,
         )
-    except ImportError:
+    except ImportError as exc:
+        if size > _DEFAULT_GIT_SOURCE_MIB * _MIB:
+            raise UnsupportedSource(
+                "Git sources above 8 MiB require Semantiscan with streaming passage support"
+            ) from exc
         return _scan_resident_blob(source, revision, size, windows, comparisons, stop, expected_revision)
     try:
         with git_blob_blocks(Path.cwd(), revision, size, stop=stop) as blocks:
             result = scan_source(
                 source, revision, blocks, windows=[PassageWindow(*coords) for coords in windows],
-                comparisons=comparisons, input_limit=_GIT_BLOB_LIMIT, passage_limit=_PASSAGE_BYTES,
+                comparisons=comparisons, input_limit=size, passage_limit=_PASSAGE_BYTES,
                 expected_revision=expected_revision,
             )
     except SourceChanged as exc:
@@ -174,9 +193,11 @@ def _coordinates(selection, receipts):
 
 
 def freeze_sources(
-    specs: list[str], seats: list[str], ref: str, reads: list[str] | None = None, *, stop=None,
+    specs: list[str], seats: list[str], ref: str, reads: list[str] | None = None, *,
+    config_path: Path | None = None, stop=None,
 ) -> dict:
     passage_type()
+    max_mib = _git_source_max_mib(config_path)
     commit = _commit(ref)
     by_source = {}
     grants = {seat: [] for seat in seats}
@@ -208,7 +229,7 @@ def freeze_sources(
     entries = {}
     packet_bytes = 0
     for source, ranges in by_source.items():
-        size, revision = _blob(commit, source)
+        size, revision = _blob(commit, source, max_mib=max_mib)
         if size is None:
             raise ValueError(f"Missing cited source {source}")
         expected = {receipts[key]["revision"] for key in ranges if isinstance(key, str)}
@@ -317,9 +338,12 @@ def freeze_index_sources(specs: list[str], seats: list[str], search_specs=None) 
                    search_hits=search_origins)
 
 
-def freeze_evidence(cite, cite_read, cite_index, seats, source_ref, cite_search=None, *, stop=None):
+def freeze_evidence(cite, cite_read, cite_index, seats, source_ref, cite_search=None, *, config_path=None, stop=None):
     """Resolve both sources before any provider or council admission."""
-    git = freeze_sources(cite or [], seats, source_ref, cite_read, stop=stop) if cite or cite_read else None
+    git = (
+        freeze_sources(cite or [], seats, source_ref, cite_read, config_path=config_path, stop=stop)
+        if cite or cite_read else None
+    )
     indexed = freeze_index_sources(cite_index or [], seats, cite_search) if cite_index or cite_search else None
     if git is None:
         return indexed
@@ -454,12 +478,13 @@ def compare_sources(
     show_passages: bool = False,
     *,
     against_index: str | None = None,
+    config_path: Path | None = None,
     stop=None,
 ) -> dict:
     events = list(default_journal().replay(str(Path.cwd().resolve()), "council", council_id))
     report, successor = prepare_comparison(
         council_id, events, against, allow_source, number, replace or [],
-        against_index=against_index, stop=stop,
+        against_index=against_index, config_path=config_path, stop=stop,
     )
     if show_passages:
         original = packet_at(events, report["seal_seq"])
@@ -501,7 +526,8 @@ def refresh_arguments(report, allow_source, replace):
 
 
 def inspect_sources(
-    council_id, against, allow_source, number, replace, *, recorded_only=False, against_index=None, stop=None,
+    council_id, against, allow_source, number, replace, *,
+    recorded_only=False, against_index=None, config_path=None, stop=None,
 ):
     """Project one sealed round, preserving the comparison's disclosure and approval scope."""
     from wairu.sessions.council_review import OWNER_VERSIONS, CouncilReview
@@ -509,7 +535,7 @@ def inspect_sources(
     events = list(default_journal().replay(str(Path.cwd().resolve()), "council", council_id))
     report, successor = prepare_comparison(
         council_id, events, against, allow_source, number, replace, recorded_only=recorded_only,
-        against_index=against_index, stop=stop,
+        against_index=against_index, config_path=config_path, stop=stop,
     )
     packet = packet_at(events, report["seal_seq"])
     passages = _visible_passages(report, packet, successor["packet"])
@@ -735,7 +761,7 @@ def _comparison_index_id(packet, against, against_index):
 
 def prepare_comparison(
     council_id, events, against, allow_source, number, replace, *, recorded_only=False,
-    against_index=None, stop=None,
+    against_index=None, config_path=None, stop=None,
 ):
     """Freeze the successor from exactly the source bytes inspected in the comparison."""
     seals = [
@@ -759,8 +785,10 @@ def prepare_comparison(
     index_id = _comparison_index_id(packet, against, against_index)
     current_index, indexed, selection_id = (None, {}, None)
     commit = None
+    max_mib = _DEFAULT_GIT_SOURCE_MIB
     if not recorded_only:
         if any(origin == "git" for origin, _ in grants):
+            max_mib = _git_source_max_mib(config_path)
             commit = _commit(against)
         if any(origin == "index" for origin, _ in grants):
             current_index, indexed, selection_id = _compare_index(index_id, packet, grants)
@@ -793,7 +821,7 @@ def prepare_comparison(
             content, revision = indexed.get(chunk, (None, None))
         elif granted and not recorded_only:
             try:
-                size, revision = _blob(commit, source)
+                size, revision = _blob(commit, source, max_mib=max_mib)
                 if size is not None:
                     probes = []
                     for key in originals:

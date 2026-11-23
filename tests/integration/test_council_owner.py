@@ -598,6 +598,78 @@ def test_git_source_admission_and_unsupported_successor_preserve_the_owner_bound
     assert invoke(["council", "show", identifier]) == first and len(sent(workspace)) == 2
 
 
+def test_configured_git_limit_governs_large_admission_refresh_and_restart(workspace, monkeypatch):
+    pytest.importorskip("semantiscan.indexing.passage_stream")
+    from wairu.sessions import council_sources
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Fixture", "-c", "user.email=test@invalid", *args], text=True,
+        ).strip()
+
+    def write_source(line):
+        row = line.encode() + b"\n"
+        with (workspace / "rules.md").open("wb") as source:
+            for _ in range(63):
+                source.write(block)
+            source.write(block[:-(len(row) + 1)])
+            source.write(b"\n" + row)
+
+    block = b"x" * (1024 * 1024)
+    git("init", "-q")
+    write_source("original large-file evidence")
+    with (workspace / "oversize.md").open("wb") as source:
+        source.truncate(64 * len(block) + 1)
+    git("add", "rules.md", "oversize.md")
+    git("commit", "-qm", "original")
+
+    (workspace / ".wairu").mkdir()
+    (workspace / ".wairu/config.toml").write_text("[wairu.council]\ngit_source_max_mib=64\n")
+    (workspace / "default.toml").write_text("[wairu.project]\nworkspace_settings=true\n")
+    trusted = workspace / "trusted.toml"
+    trusted.write_text("[wairu.council]\ngit_source_max_mib=64\n")
+    profile = ["--config", str(trusted)]
+    cite = [*open_args(), "--cite", "lead=rules.md:2-2"]
+    invoke(["--config", "default.toml", *cite], error="exceeds 8 MiB")
+    invoke([*profile, *open_args(), "--cite", "lead=oversize.md:1-1"], error="exceeds 64 MiB")
+    assert invoke(["council", "list"]) == [] and not (workspace / "calls").exists()
+
+    first = invoke([*profile, *cite])
+    identifier = first["council_id"]
+    write_source("authorized large-file replacement")
+    git("commit", "-qam", "replacement")
+    git("repack", "-a", "-d", "-f")
+    grants = ["--allow-source", "rules.md"]
+    refused = invoke(["council", "sources", identifier, *grants])
+    assert refused["entries"][0]["status"] == "unverifiable"
+    [entry] = first["seats"][0]["source_delivery"]["entries"]
+    replacement = [*grants, "--replace", f"{entry}=2-2"]
+    preview = invoke([*profile, "council", "sources", identifier, *replacement])
+    evidence = invoke([*profile, "council", "inspect", identifier, *replacement, "--json"])
+    assert preview["comparison_sha256"] == evidence["comparison_sha256"]
+    assert preview["review_seats"] == ["lead"]
+    assert preview["entries"][0]["end"] == 64 * len(block)
+
+    command = council_sources.refresh_arguments(preview, ["rules.md"], [f"{entry}=2-2"])
+    with stopped_command(workspace, [*profile, "council", *command], "owner.decided"):
+        pass
+    trusted.write_text("[wairu.council]\ngit_source_max_mib=8\n")
+    (workspace / "rules.md").write_text("new unapproved worktree text\n")
+    git("commit", "-qam", "later revision")
+
+    def no_git(*args):
+        pytest.fail("An admitted refresh reopened its Git sources")
+
+    monkeypatch.setattr(council_sources, "_git", no_git)
+    final = invoke([*profile, "council", "resume", identifier])
+    assert final["status"] == "advisory" and final["rounds"][0] == first["rounds"][0]
+    assert final["source_commit"] == preview["compared_commit"]
+    opening_one, opening_two, refreshed = sent(workspace)
+    assert {opening_one, opening_two} == {"one", "two"} and refreshed == "one"
+    final_prompt = json.loads((workspace / "calls").read_text().splitlines()[-1])[-1]
+    assert "authorized large-file replacement" in final_prompt and "new unapproved" not in final_prompt
+
+
 if __name__ == "__main__":
     boundary, *command = sys.argv[1:]
     create, pause = install_provider(Path.cwd(), boundary)

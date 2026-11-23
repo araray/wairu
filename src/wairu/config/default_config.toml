@@ -296,6 +296,11 @@ warn_usd = 0.0
 # summary_route = "review-deepseek:deepseek-chat"
 # summary_budget = "<workspace-budget-id>"
 
+[wairu.council]
+# Per committed file, in MiB. Trusted user config or an explicit profile can
+# select 1 through 64. Larger files need Semantiscan's streaming passage API.
+git_source_max_mib = 8
+
 # -----------------------------------------------------------------------------
 # Project intelligence (F3): WAIRU.md context injection + git awareness
 # -----------------------------------------------------------------------------

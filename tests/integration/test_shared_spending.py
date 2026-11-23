@@ -2539,9 +2539,9 @@ def test_git_passages_follow_only_their_voters_and_compare_without_generation(pi
     assert cli(compare + allow + ["--against", original])["review_seats"] == []
     assert len(calls) == 2
     read = council_sources._blob
-    def only_granted(commit, source):
+    def only_granted(commit, source, *, max_mib):
         assert source != "reader.md"
-        return read(commit, source)
+        return read(commit, source, max_mib=max_mib)
     monkeypatch.setattr(council_sources, "_blob", only_granted)
     withheld = cli(compare + allow[2:])
     assert withheld["review_seats"] == ["reader"]
@@ -2672,9 +2672,9 @@ def test_owner_refresh_replaces_then_withdraws_one_seats_source_at_exact_spend(p
 
     allow_public = ["--allow-source", "shared.md"]
     read = council_sources._blob
-    def public_only(commit, source):
+    def public_only(commit, source, *, max_mib):
         assert source == "shared.md", "a withdrawn path was read"
-        return read(commit, source)
+        return read(commit, source, max_mib=max_mib)
     monkeypatch.setattr(council_sources, "_blob", public_only)
     withdrawn = cli(sources + allow_public)
     assert withdrawn["review_seats"] == ["reader"]

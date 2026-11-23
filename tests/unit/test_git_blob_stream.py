@@ -89,6 +89,7 @@ def test_stalled_git_process_hits_its_deadline(tmp_path, monkeypatch):
 def test_council_selects_the_end_of_an_exact_cap_blob_without_a_resident_copy(tmp_path, monkeypatch):
     pytest.importorskip("semantiscan.indexing.passage_stream")
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     subprocess.run(["git", "init", "-q"], check=True)
     selected = "cité😀\r\n".encode()
     cap = 8 * 1024 * 1024
@@ -108,3 +109,23 @@ def test_council_selects_the_end_of_an_exact_cap_blob_without_a_resident_copy(tm
     [entry] = packet["entries"].values()
     assert (entry["start"], entry["end"], entry["text"].encode()) == (prefix, cap, selected)
     assert peak < 2 * 1024 * 1024
+
+
+@pytest.mark.parametrize("value", ["0", "65", "8.5", "true", '"32"'])
+def test_configured_council_cap_requires_bounded_integer_mib(tmp_path, monkeypatch, value):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    config = tmp_path / "trusted.toml"
+    config.write_text(f"[wairu.council]\ngit_source_max_mib = {value}\n")
+    with pytest.raises(ValueError, match="must be an integer from 1 to 64"):
+        council_sources._git_source_max_mib(config)
+
+
+def test_above_default_requires_streaming_producer_before_opening_blob(monkeypatch):
+    monkeypatch.setitem(sys.modules, "semantiscan.indexing.passage_stream", None)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A large object would be read with the resident producer")
+
+    monkeypatch.setattr(council_sources, "git_blob_blocks", forbidden)
+    with pytest.raises(council_sources.UnsupportedSource, match="above 8 MiB require Semantiscan"):
+        council_sources._scan_blob("source.txt", "0" * 40, 8 * 1024 * 1024 + 1, [(1, 1)])
