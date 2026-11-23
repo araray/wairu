@@ -18,6 +18,7 @@ import json
 import logging
 import re
 import shlex
+import sqlite3
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import asdict
@@ -38,7 +39,7 @@ from wairu.repl.commands import REPLCommandHandler
 # wairu.sessions.signals (the same constants the wairu-core spells receive
 # as conjure variables), so prompts and parsers cannot drift.
 from wairu.sessions import signals as _signals
-from wairu.sessions.coding_archive import verify_archive_binding
+from wairu.sessions.coding_archive import storage_binding, verify_archive_binding
 from wairu.sessions.coding_pool import bind_coding_pool, prepare_coding_pool
 from wairu.sessions.coding_receipts import (
     GRIMOIRE_SKILLDOC_PROFILE,
@@ -303,6 +304,7 @@ class REPLSession:
         self._initialized = False
         self._running = False
         self._turn_count = 0
+        self._turn_sequence = 0
         self._tokens_used = 0
         # S-3: correlation id of each turn this run (turn number → id);
         # read back by /cost for per-turn attribution.
@@ -396,6 +398,7 @@ class REPLSession:
 
                 prompt = background_answer_text(prompt)
             self._record_turn("user", prompt)
+            self._turn_count = sum(row["role"] == "user" for row in self._transcript)
 
         # Initialize plugins + tool dispatcher (enables tool calling in REPL)
         await self._init_plugins_and_dispatcher()
@@ -614,7 +617,8 @@ class REPLSession:
             # cost records emitted anywhere inside it (llmcore, semantiscan,
             # tool execution) can be attributed back to the turn.  No-op on
             # environments without llmcore.shared_events.
-            correlation_id = f"repl-{self.session_id}-t{self._turn_count}"
+            self._turn_sequence = max(self._turn_sequence + 1, self._turn_count)
+            correlation_id = f"repl-{self.session_id}-t{self._turn_sequence}"
             self._turn_correlation_ids[self._turn_count] = correlation_id
             with correlation_scope(correlation_id):
                 # Run cognitive cycle iteration
@@ -2670,9 +2674,8 @@ class REPLSession:
     def get_transcript(self) -> list[dict[str, Any]]:
         """Get the conversation transcript as ``{role, content, timestamp}`` dicts.
 
-        On a resumed session this includes the turns restored from the
-        llmcore session (the source of truth for transcripts) followed by
-        any turns from the current run.
+        Restored rows use recorded prompts and replies at verified model
+        history boundaries, followed by turns from the current run.
         """
         return list(self._transcript)
 
@@ -2850,6 +2853,8 @@ class REPLSession:
             return
 
         self._turn_count = data.get("turn_count", 0)
+        sequence = data.get("turn_sequence")
+        self._turn_sequence = sequence if type(sequence) is int else self._turn_count
         self._tokens_used = data.get("tokens_used", 0)
         if data.get("started_at"):
             self._started_at = data["started_at"]
@@ -2899,12 +2904,11 @@ class REPLSession:
         await self._save_session()
 
     async def _rebuild_transcript_from_llmcore(self, *, limit: int | None = None) -> None:
-        """Rebuild the conversation transcript from llmcore's stored session.
+        """Reopen the display transcript without changing the model history."""
+        from wairu.integrations.grimoire_runtime import bundled_runtime
+        from wairu.repl.transcript import project_transcript
+        from wairu.sessions.session_history import recorded_transcript_ranges
 
-        Best-effort: any failure (llmcore unavailable, session id not found,
-        old-format file whose id has no stored transcript) leaves the
-        transcript empty and the REPL behaves exactly as it did before PR-2.
-        """
         self._transcript = []
         if self._llmcore is None:
             return
@@ -2915,25 +2919,28 @@ class REPLSession:
             logger.debug(f"No llmcore transcript for {self.llmcore_session_id}: {e}")
             return
 
-        for message in (getattr(chat_session, "messages", None) or [])[:limit]:
-            role = getattr(message, "role", None)
-            role = str(getattr(role, "value", role) or "")
-            if role not in ("user", "assistant"):
-                continue  # keep system/tool plumbing out of the visible transcript
-            timestamp = getattr(message, "timestamp", None)
-            self._transcript.append(
-                {
-                    "role": role,
-                    "content": str(getattr(message, "content", "") or ""),
-                    "timestamp": (
-                        timestamp.isoformat() if hasattr(timestamp, "isoformat") else timestamp
-                    ),
-                }
+        messages = (getattr(chat_session, "messages", None) or [])[:limit]
+        if not messages:
+            return
+        continuations = {bundled_runtime().render("wairu/turn/continuation_direct_answer").strip()}
+        if self._grimoire_runtime is not None:
+            continuations.add(self._grimoire_runtime.render("wairu/turn/continuation_direct_answer").strip())
+        ranges, storage = [], None
+        try:
+            ranges = await asyncio.to_thread(
+                recorded_transcript_ranges, default_journal(), str(Path.cwd().resolve()), self.session_id,
+                self.llmcore_session_id,
             )
+            if ranges:
+                storage = storage_binding(self._llmcore)
+        except (AttributeError, OSError, TypeError, ValueError, sqlite3.Error) as exc:
+            logger.debug("Recorded display ranges unavailable for %s: %s", self.session_id, exc)
+        self._transcript = await asyncio.to_thread(
+            project_transcript, messages, ranges, storage=storage, continuations=continuations,
+        )
 
         if self._transcript:
-            user_turns = sum(1 for turn in self._transcript if turn["role"] == "user")
-            self._turn_count = max(self._turn_count, user_turns)
+            self._turn_count = sum(row["role"] == "user" for row in self._transcript)
             logger.info(
                 "Restored %d transcript message(s) from llmcore session %s",
                 len(self._transcript),
@@ -2943,9 +2950,8 @@ class REPLSession:
     async def _save_session(self) -> None:
         """Save session state.
 
-        The transcript itself lives in llmcore's session storage; this file
-        only records which llmcore session to re-attach to plus lightweight
-        display metadata.
+        The model history and recorded turns live in llmcore's store and the
+        journal. This file holds the reattachment pointer and display metadata.
         """
 
         session_file = self._session_dir / f"{self.session_id}.json"
@@ -2954,6 +2960,7 @@ class REPLSession:
             "session_id": self.session_id,
             "llmcore_session_id": self.llmcore_session_id,
             "turn_count": self._turn_count,
+            "turn_sequence": self._turn_sequence,
             "tokens_used": self._tokens_used,
             "provider": self.provider,
             "model": self.model,

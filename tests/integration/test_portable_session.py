@@ -139,7 +139,7 @@ def test_imported_conversation_reopens_in_avui_with_local_guidance(tmp_path, mon
             peer.send(b"Continue the imported conversation.\r")
             result = peer.terminal(b"The imported conversation continues.", b"Agent error:")
             assert result != b"Agent error:", script.failures
-            peer.terminal(b"turn 3")
+            peer.terminal(b"turn 2")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
         repeated = cli(destination, "import", archive)

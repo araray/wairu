@@ -1053,6 +1053,63 @@ class TestLLMCoreTranscripts:
         assert "hello there" in out
         assert "a.py and b.py" in out
 
+    @pytest.mark.asyncio
+    async def test_restore_uses_recorded_prompts_and_filters_only_complete_native_feedback(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        from llmcore.models import Message
+
+        from wairu.integrations.grimoire_runtime import bundled_runtime
+        from wairu.sessions import session_history
+        from wairu.sessions.coding_receipts import history_receipt
+        from wairu.sessions.journal import contract_digest
+
+        default = bundled_runtime().render("wairu/turn/continuation_direct_answer")
+
+        def message(role, text, **fields):
+            return Message(role=role, content=text, **fields)
+
+        messages = [
+            message("user", "A plain prompt"),
+            message("assistant", "", tool_calls=[{"id": "inherited"}]),
+            message("tool", "Raw result", tool_call_id="inherited"),
+            message("user", default),
+            message("assistant", "An imported answer"),
+            message("user", "Accepted plan and private instructions before the actual request"),
+            message("assistant", "Opening commentary", tool_calls=[{"id": "seen"}]),
+            message("tool", "Another raw result", tool_call_id="seen"),
+            message("user", "An older custom continuation"),
+            message("assistant", "Raw accepted reply", id="confirmed"),
+            message("tool", "An orphan result", tool_call_id="orphan"),
+            message("user", default),
+            message("assistant", "The literal user prompt was retained"),
+        ]
+        settings = {"type": "json", "path": str(tmp_path)}
+        ranges = [{"start": 5, "end": 10, "asked_at": "2026-01-02T09:30:00Z", "answered_at": "2026-01-02T09:30:04Z",
+                   "storage": contract_digest(settings), "assistant_id": "confirmed", "native_answer": "Raw accepted reply",
+                   "digest": history_receipt(messages[:10], exclude_tokens=True)["digest"],
+                   "prompt": "Actual operator request", "response": "Displayed answer", "background": False}]
+        monkeypatch.setattr(session_history, "recorded_transcript_ranges", lambda *args: ranges)
+        s = self._make_session(tmp_path)
+        self._write_session_file(s, {"session_id": s.session_id, "llmcore_session_id": s.session_id, "turn_count": 7})
+        s._llmcore = SimpleNamespace(get_session=AsyncMock(return_value=SimpleNamespace(messages=messages)),
+                                     get_runtime_config=lambda section: settings)
+        await s._restore_session()
+        assert [turn["content"] for turn in s.get_transcript()] == [
+            "A plain prompt", "An imported answer", "Actual operator request", "Displayed answer", default,
+            "The literal user prompt was retained",
+        ]
+        assert s.get_transcript()[2]["timestamp"] == ranges[0]["asked_at"] and s._turn_count == 3
+        s._run_cognitive_cycle = AsyncMock(return_value="One new reply")
+        await s._chat("One new user turn")
+        assert s._turn_count == 4 and s._turn_correlation_ids[4] == "repl-rt-test-t8"
+        assert len(messages) == 13 and messages[3].content == default
+
+        messages[5].content += " with an out-of-band change"
+        await s._rebuild_transcript_from_llmcore()
+        assert "Actual operator request" not in {turn["content"] for turn in s.get_transcript()}
+        assert "An older custom continuation" in {turn["content"] for turn in s.get_transcript()}
+
 
 class TestUsageFooterAndBudget:
     """F12: per-turn usage footer + [wairu.budget] one-shot warnings."""

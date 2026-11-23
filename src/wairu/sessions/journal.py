@@ -33,9 +33,12 @@ def _create_private_database(path: Path) -> None:
         os.close(fd)
 
 
+def contract_bytes(contract: dict[str, Any]) -> bytes:
+    return json.dumps(contract, sort_keys=True, separators=(",", ":"), default=str).encode()
+
+
 def contract_digest(contract: dict[str, Any]) -> str:
-    encoded = json.dumps(contract, sort_keys=True, separators=(",", ":"), default=str)
-    return hashlib.sha256(encoded.encode()).hexdigest()
+    return hashlib.sha256(contract_bytes(contract)).hexdigest()
 
 
 class JournalConflict(ValueError):

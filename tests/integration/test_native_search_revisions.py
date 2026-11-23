@@ -99,6 +99,17 @@ def test_recorded_avui_continues_both_searches_after_reopening(tmp_path, monkeyp
     root.mkdir()
     for name in ("a.txt", "c.txt"):
         (root / name).write_text(f"marker in {name}\n")
+    old_continuation = "Older Grimoire follow-up used only in model history."
+    overlay = tmp_path / "grimoire"
+    spell = overlay / "spells/wairu/turn/continuation_direct_answer.spell.md"
+    spell.parent.mkdir(parents=True)
+    (overlay / "grimoire.yaml").write_text("name: fixture-overlay\nversion: 1.0.0\nspell_paths: [spells/]\n")
+
+    def write_continuation(text):
+        spell.write_text("---\nid: wairu/turn/continuation_direct_answer\nname: fixture follow-up\nversion: 1.0.0\n"
+                         f"---\n\n# USER\n{text}\n")
+
+    write_continuation(old_continuation)
 
     class Script:
         def __init__(self):
@@ -132,6 +143,7 @@ def test_recorded_avui_continues_both_searches_after_reopening(tmp_path, monkeyp
                     assert first["matches"][0]["file"] == str(root / "a.txt") and first["truncated"]
                     return "The first search pages are ready."
                 case 3:
+                    assert any(row["content"] == old_continuation for row in messages)
                     saved = self.result(messages, "glob-first", "glob")
                     return "glob-next", "glob", {**saved["next_search"], "max_results": 2}
                 case 4:
@@ -151,8 +163,11 @@ def test_recorded_avui_continues_both_searches_after_reopening(tmp_path, monkeyp
     with fixture.serve(script) as endpoint:
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
+        profile = tmp_path / "wairu.toml"
+        with profile.open("a") as stream:
+            stream.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n")
         entry = Path(sys.executable).with_name("wairu")
-        command = [str(entry), "--config", str(tmp_path / "wairu.toml"), "run", "--engine", "lite", "--record-turns",
+        command = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--record-turns",
                    "--tui-backend", "avui", "--provider", "deepseek", "--model", fixture.MODEL, "--session", "paged-search"]
         with Peer(command, env, root, 65, tmp_path / "first.log") as peer:
             peer.terminal(b"Enter sends")
@@ -163,10 +178,18 @@ def test_recorded_avui_continues_both_searches_after_reopening(tmp_path, monkeyp
             assert peer.process.wait(timeout=15) == 0
 
         (root / "b.txt").write_text("marker added between pages\n")
+        write_continuation("New Grimoire follow-up after reopening.")
+        stored = tmp_path / "sessions/paged-search.json"
+        before = stored.read_bytes()
         with Peer(command, env, root, 65, tmp_path / "reopened.log") as peer:
             peer.terminal(b"Enter sends")
+            restored = (tmp_path / "reopened.log").read_bytes()
+            assert b"Find the first page from both search tools." in restored and b"The first search pages are ready." in restored
+            assert old_continuation.encode() not in restored
+            assert stored.read_bytes() == before
             peer.send(b"Continue both searches from their saved pages.\r")
             peer.terminal(b"Both searches are complete.")
+            peer.terminal(b"turn 2")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
         history = subprocess.check_output(

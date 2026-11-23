@@ -8,6 +8,7 @@ import shlex
 import sqlite3
 import time
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -959,7 +960,11 @@ class WairuAvui:
     async def run(self):
         for row in self.session.get_transcript():
             if row.get("role") in ("user", "assistant"):
-                self._append(TranscriptRole(row["role"]), str(row.get("content", "")))
+                try:
+                    timestamp = max(0, int(datetime.fromisoformat(row.get("timestamp")).timestamp() * 1000))
+                except (TypeError, ValueError, OSError, OverflowError):
+                    timestamp = time.time_ns() // 1_000_000
+                self.model.append_block(TranscriptRole(row["role"]), str(row.get("content", "")), timestamp)
         self.session.attach_ui(self)
         follow_retries = asyncio.create_task(self._follow_retry_requests())
         follow_prompts = asyncio.create_task(self._follow_attached_prompts())

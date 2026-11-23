@@ -251,3 +251,36 @@ def show_session(journal, workspace: str, parent: str, *, limit: int = 8) -> dic
     except (FileNotFoundError, UninitializedJournal):
         pass
     raise ValueError("Unknown recorded session in this workspace")
+
+
+def recorded_transcript_ranges(journal, workspace: str, parent: str, session_id: str) -> list[dict]:
+    """Find closed operator turns with saved native reply boundaries in this store."""
+    try:
+        with journal.transaction() as db:
+            rows = db.execute(f"""
+                SELECT opening.at AS asked_at, closing.at AS answered_at,
+                       json_extract(opening.body,'$.history.count') AS start,
+                       json_extract(opening.body,'$.display_prompt') AS prompt,
+                       json_type(opening.body,'$.background_reply') IS NOT NULL AS background,
+                       json_extract(closing.body,'$.response') AS response,
+                       json_extract(attempt.body,'$.fork_boundary.count') AS end,
+                       json_extract(attempt.body,'$.fork_boundary.assistant_id') AS assistant_id,
+                       json_extract(attempt.body,'$.fork_boundary.digest') AS digest,
+                       json_extract(attempt.body,'$.fork_boundary.storage') AS storage,
+                       json_extract(attempt.body,'$.text') AS native_answer
+                FROM streams s
+                JOIN events opening ON opening.stream=s.id AND opening.seq=1
+                JOIN events closing ON closing.stream=s.id AND closing.kind='turn.closed'
+                JOIN events attempt ON attempt.stream=s.id AND attempt.seq=(
+                    SELECT e.seq FROM events e WHERE e.stream=s.id AND e.seq<closing.seq
+                        AND e.kind IN ('attempt.settled','attempt.reconciled') ORDER BY e.seq DESC LIMIT 1
+                )
+                WHERE s.workspace=? AND s.parent=? AND {INTERACTIVE_TURN}
+                    AND json_extract(opening.body,'$.llmcore_session_id')=?
+                    AND json_extract(closing.body,'$.session_id')=?
+                    AND json_type(attempt.body,'$.fork_boundary')='object'
+                ORDER BY opening.rowid
+            """, (workspace, parent, session_id, session_id))
+            return [dict(row) for row in rows]
+    except (FileNotFoundError, UninitializedJournal):
+        return []
