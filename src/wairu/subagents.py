@@ -464,9 +464,12 @@ class SubagentRunner:
 
     @staticmethod
     async def _approve_worktree_edit(definition, arguments, context) -> bool:
+        from wairu.sessions.batch_patch import bound_patch
         from wairu.sessions.swarm_worktrees import WORKTREE_EDITS
 
         preview = context.preview
+        if patch := bound_patch(definition):
+            return patch.worker_checkout is not None and preview is not None and not preview.error and bool(preview.files)
         return (
             definition.name in WORKTREE_EDITS and preview is not None and preview.error is None
             and bool(preview.revision and preview.proposed_revision)

@@ -152,10 +152,12 @@ class LocalSwarm:
         runtime=None,
         worker_capture=None,
         worker_compaction_config=None,
+        worktree_catalog_digest=None,
     ) -> None:
         self.runtime = runtime
         self.worker_capture = worker_capture
         self._worker_compaction_config = worker_compaction_config or {}
+        self._worktree_catalog_digest = worktree_catalog_digest
         self.worker_compaction = None
         self.nested_reviewers: int | None = None
         self.nested_depth: int | None = None
@@ -732,7 +734,11 @@ class LocalSwarm:
         if not (self.guarded_streams or worker_store):
             raise ValueError("Writable worktrees require checkpointed native workers")
         manager = await asyncio.to_thread(Worktrees, self.journal, Path(receipt.workspace))
-        worktree_scope = await asyncio.to_thread(self.plugin.worktree_scope)
+        prior = next(iter(writers.values()), None)
+        worktree_scope = await asyncio.to_thread(
+            self.plugin.worktree_scope, admitted=prior[2]["worktree_catalog"] if prior else None,
+            admitted_digest=self._worktree_catalog_digest,
+        )
         catalog = worktree_scope[1]
         bindings = [None] * count
         for ordinal, (binding, previous, manifest) in writers.items():
@@ -1271,7 +1277,7 @@ class LocalSwarm:
                 if selected_bindings:
                     if restart:
                         raise ValueError("Writable members must recover their original recorded effects")
-                    worktree_scope = await asyncio.to_thread(self.plugin.worktree_scope)
+                    worktree_scope = await asyncio.to_thread(self.plugin.worktree_scope, admitted=manifest["worktree_catalog"])
                     if worktree_scope[1] != manifest["worktree_catalog"]:
                         raise ValueError("The admitted worktree tool catalog changed")
                     manager = await asyncio.to_thread(Worktrees, self.journal, Path(receipt.workspace))

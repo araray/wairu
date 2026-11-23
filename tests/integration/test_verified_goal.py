@@ -609,7 +609,10 @@ async def test_goal_run_recovers_round_and_keeps_one_scoped_writer(plan_host, ca
         latest = [m["content"] for m in messages if m["role"] == "user" and "Accepted plan:" in m["content"]][-1]
         seen.append(latest)
         assert "# Update the answer" in latest
-        assert {row["function"]["name"] for row in body["tools"]} == {"read_file_lines", "patch_file", "edit_file"}
+        expected = {"read_file_lines", "patch_file", "edit_file"}
+        if cut_at != "before_dispatch":
+            expected.add("patch_files")
+        assert {row["function"]["name"] for row in body["tools"]} == expected
         if "Round 2 of 2" in latest:
             assert transport.native_feedback(messages, "goal-edit")
             return "The existing candidate addresses the plan. GOAL_COMPLETE"
@@ -630,6 +633,7 @@ import sys
 import time
 from pathlib import Path
 from wairu.cli.main import app
+from wairu.plugins.builtin.subagents import SubagentsPlugin
 from wairu.plugins.swarm import LocalSwarm
 from wairu.sessions import goal_runner
 
@@ -643,6 +647,12 @@ async def hold_launch(*args, **kwargs):
     hold()
 
 if marker.name == "before_dispatch":
+    scope = SubagentsPlugin.worktree_scope
+    def edit_only(self, **options):
+        tools, catalog = scope(self, **options)
+        return ([entry for entry in tools if entry[0].name != "patch_files"],
+                [row for row in catalog if row["schema"]["name"] != "patch_files"])
+    SubagentsPlugin.worktree_scope = edit_only
     LocalSwarm._launch = hold_launch
 else:
     goal_runner.settle_round = hold

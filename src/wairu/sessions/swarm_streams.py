@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import NAMESPACE_URL, uuid5
 
@@ -106,6 +107,13 @@ class RecordedWorker:
         if self.checkout:
             self.checkout.check_before_dispatch(self.workspace, self.parent, self.batch, self.member, self.origin)
 
+    def check_patch_install(self) -> None:
+        try:
+            with self.journal.transaction() as db:
+                self.require_current(db)
+        except StopBeforeDispatch as exc:
+            raise InterruptedError("The worktree worker was stopped") from exc
+
     def require_current(self, db) -> None:
         admission = _scope(db, self.workspace, self.parent, self.batch, require_steering=False)
         if (
@@ -172,6 +180,10 @@ class RecordedWorkerTurn(CodingReceipts):
     """Reuse the coding journal for a worker without exposing a user turn."""
 
     stream_category = "swarm-turn"
+
+    def allows_patch_targets(self, files: list[dict]) -> bool:
+        checkout = self.worker.checkout
+        return checkout is not None and all(checkout.owns(Path(file["path"])) for file in files)
 
     def __init__(self, worker: RecordedWorker, iteration: int) -> None:
         self.worker = worker

@@ -29,6 +29,10 @@ class BatchPatch:
         self.workspace = workspace
         self.legacy = legacy
 
+    @property
+    def worker_checkout(self):
+        return getattr(self.files, "worker_checkout", None)
+
     def resolve(self, path: str, *, write: bool) -> Path:
         target = self.files._resolve(path, write=write)
         if not self.files.allowed_dirs and not target.is_relative_to(self.workspace):
@@ -77,33 +81,39 @@ class BatchPatch:
         raise ValueError("Patch execution requires the recorded workspace approval")
 
     def prepare(self, arguments):
-        plan = prepare_files(arguments.get("files"), self.resolve, legacy=self.legacy)
+        plan = prepare_files(arguments.get("files"), self.resolve, legacy=self.legacy, root=self.workspace)
         diff = workspace_patch_diff(plan, self.workspace)
         if len(diff.encode("utf-8")) > MAX_DIFF_BYTES:
             raise ValueError("Patch preview exceeds 64 KiB. Split the edits into smaller patches.")
         return plan, MutationPreview(path=f"{len(plan)} workspace files", diff=diff,
                                      files=[edit.receipt() for edit in plan])
 
-    async def commit(self, plan, token, journal):
+    async def commit(self, plan, token, journal, *, before_install=None):
         stop = Event()
         try:
-            return await asyncio.to_thread(self._commit, plan, token, journal, stop)
+            return await asyncio.to_thread(self._commit, plan, token, journal, stop, before_install)
         finally:
             stop.set()
 
-    def _commit(self, plan, token, journal, stop):
+    def _commit(self, plan, token, journal, stop, before_install):
         try:
-            return PatchUndo(journal, self.workspace).apply(plan, token, self.resolve, stop)
+            return PatchUndo(journal, self.workspace).apply(plan, token, self.resolve, stop, before_install=before_install)
         except (CoordinatorBusy, OSError, sqlite3.Error) as exc:
             files = inspect_patch_files([edit.receipt() for edit in plan], token, self.resolve)
             return {"status": "stopped", "files": files, "error": str(exc)}
 
     def recover(self, proof, journal):
-        files = PatchUndo(journal, self.workspace).observe(proof, self.resolve)
+        files = PatchUndo(journal, self.workspace).observe(proof, self._inspect_path)
         if all(row["state"] == "after" for row in files):
             return {"status": "applied", "files": files, "recovery": "observed"}
         return {"status": "stopped", "files": files, "recovery": "observed",
                 "error": "The interrupted patch did not reach every approved post-image"}
+
+    def _inspect_path(self, path: str, *, write: bool) -> Path:
+        if checkout := self.worker_checkout:
+            # A process cut directly after link() can leave its own stage attached.
+            return checkout.resolve(path, self.files.allowed_dirs, write=write, inspect_entry=True)
+        return self.resolve(path, write=write)
 
 
 def bound_patch(definition) -> BatchPatch | None:

@@ -504,10 +504,10 @@ def _historical_coding_catalogs(advertised, system_prompt, job_wait):
         catalogs.append((without_wait, prior_prompt))
         yield without_wait, prior_prompt
     for active, prompt in tuple(catalogs):
-        without_patch = [definition for definition in active if not bound_patch(definition)]
+        without_patch = [td for td in active if (patch := bound_patch(td)) is None or patch.worker_checkout is not None]
         if len(without_patch) != len(active):
             legacy_patch = [BatchPatch(patch.files, patch.workspace, legacy=True).definition()
-                            if (patch := bound_patch(td)) else td for td in active]
+                            if (patch := bound_patch(td)) and patch.worker_checkout is None else td for td in active]
             catalogs.append((legacy_patch, prompt))
             yield legacy_patch, prompt
             catalogs.append((without_patch, prompt))
@@ -3398,7 +3398,8 @@ class ToolDispatcher:
                     ref = recorder.propose(call["name"])
             elif patch_proof := proof.get("patch_files"):
                 patch = bound_patch(definition)
-                if patch is None:
+                checkout = receipts.worker.checkout if isinstance(receipts, RecordedWorkerTurn) else None
+                if patch is None or patch.worker_checkout is not checkout or not receipts.allows_patch_targets(patch_proof["files"]):
                     raise UnsettledTurn("outcome_unknown", "Current policy blocks patch recovery")
                 try:
                     observed = await asyncio.to_thread(patch.recover, patch_proof, receipts.journal)
@@ -3626,7 +3627,12 @@ class ToolDispatcher:
             if getattr(tool_def, "requires_approval", False):
                 if batch is not None:
                     try:
+                        checkout = receipts.worker.checkout if isinstance(receipts, RecordedWorkerTurn) else None
+                        if not receipts or not receipts.step_scoped or batch.worker_checkout is not checkout:
+                            raise ValueError("The patch requires its recorded workspace binding")
                         plan, review = await asyncio.to_thread(batch.prepare, execution_arguments)
+                        if not receipts.allows_patch_targets(review.files):
+                            raise ValueError("Patch targets are outside the admitted workspace scope")
                     except (OSError, ValueError, RuntimeError) as exc:
                         if recorder:
                             recorder.tool_event("call.blocked", ref)
@@ -3883,7 +3889,9 @@ class ToolDispatcher:
                 if tool_source is None else None
             )
             if batch is not None:
-                exec_result = {"success": True, "result": await batch.commit(plan, token, receipts.journal)}
+                before_install = receipts.worker.check_patch_install if isinstance(receipts, RecordedWorkerTurn) else None
+                exec_result = {"success": True, "result": await batch.commit(plan, token, receipts.journal,
+                                                                            before_install=before_install)}
             elif recorded_swarm:
                 exec_result = await self._recorded_swarm_call(tool_source, receipts, call, recorded_swarm)
             elif job_id:

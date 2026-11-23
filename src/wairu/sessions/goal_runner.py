@@ -76,7 +76,7 @@ async def _while_busy(journal, workspace, session, at, local_idle):
         await asyncio.sleep(0.20)
 
 
-async def _runtime(client, journal, workspace, session, assignment, route, budget, config):
+async def _runtime(client, journal, workspace, session, assignment, route, budget, config, *, worktree_catalog_digest=None):
     instance, model = split_route(route)
     section = config.get("wairu", {})
     settings = workspace_plugin_config(section.get("plugins")).get("files", {})
@@ -95,7 +95,7 @@ async def _runtime(client, journal, workspace, session, assignment, route, budge
                                 coding_loop=True, tool_allow=allowed, continuation_instruction="")
     worker.set_llmcore(client)
     worker.configure_parent(dispatcher=dispatcher, provider=instance, model=model)
-    swarm = LocalSwarm(dispatcher, worker, journal=journal)
+    swarm = LocalSwarm(dispatcher, worker, journal=journal, worktree_catalog_digest=worktree_catalog_digest)
     swarm.set_enabled(True, budget_id=budget, routes=[route], guarded_streams=True, worktree_grants=[assignment])
     ledger = BudgetLedger(journal, workspace)
     output_limit = (await asyncio.to_thread(ledger.status, budget))["output_token_limit"]
@@ -104,7 +104,7 @@ async def _runtime(client, journal, workspace, session, assignment, route, budge
         raise ValueError("Goal rounds require one configured provider instance and model")
     destination = checked_destination(client, resolved.target)
     _, policy = worker.review_scope()
-    _, worktree_catalog = worker.worktree_scope()
+    _, worktree_catalog = worker.worktree_scope(admitted_digest=worktree_catalog_digest)
     return swarm, {"route": {**resolved.record(), "destination_revision": destination}, "budget": budget,
                    "store": storage_binding(client), "policy_sha256": contract_digest(policy),
                    "catalog_sha256": contract_digest(worktree_catalog)}
@@ -150,7 +150,11 @@ async def run_verified_goal(client_factory, journal, workspace, session, at, *, 
             await asyncio.to_thread(worktrees.bind_worker, goal["assignment"])
         instance, model = split_route(route)
         async with client_factory(instance, model) as client:
-            swarm, authority = await _runtime(client, journal, workspace, session, goal["assignment"], route, budget, config)
+            catalog = (goal.get("execution") or {}).get("authority", {}).get("catalog_sha256")
+            swarm, authority = await _runtime(
+                client, journal, workspace, session, goal["assignment"], route, budget, config,
+                worktree_catalog_digest=catalog,
+            )
             arguments = None
             while True:
                 if local_idle is not None and (changed := await _while_busy(journal, workspace, session, at, local_idle)):

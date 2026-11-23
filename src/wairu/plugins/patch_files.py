@@ -112,7 +112,10 @@ class _Target:
         self.require_before(edit)
         args = {"src_dir_fd": self.parent, "dst_dir_fd": self.parent} if self.parent is not None else {}
         if edit.before is None:
+            stat_args = {"dir_fd": self.parent} if self.parent is not None else {}
+            identity = os.stat(self.name(staged), follow_symlinks=False, **stat_args)
             os.link(self.name(staged), self.name(self.path.name), **args)
+            self.remove_stage(staged, identity)
         else:
             os.replace(self.name(staged), self.name(self.path.name), **args)
 
@@ -141,10 +144,10 @@ def _path(resolve, raw: str) -> Path:
     return target
 
 
-def _read_operand(raw, expected, resolve, seen):
+def _read_operand(raw, expected, resolve, seen, root):
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("A patch file requires a path")
-    path = _path(resolve, raw)
+    path = _path(resolve, str(root / Path(raw).expanduser()) if root is not None else raw)
     if path in seen:
         raise ValueError(f"Duplicate patch target: {path}")
     seen.add(path)
@@ -164,7 +167,7 @@ def _edit_bytes(before, edits, path):
     return content.encode("utf-8")
 
 
-def prepare_files(files: list[dict], resolve, *, legacy: bool = False) -> tuple[PreparedFile, ...]:
+def prepare_files(files: list[dict], resolve, *, legacy: bool = False, root: Path | None = None) -> tuple[PreparedFile, ...]:
     """Resolve every revision and edit before publishing a preview."""
     if not isinstance(files, list) or not 1 <= len(files) <= MAX_FILES:
         raise ValueError(f"Provide between 1 and {MAX_FILES} files")
@@ -183,10 +186,10 @@ def prepare_files(files: list[dict], resolve, *, legacy: bool = False) -> tuple[
             allowed += ({"delete"}, {"move_to"}, {"move_to", "edits"})
         if fields not in allowed:
             raise ValueError("Patch entry requires a creation, replacements, a deletion, or a move with optional replacements")
-        path, before, mode = _read_operand(spec.get("path"), revision, resolve, seen)
+        path, before, mode = _read_operand(spec.get("path"), revision, resolve, seen, root)
         move_to = None
         if "move_to" in spec:
-            move_to, _, _ = _read_operand(spec["move_to"], "absent", resolve, seen)
+            move_to, _, _ = _read_operand(spec["move_to"], "absent", resolve, seen, root)
             if "edits" in spec:
                 moved = _edit_bytes(before, spec["edits"], path)
             else:
@@ -224,13 +227,13 @@ def _stage_name(token: str, index: int) -> str:
     return f".wairu-patch-{token}-{index}"
 
 
-def inspect_patch_files(manifest: list[dict], token: str, resolve) -> list[dict]:
-    """Classify observed images in original order. No edit is replayed."""
+def inspect_patch_files(manifest: list[dict], token: str | None, resolve) -> list[dict]:
+    """Classify observed images. A token also allows cleanup of matching stages."""
     with _PATCH_WRITER:
         return _inspect_locked(manifest, token, resolve)
 
 
-def _inspect_locked(manifest: list[dict], token: str, resolve) -> list[dict]:
+def _inspect_locked(manifest: list[dict], token: str | None, resolve) -> list[dict]:
     rows = []
     for index, receipt in enumerate(manifest):
         state = "diverged"
@@ -246,10 +249,11 @@ def _inspect_locked(manifest: list[dict], token: str, resolve) -> list[dict]:
                     data is None or (expected_mode := receipt.get("post_mode", receipt["mode"])) is None or mode == expected_mode
                 ):
                     state = "after"
-                staged = _stage_name(token, index)
-                candidate, _ = target.read(staged)
-                if candidate is not None and byte_revision(candidate) == receipt["after"]:
-                    target.remove_stage(staged)
+                if token is not None:
+                    staged = _stage_name(token, index)
+                    candidate, _ = target.read(staged)
+                    if candidate is not None and byte_revision(candidate) == receipt["after"]:
+                        target.remove_stage(staged)
         except (OSError, ValueError, RuntimeError):
             pass
         rows.append({**receipt, "state": state})
@@ -257,7 +261,7 @@ def _inspect_locked(manifest: list[dict], token: str, resolve) -> list[dict]:
 
 
 def apply_prepared_files(
-    plan: tuple[PreparedFile, ...], token: str, resolve, stop: Event, *, on_staged=None, resume=False,
+    plan: tuple[PreparedFile, ...], token: str, resolve, stop: Event, *, on_staged=None, before_install=None, resume=False,
 ) -> dict:
     """Stage all images, then install individually with last-moment checks."""
     manifest = [edit.receipt() for edit in plan]
@@ -301,6 +305,8 @@ def apply_prepared_files(
                             destination, post = installed_targets[edit.move_to]
                             if destination.read() != (post.after, post.post_mode):
                                 raise ValueError(f"Move destination changed before removing {edit.path}: {edit.move_to}")
+                        if before_install is not None:
+                            before_install()
                         target.install(_stage_name(token, index), edit)
                     installed_targets[edit.path] = target, edit
         except (OSError, ValueError, RuntimeError) as exc:

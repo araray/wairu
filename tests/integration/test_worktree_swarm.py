@@ -39,6 +39,27 @@ async def add(self, kind, key, **body):
 
 RecordedWorkerTurn.add = add
 
+if os.getenv("CUT_WORKTREE_MOVE_LINK"):
+    from wairu.plugins import patch_files
+
+    link = patch_files.os.link
+    def cut_link(source, destination, *args, **kwargs):
+        result = link(source, destination, *args, **kwargs)
+        if os.path.basename(destination) == "moved.txt":
+            os.killpg(os.getpid(), signal.SIGKILL)
+        return result
+    patch_files.os.link = cut_link
+
+if os.getenv("LEGACY_WORKTREE_CATALOG"):
+    from wairu.plugins.builtin.subagents import SubagentsPlugin
+
+    worktree_scope = SubagentsPlugin.worktree_scope
+    def edit_only(self, **options):
+        entries, catalog = worktree_scope(self, **options)
+        return ([entry for entry in entries if entry[0].name != "patch_files"],
+                [row for row in catalog if row["schema"]["name"] != "patch_files"])
+    SubagentsPlugin.worktree_scope = edit_only
+
 record = JournalWriter.record
 async def before_memo(self, command, kind, body, **options):
     if os.getenv("CUT_COUNCIL_MEMO") and kind == "council.closed":
@@ -58,6 +79,137 @@ async def before_continuation_dispatch(self, command, kind, body, **options):
 SwarmReceipts.record = before_continuation_dispatch
 main()
 """
+
+
+@pytest.mark.parametrize("guarded", [False, True], ids=["buffered", "guarded"])
+def test_managed_worker_recovers_a_move_after_the_destination_link(tmp_path, monkeypatch, guarded):
+    pytest.importorskip("avui")
+    pytest.importorskip("openai")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    from wairu.sessions.journal import SessionJournal
+
+    origin, checkout = tmp_path / "origin", tmp_path / "assignment"
+    origin.mkdir()
+    (origin / "source.txt").write_bytes(b"old\r\n")
+    (origin / "source.txt").chmod(0o751)
+    (origin / "protected.txt").write_text("outside the grant\n")
+    fixture.git(origin, "init", "-q", "-b", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    original = fixture.snapshot(origin), fixture.git_state(origin)
+    host = tmp_path / "host"
+    host.write_text(f"#!{sys.executable}\n" + HOST)
+    host.chmod(0o700)
+    prompt, finish = "Move the assigned text file.", "MANAGED_PATCH_COMPLETE"
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests = []
+            self.failures = []
+            self.assignment = None
+
+        def answer(self, body):
+            messages = body["messages"]
+            users = [m["content"] for m in messages if m["role"] == "user"]
+            names = {tool["function"]["name"] for tool in body.get("tools") or []}
+            if any(fixture.TITLE in user for user in users):
+                return "Worktree patch"
+            if prompt in users:
+                if pair := fixture.native_feedback(messages, "writers"):
+                    assert json.loads(pair[-1][1])["ok"]
+                    return finish
+                return "writers", "agent_swarm", {"description": "Move the managed file", "items": ["writer", "reader"],
+                                                "prompt_template": "Work as {{item}}.",
+                                                "member_worktrees": [self.assignment, None]}
+            if not any("Work as writer." in user for user in users):
+                assert "patch_files" not in names
+                return "Read-only observer. GOAL_COMPLETE"
+            assert "patch_files" in names
+            observed = fixture.native_feedback(messages, "source-read")
+            if not observed:
+                return "source-read", "read_file_lines", {"path": "source.txt"}
+            revision = json.loads(observed[-1][1])["revision"]
+            source = {"path": "source.txt", "expected_revision": revision}
+            if not (denial := fixture.native_feedback(messages, "out-of-scope")):
+                files = [{**source, "move_to": "moved.txt"}, {"path": str(origin / "extraneous.txt"),
+                                                               "expected_revision": "absent", "content": "outside"}]
+                return "out-of-scope", "patch_files", {"files": files}
+            assert "outside the admitted worktree scope" in denial[-1][1]
+            if not (pair := fixture.native_feedback(messages, "move")):
+                assert not (checkout / "moved.txt").exists()
+                return "move", "patch_files", {"files": [{**source, "move_to": "moved.txt",
+                                                           "edits": [{"old": "old", "new": "new"}]}]}
+            outcome = json.loads(pair[-1][1])
+            assert outcome["recovery"] == "observed" and [row["state"] for row in outcome["files"]] == ["after", "before"]
+            assert not list(checkout.glob(".wairu-patch-*"))
+            if not (removal := fixture.native_feedback(messages, "finish-move")):
+                return "finish-move", "patch_files", {"files": [{**source, "delete": True}]}
+            assert json.loads(removal[-1][1])["status"] == "applied"
+            return "Completed the move after inspecting its recovered state. GOAL_COMPLETE"
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
+        config = ["--config", str(tmp_path / "wairu.toml")]
+        launch = [str(host), *config, "run", "--engine", "lite", "--tui-backend", "avui", "--provider", "deepseek",
+                  "--model", fixture.MODEL]
+
+        def cli(*args):
+            code, expired, output, error = fixture.invoke(host, [*config, *args], env, origin, 45)
+            assert not expired and code == 0, (output + error).decode(errors="replace")
+            return json.loads(output)
+
+        assignment = cli("worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt", "--owns", "moved.txt")
+        (checkout / "source.txt").chmod(0o751)
+        script.assignment = assignment["assignment"]
+        grant = f"/swarm on --worktree {script.assignment}"
+        if guarded:
+            budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "200")["budget_id"]
+            grant += f" --budget {budget} --guarded-stream --route deepseek/{fixture.MODEL}"
+        with Peer([*launch, "--record-turns", "--session", "owner"], {**env, "CUT_WORKTREE_MOVE_LINK": "1"},
+                  origin, 60, tmp_path / "cut.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(grant.encode() + b"\r")
+            peer.terminal(b"Local swarm on.")
+            peer.send(prompt.encode() + b"\r")
+            peer.terminal(b"/deny 1")
+            peer.send(b"/allow 1\r")
+            assert peer.process.wait(timeout=50) == -signal.SIGKILL
+
+        moved = checkout / "moved.txt"
+        assert moved.read_bytes() == b"new\r\n" and moved.stat().st_nlink == 2
+        assert (checkout / "source.txt").read_bytes() == b"old\r\n"
+        [turn] = cli("turn", "list")
+        [batch] = cli("swarm", "list")
+        with Peer([*launch, "--resume-turn", turn["id"]], env, origin, 60, tmp_path / "resume.log") as peer:
+            peer.terminal(b"swarm_pending")
+            peer.send(f"/swarm recover {batch['id']} --generation 1 --retry-unknown\r".encode())
+            peer.terminal(finish.encode())
+
+        assert not script.failures and not (checkout / "source.txt").exists()
+        assert moved.read_bytes() == b"new\r\n" and moved.stat().st_mode & 0o777 == 0o751 and moved.stat().st_nlink == 1
+        assert (checkout / "protected.txt").read_text() == "outside the grant\n"
+        assert (fixture.snapshot(origin), fixture.git_state(origin)) == original
+        if guarded:
+            ledger = cli("budget", "show", budget)
+            assert ledger["held"] == 0 and ledger["settled"] > 0
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        [worker_turn] = [
+            row for row in journal.streams(str(origin), "swarm-turn")
+            if any(event["body"].get("worker", {}).get("member") == 1
+                   for event in journal.events(str(origin), "swarm-turn", row["id"], limit=1))
+        ]
+        events = journal.events(str(origin), "swarm-turn", worker_turn["id"])
+        patches = [event["body"]["proof"]["patch_files"] for event in events if event["kind"] == "effect.started"
+                   and (event["body"].get("proof") or {}).get("patch_files")]
+        assert [[Path(row["path"]).name for row in effect["files"]] for effect in patches] == [
+            ["moved.txt", "source.txt"], ["source.txt"],
+        ]
 
 
 @pytest.mark.parametrize("guarded", [False, True], ids=["buffered-dirty", "guarded-committed"])
@@ -132,7 +284,7 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
                 return "Observed the surrounding files. GOAL_COMPLETE"
             expected = {"read_file_lines", "patch_file", "edit_file"}
             if guarded:
-                expected |= {"team_task_list", "team_task_update"}
+                expected |= {"patch_files", "team_task_list", "team_task_update"}
             assert names == expected
             if any(instructions in user for user in users):
                 self.writer_requests.append("continuation")
@@ -198,7 +350,8 @@ def test_continue_writable_assignment_across_batches_and_owner_restart(tmp_path,
             peer.terminal(grant_command)
             peer.send(grant_command + b"\r")
 
-        with Peer([str(host), *launch, "--record-turns", "--session", "owner"], env, origin,
+        bootstrap_env = env if guarded else {**env, "LEGACY_WORKTREE_CATALOG": "1"}
+        with Peer([str(host), *launch, "--record-turns", "--session", "owner"], bootstrap_env, origin,
                   timeout, tmp_path / "start.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(grant.encode() + b"\r")
@@ -429,7 +582,7 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             item, = [item for item in items if f"Fix managed item {item}." in users]
             steps = self.steps[item]
             steps.append(len(steps))
-            assert names == {"read_file_lines", "patch_file", "edit_file"}
+            assert names == {"read_file_lines", "patch_file", "edit_file", "patch_files"}
             if len(steps) == 1:
                 return f"read-{item}", "read_file_lines", {"path": item}
             if len(steps) == 2:

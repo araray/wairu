@@ -487,14 +487,17 @@ class SubagentsPlugin(WairuPlugin):
         }
         return scoped, policy
 
-    def worktree_scope(self) -> tuple[list, list[dict]]:
+    def worktree_scope(self, *, admitted=None, admitted_digest=None) -> tuple[list, list[dict]]:
         from wairu.plugins.builtin.files import FilesPlugin
+        from wairu.sessions.batch_patch import PATCH_FILES, BatchPatch
+        from wairu.sessions.journal import contract_digest
         from wairu.sessions.swarm_roles import freeze_readers, reader_catalog
 
         parent = self._parent_dispatcher
         allowed = parent.tool_allowlist
+        parent_entries = parent.list_tool_entries()
         entries = freeze_readers([
-            (td, None) for td, source in parent.list_tool_entries()
+            (td, None) for td, source in parent_entries
             if source is None and td.name in WORKTREE_READS | WORKTREE_EDITS
             and td.execution_target != "remote"
             and type(getattr(td.handler, "__self__", None)) is FilesPlugin
@@ -514,17 +517,34 @@ class SubagentsPlugin(WairuPlugin):
                 "roots": sorted(str(Path(root).expanduser().resolve()) for root in owner.allowed_dirs),
                 "max_read_size": owner.max_read_size,
             })
+        if admitted == catalog or (admitted_digest and contract_digest(catalog) == admitted_digest):
+            return entries, catalog
+        if ("edit_file" in names and (allowed is None or PATCH_FILES in allowed)
+                and (not self._allow_tools or PATCH_FILES in self._allow_tools)
+                and not any(td.name == PATCH_FILES for td, _ in parent_entries)
+                and parent._retains_tool_requests()):
+            editor, = [td for td, _ in entries if td.name == "edit_file"]
+            patch = (BatchPatch(editor.handler.__self__, Path.cwd()).definition(), None)
+            policy, = [row for row in catalog if row["schema"]["name"] == "edit_file"]
+            entries.append(patch)
+            catalog.append({**policy, "schema": reader_catalog([patch])[0]})
         return entries, catalog
 
     @staticmethod
     def _mount_worktree(checkout, entries, catalog):
+        from wairu.sessions.batch_patch import BatchPatch, bound_patch
+
         mounted = []
         for (td, _), policy in zip(entries, catalog, strict=True):
-            owner = copy(td.handler.__self__)
+            patch = bound_patch(td)
+            owner = copy(patch.files if patch is not None else td.handler.__self__)
             owner.worker_checkout = checkout
             owner.allowed_dirs = policy["roots"]
             owner.max_read_size = policy["max_read_size"]
-            mounted.append((replace(td, handler=getattr(owner, td.name)), None))
+            mounted_tool = BatchPatch(owner, checkout.root).definition() if patch is not None else replace(
+                td, handler=getattr(owner, td.name),
+            )
+            mounted.append((mounted_tool, None))
         return mounted
 
     @staticmethod

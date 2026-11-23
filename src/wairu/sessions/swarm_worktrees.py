@@ -228,7 +228,14 @@ class WorkerCheckout:
         if not effects and self.worktrees.worker_checkpoint(self.binding) != checkpoint:
             raise ValueError("The continued worker's checkout changed after admission")
 
-    def resolve(self, path: str, allowed_dirs: list[str], *, write: bool = False) -> Path:
+    def owns(self, path: Path) -> bool:
+        if not path.is_relative_to(self.root):
+            return False
+        relative = path.relative_to(self.root)
+        return (bool(relative.parts) and not any(part.lower() in {".git", ".."} for part in relative.parts)
+                and any(relative.is_relative_to(scope) for scope in self.owned))
+
+    def resolve(self, path: str, allowed_dirs: list[str], *, write: bool = False, inspect_entry: bool = False) -> Path:
         try:
             self.worktrees.check_worker_checkout(self.binding)
             requested = self.root / path
@@ -238,14 +245,14 @@ class WorkerCheckout:
             if any(part.lower() == ".git" for part in (*lexical.parts, *relative.parts)):
                 raise ValueError
             if write:
-                if lexical != relative or not any(relative.is_relative_to(scope) for scope in self.owned):
+                if lexical != relative or not self.owns(resolved):
                     raise ValueError
                 try:
                     info = resolved.lstat()
                 except FileNotFoundError:
                     pass
                 else:
-                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    if not stat.S_ISREG(info.st_mode) or (not inspect_entry and info.st_nlink != 1):
                         raise ValueError
         except (OSError, ValueError, RuntimeError) as exc:
             raise PermissionError("Path is outside the admitted worktree scope or the checkout changed") from exc

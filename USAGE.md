@@ -3745,12 +3745,17 @@ member read-only. Review and approve the proposal before it launches. The
 checkout and allowed paths bind to the original worker for recovery.
 
 The worker can read lines in its own checkout and apply revision-checked
-edits within the owned paths. Configured Files roots and tool allowlists
-still apply. Writers leave the changes in their own worktrees for review.
+edits within the owned paths. With `edit_file` and `patch_files` permitted,
+it can also group edits, creations, deletions and moves in one patch. Both
+ends of a move must belong to that worker. Configured Files roots and tool
+allowlists still apply. Writers leave changes in their worktrees for review.
 Inspect the retained changes, run tests and commit them before recording a
 verdict. Each assignment belongs to one logical worker across retry
 generations and follow-up batches. Resume the original batch to recover an
-interrupted edit and its existing tool receipts.
+interrupted patch. Recovery reports each observed file state. The worker can
+make a new revision-bound proposal for remaining edits. A batch started with
+the earlier single-file catalog keeps that catalog during recovery and
+continuation.
 
 `wairu swarm status BATCH` and `wairu swarm attach BATCH` show the worktree and
 latest recorded review. The operator can then use the existing `worktree`

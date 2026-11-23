@@ -153,11 +153,21 @@ def verify_buffered_feedback(worker, calls, results):
 
 def verify_worktree_feedback(checkout, calls, results):
     """Validate the last recorded file image per path before resending a round."""
+    from wairu.plugins.patch_files import PATCH_FILES, inspect_patch_files
     from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_READS
+
+    def inspect_path(path, *, write):
+        return checkout.resolve(path, [], write=write, inspect_entry=True)
 
     latest = {}
     for call, result in zip(calls, results, strict=True):
         name, page = call["name"], result.get("result")
+        if name == PATCH_FILES and result["success"]:
+            rows = page["files"]
+            manifest = [{key: value for key, value in row.items() if key != "state"} for row in rows]
+            if inspect_patch_files(manifest, None, inspect_path) != rows:
+                raise UnsettledTurn("worker_source_changed", "Recorded patch file states changed before feedback")
+            continue
         if name not in WORKTREE_READS | WORKTREE_EDITS or not result["success"]:
             continue
         try:

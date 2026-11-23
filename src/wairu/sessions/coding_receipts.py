@@ -277,6 +277,9 @@ class CodingReceipts(JournalWriter):
 
     stream_category = "coding"
 
+    def allows_patch_targets(self, files: list[dict]) -> bool:
+        return self.stream_category == "coding"
+
     def __init__(
         self, journal: SessionJournal, workspace: str, stream: str | None = None, *, parent: str = "",
         on_receipt: Callable[[str, str, dict[str, Any], int], None] | None = None,
@@ -867,8 +870,9 @@ class CodingReceipts(JournalWriter):
                 approval = self.approvals.get(key) or {}
                 calls = self.steps.get(body.get("step"), {}).get("calls", ())
                 if (
-                    not self.step_scoped or self.stream_category != "coding" or key in self.effects
+                    not self.step_scoped or key in self.effects
                     or set(proof) != {"patch_files"} or not valid_patch_proof(patch)
+                    or not self.allows_patch_targets(patch["files"])
                     or approval.get("approved") is not True or approval.get("files") != patch["files"]
                     or len(calls) != 1 or calls[0]["id"] != body["call_id"] or calls[0]["name"] != PATCH_FILES
                     or (self.interactive and request.get("files") != patch["files"])
