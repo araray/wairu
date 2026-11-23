@@ -35,6 +35,14 @@ _USAGE = (
 _HISTORY_PAGE = 20
 
 
+class GoalConversationBusy(JournalConflict):
+    """The goal must wait for a recorded conversation turn to settle."""
+
+
+class GoalRevisionChanged(JournalConflict):
+    """A newer operator decision superseded the armed goal revision."""
+
+
 def _stream(workspace, session):
     return uuid5(NAMESPACE_URL, f"wairu:verified-goal:{workspace}\0{session}").hex
 
@@ -91,7 +99,7 @@ def _append(journal, db, workspace, session, goal, kind, body, *, decision=None)
 
 def _require_idle(db, workspace, session):
     if pending := pending_interactive_in(db, workspace, session):
-        raise JournalConflict(f"Resume recorded turn {pending} before changing the goal's verification")
+        raise GoalConversationBusy(f"Resume recorded turn {pending} before advancing the goal")
 
 
 def _require_plan(db, workspace, session, revision, digest, *, at=None):

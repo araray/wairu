@@ -5,6 +5,7 @@ from uuid import UUID, uuid5
 from wairu.sessions.journal import JournalConflict, contract_digest
 from wairu.sessions.verified_goals import (
     _CATEGORY,
+    GoalRevisionChanged,
     _append,
     _body,
     _goal_in,
@@ -58,7 +59,7 @@ def prepare_round(journal, workspace, session, at, authority, *, limit=None):
     with journal.transaction(write=True) as db:
         goal = _goal_in(db, workspace, session)
         if goal["at"] != at or goal["state"] != "active":
-            raise JournalConflict("The goal is not active at that revision. Use /goal status.")
+            raise GoalRevisionChanged("The goal is not active at that revision. Use /goal status.")
         plan = _live_plan(db, workspace, session, goal)
         execution = goal.get("execution")
         if execution:
@@ -110,7 +111,7 @@ def require_goal_effect(db, receipt, effect, *, opened=None, current=False):
         goal = _goal_in(db, workspace, session)
         if (goal["at"] != receipt.goal_at or goal["state"] != "active" or goal["id"] != effect["goal"]
             or goal["execution"]["round"] != original["execution"]["round"]):
-            raise JournalConflict("The goal changed before the worker could be admitted")
+            raise GoalRevisionChanged("The goal changed before the worker could be admitted")
         _live_plan(db, workspace, session, goal)
     if opened is None:
         return

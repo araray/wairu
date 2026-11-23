@@ -3,7 +3,7 @@
 import asyncio
 import json
 import sqlite3
-from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 
 import typer
@@ -12,18 +12,10 @@ import typer
 def goal_run_command(context, journal, session, revision, rounds, route, budget):
     from llmcore.exceptions import LLMCoreError
 
-    from wairu.cli.commands.print_cmd import _create_llmcore
-    from wairu.sessions.goal_runner import run_verified_goal
+    from wairu.sessions.goal_runner import goal_model_client, run_verified_goal
     from wairu.sessions.verified_goals import _revision
 
-    @asynccontextmanager
-    async def connect(instance, model):
-        client = await _create_llmcore(context.get("config_path"), instance, model)
-        try:
-            yield client
-        finally:
-            await client.close()
-
+    connect = partial(goal_model_client, context.get("config_path"))
     config = context.get("early_config", {})
     try:
         response = asyncio.run(run_verified_goal(

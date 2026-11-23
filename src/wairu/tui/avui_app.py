@@ -57,6 +57,7 @@ class _WorkspaceSurface(Stack):
 class WairuAvui:
     def __init__(self, session: Any, backend: Any = None) -> None:
         self.session = session
+        self._closing = False
         self.app = Application(id="wairu", title="Wairu", backend=backend)
         self.model = AgentTranscriptModel()
         self.transcript = AgentTranscript(
@@ -674,6 +675,15 @@ class WairuAvui:
             elif wake and self._retry_owner("accept_worker_wakes") is wake_owner:
                 self.turn = asyncio.create_task(self._accept_worker_wake(wake_owner, wake))
 
+    def goal_idle(self):
+        return (
+            not self._closing
+            and (self.turn is None or self.turn.done())
+            and not self._inspection_open()
+            and (self.inspection is None or self.inspection.done())
+            and not self.composer.value.strip()
+        )
+
     def _can_accept_prompt(self):
         return (
             (getattr(self.session, "accepts_attached_prompts", False) is True
@@ -795,6 +805,7 @@ class WairuAvui:
                 self.turn = asyncio.create_task(self.session.resume_recorded_turn())
             await self.app.run_until_stopped()
         finally:
+            self._closing = True
             follow_retries.cancel()
             follow_prompts.cancel()
             follow_questions.cancel()

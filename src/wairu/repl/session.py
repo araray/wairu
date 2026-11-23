@@ -250,6 +250,8 @@ class REPLSession:
         self._plugin_registry: Optional[Any] = None
         self._tool_dispatcher: Optional[ToolDispatcher] = None
         self._swarm = None
+        self._goal_driver = None
+        self._processing_input = False
         # F1: MCP tool sources built from [wairu.mcp.servers.*]; connected
         # lazily on first dispatcher turn and closed in cleanup().
         self._mcp_sources: list[Any] = []
@@ -497,13 +499,14 @@ class REPLSession:
         if not user_input:
             return
 
-        # Check for REPL commands
-        if user_input.startswith("/"):
-            await self._handle_command(user_input)
-            return
-
-        # Regular conversation - send to agent
-        await self._chat(user_input)
+        self._processing_input = True
+        try:
+            if user_input.startswith("/"):
+                await self._handle_command(user_input)
+            else:
+                await self._chat(user_input)
+        finally:
+            self._processing_input = False
 
     def stage_image_attachment(self, path: str) -> dict[str, Any]:
         """Stage a local image for the next turn (F12, used by ``/image``).
@@ -667,6 +670,33 @@ class REPLSession:
             raise ValueError("Planning requires --engine lite --record-turns")
         view = await plan_command(default_journal(), str(Path.cwd().resolve()), self.session_id, arguments)
         return format_plan(view)
+
+    def goal_driver_view(self):
+        return self._goal_driver.view if self._goal_driver else {"state": "idle"}
+
+    async def arm_goal(self, arguments):
+        from wairu.sessions.foreground_goals import ForegroundGoalDriver
+
+        if not self._record_coding_turns or self.active_engine != "lite":
+            raise ValueError("Goal rounds require --engine lite --record-turns")
+        if self._goal_driver is None:
+            self._goal_driver = ForegroundGoalDriver(
+                default_journal(), str(Path.cwd().resolve()), self.session_id, self.config_path,
+                local_idle=self._goal_idle, notify=self._goal_notice,
+            )
+        return await self._goal_driver.arm(arguments)
+
+    def _goal_idle(self):
+        ready = getattr(self._ui, "goal_idle", None)
+        return not self._processing_input and (ready is None or ready())
+
+    async def _goal_notice(self, view):
+        from rich.markup import escape
+
+        from wairu.sessions.foreground_goals import format_goal_driver
+
+        if self._ui is not None:
+            self._ui.system(escape(format_goal_driver(view)))
 
     @property
     def accepts_attached_prompts(self):
@@ -2423,6 +2453,9 @@ class REPLSession:
         """
         logger.info(f"Cleaning up session: {self.session_id}")
 
+        if self._goal_driver is not None:
+            await self._goal_driver.close()
+            self._goal_driver = None
         if self._swarm is not None:
             await self._swarm.stop_peer_wakes()
 

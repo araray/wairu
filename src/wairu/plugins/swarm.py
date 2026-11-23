@@ -72,6 +72,7 @@ from wairu.sessions.swarm_streams import (
 )
 from wairu.sessions.swarm_wake import block_wake, list_wakes, read_wake, request_wake, wake_compaction
 from wairu.sessions.swarm_worktrees import ASSIGNMENT_ID, WorkerCheckout, member_worktrees, worker_settlement
+from wairu.sessions.verified_goals import GoalConversationBusy, GoalRevisionChanged
 from wairu.sessions.worktrees import Worktrees
 
 if TYPE_CHECKING:
@@ -1057,6 +1058,8 @@ class LocalSwarm:
                     worktree_scope=worktree_scope,
                     worktree_system=worktree_manifest.get("worktree_system"),
                 )
+        except (GoalConversationBusy, GoalRevisionChanged):
+            raise
         except (OSError, ValueError, sqlite3.Error) as exc:
             return {"ok": False, "error": str(exc)}
         finally:
@@ -1394,6 +1397,8 @@ class LocalSwarm:
                 )
         except CoordinatorBusy as exc:
             return {"ok": False, "error": str(exc), **({"retry_pending": True} if retry_request else {})}
+        except (GoalConversationBusy, GoalRevisionChanged):
+            raise
         except (ValueError, OSError, sqlite3.IntegrityError) as exc:
             return {"ok": False, "error": str(exc)}
         finally:
@@ -1820,7 +1825,7 @@ class LocalSwarm:
                 "ok": False,
                 "error": "Swarm reached its generation deadline.",
             }
-            if recorded_parent and receipt.generation == 1:
+            if recorded_parent and receipt.generation == 1 and receipt.goal_at is None:
                 parent_result = {**result, "generation": receipt.generation}
             return result
         except asyncio.CancelledError:

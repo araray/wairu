@@ -211,7 +211,23 @@ wairu goal run "$goal_revision" --session "$session"
 The CLI reports `limit_reached`, `disarmed`, `failed`, or `pending`. For a
 pending round, inspect the recorded batch and reason before resuming. Native
 worker recovery reconciles recorded effects and preserves an uncertain
-provider attempt. AVUI and ACP report the round and batch via `/goal status`.
+provider attempt.
+
+In a recorded Lite AVUI or ACP session, arm the same driver from the composer.
+The command returns immediately so goal controls and ordinary prompts stay
+available. Each later round waits for the foreground conversation to settle.
+AVUI also waits while you have a draft or an inspection open.
+
+```text
+/goal run AT --rounds 2 --route INSTANCE/MODEL --budget BUDGET
+/goal status
+/goal pause AT
+```
+
+Use the revision shown by `/goal status` for each decision. After
+`/goal resume AT`, get the current revision and explicitly send `/goal run AT`.
+Closing the client disarms its local driver. Reopening the client restores the
+recorded round and history, ready for an explicit rearm.
 
 ##### Waive a goal criterion
 

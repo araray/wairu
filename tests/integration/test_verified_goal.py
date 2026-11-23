@@ -21,6 +21,8 @@ from tests.integration.test_acp_recorded import (
 from tests.integration.test_managed_worktrees import approval_args, git, write_commit
 from tests.integration.test_reviewed_plan import DRAFT
 from tests.integration.test_reviewed_plan import plan_host as plan_host
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.verified_goals import read_verified_goal
 
 _VERIFIER = """\
 import sys
@@ -101,6 +103,144 @@ async def _track_goal(plan_host, assignment, *, check_model_claim=False):
             status = await _prompt(connection, session_id, "/goal status")
             assert status.field_meta["wairu.dev/goal"] == goal
     return session_id, goal
+
+
+def _goal_snapshot(plan_host, session):
+    workspace, _, _, _, _, env = plan_host
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+    return read_verified_goal(journal, str(workspace), session)
+
+
+async def test_acp_goal_driver_waits_for_a_conversation_owned_by_another_connection(plan_host, candidate):
+    workspace, connect, model, transport, _, _ = plan_host
+    cli, assignment, _, _, _ = candidate
+    session, goal = await _track_goal(plan_host, assignment)
+    budget = await asyncio.to_thread(cli, "budget", "create", "--usd", "1", "--max-output-tokens", "200")
+    worker_started, finish_worker = Event(), Event()
+    prompt_started, finish_prompt = Event(), Event()
+    second_round = Event()
+    prompt = "Hold the operator's foreground conversation."
+
+    def answer(body):
+        def hold(started, finished, result):
+            def reply():
+                started.set()
+                assert finished.wait(30)
+                return result
+
+            return reply
+
+        users = [m["content"] for m in body["messages"] if m["role"] == "user"]
+        if transport.TITLE in json.dumps(body["messages"]) and not body.get("tools"):
+            return "Foreground goal fixture"
+        worker_inputs = [text for text in users if "Accepted plan:\n" in text]
+        if worker_inputs:
+            if "Round 1 of 2" in worker_inputs[-1]:
+                return hold(worker_started, finish_worker, "Candidate reviewed. GOAL_COMPLETE")
+            else:
+                assert "Round 2 of 2" in worker_inputs[-1]
+                second_round.set()
+            return "Candidate reviewed. GOAL_COMPLETE"
+        assert any(prompt in text for text in users)
+        return hold(prompt_started, finish_prompt, "Operator conversation settled.")
+
+    model.answer = answer
+    runner = EditorClient(workspace)
+    async with connect(runner) as (owner, _), connect(EditorClient(workspace)) as (other, _):
+        await _initialize(owner, notices=True)
+        await owner.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+        await _initialize(other)
+        await other.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+        armed = await asyncio.wait_for(_prompt(owner, session,
+            f"/goal run {goal['at']} --rounds 2 --route deepseek/{transport.MODEL} --budget {budget['budget_id']}"), 10)
+        assert armed.field_meta["wairu.dev/goalDriver"]["state"] == "armed"
+        assert armed.field_meta["wairu.dev/goal"]["at"] == goal["at"]
+        conversation = None
+        try:
+            assert await asyncio.to_thread(worker_started.wait, 15)
+            conversation = asyncio.create_task(_prompt(other, session, prompt))
+            assert await asyncio.to_thread(prompt_started.wait, 15)
+            finish_worker.set()
+            async with asyncio.timeout(12):
+                while True:
+                    current = await asyncio.to_thread(_goal_snapshot, plan_host, session)
+                    if current["execution"]["round"]["state"] == "settled":
+                        break
+                    await asyncio.sleep(0.05)
+            assert current["execution"]["round"]["ordinal"] == 1
+            assert not await asyncio.to_thread(second_round.wait, 0.8)
+            waiting = await _prompt(owner, session, "/goal status")
+            assert waiting.field_meta["wairu.dev/goal"]["at"] == current["at"]
+            assert waiting.field_meta["wairu.dev/goalDriver"]["state"] == "armed"
+        finally:
+            finish_worker.set()
+            finish_prompt.set()
+            if conversation is not None:
+                await asyncio.wait_for(conversation, 15)
+        await asyncio.wait_for(runner.background_notice.wait(), 18)
+        notices = [update for sid, update in runner.updates if sid == session and update.session_update == "notice"]
+        assert len(notices) == 1
+        assert notices[0].field_meta["wairu.dev/goalDriver"]["state"] == "limit_reached"
+        assert second_round.is_set()
+        state = (await _prompt(owner, session, "/goal status")).field_meta
+        assert state["wairu.dev/goal"]["execution"]["round"]["ordinal"] == 2
+        assert state["wairu.dev/goal"]["state"] == "active"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses an AVUI terminal")
+async def test_avui_goal_controls_remain_available_during_a_foreground_round(plan_host, candidate):
+    from replacement_interactive import Peer
+
+    pytest.importorskip("avui")
+    workspace, connect, model, transport, command, env = plan_host
+    cli, assignment, _, _, _ = candidate
+    session, goal = await _track_goal(plan_host, assignment)
+    budget = await asyncio.to_thread(cli, "budget", "create", "--usd", "1", "--max-output-tokens", "200")
+    entered, released = Event(), Event()
+    rounds = []
+
+    def answer(body):
+        inputs = [m["content"] for m in body["messages"] if m["role"] == "user" and "Accepted plan:\n" in m["content"]]
+        rounds.append(inputs[-1].splitlines()[2])
+        entered.set()
+        assert released.wait(30)
+        return "First round settled. GOAL_COMPLETE"
+
+    model.answer = answer
+
+    def terminal_goal():
+        with Peer([*command, "run", "--engine", "lite", "--record-turns", "--session", session,
+                   "--tui-backend", "avui", "--provider", "deepseek", "--model", transport.MODEL],
+                  {**env, "TERM": "xterm-256color"}, workspace, 25, workspace.parent / "goal-driver.log") as terminal:
+            terminal.terminal(b"Enter sends")
+            arm = f"/goal run {goal['at']} --rounds 2 --route deepseek/{transport.MODEL} --budget {budget['budget_id']}"
+            terminal.send((arm + "\r").encode())
+            try:
+                terminal.terminal(b"Goal runner armed")
+                assert entered.wait(15)
+                pending = _goal_snapshot(plan_host, session)
+                assert pending["execution"]["round"]["state"] == "pending"
+                terminal.send(f"/goal pause {pending['at']}\r".encode())
+                terminal.terminal(b"Goal paused")
+            finally:
+                released.set()
+            terminal.terminal(b"Goal runner disarmed")
+            terminal.send(b"/quit\r")
+            assert terminal.process.wait(timeout=12) == 0
+
+    await asyncio.to_thread(terminal_goal)
+    paused = await asyncio.to_thread(_goal_snapshot, plan_host, session)
+    assert paused["state"] == "paused" and paused["execution"]["round"]["state"] == "settled"
+    assert len(rounds) == 1
+    async with connect(EditorClient(workspace)) as (connection, _):
+        await _initialize(connection)
+        await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+        await _prompt(connection, session, f"/goal resume {paused['at']}")
+        view = (await _prompt(connection, session, "/goal status")).field_meta
+        assert view["wairu.dev/goalDriver"]["state"] == "idle"
+        assert view["wairu.dev/goal"]["state"] == "active"
+        assert view["wairu.dev/goal"]["execution"]["round"]["ordinal"] == 1
+    assert len(rounds) == 1
 
 
 @pytest.mark.skipif(os.name != "posix", reason="kills the goal coordinator across a native swarm settlement")

@@ -52,6 +52,7 @@ from wairu.host.service import HostService
 from wairu.plugins.text_edits import byte_revision, file_revision
 from wairu.repl.session import REPLSession
 from wairu.sessions.background_questions import background_answer_text, next_background_followup
+from wairu.sessions.foreground_goals import ForegroundGoalDriver, format_goal_driver
 from wairu.sessions.coding_archive import describe_archive, inspect_archive
 from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn, pending_interactive
 from wairu.sessions.conversation_index import conversation_parent
@@ -454,6 +455,9 @@ class WairuAcp:
         self.replayed_tools = {}
         self.inbox_monitor = None
         self.noticed_followups = {}
+        self.goal_drivers = {}
+        self.goal_notices = False
+        self.closing = False
 
     def on_connect(self, connection):
         self.connection = connection
@@ -468,6 +472,7 @@ class WairuAcp:
         self.elicit_form = elicitation is not None and elicitation.form is not None
         session = client_capabilities.session if client_capabilities else None
         if session is not None and session.notices is not None:
+            self.goal_notices = True
             self.inbox_monitor = asyncio.create_task(self._watch_inbox())
         return InitializeResponse(protocol_version=1,
                                   agent_capabilities=AgentCapabilities(load_session=True),
@@ -514,7 +519,7 @@ class WairuAcp:
             AvailableCommand(name="answer", description="Answer a recorded Wairu question"),
             AvailableCommand(name="cancel", description="Stop the recorded turn at its pending question"),
             AvailableCommand(name="plan", description="Enter read-only planning or review an exact plan revision"),
-            AvailableCommand(name="goal", description="Track an accepted plan and verify goal completion"),
+            AvailableCommand(name="goal", description="Track, run and verify an accepted worktree plan"),
         ]))
 
     async def new_session(self, cwd, additional_directories=None, mcp_servers=None, **kwargs):
@@ -713,9 +718,29 @@ class WairuAcp:
                         self.noticed_followups[key] = followup.turn_id
 
     async def close(self):
+        self.closing = True
+        await asyncio.gather(*(driver.close() for driver in self.goal_drivers.values()))
         if self.inbox_monitor:
             self.inbox_monitor.cancel()
             await asyncio.gather(self.inbox_monitor, return_exceptions=True)
+
+    def _goal_driver(self, session_id):
+        if session_id not in self.goal_drivers:
+            async def notify(view):
+                if self.goal_notices and not self.closing:
+                    status = {key: value for key, value in view.items() if key != "reason"}
+                    await self.connection.session_update(session_id, SessionUpdateNotice(
+                        severity="info", title=format_goal_driver(status),
+                        description="Use /goal status for the recorded round.",
+                        field_meta={"wairu.dev/goalDriver": status},
+                    ))
+
+            self.goal_drivers[session_id] = ForegroundGoalDriver(
+                self.journal, self.workspace, session_id, self.config,
+                local_idle=lambda: not self.closing and session_id in self.sessions and session_id not in self.active,
+                notify=notify,
+            )
+        return self.goal_drivers[session_id]
 
     def _check_conversation_turn(self, session_id, turn):
         with self.journal.transaction() as db:
@@ -876,7 +901,7 @@ class WairuAcp:
             raise _invalid(str(exc)) from exc
 
     async def prompt(self, session_id, prompt, **kwargs):
-        if session_id not in self.sessions or session_id in self.active:
+        if self.closing or session_id not in self.sessions or session_id in self.active:
             raise _invalid("Load or create an idle Wairu session before prompting")
         if not prompt or any(item.type != "text" for item in prompt):
             raise _invalid("This ACP profile accepts text prompts")
@@ -901,18 +926,28 @@ class WairuAcp:
                 await bridge.send_text(format_plan(view))
                 return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/plan": plan_address(view)})
             if command == "/goal":
+                action = parts[1] if len(parts) > 1 else "status"
+                driver = None
                 try:
-                    goal = await asyncio.to_thread(
-                        verified_goal_command, self.journal, self.workspace, session_id, " ".join(parts[1:]),
-                    )
+                    if action == "run":
+                        goal, driver = await self._goal_driver(session_id).arm(parts[2] if len(parts) > 2 else "")
+                    else:
+                        goal = await asyncio.to_thread(
+                            verified_goal_command, self.journal, self.workspace, session_id, " ".join(parts[1:]),
+                        )
+                        if action == "status":
+                            current = self.goal_drivers.get(session_id)
+                            driver = current.view if current else {"state": "idle"}
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     raise _invalid(str(exc)) from exc
-                await bridge.send_text(format_verified_goal(goal))
+                report = format_verified_goal(goal)
+                await bridge.send_text(f"{format_goal_driver(driver)}\n\n{report}" if driver else report)
                 if "events" in goal:
                     return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/goalHistory": goal})
-                return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/goal": {
-                    key: value for key, value in goal.items() if key != "objective"
-                }})
+                return PromptResponse(stop_reason="end_turn", field_meta={
+                    "wairu.dev/goal": {key: value for key, value in goal.items() if key != "objective"},
+                    **({"wairu.dev/goalDriver": driver} if driver is not None else {}),
+                })
             if name == "questions" and (command.startswith("/") or len(parts) == 1 or parts[1] == "page"
                                         or (len(parts) == 2 and _SESSION_ID.fullmatch(parts[1]))
                                         or (len(parts) == 3 and _TURN_ID.fullmatch(parts[1]))):
