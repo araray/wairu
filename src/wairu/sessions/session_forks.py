@@ -237,13 +237,17 @@ async def fork_conversation(client, journal, workspace, turn_id, name=None) -> d
                 message_ids=[message.id for message in prefix], include_context_items=False, system_message="",
                 metadata={"wairu_conversation_fork": contract_digest(binding)},
             ))
-            try:
-                await asyncio.shield(copy)
-            except asyncio.CancelledError:
-                # The driver's atomic save can still be running in a thread.
-                # Keep the destination lease until that save has finished.
-                await asyncio.shield(copy)
-                raise
+            # The driver's atomic save can still be running in a thread.
+            # Keep the destination lease until that save has finished.
+            cancelled = False
+            while not copy.done():
+                try:
+                    await asyncio.shield(copy)
+                except asyncio.CancelledError:
+                    cancelled = True
+            copy.result()
+            if cancelled:
+                raise asyncio.CancelledError
         await _verify_child(client, binding, allow_appended=False)
         await writer.record("publish", "fork.completed", binding)
         return {**binding, "reused": False}
