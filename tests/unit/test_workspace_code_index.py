@@ -1,0 +1,235 @@
+"""Live index isolation and source receipts through the built-in tools."""
+
+import asyncio
+import subprocess
+from types import MethodType, SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from wairu.plugins.registry import PluginRegistry
+from wairu.plugins.text_edits import byte_revision
+from wairu.sessions.journal import SessionJournal
+
+
+@pytest.fixture
+def repositories(tmp_path, monkeypatch):
+    from wairu.plugins import code_index
+
+    monkeypatch.setattr(code_index, "default_journal", lambda: SessionJournal(tmp_path / "journal"))
+    paths = [tmp_path / name for name in ("first", "second")]
+    for path in paths:
+        path.mkdir()
+        subprocess.run(["git", "init", "--quiet", str(path)], check=True)
+    return paths
+
+
+@pytest.fixture
+def backend():
+    api_module = pytest.importorskip("semantiscan.api")
+    from semantiscan.adapters.standalone import InMemoryVectorStore, SimpleEmbedder
+
+    return api_module.SemantiscanAPI(storage=InMemoryVectorStore(), embedder=SimpleEmbedder(dim=16))
+
+
+async def plugin_for(path, backend, monkeypatch, *, strategy="hybrid", allowed_dirs=()):
+    from semantiscan.api import SemantiscanAPI
+
+    from wairu.plugins import builtin
+
+    monkeypatch.chdir(path)
+    monkeypatch.setattr(builtin, "BUILTIN_PLUGINS", [builtin.SemantiscanPlugin])
+    monkeypatch.setattr(SemantiscanAPI, "from_llmcore", lambda *args, **kwargs: backend)
+    registry = PluginRegistry(
+        plugin_config={
+            "semantiscan": {"strategy": strategy},
+            "files": {"allowed_dirs": allowed_dirs},
+        }
+    )
+    await registry.discover_and_load()
+    plugin = registry.get("semantiscan")
+    client = SimpleNamespace(chat=AsyncMock(return_value="Summary of verified code."))
+    plugin.set_llmcore(client)
+    return plugin, client.chat
+
+
+@pytest.mark.asyncio
+async def test_checkout_isolation_dirty_rename_and_verified_prompt(
+    repositories, backend, monkeypatch
+):
+    first, second = repositories
+    source = first / "sample.py"
+    original = b"def first_symbol():\r\n    return 1\r\n"
+    source.write_bytes(original)
+    (first / "current.py").write_text("def current_symbol():\n    return True\n")
+    (first / ".gitignore").write_text("ignored.py\n")
+    (first / "ignored.py").write_text("private_ignored_value = True\n")
+    (second / "sample.py").write_text("def second_symbol():\n    return 2\n")
+    (first / "linked.py").symlink_to(second / "sample.py")
+    first_plugin, chat = await plugin_for(first, backend, monkeypatch)
+    second_plugin, _ = await plugin_for(second, backend, monkeypatch, strategy="vector")
+    second_index = await second_plugin.index_code(collection="review")
+    assert second_index["status"] == "success", second_index
+    assert (await first_plugin.search_code("sample", collection="review"))[
+        "status"
+    ] == "not_indexed"
+    rejected = await first_plugin.index_code(str(second), collection="review")
+    assert rejected["status"] == "error", rejected
+
+    first_index = await first_plugin.index_code(collection="review")
+    assert first_index["status"] == "success", first_index
+    assert first_index["generation"] != second_index["generation"]
+    assert first_index["chunks_stored"] == 2
+    first_hits = await first_plugin.search_code("symbol", collection="review")
+    assert first_hits["count"] == 2, first_hits
+    assert first_hits["degradation"] == ["sparse_unavailable"], first_hits
+    hit = next(hit for hit in first_hits["results"] if hit["file_path"] == "sample.py")
+    assert (hit["file_revision"], hit["start_line"], hit["end_line"]) == (
+        byte_revision(original),
+        1,
+        2,
+    )
+    assert hit["citation"]["provenance"]["file_revision"] == hit["file_revision"]
+    assert "first_symbol" in hit["content"]
+    second_hits = await second_plugin.search_code("symbol", collection="review")
+    assert "second_symbol" in second_hits["results"][0]["content"]
+
+    source.write_text("def changed_symbol():\n    return 19\n")
+    context = await first_plugin.get_context("Explain the code", collection="review")
+    assert context["chunks_used"] == 1 and context["withheld"][0]["status"] == "stale"
+    assert context["sources"][0]["file_path"] == "current.py"
+    sent = chat.await_args.args[0]
+    assert "current_symbol" in sent and "first_symbol" not in sent and "changed_symbol" not in sent
+    assert chat.await_args.kwargs["save_session"] is False
+
+    source.rename(first / "renamed.py")
+    missing = await first_plugin.search_code("symbol", collection="review")
+    assert missing["withheld"][0]["status"] == "missing"
+    refreshed = await first_plugin.index_code(collection="review")
+    assert refreshed["generation"] != first_index["generation"]
+    current = await first_plugin.search_code("symbol", collection="review")
+    assert {hit["file_path"] for hit in current["results"]} == {"current.py", "renamed.py"}
+    assert current["withheld"] == []
+
+
+@pytest.mark.asyncio
+async def test_build_cancellation_and_concurrent_publish_keep_the_active_generation(
+    repositories, backend, monkeypatch
+):
+    first, _ = repositories
+    (first / "sample.py").write_text("def example(): return 1\n")
+    plugin, _ = await plugin_for(first, backend, monkeypatch)
+    active = await plugin.index_code()
+    real_index = backend.index_codebase
+    staged = asyncio.Event()
+    release = asyncio.Event()
+
+    async def wait_after_staging(*args, **kwargs):
+        stats = await real_index(*args, **kwargs)
+        staged.set()
+        await release.wait()
+        return stats
+
+    monkeypatch.setattr(backend, "index_codebase", wait_after_staging)
+    pending = asyncio.create_task(plugin.index_code())
+    await staged.wait()
+    assert (await plugin.search_code("example"))["generation"] == active["generation"]
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert await backend.list_collections() == [f"wairu-code-{active['generation']}"]
+
+    staged.clear()
+    pending = asyncio.create_task(plugin.index_code())
+    await staged.wait()
+    monkeypatch.setattr(backend, "index_codebase", real_index)
+    winner = await plugin.index_code()
+    release.set()
+    lost = await pending
+    assert winner["status"] == "success" and winner["generation"] != active["generation"]
+    assert lost["status"] == "conflict" and lost["generation"] == winner["generation"]
+    assert (await plugin.search_code("example"))["generation"] == winner["generation"]
+    assert len(await backend.list_collections()) == 2
+
+
+@pytest.mark.asyncio
+async def test_replaced_source_and_empty_generation_do_not_reach_synthesis(
+    repositories, backend, monkeypatch
+):
+    first, second = repositories
+    (first / "pkg").mkdir()
+    source = first / "pkg" / "sample.py"
+    source.write_text("value = 17\n")
+    foreign = second / "sample.py"
+    foreign.write_bytes(source.read_bytes())
+    plugin, chat = await plugin_for(first, backend, monkeypatch, allowed_dirs=(str(first / "pkg"),))
+    assert (await plugin.index_code())["status"] == "error"
+    index = await plugin.index_code("pkg")
+    assert index["status"] == "success", index
+    source.unlink()
+    source.symlink_to(foreign)
+    context = await plugin.get_context("value")
+    assert context["chunks_used"] == 0 and context["withheld"] == [
+        {"file_path": "pkg/sample.py", "status": "unverifiable", "reason": "source_is_symlink"},
+    ]
+    chat.assert_not_awaited()
+    emptied = await plugin.index_code("pkg")
+    assert emptied["status"] == "success" and emptied["chunks_stored"] == 0
+    assert (await plugin.search_code("value"))["results"] == []
+
+
+@pytest.mark.asyncio
+async def test_persistent_chroma_through_llmcore_adapter(repositories, monkeypatch, tmp_path):
+    pytest.importorskip("chromadb")
+    from llmcore.api import LLMCore
+    from llmcore.storage.chromadb_vector import ChromaVectorStorage
+    from semantiscan.adapters.standalone import SimpleEmbedder
+
+    from wairu.plugins import builtin
+
+    workspace, _ = repositories
+    (workspace / "sample.py").write_text("def example(): return 1\n")
+    monkeypatch.chdir(workspace)
+    monkeypatch.setattr(builtin, "BUILTIN_PLUGINS", [builtin.SemantiscanPlugin])
+    config = {"path": str(tmp_path / "chroma")}
+    embedder = SimpleEmbedder(dim=16)
+
+    async def generate(texts, *, model_identifier):
+        return await embedder.embed(texts)
+
+    async def open_plugin(storage):
+        await storage.initialize(config)
+        registry = PluginRegistry(plugin_config={"semantiscan": {"strategy": "vector"}})
+        await registry.discover_and_load()
+        plugin = registry.get("semantiscan")
+        client = SimpleNamespace(
+            _storage_manager=SimpleNamespace(vector_storage=storage),
+            _embedding_manager=SimpleNamespace(generate_embeddings=generate),
+        )
+        client.get_rag_collection_info = MethodType(LLMCore.get_rag_collection_info, client)
+        plugin.set_llmcore(client)
+        return plugin
+
+    initial_storage = ChromaVectorStorage()
+    plugin = await open_plugin(initial_storage)
+    try:
+        indexed = await plugin.index_code()
+        assert indexed["status"] == "success", indexed
+    finally:
+        await plugin.shutdown()
+        await initial_storage.close()
+
+    reopened_storage = ChromaVectorStorage()
+    plugin = await open_plugin(reopened_storage)
+    try:
+        receipt = await plugin.search_code("example")
+        assert receipt["generation"] == indexed["generation"]
+        assert receipt["results"][0]["file_path"] == "sample.py"
+        physical = f"wairu-code-{indexed['generation']}"
+        await reopened_storage.delete_collection(physical, force=True)
+        missing = await plugin.search_code("example")
+        assert missing["degradation"] == ["generation_unavailable"], missing
+        assert physical not in await reopened_storage.list_collections()
+    finally:
+        await plugin.shutdown()
+        await reopened_storage.close()

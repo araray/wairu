@@ -98,7 +98,17 @@ class PluginRegistry:
             from wairu.plugins.builtin import BUILTIN_PLUGINS
 
             for plugin_class in BUILTIN_PLUGINS:
-                await self._load_plugin_class(plugin_class, source="builtin")
+                config = None
+                if plugin_class.name == "semantiscan":
+                    from wairu.workspace_instructions import instruction_scope
+
+                    cwd = Path.cwd().resolve()
+                    root, _ = instruction_scope(cwd)
+                    config = {
+                        **self._plugin_config.get("semantiscan", {}),
+                        "_workspace_scope": (root, cwd, self._plugin_config.get("files", {}).get("allowed_dirs") or ()),
+                    }
+                await self._load_plugin_class(plugin_class, source="builtin", config=config)
                 if self.auto_enable_builtin:
                     self._enabled.add(plugin_class.name)
         except ImportError:
