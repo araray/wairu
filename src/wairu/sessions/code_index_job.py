@@ -294,6 +294,37 @@ async def run_index_search(
                 await client.close()
 
 
+async def run_index_prune(
+    config: str | Path | None,
+    *,
+    collection: str,
+    keep: int,
+    dry_run: bool,
+) -> dict:
+    from wairu.plugins.builtin.semantiscan import SemantiscanPlugin
+
+    path, effective, settings = await asyncio.to_thread(_profile, config)
+    plugin = SemantiscanPlugin(settings)
+    await plugin.initialize()
+    preview = await plugin.prune_workspace_index(collection, keep=keep, dry_run=True)
+    if dry_run or not any(row["status"] == "eligible" for row in preview["generations"]):
+        if not dry_run and preview["generations"]:
+            preview["status"] = "partial"
+        return {**preview, "dry_run": dry_run}
+    try:
+        client = await _client(path, effective.values)
+    except Exception:
+        return await plugin.prune_workspace_index(collection, keep=keep, dry_run=False)
+    try:
+        plugin.set_llmcore(client)
+        return await plugin.prune_workspace_index(collection, keep=keep, dry_run=False)
+    finally:
+        try:
+            await plugin.shutdown()
+        finally:
+            await client.close()
+
+
 def main() -> int:
     last = 0.0
 

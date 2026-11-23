@@ -45,9 +45,19 @@ async def main():
             await asyncio.Event().wait()
 
         api.index_codebase = park_after_write
-    if mode == "observe":
+    if mode == "pin":
+        async def park_before_retrieval(query, *, collection, **kwargs):
+            temporary = staged.with_suffix(".tmp")
+            temporary.write_text(collection)
+            temporary.replace(staged)
+            await asyncio.Event().wait()
+
+        api.retrieve = park_before_retrieval
+    if mode in ("observe", "pin"):
         result = await index.search(api, "example", "default", top_k=1,
                                     strategy="hybrid", retrieval_config=None)
+    elif mode == "prune":
+        result = await index.prune(api, "default", keep=1)
     else:
         result = await index.build(api, ".", "default", {})
     print(json.dumps({"result": result, "stored": await api.list_collections()}), flush=True)
@@ -121,3 +131,56 @@ def test_interrupted_build_is_reclaimed_and_the_old_index_remains_searchable(tmp
         f"wairu-code-{recovered['result']['generation']}",
     }
     assert run("observe")["result"]["generation"] == recovered["result"]["generation"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires SIGKILL")
+def test_prune_waits_for_a_search_in_another_process(tmp_path):
+    pytest.importorskip("chromadb")
+    pytest.importorskip("semantiscan.api")
+    root = tmp_path / "checkout"
+    root.mkdir()
+    subprocess.run(["git", "init", "--quiet", str(root)], check=True)
+    (root / "sample.py").write_text("def example(): return 1\n")
+    marker = tmp_path / "reader"
+    argv = [
+        sys.executable,
+        "-c",
+        _WORKER,
+        str(root),
+        str(tmp_path / "chroma"),
+        str(tmp_path / "journal"),
+        str(marker),
+    ]
+
+    def run(mode):
+        completed = subprocess.run([*argv, mode], capture_output=True, text=True, timeout=30)
+        assert completed.returncode == 0, completed.stderr
+        return json.loads(completed.stdout)
+
+    initial = run("build")
+    older = initial["result"]["generation"]
+    old_collection = f"wairu-code-{older}"
+    reader = subprocess.Popen(
+        [*argv, "pin"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while not marker.is_file() and reader.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert marker.is_file() and marker.read_text() == old_collection
+        current = run("build")["result"]["generation"]
+        assert current != older
+        blocked = run("prune")
+        assert blocked["result"]["generations"] == [{"generation": older, "status": "in_use"}]
+        assert old_collection in blocked["stored"] and reader.poll() is None
+    finally:
+        if reader.poll() is None:
+            reader.kill()
+        _, stderr = reader.communicate(timeout=10)
+    assert reader.returncode == -signal.SIGKILL, stderr
+    removed = run("prune")
+    assert removed["result"]["generations"] == [
+        {"generation": older, "status": "pruned", "keyword_removed": True}
+    ]
+    assert removed["stored"] == [f"wairu-code-{current}"]
+    assert run("observe")["result"]["generation"] == current

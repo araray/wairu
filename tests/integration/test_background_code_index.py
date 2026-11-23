@@ -153,6 +153,24 @@ def test_background_index_can_be_observed_stopped_and_rebuilt(tmp_path):
             )
             assert hits["generation"] == result["generation"] != original
             assert hits["results"][0]["file_path"] == "second.py"
+
+            assert cli("index", "prune", "--collection", "review", "--dry-run")["generations"] == []
+            preview = cli("index", "prune", "--collection", "review", "--keep", "1", "--dry-run")
+            archived = home / ".local/share/wairu/journal/keyword-index" / f"{original}.sqlite3"
+            assert preview["generations"] == [{"generation": original, "status": "eligible"}]
+            assert archived.is_file()
+            pruned = cli("index", "prune", "--collection", "review", "--keep", "1")
+            assert pruned["generations"] == [
+                {
+                    "generation": original,
+                    "status": "pruned",
+                    "keyword_removed": True,
+                }
+            ]
+            assert not archived.exists()
+            assert (
+                cli("index", "prune", "--collection", "review", "--keep", "1")["generations"] == []
+            )
         finally:
             release.set()
             server.shutdown()

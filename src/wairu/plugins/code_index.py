@@ -11,6 +11,7 @@ import re
 import sqlite3
 import stat
 from collections.abc import Callable
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
@@ -34,10 +35,14 @@ _CATEGORY = "workspace-code-index"
 _MAX_FILE_BYTES = 4 * 1024 * 1024
 _MAX_EXCERPT_BYTES = 48 * 1024
 _MAX_HITS = 50
+_GENERATION = re.compile(r"[a-f0-9]{32}")
 _REVISION = re.compile(r"sha256:[0-9a-f]{64}")
 _COLLECTION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 _STAGING_SCHEMA = """CREATE TABLE IF NOT EXISTS code_index_staging (
     stream TEXT NOT NULL, generation TEXT NOT NULL, PRIMARY KEY (stream, generation)
+) WITHOUT ROWID"""
+_PRUNED_SCHEMA = """CREATE TABLE IF NOT EXISTS code_index_pruned (
+    stream TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (stream, seq)
 ) WITHOUT ROWID"""
 
 
@@ -47,6 +52,10 @@ class CodeGeneration:
     source_root: str
     chunks: int
     keyword_index: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.generation, str) or not _GENERATION.fullmatch(self.generation):
+            raise ValueError("Invalid code index generation")
 
     @property
     def physical_collection(self) -> str:
@@ -125,12 +134,12 @@ def _retire_stage(db: sqlite3.Connection, stream: str, generation: str) -> None:
     )
 
 
-async def _delete_unpublished(api: Any, name: str) -> bool:
+async def _delete_collection(api: Any, name: str) -> bool:
     try:
         await api.delete_collection(name, force=True)
         return name not in await api.list_collections()
     except Exception as exc:
-        logger.debug("Could not remove unpublished code generation: %s", type(exc).__name__)
+        logger.debug("Could not remove code generation: %s", type(exc).__name__)
         return False
 
 
@@ -160,6 +169,7 @@ class WorkspaceCodeIndex:
                 row = db.execute(
                     "SELECT events.seq, events.body FROM events JOIN streams ON events.stream = streams.id "
                     "WHERE streams.id = ? AND streams.workspace = ? AND streams.category = ? "
+                    "AND events.kind = 'code-index.published' "
                     "ORDER BY events.seq DESC LIMIT 1",
                     (stream, str(self.root), _CATEGORY),
                 ).fetchone()
@@ -168,6 +178,165 @@ class WorkspaceCodeIndex:
         if row is None:
             return 0, None
         return row["seq"], CodeGeneration(**json.loads(row["body"]))
+
+    @asynccontextmanager
+    async def _pin_active(self, journal: SessionJournal, collection: str):
+        stream = self.collection_stream(collection)
+        deadline = asyncio.get_running_loop().time() + 1.0
+        while True:
+            seq, generation = self._active(journal, stream)
+            if generation is None:
+                yield None
+                return
+            with ExitStack() as held:
+                try:
+                    held.enter_context(
+                        JournalWriter(
+                            journal, str(self.root), collection, _CATEGORY, generation.generation
+                        ).claim(shared=True)
+                    )
+                except CoordinatorBusy:
+                    pass
+                else:
+                    # A publisher may have advanced the pointer before our lease was acquired.
+                    if self._active(journal, stream)[0] == seq:
+                        yield generation
+                        return
+            if asyncio.get_running_loop().time() >= deadline:
+                raise CoordinatorBusy("The active code index is changing")
+            await asyncio.sleep(0.01)
+
+    def _obsolete(self, journal: SessionJournal, stream: str, keep: int):
+        """Read the active pointer and retention candidates from one journal snapshot."""
+        try:
+            with journal.transaction() as db:
+                db.execute("BEGIN")
+                scope = (stream, str(self.root), _CATEGORY)
+                published = (
+                    "FROM events JOIN streams ON events.stream = streams.id "
+                    "WHERE streams.id = ? AND streams.workspace = ? AND streams.category = ? "
+                    "AND events.kind = 'code-index.published'"
+                )
+                active = db.execute(
+                    "SELECT events.seq, events.body " + published + " ORDER BY events.seq DESC LIMIT 1",
+                    scope,
+                ).fetchone()
+                if active is None:
+                    return None, []
+                current = CodeGeneration(**json.loads(active["body"]))
+                if keep >= active["seq"]:
+                    return current, []
+                cutoff = db.execute(
+                    "SELECT events.seq " + published + " ORDER BY events.seq DESC LIMIT 1 OFFSET ?",
+                    (*scope, keep - 1),
+                ).fetchone()
+                if cutoff is None:
+                    return current, []
+                has_history = db.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE name = 'code_index_pruned'"
+                ).fetchone()
+                exclude = (
+                    " AND NOT EXISTS (SELECT 1 FROM code_index_pruned p "
+                    "WHERE p.stream = events.stream AND p.seq = events.seq)"
+                    if has_history
+                    else ""
+                )
+                rows = db.execute(
+                    "SELECT events.seq, events.body "
+                    + published
+                    + " AND events.seq < ?"
+                    + exclude
+                    + " ORDER BY events.seq ASC",
+                    (*scope, cutoff["seq"]),
+                )
+                return current, [
+                    (row["seq"], CodeGeneration(**json.loads(row["body"]))) for row in rows
+                ]
+        except (FileNotFoundError, UninitializedJournal):
+            return None, []
+
+    async def prune(
+        self, api: Any, collection: str, *, keep: int = 2, dry_run: bool = False
+    ) -> dict:
+        """Remove superseded generations, skipping any with a live reader lease."""
+        if type(keep) is not int or keep < 1:
+            raise ValueError("Keep at least the active index generation")
+        journal = default_journal()
+        stream = self.collection_stream(collection)
+        active, obsolete = self._obsolete(journal, stream, keep)
+        rows: list[dict[str, Any]] = []
+        report = {
+            "status": "success",
+            "collection": collection,
+            "keep": keep,
+            "dry_run": dry_run,
+            "active_generation": active.generation if active else None,
+            "generations": rows,
+        }
+        if not obsolete:
+            return report
+        present = None
+        if not dry_run and api is not None:
+            try:
+                present = set(await api.list_collections())
+            except Exception as exc:
+                logger.debug("Could not list old code collections: %s", type(exc).__name__)
+        for seq, generation in obsolete:
+            row = {"generation": generation.generation}
+            if not self._allowed(self.root / generation.source_root):
+                row["status"] = "outside_file_scope"
+            elif dry_run:
+                row["status"] = "eligible"
+            else:
+                row.update(
+                    await self._prune_generation(
+                        journal,
+                        stream,
+                        collection,
+                        seq,
+                        generation,
+                        present,
+                        api,
+                    )
+                )
+            rows.append(row)
+        if not dry_run and any(row["status"] != "pruned" for row in rows):
+            report["status"] = "partial"
+        return report
+
+    async def _prune_generation(self, journal, stream, collection, seq, generation, present, api):
+        try:
+            with JournalWriter(
+                journal, str(self.root), collection, _CATEGORY, generation.generation
+            ).claim():
+                # Only immutable published rows are candidates. A later publication can never reactivate one.
+                if self._active(journal, stream)[0] <= seq:
+                    return {"status": "active"}
+                with journal.transaction(write=True) as db:
+                    db.execute(_PRUNED_SCHEMA)
+                    if db.execute(
+                        "SELECT 1 FROM code_index_pruned WHERE stream = ? AND seq = ?",
+                        (stream, seq),
+                    ).fetchone():
+                        return {"status": "pruned"}
+                keyword_path = _keyword_path(journal, generation.generation)
+                removed = keyword_path.is_file()
+                try:
+                    _drop_keyword_index(keyword_path)
+                except OSError:
+                    return {"status": "keyword_deletion_failed"}
+                if present is None:
+                    return {"status": "vector_store_unavailable", "keyword_removed": removed}
+                visible = generation.physical_collection in present
+                if not visible and generation.chunks:
+                    return {"status": "vector_collection_not_visible", "keyword_removed": removed}
+                if visible and not await _delete_collection(api, generation.physical_collection):
+                    return {"status": "vector_deletion_unconfirmed", "keyword_removed": removed}
+                with journal.transaction(write=True) as db:
+                    db.execute("INSERT INTO code_index_pruned VALUES (?, ?)", (stream, seq))
+                return {"status": "pruned", "keyword_removed": removed}
+        except CoordinatorBusy:
+            return {"status": "in_use"}
 
     async def _reclaim_unpublished(
         self,
@@ -199,7 +368,7 @@ class WorkspaceCodeIndex:
                         continue
                     _drop_keyword_index(keyword_path)
                     # Absence may mean this process uses a different vector store.
-                    if name in present and await _delete_unpublished(api, name):
+                    if name in present and await _delete_collection(api, name):
                         with journal.transaction(write=True) as db:
                             _retire_stage(db, stream, generation)
                         reclaimed += 1
@@ -335,7 +504,7 @@ class WorkspaceCodeIndex:
         finally:
             if not published and _still_staged(journal, stream, generation):
                 _drop_keyword_index(keyword_path)
-                if await _delete_unpublished(api, physical):
+                if await _delete_collection(api, physical):
                     with journal.transaction(write=True) as db:
                         _retire_stage(db, stream, generation)
 
@@ -350,12 +519,11 @@ class WorkspaceCodeIndex:
         retrieval_config: dict | None,
     ) -> dict:
         journal = default_journal()
-        _, active = self._active(journal, self.collection_stream(collection))
         report: dict[str, Any] = {
             "status": "success",
             "query": query,
             "collection": collection,
-            "generation": active.generation if active else None,
+            "generation": None,
             "count": 0,
             "results": [],
             "withheld": [],
@@ -364,8 +532,35 @@ class WorkspaceCodeIndex:
             "retrieval_components": [],
             "degradation": [],
         }
-        if active is None:
-            return {**report, "status": "not_indexed", "degradation": ["run_index_code"]}
+        try:
+            async with self._pin_active(journal, collection) as active:
+                if active is None:
+                    return {**report, "status": "not_indexed", "degradation": ["run_index_code"]}
+                report["generation"] = active.generation
+                return await self._search_pinned(
+                    journal,
+                    active,
+                    api,
+                    query,
+                    top_k,
+                    strategy,
+                    retrieval_config or {},
+                    report,
+                )
+        except CoordinatorBusy:
+            return {**report, "status": "error", "degradation": ["generation_busy"]}
+
+    async def _search_pinned(
+        self,
+        journal,
+        active,
+        api,
+        query,
+        top_k,
+        strategy,
+        retrieval_config,
+        report,
+    ) -> dict:
         source_root = self.root / active.source_root
         if not self._allowed(source_root):
             return {
@@ -383,7 +578,7 @@ class WorkspaceCodeIndex:
             query,
             limit,
             strategy,
-            retrieval_config or {},
+            retrieval_config,
             report,
         )
         report["strategies_observed"] = sorted(

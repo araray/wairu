@@ -257,15 +257,19 @@ class JournalWriter:
         self._lock = asyncio.Lock()
 
     @contextmanager
-    def claim(self, *, wait_seconds: float = 0) -> Iterator[None]:
-        """Hold a local cross-process coordinator lock until close or process death."""
+    def claim(self, *, wait_seconds: float = 0, shared: bool = False) -> Iterator[None]:
+        """Hold a cross-process lease until close or process death."""
         directory = self.journal.path.parent
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = directory / f"{self.id}.lease"
         _create_private_database(path)
         with closing(sqlite3.connect(path, timeout=wait_seconds, isolation_level=None)) as lock:
             try:
-                lock.execute("BEGIN EXCLUSIVE")
+                if shared:
+                    lock.execute("BEGIN")
+                    lock.execute("SELECT name FROM sqlite_schema LIMIT 1").fetchone()
+                else:
+                    lock.execute("BEGIN EXCLUSIVE")
             except sqlite3.OperationalError as exc:
                 if exc.sqlite_errorcode in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
                     raise CoordinatorBusy("Another coordinator owns this stream") from exc

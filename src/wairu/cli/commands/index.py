@@ -79,3 +79,29 @@ def search(
             )
         )
     )
+
+
+@index_app.command("prune")
+def prune(
+    ctx: typer.Context,
+    collection: str = typer.Option("", "--collection"),
+    keep: int = typer.Option(
+        2, "--keep", min=1, help="Keep this many recent generations, including the active one."
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Preview the generations eligible for removal."
+    ),
+):
+    """Remove older index data for the current checkout and collection."""
+    from wairu.sessions.code_index_job import run_index_prune
+
+    _report(
+        lambda: asyncio.run(
+            run_index_prune(
+                (ctx.obj or {}).get("config_path"),
+                collection=collection,
+                keep=keep,
+                dry_run=dry_run,
+            )
+        )
+    )

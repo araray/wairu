@@ -236,6 +236,94 @@ async def test_build_cancellation_and_concurrent_publish_keep_the_active_generat
 
 
 @pytest.mark.asyncio
+async def test_prune_preserves_live_searches_and_other_collections(
+    repositories,
+    backend,
+    monkeypatch,
+    tmp_path,
+):
+    first, second = repositories
+    (first / "source.py").write_text("def example(): return 1\n")
+    (second / "source.py").write_text("def example(): return 2\n")
+    plugin, _ = await plugin_for(first, backend, monkeypatch, strategy="vector")
+    older = (await plugin.index_code())["generation"]
+    other_name = (await plugin.index_code(collection="research"))["generation"]
+    other, _ = await plugin_for(second, backend, monkeypatch, strategy="vector")
+    other_workspace = (await other.index_code())["generation"]
+    real_retrieve = backend.retrieve
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def wait_with_old_generation(*args, **kwargs):
+        if kwargs["collection"] == f"wairu-code-{older}":
+            entered.set()
+            await release.wait()
+        return await real_retrieve(*args, **kwargs)
+
+    monkeypatch.setattr(backend, "retrieve", wait_with_old_generation)
+    reader = asyncio.create_task(plugin.search_code("example"))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        active = (await plugin.index_code())["generation"]
+        assert active != older
+        first_attempt = await plugin.prune_workspace_index("", keep=1, dry_run=False)
+        assert first_attempt["status"] == "partial"
+        assert first_attempt["generations"] == [{"generation": older, "status": "in_use"}]
+        old_keyword = tmp_path / "journal" / "keyword-index" / f"{older}.sqlite3"
+        assert old_keyword.is_file()
+    finally:
+        release.set()
+    snapshot = await asyncio.wait_for(reader, timeout=5)
+    assert snapshot["generation"] == older and snapshot["count"] == 1
+    report = await plugin.prune_workspace_index("", keep=1, dry_run=False)
+    assert report["status"] == "success" and report["active_generation"] == active
+    assert report["generations"] == [
+        {"generation": older, "status": "pruned", "keyword_removed": True}
+    ]
+    assert not old_keyword.exists()
+    assert set(await backend.list_collections()) == {
+        f"wairu-code-{value}" for value in (active, other_name, other_workspace)
+    }
+    assert (await plugin.search_code("example"))["generation"] == active
+    assert (await plugin.prune_workspace_index("", keep=1, dry_run=False))["generations"] == []
+
+
+@pytest.mark.asyncio
+async def test_prune_waits_for_a_nonempty_generation_in_its_original_backend(
+    repositories,
+    backend,
+    monkeypatch,
+):
+    from semantiscan.adapters.standalone import InMemoryVectorStore, SimpleEmbedder
+    from semantiscan.api import SemantiscanAPI
+
+    first, _ = repositories
+    (first / "source.py").write_text("def example(): return 1\n")
+    old_plugin, _ = await plugin_for(first, backend, monkeypatch)
+    earlier = (await old_plugin.index_code())["generation"]
+
+    switched = SemantiscanAPI(storage=InMemoryVectorStore(), embedder=SimpleEmbedder(dim=16))
+    new_plugin, _ = await plugin_for(first, switched, monkeypatch)
+    recent = (await new_plugin.index_code())["generation"]
+    partial = await new_plugin.prune_workspace_index("", keep=1, dry_run=False)
+    assert partial["status"] == "partial"
+    assert partial["generations"] == [
+        {
+            "generation": earlier,
+            "status": "vector_collection_not_visible",
+            "keyword_removed": True,
+        }
+    ]
+    assert await backend.list_collections() == [f"wairu-code-{earlier}"]
+    completed = await old_plugin.prune_workspace_index("", keep=1, dry_run=False)
+    assert completed["generations"] == [
+        {"generation": earlier, "status": "pruned", "keyword_removed": False}
+    ]
+    assert await backend.list_collections() == []
+    assert await switched.list_collections() == [f"wairu-code-{recent}"]
+
+
+@pytest.mark.asyncio
 async def test_replaced_source_and_empty_generation_do_not_reach_synthesis(
     repositories, backend, monkeypatch
 ):
