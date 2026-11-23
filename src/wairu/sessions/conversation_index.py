@@ -1,7 +1,7 @@
 """Append-order index over recorded interactive turns in a workspace."""
 
 _INDEX = "coding_conversation_events"
-_INTERACTIVE = """
+INTERACTIVE_TURN = """
     s.category='coding' AND s.parent<>'' AND opening.kind='turn.opened'
     AND json_extract(opening.body,'$.parent_session')=s.parent
 """
@@ -32,7 +32,7 @@ def install_conversation_index(db):
         FROM streams s
         JOIN events opening ON opening.stream=s.id AND opening.seq=1
         JOIN events e ON e.stream=s.id
-        WHERE {_INTERACTIVE}
+        WHERE {INTERACTIVE_TURN}
     """)
     db.execute(f"""
         CREATE TRIGGER index_coding_conversation_event AFTER INSERT ON events
@@ -44,7 +44,7 @@ def install_conversation_index(db):
                    new.stream,new.seq
             FROM streams s
             JOIN events opening ON opening.stream=s.id AND opening.seq=1
-            WHERE s.id=new.stream AND {_INTERACTIVE};
+            WHERE s.id=new.stream AND {INTERACTIVE_TURN};
         END
     """)
 
@@ -52,7 +52,7 @@ def install_conversation_index(db):
 def conversation_parent(db, workspace, anchor):
     row = db.execute(
         f"""SELECT s.parent FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
-            WHERE s.workspace=? AND s.id=? AND {_INTERACTIVE}""",
+            WHERE s.workspace=? AND s.id=? AND {INTERACTIVE_TURN}""",
         (workspace, anchor),
     ).fetchone()
     return row["parent"] if row else None
@@ -69,7 +69,7 @@ def conversation_positions(db, workspace, parent):
             FROM streams s
             JOIN events opening ON opening.stream=s.id AND opening.seq=1
             JOIN events e ON e.stream=s.id
-            WHERE s.workspace=? AND s.parent=? AND {_INTERACTIVE}""",
+            WHERE s.workspace=? AND s.parent=? AND {INTERACTIVE_TURN}""",
         (workspace, parent),
     )
 

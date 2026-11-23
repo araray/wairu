@@ -2,14 +2,55 @@
 
 import asyncio
 import json
+import sqlite3
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import typer
 
+from wairu.sessions.journal import default_journal
 from wairu.sessions.portable import describe_archive, export_archive, import_archive, read_archive
+from wairu.sessions.session_history import browse_sessions, show_session
 
-app = typer.Typer(help="Transfer settled conversations between local session stores.")
+app = typer.Typer(help="Find recorded conversations and transfer settled history.")
+
+
+def _history(operation, *args, **kwargs) -> None:
+    try:
+        result = operation(default_journal(), str(Path.cwd().resolve()), *args, **kwargs)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(result, ensure_ascii=False))
+
+
+@app.command("list")
+def list_sessions(
+    limit: int = typer.Option(20, min=1, max=100),
+    cursor: str | None = typer.Option(None, help="Use the next_cursor from the previous page."),
+    since: str | None = typer.Option(None, help="Include activity on or after this UTC date."),
+    before: str | None = typer.Option(None, help="Include activity before this UTC date."),
+) -> None:
+    """List recorded conversations in this checkout."""
+    _history(browse_sessions, limit=limit, cursor=cursor, since=since, before=before)
+
+
+@app.command("search")
+def search(
+    query: str,
+    role: str = typer.Option("any", help="Search user text, assistant text, or any."),
+    limit: int = typer.Option(20, min=1, max=100),
+    cursor: str | None = typer.Option(None, help="Use the next_cursor from the previous page."),
+    since: str | None = typer.Option(None, help="Include turns settled on or after this UTC date."),
+    before: str | None = typer.Option(None, help="Include turns settled before this UTC date."),
+) -> None:
+    """Find each conversation's latest settled match in this checkout."""
+    _history(browse_sessions, query=query, role=role, limit=limit, cursor=cursor, since=since, before=before)
+
+
+@app.command("show")
+def show(session_id: str, limit: int = typer.Option(8, min=0, max=50)) -> None:
+    """Show recent settled turns and the current resume turn ID."""
+    _history(show_session, session_id, limit=limit)
 
 
 def _run(ctx: typer.Context, operation: Callable[..., Awaitable[dict]], *args) -> dict:

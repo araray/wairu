@@ -1,0 +1,227 @@
+"""Browse settled and pending local conversations from the coding journal."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import re
+from dataclasses import dataclass
+from datetime import date
+
+from wairu.sessions.conversation_index import INTERACTIVE_TURN
+from wairu.sessions.journal import UninitializedJournal, contract_digest
+
+_VISIBLE = "'turn.opened','turn.closed','turn.archived'"
+_SCOPED = f"""
+    FROM streams s
+    JOIN events opening ON opening.stream=s.id AND opening.seq=1
+    WHERE s.workspace=:workspace AND {INTERACTIVE_TURN}
+"""
+_SNAPSHOT = f"""
+    SELECT e.rowid AS position,e.stream,e.seq,e.digest FROM (SELECT s.id {_SCOPED}) scoped
+    JOIN events e ON e.stream=scoped.id AND e.kind IN ({_VISIBLE})
+"""
+_TURNS = f"""
+    WITH scope AS (
+        SELECT s.id,s.parent,opening.rowid AS start,opening.at
+        {_SCOPED}
+        AND opening.rowid<=:through AND (:parent IS NULL OR s.parent=:parent)
+    ), turns AS (
+        SELECT scope.id,scope.parent,scope.start,
+               coalesce(terminal.rowid,scope.start) AS position,
+               coalesce(terminal.at,scope.at) AS at,
+               CASE terminal.kind WHEN 'turn.closed' THEN 'settled' WHEN 'turn.archived' THEN 'archived'
+                    ELSE 'pending' END AS state
+        FROM scope LEFT JOIN events terminal ON terminal.rowid=(
+            SELECT e.rowid FROM events e WHERE e.stream=scope.id AND e.rowid<=:through
+            AND e.kind IN ('turn.closed','turn.archived') ORDER BY e.seq DESC LIMIT 1
+        )
+    ), parents AS (
+        SELECT parent,max(position) AS latest,min(CASE state WHEN 'settled' THEN start END) AS first_settled,
+               max(CASE state WHEN 'pending' THEN position END) AS pending,
+               count(CASE state WHEN 'settled' THEN 1 END) AS settled_turns
+        FROM turns GROUP BY parent
+    ), summaries AS (
+        SELECT parents.parent AS session_id,head.id AS latest_turn_id,head.position,head.at AS updated_at,
+               coalesce(open.id,head.id) AS resume_turn_id,
+               CASE WHEN open.id IS NOT NULL THEN 'pending' ELSE head.state END AS state,
+               parents.settled_turns,substr(json_extract(first.body,'$.display_prompt'),1,500) AS title,
+               substr(json_extract(reply.body,'$.response'),1,900) AS preview
+        FROM parents JOIN turns head ON head.position=parents.latest
+        LEFT JOIN turns open ON open.position=parents.pending
+        LEFT JOIN events first ON first.rowid=parents.first_settled
+        LEFT JOIN events reply ON reply.rowid=head.position AND head.state='settled'
+    )
+"""
+_SEARCH = """
+    , excerpts AS MATERIALIZED (
+        SELECT turns.id,parent,position,turns.at,
+               CASE WHEN :role<>'assistant' THEN history_match(json_extract(question.body,'$.display_prompt'),:query)
+                    END AS user_match,
+               CASE WHEN :role<>'user' THEN history_match(json_extract(reply.body,'$.response'),:query)
+                    END AS assistant_match
+        FROM turns JOIN events question ON question.rowid=turns.start JOIN events reply ON reply.rowid=turns.position
+        WHERE state='settled' AND turns.at>=:since AND turns.at<:before
+    ), matches AS (
+        SELECT *,row_number() OVER (PARTITION BY parent ORDER BY position DESC) AS rank
+        FROM excerpts WHERE user_match IS NOT NULL OR assistant_match IS NOT NULL
+    )
+    SELECT summaries.*,matches.position AS sort_position,
+           matches.id AS match_turn_id,matches.at AS matched_at,
+           coalesce(matches.user_match,matches.assistant_match) AS excerpt,
+           CASE WHEN matches.user_match IS NOT NULL THEN 'user' ELSE 'assistant' END AS role
+    FROM summaries JOIN matches ON matches.parent=summaries.session_id AND matches.rank=1
+    WHERE matches.position<:after ORDER BY sort_position DESC LIMIT :limit
+"""
+_LIST = """
+    SELECT *,position AS sort_position FROM summaries WHERE position<:after
+    AND updated_at>=:since AND updated_at<:before ORDER BY sort_position DESC LIMIT :limit
+"""
+_CURSOR_FIELDS = {"version", "scope", "through", "digest", "after"}
+_CONTROL = re.compile(r"[\x00-\x08\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+
+
+@dataclass(frozen=True)
+class SessionSelection:
+    session_id: str
+    turn_id: str
+
+
+def _compact(value: str | None, size: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = " ".join(_CONTROL.sub("", value).split())
+    return f"{text[:size - 1]}…" if len(text) > size else text
+
+
+def _match(value: str | None, query: str) -> str | None:
+    if not isinstance(value, str):
+        return None
+    folded = value.casefold()
+    start = folded.find(query)
+    if start < 0:
+        return None
+    if len(folded) != len(value):
+        # Case folding can expand a codepoint, for example ß to ss.
+        for index, char in enumerate(value):
+            start -= len(char.casefold())
+            if start < 0:
+                start = index
+                break
+    head = max(0, start - 40)
+    return _compact(("…" if head else "") + value[head:head + 221], 220)
+
+
+def _day(value: str | None, default: str) -> str:
+    if value is None:
+        return default
+    try:
+        if date.fromisoformat(value).isoformat() == value:
+            return value
+    except ValueError:
+        pass
+    raise ValueError("History dates must use YYYY-MM-DD in UTC")
+
+
+def _cursor_data(token: str, scope: str) -> dict:
+    if not 1 <= len(token) <= 512:
+        raise ValueError("Invalid history cursor")
+    try:
+        value = json.loads(base64.b64decode(token, altchars=b"-_", validate=True))
+        if (
+            value.keys() != _CURSOR_FIELDS or value["version"] != 1 or value["scope"] != scope
+            or type(value["through"]) is not int or type(value["after"]) is not int
+            or not 0 < value["after"] <= value["through"] < 2**63 - 1
+            or not isinstance(value["digest"], str) or not re.fullmatch(r"[a-f0-9]{64}", value["digest"])
+        ):
+            raise ValueError
+    except (AttributeError, TypeError, ValueError, RecursionError, binascii.Error) as exc:
+        raise ValueError("Invalid history cursor for this workspace and query") from exc
+    return value
+
+
+def _snapshot_digest(snapshot) -> str:
+    return contract_digest(dict(snapshot))
+
+
+def _encode_cursor(scope: str, snapshot, position: int) -> str:
+    return base64.urlsafe_b64encode(json.dumps({
+        "version": 1, "scope": scope, "through": snapshot["position"],
+        "digest": _snapshot_digest(snapshot), "after": position,
+    }, separators=(",", ":")).encode()).decode()
+
+
+def _summary(row) -> dict:
+    value = dict(row)
+    value.pop("position")
+    value.pop("sort_position", None)
+    value["title"] = _compact(value["title"], 100) or "Conversation without a settled prompt"
+    value["preview"] = _compact(value["preview"], 220)
+    return value
+
+
+def browse_sessions(journal, workspace: str, *, query: str | None = None, role: str = "any",
+                    since: str | None = None, before: str | None = None, cursor: str | None = None,
+                    limit: int = 20) -> dict:
+    """Page through parents or each parent's latest matching settled message."""
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("History page size must be between 1 and 100")
+    query = query.strip() if query is not None else None
+    if role not in {"any", "user", "assistant"} or (query is None and role != "any"):
+        raise ValueError("Search role must be any, user or assistant")
+    if query is not None and not 1 <= len(query) <= 160:
+        raise ValueError("History query must contain between 1 and 160 characters")
+    args = {"workspace": workspace, "query": query.casefold() if query else None, "role": role,
+            "since": _day(since, ""), "before": _day(before, "~")}
+    if args["since"] >= args["before"]:
+        raise ValueError("History start date must precede the end date")
+    scope = contract_digest(args)
+    pinned = _cursor_data(cursor, scope) if cursor is not None else None
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            if pinned:
+                snapshot = db.execute(f"{_SNAPSHOT} WHERE e.rowid=:pinned",
+                                      {"workspace": workspace, "pinned": pinned["through"]}).fetchone()
+                if snapshot is None or _snapshot_digest(snapshot) != pinned["digest"]:
+                    raise ValueError("History changed. Start a new search.")
+            else:
+                snapshot = db.execute(f"{_SNAPSHOT} ORDER BY e.rowid DESC LIMIT 1", args).fetchone()
+            if snapshot is None:
+                return {"sessions": [], "next_cursor": None}
+            db.create_function("history_match", 2, _match, deterministic=True)
+            rows = db.execute(_TURNS + (_SEARCH if query else _LIST), {
+                **args, "parent": None, "through": snapshot["position"],
+                "after": pinned["after"] if pinned else snapshot["position"] + 1, "limit": limit + 1,
+            }).fetchall()
+    except (FileNotFoundError, UninitializedJournal) as exc:
+        if pinned:
+            raise ValueError("History changed. Start a new search.") from exc
+        return {"sessions": [], "next_cursor": None}
+    next_cursor = _encode_cursor(scope, snapshot, rows[limit - 1]["sort_position"]) if len(rows) > limit else None
+    return {"sessions": [_summary(row) for row in rows[:limit]], "next_cursor": next_cursor}
+
+
+def show_session(journal, workspace: str, parent: str, *, limit: int = 8) -> dict:
+    """Inspect a parent and its exact current reopen target within this workspace."""
+    if type(limit) is not int or not 0 <= limit <= 50:
+        raise ValueError("History detail limit must be between 0 and 50")
+    args = {"workspace": workspace, "parent": parent, "through": 2**63 - 1, "limit": limit}
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            summary = db.execute(_TURNS + "SELECT * FROM summaries", args).fetchone()
+            if summary is not None:
+                rows = db.execute(_TURNS + """
+                    SELECT turns.id AS turn_id,turns.at AS settled_at,
+                           substr(json_extract(question.body,'$.display_prompt'),1,4000) AS prompt,
+                           substr(json_extract(reply.body,'$.response'),1,4000) AS response
+                    FROM turns JOIN events question ON question.rowid=turns.start
+                    JOIN events reply ON reply.rowid=turns.position
+                    WHERE state='settled' ORDER BY position DESC LIMIT :limit
+                """, args).fetchall() if limit else ()
+                return {**_summary(summary), "turns": [dict(row) for row in reversed(rows)]}
+    except (FileNotFoundError, UninitializedJournal):
+        pass
+    raise ValueError("Unknown recorded session in this workspace")
