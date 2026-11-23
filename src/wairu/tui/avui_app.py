@@ -139,6 +139,7 @@ class WairuAvui:
         self._append(TranscriptRole.USER, text)
 
     def recorded_turn_cancelled(self) -> None:
+        self.foreground_job_id = None
         self._settle_stream(TranscriptStatus.CANCELLED)
         self.status.set_text("Turn cancelled")
 

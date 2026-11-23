@@ -3504,9 +3504,10 @@ class ToolDispatcher:
     async def _collect_foreground(self, foreground, step, call_id):
         try:
             row = await asyncio.to_thread(foreground.inspect)
-            await self._emit_tool_activity("run_command", {
-                "job_id": foreground.job_id, "step": step, "call_id": call_id,
-            }, row["attachment"])
+            if row["state"] in ("queued", "running") or row["attachment"] == "detached":
+                await self._emit_tool_activity("run_command", {
+                    "job_id": foreground.job_id, "step": step, "call_id": call_id,
+                }, row["attachment"])
             return await foreground.collect()
         except asyncio.CancelledError:
             await foreground.cancel()
