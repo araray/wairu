@@ -61,9 +61,10 @@ main()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
-@pytest.mark.parametrize("pooled", [False, True], ids=["exact", "pool"])
+@pytest.mark.parametrize(("pooled", "fixed"), [(False, False), (True, False), (True, True)],
+                         ids=["exact", "pool", "fixed-pool"])
 def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
-    tmp_path, monkeypatch, pooled
+    tmp_path, monkeypatch, pooled, fixed
 ):
     pytest.importorskip("openai")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -157,6 +158,7 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
         env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         config = tmp_path / "wairu.toml"
         route = "pool:review" if pooled else f"deepseek/{fixture.MODEL}"
+        order = 'order="fixed"\n' if fixed else ""
         with config.open("a") as stream:
             if pooled:
                 stream.write(
@@ -168,6 +170,7 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
                 f"\n[wairu.council.presets.release]\nrevision=1\nmax_rounds=2\n"
                 f'seats=["primary={route}", "second=deepseek/deepseek-chat"]\n'
                 f'facilitator="deepseek/{fixture.MODEL}"\n'
+                f"{order}"
                 '[wairu.council.presets.release.roles]\nprimary="wairu/council/roles/verifier"\n'
             )
         original = config.read_text()
@@ -242,6 +245,10 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
         )
         partial = cli("council", "show", council)
         assert partial["status"] == "incomplete" and not partial["unconfirmed"]
+        if fixed:
+            assert partial["order"] == "fixed"
+            results = [row["body"]["record"]["seat"] for row in partial["events"] if row["kind"] == "seat.returned"]
+            assert results == ["primary", "second", "primary", "second"]
         cli("council", "resume", council, status=2)
         config.write_text(original.replace(f"{endpoint}/v1", f"{endpoint}/moved/v1"))
         cli(*command, *tracing, cut="after_memo", status=-signal.SIGKILL)

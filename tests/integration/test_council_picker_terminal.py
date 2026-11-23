@@ -161,8 +161,10 @@ def require_metered_streams():
         pytest.skip("requires llmcore scheduled guarded streams")
 
 
-@pytest.mark.parametrize(("with_role", "guarded_stream"), [(False, False), (True, False), (False, True)])
-def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, council_http, with_role, guarded_stream):
+@pytest.mark.parametrize(("with_role", "guarded_stream", "fixed"), [
+    (False, False, False), (True, False, False), (False, True, False), (False, True, True),
+], ids=["buffered", "role", "guarded", "fixed-guarded"])
+def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, council_http, with_role, guarded_stream, fixed):
     if with_role and not hasattr(pytest.importorskip("grimoire").Grimoire, "bind_role"):
         pytest.skip("requires versioned Grimoire voting roles")
     if guarded_stream:
@@ -204,6 +206,11 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
             (b"model on", b"\r"),
             (b"Name the seat", b"critic\r"),
             *(
+                [(b"Voting order", down * 5 + b"\r"), (b"fixed", b"\r"),
+                 (b"Move seat later", down * 2 + b"\r")]
+                if fixed else []
+            ),
+            *(
                 [
                     (b"Use this roster", b"\r"),
                     (b"Voting role", down + b"\r"),
@@ -239,14 +246,18 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
     assert memo["roster_preview"]["one_attempt_total_nusd"] > 0
     if guarded_stream:
         assert memo["transport"] == memo["roster_preview"]["transport"] == "guarded-text-stream-v2"
-    assert [(s["configured_instance"], s["resolved"]) for s in memo["seats"]] == [
+    routes = [
         ("aa-kimi", "kimi:moonshot-v1-8k"),
         ("ab-deep", "deepseek:deepseek-chat"),
     ]
+    assert [(s["configured_instance"], s["resolved"]) for s in memo["seats"]] == (routes[::-1] if fixed else routes)
     assert {(path, wire["model"]) for path, wire in calls} == {
         ("/east/v1/chat/completions", "moonshot-v1-8k"),
         ("/west/v1/chat/completions", "deepseek-chat"),
     }
+    if fixed:
+        assert memo["order"] == memo["roster_preview"]["order"] == "fixed"
+        assert [wire["model"] for _, wire in calls] == ["deepseek-chat", "moonshot-v1-8k"]
     for _, wire in calls:
         assert wire["stream"] is guarded_stream
         if with_role:

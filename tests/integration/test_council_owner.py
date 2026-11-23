@@ -170,6 +170,32 @@ def sent(directory):
     return [json.loads(line)[0] for line in (directory / "calls").read_text().splitlines()]
 
 
+def test_fixed_council_kill_keeps_settled_voter_and_queues_later_seats(workspace):
+    args = [*open_args()[:-1], "--seat", "last=beta/three", "--order", "fixed", "--record"]
+    with stopped_command(workspace, args, "first-two"):
+        assert sent(workspace) == ["one", "two"]
+    [row] = invoke(["council", "list"])
+    identifier = row["id"]
+    partial = invoke(["council", "show", identifier])
+    assert partial["status"] == "incomplete" and partial["order"] == "fixed"
+    assert [slot["seat"] for slot in partial["unconfirmed"]] == ["reviewer"]
+    resume = ["council", "resume", identifier]
+    invoke(resume, error="unconfirmed")
+    assert sent(workspace) == ["one", "two"]
+    trace_path = workspace / "ordered-recovery.jsonl"
+    memo = invoke([*resume, "--retry-unknown-at", str(partial["through_seq"]), "--trace-file", str(trace_path)])
+    assert sent(workspace) == ["one", "two", "two", "three", "moderator", "one", "two", "three"]
+    assert memo["status"] == "advisory" and memo["order"] == "fixed"
+    assert [r["publication"] for r in memo["rounds"]] == ["independent", "previous-round"]
+    assert [s["attempt"] for s in memo["rounds"][0]["seats"]] == [1, 2, 1]
+    ballots = [json.loads(json.loads(line)[-1]) for line in (workspace / "calls").read_text().splitlines()]
+    assert ballots[0] == ballots[1] == ballots[2] == ballots[3]
+    assert all(len(brief["previous_round"]) == 3 for brief in ballots[4:])
+    assert invoke(resume) == invoke(["council", "show", identifier]) == memo
+    timeline = invoke(["trace", "timeline", str(trace_path)])
+    assert any(row["kind"] == "council.opened" and row["order"] == "fixed" for row in timeline["events"])
+
+
 def wait_for_trace(path, kind):
     from wairu.sessions.trace import inspect_trace
 

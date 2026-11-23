@@ -42,6 +42,7 @@ class Provider:
         )
         return text, SimpleNamespace(
             provider=target.partition(":")[0],
+            configured_instance=target.partition("#")[2] or None,
             model=model,
             reported_model=wire[0] if wire else None,
             prompt_tokens=10,
@@ -110,6 +111,39 @@ def test_repeated_route_cannot_supply_two_distinct_supporters(tmp_path, monkeypa
 def test_invalid_roster_makes_no_calls(tmp_path, monkeypatch):
     result, provider = run_council(tmp_path, monkeypatch, ["one=p/a", "one=p/b"], {})
     assert result.exit_code != 0 and not provider.calls
+
+
+def test_voting_order_binds_the_preview_and_preset(tmp_path, monkeypatch):
+    from wairu.sessions.council_presets import resolve_preset, restore_preset
+
+    specs = ["one=p/a", "two=q/b"]
+    outcomes = {"p:a#p": ("A", "a"), "q:b#q": ("A", "b")}
+    concurrent, _ = run_council(tmp_path, monkeypatch, specs, outcomes, "--preview-roster")
+    fixed, provider = run_council(tmp_path, monkeypatch, specs, outcomes, "--preview-roster", "--order", "fixed")
+    assert concurrent.exit_code == fixed.exit_code == 0 and not provider.calls
+    baseline, ordered = (json.loads(result.stdout)["roster_preview"] for result in (concurrent, fixed))
+    assert "order" not in baseline and ordered["order"] == "fixed" and ordered["sha256"] != baseline["sha256"]
+    checked = ["--expect-roster", ordered["sha256"]]
+    for seats, flags in [(specs, []), (specs[::-1], ["--order", "fixed"])]:
+        stale, provider = run_council(tmp_path, monkeypatch, seats, outcomes, *checked, *flags)
+        assert stale.exit_code == 2 and "voting order differs" in stale.output and not provider.calls
+    run, provider = run_council(tmp_path, monkeypatch, specs, outcomes, *checked, "--order", "fixed")
+    assert run.exit_code == 0, (run.output, run.exception)
+    assert json.loads(run.stdout)["order"] == "fixed"
+    assert [target for _, target, _ in provider.calls] == list(outcomes)
+    assert len({brief for brief, _, _ in provider.calls}) == 1
+
+    preset = {"revision": 1, "seats": specs}
+    section = {"presets": {"team": preset}}
+    original = resolve_preset(section, "team").snapshot()
+    preset["order"] = "concurrent"
+    assert resolve_preset(section, "team").snapshot() == original
+    preset["order"] = "fixed"
+    snapshot = resolve_preset(section, "team").snapshot()
+    assert snapshot["sha256"] != original["sha256"] and restore_preset(snapshot).order == "fixed"
+    preset["order"] = "secretary"
+    with pytest.raises(ValueError, match="concurrent or fixed"):
+        resolve_preset(section, "team")
 
 
 def test_council_uses_selected_swarm_evidence_and_sealed_previous_round(tmp_path, monkeypatch):

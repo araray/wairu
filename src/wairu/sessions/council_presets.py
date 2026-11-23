@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from wairu.sessions.council import CouncilRosterChanged, Seat, parse_seats
+from wairu.sessions.council import CouncilRosterChanged, Seat, council_order, parse_seats
 from wairu.sessions.council_roles import seat_roles
 from wairu.sessions.journal import contract_digest
 
@@ -18,6 +18,7 @@ class CouncilPreset:
     rounds: int
     facilitator: Seat | None
     role_assignments: tuple[tuple[str, str], ...] = ()
+    order: str = "concurrent"
 
     @property
     def roles(self) -> dict[str, str]:
@@ -29,6 +30,7 @@ class CouncilPreset:
             "name": self.name,
             "revision": self.revision,
             **({"roles": self.roles} if self.role_assignments else {}),
+            **({"order": self.order} if self.order != "concurrent" else {}),
             "seats": [f"{s.name}={s.route_spec}" for s in self.seats],
             "max_rounds": self.rounds,
             "facilitator": self.facilitator.route_spec
@@ -70,7 +72,7 @@ def resolve_preset(section: dict, selector: str) -> CouncilPreset:
 def restore_preset(snapshot: dict) -> CouncilPreset:
     """Read the complete preset contract frozen by a host admission."""
     name = snapshot["name"]
-    fields = {key: snapshot[key] for key in ("revision", "seats", "max_rounds", "roles") if key in snapshot}
+    fields = {key: snapshot[key] for key in ("revision", "seats", "max_rounds", "roles", "order") if key in snapshot}
     if snapshot["facilitator"] is not None:
         fields["facilitator"] = snapshot["facilitator"]
     preset = resolve_preset({"presets": {name: fields}}, f"{name}@{snapshot['sha256']}")
@@ -83,7 +85,7 @@ def _read_preset(section: dict, name: str) -> CouncilPreset:
     if name not in preset_names(section):
         raise ValueError(f"Unknown council preset {name!r}")
     entry = section["presets"][name]
-    fields = {"revision", "seats", "max_rounds", "facilitator", "roles"}
+    fields = {"revision", "seats", "max_rounds", "facilitator", "roles", "order"}
     if not isinstance(entry, dict) or entry.keys() - fields:
         raise ValueError(f"Invalid fields in council preset {name!r}")
     revision, specs, rounds = entry.get("revision"), entry.get("seats"), entry.get("max_rounds", 1)
@@ -106,4 +108,5 @@ def _read_preset(section: dict, name: str) -> CouncilPreset:
     if not isinstance(roles, dict) or not all(isinstance(v, str) for v in roles.values()):
         raise ValueError("Preset roles must map voting seat names to qualified Grimoire role IDs")
     selected_roles = seat_roles([f"{key}={value}" for key, value in roles.items()], seats)
-    return CouncilPreset(name, revision, seats, rounds, facilitator, tuple(selected_roles.items()))
+    order = council_order(entry.get("order", "concurrent"))
+    return CouncilPreset(name, revision, seats, rounds, facilitator, tuple(selected_roles.items()), order=order)

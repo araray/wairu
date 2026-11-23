@@ -44,6 +44,7 @@ def enroll_council(client, ledger, preset, runtime, budget: str) -> dict:
         budget,
         limit,
         roles=roles,
+        order=preset.order,
         guarded_stream=True,
         bind_destinations=True,
     )
@@ -147,6 +148,7 @@ async def run_council(client_factory, runtime_factory, workflow_writer, step, ca
                         rounds=roster["rounds"],
                         seat_seconds=authority["seat_seconds"],
                         preset=authority["preset"],
+                        order=preset.order,
                         expected_roster=roster["sha256"],
                         reviewer_prompts_sha256=authority["prompts_sha256"],
                         role_selectors=preset.roles,

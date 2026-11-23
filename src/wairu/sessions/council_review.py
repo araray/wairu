@@ -69,6 +69,7 @@ PROFILED_WORKTREE_VERSION = 14
 PROFILED_POOL_WORKTREE_VERSION = 15
 WORKFLOW_COUNCIL_VERSION = 16
 WORKFLOW_POOL_COUNCIL_VERSION = 17
+ORDERED_VERSION = 18
 _STREAM_TRANSPORTS = {
     11: "guarded-text-stream-v1", SCHEDULED_STREAM_VERSION: SCHEDULED_STREAM_TRANSPORT,
     POOLED_STREAM_VERSION: POOLED_STREAM_TRANSPORT,
@@ -77,7 +78,7 @@ _STREAM_TRANSPORTS = {
     WORKFLOW_COUNCIL_VERSION: SCHEDULED_STREAM_TRANSPORT,
     WORKFLOW_POOL_COUNCIL_VERSION: POOLED_STREAM_TRANSPORT,
 }
-OWNER_VERSIONS = frozenset(range(3, WORKFLOW_POOL_COUNCIL_VERSION + 1))
+OWNER_VERSIONS = frozenset(range(3, ORDERED_VERSION + 1))
 
 
 def pause_council(writer, number, revision, seal, after=0, operation=None):
@@ -143,6 +144,22 @@ class CouncilReview:
             or self.opened.get("version") not in OWNER_VERSIONS
         ):
             raise ValueError("This council was not opened for owner review")
+        if self.ordered:
+            opened, roster = self.opened, self.opened.get("roster_preview")
+            base = self.base_version
+            if (
+                type(base) is not int
+                or (base != LIVE_VERSION and not SCHEDULED_STREAM_VERSION <= base <= WORKFLOW_POOL_COUNCIL_VERSION)
+                or opened.get("order") != "fixed" or type(opened.get("pause_between_rounds")) is not bool
+                or not isinstance(roster, dict) or roster.get("order") != opened["order"]
+                or roster.get("sha256") != contract_digest({
+                    key: val for key, val in roster.items() if key not in {"sha256", "ballot_instructions"}
+                })
+                or [row["name"] for row in opened["pinned_seats"]]
+                != [row["name"] for row in roster["seats"] if row["role"] == "voter"]
+                or (opened.get("preset") and opened["preset"].get("order") != opened["order"])
+            ):
+                raise ValueError("Recorded council has an invalid fixed order roster")
         version = self.opened.get("source_protocol") if self.live else self.opened["version"]
         if self.live and version not in range(3, WORKSPACE_SOURCE_PROTOCOL + 1):
             raise ValueError("Recorded council is missing its source protocol")
@@ -232,12 +249,20 @@ class CouncilReview:
         return [e for e in self.events if e["kind"] == "round.sealed"]
 
     @property
+    def ordered(self) -> bool:
+        return self.opened["version"] == ORDERED_VERSION
+
+    @property
+    def base_version(self) -> int | None:
+        return self.opened.get("base_version") if self.ordered else self.opened["version"]
+
+    @property
     def live(self) -> bool:
         return self.opened["version"] >= LIVE_VERSION
 
     @property
     def stream_transport(self) -> str | None:
-        return _STREAM_TRANSPORTS.get(self.opened["version"])
+        return _STREAM_TRANSPORTS.get(self.base_version)
 
     @property
     def pooled(self) -> bool:
@@ -245,16 +270,16 @@ class CouncilReview:
 
     @property
     def profiled_worktree(self) -> bool:
-        return self.opened["version"] in {PROFILED_WORKTREE_VERSION, PROFILED_POOL_WORKTREE_VERSION}
+        return self.base_version in {PROFILED_WORKTREE_VERSION, PROFILED_POOL_WORKTREE_VERSION}
 
     @property
     def workflow_owned(self) -> bool:
-        return self.opened["version"] in {WORKFLOW_COUNCIL_VERSION, WORKFLOW_POOL_COUNCIL_VERSION}
+        return self.base_version in {WORKFLOW_COUNCIL_VERSION, WORKFLOW_POOL_COUNCIL_VERSION}
 
     @property
     def automatic(self) -> bool:
         return self.workflow_owned or self.profiled_worktree or (
-            self.pooled and not self.opened["pause_between_rounds"]
+            (self.pooled or self.ordered) and not self.opened["pause_between_rounds"]
         )
 
     @property
@@ -462,6 +487,8 @@ class CouncilReview:
         }
         if active is not None:
             report["active"] = active
+        if self.ordered:
+            report["order"] = self.opened["order"]
         if transport := self.stream_transport:
             report.update(transport=transport, budget_id=self.opened["budget_id"])
         if self.pooled and self.writer:

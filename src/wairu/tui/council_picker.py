@@ -61,6 +61,7 @@ class CouncilPicker:
         self.roles = {}
         self.moderator = None
         self.rounds = 1
+        self.order = "concurrent"
         self.question = ""
         self.options = []
         self.pause_rounds = False
@@ -89,6 +90,7 @@ class CouncilPicker:
         self.roles = dict(prior.roles)
         self.budget, self.pause_rounds = prior.budget, prior.pause_rounds
         self.guarded_stream = prior.guarded_stream
+        self.order = prior.order
         self.seats, self.rounds, self.moderator = list(prior.seats), prior.rounds, prior.moderator
         self.cite_reads = list(prior.cite_reads)
         if prior.selected is None:
@@ -179,7 +181,12 @@ class CouncilPicker:
         if self.rounds > 1:
             label = self.moderator.target if self.moderator else "none"
             choices.append((f"Facilitator · {label}", partial(self.instances, True)))
+        choices.append((f"Voting order · {self.order}", self.toggle_order))
         self.menu("Council seats", [*choices, ("Choose a preset", self.home)])
+
+    def toggle_order(self):
+        self.order = "fixed" if self.order == "concurrent" else "concurrent"
+        self.custom()
 
     def choose_rounds(self):
         self.menu(
@@ -201,6 +208,16 @@ class CouncilPicker:
             self.seats.pop(index)
             self.custom()
 
+        def move(to):
+            self.seats[index], self.seats[to] = self.seats[to], self.seats[index]
+            self.custom()
+
+        moves = []
+        if self.order == "fixed":
+            if index > 0:
+                moves.append(("Move seat earlier", partial(move, index - 1)))
+            if index < len(self.seats) - 1:
+                moves.append(("Move seat later", partial(move, index + 1)))
         self.menu(
             f"Edit {seat.name}",
             [
@@ -209,6 +226,7 @@ class CouncilPicker:
                     "Voting role · " + self.roles.get(seat.name, "independent review"),
                     partial(self.choose_role, index),
                 ),
+                *moves,
                 ("Remove seat", remove),
                 ("Back", self.custom),
             ],
@@ -526,14 +544,18 @@ class CouncilPicker:
             if self.selected:
                 preset = self.selected
                 seats, moderator, rounds = preset.seats, preset.facilitator, preset.rounds
+                order = preset.order
                 args.extend(("--preset", f"{preset.name}@{preset.snapshot()['sha256']}"))
             else:
                 seats, moderator, rounds = self.seats, self.moderator, self.rounds
+                order = self.order
                 specs = [f"{s.name}={s.route_spec}" for s in seats]
                 parse_seats(specs)
                 for spec in specs:
                     args.extend(("--seat", spec))
                 args.extend(("--max-rounds", str(rounds)))
+                if order == "fixed":
+                    args.extend(("--order", order))
                 if moderator:
                     args.extend(("--facilitator", moderator.route_spec))
             selectors = self.selected.roles if self.selected else self.roles
@@ -568,11 +590,14 @@ class CouncilPicker:
                 selectors=selectors,
                 runtime=self.session._require_grimoire_runtime() if selectors else None,
                 guarded_stream=self.guarded_stream,
+                order=order,
             )
             args.extend(("--expect-roster", report["sha256"]))
             lines = [self.question, *[f"  {i}. {v}" for i, v in enumerate(self.options, 1)], ""]
             if self.selected:
                 lines.append(f"Preset {self.selected.name} · revision {self.selected.revision}")
+            if order == "fixed":
+                lines.append("Voting order · one at a time in roster order")
             possible = "possible " if "all_candidates_total_nusd" in report else ""
             lines.append(
                 f"{report['voting_seats']} voting seats · {report['distinct_voting_routes']} configured routes"

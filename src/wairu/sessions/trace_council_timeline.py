@@ -61,6 +61,8 @@ class CouncilTimeline:
                 if isinstance(member, dict) and isinstance(member.get("seat"), str)
             }
             entry["seats"] = len(self.roster)
+            if body.get("order") == "fixed":
+                entry["order"] = "fixed"
         for key, value in (("round", body.get("round", body.get("for_round"))),
                            ("brief_revision", body.get("brief_revision"))):
             if _positive(value):

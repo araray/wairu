@@ -18,9 +18,17 @@ from typing import Any
 
 from wairu.sessions.coding_pool import CodingPool, checked_destination
 from wairu.sessions.council_review import (
-    LIVE_VERSION, POOLED_STREAM_TRANSPORT, POOLED_STREAM_VERSION, PROFILED_POOL_WORKTREE_VERSION,
-    PROFILED_WORKTREE_VERSION, SCHEDULED_STREAM_TRANSPORT,
-    SCHEDULED_STREAM_VERSION, WORKFLOW_COUNCIL_VERSION, WORKFLOW_POOL_COUNCIL_VERSION, CouncilReview,
+    LIVE_VERSION,
+    ORDERED_VERSION,
+    POOLED_STREAM_TRANSPORT,
+    POOLED_STREAM_VERSION,
+    PROFILED_POOL_WORKTREE_VERSION,
+    PROFILED_WORKTREE_VERSION,
+    SCHEDULED_STREAM_TRANSPORT,
+    SCHEDULED_STREAM_VERSION,
+    WORKFLOW_COUNCIL_VERSION,
+    WORKFLOW_POOL_COUNCIL_VERSION,
+    CouncilReview,
 )
 from wairu.sessions.council_roles import BASE_SPELL, voter_roles
 from wairu.sessions.council_search import check_search_grants
@@ -139,14 +147,21 @@ class CouncilChargeChanged(ValueError):
 TEXT_COUNCIL_TYPES = frozenset({"chat", "completion", "code", "multimodal"})
 
 
+def council_order(value: str) -> str:
+    if value not in ("concurrent", "fixed"):
+        raise ValueError("Choose concurrent or fixed council order")
+    return value
+
+
 def council_roster(
     llm: Any, seats: list[Seat] | tuple[Seat, ...], facilitator: Seat | None,
     rounds: int, budget_id: str | None, output_limit: int | None, *, roles: dict | None = None,
-    guarded_stream: bool = False, bind_destinations: bool = False,
+    guarded_stream: bool = False, bind_destinations: bool = False, order: str = "concurrent",
 ) -> tuple[list[Seat], Seat | None, dict]:
     """Preview exact configured routes and local card prices without submitting requests."""
     from llmcore.routing.reservations import SpendError, SpendQuote
 
+    fixed = council_order(order) == "fixed"
     pin = partial(Seat.pin, llm=llm, output_limit=output_limit, guarded_stream=guarded_stream,
                   bind_destinations=bind_destinations)
     pinned = [pin(seat) for seat in seats]
@@ -200,6 +215,7 @@ def council_roster(
             voting_routes.add((seat.instance, seat.model))
     projection = {
         "schema": "wairu.council.roster.v1",
+        **({"order": order} if fixed else {}),
         **({"transport": POOLED_STREAM_TRANSPORT if pooled else SCHEDULED_STREAM_TRANSPORT}
            if guarded_stream else {}),
         **({"voter_roles": roles} if roles else {}),
@@ -502,7 +518,10 @@ async def deliberate(
     reviewer_prompts_sha256: str | None = None,
     workflow_effect: dict | None = None,
     item_budget_nusd: int | None = None,
+    order: str = "concurrent",
 ) -> dict:
+    order = previous.opened.get("order", "concurrent") if previous else order
+    fixed = council_order(order) == "fixed"
     if review_between_rounds and (writer is None or (not previous and rounds < 2)):
         raise ValueError("Owner review requires recording and at least two rounds")
     if facilitator and rounds < 2:
@@ -519,9 +538,10 @@ async def deliberate(
         or review_between_rounds or intent or source_packet
     ):
         raise ValueError("A workflow council requires its original guarded roster and brief")
-    owner_review = review_between_rounds or pooled or profiled or workflow_owned
+    owner_review = review_between_rounds or pooled or profiled or workflow_owned or (fixed and writer is not None)
     pause_between_rounds = (
-        False if profiled or workflow_owned else previous.opened["pause_between_rounds"] if previous and previous.pooled
+        False if profiled or workflow_owned
+        else previous.opened["pause_between_rounds"] if previous and (previous.pooled or previous.ordered)
         else review_between_rounds
     )
     transport = previous.stream_transport if previous else (
@@ -592,11 +612,11 @@ async def deliberate(
             raise ValueError("This llmcore build must support pinned targets and chat_with_usage.")
         if budget_id:
             require_guarded_chat(llm, stream=guarded_stream, scheduled=scheduled)
-        if expected_roster is not None or (guarded_stream and previous is None):
+        if expected_roster is not None or ((guarded_stream or fixed) and previous is None):
             try:
                 seats, facilitator, preview = council_roster(
                     llm, seats, facilitator, rounds, budget_id, output_limit, roles=roles,
-                    guarded_stream=guarded_stream, bind_destinations=workflow_owned or bool(
+                    order=order, guarded_stream=guarded_stream, bind_destinations=workflow_owned or bool(
                         evidence and evidence.get("reviewer_profile_version") == 2
                     ),
                 )
@@ -607,7 +627,7 @@ async def deliberate(
             if roles:
                 preview["ballot_instructions"] = system
             if expected_roster is not None and preview["sha256"] != expected_roster:
-                raise CouncilRosterChanged("Preview the roster again. A route, role, price or transport changed.")
+                raise CouncilRosterChanged("Preview the roster again. A route, role, price or transport changed, or the voting order differs.")
         elif preset or owner_review or roles:
             pinned = [
                 seat.pin(llm, output_limit, guarded_stream=guarded_stream) if seat.name in review_seats else seat
@@ -844,7 +864,8 @@ async def deliberate(
             "open",
             "council.opened",
             {
-                "version": opening_version,
+                "version": ORDERED_VERSION if fixed and owner_review else opening_version,
+                **({"order": order, "base_version": opening_version} if fixed and owner_review else {}),
                 **({"workflow": workflow_effect} if workflow_owned else {}),
                 **({"transport": transport} if transport else {}),
                 **(
@@ -857,7 +878,7 @@ async def deliberate(
                         "facilitator_system": facilitator_system,
                         "pinned_seats": [s.record() for s in seats],
                         "pinned_facilitator": facilitator.record() if facilitator else None,
-                        **({"pause_between_rounds": pause_between_rounds} if pooled else {}),
+                        **({"pause_between_rounds": pause_between_rounds} if pooled or fixed else {}),
                     }
                     if owner_review
                     else {}
@@ -1072,15 +1093,24 @@ async def deliberate(
                     ensure_ascii=False,
                     sort_keys=sort_brief_keys,
                 )
-        try:
-            async with asyncio.TaskGroup() as group:
-                tasks = [group.create_task(consult(seat, briefs[seat.name], number)) for seat in seats]
-        except* CouncilChargeChanged as charges:
-            raise charges.exceptions[0] from None
+        if fixed:
+            records = []
+            for seat in seats:
+                records.append(await consult(seat, briefs[seat.name], number))
+                if pause_seq is not None:
+                    break
+        else:
+            try:
+                async with asyncio.TaskGroup() as group:
+                    tasks = [group.create_task(consult(seat, briefs[seat.name], number)) for seat in seats]
+            except* CouncilChargeChanged as charges:
+                raise charges.exceptions[0] from None
+            records = [task.result() for task in tasks]
         if pause_seq is not None:
             return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()
-        records = [task.result() for task in tasks]
         decision = summarize_round(question, options, seats, records)
+        if fixed:
+            decision["order"] = order
         decision["publication"] = "independent" if number == 1 else "previous-round"
         if source_refresh:
             decision["publication"] = "source-refresh"

@@ -2439,6 +2439,13 @@ the deployment's model ID, and name the seat. A custom roster needs at least two
 distinct seat names. For a second or third round, you can also select a facilitator
 and pause after each nonfinal round for an owner decision.
 
+Set **Voting order** to **fixed** to send requests one at a time. Select a seat
+and use **Move seat earlier** or **Move seat later** to change its position.
+The CLI equivalent is `--order fixed`, where the order of `--seat` flags is the
+voting order. A TOML preset can set `order = "fixed"` and uses its `seats` array
+as written. Concurrent voting is the default. In either order, voters see
+sealed ballots from the previous round.
+
 Enter the question and at least two distinct alternatives. To share a spending
 limit, enter a workspace budget ID from `wairu budget create`. **Preview council**
 lists each seat’s configured instance, underlying adapter, model and price per
@@ -2465,11 +2472,16 @@ wairu council run --preset migration --question-file migration.md \
 ```
 
 The digest covers ordered participants, instance and adapter identities, model
-IDs, tariffs, round count, output limit, budget ID and the guarded stream
-selection when enabled. The AVUI also pins the
+IDs, tariffs, round count, output limit, budget ID, fixed voting order and guarded
+stream selection when enabled. The AVUI also pins the
 revision and content of a selected preset. Admission checks the roster again
 before the first vote. When it changes, reopen the preview. The picker preserves
 your question, options and budget. You can read the admitted roster in the saved memo.
+
+Run `wairu council show ID` to inspect an interrupted recorded council. Resume
+with `wairu council resume ID`. Completed voters keep their ballots. If one
+request has an unconfirmed outcome, the display provides the journal cursor for
+`--retry-unknown-at`. Later seats await that decision in a fixed-order council.
 
 The displayed USD total assumes full priced input and one transport attempt per
 scheduled call. An unknown card price is shown as unknown. Actual charges depend
