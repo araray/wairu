@@ -62,7 +62,7 @@ main()
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
 @pytest.mark.parametrize(("pooled", "fixed"), [(False, False), (True, False), (True, True)],
-                         ids=["exact", "pool", "fixed-pool"])
+                         ids=["exact", "pool", "latest-pool"])
 def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
     tmp_path, monkeypatch, pooled, fixed
 ):
@@ -111,6 +111,8 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
                     }
                 )
             primary = body["model"] == fixture.MODEL
+            if fixed and [prior["seat"] for prior in brief["earlier_ballots"]] != ([] if primary else ["primary"]):
+                raise ValueError("The workflow voter did not receive the preceding ballot")
             if (
                 primary
                 and "For each viable option, identify an observable acceptance condition."
@@ -158,7 +160,7 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
         env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         config = tmp_path / "wairu.toml"
         route = "pool:review" if pooled else f"deepseek/{fixture.MODEL}"
-        order = 'order="fixed"\n' if fixed else ""
+        order = 'order="fixed"\nknowledge="latest"\n' if fixed else ""
         with config.open("a") as stream:
             if pooled:
                 stream.write(
@@ -246,7 +248,7 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
         partial = cli("council", "show", council)
         assert partial["status"] == "incomplete" and not partial["unconfirmed"]
         if fixed:
-            assert partial["order"] == "fixed"
+            assert partial["order"] == "fixed" and partial["knowledge"] == "latest"
             results = [row["body"]["record"]["seat"] for row in partial["events"] if row["kind"] == "seat.returned"]
             assert results == ["primary", "second", "primary", "second"]
         cli("council", "resume", council, status=2)

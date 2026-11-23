@@ -2446,6 +2446,13 @@ voting order. A TOML preset can set `order = "fixed"` and uses its `seats` array
 as written. Concurrent voting is the default. In either order, voters see
 sealed ballots from the previous round.
 
+With fixed order, set **Ballot visibility** to **earlier voters in this round**
+to let later voters respond to eligible ballots as they arrive. The CLI setting
+is `--knowledge latest` and the preset field is `knowledge = "latest"`. A later
+voter can read another ballot only when it has access to all passages granted
+to that ballot's author. The private council timeline links the included or
+withheld outcome to the original return receipt.
+
 Enter the question and at least two distinct alternatives. To share a spending
 limit, enter a workspace budget ID from `wairu budget create`. **Preview council**
 lists each seat’s configured instance, underlying adapter, model and price per

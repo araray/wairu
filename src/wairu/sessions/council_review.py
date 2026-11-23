@@ -70,6 +70,7 @@ PROFILED_POOL_WORKTREE_VERSION = 15
 WORKFLOW_COUNCIL_VERSION = 16
 WORKFLOW_POOL_COUNCIL_VERSION = 17
 ORDERED_VERSION = 18
+LATEST_KNOWLEDGE_VERSION = 19
 _STREAM_TRANSPORTS = {
     11: "guarded-text-stream-v1", SCHEDULED_STREAM_VERSION: SCHEDULED_STREAM_TRANSPORT,
     POOLED_STREAM_VERSION: POOLED_STREAM_TRANSPORT,
@@ -78,7 +79,7 @@ _STREAM_TRANSPORTS = {
     WORKFLOW_COUNCIL_VERSION: SCHEDULED_STREAM_TRANSPORT,
     WORKFLOW_POOL_COUNCIL_VERSION: POOLED_STREAM_TRANSPORT,
 }
-OWNER_VERSIONS = frozenset(range(3, ORDERED_VERSION + 1))
+OWNER_VERSIONS = frozenset(range(3, LATEST_KNOWLEDGE_VERSION + 1))
 
 
 def pause_council(writer, number, revision, seal, after=0, operation=None):
@@ -147,17 +148,21 @@ class CouncilReview:
         if self.ordered:
             opened, roster = self.opened, self.opened.get("roster_preview")
             base = self.base_version
+            knowledge = "latest" if opened["version"] == LATEST_KNOWLEDGE_VERSION else None
+            preset = opened.get("preset")
             if (
                 type(base) is not int
                 or (base != LIVE_VERSION and not SCHEDULED_STREAM_VERSION <= base <= WORKFLOW_POOL_COUNCIL_VERSION)
                 or opened.get("order") != "fixed" or type(opened.get("pause_between_rounds")) is not bool
+                or opened.get("knowledge") != knowledge
                 or not isinstance(roster, dict) or roster.get("order") != opened["order"]
+                or roster.get("knowledge") != knowledge
                 or roster.get("sha256") != contract_digest({
                     key: val for key, val in roster.items() if key not in {"sha256", "ballot_instructions"}
                 })
                 or [row["name"] for row in opened["pinned_seats"]]
                 != [row["name"] for row in roster["seats"] if row["role"] == "voter"]
-                or (opened.get("preset") and opened["preset"].get("order") != opened["order"])
+                or (preset and (preset.get("order") != opened["order"] or preset.get("knowledge") != knowledge))
             ):
                 raise ValueError("Recorded council has an invalid fixed order roster")
         version = self.opened.get("source_protocol") if self.live else self.opened["version"]
@@ -250,7 +255,11 @@ class CouncilReview:
 
     @property
     def ordered(self) -> bool:
-        return self.opened["version"] == ORDERED_VERSION
+        return self.opened["version"] in (ORDERED_VERSION, LATEST_KNOWLEDGE_VERSION)
+
+    @property
+    def knowledge(self) -> str:
+        return "latest" if self.opened["version"] == LATEST_KNOWLEDGE_VERSION else "previous-round"
 
     @property
     def base_version(self) -> int | None:
@@ -386,6 +395,8 @@ class CouncilReview:
                 "rounds": [event["body"]["decision"] for event in self.seals],
                 "seats": [], "question": self.active_question(), "options": self.opened["options"],
                 "brief_revision": boundary["brief_revision"], "recommendation": None,
+                **({"order": "fixed"} if self.ordered else {}),
+                **({"knowledge": self.knowledge} if self.knowledge == "latest" else {}),
                 **({"voter_roles": self.opened["voter_roles"]} if "voter_roles" in self.opened else {}),
                 "ended_by_pause": request,
                 "interrupted_round": {
@@ -489,6 +500,8 @@ class CouncilReview:
             report["active"] = active
         if self.ordered:
             report["order"] = self.opened["order"]
+        if self.knowledge == "latest":
+            report["knowledge"] = self.knowledge
         if transport := self.stream_transport:
             report.update(transport=transport, budget_id=self.opened["budget_id"])
         if self.pooled and self.writer:

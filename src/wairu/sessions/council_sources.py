@@ -522,17 +522,20 @@ def granted_references(packet, passages):
     }
 
 
+def scoped_ballots(ballots: list[dict], packet: dict, allowed: list[str]) -> list[dict]:
+    """Ballot text can repeat any passage its author was allowed to receive."""
+    permitted = set(allowed)
+    return [
+        row if permitted.issuperset(packet["seats"][row["seat"]])
+        else {"seat": row["seat"], "status": "withheld", "ballot": None}
+        for row in ballots
+    ]
+
+
 def scoped_material(material: dict, packet: dict, allowed: list[str]) -> dict:
-    """Prior ballot text may repeat any of the passages its author received."""
     scoped = dict(material)
     if previous := material.get("previous_round"):
-        permitted = set(allowed)
-        scoped["previous_round"] = [
-            row
-            if permitted.issuperset(packet["seats"][row["seat"]])
-            else {"seat": row["seat"], "status": "withheld", "ballot": None}
-            for row in previous
-        ]
+        scoped["previous_round"] = scoped_ballots(previous, packet, allowed)
     passages = [packet["entries"][key] for key in allowed]
     scoped["source_passages"] = passages
     scoped.update({f"source_{key}": value for key, value in granted_references(packet, passages).items()})

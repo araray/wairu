@@ -18,6 +18,7 @@ from typing import Any
 
 from wairu.sessions.coding_pool import CodingPool, checked_destination
 from wairu.sessions.council_review import (
+    LATEST_KNOWLEDGE_VERSION,
     LIVE_VERSION,
     ORDERED_VERSION,
     POOLED_STREAM_TRANSPORT,
@@ -30,11 +31,11 @@ from wairu.sessions.council_review import (
     WORKFLOW_POOL_COUNCIL_VERSION,
     CouncilReview,
 )
-from wairu.sessions.council_roles import BASE_SPELL, voter_roles
+from wairu.sessions.council_roles import voter_roles, voter_system
 from wairu.sessions.council_search import check_search_grants
 from wairu.sessions.council_sources import (
     MIXED_SCHEMA, WORKSPACE_SCHEMA, WORKSPACE_SOURCE_PROTOCOL, bind_citations, granted_references,
-    mixed_sources, passage_type, scoped_material, source_origin,
+    mixed_sources, passage_type, scoped_ballots, scoped_material, source_origin,
 )
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest, default_journal
 from wairu.sessions.spending import BudgetGuard, BudgetLedger, require_guarded_chat
@@ -153,15 +154,25 @@ def council_order(value: str) -> str:
     return value
 
 
+def council_knowledge(value: str, order: str) -> str:
+    if value not in ("previous-round", "latest"):
+        raise ValueError("Choose previous-round or latest council knowledge")
+    if value == "latest" and order != "fixed":
+        raise ValueError("Latest council knowledge requires fixed voting order")
+    return value
+
+
 def council_roster(
     llm: Any, seats: list[Seat] | tuple[Seat, ...], facilitator: Seat | None,
     rounds: int, budget_id: str | None, output_limit: int | None, *, roles: dict | None = None,
     guarded_stream: bool = False, bind_destinations: bool = False, order: str = "concurrent",
+    knowledge: str = "previous-round",
 ) -> tuple[list[Seat], Seat | None, dict]:
     """Preview exact configured routes and local card prices without submitting requests."""
     from llmcore.routing.reservations import SpendError, SpendQuote
 
     fixed = council_order(order) == "fixed"
+    latest = council_knowledge(knowledge, order) == "latest"
     pin = partial(Seat.pin, llm=llm, output_limit=output_limit, guarded_stream=guarded_stream,
                   bind_destinations=bind_destinations)
     pinned = [pin(seat) for seat in seats]
@@ -216,6 +227,7 @@ def council_roster(
     projection = {
         "schema": "wairu.council.roster.v1",
         **({"order": order} if fixed else {}),
+        **({"knowledge": knowledge} if latest else {}),
         **({"transport": POOLED_STREAM_TRANSPORT if pooled else SCHEDULED_STREAM_TRANSPORT}
            if guarded_stream else {}),
         **({"voter_roles": roles} if roles else {}),
@@ -519,9 +531,12 @@ async def deliberate(
     workflow_effect: dict | None = None,
     item_budget_nusd: int | None = None,
     order: str = "concurrent",
+    knowledge: str = "previous-round",
 ) -> dict:
     order = previous.opened.get("order", "concurrent") if previous else order
     fixed = council_order(order) == "fixed"
+    knowledge = previous.knowledge if previous else knowledge
+    latest = council_knowledge(knowledge, order) == "latest"
     if review_between_rounds and (writer is None or (not previous and rounds < 2)):
         raise ValueError("Owner review requires recording and at least two rounds")
     if facilitator and rounds < 2:
@@ -554,7 +569,7 @@ async def deliberate(
         facilitator_system = previous.opened.get("facilitator_system")
         roles = previous.opened.get("voter_roles", {})
     else:
-        system = runtime.render_system(BASE_SPELL)
+        system = voter_system(runtime, knowledge)
         if workflow_owned:
             system += WORKFLOW_EVIDENCE_GUIDANCE
         try:
@@ -616,7 +631,8 @@ async def deliberate(
             try:
                 seats, facilitator, preview = council_roster(
                     llm, seats, facilitator, rounds, budget_id, output_limit, roles=roles,
-                    order=order, guarded_stream=guarded_stream, bind_destinations=workflow_owned or bool(
+                    order=order, knowledge=knowledge, guarded_stream=guarded_stream,
+                    bind_destinations=workflow_owned or bool(
                         evidence and evidence.get("reviewer_profile_version") == 2
                     ),
                 )
@@ -627,7 +643,9 @@ async def deliberate(
             if roles:
                 preview["ballot_instructions"] = system
             if expected_roster is not None and preview["sha256"] != expected_roster:
-                raise CouncilRosterChanged("Preview the roster again. A route, role, price or transport changed, or the voting order differs.")
+                raise CouncilRosterChanged(
+                    "Preview the roster again. A route, role, price or transport changed, or the voting order or knowledge differs."
+                )
         elif preset or owner_review or roles:
             pinned = [
                 seat.pin(llm, output_limit, guarded_stream=guarded_stream) if seat.name in review_seats else seat
@@ -644,6 +662,8 @@ async def deliberate(
     revision = 1
     first_round = 1
     returned = {}
+    return_sequences = {}
+    previous_starts = {}
     carried = {}
     prior_agenda = None
     attempts = {}
@@ -715,6 +735,10 @@ async def deliberate(
             if event["kind"] in {"seat.returned", "seat.carried"}:
                 row = event["body"]["record"]
                 returned[row["seat"]] = row
+                if latest and event["kind"] == "seat.returned":
+                    return_sequences[row["seat"]] = event["seq"]
+            elif latest and event["kind"] == "seat.started":
+                previous_starts[event["body"]["seat"]] = event["body"]
             elif event["kind"] == "facilitator.returned":
                 prior_agenda = event["body"]
     if owner_review:
@@ -853,19 +877,23 @@ async def deliberate(
         if source_packet and source_packet["schema"] == WORKSPACE_SCHEMA:
             review_version = WORKSPACE_SOURCE_PROTOCOL
         if workflow_owned:
-            opening_version = WORKFLOW_POOL_COUNCIL_VERSION if pooled else WORKFLOW_COUNCIL_VERSION
+            base_version = WORKFLOW_POOL_COUNCIL_VERSION if pooled else WORKFLOW_COUNCIL_VERSION
         elif profiled:
-            opening_version = PROFILED_POOL_WORKTREE_VERSION if pooled else PROFILED_WORKTREE_VERSION
+            base_version = PROFILED_POOL_WORKTREE_VERSION if pooled else PROFILED_WORKTREE_VERSION
         elif owner_review:
-            opening_version = POOLED_STREAM_VERSION if pooled else SCHEDULED_STREAM_VERSION if scheduled else LIVE_VERSION
+            base_version = POOLED_STREAM_VERSION if pooled else SCHEDULED_STREAM_VERSION if scheduled else LIVE_VERSION
         else:
-            opening_version = 2 if facilitator or preset or trace or guarded_stream else 1
+            base_version = 2 if facilitator or preset or trace or guarded_stream else 1
+        opening_version = base_version
+        if fixed and owner_review:
+            opening_version = LATEST_KNOWLEDGE_VERSION if latest else ORDERED_VERSION
         await publish(
             "open",
             "council.opened",
             {
-                "version": ORDERED_VERSION if fixed and owner_review else opening_version,
-                **({"order": order, "base_version": opening_version} if fixed and owner_review else {}),
+                "version": opening_version,
+                **({"order": order, "base_version": base_version} if fixed and owner_review else {}),
+                **({"knowledge": knowledge} if latest else {}),
                 **({"workflow": workflow_effect} if workflow_owned else {}),
                 **({"transport": transport} if transport else {}),
                 **(
@@ -940,7 +968,11 @@ async def deliberate(
             )
         return None
 
-    async def consult(seat: Seat, brief: str, number: int) -> dict | None:
+    async def consult(seat: Seat, brief: str, number: int, peer_ballots: list[dict] | None = None) -> dict | None:
+        brief_digest = hashlib.sha256(brief.encode()).hexdigest()
+        if prior := previous_starts.get(seat.name):
+            if prior["brief_sha256"] != brief_digest or prior.get("peer_ballots") != peer_ballots:
+                raise ValueError("The recorded voter brief or earlier ballot receipts changed")
         if seat.name in returned:
             return returned[seat.name]
         if seat.name in carried:
@@ -954,7 +986,6 @@ async def deliberate(
             suffix = f"/attempt/{attempt}" if attempt > 1 else ""
             guard = await guard_for(f"round/{number}/seat/{seat.name}{suffix}")
             source_ids = source_packet["seats"][seat.name] if source_packet else []
-            brief_digest = hashlib.sha256(brief.encode()).hexdigest()
             started = None
             if trace or (
                 writer and (facilitator or preset or owner_review or source_packet or guarded_stream or worktree_review)
@@ -967,6 +998,7 @@ async def deliberate(
                         "seat": seat.name,
                         "requested": seat.target,
                         "brief_sha256": brief_digest,
+                        **({"peer_ballots": peer_ballots} if peer_ballots is not None else {}),
                         **({"budget_owner": guard.owner} if guarded_stream else {}),
                         **({"source_entries": source_ids} if source_packet else {}),
                     },
@@ -1018,11 +1050,13 @@ async def deliberate(
             if owner_review:
                 record["attempt"] = attempt
             if writer or trace:
-                await publish(
+                sequence = await publish(
                     f"{number}:{seat.name}",
                     "seat.returned",
                     {"round": number, "record": record},
                 )
+                if latest and type(sequence) is int:
+                    return_sequences[seat.name] = sequence
             return record
 
     for number in range(first_round, rounds + 1):
@@ -1088,17 +1122,41 @@ async def deliberate(
             if prior_agenda is None and (writer or trace):
                 await publish(f"facilitator-{number}", "facilitator.returned", agenda)
             for challenge in agenda["challenges"]:
-                briefs[challenge["target"]] = json.dumps(
-                    {**seat_material[challenge["target"]], "facilitator_question": challenge},
+                target = challenge["target"]
+                seat_material[target] = {**seat_material[target], "facilitator_question": challenge}
+                briefs[target] = json.dumps(
+                    seat_material[target],
                     ensure_ascii=False,
                     sort_keys=sort_brief_keys,
                 )
         if fixed:
             records = []
+            earlier = []
             for seat in seats:
-                records.append(await consult(seat, briefs[seat.name], number))
+                name = seat.name
+                peer_ballots = None
+                if latest and name in review_seats:
+                    visible = (
+                        scoped_ballots(earlier, source_packet, source_packet["seats"][name])
+                        if source_packet else earlier
+                    )
+                    briefs[name] = json.dumps(
+                        {**seat_material[name], "earlier_ballots": visible},
+                        ensure_ascii=False, sort_keys=sort_brief_keys,
+                    )
+                    if writer:
+                        peer_ballots = [
+                            {"seat": row["seat"], "return_sequence": return_sequences[row["seat"]],
+                             "state": "included" if row["ballot"] else
+                             "withheld" if row["status"] == "withheld" else "no_ballot"}
+                            for row in visible
+                        ]
+                record = await consult(seat, briefs[name], number, peer_ballots)
+                records.append(record)
                 if pause_seq is not None:
                     break
+                if latest and name in review_seats:
+                    earlier.extend(ballot_projection([record]))
         else:
             try:
                 async with asyncio.TaskGroup() as group:
@@ -1112,6 +1170,8 @@ async def deliberate(
         if fixed:
             decision["order"] = order
         decision["publication"] = "independent" if number == 1 else "previous-round"
+        if latest:
+            decision.update(knowledge=knowledge, publication="latest")
         if source_refresh:
             decision["publication"] = "source-refresh"
             decision["source_refresh"] = {
@@ -1121,7 +1181,7 @@ async def deliberate(
         seal = {"round": number, "brief_sha256": hashlib.sha256(brief.encode()).hexdigest()}
         if agenda:
             decision["facilitation"] = agenda
-        if agenda or source_packet:
+        if agenda or source_packet or latest:
             decision["seat_brief_sha256"] = {
                 name: hashlib.sha256(value.encode()).hexdigest()
                 for name, value in briefs.items()
@@ -1168,6 +1228,8 @@ async def deliberate(
                 return recorded.report(recorded.seals, awaiting=True)
             material["previous_round_context"] = {"question": question, "brief_revision": revision}
             returned.clear()
+            return_sequences.clear()
+            previous_starts.clear()
             carried.clear()
             attempts.clear()
             prior_agenda = None

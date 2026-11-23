@@ -11,6 +11,13 @@ BALLOT = "wairu.council.ballot.v1"
 BASE_SPELL = "wairu/council/independent_review"
 
 
+def voter_system(runtime, knowledge: str) -> str:
+    base = runtime.render_system(BASE_SPELL)
+    if knowledge == "latest":
+        base += "\n\n" + runtime.render_system("wairu/council/earlier_ballots")
+    return base
+
+
 def seat_roles(specs: list[str], seats) -> dict[str, str]:
     names = {seat.name for seat in seats}
     selected = {}

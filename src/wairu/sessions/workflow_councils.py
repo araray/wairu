@@ -11,7 +11,7 @@ from functools import partial
 from wairu.sessions.council import CouncilRosterChanged, Seat, council_roster, deliberate
 from wairu.sessions.council_presets import restore_preset
 from wairu.sessions.council_review import CouncilReview
-from wairu.sessions.council_roles import BASE_SPELL, voter_roles
+from wairu.sessions.council_roles import voter_roles, voter_system
 from wairu.sessions.journal import JournalWriter
 from wairu.sessions.spending import require_guarded_chat
 from wairu.sessions.workflow_council_binding import WORKFLOW_EVIDENCE_GUIDANCE, require_parent
@@ -29,7 +29,7 @@ def enroll_council(client, ledger, preset, runtime, budget: str) -> dict:
     if "expected_destinations" not in inspect.signature(client.chat_with_usage).parameters:
         raise ValueError("Workflow councils need destination-bound llmcore requests")
     limit = min(1200, ledger.status(budget)["output_token_limit"])
-    system = runtime.render_system(BASE_SPELL) + WORKFLOW_EVIDENCE_GUIDANCE
+    system = voter_system(runtime, preset.knowledge) + WORKFLOW_EVIDENCE_GUIDANCE
     facilitator_system = (
         runtime.render_system("wairu/council/facilitate") + WORKFLOW_EVIDENCE_GUIDANCE
         if preset.facilitator
@@ -45,6 +45,7 @@ def enroll_council(client, ledger, preset, runtime, budget: str) -> dict:
         limit,
         roles=roles,
         order=preset.order,
+        knowledge=preset.knowledge,
         guarded_stream=True,
         bind_destinations=True,
     )
@@ -149,6 +150,7 @@ async def run_council(client_factory, runtime_factory, workflow_writer, step, ca
                         seat_seconds=authority["seat_seconds"],
                         preset=authority["preset"],
                         order=preset.order,
+                        knowledge=preset.knowledge,
                         expected_roster=roster["sha256"],
                         reviewer_prompts_sha256=authority["prompts_sha256"],
                         role_selectors=preset.roles,

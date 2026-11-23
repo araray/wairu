@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 import typer
 
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
-from wairu.sessions.council import Seat, council_order, deliberate, parse_seats
+from wairu.sessions.council import Seat, council_knowledge, council_order, deliberate, parse_seats
 from wairu.sessions.council_presets import preset_names, resolve_preset, restore_preset
 from wairu.sessions.council_review import (
     OWNER_VERSIONS,
@@ -31,6 +31,7 @@ from wairu.sessions.council_roles import (
     role_catalog,
     seat_roles,
     voter_roles,
+    voter_system,
 )
 from wairu.sessions.council_search import revoke_search, search_index
 from wairu.sessions.council_sources import (
@@ -205,7 +206,7 @@ def roles(ctx: typer.Context, role_id: str | None = typer.Argument(None)) -> Non
 
 async def preview_roster(
     llm, seats, moderator, rounds, budget, *, runtime=None, selectors=None, guarded_stream=False, workspace=None,
-    bind_destinations=False, order="concurrent",
+    bind_destinations=False, order="concurrent", knowledge="previous-round",
 ):
     from wairu.sessions.council import council_roster
     from wairu.sessions.spending import BudgetLedger, require_guarded_chat
@@ -218,11 +219,11 @@ async def preview_roster(
         ledger = BudgetLedger(default_journal(), workspace or str(Path.cwd().resolve()))
         balance = await asyncio.to_thread(ledger.status, budget)
         limit, available = min(1200, balance["output_token_limit"]), balance["available"]
-    base = runtime.render_system(BASE_SPELL) if selectors else None
+    base = voter_system(runtime, knowledge) if selectors else None
     roles = voter_roles(runtime, selectors, base) if selectors else {}
     _, _, preview = council_roster(
         llm, seats, moderator, rounds, budget, limit, roles=roles, guarded_stream=guarded_stream,
-        bind_destinations=bind_destinations, order=order,
+        bind_destinations=bind_destinations, order=order, knowledge=knowledge,
     )
     if roles:
         preview["ballot_instructions"] = base
@@ -245,19 +246,19 @@ async def pin_worktree_review(selector: str, budget: str, ctx: dict) -> dict:
         preview = await preview_roster(
             llm, selected.seats, selected.facilitator, selected.rounds, budget, runtime=runtime,
             selectors=selected.roles, guarded_stream=True, workspace=workspace, bind_destinations=True,
-            order=selected.order,
+            order=selected.order, knowledge=selected.knowledge,
         )
         if preview["one_attempt_total_nusd"] is None:
             raise ValueError("Pinned worktree review requires a quote for every seat")
-        prompts = _worktree_prompts(runtime, selected.facilitator)
+        prompts = _worktree_prompts(runtime, selected.facilitator, selected.knowledge)
         return reviewer_profile(selected.snapshot(), preview["sha256"], prompts, workspace, budget)
     finally:
         await llm.close()
 
 
-def _worktree_prompts(runtime, facilitator) -> str:
+def _worktree_prompts(runtime, facilitator, knowledge) -> str:
     return reviewer_prompts_digest(
-        runtime.render_system(BASE_SPELL),
+        voter_system(runtime, knowledge),
         runtime.render_system("wairu/council/facilitate") if facilitator else None,
     )
 
@@ -301,6 +302,7 @@ async def consult_options(
     worktree_head: str | None = None,
     verification: list[int] | None = None,
     order: str | None = None,
+    knowledge: str | None = None,
 ) -> dict:
     worktrees = None
     policy = None
@@ -321,7 +323,7 @@ async def consult_options(
         policy = await asyncio.to_thread(worktrees.reviewer_profile, worktree)
         if policy:
             if any((question_file, question is not None, seat, option, preset, seat_role, rounds is not None,
-                    order is not None,
+                    order is not None, knowledge is not None,
                     facilitator, budget, expected_roster, review_between_rounds, cite, cite_read, cite_index,
                     cite_search, source_ref, source_workspace, seat_seconds != 120)):
                 raise ValueError("The pinned reviewer profile supplies the roster, brief, sources and budget")
@@ -354,8 +356,8 @@ async def consult_options(
     elif preset is not None:
         if seat_role:
             raise ValueError("--preset supplies seat roles as part of the roster")
-        if seat or rounds is not None or facilitator is not None or order is not None:
-            raise ValueError("--preset supplies the seats, rounds, facilitator and order together")
+        if seat or rounds is not None or facilitator is not None or order is not None or knowledge is not None:
+            raise ValueError("--preset supplies the seats, rounds, facilitator, order and knowledge together")
         selected = resolve_preset(council_config if council_config is not None else {}, preset)
         seats, rounds, moderator = list(selected.seats), selected.rounds, selected.facilitator
     else:
@@ -366,6 +368,9 @@ async def consult_options(
                 raise ValueError("--facilitator requires --max-rounds 2 or 3")
             moderator = Seat.from_spec("facilitator=" + facilitator)
     order = selected.order if selected else council_order("concurrent" if order is None else order)
+    knowledge = selected.knowledge if selected else council_knowledge(
+        "previous-round" if knowledge is None else knowledge, order,
+    )
     selectors = selected.roles if selected else seat_roles(seat_role or [], seats)
     pooled = any(s.pool_name for s in seats) or bool(moderator and moderator.pool_name)
     if pooled and not (budget and guarded_stream):
@@ -412,10 +417,10 @@ async def consult_options(
             result = await preview_roster(
                 client, seats, moderator, rounds, budget, runtime=runtime, selectors=selectors,
                 guarded_stream=guarded_stream, workspace=policy["workspace"] if policy else None,
-                bind_destinations=bool(policy and policy["version"] == 2), order=order,
+                bind_destinations=bool(policy and policy["version"] == 2), order=order, knowledge=knowledge,
             )
             if policy and (result["sha256"] != expected_roster
-                           or _worktree_prompts(runtime, moderator) != policy["prompts_sha256"]):
+                           or _worktree_prompts(runtime, moderator, knowledge) != policy["prompts_sha256"]):
                 raise ValueError("The pinned worktree reviewer roster or instructions changed")
         finally:
             if session is None:
@@ -445,7 +450,8 @@ async def consult_options(
         question=brief, options=options, seat_seconds=seat_seconds, rounds=rounds, evidence=evidence,
         source_packet=source_packet, budget_id=budget, facilitator=moderator,
         preset=selected.snapshot() if selected else None, expected_roster=expected_roster, role_selectors=selectors,
-        review_between_rounds=review_between_rounds, guarded_stream=guarded_stream, order=order,
+        review_between_rounds=review_between_rounds, guarded_stream=guarded_stream,
+        order=order, knowledge=knowledge,
         reviewer_prompts_sha256=policy["prompts_sha256"] if policy else None,
     )
     with (
@@ -1132,6 +1138,9 @@ def run(
     order: str | None = typer.Option(
         None, "--order", help="Concurrent (default) or fixed. Fixed runs voters one at a time in roster order.",
     ),
+    knowledge: str | None = typer.Option(
+        None, "--knowledge", help="Previous-round (default) or latest. Latest shares eligible earlier ballots in fixed order.",
+    ),
     review_between_rounds: bool = typer.Option(
         False,
         "--review-between-rounds",
@@ -1176,6 +1185,8 @@ def format_memo(report: dict) -> str:
         lines = [f"Council {report['council_id']} · {report['status']}"]
         if report.get("order") == "fixed":
             lines.append("Voting order · fixed roster order")
+        if report.get("knowledge") == "latest":
+            lines.append("Ballot visibility · earlier voters in this round")
         pending = {}
         for event in report["events"]:
             body = event["body"]
@@ -1249,6 +1260,8 @@ def format_memo(report: dict) -> str:
     lines = [report["question"]]
     if report.get("order") == "fixed":
         lines.append("Voting order · fixed roster order")
+    if report.get("knowledge") == "latest":
+        lines.append("Ballot visibility · earlier voters in this round")
     evidence = report.get("review_evidence") or {}
     if evidence.get("schema") == WORKTREE_REVIEW_SCHEMA:
         lines.extend((
@@ -1427,7 +1440,7 @@ async def council_command(
             '/council run --question "Decision?" --option A --option B '
             "--seat reviewer=PROVIDER/MODEL --seat verifier=PROVIDER/MODEL\n"
             "Use /council roles to inspect voting instructions and --seat-role NAME=ID to select them. Add --max-rounds 2 --facilitator PROVIDER/MODEL for a moderated follow-up. "
-            "Use --order fixed for one voter at a time in roster order. Use --review-between-rounds for owner decisions or --record to reopen the memo. --question-file, --seat-timeout, --budget, "
+            "Use --order fixed for one voter at a time and --knowledge latest to share eligible earlier ballots. Use --review-between-rounds for owner decisions or --record to reopen the memo. --question-file, --seat-timeout, --budget, "
             "and --guarded-stream for supported budgeted seats are available. "
             "Use /council show ID to get the active round and its pause command. "
             "Use --worktree ID --base SHA --head SHA --verification SEQ for a pinned patch review. "
@@ -1536,6 +1549,8 @@ async def council_command(
                 lines.append("  " + ", ".join(row["seats"]))
                 if row.get("order") == "fixed":
                     lines.append("  Voting order · fixed roster order")
+                if row.get("knowledge") == "latest":
+                    lines.append("  Ballot visibility · earlier voters in this round")
                 for name, role_id in row.get("roles", {}).items():
                     lines.append(f"  {name} · {role_id}")
                 if row["facilitator"]:

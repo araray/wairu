@@ -24,7 +24,7 @@ from avui.widgets import (
 from wairu.cli.commands.council import preview_evidence, preview_roster
 from wairu.sessions.council import TEXT_COUNCIL_TYPES, Seat, parse_seats
 from wairu.sessions.council_presets import preset_names, resolve_preset
-from wairu.sessions.council_roles import BASE_SPELL, bind_voter, role_catalog
+from wairu.sessions.council_roles import bind_voter, role_catalog, voter_system
 from wairu.sessions.council_sources import freeze_evidence, scan_evidence_in_thread
 from wairu.sessions.journal import default_journal
 from wairu.sessions.spending import format_usd
@@ -62,6 +62,7 @@ class CouncilPicker:
         self.moderator = None
         self.rounds = 1
         self.order = "concurrent"
+        self.knowledge = "previous-round"
         self.question = ""
         self.options = []
         self.pause_rounds = False
@@ -91,6 +92,7 @@ class CouncilPicker:
         self.budget, self.pause_rounds = prior.budget, prior.pause_rounds
         self.guarded_stream = prior.guarded_stream
         self.order = prior.order
+        self.knowledge = prior.knowledge
         self.seats, self.rounds, self.moderator = list(prior.seats), prior.rounds, prior.moderator
         self.cite_reads = list(prior.cite_reads)
         if prior.selected is None:
@@ -182,10 +184,19 @@ class CouncilPicker:
             label = self.moderator.target if self.moderator else "none"
             choices.append((f"Facilitator · {label}", partial(self.instances, True)))
         choices.append((f"Voting order · {self.order}", self.toggle_order))
+        if self.order == "fixed":
+            label = "earlier voters in this round" if self.knowledge == "latest" else "sealed previous round"
+            choices.append((f"Ballot visibility · {label}", self.toggle_knowledge))
         self.menu("Council seats", [*choices, ("Choose a preset", self.home)])
 
     def toggle_order(self):
         self.order = "fixed" if self.order == "concurrent" else "concurrent"
+        if self.order == "concurrent":
+            self.knowledge = "previous-round"
+        self.custom()
+
+    def toggle_knowledge(self):
+        self.knowledge = "latest" if self.knowledge == "previous-round" else "previous-round"
         self.custom()
 
     def choose_rounds(self):
@@ -244,7 +255,7 @@ class CouncilPicker:
             self.custom()
 
         def inspect(role_id):
-            role = bind_voter(runtime, role_id, runtime.render_system(BASE_SPELL))
+            role = bind_voter(runtime, role_id, voter_system(runtime, self.knowledge))
             self.menu(
                 f"{role['name']} · {role['version']} · {role['layer']}",
                 [
@@ -545,10 +556,12 @@ class CouncilPicker:
                 preset = self.selected
                 seats, moderator, rounds = preset.seats, preset.facilitator, preset.rounds
                 order = preset.order
+                knowledge = preset.knowledge
                 args.extend(("--preset", f"{preset.name}@{preset.snapshot()['sha256']}"))
             else:
                 seats, moderator, rounds = self.seats, self.moderator, self.rounds
                 order = self.order
+                knowledge = self.knowledge
                 specs = [f"{s.name}={s.route_spec}" for s in seats]
                 parse_seats(specs)
                 for spec in specs:
@@ -556,6 +569,8 @@ class CouncilPicker:
                 args.extend(("--max-rounds", str(rounds)))
                 if order == "fixed":
                     args.extend(("--order", order))
+                if knowledge == "latest":
+                    args.extend(("--knowledge", knowledge))
                 if moderator:
                     args.extend(("--facilitator", moderator.route_spec))
             selectors = self.selected.roles if self.selected else self.roles
@@ -591,6 +606,7 @@ class CouncilPicker:
                 runtime=self.session._require_grimoire_runtime() if selectors else None,
                 guarded_stream=self.guarded_stream,
                 order=order,
+                knowledge=knowledge,
             )
             args.extend(("--expect-roster", report["sha256"]))
             lines = [self.question, *[f"  {i}. {v}" for i, v in enumerate(self.options, 1)], ""]
@@ -598,6 +614,8 @@ class CouncilPicker:
                 lines.append(f"Preset {self.selected.name} · revision {self.selected.revision}")
             if order == "fixed":
                 lines.append("Voting order · one at a time in roster order")
+            if knowledge == "latest":
+                lines.append("Ballot visibility · earlier voters in this round")
             possible = "possible " if "all_candidates_total_nusd" in report else ""
             lines.append(
                 f"{report['voting_seats']} voting seats · {report['distinct_voting_routes']} configured routes"

@@ -126,7 +126,7 @@ def test_voting_order_binds_the_preview_and_preset(tmp_path, monkeypatch):
     checked = ["--expect-roster", ordered["sha256"]]
     for seats, flags in [(specs, []), (specs[::-1], ["--order", "fixed"])]:
         stale, provider = run_council(tmp_path, monkeypatch, seats, outcomes, *checked, *flags)
-        assert stale.exit_code == 2 and "voting order differs" in stale.output and not provider.calls
+        assert stale.exit_code == 2 and "voting order or knowledge differs" in stale.output and not provider.calls
     run, provider = run_council(tmp_path, monkeypatch, specs, outcomes, *checked, "--order", "fixed")
     assert run.exit_code == 0, (run.output, run.exception)
     assert json.loads(run.stdout)["order"] == "fixed"
@@ -144,6 +144,75 @@ def test_voting_order_binds_the_preview_and_preset(tmp_path, monkeypatch):
     preset["order"] = "secretary"
     with pytest.raises(ValueError, match="concurrent or fixed"):
         resolve_preset(section, "team")
+
+
+def test_latest_knowledge_binds_the_roster_and_preset(tmp_path, monkeypatch):
+    from wairu.sessions.council_presets import resolve_preset, restore_preset
+
+    specs = ["one=p/a", "two=q/b"]
+    outcomes = {"p:a#p": ("A", "a"), "q:b#q": ("B", "b")}
+    latest = ["--knowledge", "latest"]
+    invalid, provider = run_council(tmp_path, monkeypatch, specs, outcomes, *latest)
+    assert invalid.exit_code == 2 and "requires fixed voting order" in invalid.output and not provider.calls
+    fixed = ["--order", "fixed"]
+    preview, provider = run_council(tmp_path, monkeypatch, specs, outcomes, *fixed, *latest, "--preview-roster")
+    assert preview.exit_code == 0 and not provider.calls
+    roster = json.loads(preview.stdout)["roster_preview"]
+    assert roster["knowledge"] == "latest"
+    stale, provider = run_council(tmp_path, monkeypatch, specs, outcomes, *fixed, "--expect-roster", roster["sha256"])
+    assert stale.exit_code == 2 and "knowledge differs" in stale.output and not provider.calls
+    run, provider = run_council(tmp_path, monkeypatch, specs, outcomes, *fixed, *latest, "--expect-roster", roster["sha256"])
+    assert run.exit_code == 0, (run.output, run.exception)
+    assert json.loads(run.stdout)["publication"] == "latest"
+    one, two = [json.loads(brief) for brief, _, _ in provider.calls]
+    assert one["earlier_ballots"] == [] and two["earlier_ballots"][0]["ballot"]["choice"] == "A"
+
+    section = {"presets": {"review": {"revision": 1, "seats": specs, "order": "fixed", "knowledge": "latest"}}}
+    preset = resolve_preset(section, "review")
+    assert restore_preset(preset.snapshot()).knowledge == "latest"
+
+
+def test_latest_ballots_keep_transitive_source_grants(tmp_path, monkeypatch):
+    import subprocess
+
+    pytest.importorskip("semantiscan.indexing.passages")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    subprocess.run(["git", "init", "-q"], check=True)
+    secret = "PRIVATE_EVIDENCE_FOR_FIRST_TWO_VOTERS"
+    (tmp_path / "private.txt").write_text(secret + "\n")
+
+    def echo(brief, target):
+        route, _, instance = target.partition("#")
+        provider, _, model = route.partition(":")
+        if target == "q:b#q":
+            rationale = brief["earlier_ballots"][0]["ballot"]["rationale"]
+        else:
+            rationale = brief["source_passages"][0]["text"].strip()
+        return json.dumps({"choice": "A", "rationale": rationale, "strongest_objection": "Cost",
+                           "verification": "Check it"}), SimpleNamespace(
+            provider=provider, configured_instance=instance, model=model,
+            prompt_tokens=5, completion_tokens=5, total_tokens=10,
+        )
+
+    run, provider = run_council(
+        tmp_path, monkeypatch, ["one=p/a", "two=q/b", "three=t/c"],
+        {"p:a#p": echo, "q:b#q": echo, "t:c#t": ("B", "c")},
+        "--source-workspace", "--cite", "one=private.txt:1-1", "--cite", "two=private.txt:1-1",
+        "--order", "fixed", "--knowledge", "latest", "--max-rounds", "2",
+    )
+    assert run.exit_code == 0, (run.output, run.exception)
+    memo = json.loads(run.stdout)
+    assert memo["rounds"][0]["seats"][1]["ballot"]["rationale"] == secret
+    assert len(provider.calls) == 6
+    for wire, target, _ in provider.calls:
+        if target == "t:c#t":
+            assert secret not in wire
+            brief = json.loads(wire)
+            withheld = [{"seat": name, "status": "withheld", "ballot": None} for name in ("one", "two")]
+            assert brief["earlier_ballots"] == withheld and brief["source_passages"] == []
+            if "previous_round" in brief:
+                assert brief["previous_round"][:2] == withheld
 
 
 def test_council_uses_selected_swarm_evidence_and_sealed_previous_round(tmp_path, monkeypatch):

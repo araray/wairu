@@ -163,7 +163,7 @@ def require_metered_streams():
 
 @pytest.mark.parametrize(("with_role", "guarded_stream", "fixed"), [
     (False, False, False), (True, False, False), (False, True, False), (False, True, True),
-], ids=["buffered", "role", "guarded", "fixed-guarded"])
+], ids=["buffered", "role", "guarded", "latest-guarded"])
 def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, council_http, with_role, guarded_stream, fixed):
     if with_role and not hasattr(pytest.importorskip("grimoire").Grimoire, "bind_role"):
         pytest.skip("requires versioned Grimoire voting roles")
@@ -206,7 +206,8 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
             (b"model on", b"\r"),
             (b"Name the seat", b"critic\r"),
             *(
-                [(b"Voting order", down * 5 + b"\r"), (b"fixed", b"\r"),
+                [(b"Voting order", down * 5 + b"\r"), (b"Ballot visibility", down * 6 + b"\r"),
+                 (b"earlier voters", b"\r"),
                  (b"Move seat later", down * 2 + b"\r")]
                 if fixed else []
             ),
@@ -257,6 +258,7 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
     }
     if fixed:
         assert memo["order"] == memo["roster_preview"]["order"] == "fixed"
+        assert memo["knowledge"] == memo["roster_preview"]["knowledge"] == "latest"
         assert [wire["model"] for _, wire in calls] == ["deepseek-chat", "moonshot-v1-8k"]
     for _, wire in calls:
         assert wire["stream"] is guarded_stream
@@ -267,6 +269,9 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
             assert (role["instructions"] in system) == (wire["model"] == "moonshot-v1-8k")
         brief = json.loads(wire["messages"][-1]["content"])
         assert brief["question"] == "Ship the parser?" and brief["options"] == ["A", "B"]
+        if fixed:
+            choices = [row["ballot"]["choice"] for row in brief["earlier_ballots"]]
+            assert choices == (["B"] if wire["model"] == "moonshot-v1-8k" else [])
     balance = cli("budget", "show", budget, "--attempts")
     assert len(calls) == len(balance["attempts"]) == 2 and balance["held"] == 0
 

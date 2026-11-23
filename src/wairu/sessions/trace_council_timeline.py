@@ -63,6 +63,8 @@ class CouncilTimeline:
             entry["seats"] = len(self.roster)
             if body.get("order") == "fixed":
                 entry["order"] = "fixed"
+            if body.get("knowledge") == "latest":
+                entry["knowledge"] = "latest"
         for key, value in (("round", body.get("round", body.get("for_round"))),
                            ("brief_revision", body.get("brief_revision"))):
             if _positive(value):
@@ -98,6 +100,8 @@ class CouncilTimeline:
                 seal = self._prior(body.get("source_seal_sequence"), "round.sealed")
                 if seal and _positive(source_round) and seal.get("round") == source_round == entry["round"] - 1:
                     entry["source_seal_sequence"] = seal["sequence"]
+            if role == "seat" and "peer_ballots" in body and "ordinal" in entry:
+                entry["peer_ballots"] = self._earlier_ballots(entry, body["peer_ballots"])
             if boundary := self.owner_boundaries.get(scope[:2]):
                 entry["owner_boundary_sequence"] = boundary
             if retry := self.retries.get(scope):
@@ -125,6 +129,25 @@ class CouncilTimeline:
         if row and row["kind"] == kind:
             return row
         return None
+
+    def _earlier_ballots(self, entry, ballots):
+        rows = []
+        if not isinstance(ballots, list):
+            return rows
+        for ballot in ballots:
+            if not isinstance(ballot, dict) or not isinstance(ballot.get("seat"), str):
+                continue
+            prior = self._prior(ballot.get("return_sequence"), "seat.returned")
+            position = self.roster.get(ballot.get("seat"))
+            state = ballot.get("state")
+            if (
+                prior is not None and position == prior.get("ordinal") and position is not None
+                and position < entry["ordinal"] and _scope(prior)[:2] == _scope(entry)[:2]
+                and "late_at" not in prior and state in ("included", "withheld", "no_ballot")
+                and (state == "withheld" or (state == "included") == (prior.get("outcome") in ("voted", "abstained")))
+            ):
+                rows.append({"ordinal": position, "return_sequence": prior["sequence"], "state": state})
+        return rows
 
     def _control(self, entry, body):
         kind, sequence = entry["kind"], entry["sequence"]

@@ -550,6 +550,9 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
                     assert packet["schema"] == "wairu.worktree.review.v1"
                     assert brief["options"] == ["approve", "changes-requested"]
                     assert ("previous_round" in brief) == (guarded and len(self.council_packets) >= 2)
+                    if guarded:
+                        earlier = [row["seat"] for row in brief["earlier_ballots"]]
+                        assert earlier == (["primary"] if body["model"] == "deepseek-chat" else [])
                     assert not names and "quoted code" in messages[0]["content"]
                     assert "+worker left.txt" in packet["diff"]
                     assert "worker right.txt" not in users and "owner staged" not in users
@@ -645,7 +648,7 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             config_file.write_text(original_config + (
                 '\n[wairu.council.presets.release]\nrevision=1\nmax_rounds=2\n'
                 'seats=["primary=deepseek/deepseek-flash","second=deepseek/deepseek-chat"]\n'
-                'order="fixed"\n'
+                'order="fixed"\nknowledge="latest"\n'
                 '[wairu.council.presets.release.roles]\nprimary="wairu/council/roles/verifier"\n'
                 'second="wairu/council/roles/maintainer"\n'
             ))
@@ -741,7 +744,7 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             count = len(script.requests)
             preview = cli(*review_run, "--preview-roster")
             assert preview["roster_preview"]["sha256"] == created[0]["reviewer_profile"]["roster_sha256"]
-            assert preview["roster_preview"]["order"] == "fixed"
+            assert preview["roster_preview"]["order"] == "fixed" and preview["roster_preview"]["knowledge"] == "latest"
             expected_destinations = {row["name"]: row["destination_revision"] for row in preview["roster_preview"]["seats"]}
             assert all(len(revision) == 64 for revision in expected_destinations.values())
             moved_config = original_config.replace(f"{base_url}/v1", f"{base_url}/moved/v1")
@@ -764,7 +767,7 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             assert [request["body"]["model"] for request in script.requests[count:]] == [
                 "deepseek-flash", "deepseek-chat", "deepseek-flash", "deepseek-chat",
             ]
-            assert council["order"] == "fixed"
+            assert council["order"] == "fixed" and council["knowledge"] == "latest"
             assert len(council["rounds"]) == 2 and len(council["voter_roles"]) == 2
             assert council["review_evidence"]["reviewer_profile_sha256"] == created[0]["reviewer_profile"]["sha256"]
             assert {row["seat"]: row["destination_revision"] for row in council["seats"]} == expected_destinations

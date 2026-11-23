@@ -492,6 +492,9 @@ def format_timeline_entry(entry):
         lines.append(f"  Verified seat receipts · {len(entry['sealed_seat_sequences'])} of {entry['sealed_seats']}")
     if "seats" in entry:
         lines.append(f"  Roster · {entry['seats']} seats")
+    for ballot in entry.get("peer_ballots", ()):
+        state = ballot["state"].replace("_", " ")
+        lines.append(f"  Earlier seat {ballot['ordinal']} · {state} · journal #{ballot['return_sequence']}")
     if entry["kind"] in ("seat.started", "facilitator.started") and "return_sequence" not in entry:
         lines.append("  Council result unconfirmed")
     for key, label in (("authorized_starts", "Authorized starts"), ("sealed_seat_sequences", "Sealed seat receipts")):

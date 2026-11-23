@@ -170,8 +170,10 @@ def sent(directory):
     return [json.loads(line)[0] for line in (directory / "calls").read_text().splitlines()]
 
 
-def test_fixed_council_kill_keeps_settled_voter_and_queues_later_seats(workspace):
-    args = [*open_args()[:-1], "--seat", "last=beta/three", "--order", "fixed", "--record"]
+@pytest.mark.parametrize("latest", [False, True], ids=["previous-round", "latest"])
+def test_fixed_council_kill_keeps_settled_voter_and_queues_later_seats(workspace, latest):
+    args = [*open_args()[:-1], "--seat", "last=beta/three", "--order", "fixed", "--record",
+            *(["--knowledge", "latest"] if latest else [])]
     with stopped_command(workspace, args, "first-two"):
         assert sent(workspace) == ["one", "two"]
     [row] = invoke(["council", "list"])
@@ -186,14 +188,29 @@ def test_fixed_council_kill_keeps_settled_voter_and_queues_later_seats(workspace
     memo = invoke([*resume, "--retry-unknown-at", str(partial["through_seq"]), "--trace-file", str(trace_path)])
     assert sent(workspace) == ["one", "two", "two", "three", "moderator", "one", "two", "three"]
     assert memo["status"] == "advisory" and memo["order"] == "fixed"
-    assert [r["publication"] for r in memo["rounds"]] == ["independent", "previous-round"]
+    assert [r["publication"] for r in memo["rounds"]] == (
+        ["latest", "latest"] if latest else ["independent", "previous-round"]
+    )
     assert [s["attempt"] for s in memo["rounds"][0]["seats"]] == [1, 2, 1]
     ballots = [json.loads(json.loads(line)[-1]) for line in (workspace / "calls").read_text().splitlines()]
-    assert ballots[0] == ballots[1] == ballots[2] == ballots[3]
+    assert ballots[1] == ballots[2]
+    if latest:
+        assert partial["knowledge"] == memo["knowledge"] == "latest"
+        assert [len(brief["earlier_ballots"]) for brief in ballots[:4]] == [0, 1, 1, 2]
+        assert [len(brief["earlier_ballots"]) for brief in ballots[5:]] == [0, 1, 2]
+    else:
+        assert ballots[0] == ballots[1] == ballots[3]
     assert all(len(brief["previous_round"]) == 3 for brief in ballots[4:])
     assert invoke(resume) == invoke(["council", "show", identifier]) == memo
     timeline = invoke(["trace", "timeline", str(trace_path)])
     assert any(row["kind"] == "council.opened" and row["order"] == "fixed" for row in timeline["events"])
+    if latest:
+        two, retry_two, three = [row for row in timeline["events"] if row["kind"] == "seat.started"
+                                and row["round"] == 1 and row["ordinal"] in (2, 3)]
+        assert two["peer_ballots"] == retry_two["peer_ballots"]
+        assert [row["state"] for row in three["peer_ballots"]] == ["included", "included"]
+        assert three["peer_ballots"][1]["return_sequence"] == retry_two["return_sequence"]
+        assert "Good." not in json.dumps(timeline)
 
 
 def wait_for_trace(path, kind):
@@ -430,7 +447,8 @@ def test_reopened_review_uses_frozen_prompts_and_rejects_a_remapped_roster(works
     assert memo["rounds"][0] == first["rounds"][0]
 
 
-@pytest.mark.parametrize("cut", ["owner.decided", "first-one", "seat.returned", "all-unchanged"])
+@pytest.mark.parametrize("cut", ["owner.decided", "first-one", "seat.returned", "all-unchanged",
+                                 "latest-first-one", "latest-all-unchanged"])
 def test_restart_selective_source_round_uses_saved_bytes_and_never_resends_the_carried_seat(
     workspace, monkeypatch, cut
 ):
@@ -450,13 +468,21 @@ def test_restart_selective_source_round_uses_saved_bytes_and_never_resends_the_c
     path.write_text("original rules\n")
     git("add", "rules.md")
     git("commit", "-qm", "original")
-    first = invoke([*open_args(), "--cite", "lead=rules.md:1-1"])
+    latest = cut.startswith("latest-")
+    cut = cut.removeprefix("latest-")
+    args = open_args()
+    if latest:
+        lead, reviewer = args.index("lead=alpha/one"), args.index("reviewer=beta/two")
+        args[lead], args[reviewer] = args[reviewer], args[lead]
+        args.extend(["--order", "fixed", "--knowledge", "latest"])
+    first = invoke([*args, "--cite", "lead=rules.md:1-1"])
     identifier = first["council_id"]
     grants = ["--allow-source", "rules.md"]
     if cut != "all-unchanged":
         path.write_text("authorized replacement\n")
         git("commit", "-qam", "replacement")
-        entry = first["seats"][0]["source_delivery"]["entries"][0]
+        lead = next(row for row in first["seats"] if row["seat"] == "lead")
+        [entry] = lead["source_delivery"]["entries"]
         grants.extend(["--replace", f"{entry}=1-1"])
     preview = invoke(["council", "sources", identifier, *grants])
     cmd = [
@@ -504,14 +530,15 @@ def test_restart_selective_source_round_uses_saved_bytes_and_never_resends_the_c
         resume.extend(["--retry-unknown-at", str(partial["through_seq"])])
     final = invoke(resume)
     assert final == invoke(cmd) and final["status"] == "advisory"
-    assert (
-        final["rounds"][0] == first["rounds"][0] and final["seats"][1]["carried_from"]["round"] == 1
-    )
+    reviewer = next(row for row in final["seats"] if row["seat"] == "reviewer")
+    assert final["rounds"][0] == first["rounds"][0] and reviewer["carried_from"]["round"] == 1
     assert final["source_commit"] == preview["compared_commit"]
     calls = [json.loads(line) for line in (workspace / "calls").read_text().splitlines()]
     assert [row[0] for row in calls[2:]] == (["one", "one"] if cut == "first-one" else ["one"])
     assert len({row[-1] for row in calls[2:]}) == 1
     assert "authorized replacement" in calls[-1][-1] and "newer unapproved" not in calls[-1][-1]
+    if latest:
+        assert json.loads(calls[-1][-1])["earlier_ballots"] == []
 
 
 def test_citations_select_the_linked_worktree_even_with_foreign_hook_environment(
