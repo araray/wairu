@@ -818,13 +818,57 @@ class WairuAvui:
             self.swarm_board = None
             self._unmount_view(board)
 
+    def _present_council_evidence(self, report: dict, draft: str, submitted: str) -> str:
+        from wairu.sessions.spending import format_usd
+
+        roster = report["roster_preview"]
+        evidence = report["evidence_preview"]
+        ceiling = roster["one_attempt_total_nusd"]
+        price = "unknown" if ceiling is None else format_usd(ceiling)
+        lines = [
+            "Council evidence preview",
+            json.dumps(report["question"], ensure_ascii=True),
+            "Options · " + ", ".join(json.dumps(option, ensure_ascii=True) for option in report["options"]),
+            f"Up to {roster['max_model_calls']} calls · one attempt per call · {price}",
+        ]
+        if swarm := evidence.get("swarm"):
+            members = ", ".join(f"{row['id'].rsplit('/', 1)[-1]} ({row['state']})" for row in swarm["members"])
+            lines.append(f"All voters · swarm {swarm['batch_id']} through #{swarm['through_seq']} · members {members}")
+        sources = evidence.get("sources") or {}
+        if commit := sources.get("commit"):
+            lines.append(f"Git · {commit}")
+        if index := sources.get("index"):
+            lines.append(f"Index · {index['id']}")
+        for seat in roster["seats"]:
+            route = f"pool:{seat['pool_name']}" if seat.get("pool_name") else f"{seat['instance']}/{seat['model']}"
+            lines.append(f"{seat['name']} · {route}")
+            for entry_id in sources.get("seats", {}).get(seat["name"], []):
+                row = sources["entries"][entry_id]
+                path = json.dumps(row["source"], ensure_ascii=True)
+                lines.append(f"  {row['origin']} {path} · bytes [{row['start']}, {row['end']})")
+
+        current = self.composer.value
+        if current in ("", submitted) and not self._closing:
+            self.composer.set_text(draft)
+            if self.composer.value == draft:
+                lines.append("Pinned council draft ready. Enter sends it.")
+            else:
+                self.composer.set_text(current)
+                lines.append("The pinned command exceeds the composer limits. Preview and run it from the CLI.")
+        else:
+            lines.append("Your current draft is intact. Recall the preview command to stage the pinned run.")
+        return "\n".join(lines)
+
     async def _council(self, command: str, picker=None) -> None:
         from wairu.cli.commands.council import council_command
         from wairu.sessions.council import CouncilRosterChanged
 
         try:
             parts = command.split(maxsplit=1)
-            text = await council_command(self.session, parts[1] if len(parts) == 2 else "")
+            text = await council_command(
+                self.session, parts[1] if len(parts) == 2 else "",
+                on_evidence_preview=lambda report, draft: self._present_council_evidence(report, draft, command),
+            )
             self._append(TranscriptRole.SYSTEM, text)
         except CouncilRosterChanged as exc:
             self.error(str(exc))
@@ -836,7 +880,7 @@ class WairuAvui:
     async def _process(self, draft: str) -> None:
         try:
             if draft.split(maxsplit=1)[:1] == ["/council"]:
-                await self._council(draft.strip())
+                await self._council(draft)
             elif draft.lstrip().startswith("/"):
                 from wairu.repl import commands
 

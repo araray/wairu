@@ -1450,6 +1450,71 @@ def test_keyboard_council_picker_runs_exact_preset_and_returns_to_chat(tmp_path,
     assert memo["roster_preview"]["seats"][1]["model"] == ("three" if change_preset else "two")
 
 
+@pytest.mark.parametrize("change_source", [False, True], ids=["original", "changed-after-preview"])
+def test_council_evidence_preview_stages_a_pinned_run_in_avui(tmp_path, monkeypatch, change_source):
+    import os
+    import subprocess
+    import sys
+
+    from wairu.cli.commands.council import recorded_councils, recorded_memo
+
+    pytest.importorskip("semantiscan.indexing.passages")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    def git(*args):
+        return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args], text=True).strip()
+
+    git("init", "-q")
+    source = Path("decision notes.md")
+    source.write_text("Version one\n")
+    git("add", str(source))
+    git("commit", "-qm", "Original passage")
+    question = "Ship the parser?\nThe brief mentions --preview-roster and quotes 'one'."
+    Path("brief.md").write_text(question)
+    cfg = tmp_path / "wairu.toml"
+    cfg.write_text(
+        '[llmcore]\ndefault_provider="fixture"\ndefault_model="model"\n'
+        '[storage.vector]\ntype=""\n[embedding]\nenabled=false\n'
+        f'[storage.session]\ntype="json"\npath={json.dumps(str(tmp_path / "sessions"))}\n'
+        '[wairu.council.presets.pair]\nrevision=2\nseats=["reader=fixture/one","critic=fixture/two"]\n'
+    )
+    preview = (b'/council run --question-file brief.md --preset pair --option A --option B '
+               b'--cite="reader=decision notes.md:1-1" --preview-roster\r')
+    updated = "Version two with logs\n"
+
+    def send_pinned_draft():
+        assert recorded_councils() == []
+        if change_source:
+            source.write_text(updated)
+            git("commit", "-qam", "Changed passage")
+        else:
+            Path("brief.md").write_text("This replacement must not enter the run.")
+        return b"\r"
+
+    actions = [(b"Enter sends", preview), (b"Pinned council draft ready", send_pinned_draft)]
+    if change_source:
+        def preview_again():
+            assert recorded_councils() == []
+            return preview
+
+        span = f"bytes [0, {len(updated)})".encode()
+        actions += [(b"evidence changed since preview", preview_again), (span, b"\r")]
+    run_terminal_case(
+        [sys.executable, str(Path(__file__).resolve()), "--config", str(cfg),
+         "run", "--tui-backend", "avui", "--engine", "lite", "--provider", "fixture", "--model", "model"],
+        {**os.environ, "TERM": "xterm-256color", "XDG_CONFIG_HOME": str(tmp_path / "config")},
+        [*actions, (b"Recommendation", b"/quit\r")],
+        cwd=tmp_path, dimensions=(24, 80), line_input=False,
+    )
+    [row] = recorded_councils()
+    memo = recorded_memo(row["id"])
+    assert memo["question"] == question and memo["recommendation"] == "A"
+    assert memo["source_commit"] == git("rev-parse", "HEAD")
+    reader, critic = memo["seats"]
+    assert len(reader["source_delivery"]["entries"]) == 1 and not critic["source_delivery"]["entries"]
+
+
 @pytest.mark.parametrize("mixed", [False, True], ids=["git", "mixed"])
 async def test_council_evidence_keeps_claim_on_resize_and_only_drafts_refresh(monkeypatch, mixed):
     from avui.layout import Axis

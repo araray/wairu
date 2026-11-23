@@ -8,6 +8,7 @@ import json
 import shlex
 import sqlite3
 import uuid
+from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -1366,7 +1367,33 @@ async def council_evidence_snapshot(args: str, *, config_path: Path | None = Non
     return select_claim_pair(snapshot, claims), as_json
 
 
-async def council_command(session: REPLSession, args: str) -> str:
+def _preview_run_draft(context, report: dict, section: dict) -> str:
+    """Rebuild a run from parsed values, preserving argument boundaries."""
+    args = ["/council", "run", f"--question={report['question']}"]
+    args.extend(f"--option={value}" for value in report["options"])
+    handled = {"question", "question_file", "option", "preview_only", "expected_roster", "expected_evidence", "preset"}
+    for parameter in context.command.params:
+        if parameter.name in handled or context.get_parameter_source(parameter.name).name == "DEFAULT":
+            continue
+        value = context.params[parameter.name]
+        name = parameter.opts[0]
+        if parameter.is_flag:
+            if value:
+                args.append(name)
+        elif value is not None:
+            values = value if parameter.multiple else (value,)
+            args.extend(f"{name}={entry}" for entry in values)
+    if selector := context.params["preset"]:
+        preset = resolve_preset(section, selector).snapshot()
+        args.append(f"--preset={preset['name']}@{preset['sha256']}")
+    args.extend(("--expect-roster", report["roster_preview"]["sha256"],
+                 "--expect-evidence", report["evidence_preview"]["sha256"]))
+    return shlex.join(args)
+
+
+async def council_command(
+    session: REPLSession, args: str, *, on_evidence_preview: Callable[[dict, str], str] | None = None,
+) -> str:
     """Use the same run options as the CLI without nesting an event loop or closing the session."""
 
     tokens = shlex.split(args)
@@ -1487,4 +1514,8 @@ async def council_command(session: REPLSession, args: str) -> str:
                 lines.append(f"  --preset {row['name']}@{row['sha256']}")
             return "\n".join(lines) or "No council presets configured."
         report = await consult_options(session=session, council_config=section, **context.params)
-        return json.dumps(report, ensure_ascii=False, indent=2) if context.params.get("preview_only") else format_memo(report)
+        if context.params["preview_only"]:
+            if on_evidence_preview and "evidence_preview" in report and context.params["worktree"] is None:
+                return on_evidence_preview(report, _preview_run_draft(context, report, section))
+            return json.dumps(report, ensure_ascii=False, indent=2)
+        return format_memo(report)

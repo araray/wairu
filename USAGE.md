@@ -2489,10 +2489,13 @@ Pass `evidence_preview.sha256` back as `--expect-evidence SHA256` alongside
 `--expect-roster SHA256` when you are ready to vote. Keep the evidence flags from
 the preview. A changed selection, changed source packet or revoked search grant
 stops admission before any vote. Use a full commit ID with `--source-ref` to
-keep a Git citation stable across branch changes. In AVUI, run the same
-`/council run … --preview-roster` command, then replace `--preview-roster` with
-the digest flags. Managed worktree reviews use exact `--base` and `--head`
-object IDs.
+keep a Git citation stable across branch changes.
+
+In AVUI, `/council run … --preview-roster` shows the evidence by voter and
+fills the composer with an editable run command carrying both digests. Press
+Enter when ready to vote. The draft includes the inspected text of a
+`--question-file` and the exact revision of a selected preset. Managed worktree
+reviews use exact `--base` and `--head` object IDs.
 
 ### Stream budgeted council ballots
 
