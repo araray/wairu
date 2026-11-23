@@ -73,6 +73,7 @@ def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch):
             assert (root / "second.txt").read_text() == "old second\n"
             peer.send(b"/allow 1\r")
             peer.terminal(b"Both reviewed edits were installed.")
+            peer.terminal(b"turn 1")
             assert (root / "first.txt").read_text() == "new first\n"
             assert (root / "second.txt").read_text() == "new second\n"
             (root / "second.txt").write_text("operator edit\n")
