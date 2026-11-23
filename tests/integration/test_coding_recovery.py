@@ -112,12 +112,37 @@ def file_feedback_fixture(case, append_line):
     return respond
 
 
+def batch_patch_fixture(spec, append_line):
+    async def respond(*, context, tools, **kwargs):
+        append_line("requests", "request")
+        feedback = [message for message in context if message.role == "tool"]
+        if not feedback:
+            assert "patch_files" in {tool.name for tool in tools}
+            return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "batch", "type": "function", "function": {
+                    "name": "patch_files", "arguments": json.dumps({"files": spec["files"]}),
+                },
+            }]}}
+        assert feedback[-1].tool_call_id == "batch"
+        if spec.get("denied"):
+            assert "denied" in feedback[-1].content
+        else:
+            observed = json.loads(feedback[-1].content)
+            assert [row["state"] for row in observed["files"]] == spec["states"]
+        return {"message": {"role": "assistant", "content": "Reported the patch outcomes."}}
+
+    return respond
+
+
 def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False):
     from llmcore.memory.manager import MemoryManager
     from llmcore.providers.base import BaseProvider
     from llmcore.providers.manager import ProviderManager
 
     from wairu.sessions import tool_dispatch
+
+    if crash and (workspace / "historical-patch-catalog").exists():
+        tool_dispatch.ToolDispatcher._patch_tool = lambda *args: None
 
     if legacy_feedback:
         from wairu.cli.commands import print_cmd
@@ -332,7 +357,26 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             }
         }
 
-    provider.chat_completion.side_effect = file_feedback_fixture(file_case, append_line) if file_case else respond
+    if (workspace / "patch-group.json").exists():
+        provider.chat_completion.side_effect = batch_patch_fixture(
+            json.loads((workspace / "patch-group.json").read_text()), append_line,
+        )
+    else:
+        provider.chat_completion.side_effect = file_feedback_fixture(file_case, append_line) if file_case else respond
+
+    if crash == "patch-first-install":
+        from threading import Event
+
+        from wairu.plugins.patch_files import _Target
+
+        install = _Target.install
+
+        def checkpoint_install(target, name, edit):
+            install(target, name, edit)
+            reached.set()
+            Event().wait()
+
+        _Target.install = checkpoint_install
 
     def load(manager):
         manager._providers["fixture"] = provider
@@ -394,13 +438,18 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
     from wairu.cli.main import app
 
     install_coding_provider(workspace, crash, reached, legacy_feedback=legacy_feedback)
+    allowed = "run_command,patch_file"
+    if (workspace / "historic-search").exists():
+        allowed += ",glob,grep"
+    if (workspace / "patch-group.json").exists():
+        allowed += ",patch_files"
     response = CliRunner().invoke(
         app,
         [
             "--config",
             "fixture.toml",
             "--allowed-tools",
-            "run_command,patch_file,glob,grep" if (workspace / "historic-search").exists() else "run_command,patch_file",
+            allowed,
             "--output-format",
             "json",
             *flags,
@@ -1008,6 +1057,64 @@ def test_saved_coding_catalog_uses_its_previous_reader_after_upgrade(workspace, 
 @pytest.mark.parametrize("version", ["unpaged", "paged"])
 def test_saved_coding_catalog_uses_previous_search_schemas_after_upgrade(workspace, version):
     (workspace / "historic-search").write_text(version)
+    turn = interrupted(workspace, "patch_file")
+    code, result, _ = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 0 and result["response"] == "Verified the edit.", result
+    assert (workspace / "checks").read_text() == "file checked\n"
+
+
+def write_patch_group(workspace, states, *, denied=False):
+    from wairu.plugins.text_edits import byte_revision
+
+    (workspace / "sibling.txt").write_bytes(b"old\r\n")
+    inputs = {
+        "denied": denied,
+        "states": states,
+        "files": [
+            {"path": "answer.py", "expected_revision": byte_revision(b"value = 1\n"),
+             "edits": [{"old": "value = 1", "new": "value = 2"}]},
+            {"path": "sibling.txt", "expected_revision": byte_revision(b"old\r\n"),
+             "edits": [{"old": "old\n", "new": "new\n"}]},
+        ],
+    }
+    (workspace / "patch-group.json").write_text(json.dumps(inputs))
+
+
+@pytest.mark.parametrize("denied", [False, True], ids=["approved", "denied"])
+def test_native_patch_binds_all_files_to_one_approval(workspace, denied):
+    write_patch_group(workspace, ["after", "after"], denied=denied)
+    flags = ["--record-turn", "-p", PROMPT]
+    code, result, _ = run_host(workspace, [*flags, "--permission-mode", "deny-all"] if denied else flags)
+    assert code == 0 and result["response"] == "Reported the patch outcomes.", result
+    turn = CodingReceipts(SessionJournal(workspace / ".local/share/wairu/journal"), str(workspace), result["turn_id"])
+    turn.load()
+    [approval] = turn.approvals.values()
+    assert approval["approved"] is (not denied) and len(approval["files"]) == 2
+    assert (workspace / "answer.py").read_bytes() == (b"value = 1\n" if denied else b"value = 2\n")
+    assert (workspace / "sibling.txt").read_bytes() == (b"old\r\n" if denied else b"new\r\n")
+    assert bool(turn.effects) is (not denied)
+
+
+@pytest.mark.parametrize("operator_edit", [False, True], ids=["untouched", "changed"])
+def test_native_patch_classifies_partial_install_after_process_death(workspace, operator_edit):
+    state = "diverged" if operator_edit else "before"
+    write_patch_group(workspace, ["after", state])
+    turn = interrupted(workspace, "patch-first-install")
+    assert (workspace / "answer.py").read_bytes() == b"value = 2\n"
+    assert (workspace / "sibling.txt").read_bytes() == b"old\r\n"
+    if operator_edit:
+        (workspace / "sibling.txt").write_bytes(b"newer operator content\n")
+    code, payload, _ = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 0 and payload["response"] == "Reported the patch outcomes.", payload
+    turn.load()
+    result = turn.results[turn.call_key(0, "batch")]["result"]["result"]
+    assert result["status"] == "stopped" and result["recovery"] == "observed"
+    assert (workspace / "sibling.txt").read_bytes() == (b"newer operator content\n" if operator_edit else b"old\r\n")
+    assert not list(workspace.glob(".wairu-patch-*"))
+
+
+def test_pre_patch_catalog_can_recover_a_saved_single_file_edit(workspace):
+    (workspace / "historical-patch-catalog").touch()
     turn = interrupted(workspace, "patch_file")
     code, result, _ = run_host(workspace, ["--resume-turn", turn.id])
     assert code == 0 and result["response"] == "Verified the edit.", result

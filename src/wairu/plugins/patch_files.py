@@ -1,0 +1,239 @@
+"""Prepare and install bounded revision-pinned workspace edits."""
+
+from __future__ import annotations
+
+import os
+import re
+import stat
+from contextlib import ExitStack
+from dataclasses import dataclass
+from pathlib import Path
+from threading import Event, Lock
+
+from wairu.plugins.text_edits import apply_text_edits, byte_revision, decode_editable
+from wairu.plugins.workspace import open_canonical_directory
+
+PATCH_FILES = "patch_files"
+MAX_FILES = 16
+MAX_BYTES = 4 * 1024 * 1024
+MAX_DIFF_BYTES = 64 * 1024
+_REVISION = re.compile(r"sha256:[a-f0-9]{64}")
+_PATCH_WRITER = Lock()
+
+
+@dataclass(frozen=True)
+class PreparedFile:
+    path: Path
+    before: bytes | None
+    after: bytes
+    mode: int | None
+
+    def receipt(self) -> dict:
+        return {
+            "path": str(self.path),
+            "before": "absent" if self.before is None else byte_revision(self.before),
+            "after": byte_revision(self.after),
+            "mode": self.mode,
+        }
+
+
+class _Target:
+    def __init__(self, path: Path, parent: int | None):
+        self.path = path
+        self.parent = parent
+
+    def name(self, name: str):
+        return str(self.path.parent / name) if self.parent is None else name
+
+    def check_parent(self):
+        parent = self.path.parent
+        if parent.resolve(strict=True) != parent or (
+            self.parent is not None and not os.path.samestat(os.fstat(self.parent), parent.stat(follow_symlinks=False))
+        ):
+            raise ValueError(f"Patch parent changed: {parent}")
+
+    def read(self, name: str | None = None) -> tuple[bytes | None, int | None]:
+        name = name or self.path.name
+        self.check_parent()
+        args = {"dir_fd": self.parent} if self.parent is not None else {}
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        target = self.name(name)
+        try:
+            observed = os.stat(target, follow_symlinks=False, **args)
+            if not stat.S_ISREG(observed.st_mode):
+                raise ValueError(f"Expected a regular patch file: {self.path}")
+            fd = os.open(target, flags, **args)
+        except FileNotFoundError:
+            return None, None
+        with os.fdopen(fd, "rb") as stream:
+            initial = os.fstat(stream.fileno())
+            if not os.path.samestat(initial, observed) or initial.st_size > MAX_BYTES:
+                raise ValueError(f"Patch file changed or exceeds its byte limit: {self.path}")
+            data = stream.read(MAX_BYTES + 1)
+            final = os.fstat(stream.fileno())
+            if len(data) > MAX_BYTES or _stamp(initial) != _stamp(final):
+                raise ValueError(f"Patch file changed during read: {self.path}")
+        return data, stat.S_IMODE(final.st_mode)
+
+    def stage(self, name: str, edit: PreparedFile, cleanup: ExitStack):
+        self.check_parent()
+        args = {"dir_fd": self.parent} if self.parent is not None else {}
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        fd = os.open(self.name(name), flags, 0o666 if edit.mode is None else 0o600, **args)
+        with os.fdopen(fd, "wb") as stream:
+            cleanup.callback(self.remove_stage, name, os.fstat(stream.fileno()))
+            stream.write(edit.after)
+            stream.flush()
+            if edit.mode is not None:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(stream.fileno(), edit.mode)
+                else:
+                    os.chmod(self.name(name), edit.mode)
+            os.fsync(stream.fileno())
+
+    def install(self, staged: str, edit: PreparedFile):
+        data, mode = self.read(staged)
+        if data != edit.after or (edit.mode is not None and mode != edit.mode):
+            raise ValueError(f"Staged patch image changed: {edit.path}")
+        self.require_before(edit)
+        args = {"src_dir_fd": self.parent, "dst_dir_fd": self.parent} if self.parent is not None else {}
+        if edit.before is None:
+            os.link(self.name(staged), self.name(self.path.name), **args)
+        else:
+            os.replace(self.name(staged), self.name(self.path.name), **args)
+
+    def remove_stage(self, name: str, opened=None):
+        args = {"dir_fd": self.parent} if self.parent is not None else {}
+        try:
+            if opened is not None and not os.path.samestat(opened, os.stat(self.name(name), follow_symlinks=False, **args)):
+                return
+            os.unlink(self.name(name), **args)
+        except OSError:
+            pass
+
+    def require_before(self, edit: PreparedFile):
+        if self.read() != (edit.before, edit.mode):
+            raise ValueError(f"Stale file revision or mode: {self.path}")
+
+
+def _stamp(value):
+    return value.st_mode, value.st_size, value.st_mtime_ns, value.st_ctime_ns
+
+
+def _path(resolve, raw: str) -> Path:
+    target = Path(os.path.abspath(Path(raw).expanduser()))
+    if target != resolve(raw, write=True) or target.is_symlink():
+        raise ValueError(f"Patch requires a path without symbolic links: {raw}")
+    return target
+
+
+def prepare_files(files: list[dict], resolve) -> tuple[PreparedFile, ...]:
+    """Resolve every revision and edit before publishing a preview."""
+    if not isinstance(files, list) or not 1 <= len(files) <= MAX_FILES:
+        raise ValueError(f"Provide between 1 and {MAX_FILES} files")
+    prepared = []
+    seen: set[Path] = set()
+    size = 0
+    for spec in files:
+        if not isinstance(spec, dict) or not isinstance(spec.get("path"), str) or not spec["path"].strip():
+            raise ValueError("A patch file requires a path")
+        revision = spec.get("expected_revision")
+        if not isinstance(revision, str) or (revision != "absent" and not _REVISION.fullmatch(revision)):
+            raise ValueError("Each patch file requires its exact expected_revision or absent")
+        field = "content" if revision == "absent" else "edits"
+        if set(spec) != {"path", "expected_revision", field}:
+            raise ValueError(f"Patch entry requires path, expected_revision and {field}")
+        path = _path(resolve, spec["path"])
+        if path in seen:
+            raise ValueError(f"Duplicate patch target: {path}")
+        seen.add(path)
+        with open_canonical_directory(path.parent) as parent:
+            before, mode = _Target(path, parent).read()
+        if revision != ("absent" if before is None else byte_revision(before)):
+            raise ValueError(f"Stale file revision: {path}")
+        if before is None:
+            content = spec["content"]
+            if not isinstance(content, str):
+                raise ValueError("New file content must be text")
+        else:
+            edits = spec["edits"]
+            if not isinstance(edits, list) or not 1 <= len(edits) <= MAX_FILES:
+                raise ValueError(f"Provide between 1 and {MAX_FILES} replacements per file")
+            content, _, errors = apply_text_edits(decode_editable(before), edits)
+            if errors:
+                raise ValueError(f"{path}: {errors[0]}")
+        after = content.encode("utf-8")
+        if b"\0" in after or before == after:
+            raise ValueError(f"Patch must produce changed UTF-8 text: {path}")
+        size += len(before or b"") + len(after)
+        if size > MAX_BYTES:
+            raise ValueError("Patch exceeds the combined 4 MiB byte limit")
+        prepared.append(PreparedFile(path, before, after, mode))
+    return tuple(prepared)
+
+
+def _stage_name(token: str, index: int) -> str:
+    return f".wairu-patch-{token}-{index}"
+
+
+def inspect_patch_files(manifest: list[dict], token: str, resolve) -> list[dict]:
+    """Classify observed images in original order. No edit is replayed."""
+    with _PATCH_WRITER:
+        return _inspect_locked(manifest, token, resolve)
+
+
+def _inspect_locked(manifest: list[dict], token: str, resolve) -> list[dict]:
+    rows = []
+    for index, receipt in enumerate(manifest):
+        state = "diverged"
+        try:
+            path = _path(resolve, receipt["path"])
+            with open_canonical_directory(path.parent) as parent:
+                target = _Target(path, parent)
+                data, mode = target.read()
+                revision = "absent" if data is None else byte_revision(data)
+                if receipt["mode"] is None or mode == receipt["mode"]:
+                    if revision == receipt["before"]:
+                        state = "before"
+                    elif revision == receipt["after"]:
+                        state = "after"
+                staged = _stage_name(token, index)
+                candidate, _ = target.read(staged)
+                if candidate is not None and byte_revision(candidate) == receipt["after"]:
+                    target.remove_stage(staged)
+        except (OSError, ValueError, RuntimeError):
+            pass
+        rows.append({**receipt, "state": state})
+    return rows
+
+
+def apply_prepared_files(plan: tuple[PreparedFile, ...], token: str, resolve, stop: Event) -> dict:
+    """Stage all images, then install individually with last-moment checks."""
+    manifest = [edit.receipt() for edit in plan]
+    error = None
+    with _PATCH_WRITER:
+        try:
+            with ExitStack() as stack:
+                targets = []
+                for index, edit in enumerate(plan):
+                    if stop.is_set():
+                        raise InterruptedError("Patch stopped")
+                    path = _path(resolve, str(edit.path))
+                    target = _Target(path, stack.enter_context(open_canonical_directory(path.parent)))
+                    target.require_before(edit)
+                    target.stage(_stage_name(token, index), edit, stack)
+                    targets.append(target)
+                for target, edit in zip(targets, plan, strict=True):
+                    target.require_before(edit)
+                for index, (target, edit) in enumerate(zip(targets, plan, strict=True)):
+                    if stop.is_set():
+                        raise InterruptedError("Patch stopped")
+                    if _path(resolve, str(edit.path)) != edit.path:
+                        raise ValueError(f"Patch path changed: {edit.path}")
+                    target.install(_stage_name(token, index), edit)
+        except (OSError, ValueError, RuntimeError) as exc:
+            error = str(exc)
+        observed = _inspect_locked(manifest, token, resolve)
+    if error is None and all(row["state"] == "after" for row in observed):
+        return {"files": observed, "status": "applied"}
+    return {"files": observed, "status": "stopped", "error": error or "Patch targets changed during installation"}

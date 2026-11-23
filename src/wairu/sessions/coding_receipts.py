@@ -31,6 +31,7 @@ from wairu.sessions.journal import (
     contract_digest,
 )
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, mutation_target_path
+from wairu.sessions.batch_patch import PATCH_FILES, valid_patch_proof
 from wairu.sessions.process_jobs import (
     FOREGROUND_TOOL,
     MAX_JOB_WAIT_SECONDS,
@@ -861,6 +862,18 @@ class CodingReceipts(JournalWriter):
             key = self.call_key(body.get("step"), body["call_id"])
             proof = body.get("proof")
             request = self.requests.get(key) or {}
+            if isinstance(proof, dict) and "patch_files" in proof:
+                patch = proof["patch_files"]
+                approval = self.approvals.get(key) or {}
+                calls = self.steps.get(body.get("step"), {}).get("calls", ())
+                if (
+                    not self.step_scoped or self.stream_category != "coding" or key in self.effects
+                    or set(proof) != {"patch_files"} or not valid_patch_proof(patch)
+                    or approval.get("approved") is not True or approval.get("files") != patch["files"]
+                    or len(calls) != 1 or calls[0]["id"] != body["call_id"] or calls[0]["name"] != PATCH_FILES
+                    or (self.interactive and request.get("files") != patch["files"])
+                ):
+                    raise ValueError("Recorded patch differs from its approved file images")
             if (self.opened.get("editor_edit_handoff") and request.get("tool") in MUTATING_FILE_TOOLS
                     and not (isinstance(proof, dict) and "editor_handoff" in proof)):
                 raise ValueError("Recorded local edit lacks its editor handoff")
@@ -939,6 +952,21 @@ class CodingReceipts(JournalWriter):
         elif kind == "tool.result":
             result = body["result"]
             key = self.call_key(body.get("step"), result["call_id"])
+            if patch := (self.effects.get(key, {}).get("proof") or {}).get("patch_files"):
+                payload = result.get("result")
+                rows = payload.get("files") if isinstance(payload, dict) else None
+                if (
+                    result.get("tool_name") != PATCH_FILES or result.get("success") is not True
+                    or key in self.results or body.get("executed") is not True or not isinstance(rows, list)
+                    or len(rows) != len(patch["files"]) or any(
+                        not isinstance(row, dict) or {k: v for k, v in row.items() if k != "state"} != approved
+                        or row.get("state") not in ("before", "after", "diverged")
+                        for row, approved in zip(rows, patch["files"], strict=True)
+                    )
+                    or payload.get("status") not in ("applied", "stopped")
+                    or (payload["status"] == "applied" and any(row["state"] != "after" for row in rows))
+                ):
+                    raise ValueError("Recorded patch outcome differs from its admitted targets")
             if (job_id := (self.effects.get(key, {}).get("proof") or {}).get("process_job")) and result.get("success"):
                 job = result.get("result")
                 if (key in self.results or body.get("executed") is not True or result.get("tool_name") != START_JOB
@@ -1441,6 +1469,7 @@ class CodingReceipts(JournalWriter):
         await self.add(kind, self.call_key(step, wire_id), **body)
 
     async def approval(self, call_id: str, approved: bool, preview: Any, *, step: int = 0) -> None:
+        files = getattr(preview, "files", None)
         decision = {
             **({"step": step} if self.step_scoped else {}),
             "call_id": call_id,
@@ -1450,8 +1479,9 @@ class CodingReceipts(JournalWriter):
                 "before": preview.revision,
                 "after": preview.proposed_revision,
             }
-            if preview
+            if preview and files is None
             else None,
+            **({"files": files} if files is not None else {}),
         }
         key = self.call_key(step, call_id)
         if key in self.approvals:
@@ -1466,12 +1496,14 @@ class CodingReceipts(JournalWriter):
     async def interactive_approval(self, call, step: int, preview, prompt) -> bool:
         key = self.call_key(step, call["id"])
         identity = {"turn_id": self.id, "step": step, "call_id": call["id"]}
+        files = getattr(preview, "files", None)
         request = {
             **identity, "request_id": contract_digest(identity),
             "tool": call["name"], "arguments_sha256": contract_digest(call["arguments"]),
             "file": {
                 "path": preview.path, "before": preview.revision, "after": preview.proposed_revision,
-            } if preview else None,
+            } if preview and files is None else None,
+            **({"files": files} if files is not None else {}),
             "diff": preview.diff if preview else None,
         }
         if saved := self.requests.get(key):
@@ -1831,6 +1863,8 @@ def decide_interactive_approval(
     if arguments_sha256 is not None and request["arguments_sha256"] != arguments_sha256:
         raise JournalConflict("The approval differs from the reviewed proposal")
     body = {field: request[field] for field in ("request_id", "step", "call_id", "file")}
+    if "files" in request:
+        body["files"] = request["files"]
     body.update(approved=approved, reviewed_at=cursor)
     if key in turn.approvals:
         if body != turn.approvals[key]:

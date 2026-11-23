@@ -60,6 +60,7 @@ class MutationPreview:
     revision: str | None = None
     proposed_revision: str | None = None
     failed_edits: int | None = None
+    files: list[dict] | None = None
 
 
 def mutation_target_path(

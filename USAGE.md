@@ -1651,8 +1651,9 @@ in progress returns.
 For a quick preview, `read_file` returns plain text and the byte size of the
 file it opened. With a nonnegative character limit it stops after the prefix
 and a one-character truncation check. A revision-bound read is the tool to use
-for an edit or a council citation. The council accepts committed regular UTF-8
-text files up to 8 MiB and applies a separate 64 KiB passage budget.
+for an edit or a council citation. The council's Git source limit defaults to
+8 MiB per file. A trusted profile can raise it up to 64 MiB. The evidence packet
+has a separate 64 KiB budget.
 
 Set `max_chars` to request a smaller page. It counts the numbered prefixes
 and is clamped to your configured file-read limit. The tool carries the cap
@@ -1668,6 +1669,12 @@ before the write rejects that edit. When a guarded edit has an undo snapshot,
 `/undo` compares the current bytes against the intended post-image before restoring
 or deleting anything. On conflict, it keeps both the human edit and the snapshot.
 Existing-file writes still have a compare/write race with independent processes.
+
+### Review several file edits together
+
+In a recorded Lite session, ask Wairu to read the target files and propose one `patch_files` call. Each file carries the exact revision returned by `read_file_lines` and an ordered list of `old` and `new` replacements. Use `expected_revision="absent"` with `content` to create a file in an existing directory. AVUI shows the combined diff and one approval. Headless `--record-turn` uses its normal approval policy.
+
+Wairu verifies every file before installation, then installs each file atomically. If installation stops between files, the result labels each current file `before`, `after`, or `diverged`. These labels also appear after resuming an interrupted turn. Review the observed state when planning the next edits.
 
 ### Navigate code with a language server
 

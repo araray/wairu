@@ -1,0 +1,119 @@
+"""Bind one native patch approval to a staged set of local file images."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from pathlib import Path
+from threading import Event
+
+from wairu.plugins.base import ToolDefinition
+from wairu.plugins.patch_files import (
+    MAX_DIFF_BYTES,
+    MAX_FILES,
+    PATCH_FILES,
+    apply_prepared_files,
+    inspect_patch_files,
+    prepare_files,
+)
+from wairu.sessions.mutation_preview import MutationPreview, unified_diff_text
+
+
+class BatchPatch:
+    def __init__(self, files, workspace: Path):
+        self.files = files
+        self.workspace = workspace
+
+    def resolve(self, path: str, *, write: bool) -> Path:
+        target = self.files._resolve(path, write=write)
+        if not self.files.allowed_dirs and not target.is_relative_to(self.workspace):
+            raise PermissionError(f"Patch target outside this workspace: {path}")
+        return target
+
+    def definition(self) -> ToolDefinition:
+        edit = {
+            "type": "object", "required": ["old", "new"], "additionalProperties": False,
+            "properties": {"old": {"type": "string"}, "new": {"type": "string"}},
+        }
+        file = {
+            "type": "object", "required": ["path", "expected_revision"], "additionalProperties": False,
+            "properties": {
+                "path": {"type": "string"},
+                "expected_revision": {"type": "string"},
+                "content": {"type": "string"},
+                "edits": {"type": "array", "minItems": 1, "maxItems": MAX_FILES, "items": edit},
+            },
+        }
+        return ToolDefinition(
+            name=PATCH_FILES,
+            description=(
+                "Review edits to multiple local files together. Supply each path, expected_revision and edits "
+                "with unique old and new text, or absent and content to create a file."
+            ),
+            parameters={"files": {
+                "type": "array", "required": True, "minItems": 1, "maxItems": MAX_FILES,
+                "items": file,
+            }},
+            handler=self.unbound, exclusive=True, requires_approval=True, risk_level="medium", execution_target="local",
+        )
+
+    async def unbound(self, files):
+        raise ValueError("Patch execution requires the recorded workspace approval")
+
+    def prepare(self, arguments):
+        plan = prepare_files(arguments.get("files"), self.resolve)
+        diffs = []
+        for edit in plan:
+            before = edit.before.decode("utf-8") if edit.before is not None else None
+            path = str(edit.path.relative_to(self.workspace)) if edit.path.is_relative_to(self.workspace) else str(edit.path)
+            if not path.isprintable():
+                path = json.dumps(path, ensure_ascii=True)
+            diff = unified_diff_text(before, edit.after.decode("utf-8"), path)
+            diffs.append(diff or f"Create empty file {path}\n")
+        diff = "\n".join(diffs)
+        if len(diff.encode("utf-8")) > MAX_DIFF_BYTES:
+            raise ValueError("Patch preview exceeds 64 KiB. Split the edits into smaller patches.")
+        return plan, MutationPreview(path=f"{len(plan)} workspace files", diff=diff,
+                                     files=[edit.receipt() for edit in plan])
+
+    async def commit(self, plan, token):
+        stop = Event()
+        try:
+            return await asyncio.to_thread(apply_prepared_files, plan, token, self.resolve, stop)
+        finally:
+            stop.set()
+
+    def recover(self, proof):
+        files = inspect_patch_files(proof["files"], proof["token"], self.resolve)
+        if all(row["state"] == "after" for row in files):
+            return {"status": "applied", "files": files, "recovery": "observed"}
+        return {"status": "stopped", "files": files, "recovery": "observed",
+                "error": "The interrupted patch did not reach every approved post-image"}
+
+
+def bound_patch(definition) -> BatchPatch | None:
+    owner = getattr(getattr(definition, "handler", None), "__self__", None)
+    return owner if type(owner) is BatchPatch else None
+
+
+def valid_patch_proof(value) -> bool:
+    if (not isinstance(value, dict) or set(value) != {"files", "token"}
+            or not isinstance(value["token"], str) or not re.fullmatch(r"[a-f0-9]{32}", value["token"])
+            or not isinstance(value["files"], list) or not 1 <= len(value["files"]) <= MAX_FILES):
+        return False
+    paths = set()
+    for row in value["files"]:
+        if (not isinstance(row, dict) or set(row) != {"path", "before", "after", "mode"}
+                or not isinstance(row["path"], str) or not Path(row["path"]).is_absolute() or row["path"] in paths
+                or not isinstance(row["before"], str) or not isinstance(row["after"], str)
+                or row["before"] == row["after"] or not re.fullmatch(r"sha256:[a-f0-9]{64}", row["after"])):
+            return False
+        if row["before"] == "absent":
+            if row["mode"] is not None:
+                return False
+        elif (not re.fullmatch(r"sha256:[a-f0-9]{64}", row["before"])
+              or type(row["mode"]) is not int or not 0 <= row["mode"] <= 0o7777):
+            return False
+        paths.add(row["path"])
+    return True

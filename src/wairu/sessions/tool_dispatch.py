@@ -93,6 +93,7 @@ from wairu.sessions.live_response import (
     publish_live_response,
     record_live_text,
 )
+from wairu.sessions.batch_patch import BatchPatch, PATCH_FILES, bound_patch
 from wairu.sessions.mutation_preview import (
     MUTATING_FILE_TOOLS,
     MutationPreview,
@@ -502,6 +503,11 @@ def _historical_coding_catalogs(advertised, system_prompt, job_wait):
         prior_prompt = before + after if line else system_prompt
         catalogs.append((without_wait, prior_prompt))
         yield without_wait, prior_prompt
+    for active, prompt in tuple(catalogs):
+        without_patch = [definition for definition in active if not bound_patch(definition)]
+        if len(without_patch) != len(active):
+            catalogs.append((without_patch, prompt))
+            yield without_patch, prompt
     for active, prompt in catalogs:
         for prior in _historical_file_catalogs(active):
             prior_prompt = prompt
@@ -1634,6 +1640,23 @@ class ToolDispatcher:
         catalog = AgentSkills.discover(workspace, skilldocs=skilldocs)
         return catalog if catalog.visible(model=True) else None
 
+    def _patch_tool(self, entries, workspace):
+        from wairu.plugins.builtin.files import FilesPlugin
+
+        if (not self.coding_loop or not self._retains_tool_requests() or self.editor_buffer_check is not None
+                or self.editor_handoff is not None or not self._is_tool_allowed(PATCH_FILES)
+                or not self._is_tool_allowed("edit_file")
+                or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
+                or any(td.name == PATCH_FILES for td, _ in entries)):
+            return None
+        edit, source = self._resolve_tool("edit_file", entries)
+        if source is not None or not local_edit(edit):
+            return None
+        files = edit.handler.__self__
+        if type(files) is not FilesPlugin or getattr(files, "worker_checkout", None):
+            return None
+        return BatchPatch(files, Path(workspace)).definition()
+
     def _deferred_catalog(self, entries, max_tool_rounds):
         if not self.coding_loop or max_tool_rounds <= 1 or not self._is_tool_allowed(FIND_TOOLS):
             return None
@@ -1681,6 +1704,8 @@ class ToolDispatcher:
                 entries.append((RecordedOutputReader.tool_definition(RecordedOutputReader.read), None))
             if self._program_config is not None:
                 omissions.append("The program tool requires sandbox admission at send time")
+            if (patch := self._patch_tool(entries, workspace)) is not None:
+                entries.append((patch, None))
         deferred = self._deferred_catalog(entries, max_tool_rounds=5)
         definitions = [td for td, _ in entries if td is plan_tool or self._is_tool_allowed(td.name)]
         if deferred:
@@ -1905,6 +1930,10 @@ class ToolDispatcher:
             if host is None or await enroll_program_profile(host) != profile:
                 raise UnsettledTurn("contract_changed", "The recorded program sandbox or native binding policy changed")
             tool_entries.append((program_definition(profile["bindings"]), CodingProgram(host, self.program_editor)))
+        if (receipts and receipts.step_scoped and receipts.stream_category == "coding" and not planning
+                and not receipts.opened.get("editor_buffer_guard") and not receipts.opened.get("editor_edit_handoff")):
+            if (patch := self._patch_tool(tool_entries, receipts.workspace)) is not None:
+                tool_entries.append((patch, None))
         reader, reader_source = self._resolve_tool("read_file_lines", tool_entries)
         trusted_file_reader = reader_source is None and _is_builtin_file_reader(reader)
         # F7: hide tools the active persona disallows from the advertised list
@@ -2020,6 +2049,8 @@ class ToolDispatcher:
             if expected_runtime and expected_runtime not in (runtime_digest, legacy_digest):
                 for prior, prior_prompt in _historical_coding_catalogs(advertised, system_prompt, job_wait):
                     prior_contract = {**runtime, "system": prior_prompt, "tools": _runtime_tool_contract(prior)}
+                    if any(bound_patch(td) for td in advertised) and not any(bound_patch(td) for td in prior):
+                        prior_contract["exclusive"] = [name for name in runtime["exclusive"] if name != PATCH_FILES]
                     prior_digest = contract_digest(prior_contract)
                     prior_contract.pop("retain_tool_requests", None)
                     if expected_runtime in (prior_digest, contract_digest(prior_contract)):
@@ -3348,6 +3379,13 @@ class ToolDispatcher:
                 result = await self._confirm_editor_handoff(receipts, step, call, definition, offer)
                 if recorder:
                     ref = recorder.propose(call["name"])
+            elif patch_proof := proof.get("patch_files"):
+                patch = bound_patch(definition)
+                if patch is None:
+                    raise UnsettledTurn("outcome_unknown", "Current policy blocks patch recovery")
+                observed = await asyncio.to_thread(patch.recover, patch_proof)
+                result = {"tool_name": PATCH_FILES, "call_id": call_id, "success": True, "result": observed,
+                          "recovery": "post_image_observed"}
             else:
                 result = await asyncio.to_thread(reconcile_edit, call, definition, proof)
             executed.append(result)
@@ -3563,10 +3601,23 @@ class ToolDispatcher:
             execution_arguments = call["arguments"]
             expected_post = None
             preview = None
+            batch = bound_patch(tool_def)
+            plan = token = None
             if getattr(tool_def, "requires_approval", False):
-                context = await self._build_approval_context(
-                    tool_def, call["arguments"], local=tool_source is None
-                )
+                if batch is not None:
+                    try:
+                        plan, review = await asyncio.to_thread(batch.prepare, execution_arguments)
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        if recorder:
+                            recorder.tool_event("call.blocked", ref)
+                        round_results.append({"tool_name": PATCH_FILES, "call_id": call["id"], "success": False,
+                                              "result": None, "error": str(exc)})
+                        continue
+                    context = ApprovalContext(PATCH_FILES, "medium", review)
+                else:
+                    context = await self._build_approval_context(
+                        tool_def, call["arguments"], local=tool_source is None
+                    )
                 preview = context.preview
                 if (preview and preview.revision is not None and tool_source is None
                         and "expected_revision" in (getattr(tool_def, "parameters", {}) or {})):
@@ -3762,6 +3813,9 @@ class ToolDispatcher:
                     }
                     if preview is not None and preview.failed_edits is not None:
                         proof["failed_edits"] = preview.failed_edits
+                if batch is not None:
+                    token = uuid.uuid4().hex
+                    proof = {"patch_files": {"token": token, "files": preview.files}}
                 await receipts.add_call("effect.started", step, call["id"], call_id=call["id"], proof=proof)
             if job_wait_until is not None:
                 remaining = min(execution_arguments.get("wait_seconds", MAX_JOB_WAIT_SECONDS), job_wait_until - time.time())
@@ -3808,7 +3862,9 @@ class ToolDispatcher:
                 await self._record_undo_snapshot(tool_def, execution_arguments, expected_post)
                 if tool_source is None else None
             )
-            if recorded_swarm:
+            if batch is not None:
+                exec_result = {"success": True, "result": await batch.commit(plan, token)}
+            elif recorded_swarm:
                 exec_result = await self._recorded_swarm_call(tool_source, receipts, call, recorded_swarm)
             elif job_id:
                 from wairu.plugins.builtin.jobs import job_binding
