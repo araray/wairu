@@ -771,10 +771,17 @@ of the observed post-image, suspension or replay. Use a fresh trace file per pro
 
 #### Local review workers
 
-In `wairu run --engine lite`, enter `/swarm on`, then ask for an independent
-review of two or more named modules. Wairu advertises `agent_swarm` for this
-session. The submitted batch goes through the parent approval policy. Each worker
-receives its own expanded prompt, session and permitted local file readers. A batch
+In a Lite conversation, `/swarm Review the parser and formatter independently`
+enables swarm for that turn. The batch still goes through the usual approval
+policy. A temporary grant uses the same route or pool and workspace budget as
+a budgeted recorded turn, and expires when the turn finishes. With `--record-turns`,
+`--resume-turn` can restore the original grant and any pending approval.
+
+Use `/swarm on` for a grant that stays active across turns. A one-turn task
+reuses an existing grant, including its roles and routes. Use `/swarm task TEXT`
+when the task starts with a swarm subcommand such as `status`.
+
+Each worker receives its own expanded prompt, session and permitted local file readers. A batch
 of entirely new reviewers takes 2–128 distinct items. The default concurrency is three, configurable
 with `[wairu.subagents] max_parallel`. Results preserve input order and include
 the member's actual tool usage and completion status. Use `/swarm status` and
@@ -810,7 +817,8 @@ Use `--retry-unknown` only to authorize retrying started work whose provider
 outcome could not be confirmed. Omit `--member` to select all eligible work.
 Once the batch seals, the same AVUI delivers the full report, including the
 settled findings, to the original parent turn. Its restored swarm grant expires
-when the turn exits. Run `/swarm on` before starting a new batch.
+when the turn exits. Use `/swarm TASK` for another turn or `/swarm on` for a
+session-wide grant.
 
 Recorded buffered swarms with `worker_checkpoint` in their status can retain
 an interrupted worker's native file results. Wairu verifies the file revision

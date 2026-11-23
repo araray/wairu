@@ -20,7 +20,7 @@ import re
 import shlex
 import sqlite3
 import uuid
-from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -589,7 +589,7 @@ class REPLSession:
             display_error(f"Command error: {e}")
             logger.exception(f"Error handling command: {command}")
 
-    async def _chat(self, message: str, *, submission=None, selected_skill=None) -> None:
+    async def _chat(self, message: str, *, submission=None, selected_skill=None, swarm_task=False) -> None:
         """
         Send a message through the cognitive cycle.
 
@@ -601,6 +601,9 @@ class REPLSession:
         is always printed permanently after the live region clears, so
         transcript output is identical whether or not streaming happened.
         """
+        if swarm_task and (self.active_engine != "lite" or self._tool_dispatcher is None or self._swarm is None):
+            self._recorded_notice("Local review workers require /engine lite.")
+            return
         if pending := await self._pending_recorded_turn():
             self._recorded_notice(f"Resume the pending turn with wairu run --resume-turn {pending}")
             return
@@ -650,6 +653,7 @@ class REPLSession:
                 response = await self._run_cognitive_cycle(
                     message, route=route, **({"submission": submission} if submission is not None else {}),
                     **({"selected_skill": selected_skill} if selected_skill is not None else {}),
+                    **({"swarm_task": True} if swarm_task else {}),
                 )
 
             if renderer is not None:
@@ -920,8 +924,23 @@ class REPLSession:
         )
         return format_context(details, tools=tools, omissions=omissions, show_text=show_text)
 
+    @contextmanager
+    def _one_turn_swarm(self, spending=None):
+        swarm = self._swarm
+        if swarm.enabled:
+            yield
+            return
+        if spending:
+            swarm.set_enabled(True, budget_id=self._recorded_budget, routes=[spending[1].grant], guarded_streams=True)
+        else:
+            swarm.set_enabled(True)
+        try:
+            yield
+        finally:
+            swarm.set_enabled(False)
+
     async def _open_recorded_turn(
-        self, display_prompt, prompt, system_prompt, options, *, submission=None, memory_recall=None,
+        self, display_prompt, prompt, system_prompt, options, *, submission=None, memory_recall=None, swarm_task=False,
     ):
         from wairu.sessions.automatic_compaction import compaction_policy
         from wairu.sessions.coding_receipts import EDITOR_HANDOFF_VERSION
@@ -944,7 +963,6 @@ class REPLSession:
                 bind_recall(*memory_recall, prompt=prompt, system_prompt=system_prompt) if memory_recall else None
             )
             compaction = compaction_policy(self._wairu_config_section("compaction"))
-            swarm_scope = self._swarm.recorded_scope() if self._swarm is not None and not planning else None
             spending = None
             budget_fields = {}
             if self._recorded_budget is not None:
@@ -967,6 +985,9 @@ class REPLSession:
                     budget_fields["budget_route"] = spending[1].record()
                 if compaction and compaction["auto"] == "model" and "summary_budget" not in compaction:
                     compaction = {**compaction, "summary_budget": self._recorded_budget}
+            if swarm_task and not planning:
+                capture.enter_context(self._one_turn_swarm(spending))
+            swarm_scope = self._swarm.recorded_scope() if self._swarm is not None and not planning else None
             context_options = {}
             if compaction and compaction.get("reactive"):
                 from wairu.sessions.reactive_compaction import pin_retry_target, require_reactive_context
@@ -1281,7 +1302,7 @@ class REPLSession:
             self._recorded_notice(str(exc))
 
     async def _run_cognitive_cycle(
-        self, user_message: str, route: Optional[Any] = None, *, submission=None, selected_skill=None,
+        self, user_message: str, route: Optional[Any] = None, *, submission=None, selected_skill=None, swarm_task=False,
     ) -> str:
         """
         Run one iteration of the cognitive cycle.
@@ -1375,17 +1396,17 @@ class REPLSession:
                         user_message, message, system_prompt, run_kwargs,
                         **({"submission": submission} if submission is not None else {}),
                         **({"memory_recall": recall} if recall else {}),
+                        **({"swarm_task": True} if swarm_task else {}),
                     )
                 if recall:
                     from wairu.sessions.memory_recall import bind_recall
 
                     self._last_memory_recall = bind_recall(*recall, prompt=message, system_prompt=system_prompt)
-                turn = await self._tool_dispatcher.run_turn(
-                    message, system_prompt, **run_kwargs
-                )
+                with self._one_turn_swarm() if swarm_task else nullcontext():
+                    turn = await self._tool_dispatcher.run_turn(message, system_prompt, **run_kwargs)
                 return clean_assistant_text(turn.response_text)
             except Exception as e:
-                if self._record_coding_turns:
+                if self._record_coding_turns or swarm_task:
                     raise
                 last_error = e
                 logger.warning(f"Tool dispatcher chat failed, trying plain chat: {e}")
