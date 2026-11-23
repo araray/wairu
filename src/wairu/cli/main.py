@@ -31,6 +31,7 @@ from rich.console import Console
 from wairu import __version__
 from wairu.cli.commands.budget import app as budget_app
 from wairu.cli.commands.council import app as council_app
+from wairu.cli.commands.goal_waiver import app as goal_waiver_app
 from wairu.cli.commands.swarm import app as swarm_app
 from wairu.cli.commands.turn import app as turn_app
 from wairu.cli.commands.workflow import app as workflow_app
@@ -87,6 +88,7 @@ app = typer.Typer(
 
 app.add_typer(budget_app, name="budget")
 app.add_typer(council_app, name="council")
+app.add_typer(goal_waiver_app, name="goal-waiver")
 app.add_typer(swarm_app, name="swarm")
 app.add_typer(turn_app, name="turn")
 app.add_typer(workflow_app, name="workflow")

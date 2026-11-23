@@ -200,6 +200,36 @@ revision. AVUI and ACP support the same commands as `/goal waive`,
 `/goal revoke-waiver`, and `/goal history`. Managed worktree review evaluates
 its own passing checks before publication.
 
+##### Sign and share a goal waiver
+
+Use an existing OpenSSH signing key or its agent-backed public key and an
+allowed signers file that authorizes the exact principal. Run `goal complete`
+first to record the candidate's check results. To require signatures on the
+active goal, enroll the trust file and principal at its current revision.
+
+```sh
+wairu goal-waiver require --session "$session" --at "$goal_revision" \
+  --principal "$principal" --allowed-signers "$allowed_signers"
+wairu goal-waiver sign "$check" "Reason for this exception" --session "$session" \
+  --at "$new_goal_revision" --principal "$principal" \
+  --allowed-signers "$allowed_signers" --key "$signing_key"
+wairu goal-waiver export "$waiver_revision" --session "$session" > waiver.json
+```
+
+Use the `at` revision returned from enrollment for `new_goal_revision` and
+the `at` revision returned from signing for `waiver_revision`. The signature
+covers the exact candidate, plan, check result and reason. The existing goal
+completion command applies the waiver to current evidence.
+
+A reviewer can verify the exported decision from another directory using an
+independently trusted allowed signers file. Check goal history for later
+revocations or replacement decisions.
+
+```sh
+wairu goal-waiver verify waiver.json --principal "$principal" \
+  --allowed-signers "$reviewer_trust"
+```
+
 #### Budget a recorded interactive run
 
 Choose an existing workspace budget and a priced Kimi or DeepSeek Chat
