@@ -35,6 +35,8 @@ from wairu.sessions.batch_patch import PATCH_FILES, valid_patch_manifest, valid_
 from wairu.sessions.process_jobs import (
     FOREGROUND_TOOL,
     MAX_JOB_WAIT_SECONDS,
+    JOB_START_TOOLS,
+    START_CODE_INDEX,
     START_JOB,
     WAIT_JOBS,
     recorded_job_id,
@@ -118,6 +120,19 @@ def _valid_identifier(value: object) -> bool:
 
 def _valid_digest(value: object) -> bool:
     return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _valid_index_review(value: object) -> bool:
+    if not isinstance(value, dict) or set(value) != {"command_sha256", "arguments"}:
+        return False
+    args = value["arguments"]
+    return (
+        _valid_digest(value["command_sha256"]) and isinstance(args, dict)
+        and set(args) == {"target_path", "collection", "timeout_seconds"}
+        and isinstance(args["target_path"], str) and Path(args["target_path"]).is_absolute()
+        and isinstance(args["collection"], str) and 1 <= len(args["collection"]) <= 63
+        and type(args["timeout_seconds"]) is int and 1 <= args["timeout_seconds"] <= 86400
+    )
 
 
 class UnsettledTurn(ValueError):
@@ -887,10 +902,19 @@ class CodingReceipts(JournalWriter):
             self.inflight = None
         elif kind == "approval.decided":
             key = self.call_key(body.get("step"), body["call_id"])
+            if "index_job" in body and (
+                not _valid_index_review(body["index_job"])
+                or not any(row["id"] == body["call_id"] and row["name"] == START_CODE_INDEX
+                           for row in self.steps.get(body.get("step"), {}).get("calls", ()))
+                or (self.interactive and (self.requests.get(key) or {}).get("index_job") != body["index_job"])
+            ):
+                raise ValueError("Invalid approval for a background code index")
             self.approvals[key] = body
             self.approval_sequences[key] = sequence
         elif kind == "approval.requested" and self.interactive:
             key = self.call_key(body["step"], body["call_id"])
+            if "index_job" in body and (body["tool"] != START_CODE_INDEX or not _valid_index_review(body["index_job"])):
+                raise ValueError("Invalid review for a background code index")
             self.requests[key] = {**body, "sequence": sequence}
         elif kind in ("question.requested", "question.form.requested", "question.background.requested"):
             self._apply_question(body, sequence, kind.rsplit(".", 1)[0])
@@ -965,11 +989,21 @@ class CodingReceipts(JournalWriter):
             if isinstance(proof, dict) and "process_job" in proof:
                 step = body.get("step")
                 call = next((row for row in self.steps.get(step, {}).get("calls", ())
-                             if row["id"] == body["call_id"] and row["name"] == START_JOB), None)
+                             if row["id"] == body["call_id"] and row["name"] in JOB_START_TOOLS), None)
+                decision = self.approvals.get(key, {})
                 if (not self.step_scoped or self.stream_category != "coding" or call is None or key in self.effects
-                        or set(proof) != {"process_job"} or self.approvals.get(key, {}).get("approved") is not True
+                        or decision.get("approved") is not True
                         or proof["process_job"] != recorded_job_id(self.id, step, body["call_id"])):
                     raise ValueError("Invalid recorded background job binding")
+                if call["name"] == START_CODE_INDEX:
+                    index_job = decision.get("index_job") or {}
+                    command = proof.get("command_sha256")
+                    if (set(proof) != {"process_job", "command_sha256"} or not _valid_digest(command)
+                            or index_job.get("command_sha256") != command
+                            or (self.interactive and request.get("index_job") != index_job)):
+                        raise ValueError("Recorded index job differs from its approval")
+                elif set(proof) != {"process_job"}:
+                    raise ValueError("Invalid recorded background command")
             if isinstance(proof, dict) and "foreground_job" in proof:
                 step = body.get("step")
                 if (not self.step_scoped or self.stream_category != "coding" or key in self.effects
@@ -1020,7 +1054,9 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Recorded patch outcome differs from its admitted targets")
             if (job_id := (self.effects.get(key, {}).get("proof") or {}).get("process_job")) and result.get("success"):
                 job = result.get("result")
-                if (key in self.results or body.get("executed") is not True or result.get("tool_name") != START_JOB
+                proof = self.effects[key]["proof"]
+                name = START_CODE_INDEX if "command_sha256" in proof else START_JOB
+                if (key in self.results or body.get("executed") is not True or result.get("tool_name") != name
                         or body.get("pending") is not None or not isinstance(job, dict)
                         or set(job) != {"job_id", "label", "owner"} or job["job_id"] != job_id
                         or not isinstance(job["label"], str)
@@ -1539,7 +1575,9 @@ class CodingReceipts(JournalWriter):
             body["step"] = step
         await self.add(kind, self.call_key(step, wire_id), **body)
 
-    async def approval(self, call_id: str, approved: bool, preview: Any, *, step: int = 0) -> None:
+    async def approval(
+        self, call_id: str, approved: bool, preview: Any, *, step: int = 0, index_job: dict | None = None,
+    ) -> None:
         files = getattr(preview, "files", None)
         decision = {
             **({"step": step} if self.step_scoped else {}),
@@ -1553,18 +1591,19 @@ class CodingReceipts(JournalWriter):
             if preview and files is None
             else None,
             **({"files": files} if files is not None else {}),
+            **({"index_job": index_job} if index_job is not None else {}),
         }
         key = self.call_key(step, call_id)
         if key in self.approvals:
             if decision != self.approvals[key]:
                 raise UnsettledTurn(
                     "approval_changed",
-                    "The file preview or approval decision changed before execution",
+                    "The preview or approval decision changed before execution",
                 )
             return
         await self.add("approval.decided", key, **decision)
 
-    async def interactive_approval(self, call, step: int, preview, prompt) -> bool:
+    async def interactive_approval(self, call, step: int, preview, prompt, *, index_job=None) -> bool:
         key = self.call_key(step, call["id"])
         identity = {"turn_id": self.id, "step": step, "call_id": call["id"]}
         files = getattr(preview, "files", None)
@@ -1575,11 +1614,12 @@ class CodingReceipts(JournalWriter):
                 "path": preview.path, "before": preview.revision, "after": preview.proposed_revision,
             } if preview and files is None else None,
             **({"files": files} if files is not None else {}),
+            **({"index_job": index_job} if index_job is not None else {}),
             "diff": preview.diff if preview else None,
         }
         if saved := self.requests.get(key):
             if {k: v for k, v in saved.items() if k != "sequence"} != request:
-                raise UnsettledTurn("approval_changed", "The recorded approval or its file preview changed")
+                raise UnsettledTurn("approval_changed", "The recorded approval or its preview changed")
         else:
             await self.add("approval.requested", key, **request)
         if key in self.approvals:
@@ -1938,6 +1978,8 @@ def decide_interactive_approval(
     body = {field: request[field] for field in ("request_id", "step", "call_id", "file")}
     if "files" in request:
         body["files"] = request["files"]
+    if "index_job" in request:
+        body["index_job"] = request["index_job"]
     body.update(approved=approved, reviewed_at=cursor)
     if key in turn.approvals:
         if body != turn.approvals[key]:

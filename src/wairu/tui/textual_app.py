@@ -477,7 +477,7 @@ class WairuTuiApp(App):
         name = getattr(tool_def, "name", "?")
         risk = getattr(tool_def, "risk_level", "unknown")
         title = f"Tool '{name}' (risk={risk}) requests to run"
-        body = str(arguments)
+        body = str(getattr(context, "review_arguments", None) or arguments)
         diff_panel = None
         preview = getattr(context, "preview", None)
         if preview is not None and getattr(preview, "diff", ""):

@@ -100,7 +100,13 @@ from wairu.sessions.mutation_preview import (
     compute_mutation_preview,
     mutation_target_path,
 )
-from wairu.sessions.process_jobs import MAX_JOB_WAIT_SECONDS, START_JOB, WAIT_JOBS, valid_job_wait_seconds
+from wairu.sessions.process_jobs import (
+    JOB_START_TOOLS,
+    MAX_JOB_WAIT_SECONDS,
+    START_CODE_INDEX,
+    WAIT_JOBS,
+    valid_job_wait_seconds,
+)
 from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.response_schema import AnswerCheck, ResponseSchema
 from wairu.sessions.spending import BudgetGuard, require_guarded_chat
@@ -496,13 +502,16 @@ def _historical_coding_catalogs(advertised, system_prompt, job_wait):
     from wairu.plugins.registry import format_tool_for_prompt
 
     catalogs = [(advertised, system_prompt)]
-    if job_wait is not None:
-        # Older jobs-enabled turns have neither the schema nor its rendered prompt line.
-        without_wait = [definition for definition in advertised if definition is not job_wait]
-        before, line, after = system_prompt.rpartition("\n" + format_tool_for_prompt(job_wait))
-        prior_prompt = before + after if line else system_prompt
-        catalogs.append((without_wait, prior_prompt))
-        yield without_wait, prior_prompt
+    index = next((td for td in advertised if td.name == START_CODE_INDEX
+                  and _native_job_plugin(td, START_CODE_INDEX)), None)
+    for added in (job_wait, index):
+        if added is not None:
+            for active, prompt in tuple(catalogs):
+                prior = [definition for definition in active if definition is not added]
+                before, line, after = prompt.rpartition("\n" + format_tool_for_prompt(added))
+                prior_prompt = before + after if line else prompt
+                catalogs.append((prior, prior_prompt))
+                yield prior, prior_prompt
     for active, prompt in tuple(catalogs):
         without_patch = [td for td in active if (patch := bound_patch(td)) is None
                          or patch.worker_checkout is not None or patch.workspace_only]
@@ -565,7 +574,7 @@ def _native_job_plugin(definition, method):
     return None
 
 
-def _recorded_job_store(definition, receipts, method=START_JOB):
+def _recorded_job_store(definition, receipts, method):
     if not receipts.step_scoped or receipts.stream_category != "coding" or receipts.planning:
         return None
     plugin = _native_job_plugin(definition, method)
@@ -1074,11 +1083,14 @@ class ApprovalContext:
         preview: Diff preview for mutating file tools
             (``patch_file``/``edit_file``/``write_file``), or ``None`` for
             every other tool or when no preview could be computed.
+        review_arguments: Canonical argument display for a prepared effect.
+            The original model arguments still identify the approval.
     """
 
     tool_name: str
     risk_level: str = "unknown"
     preview: Optional[MutationPreview] = None
+    review_arguments: dict[str, Any] | None = None
 
 
 @dataclass
@@ -3424,11 +3436,13 @@ class ToolDispatcher:
                 if self._recorder:
                     self._recorder.receipt("effect.reconciled", receipts.effect_sequences[key])
             elif job_id := proof.get("process_job"):
-                jobs = _recorded_job_store(definition, receipts)
+                jobs = _recorded_job_store(definition, receipts, call["name"])
                 if jobs is None or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool)):
                     raise UnsettledTurn("outcome_unknown", "Current policy blocks background job reconciliation")
                 try:
-                    admitted = await asyncio.to_thread(jobs.admission, job_id)
+                    admitted = await asyncio.to_thread(
+                        jobs.admission, job_id, command_digest=proof.get("command_sha256"),
+                    )
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     raise UnsettledTurn("outcome_unknown", "Could not verify admission of the background command") from exc
                 result = {"tool_name": call["name"], "call_id": call_id, "success": True, "result": admitted}
@@ -3676,6 +3690,25 @@ class ToolDispatcher:
             execution_arguments = call["arguments"]
             expected_post = None
             preview = None
+            index_launch = None
+            index_review = {}
+            if tool_source is None and call["name"] == START_CODE_INDEX:
+                plugin = _native_job_plugin(tool_def, START_CODE_INDEX)
+                if plugin is not None:
+                    try:
+                        index_launch = await asyncio.to_thread(plugin.prepare_index_launch, execution_arguments)
+                    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                        key = receipts.call_key(step, call["id"]) if receipts else None
+                        if receipts and (key in receipts.requests or key in receipts.approvals):
+                            raise UnsettledTurn("approval_changed", "The approved indexing profile changed") from exc
+                        if recorder:
+                            recorder.tool_event("call.blocked", ref)
+                        round_results.append({
+                            "tool_name": call["name"], "call_id": call["id"], "success": False,
+                            "result": None, "error": str(exc),
+                        })
+                        continue
+                    index_review = {"index_job": index_launch.review}
             batch = bound_patch(tool_def)
             plan = token = None
             editor_mode = receipts.opened.get("editor_patch") if receipts else None
@@ -3703,6 +3736,8 @@ class ToolDispatcher:
                         tool_def, call["arguments"], local=tool_source is None
                     )
                 preview = context.preview
+                if index_launch is not None:
+                    context.review_arguments = index_review["index_job"]["arguments"]
                 if (preview and preview.revision is not None and tool_source is None
                         and "expected_revision" in (getattr(tool_def, "parameters", {}) or {})):
                     requested = execution_arguments.get("expected_revision")
@@ -3723,11 +3758,12 @@ class ToolDispatcher:
                     approved = await receipts.interactive_approval(
                         call, step, preview,
                         lambda: self._request_approval(tool_def, call["arguments"], context),
+                        **index_review,
                     )
                 else:
                     approved = await self._request_approval(tool_def, call["arguments"], context)
                     if receipts:
-                        await receipts.approval(call["id"], approved, preview, step=step)
+                        await receipts.approval(call["id"], approved, preview, step=step, **index_review)
                 if recorder:
                     link = {}
                     if not approved and receipts and receipts.step_scoped:
@@ -3868,7 +3904,8 @@ class ToolDispatcher:
                     raise UnsettledTurn("contract_changed", "The planning tool is not a verified local read")
             job_id = None
             foreground = None
-            if receipts and tool_source is None and call["name"] == "start_job" and _recorded_job_store(tool_def, receipts):
+            if (receipts and tool_source is None and call["name"] in JOB_START_TOOLS
+                    and _recorded_job_store(tool_def, receipts, call["name"])):
                 from wairu.sessions.process_jobs import recorded_job_id
 
                 job_id = recorded_job_id(receipts.id, step, call["id"])
@@ -3891,6 +3928,8 @@ class ToolDispatcher:
                         proof = {"job_wait_until": job_wait_until}
                 if job_id and not has_tool_hooks and receipts.approvals.get(receipts.call_key(step, call["id"]), {}).get("approved"):
                     proof = {"process_job": job_id}
+                    if index_launch is not None:
+                        proof["command_sha256"] = index_review["index_job"]["command_sha256"]
                 if foreground and not has_tool_hooks:
                     proof = {"foreground_job": foreground.job_id}
                 if (
@@ -3961,13 +4000,16 @@ class ToolDispatcher:
                                                                             before_install=before_install)}
             elif recorded_swarm:
                 exec_result = await self._recorded_swarm_call(tool_source, receipts, call, recorded_swarm)
-            elif job_id:
+            elif job_id or index_launch is not None:
                 from wairu.plugins.builtin.jobs import job_binding
+                from wairu.sessions.code_index_job import approved_index_launch
 
                 token = job_binding.set(job_id)
+                launch_token = approved_index_launch.set(index_launch)
                 try:
                     exec_result = await execute_tool(tool_def, execution_arguments)
                 finally:
+                    approved_index_launch.reset(launch_token)
                     job_binding.reset(token)
             elif foreground:
                 exec_result = await self._execute_foreground(tool_def, execution_arguments, foreground, step, call["id"])

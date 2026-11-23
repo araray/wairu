@@ -40,7 +40,7 @@ _LEGACY_JOB_CATALOG = """
 from wairu.plugins.builtin.jobs import ProcessJobsPlugin
 current_catalog = ProcessJobsPlugin.get_tools
 def previous_catalog(self):
-    return [tool for tool in current_catalog(self) if tool.name != 'wait_jobs']
+    return [tool for tool in current_catalog(self) if tool.name not in ('wait_jobs', 'start_code_index')]
 ProcessJobsPlugin.get_tools = previous_catalog
 """
 
@@ -56,6 +56,21 @@ async def cut(self, kind, key, **body):
         await asyncio.Event().wait()
     await original(self, kind, key, **body)
 CodingReceipts.add = cut
+main()
+"""
+
+_INDEX_APPROVED = """
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+original = CodingReceipts.add_call
+async def cut(self, kind, step, wire_id, **body):
+    if kind == 'effect.started' and wire_id == 'build':
+        Path('job-admitted').touch()
+        await asyncio.Event().wait()
+    await original(self, kind, step, wire_id, **body)
+CodingReceipts.add_call = cut
 main()
 """
 
@@ -136,6 +151,7 @@ async def test_native_job_approval_and_receipt_survive_agent_restart(plan_host, 
             return "Detached build fixture"
         names = {tool["function"]["name"] for tool in body["tools"]}
         assert ("wait_jobs" in names) is not old_catalog
+        assert ("start_code_index" in names) is not old_catalog
         if feedback := transport.native_feedback(messages, "build"):
             returned.append(json.loads(feedback[1][1]))
             return "The build is running independently."
@@ -188,6 +204,88 @@ async def test_native_job_approval_and_receipt_survive_agent_restart(plan_host, 
     assert resolved["returncode"] == 0
     assert (workspace / "built").read_bytes() == b"run\n"
     assert (await asyncio.to_thread(jobs.read, job["job_id"], "stdout", 0, 100))[1] == b"ok\n"
+
+
+@pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
+@pytest.mark.parametrize("cut", ["after_admission", "after_approval"])
+async def test_approved_code_index_job_is_adopted_once_after_editor_restart(plan_host, cut):
+    pytest.importorskip("semantiscan.api")
+    pytest.importorskip("chromadb")
+    workspace, connect, model, transport, command, env = plan_host
+    target = workspace / "index source"
+    await asyncio.to_thread(target.mkdir)
+    selected = workspace / "selected"
+    await asyncio.to_thread(selected.symlink_to, target, target_is_directory=True)
+    await asyncio.to_thread((workspace / ".git").mkdir)
+    profile = Path(command[-1])
+    config = await asyncio.to_thread(profile.read_text)
+    await asyncio.to_thread(profile.write_text, config.replace(
+        '[storage.vector]\ntype=""', '[storage.vector]\ntype="chromadb"',
+    ) + '\n[wairu.plugins.jobs]\nenabled=true\n[wairu.plugins.semantiscan]\ncollection="review"\n')
+    returned = []
+
+    def answer(body):
+        messages = body["messages"]
+        if transport.TITLE in json.dumps(messages) and not body.get("tools"):
+            return "Index rebuild fixture"
+        if feedback := transport.native_feedback(messages, "build"):
+            returned.append(json.loads(feedback[1][1]))
+            return "The background index was admitted."
+        assert {"start_code_index", "search_code", "read_job", "wait_jobs"}.issubset(
+            row["function"]["name"] for row in body["tools"]
+        )
+        return "build", "start_code_index", {"target_path": "selected"}
+
+    model.answer = answer
+    editor = EditorClient(workspace)
+    async with acp.spawn_agent_process(
+        editor, PYTHON, "-c", _CUT if cut == "after_admission" else _INDEX_APPROVED,
+        *command[1:], "acp", cwd=workspace, env=env,
+        use_unstable_protocol=True,
+    ) as (connection, process):
+        session = await _new(connection, workspace)
+        work = asyncio.create_task(_prompt(connection, session, "Index the source in the background."))
+        try:
+            await asyncio.to_thread(until, (workspace / "job-admitted").exists)
+            process.kill()
+            await process.wait()
+        finally:
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+    [review] = editor.permissions
+    assert review.title == "start_code_index"
+    assert str(target) in review.content[0].content.text and '"collection": "review"' in review.content[0].content.text
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    jobs = ProcessJobs(journal, workspace, session)
+    if cut == "after_approval":
+        replacement = workspace / "different"
+        await asyncio.to_thread(replacement.mkdir)
+        await asyncio.to_thread(selected.unlink)
+        await asyncio.to_thread(selected.symlink_to, replacement, target_is_directory=True)
+        later = EditorClient(workspace)
+        async with connect(later) as (connection, _):
+            await _initialize(connection)
+            await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+            with pytest.raises(acp.RequestError) as refused:
+                await _prompt(connection, session, "resume")
+            assert refused.value.data["state"] == "approval_changed"
+        assert not later.permissions and not returned
+        assert await asyncio.to_thread(jobs.list) == []
+        return
+    [admitted] = await asyncio.to_thread(jobs.list)
+    later = EditorClient(workspace)
+    async with connect(later) as (connection, _):
+        await _initialize(connection)
+        await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+        assert (await _prompt(connection, session, "resume")).stop_reason == "end_turn"
+    [result] = returned
+    assert result == {"job_id": admitted["id"], "label": "Code index · review", "owner": session}
+    assert not later.permissions
+    assert [row["id"] for row in await asyncio.to_thread(jobs.list)] == [admitted["id"]]
+    assert (await asyncio.to_thread(settled, jobs, admitted["id"]))["returncode"] == 0
+    _, output = await asyncio.to_thread(jobs.read, admitted["id"], "stdout", 0, 8000)
+    build = json.loads(output.splitlines()[-1])
+    assert (build["event"], build["status"], build["collection"]) == ("index.finished", "success", "review")
 
 
 @pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)

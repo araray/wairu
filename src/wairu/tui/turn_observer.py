@@ -808,7 +808,8 @@ class TurnObserver:
             or record["request_id"] != request_id or record["turn_id"] != turn_id
         ):
             raise ValueError("Approval has changed. Wait for the transcript to refresh")
-        arguments = json.dumps(record["arguments"], indent=2)
+        review = (record.get("index_job") or {}).get("arguments", record["arguments"])
+        arguments = json.dumps(review, indent=2)
         text = f"{record['tool']} review {seq}\n{arguments}"
         if diff := record.get("diff"):
             if any(ch != "\n" and not ch.isprintable() for ch in diff):

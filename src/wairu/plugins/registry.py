@@ -101,6 +101,11 @@ class PluginRegistry:
                 config = None
                 if plugin_class.name == "semantiscan":
                     config = workspace_semantiscan_config(self._plugin_config)
+                if plugin_class.name == "jobs" and self._plugin_config.get("jobs", {}).get("enabled") is True:
+                    config = {
+                        **self._plugin_config["jobs"],
+                        "_index_settings": workspace_semantiscan_config(self._plugin_config),
+                    }
                 await self._load_plugin_class(plugin_class, source="builtin", config=config)
                 if self.auto_enable_builtin:
                     self._enabled.add(plugin_class.name)

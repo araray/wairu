@@ -225,6 +225,8 @@ def print_command(
     from wairu.plugins.registry import workspace_plugin_config
 
     plugin_config = workspace_plugin_config(wairu_config.get("plugins"))
+    if "jobs" in plugin_config:
+        plugin_config["jobs"]["_index_config_scope"] = "cli"
     if isinstance(memory_section, dict) and memory_section:
         plugin_config["memory"] = dict(memory_section)
     # F12: honor [wairu.plugins.media] (enabled + max_bytes); default enabled.

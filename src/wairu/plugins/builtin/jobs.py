@@ -13,6 +13,7 @@ from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
 from wairu.sessions.journal import default_journal
 from wairu.sessions.process_jobs import (
     MAX_JOB_WAIT_SECONDS,
+    START_CODE_INDEX,
     JobError,
     ProcessJobs,
     wait_for_job_output,
@@ -31,12 +32,38 @@ class ProcessJobsPlugin(WairuPlugin):
     async def initialize(self) -> None:
         self.enabled = self.config.get("enabled") is True and os.name == "posix"
         self.jobs: ProcessJobs | None = None
+        self._llmcore = None
 
     async def on_session_start(self, session_id: str) -> None:
         self.jobs = ProcessJobs(default_journal(), Path.cwd(), session_id)
 
     def get_tools(self) -> list[ToolDefinition]:
-        return super().get_tools() if self.enabled and self.jobs is not None else []
+        if not self.enabled or self.jobs is None:
+            return []
+        return [tool for tool in super().get_tools() if tool.name != START_CODE_INDEX or self._index_available()]
+
+    def set_llmcore(self, client) -> None:
+        self._llmcore = client
+
+    def _index_available(self) -> bool:
+        return (
+            self.config.get("_index_settings") is not None
+            and callable(getattr(self._llmcore, "get_runtime_config", None))
+            and callable(getattr(self._llmcore, "get_config_file_path", None))
+        )
+
+    def prepare_index_launch(self, arguments):
+        from wairu.sessions.code_index_job import IndexRequestError, prepare_session_index
+
+        if not self._index_available() or not self.enabled or self.jobs is None:
+            raise IndexRequestError("This session has no bound background code index.")
+        launch = prepare_session_index(
+            self._llmcore, self.config["_index_settings"], arguments,
+            scope=self.config.get("_index_config_scope", "runtime"),
+        )
+        if launch.request.cwd != self.jobs.workspace:
+            raise IndexRequestError("The code index request left the job workspace.")
+        return launch
 
     @tool(
         description="Start a local command in the background and return its job ID. Use an argv array, "
@@ -57,6 +84,25 @@ class ProcessJobsPlugin(WairuPlugin):
             )
         except JobError as exc:
             return {"error": str(exc)}
+
+    @tool(
+        description="Start a background keyword and semantic index rebuild in this checkout. "
+        "Returns a job ID immediately. Use read_job to find the published generation and "
+        "wait_jobs or stop_job to control the rebuild. Search keeps serving the latest published generation.",
+        requires_approval=True,
+        risk_level="medium",
+        execution_target="local",
+    )
+    async def start_code_index(
+        self, target_path: str = "", collection: str = "", timeout_seconds: int = 1800,
+    ) -> dict:
+        from wairu.sessions.code_index_job import approved_index_launch
+
+        jobs = self.jobs
+        launch = approved_index_launch.get()
+        if jobs is None or launch is None:
+            raise JobError("A background code index requires its Wairu approval.")
+        return await asyncio.to_thread(launch.start, jobs, job_id=job_binding.get())
 
     @tool(description="List recent local jobs owned by this conversation.", idempotent=True)
     async def list_jobs(self) -> dict:

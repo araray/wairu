@@ -17,9 +17,11 @@ from pathlib import Path
 from threading import Thread
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal
+from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal, contract_digest
 
 START_JOB = "start_job"
+START_CODE_INDEX = "start_code_index"
+JOB_START_TOOLS = frozenset({START_JOB, START_CODE_INDEX})
 WAIT_JOBS = "wait_jobs"
 FOREGROUND_TOOL = "run_command"
 STREAMS = {"stdout": 1, "stderr": 2}
@@ -46,6 +48,12 @@ class JobCursorError(JobError):
 
 def recorded_job_id(turn: str, step: int, call_id: str) -> str:
     return uuid5(NAMESPACE_URL, json.dumps(["wairu/local-process", turn, step, call_id])).hex
+
+
+def job_command_digest(argv, cwd, label, timeout_seconds) -> str:
+    return contract_digest({
+        "argv": argv, "cwd": cwd, "label": label, "timeout_seconds": timeout_seconds,
+    })
 
 
 class ProcessJobs:
@@ -251,10 +259,15 @@ class ProcessJobs:
     def _admission(row):
         return {"job_id": row["id"], "owner": row["owner"], "label": row["label"]}
 
-    def admission(self, job_id):
+    def admission(self, job_id, *, command_digest=None):
         try:
             with self._db() as db:
-                return self._admission(self._row(db, job_id))
+                row = self._row(db, job_id)
+                if command_digest is not None and command_digest != job_command_digest(
+                    json.loads(row["argv"]), row["cwd"], row["label"], row["seconds"],
+                ):
+                    raise JobError("The job differs from the approved command")
+                return self._admission(row)
         except FileNotFoundError as exc:
             raise JobError("Unknown local job in this scope") from exc
 

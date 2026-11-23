@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
+import secrets
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from wairu.config.resolver import resolve_config
 from wairu.plugins.code_index import WorkspaceCodeIndex
 from wairu.plugins.registry import workspace_plugin_config, workspace_semantiscan_config
-from wairu.sessions.journal import contract_digest, default_journal
-from wairu.sessions.process_jobs import ProcessJobs
+from wairu.sessions.journal import contract_bytes, contract_digest, default_journal
+from wairu.sessions.process_jobs import ProcessJobs, job_command_digest
 
 
 class IndexRequestError(ValueError):
@@ -29,11 +32,57 @@ class IndexRequest:
     collection: str
     config: str | None
     profile_stamp: str
+    config_scope: str = "runtime"
+    backend_stamp: str | None = None
 
 
-def _profile(config: str | Path | None):
+@dataclass(frozen=True)
+class IndexLaunch:
+    request: IndexRequest
+    timeout_seconds: int
+
+    @property
+    def argv(self) -> list[str]:
+        return [sys.executable, "-P", "-m", __name__, json.dumps(asdict(self.request))]
+
+    @property
+    def label(self) -> str:
+        return f"Code index · {self.request.collection}"
+
+    @property
+    def digest(self) -> str:
+        return job_command_digest(self.argv, self.request.cwd, self.label, self.timeout_seconds)
+
+    @property
+    def review(self) -> dict:
+        return {
+            "command_sha256": self.digest,
+            "arguments": {
+                "target_path": self.request.target,
+                "collection": self.request.collection,
+                "timeout_seconds": self.timeout_seconds,
+            },
+        }
+
+    def start(self, jobs: ProcessJobs, *, job_id: str | None = None) -> dict:
+        if self.request.cwd != jobs.workspace:
+            raise IndexRequestError("The approved directory differs from the job workspace.")
+        return jobs.start(
+            self.argv,
+            label=self.label,
+            timeout_seconds=self.timeout_seconds,
+            job_id=job_id,
+        )
+
+
+approved_index_launch: ContextVar[IndexLaunch | None] = ContextVar(
+    "approved_index_launch", default=None
+)
+
+
+def _profile(config: str | Path | None, scope="runtime"):
     path = Path(config).expanduser().resolve(strict=True) if config else None
-    effective = resolve_config(path, scope="runtime")
+    effective = resolve_config(path, scope=scope)
     if path is not None and not any(
         layer.source == "cli" and layer.state == "loaded" for layer in effective.layers
     ):
@@ -73,8 +122,8 @@ def _configuration_stamp(effective) -> str:
     return contract_digest({"layers": identities})
 
 
-def _prepare(config, target, collection):
-    path, effective, settings = _profile(config)
+def _prepare(config, target, collection, scope="runtime"):
+    path, effective, settings = _profile(config, scope)
     root, cwd, allowed_dirs = settings["_workspace_scope"]
     index = WorkspaceCodeIndex(root, cwd, allowed_dirs)
     target_path = index.target_directory(target or settings.get("target_path", "."))
@@ -87,6 +136,7 @@ def _prepare(config, target, collection):
         collection,
         str(path) if path else None,
         _configuration_stamp(effective),
+        scope,
     )
     return request, effective, settings
 
@@ -100,12 +150,59 @@ def prepare_index_request(
 
 def start_index_job(request: IndexRequest, *, owner: str, timeout: int = 1800) -> dict:
     jobs = ProcessJobs(default_journal(), request.cwd, owner)
-    admission = jobs.start(
-        [sys.executable, "-P", "-m", __name__, json.dumps(asdict(request))],
-        label=f"Code index · {request.collection}",
-        timeout_seconds=timeout,
-    )
+    admission = IndexLaunch(request, timeout).start(jobs)
     return {**admission, "collection": request.collection}
+
+
+def _backend_stamp(client, settings: dict, *, create_key: bool = False) -> str:
+    config = client.get_runtime_config()
+    defaults = config.get("llmcore", {})
+    backend = {
+        "vector": config.get("storage", {}).get("vector", {}),
+        "default_embedding_model": defaults.get("default_embedding_model"),
+        "embedding": config.get("embedding", {}),
+    }
+    chunking = (settings.get("semantiscan_config") or {}).get("chunking", {})
+    if chunking.get("contextual_enabled"):
+        backend.update(
+            default_provider=defaults.get("default_provider"),
+            default_model=defaults.get("default_model"),
+            providers=config.get("providers", {}),
+        )
+    with default_journal().transaction(write=create_key) as db:
+        if create_key:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS code_index_authority (id INTEGER PRIMARY KEY, key BLOB NOT NULL)"
+            )
+            db.execute(
+                "INSERT OR IGNORE INTO code_index_authority VALUES (1, ?)",
+                (secrets.token_bytes(32),),
+            )
+        row = db.execute("SELECT key FROM code_index_authority WHERE id = 1").fetchone()
+    if row is None:
+        raise IndexRequestError("The approved indexing profile cannot be verified.")
+    return hmac.digest(row["key"], contract_bytes(backend), "sha256").hex()
+
+
+def prepare_session_index(
+    client, bound_settings: dict, arguments: dict, *, scope: str
+) -> IndexLaunch:
+    timeout = arguments.get("timeout_seconds", 1800)
+    if type(timeout) is not int or not 1 <= timeout <= 86400:
+        raise IndexRequestError("Choose a whole-second job timeout from 1 to 86400.")
+    request, _, settings = _prepare(
+        client.get_config_file_path(),
+        arguments.get("target_path", ""),
+        arguments.get("collection", ""),
+        scope,
+    )
+    if settings != bound_settings:
+        raise IndexRequestError(
+            "The indexing settings differ from the session. Reopen it before starting a rebuild."
+        )
+    return IndexLaunch(
+        replace(request, backend_stamp=_backend_stamp(client, settings, create_key=True)), timeout
+    )
 
 
 async def _client(config: str | Path | None, effective: dict):
@@ -135,8 +232,9 @@ async def run_index_build(
         request.config,
         request.target,
         request.collection,
+        request.config_scope,
     )
-    if actual != request:
+    if actual != replace(request, backend_stamp=None):
         raise IndexRequestError(
             "The checkout, target or indexing profile changed before the build started."
         )
@@ -146,6 +244,13 @@ async def run_index_build(
     try:
         if await asyncio.to_thread(_configuration_stamp, effective) != request.profile_stamp:
             raise IndexRequestError("The indexing profile changed while opening the backend.")
+        if request.backend_stamp is not None and not hmac.compare_digest(
+            request.backend_stamp,
+            await asyncio.to_thread(_backend_stamp, client, settings),
+        ):
+            raise IndexRequestError(
+                "The background backend differs from the session's index backend."
+            )
         plugin.set_llmcore(client)
         report = await plugin.build_workspace_index(
             request.target, request.collection, progress=progress

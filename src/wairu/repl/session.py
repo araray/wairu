@@ -1864,7 +1864,8 @@ class REPLSession:
             console.print(
                 f"\n[yellow]⚠ Tool '{tool_def.name}' (risk={risk}) requests to run:[/yellow]"
             )
-            console.print(f"  {arguments}", markup=False, highlight=False)
+            review = getattr(context, "review_arguments", None) or arguments
+            console.print(f"  {review}", markup=False, highlight=False)
             preview = getattr(context, "preview", None)
             if preview is not None and getattr(preview, "diff", ""):
                 console.print(

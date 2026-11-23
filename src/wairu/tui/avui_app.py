@@ -205,7 +205,8 @@ class WairuAvui:
             self.question_inbox.attention.set_text("Current turn needs approval · F8 returns to chat")
         if self.swarm_board:
             self.swarm_board.attention.set_text("Chat needs approval · Esc returns to chat")
-        details = json.dumps(arguments, ensure_ascii=False, indent=2, default=str)
+        review = getattr(context, "review_arguments", None) or arguments
+        details = json.dumps(review, ensure_ascii=False, indent=2, default=str)
         diff = getattr(getattr(context, "preview", None), "diff", None)
         self._append(TranscriptRole.SYSTEM, f"{prompt}\n{details}" + (f"\n{diff}" if diff else ""))
         try:

@@ -250,3 +250,42 @@ def test_headless_coding_waits_for_two_jobs_it_started(plan_host):
     response = json.loads(result.stdout)
     assert response["response"] == "The first check passed and the second exited with code 4."
     assert [job["owner"] for job in admissions] == [f"headless-{response['turn_id']}"] * 2
+
+
+@pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
+def test_headless_index_uses_the_session_config_layers(plan_host):
+    pytest.importorskip("chromadb")
+    pytest.importorskip("semantiscan.api")
+    workspace, _, model, transport, command, env = plan_host
+    (workspace / ".git").mkdir()
+    (workspace / "empty").mkdir()
+    prefs = workspace / ".config/wairu/config.toml"
+    prefs.parent.mkdir(parents=True)
+    prefs.write_text('[wairu.plugins.semantiscan]\ncollection="from-user-layer"\n')
+    profile = Path(command[-1])
+    profile.write_text(profile.read_text().replace(
+        '[storage.vector]\ntype=""', '[storage.vector]\ntype="chromadb"',
+    ) + "\n[wairu.plugins.jobs]\nenabled=true\n")
+    admitted = []
+
+    def answer(body):
+        if feedback := transport.native_feedback(body["messages"], "index"):
+            admitted.append(json.loads(feedback[1][1]))
+            return "The background index was admitted."
+        assert "start_code_index" in {row["function"]["name"] for row in body["tools"]}
+        return "index", "start_code_index", {"target_path": "empty"}
+
+    model.answer = answer
+    result = subprocess.run(
+        [*command, "-p", "Build the index in the background.", "--engine", "lite", "--record-turn",
+         "--output-format", "json", "--allowed-tools", "start_code_index"],
+        cwd=workspace, env=env, text=True, capture_output=True, timeout=55, check=True,
+    )
+    response = json.loads(result.stdout)
+    [job] = admitted
+    assert job["owner"] == f"headless-{response['turn_id']}"
+    assert job["label"] == "Code index · from-user-layer"
+    jobs = ProcessJobs(SessionJournal(workspace / ".local/share/wairu/journal"), workspace, job["owner"])
+    assert settled(jobs, job["job_id"])["returncode"] == 0
+    _, body = jobs.read(job["job_id"], "stdout", 0, 8000)
+    assert json.loads(body.splitlines()[-1])["collection"] == "from-user-layer"

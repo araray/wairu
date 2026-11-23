@@ -177,3 +177,39 @@ async def test_changed_index_profile_is_rejected_before_connecting(tmp_path, mon
     monkeypatch.setattr(code_index_job, "_client", unexpected)
     with pytest.raises(code_index_job.IndexRequestError, match="profile changed"):
         await code_index_job.run_index_build(request)
+
+
+async def test_session_index_worker_rejects_a_different_backend(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from wairu.plugins.registry import workspace_semantiscan_config
+    from wairu.sessions import code_index_job
+    from wairu.sessions.journal import SessionJournal
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+    monkeypatch.chdir(workspace)
+    monkeypatch.setattr(
+        code_index_job, "default_journal", lambda: SessionJournal(tmp_path / "journal")
+    )
+    config = tmp_path / "profile.toml"
+    config.write_text('[wairu.plugins.semantiscan]\ncollection="review"\n')
+    settings = workspace_semantiscan_config({"semantiscan": {"collection": "review"}})
+    client = SimpleNamespace(
+        get_config_file_path=lambda: str(config),
+        get_runtime_config=lambda: {
+            "storage": {"vector": {"path": "approved"}},
+            "embedding": {"openai": {"api_key": "fixture-private-key"}},
+        },
+    )
+    launch = code_index_job.prepare_session_index(client, settings, {}, scope="runtime")
+    assert "fixture-private-key" not in " ".join(launch.argv)
+    changed = SimpleNamespace(
+        get_runtime_config=lambda: {"storage": {"vector": {"path": "changed"}}}, close=AsyncMock()
+    )
+    monkeypatch.setattr(code_index_job, "_client", AsyncMock(return_value=changed))
+    with pytest.raises(code_index_job.IndexRequestError, match="background backend differs"):
+        await code_index_job.run_index_build(launch.request)
+    changed.close.assert_awaited_once()

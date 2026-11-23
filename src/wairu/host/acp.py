@@ -300,7 +300,8 @@ class EditorTurn:
         if candidate is None:
             raise UnsettledTurn("approval_changed", "The editor request lacks an exact published proposal")
         identifier = _tool_id(receipts.id, candidate["step"], candidate["call_id"])
-        return await self._permission(identifier, definition, arguments, getattr(context, "preview", None))
+        review = getattr(context, "review_arguments", None) or arguments
+        return await self._permission(identifier, definition, review, getattr(context, "preview", None))
 
     async def approve_program(self, definition, arguments, preview, owner, workflow, sid, offer):
         if self.receipts.id != owner["turn"]:
