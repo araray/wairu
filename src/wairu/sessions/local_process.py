@@ -1,0 +1,145 @@
+"""Bounded local process capture shared by shell tools and detached jobs."""
+
+from __future__ import annotations
+
+import asyncio
+import codecs
+import os
+import signal
+from contextvars import ContextVar
+from pathlib import Path
+from typing import Any, Protocol
+
+
+class ShellOutputSink(Protocol):
+    def append(self, descriptor: int, data: bytes) -> None: ...
+
+    def publish(self, truncated: tuple[bool, bool]) -> dict: ...
+
+
+shell_output_sink: ContextVar[ShellOutputSink | None] = ContextVar("shell_output_sink", default=None)
+
+
+class _OutputPrefix:
+    """Keep a character-limited UTF-8 prefix while draining the entire pipe."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = max(0, limit)
+        self.remaining = self.limit
+        self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self.parts: list[str] = []
+        self.truncated = False
+
+    def append(self, data: bytes, *, final: bool = False) -> None:
+        if self.truncated:
+            return
+        decoded = self.decoder.decode(data, final=final)
+        prefix = decoded[: self.remaining]
+        if prefix:
+            self.parts.append(prefix)
+            self.remaining -= len(prefix)
+        self.truncated = len(decoded) > len(prefix)
+
+    def finish(self) -> str:
+        self.append(b"", final=True)
+        text = "".join(self.parts)
+        if self.truncated:
+            return text + f"\n... (truncated at {self.limit} chars)"
+        return text
+
+
+class _CommandCapture(asyncio.SubprocessProtocol):
+    def __init__(self, limit: int) -> None:
+        self.stdout = _OutputPrefix(limit)
+        self.stderr = _OutputPrefix(limit)
+        self.sink = shell_output_sink.get()
+        self.closed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+    def pipe_data_received(self, fd: int, data: bytes) -> None:
+        if self.sink is not None:
+            self.sink.append(fd, data)
+        (self.stdout if fd == 1 else self.stderr).append(data)
+
+    def result(self, returncode: int, *, timeout_diagnostic: str = "") -> dict[str, Any]:
+        stdout, stderr = self.stdout.finish(), self.stderr.finish()
+        result = {
+            "returncode": returncode,
+            "stdout": stdout,
+            "stderr": "\n".join(filter(None, (stderr, timeout_diagnostic))),
+            "timed_out": bool(timeout_diagnostic),
+        }
+        if self.sink is not None:
+            outputs = self.sink.publish((self.stdout.truncated, self.stderr.truncated))
+            if outputs:
+                result["output_artifacts"] = outputs
+        return result
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        if exc is None:
+            self.closed.set_result(None)
+        else:
+            self.closed.set_exception(exc)
+
+
+async def _terminate_command(
+    transport: asyncio.SubprocessTransport, capture: _CommandCapture, *, grace: float = 0,
+) -> None:
+    # POSIX shells and ordinary children share the private group created at spawn.
+    # Close our read ends too: a detached descendant can retain a pipe descriptor.
+    try:
+        if os.name == "posix":
+            if grace:
+                try:
+                    os.killpg(transport.get_pid(), signal.SIGTERM)
+                    await asyncio.wait_for(asyncio.shield(capture.closed), grace)
+                except (ProcessLookupError, TimeoutError):
+                    pass
+            try:
+                os.killpg(transport.get_pid(), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    finally:
+        transport.close()
+        await asyncio.shield(capture.closed)
+
+
+async def run_local_command(
+    command: str | list[str],
+    *,
+    timeout_seconds: int,
+    output_limit: int,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    termination_grace: float = 0,
+) -> dict[str, Any]:
+    """Run shell text or exact argv with bounded output and process-group cancellation."""
+    capture = _CommandCapture(output_limit)
+    loop = asyncio.get_running_loop()
+    options = {
+        "cwd": cwd, "env": env, "stdout": asyncio.subprocess.PIPE, "stderr": asyncio.subprocess.PIPE,
+        "start_new_session": os.name == "posix",
+    }
+    if isinstance(command, str):
+        pending = loop.subprocess_shell(lambda: capture, command, stdin=None, **options)
+    else:
+        pending = loop.subprocess_exec(lambda: capture, *command, stdin=asyncio.subprocess.DEVNULL, **options)
+    spawn = asyncio.create_task(pending)
+    try:
+        transport, _ = await asyncio.shield(spawn)
+    except asyncio.CancelledError:
+        transport, _ = await spawn
+        await _terminate_command(transport, capture, grace=termination_grace)
+        raise
+
+    try:
+        await asyncio.wait_for(asyncio.shield(capture.closed), timeout_seconds)
+    except TimeoutError:
+        await _terminate_command(transport, capture, grace=termination_grace)
+        return capture.result(-1, timeout_diagnostic=f"Command timed out after {timeout_seconds}s")
+    except asyncio.CancelledError:
+        await _terminate_command(transport, capture, grace=termination_grace)
+        raise
+    else:
+        return capture.result(transport.get_returncode())
+    finally:
+        transport.close()

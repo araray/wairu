@@ -93,6 +93,23 @@ def test_retains_exact_tail_and_reports_gap_after_large_output(tmp_path):
     assert jobs.read(job_id, "stderr", 0, 10)[1] == b"retained"
 
 
+def test_supervisor_drains_verbose_dual_streams_with_a_small_runtime(tmp_path):
+    subprocess.run([
+        PYTHON, "-c",
+        "import sys; import wairu.sessions.job_worker; assert 'llmcore' not in sys.modules",
+    ], check=True, timeout=10)
+    jobs = ProcessJobs(SessionJournal(tmp_path / "journal"), tmp_path, "owner")
+    code = "import os\nfor i in range(128):\n os.write(1, b'a'*65536); os.write(2, b'e'*65536)"
+    job_id = jobs.start([PYTHON, "-c", code], timeout_seconds=8)["job_id"]
+    row = settled(jobs, job_id)
+    assert row["state"] == "exited" and row["returncode"] == 0
+    for stream, byte in (("stdout", b"a"), ("stderr", b"e")):
+        assert row[f"{stream}_bytes"] == 8 * 1024 * 1024
+        page, data = jobs.read(job_id, stream, 0, PAGE_BYTES)
+        assert page["offset"] == row[f"{stream}_bytes"] - RETAIN_BYTES
+        assert data == byte * PAGE_BYTES
+
+
 def test_stop_kills_ordinary_descendants_and_leaves_sibling_running(tmp_path):
     import fcntl
 

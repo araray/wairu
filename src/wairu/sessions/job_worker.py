@@ -9,21 +9,22 @@ import sys
 from contextlib import suppress
 from pathlib import Path
 
-from wairu.plugins.builtin.shell import run_local_command, shell_output_sink
 from wairu.sessions.journal import CoordinatorBusy
-from wairu.sessions.process_jobs import JobError, ProcessJobs
+from wairu.sessions.local_process import run_local_command, shell_output_sink
+from wairu.sessions.process_jobs import RETAIN_BYTES, JobError, ProcessJobs
 
 
 class _RetainedOutput:
-    def __init__(self, jobs, job_id):
+    def __init__(self, jobs, job_id, connection):
         self.jobs = jobs
         self.job_id = job_id
+        self.connection = connection
         self.buffers = {1: bytearray(), 2: bytearray()}
         self.failed = False
 
     def append(self, descriptor, data):
         self.buffers[descriptor].extend(data)
-        if len(self.buffers[descriptor]) >= 64 * 1024:
+        if len(self.buffers[descriptor]) >= RETAIN_BYTES:
             self.flush()
 
     def flush(self):
@@ -31,7 +32,7 @@ class _RetainedOutput:
             return
         try:
             if not self.failed:
-                self.jobs.output(self.job_id, self.buffers)
+                self.jobs.output(self.connection, self.job_id, self.buffers)
         except (OSError, sqlite3.Error):
             self.failed = True
         finally:
@@ -43,8 +44,8 @@ class _RetainedOutput:
         return {}
 
 
-async def supervise(jobs, job_id, row):
-    output = _RetainedOutput(jobs, job_id)
+async def supervise(jobs, job_id, row, output_connection):
+    output = _RetainedOutput(jobs, job_id, output_connection)
     try:
         cwd = await asyncio.to_thread(Path(row["cwd"]).resolve, strict=True)
         if str(cwd) != row["cwd"] or not cwd.is_relative_to(row["workspace"]) or not await asyncio.to_thread(cwd.is_dir):
@@ -92,7 +93,8 @@ def main():
     jobs = ProcessJobs.for_worker(Path(directory))
     with suppress(CoordinatorBusy), jobs.worker_lease(job_id):
         if row := jobs.begin(job_id):
-            asyncio.run(supervise(jobs, job_id, row))
+            with jobs.output_connection() as connection:
+                asyncio.run(supervise(jobs, job_id, row, connection))
 
 
 if __name__ == "__main__":

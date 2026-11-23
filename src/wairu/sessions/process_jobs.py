@@ -7,10 +7,11 @@ import json
 import os
 import re
 import shlex
+import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import Thread
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -277,8 +278,19 @@ class ProcessJobs:
         with self._db() as db:
             return bool(self._row(db, job_id)["cancel_requested"])
 
-    def output(self, job_id, buffers):
-        with self._db(write=True) as db:
+    @contextmanager
+    def output_connection(self):
+        """Keep the WAL open across flushes while committing each retained page."""
+        uri = self.journal.path.absolute().as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("PRAGMA synchronous=FULL")
+            yield db
+
+    def output(self, db, job_id, buffers):
+        with db:
+            db.execute("BEGIN IMMEDIATE")
             row = self._row(db, job_id)
             for stream, fd in STREAMS.items():
                 data = buffers[fd]

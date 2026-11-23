@@ -7,13 +7,21 @@ session recovery via checkpointing, transcript export, and tool
 dispatch for autonomous agent tool-calling.
 """
 
-from wairu.sessions.manager import SessionManager
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from wairu.sessions.manager import SessionManager
 
 # Lazy imports to avoid circular dependencies and keep startup fast.
 # These are only needed when explicitly used.
 
 
 def __getattr__(name: str):
+    if name == "SessionManager":
+        from wairu.sessions.manager import SessionManager
+
+        return SessionManager
+
     if name in ("RecoveryManager", "SessionCheckpoint", "create_checkpoint_from_session"):
         from wairu.sessions.recovery import (
             RecoveryManager,
