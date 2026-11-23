@@ -137,6 +137,25 @@ command. If the archive itself is interrupted, repeat the same command with the
 same cursor. `turn show` reports `archive_pending` and `run --resume-turn` prints
 the original command with its cursor.
 
+#### Find and reopen a recorded conversation
+
+In AVUI, enter `/sessions` to browse this checkout, or `/sessions TEXT` to
+search. Use the arrow keys to preview a result, Tab to change the query, and
+Enter to reopen the selected conversation. If it has an unfinished turn,
+Wairu opens that turn at its saved recovery point.
+
+```sh
+wairu session list --limit 20
+wairu session search 'parser update' --role assistant --since 2026-01-01
+wairu session show "$session_id"
+wairu run --engine lite --tui-backend avui --resume-turn "$resume_turn_id"
+```
+
+Search matches settled user and assistant text. Each result includes the
+latest match and the current `resume_turn_id`. `--since` includes that UTC
+date and `--before` excludes it. Pass `next_cursor` back to `list` or `search`
+with the same filters to see older results from the same snapshot.
+
 #### Move a conversation between profiles
 
 Run `/session export ./conversation.json` in an idle REPL or AVUI session.

@@ -73,9 +73,9 @@ class WairuAvui:
         )
         self.composer.set_submission_handler(self.submit)
         self.status = Label(
-            "Enter sends · F8 questions · /council chooses models · /cancel interrupts · /quit exits"
+            "Enter sends · F8 questions · /sessions history · /council · /cancel · /quit"
             if self._background_enabled() else
-            "Enter sends · /council chooses models · /cancel interrupts · /quit exits"
+            "Enter sends · /sessions history · /council · /cancel · /quit"
         )
         self.question_view = TextView(WidgetConfig("question-form", focusable=True, tab_index=2))
         self.question_view.set_visibility(Visibility.HIDDEN)
@@ -90,6 +90,8 @@ class WairuAvui:
         self.question_inbox = None
         self.swarm_board = None
         self.job_output = None
+        self.session_browser = None
+        self.session_selection = None
         self.foreground_job_id = None
         self.turn: asyncio.Task | None = None
         self.inspection: asyncio.Task | None = None
@@ -383,6 +385,12 @@ class WairuAvui:
         elif self.turn is not None and not self.turn.done():
             done(False, "Turn in progress")
             return
+        elif command.split(maxsplit=1)[:1] == ["/sessions"]:
+            if self.inspection is not None and not self.inspection.done():
+                done(False, "Inspection in progress")
+                return
+            query = command[len("/sessions"):].strip() or None
+            self.inspection = asyncio.create_task(self._open_session_browser(query))
         elif command in ("/council", "/council pick"):
             self.turn = asyncio.create_task(self._open_picker())
         elif command:
@@ -408,7 +416,35 @@ class WairuAvui:
 
     def _inspection_open(self):
         return any(view is not None for view in (self.picker, self.evidence, self.trace_browser, self.question_inbox,
-                                                self.swarm_board, self.job_output))
+                                                self.swarm_board, self.job_output, self.session_browser))
+
+    async def _open_session_browser(self, query):
+        from wairu.sessions.session_history import browse_sessions
+        from wairu.tui.session_browser import SessionBrowser, _PAGE_SIZE
+
+        journal, workspace = default_journal(), str(Path.cwd().resolve())
+        try:
+            page = await asyncio.to_thread(browse_sessions, journal, workspace, query=query, limit=_PAGE_SIZE)
+            if self.turn is not None and not self.turn.done():
+                raise ValueError("Turn in progress")
+            browser = SessionBrowser(journal, workspace, page, query, self._close_session_browser, self._select_session)
+            self._mount_view(browser, browser.list if browser.rows else browser.search)
+            self.session_browser = browser
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.error(str(exc))
+
+    def _close_session_browser(self):
+        asyncio.get_running_loop().call_soon(self._unmount_session_browser)
+
+    def _unmount_session_browser(self):
+        if self.session_browser is not None and self.surface.tree is not None:
+            view, self.session_browser = self.session_browser, None
+            self._unmount_view(view)
+
+    def _select_session(self, selection):
+        if self.session_browser is not None and not self._closing:
+            self.session_selection = selection
+            self.app.stop(reason="open recorded session")
 
     def _job_access(self):
         if not (session := getattr(self.session, "session_id", None)):
@@ -773,6 +809,7 @@ class WairuAvui:
             and self.session.active_engine == "lite"
             and self.picker is None
             and self.question_inbox is None
+            and self.session_browser is None
             and (self.turn is None or self.turn.done())
         ):
             return swarm
@@ -917,7 +954,7 @@ class WairuAvui:
         except Exception as exc:
             self.error(f"Attached retry: {exc}")
 
-    async def run(self) -> None:
+    async def run(self):
         for row in self.session.get_transcript():
             if row.get("role") in ("user", "assistant"):
                 self._append(TranscriptRole(row["role"]), str(row.get("content", "")))
@@ -956,3 +993,4 @@ class WairuAvui:
             if self.member_actions:
                 await asyncio.gather(*self.member_actions, return_exceptions=True)
             self.session.attach_ui(None)
+        return self.session_selection

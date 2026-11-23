@@ -26,6 +26,7 @@ from rich.markup import escape
 
 from wairu.exceptions import ConfigurationError, SessionError
 from wairu.repl.session import REPLSession
+from wairu.sessions.session_history import SessionSelection
 from wairu.tui.components import display_error, display_welcome
 
 logger = logging.getLogger(__name__)
@@ -142,7 +143,7 @@ def run_command(
 
     try:
         asyncio.run(
-            _run_interactive(
+            _run_conversations(
                 config=config,
                 provider=provider,
                 model=model,
@@ -171,6 +172,15 @@ def run_command(
         raise
 
 
+async def _run_conversations(**options) -> None:
+    while True:
+        selection = await _run_interactive(**options)
+        if not isinstance(selection, SessionSelection):
+            return
+        options.update(session_id=selection.session_id, resume_turn=selection.turn_id, record_turns=True,
+                       engine="lite", provider=None, model=None, persona=None, budget=None, pool=None)
+
+
 async def _run_interactive(
     config: Optional[Path],
     provider: Optional[str],
@@ -191,7 +201,7 @@ async def _run_interactive(
     trace_workers: bool = False,
     trace_http: bool = False,
     trace_http_bodies: int | None = None,
-) -> None:
+) -> SessionSelection | None:
     """
     Run the interactive session.
 
@@ -318,7 +328,7 @@ async def _run_interactive(
         if launch_avui:
             from wairu.tui.avui_app import WairuAvui
 
-            await WairuAvui(repl_session).run()
+            return await WairuAvui(repl_session).run()
         elif launch_textual:
             # F2 "Full": hand the initialized session to the Textual app.
             # Imported here (not at module top) so textual stays optional.
