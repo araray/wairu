@@ -1,0 +1,135 @@
+"""Recover named worker profiles with their original roles and routes."""
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+import wairu
+from wairu.sessions.journal import SessionJournal
+
+REGRESSION = "wairu/subagents/roles/regression"
+RECOVERY = "wairu/subagents/roles/recovery"
+
+
+@pytest.mark.parametrize("guarded", [False, True], ids=["default-buffered", "mixed-guarded"])
+def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, monkeypatch, guarded):
+    pytest.importorskip("avui")
+    pytest.importorskip("openai")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_swarm import FINAL, ITEMS, PROMPT, Peer, SwarmScript, exchange
+
+    names = (["recovery", "regression", "regression"] if guarded else ["regression"] * len(ITEMS))
+    assigned = dict(zip(ITEMS, names, strict=True))
+
+    class NamedReviews(SwarmScript):
+        def answer_parent(self, messages, tools):
+            answer = super().answer_parent(messages, tools)
+            if isinstance(answer, tuple):
+                if guarded:
+                    answer[2]["member_workers"] = names
+            else:
+                aggregate = json.loads(exchange(messages, "q06_delegate", "agent_swarm"))
+                if [member["worker_profile"] for member in aggregate["members"]] != names:
+                    raise ValueError("Native feedback lost its named worker assignments")
+            return answer
+
+        def answer(self, body):
+            if body["messages"][-1]["content"] == PROMPT:
+                [tool] = [item["function"] for item in body["tools"] if item["function"]["name"] == "agent_swarm"]
+                props = tool["parameters"]["properties"]
+                if props["worker"]["enum"] != ["regression", "recovery"] or props["member_workers"]["items"]["enum"] != props["worker"]["enum"]:
+                    raise ValueError("Native request lost its named worker profiles")
+                if {"role", "member_roles", "model", "member_models"} & props.keys():
+                    raise ValueError("Named profiles exposed independent model or role overrides")
+            return super().answer(body)
+
+        def answer_worker(self, path, messages, advertised):
+            system = next(row["content"] for row in messages if row["role"] == "system")
+            route = self.requests[-1]["path"]
+            if assigned[path] == "regression":
+                if "Trace the changed behavior" not in system or route != "/regression/v1/chat/completions":
+                    raise ValueError("Regression worker did not use its admitted system and route")
+            elif "Follow one interrupted operation" not in system or route != "/v1/chat/completions":
+                raise ValueError("Recovery worker did not use its admitted system and route")
+            return super().answer_worker(path, messages, advertised)
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "checks").mkdir()
+    for path, token in ITEMS.items():
+        (workspace / path).write_text(f"review_token = {token!r}\n")
+    script = NamedReviews("wairu", 55, "fresh")
+    with fixture.serve(script) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
+        path = tmp_path / "wairu.toml"
+        with path.open("a") as config:
+            config.write(
+                f'\n[providers.review-fast]\ntype="deepseek"\napi_key="{fixture.KEY}"\n'
+                f'base_url="{endpoint}/regression/v1"\ndefault_model="{fixture.MODEL}"\nthinking="disabled"\n'
+                '\n[wairu.swarm.presets.audit]\ndefault="regression"\n'
+                f'[wairu.swarm.presets.audit.workers.regression]\nroute="review-fast/{fixture.MODEL}"\nrole="{REGRESSION}"\n'
+                f'[wairu.swarm.presets.audit.workers.recovery]\nroute="deepseek/{fixture.MODEL}"\nrole="{RECOVERY}"\n'
+            )
+        prefix = ["-c", "from wairu.cli.main import main; main()", "--config", str(path)]
+        terminal = ["run", "--engine", "lite", "--tui-backend", "avui", "--provider", "deepseek", "--model", fixture.MODEL]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+
+        def cli(*args):
+            code, expired, output, error = fixture.invoke(sys.executable, [*prefix, *args], env, workspace, 30)
+            assert code == 0 and not expired, error.decode(errors="replace")
+            return json.loads(output)
+
+        def tty(label, *args):
+            return Peer([sys.executable, *prefix, *args], env, workspace, 60, tmp_path / f"{label}.log")
+
+        [preset] = cli("swarm", "presets", "audit")
+        assert preset["workers"][0]["role"].startswith(REGRESSION + "@")
+        selector = f"audit@{preset['sha256']}"
+        options = ""
+        if guarded:
+            budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "768")["budget_id"]
+            options = f" --budget {budget}"
+        with tty("initial", *terminal, "--record-turns", "--session", "owner") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(f"/swarm on --preset {selector}{options}\r".encode())
+            peer.terminal(b"Local swarm on.")
+            peer.send(PROMPT.encode() + b"\r")
+            peer.terminal(b"/allow 1")
+            assert len(script.requests) == 1 and cli("swarm", "list") == []
+            peer.kill()
+        [turn] = cli("turn", "list")
+        [event] = journal.events(str(workspace), "coding", turn["id"], limit=1)
+        scope = event["body"]["swarm_scope"]
+        assert scope["worker_preset"] == preset
+        assert scope["worker_preset_routes"][0]["instance"] == "review-fast"
+        updated = path.read_text().replace('default="regression"', 'default="recovery"')
+        if guarded:
+            assert scope["worker_preset_routes"][0]["destination_revision"]
+            path.write_text(updated.replace("/regression/v1", "/changed/v1"))
+            with tty("changed-destination", *terminal, "--resume-turn", turn["id"]) as peer:
+                peer.terminal(b"configured routes changed after admission")
+            assert len(script.requests) == 1 and cli("swarm", "list") == []
+        path.write_text(updated)
+        with tty("recovered", *terminal, "--resume-turn", turn["id"]) as peer:
+            peer.terminal(b"/allow 1")
+            assert len(script.requests) == 1
+            peer.send(b"/allow 1\r")
+            peer.terminal(FINAL.encode())
+            peer.send(b"/swarm status\r")
+            peer.terminal(b"Local swarm off.")
+            peer.send(f"/swarm on --preset {selector}{options}\r".encode())
+            peer.terminal(b"Swarm preset changed since inspection")
+        assert len(script.requests) == 8 and not script.failures
+        [batch] = cli("swarm", "list")
+        roster = cli("swarm", "status", batch["id"])
+        assert roster["state"] == "completed" and roster["worker_preset"] == preset
+        assert [member["worker_profile"] for member in roster["members"]] == names
+        assert [member["role"]["id"] for member in roster["members"]] == [
+            RECOVERY if name == "recovery" else REGRESSION for name in names
+        ]
+        with tty("attached", "swarm", "attach", batch["id"]) as peer:
+            peer.terminal(b"Worker preset audit")

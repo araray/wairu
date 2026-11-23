@@ -149,6 +149,22 @@ def resume_swarm(
     typer.echo(json.dumps(report))
 
 
+@app.command("presets")
+def presets(ctx: typer.Context, name: str | None = typer.Argument(None)) -> None:
+    """Inspect effective worker profiles and their role digests without a model client."""
+    from wairu.config.resolver import resolve_config
+    from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+    from wairu.sessions.swarm_presets import swarm_preset_rows
+
+    try:
+        settings = resolve_config((ctx.obj or {}).get("config_path"), scope="runtime").values.get("wairu", {})
+        runtime = build_grimoire_runtime(settings.get("grimoire", {}))
+        rows = swarm_preset_rows(settings.get("swarm", {}), runtime, name)
+        typer.echo(json.dumps(rows, ensure_ascii=False, indent=2))
+    except (ValueError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
 @app.command("roles")
 def roles(ctx: typer.Context, role_id: str | None = typer.Argument(None)) -> None:
     """List review roles or inspect the exact system message of a selected worker."""

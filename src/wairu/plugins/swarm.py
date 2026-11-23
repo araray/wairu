@@ -11,13 +11,14 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Awaitable
+from copy import deepcopy
 from dataclasses import asdict, replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from wairu.plugins.base import ToolDefinition
-from wairu.sessions.coding_pool import CodingPool
+from wairu.sessions.coding_pool import CodingPool, checked_destination
 from wairu.sessions.journal import CoordinatorBusy, SessionJournal, contract_digest, default_journal
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_addresses import inspect_worker_address, submit_worker_message
@@ -38,6 +39,7 @@ from wairu.sessions.swarm_nested import (
 from wairu.sessions.swarm_peer_groups import PEER_BROADCAST_VERSION, read_peer_group, revoke_peer_group
 from wairu.sessions.swarm_peer_wakes import BUFFERED_WAKE_TOOLS, GUARDED_WAKE_TOOLS, next_peer_wake, revoke_peer_wake
 from wairu.sessions.swarm_peers import PeerMessenger, peer_grant, revoke_peers
+from wairu.sessions.swarm_presets import preset_grants, worker_profiles
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 from wairu.sessions.swarm_retry import (
     attached_retry_admission,
@@ -163,6 +165,8 @@ class LocalSwarm:
         self.nested_reviewers: int | None = None
         self.nested_depth: int | None = None
         self.role_grants: tuple[str, ...] = ()
+        self.worker_preset: dict | None = None
+        self._preset_routes: dict[str, WorkerRoute] = {}
         self.worktree_grants: tuple[str, ...] = ()
         self.dispatcher = dispatcher
         self.plugin = plugin
@@ -240,10 +244,21 @@ class LocalSwarm:
         worktree_grants: list[str] | None = None,
         nested_reviewers: int | None = None,
         nested_depth: int | None = None,
+        worker_preset: dict | None = None,
+        worker_preset_routes: list[dict] | None = None,
     ) -> None:
         from wairu.sessions.swarm_compaction import worker_compaction_policy
 
         compaction = worker_compaction_policy(self._worker_compaction_config) if enabled else None
+        profiles = worker_profiles(worker_preset) if worker_preset is not None else {}
+        if profiles:
+            preset_routes, preset_roles = preset_grants(profiles)
+            if (not enabled or allow_fork or worktree_grants
+                    or (routes is not None and routes != preset_routes) or (roles is not None and roles != preset_roles)):
+                raise ValueError("A swarm preset supplies its own routes and roles for independent read-only workers")
+            routes, roles = preset_routes, preset_roles
+        elif worker_preset_routes is not None:
+            raise ValueError("Saved worker routes require a swarm preset")
         if enabled and nested_reviewers is not None:
             validate_nested_limit(nested_reviewers)
             if not guarded_streams or not budget_id or worktree_grants:
@@ -258,8 +273,11 @@ class LocalSwarm:
         if enabled and guarded_streams:
             if not budget_id or not self._can_guard_workers() or not self._can_stop_members():
                 raise ValueError("Guarded workers require a workspace budget and saved scheduled native streaming support")
+        output_limit = None
         if enabled and budget_id is not None:
-            BudgetLedger(self.journal, str(Path.cwd().resolve())).status(budget_id)
+            balance = BudgetLedger(self.journal, str(Path.cwd().resolve())).status(budget_id)
+            if profiles:
+                output_limit = balance["output_token_limit"]
         for grant in routes or []:
             if pool_grant(grant):
                 supports_pools = getattr(self.plugin, "supports_guarded_worker_pools", None)
@@ -292,6 +310,14 @@ class LocalSwarm:
         for selector in roles or []:
             bound = bind_worker(self.runtime, selector)
             pins[bound.descriptor.id] = f"{bound.descriptor.id}@{bound.sha256}"
+        preset_pins = {
+            route: self._preview_route(route, output_limit, guarded_streams, pin_destination=guarded_streams)
+            for route in routes or []
+        } if profiles else {}
+        if profiles and not all(pinned_route(route) for route in preset_pins.values()):
+            raise ValueError("Swarm presets require configured worker route identities")
+        if worker_preset_routes is not None and [route.record() for route in preset_pins.values()] != worker_preset_routes:
+            raise ValueError("The swarm preset's configured routes changed after admission")
         if self._active_peers and self._active_batch and not (allow_peers and enabled):
             receipt, _ = self._active_batch
             revoke_peers(self.journal, receipt.workspace, receipt.parent, receipt.id, receipt.generation)
@@ -305,6 +331,8 @@ class LocalSwarm:
         self.accept_attached_retries = enabled and accept_attached_retries
         self.accept_worker_wakes = enabled and accept_worker_wakes
         self.route_grants = tuple(dict.fromkeys(routes or [])) if enabled else ()
+        self.worker_preset = deepcopy(worker_preset)
+        self._preset_routes = preset_pins
         self.budget_id = budget_id if enabled else None
         self.guarded_streams = enabled and guarded_streams
         self.worktree_grants = tuple(dict.fromkeys(worktree_grants or [])) if enabled else ()
@@ -340,7 +368,7 @@ class LocalSwarm:
             properties["items"]["minItems"] = 2
             properties.pop("resume_agent_ids", None)
         self.role_grants = tuple(pins.values()) if enabled else ()
-        if self.role_grants:
+        if self.role_grants and not profiles:
             properties["role"] = {
                 "type": "string", "enum": list(self.role_grants),
                 "description": "Use this granted review role for every fresh item.",
@@ -353,7 +381,7 @@ class LocalSwarm:
         else:
             properties.pop("role", None)
             properties.pop("member_roles", None)
-        if self.route_grants:
+        if self.route_grants and not profiles:
             choice = {"type": "string", "enum": list(self.route_grants)}
             properties["model"] = {
                 **choice,
@@ -369,6 +397,16 @@ class LocalSwarm:
         else:
             properties.pop("model", None)
             properties.pop("member_models", None)
+        if profiles:
+            choice = {"type": "string", "enum": list(profiles)}
+            properties["worker"] = {**choice, "description": f"Worker profile for every fresh item. The default is {worker_preset['default']}."}
+            properties["member_workers"] = {
+                "type": "array", "minItems": 1, "maxItems": MAX_MEMBERS, "items": choice,
+                "description": "One named worker profile per fresh item in order. Use without worker.",
+            }
+        else:
+            properties.pop("worker", None)
+            properties.pop("member_workers", None)
         if self.allow_fork:
             properties["fork"] = {
                 "type": "boolean",
@@ -393,6 +431,8 @@ class LocalSwarm:
         if not self.enabled:
             return "Local swarm off."
         lines = ["Local swarm on."]
+        if self.worker_preset:
+            lines.append(f"Worker preset {self.worker_preset['name']} (default {self.worker_preset['default']}).")
         if self.role_grants:
             lines.append("Granted roles: " + ", ".join(self.role_grants))
         if self.allow_peers:
@@ -559,6 +599,8 @@ class LocalSwarm:
             "allow_fork": self.allow_fork, "allow_peers": self.allow_peers, "peer_group": self.peer_group,
             "budget_id": self.budget_id, "routes": list(self.route_grants), "roles": list(self.role_grants),
             "guarded_streams": self.guarded_streams, "history": history,
+            **({"worker_preset": deepcopy(self.worker_preset),
+                "worker_preset_routes": [route.record() for route in self._preset_routes.values()]} if self.worker_preset else {}),
             **({"worktree_grants": list(self.worktree_grants)} if self.worktree_grants else {}),
             **({"worker_compaction": self.worker_compaction} if self.worker_compaction else {}),
             **({"nested_reviewers": self.nested_reviewers} if self.nested_reviewers else {}),
@@ -607,11 +649,22 @@ class LocalSwarm:
             ]
             if output_cap is not None:
                 limit = min(limit, output_cap)
-        resolved = {
-            grant: self.plugin.preview_member_route(grant, limit, **({"guarded_stream": True} if guarded_stream else {}))
-            for grant in dict.fromkeys(choices)
-        }
+        resolved = {}
+        for grant in dict.fromkeys(choices):
+            expected = self._preset_routes.get(grant)
+            route = self._preview_route(grant, limit, guarded_stream, pin_destination=bool(
+                isinstance(expected, MemberRoute) and expected.destination_revision,
+            ))
+            if expected is not None and route != expected:
+                raise ValueError(f"The swarm preset's configured route changed for {grant}")
+            resolved[grant] = route
         return [resolved[grant] for grant in choices]
+
+    def _preview_route(self, grant, limit, guarded, *, pin_destination=False):
+        route = self.plugin.preview_member_route(grant, limit, **({"guarded_stream": True} if guarded else {}))
+        if pin_destination and isinstance(route, MemberRoute):
+            return replace(route, destination_revision=checked_destination(self.dispatcher._llmcore, route.target))
+        return route
 
     def _check_source_route(
         self, route: WorkerRoute, authority: str, budget_id: str | None, *, guarded_stream: bool = False,
@@ -794,6 +847,8 @@ class LocalSwarm:
         role: object = _OMITTED,
         member_roles: object = _OMITTED,
         member_worktrees: object = _OMITTED,
+        worker: object = _OMITTED,
+        member_workers: object = _OMITTED,
         *,
         _wake_request: str | None = None,
         _parent_effect: dict | None = None,
@@ -821,6 +876,26 @@ class LocalSwarm:
                 prompts = [prompt_template.replace(ITEM, item, 1) for item in items]
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
+        worker_names = []
+        selected_workers = worker is not _OMITTED or member_workers is not _OMITTED
+        if self.worker_preset:
+            if any(value is not _OMITTED for value in (model, member_models, role, member_roles, member_worktrees)):
+                return {"ok": False, "error": "Select named workers with the active swarm preset"}
+            if selected_workers and (not items or (worker is not _OMITTED and member_workers is not _OMITTED)):
+                return {"ok": False, "error": "Choose either worker or member_workers for fresh items only"}
+            profiles = worker_profiles(self.worker_preset)
+            name = self.worker_preset["default"] if worker is _OMITTED else worker
+            worker_names = [name] * len(items) if member_workers is _OMITTED else member_workers
+            if (not isinstance(worker_names, list) or len(worker_names) != len(items)
+                    or any(not isinstance(name, str) or name not in profiles for name in worker_names)):
+                return {"ok": False, "error": "Choose one admitted worker profile per fresh item"}
+            if worker_names:
+                member_models = [profiles[name]["route"] for name in worker_names]
+                role_choices = [profiles[name]["role"] for name in worker_names]
+                if any(role_choices):
+                    member_roles = role_choices
+        elif selected_workers:
+            return {"ok": False, "error": "Select a swarm preset before requesting named workers"}
         if requests and "resume_agent_ids" not in self._tool.parameters["properties"]:
             return {"ok": False, "error": "This session lacks llmcore worker continuation support"}
         assignments = []
@@ -1042,6 +1117,11 @@ class LocalSwarm:
                     elif self.nested_depth is not None:
                         nested["nested_depth"] = self.nested_depth
                     nested["nested_binding"] = nested_binding({**nested, "parent_effect": _parent_effect})
+                preset_admission = {
+                    "worker_preset": self.worker_preset,
+                    "member_profiles": [None] * len(sources) + worker_names,
+                    "worker_preset_routes": [route.record() for route in self._preset_routes.values()],
+                } if self.worker_preset else {}
                 await receipt.record(
                     "open",
                     "batch.opened",
@@ -1069,6 +1149,7 @@ class LocalSwarm:
                         **({"wake_request": _wake_request} if _wake_request else {}),
                         **({"parent_effect": _parent_effect} if _parent_effect else {}),
                         **({"operator_submission": _operator_submission.record()} if _operator_submission else {}),
+                        **preset_admission,
                         **({"worker_checkpoint": worker_checkpoint} if worker_checkpoint else {}),
                         **({"worker_compaction": compaction, "worker_compaction_binding": contract_digest(compaction)}
                            if compaction else {}),
@@ -1097,6 +1178,7 @@ class LocalSwarm:
                     history=history,
                     sources=sources,
                     packets=packets if role_manifest else None,
+                    member_profiles=preset_admission.get("member_profiles"),
                     default_system=(worker_checkpoint["system"] if worker_checkpoint else
                                     _delegated_system or role_manifest.get("default_system")),
                     routes=routes,
@@ -1438,6 +1520,7 @@ class LocalSwarm:
                     history=manifest.get("fork"),
                     sources=selected_sources if sources else None,
                     packets=packets,
+                    member_profiles=[member.get("worker_profile") for member in selected] if "worker_preset" in manifest else None,
                     default_system=(checkpoint["system"] if checkpoint else
                                     manifest.get("nested_system") or manifest.get("default_system")),
                     routes=routes,
@@ -1662,7 +1745,7 @@ class LocalSwarm:
         if not all(service.get(k) for k in ("provider", "model", "configured_instance")):
             raise ValueError("Worker lacks a confirmed serving instance")
         actual = MemberRoute(f"{service['configured_instance']}/{service['model']}",
-                             service["provider"], service["configured_instance"])
+                             service.get("adapter_provider", service["provider"]), service["configured_instance"])
         if requested and requested != actual:
             raise ValueError("Worker service differs from its admitted route")
         return self._check_source_route(actual, authority, budget_id)
@@ -1694,6 +1777,7 @@ class LocalSwarm:
         routes: list[WorkerRoute | None] | None = None,
         sources: list[dict | None] | None = None,
         packets: list[dict | None] | None = None,
+        member_profiles: list[str | None] | None = None,
         default_system: str | None = None,
         schedule: bool = False,
         history: dict[str, Any] | None = None,
@@ -1864,6 +1948,8 @@ class LocalSwarm:
                 ordinal = ordinals[position]
                 if packets and packets[position]:
                     member["role"] = public_role(packets[position])
+                if member_profiles and member_profiles[position]:
+                    member["worker_profile"] = member_profiles[position]
                 if routes and routes[position]:
                     member["requested_route"] = routes[position].record()
                 if checkouts and ordinal in checkouts:
@@ -1921,7 +2007,8 @@ class LocalSwarm:
             for member in roster["members"]
         ):
             return None
-        fields = ("ordinal", "id", "agent_id", "item", "role", "requested_route", "source_id", "source_generation")
+        fields = ("ordinal", "id", "agent_id", "item", "role", "requested_route", "source_id", "source_generation",
+                  "worker_profile")
         members = []
         for member in roster["members"]:
             data = member.get("result")

@@ -815,7 +815,9 @@ class REPLSession:
         else:
             self._recorded_notice(message)
 
-    def _recorded_binding(self, policy: str | None = None, *, managed_source: bool = False) -> str:
+    def _recorded_binding(
+        self, policy: str | None = None, *, managed_source: bool = False, frozen_swarm_preset: bool = False,
+    ) -> str:
         project = ""
         if not self._scoped_recorded_instructions():
             if managed_source:
@@ -824,8 +826,21 @@ class REPLSession:
                 project = self._recorded_project_context
             else:
                 project = self._project_context_block
+        config = self._config
+        if (frozen_swarm_preset and isinstance(config, dict)
+                and isinstance(settings := config.get("wairu"), dict)
+                and isinstance(swarm := settings.get("swarm"), dict)):
+            # The admitted preset lives in the turn scope. Edits to its TOML
+            # catalog govern new grants, while runtime policy remains bound.
+            wairu = dict(settings)
+            other = {key: value for key, value in swarm.items() if key != "presets"}
+            if other:
+                wairu["swarm"] = other
+            else:
+                wairu.pop("swarm", None)
+            config = {**config, "wairu": wairu}
         return contract_digest({
-            "config": self._config,
+            "config": config,
             "project_context": project,
             "engine": self.active_engine,
             "provider": self.provider, "model": self.model,
@@ -988,6 +1003,7 @@ class REPLSession:
             if swarm_task and not planning:
                 capture.enter_context(self._one_turn_swarm(spending))
             swarm_scope = self._swarm.recorded_scope() if self._swarm is not None and not planning else None
+            frozen_swarm_preset = bool(swarm_scope and swarm_scope.get("worker_preset"))
             context_options = {}
             if compaction and compaction.get("reactive"):
                 from wairu.sessions.reactive_compaction import pin_retry_target, require_reactive_context
@@ -1022,7 +1038,7 @@ class REPLSession:
                 display_prompt=display_prompt, prompt=prompt, system_prompt=system_prompt,
                 options=options, binding_policy=RECORDED_PROJECT_BINDING,
                 local_skills=GRIMOIRE_SKILLDOC_PROFILE,
-                binding=self._recorded_binding(RECORDED_PROJECT_BINDING),
+                binding=self._recorded_binding(RECORDED_PROJECT_BINDING, frozen_swarm_preset=frozen_swarm_preset),
                 archive_history_digest=history.pop("archive_digest"), history=history,
                 **({"attached_steering": True} if self.accepts_attached_prompts
                    and self._tool_dispatcher.supports_attached_steering() else {}),
@@ -1037,7 +1053,7 @@ class REPLSession:
                 **budget_fields,
                 **({"swarm_scope": swarm_scope} if swarm_scope else {}),
                 **({"program_profile": program_profile} if program_profile else {}),
-                **({"managed_source_binding": self._recorded_binding(managed_source=True)}
+                **({"managed_source_binding": self._recorded_binding(managed_source=True, frozen_swarm_preset=frozen_swarm_preset)}
                    if not planning and self._tool_dispatcher.supports_managed_source() else {}),
                 **({"plan_policy": planning} if planning else {}),
                 **({"accepted_plan": accepted} if accepted else {}),
@@ -1148,14 +1164,17 @@ class REPLSession:
         dispatcher = self._tool_dispatcher
         if dispatcher is None or dispatcher.session_id != opened["llmcore_session_id"]:
             raise UnsettledTurn("session_changed", "The admitted llmcore session is unavailable")
-        if self._recorded_binding(opened.get("binding_policy")) != opened["binding"]:
+        frozen_swarm_preset = bool(opened.get("swarm_scope", {}).get("worker_preset"))
+        if self._recorded_binding(opened.get("binding_policy"), frozen_swarm_preset=frozen_swarm_preset) != opened["binding"]:
             # A reviewed Git snapshot travels with the job. Recent Git history
             # is advisory once that immutable source has an explicit approval.
             source_approved = any(
                 decision["approved"] is True and decision.get("managed_job", {}).get("source")
                 for decision in receipts.approvals.values()
             )
-            if not source_approved or opened.get("managed_source_binding") != self._recorded_binding(managed_source=True):
+            if not source_approved or opened.get("managed_source_binding") != self._recorded_binding(
+                managed_source=True, frozen_swarm_preset=frozen_swarm_preset,
+            ):
                 raise UnsettledTurn("contract_changed", "Resume with the original configuration, route and persona")
         if instructions := opened.get("workspace_instructions"):
             from wairu.workspace_instructions import instruction_scope

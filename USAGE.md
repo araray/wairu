@@ -1058,6 +1058,40 @@ The roster and attached AVUI detail show the requested route and the last model 
 grant the routes used by the members you plan to retry. A previously completed sibling
 can keep a receipt for a route you no longer grant. Enabling again replaces the grant list.
 
+### Reuse named swarm workers
+
+Put frequently used worker models and roles in your Wairu configuration.
+Use configured `INSTANCE/MODEL` routes. Each worker profile can also name a
+read-only Grimoire role.
+
+```toml
+[wairu.swarm.presets.audit]
+default = "regression"
+
+[wairu.swarm.presets.audit.workers.regression]
+route = "deepseek/deepseek-flash"
+role = "wairu/subagents/roles/regression"
+
+[wairu.swarm.presets.audit.workers.recovery]
+route = "review-lane/deepseek-flash"
+role = "wairu/subagents/roles/recovery"
+```
+
+```text
+/swarm on --preset audit
+/swarm Ask recovery to check restart behavior and regression to review the parser.
+```
+
+`wairu swarm presets audit` or `/swarm presets audit` shows the effective
+definition and its digest. Select `audit@SHA256` if you want activation to
+require that definition. A batch can name one worker for all fresh items or
+different workers for each item. Omitting the choice uses the preset default.
+Add `--budget BUDGET_ID` to use guarded streaming and admit pool routes.
+
+Recorded turns keep the preset, bound routes and role digests. `wairu swarm
+status` and the attached AVUI graph show the selected profile for each fresh
+worker. A continued worker carries its admitted role and route.
+
 ### Give swarm workers different review roles
 
 Run `wairu swarm roles` to list the installed review roles. In a lite session use

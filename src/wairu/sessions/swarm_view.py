@@ -45,6 +45,8 @@ def read_swarm_roster(journal, workspace, batch) -> dict:
 def _summary(record: dict) -> str:
     result = record.get("result") or {}
     lines = []
+    if profile := record.get("worker_profile"):
+        lines.append(f"Worker profile {profile}")
     if role := record.get("role"):
         lines.append(f"Role {role['id']} · {role['name']} {role['version']} · {role['layer']}")
         lines.append(f"Role SHA256 {role['sha256']}")
@@ -176,6 +178,8 @@ def _node(identity, label, state, detail, *, parent=None):
 
 def _batch_detail(batch, roster, requests):
     lines = [f"Batch {batch}", f"{roster['state']} · journal event {roster['through_seq']}"]
+    if preset := roster.get("worker_preset"):
+        lines.append(f"Worker preset {preset['name']} · {preset['sha256'][:12]} · default {preset['default']}")
     if grant := roster.get("peer_messages"):
         state = "revoked" if roster.get("peer_messages_revoked") else "granted"
         lines.append(f"Peer messages {state} · {grant['generation_limit']} per generation · {grant['pending_limit']} pending per member")
@@ -254,7 +258,8 @@ def project_swarm_view(batch, roster):
             member["item"][:1400], _summary(member),
         )
         role = member.get("role")
-        title = f"{ordinal} · " + (f"{role['name']} · " if role else "") + member["item"][:140]
+        label = member.get("worker_profile") or (role["name"] if role else None)
+        title = f"{ordinal} · " + (f"{label} · " if label else "") + member["item"][:140]
         nodes.append(_node(owner, title, display, "\n".join(filter(None, detail)), parent=batch))
         for prior in member.get("history", [])[-5:]:
             number = prior["generation"]

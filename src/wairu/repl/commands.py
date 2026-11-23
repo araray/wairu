@@ -1061,7 +1061,7 @@ class REPLCommandHandler:
         console.print(message, markup=False, highlight=False)
         return True
 
-    @command("swarm", help="Use /swarm TASK for one turn. Control local review workers: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--route INSTANCE/MODEL|pool:NAME] [--role ROLE]|off|roles [ID]|status|timeline BATCH [--member N] [--capture FILE ...]|lineage WORKER [--capture FILE ...]|tree BATCH|stop MEMBER|steer MEMBER TEXT|broadcast TEXT|address WORKER|steer-worker WORKER TARGET GENERATION TEXT|wake-worker WORKER TARGET GENERATION TEXT|revoke-peers GENERATION|revoke-peer-group ID|revoke-peer-wake GROUP GRANT|accept REQUEST|activate REQUEST or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]\nRecover a paused recorded parent: /swarm recover BATCH_ID --generation G [--member N] [--retry-unknown] [--restart]")
+    @command("swarm", help="Use /swarm TASK for one turn. Control local review workers: /swarm on [--preset NAME] [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--route INSTANCE/MODEL|pool:NAME] [--role ROLE]|off|presets [NAME]|roles [ID]|status|timeline BATCH [--member N] [--capture FILE ...]|lineage WORKER [--capture FILE ...]|tree BATCH|stop MEMBER|steer MEMBER TEXT|broadcast TEXT|address WORKER|steer-worker WORKER TARGET GENERATION TEXT|wake-worker WORKER TARGET GENERATION TEXT|revoke-peers GENERATION|revoke-peer-group ID|revoke-peer-wake GROUP GRANT|accept REQUEST|activate REQUEST or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]\nRecover a paused recorded parent: /swarm recover BATCH_ID --generation G [--member N] [--retry-unknown] [--restart]")
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
         choice = args.strip().lower()
@@ -1108,6 +1108,18 @@ class REPLCommandHandler:
                 if len(tokens) > 2:
                     raise ValueError("Usage: /swarm roles [QUALIFIED_ID]")
                 info = await asyncio.to_thread(swarm.inspect_roles, tokens[1] if len(tokens) == 2 else None)
+                console.print(json.dumps(info, ensure_ascii=False, indent=2), markup=False, highlight=False)
+            except (ValueError, OSError) as exc:
+                console.print(str(exc), markup=False)
+        elif choice.split()[:1] == ["presets"]:
+            from wairu.sessions.swarm_presets import swarm_preset_rows
+
+            tokens = args.split()
+            try:
+                if len(tokens) > 2:
+                    raise ValueError("Usage: /swarm presets [NAME]")
+                info = await asyncio.to_thread(swarm_preset_rows, self.session._wairu_config_section("swarm"),
+                                               swarm.runtime, tokens[1] if len(tokens) == 2 else None)
                 console.print(json.dumps(info, ensure_ascii=False, indent=2), markup=False, highlight=False)
             except (ValueError, OSError) as exc:
                 console.print(str(exc), markup=False)
@@ -1226,6 +1238,7 @@ class REPLCommandHandler:
                 budget_id, allow_fork, allow_peers, accept_retries = None, False, False, False
                 accept_wakes = guarded_streams = False
                 peer_group = board = None
+                preset_selector = None
                 nested_reviewers = nested_depth = None
                 routes, roles, worktrees = [], [], []
                 try:
@@ -1247,6 +1260,8 @@ class REPLCommandHandler:
                             budget_id = tokens.pop(0)
                         elif option == "--guarded-stream" and not guarded_streams:
                             guarded_streams = True
+                        elif option == "--preset" and preset_selector is None and tokens and not tokens[0].startswith("-"):
+                            preset_selector = tokens.pop(0)
                         elif option == "--nested-reviewers" and nested_reviewers is None and tokens:
                             nested_reviewers = int(tokens.pop(0))
                         elif option == "--nested-depth" and nested_depth is None and tokens:
@@ -1258,7 +1273,16 @@ class REPLCommandHandler:
                         elif option == "--worktree" and tokens and not tokens[0].startswith("-"):
                             worktrees.append(tokens.pop(0))
                         else:
-                            raise ValueError("Usage: /swarm on [--fork] [--peer-messages] [--peer-group ID] [--board ID] [--accept-retries] [--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--route INSTANCE/MODEL|pool:NAME] [--role ROLE] [--worktree ASSIGNMENT]")
+                            raise ValueError("Usage: /swarm on [--preset NAME] [--fork] [--peer-messages] [--peer-group ID] [--board ID] [--accept-retries] [--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--route INSTANCE/MODEL|pool:NAME] [--role ROLE] [--worktree ASSIGNMENT]")
+                    preset = None
+                    if preset_selector is not None:
+                        from wairu.sessions.swarm_presets import resolve_swarm_preset
+
+                        if routes or roles:
+                            raise ValueError("Choose a swarm preset or explicit route and role grants")
+                        preset = await asyncio.to_thread(resolve_swarm_preset, self.session._wairu_config_section("swarm"),
+                                                         swarm.runtime, preset_selector)
+                        guarded_streams = guarded_streams or budget_id is not None
                     from wairu.sessions.swarm_task_proposals import PROTOCOL as PROPOSAL_PROTOCOL
                     from wairu.sessions.swarm_tasks import PROTOCOL as BOARD_PROTOCOL
 
@@ -1276,6 +1300,7 @@ class REPLCommandHandler:
                         **({"guarded_streams": True} if guarded_streams else {}),
                         **({"nested_reviewers": nested_reviewers} if nested_reviewers is not None else {}),
                         **({"nested_depth": nested_depth} if nested_depth is not None else {}),
+                        **({"worker_preset": preset} if preset else {}),
                     )
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     console.print(str(exc), markup=False)
@@ -1305,6 +1330,8 @@ class REPLCommandHandler:
                 console.print("Idle AVUI can accept selected retry requests for this parent.")
             if swarm.enabled and getattr(swarm, "accept_worker_wakes", False) is True:
                 console.print("Idle AVUI can activate queued wakes for this parent.")
+            if swarm.enabled and (preset := getattr(swarm, "worker_preset", None)):
+                console.print(f"Worker preset {preset['name']} (default {preset['default']}).", markup=False)
             console.print(f"Local swarm {'on' if swarm.enabled else 'off'}.")
         return True
 

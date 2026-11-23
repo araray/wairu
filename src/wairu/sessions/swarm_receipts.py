@@ -26,6 +26,7 @@ from wairu.sessions.swarm_peer_wakes import (
     require_wake_tools_on_resume,
 )
 from wairu.sessions.swarm_peers import enable_peers, peer_grant, peer_revoked
+from wairu.sessions.swarm_presets import manifest_worker_profiles
 from wairu.sessions.swarm_reads import read_counts
 from wairu.sessions.swarm_retry import admit_retry, select_retry_members, supersede_queued_retries
 from wairu.sessions.swarm_roles import manifest_roles, public_role
@@ -65,9 +66,10 @@ class SwarmReceipts(JournalWriter):
         claim = None
         worktrees = []
         if kind == "batch.opened":
-            manifest_roles(body)
+            packets = manifest_roles(body)
             worktrees = member_worktrees(body)
             routes = manifest_routes(body)
+            manifest_worker_profiles(body, routes, packets, len(continuation_records(body)))
             if "worker_transport" in body and (
                 body["worker_transport"] != GUARDED_WORKER_TRANSPORT or not body.get("budget_id")
                 or body.get("route_schedule") != 1 or body.get("member_control") != 1
@@ -428,8 +430,11 @@ def read_swarm(
     ]
     links = successors(journal, batch, workspace)
     sources = continuation_records(opened)
+    profiles = manifest_worker_profiles(opened, routes, packets, len(sources))
     for member in members:
         pos = member["ordinal"]
+        if profiles and profiles[pos - 1]:
+            member["worker_profile"] = profiles[pos - 1]
         if packets and packets[pos - 1]:
             member["role"] = public_role(packets[pos - 1])
         if worktrees and worktrees[pos - 1]:
@@ -572,6 +577,7 @@ def read_swarm(
     workflow = effect.get("workflow")
     return {
         **({"submission": "operator"} if operator else {}),
+        **({"worker_preset": opened["worker_preset"]} if profiles else {}),
         **({"workflow": {"run": workflow, "step": opened["parent_effect"]["step"]}} if workflow else {}),
         **({"goal": {"id": effect["goal"], "round": effect["ordinal"], "at": effect["at"]}} if "goal" in effect else {}),
         **({"peer_messages": opened["peer_messages"], "peer_messages_revoked": peer_revoked(

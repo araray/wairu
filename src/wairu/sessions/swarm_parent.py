@@ -11,6 +11,7 @@ from wairu.sessions.swarm_nested import (
     validate_nested_depth,
     validate_nested_limit,
 )
+from wairu.sessions.swarm_presets import preset_grants, preset_route_bindings, worker_profiles
 from wairu.sessions.swarm_worktrees import ASSIGNMENT_ID
 from wairu.sessions.workflow_parent import (
     require_workflow_effect,
@@ -23,7 +24,8 @@ def validate_swarm_scope(scope, session):
     flags = {"allow_fork", "allow_peers", "guarded_streams"}
     grants = {"routes", "roles"}
     selectors = {"peer_group", "budget_id"}
-    optional = {"worktree_grants", "worker_compaction", "nested_reviewers", "nested_depth", "task_board", "task_proposals"}
+    optional = {"worktree_grants", "worker_compaction", "nested_reviewers", "nested_depth", "task_board", "task_proposals",
+                "worker_preset", "worker_preset_routes"}
     if not isinstance(scope, dict) or set(scope) - optional != flags | grants | selectors | {"history"}:
         raise ValueError("Invalid recorded swarm scope")
     if "worker_compaction" in scope:
@@ -55,6 +57,14 @@ def validate_swarm_scope(scope, session):
     if any(not isinstance(scope[key], list) or any(not isinstance(item, str) or not item for item in scope[key])
            for key in grants):
         raise ValueError("Invalid recorded swarm grants")
+    if "worker_preset" in scope:
+        profiles = worker_profiles(scope["worker_preset"])
+        preset_route_bindings(profiles, scope.get("worker_preset_routes"))
+        if (scope["allow_fork"] or "worktree_grants" in scope
+                or preset_grants(profiles) != (scope["routes"], scope["roles"])):
+            raise ValueError("Recorded swarm grants differ from the admitted preset")
+    elif "worker_preset_routes" in scope:
+        raise ValueError("Recorded worker routes have no swarm preset")
     if any(scope[key] is not None and (not isinstance(scope[key], str) or not scope[key]) for key in selectors):
         raise ValueError("Invalid recorded swarm group or budget")
     if "nested_reviewers" in scope:
@@ -170,6 +180,8 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
             raise ValueError("Nested capacity or depth differs from the recorded parent grant")
         if opened.get("task_board") != scope.get("task_board"):
             raise ValueError("Task board differs from the recorded parent grant")
+        if any(opened.get(field) != scope.get(field) for field in ("worker_preset", "worker_preset_routes")):
+            raise ValueError("Worker preset differs from the recorded parent grant")
     return started["seq"]
 
 
