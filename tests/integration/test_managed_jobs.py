@@ -21,6 +21,7 @@ from tests.integration.test_acp_recorded import (
 )
 from tests.integration.test_process_jobs import until
 from tests.integration.test_reviewed_plan import plan_host as plan_host
+from wairu.git_environment import repository_environment
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.managed_jobs import ManagedJobError, ManagedJobScope
 from wairu.sessions.trace import inspect_trace
@@ -49,6 +50,18 @@ import os
 from pathlib import Path
 from wairu.cli.main import main
 from wairu.sessions.coding_receipts import CodingReceipts
+if os.environ.get('WAIRU_MANAGED_LEGACY_CATALOG'):
+    from dataclasses import replace
+    from wairu.plugins.builtin.managed_jobs import ManagedJobsPlugin, PRE_WORKSPACE_START_DESCRIPTION
+    original_tools = ManagedJobsPlugin.get_tools
+    def legacy_catalog(self):
+        return [
+            replace(tool, description=PRE_WORKSPACE_START_DESCRIPTION,
+                    parameters={k: v for k, v in tool.parameters.items() if k != 'git_ref'})
+            if tool.name == 'start_managed_job' else tool
+            for tool in original_tools(self) if tool.name != 'read_managed_source'
+        ]
+    ManagedJobsPlugin.get_tools = legacy_catalog
 original = CodingReceipts.add_call
 async def cut(self, kind, step, wire_id, **body):
     if wire_id == 'docker-open' and kind == os.environ['WAIRU_MANAGED_NATIVE_CUT']:
@@ -62,6 +75,20 @@ async def cut(self, kind, step, wire_id, **body):
 CodingReceipts.add_call = cut
 main()
 """
+
+
+def _git_fixture(workspace, content, *, initialize=False):
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(workspace), *args], env=repository_environment(), timeout=10)
+
+    if initialize:
+        git("init", "-q")
+        (workspace / ".gitattributes").write_text("committed.txt export-ignore\n")
+    (workspace / "committed.txt").write_bytes(content)
+    git("add", "--", "committed.txt", ".gitattributes")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "Snapshot")
+    return git("rev-parse", "HEAD").decode("ascii").strip()
+
 
 def test_managed_cli_adopts_reads_and_cancels_in_original_docker_target(tmp_path):
     pytest.importorskip("docker")
@@ -134,6 +161,18 @@ def test_managed_cli_adopts_reads_and_cancels_in_original_docker_target(tmp_path
         cli("start", "deadline", "--timeout", "1", "--", "python3", "-c", launch)
         admitted.append("deadline")
         assert cli("wait", "deadline")["state"] == "timed_out"
+
+        payload = b"\xff\0committed"
+        revision = _git_fixture(workspace, payload, initialize=True)
+        page = cli("source", "HEAD", "committed.txt", "--base64")
+        assert page["revision"] == revision and base64.b64decode(page["base64"]) == payload
+        (workspace / "committed.txt").write_bytes(b"dirty")
+        started = cli("start", "staged", "--git-ref", revision, "--", "python3", "-c",
+                      "import os; os.write(1, open('committed.txt','rb').read())")
+        admitted.append("staged")
+        assert started["source"]["revision"] == revision
+        assert cli("wait", "staged")["returncode"] == 0
+        assert base64.b64decode(cli("read", "staged", "--base64")["base64"]) == payload
     finally:
         for key in admitted:
             if cli("show", key)["state"] == "running":
@@ -145,8 +184,8 @@ def test_managed_cli_adopts_reads_and_cancels_in_original_docker_target(tmp_path
 
 
 @pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
-@pytest.mark.parametrize("cut", ["effect.started", "tool.result"])
-async def test_native_docker_approval_recovery_and_control(plan_host, cut):
+@pytest.mark.parametrize(("cut", "snapshot"), [("effect.started", False), ("tool.result", False), ("tool.result", True)])
+async def test_native_docker_approval_recovery_and_control(plan_host, cut, snapshot):
     pytest.importorskip("docker")
     workspace, _, model, transport, command, env = plan_host
     config = Path(command[-1])
@@ -156,15 +195,17 @@ async def test_native_docker_approval_recovery_and_control(plan_host, cut):
         f"image={json.dumps(IMAGE)}\nworkspace_root=\"/tmp\"\n"
     ))
     argv = ["python3", "-c", "import os,time; print(os.getcwd(),flush=True); time.sleep(90)"]
+    if snapshot:
+        revision = await asyncio.to_thread(_git_fixture, workspace, b"approved\n", initialize=True)
+        await asyncio.to_thread((workspace / "committed.txt").write_bytes, b"dirty\n")
+        argv = ["python3", "-c", "import pathlib,time; print(pathlib.Path('committed.txt').read_text().strip(),"
+               "flush=True); time.sleep(90)"]
     returned = []
 
     def answer(body):
         messages = body["messages"]
         if transport.TITLE in json.dumps(messages) and not body.get("tools"):
             return "Managed Docker fixture"
-        names = {tool["function"]["name"] for tool in body["tools"]}
-        assert {"start_managed_job", "read_managed_job", "stop_managed_job", "wait_managed_job"} <= names
-
         def result(wire):
             if exchange := transport.native_feedback(messages, wire):
                 assert len(exchange) == 2
@@ -174,15 +215,24 @@ async def test_native_docker_approval_recovery_and_control(plan_host, cut):
         if settled := result("docker-wait"):
             assert settled["state"] == "cancelled"
             return "The managed job was cancelled."
+        names = {tool["function"]["name"] for tool in body["tools"]}
+        assert {"start_managed_job", "read_managed_job", "stop_managed_job", "wait_managed_job"} <= names
+        assert ("read_managed_source" in names) is snapshot
         if not (job := result("docker-open")):
-            return "docker-open", "start_managed_job", {"argv": argv, "timeout_seconds": 90}
+            arguments = {"argv": argv, "timeout_seconds": 90}
+            if snapshot:
+                if not (source := result("docker-source")):
+                    return "docker-source", "read_managed_source", {"git_ref": "HEAD", "path": "committed.txt"}
+                assert source["revision"] == revision and source["text"] == "approved\n"
+                arguments["git_ref"] = "HEAD"
+            return "docker-open", "start_managed_job", arguments
         identity = {field: job[field] for field in ("operation_key", "generation")}
         returned[:] = [job]
         if stopped := result("docker-stop"):
             assert stopped["cancellation"] == "accepted"
             return "docker-wait", "wait_managed_job", {**identity, "wait_seconds": 5}
         if output := result("docker-read"):
-            assert output["text"] == "/tmp\n"
+            assert output["text"] == ("approved\n" if snapshot else "/tmp\n")
             return "docker-stop", "stop_managed_job", identity
         return "docker-read", "read_managed_job", identity
 
@@ -191,7 +241,8 @@ async def test_native_docker_approval_recovery_and_control(plan_host, cut):
     path = workspace / "native-docker-cut"
     async with acp.spawn_agent_process(
         owner, sys.executable, "-c", _NATIVE_CUT, *command[1:], "acp", cwd=workspace,
-        env={**env, "WAIRU_MANAGED_NATIVE_CUT": cut}, use_unstable_protocol=True,
+        env={**env, "WAIRU_MANAGED_NATIVE_CUT": cut, **({} if snapshot else {"WAIRU_MANAGED_LEGACY_CATALOG": "1"})},
+        use_unstable_protocol=True,
     ) as (connection, process):
         session = await _new(connection, workspace)
         prompt = asyncio.create_task(_prompt(connection, session, "Run an isolated Docker job."))
@@ -206,7 +257,10 @@ async def test_native_docker_approval_recovery_and_control(plan_host, cut):
     [review] = owner.permissions
     view = json.loads(review.content[0].content.text)
     assert review.title == "start_managed_job" and view["argv"] == argv
-    assert view["target"]["image_id"].startswith("sha256:") and view["target"]["workspace_root"] == "/tmp"
+    assert view["target"]["image_id"].startswith("sha256:")
+    assert view["target"]["workspace_root"] == ("/llmcore-workspace" if snapshot else "/tmp")
+    if snapshot:
+        assert view["source"]["revision"] == revision and view["source"]["file_count"] == 2
     key = view["operation_key"]
     scope = ManagedJobScope({"image": IMAGE}, str(workspace), session)
     traces = workspace / "managed-traces"
@@ -216,6 +270,24 @@ async def test_native_docker_approval_recovery_and_control(plan_host, cut):
         async with scope.backend() as backend:
             before = await backend.lookup_operation(key)
         assert (before is not None) is (cut == "tool.result")
+        if snapshot:
+            updated = await asyncio.to_thread(_git_fixture, workspace, b"moved\n")
+            assert updated != revision and before.workspace.revision == revision
+            instructions = workspace / "WAIRU.md"
+            instructions.write_text("The project instructions changed since the launch review.\n")
+            changed = EditorClient(workspace)
+            try:
+                async with acp.spawn_agent_process(
+                    changed, *command, "acp", cwd=workspace, env=env, use_unstable_protocol=True,
+                ) as (connection, _):
+                    await _initialize(connection)
+                    await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+                    current_requests = len(model.requests)
+                    await _prompt(connection, session, "resume")
+                    assert len(model.requests) == current_requests and not changed.permissions
+                    assert "contract_changed" in _messages(changed, "agent_message_chunk")
+            finally:
+                instructions.unlink()
         async with acp.spawn_agent_process(
             editor, *command, "acp", "--trace-dir", str(traces), cwd=workspace, env=env, use_unstable_protocol=True,
         ) as (connection, _):
@@ -231,6 +303,8 @@ async def test_native_docker_approval_recovery_and_control(plan_host, cut):
         else:
             [job] = returned
             assert job["owner"] == session and job["generation"] == before.handle.generation
+            if snapshot:
+                assert job["source"] == view["source"]
             assert [permission.title for permission in editor.permissions] == ["stop_managed_job"]
             assert any(
                 (getattr(update, "field_meta", None) or {}).get("wairu.dev/managedJob", {}).get("operation_key") == key
@@ -276,6 +350,29 @@ async def test_reviewed_docker_job_cannot_launch_at_changed_image_root(tmp_path)
     finally:
         async with changed.backend() as backend:
             if job := await backend.lookup_operation("root-drift"):
+                await backend.wait_process(job.handle, 5)
+                await backend.remove_process(job.handle)
+
+
+async def test_reviewed_docker_source_rejects_moved_ref_before_launch(tmp_path):
+    pytest.importorskip("docker")
+    revision = await asyncio.to_thread(_git_fixture, tmp_path, b"original\n", initialize=True)
+    scope = ManagedJobScope({"image": IMAGE}, str(tmp_path), "session")
+    args = {"argv": ["python3", "-c", "raise SystemExit(7)"], "git_ref": "HEAD"}
+    review = await scope.prepare("ref-drift", args)
+    assert review["source"]["revision"] == revision
+    await asyncio.to_thread(_git_fixture, tmp_path, b"moved\n")
+    try:
+        with pytest.raises(ManagedJobError, match="changed since approval"):
+            await scope.launch("ref-drift", args, review)
+        restricted = ManagedJobScope({"image": IMAGE, "files_allowed_dirs": [str(tmp_path / "other")]}, str(tmp_path))
+        with pytest.raises(PermissionError, match="outside allowed directories"):
+            await restricted.prepare("restricted", args)
+        async with scope.backend() as backend:
+            assert await backend.lookup_operation("ref-drift") is None
+    finally:
+        async with scope.backend() as backend:
+            if job := await backend.lookup_operation("ref-drift"):
                 await backend.wait_process(job.handle, 5)
                 await backend.remove_process(job.handle)
 

@@ -360,6 +360,7 @@ def workspace_plugin_config(section: Any, *, managed_execution=None) -> dict[str
         config["jobs"]["blocked_commands"] = config["shell"]["blocked_commands"]
     if isinstance(managed_execution, dict) and managed_execution.get("enabled") is True:
         config["managed_jobs"] = dict(managed_execution)
+        config["managed_jobs"]["files_allowed_dirs"] = config.get("files", {}).get("allowed_dirs", ())
         if "blocked_commands" in config.get("shell", {}):
             config["managed_jobs"]["blocked_commands"] = config["shell"]["blocked_commands"]
     if config.get("jobs", {}).get("enabled") is True and config["jobs"].get("foreground") is True:

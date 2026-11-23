@@ -9,6 +9,13 @@ from typing import Literal
 
 from wairu.plugins.base import WairuPlugin, tool
 from wairu.sessions.managed_jobs import ManagedJobError, ManagedJobScope, find_managed_job
+from wairu.sessions.managed_source import read_source
+
+PRE_WORKSPACE_START_DESCRIPTION = (
+    "Start approved exact argv in the configured Docker image, with closed stdin and no host checkout. "
+    "cwd is relative to the image workspace. Returns an operation key and generation for read_managed_job and "
+    "wait_managed_job. Use in a recorded Lite turn."
+)
 
 
 class ManagedJobsPlugin(WairuPlugin):
@@ -28,15 +35,30 @@ class ManagedJobsPlugin(WairuPlugin):
         return super().get_tools() if self.scope else []
 
     @tool(
-        description="Start approved exact argv in the configured Docker image, with closed stdin and no host checkout. "
-        "cwd is relative to the image workspace. Returns an operation key and generation for read_managed_job and "
-        "wait_managed_job. Use in a recorded Lite turn.",
+        description="Start approved exact argv in the configured Docker image. Supply git_ref to stage the committed "
+        "workspace files. cwd is relative to the staged workspace or image root. Returns a managed operation key "
+        "and generation. Use in a recorded Lite turn.",
         requires_approval=True, risk_level="high", permissions=["exec"], execution_target="sandbox",
     )
     async def start_managed_job(
         self, argv: list[str], cwd: str = ".", timeout_seconds: int = 60, output_limit: int = 512 * 1024,
+        git_ref: str = "",
     ) -> dict:
         raise ManagedJobError("Start a managed job through an approved recorded Lite turn.")
+
+    @tool(
+        description="Read committed Git bytes that a managed Docker job can use. Pass the returned revision as "
+        "git_ref when starting the job to bind it to the same files. Use next_offset to page.",
+        idempotent=True, permissions=["read_fs"], execution_target="sandbox",
+    )
+    async def read_managed_source(
+        self, git_ref: str, path: str, offset: int = 0, limit: int = 4096,
+        encoding: Literal["text", "base64"] = "text",
+    ) -> dict:
+        return await read_source(
+            self.scope.workspace, git_ref, path, offset, min(limit, 8192), encoding,
+            allowed_dirs=self.scope.settings.get("files_allowed_dirs", ()),
+        )
 
     @tool(
         description="Read managed Docker stdout or stderr for an operation key and generation in this conversation. "

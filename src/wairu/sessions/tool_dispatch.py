@@ -98,6 +98,7 @@ from wairu.sessions.managed_jobs import (
     MANAGED_ADOPTED,
     MANAGED_JOB_READS,
     MANAGED_JOB_TOOLS,
+    MANAGED_SOURCE_READ,
     START_MANAGED_JOB,
     ManagedJobError,
     review_arguments,
@@ -512,6 +513,7 @@ def _legacy_search_names(tools) -> set[str]:
 
 
 def _historical_coding_catalogs(advertised, system_prompt, job_wait):
+    from wairu.plugins.builtin.managed_jobs import PRE_WORKSPACE_START_DESCRIPTION
     from wairu.plugins.registry import format_tool_for_prompt
 
     catalogs = [(advertised, system_prompt)]
@@ -529,6 +531,19 @@ def _historical_coding_catalogs(advertised, system_prompt, job_wait):
                 before, line, after = prompt.rpartition("\n" + format_tool_for_prompt(td))
                 if line:
                     prompt = before + after
+            catalogs.append((prior, prompt))
+            yield prior, prompt
+    for active, prompt in tuple(catalogs):
+        start = next((td for td in active if td.name == START_MANAGED_JOB and _native_managed_plugin(td)), None)
+        source = next((td for td in active if td.name == MANAGED_SOURCE_READ and _native_managed_plugin(td)), None)
+        if start is not None and source is not None and "git_ref" in start.parameters:
+            old = replace(start, description=PRE_WORKSPACE_START_DESCRIPTION, parameters={
+                name: schema for name, schema in start.parameters.items() if name != "git_ref"
+            })
+            prior = [old if td is start else td for td in active if td is not source]
+            prompt = prompt.replace("\n" + format_tool_for_prompt(source), "").replace(
+                format_tool_for_prompt(start), format_tool_for_prompt(old),
+            )
             catalogs.append((prior, prompt))
             yield prior, prompt
     for active, prompt in tuple(catalogs):
@@ -2185,6 +2200,13 @@ class ToolDispatcher:
                         if previous_patch is not None:
                             tool_entries = [(previous_patch if bound_patch(td) else td, source)
                                             for td, source in tool_entries]
+                        previous_managed = next((td for td in prior if td.name == START_MANAGED_JOB
+                                                 and _native_managed_plugin(td)), None)
+                        if previous_managed is not None:
+                            tool_entries = [
+                                (previous_managed if td.name == START_MANAGED_JOB and _native_managed_plugin(td)
+                                 else td, source) for td, source in tool_entries
+                            ]
                         break
                 else:
                     raise UnsettledTurn(
@@ -2879,6 +2901,11 @@ class ToolDispatcher:
 
     def supports_planning(self) -> bool:
         return self.coding_loop and self._retains_tool_requests() and self._supports_required_feedback()
+
+    def supports_managed_source(self) -> bool:
+        return self.coding_loop and any(
+            td.name == MANAGED_SOURCE_READ and _native_managed_plugin(td) for td in self._tools
+        )
 
     def supports_board_proposals(self) -> bool:
         return self.supports_planning() and not (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
@@ -3768,6 +3795,8 @@ class ToolDispatcher:
                 try:
                     if not tool_def.requires_approval:
                         raise ManagedJobError("Managed job launch requires the execution approval policy.")
+                    if "git_ref" in execution_arguments and "git_ref" not in tool_def.parameters:
+                        raise ManagedJobError("The admitted Docker tool does not have a staged source argument.")
                     managed_review = await managed_scope.prepare(operation, execution_arguments)
                 except (ValueError, OSError) as exc:
                     key = receipts.call_key(step, call["id"])

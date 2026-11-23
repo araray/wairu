@@ -108,17 +108,30 @@ def git_blob_blocks(cwd: Path, oid: str, size: int, *, stop: Event | None = None
         watcher.join()
 
 
-async def read_git_output(cwd: Path, *args: str, limit: int) -> bytes:
+async def _feed_git(process: asyncio.subprocess.Process, data: bytes) -> None:
+    assert process.stdin is not None
+    try:
+        process.stdin.write(data)
+        await process.stdin.drain()
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+    finally:
+        process.stdin.close()
+
+
+async def read_git_output(cwd: Path, *args: str, limit: int, input_bytes: bytes | None = None) -> bytes:
     """Read a complete bounded Git response from the selected repository."""
     try:
         process = await asyncio.create_subprocess_exec(
             "git", "--no-pager", "--no-replace-objects", "--literal-pathspecs", "-C", str(cwd), *args,
-            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            stdin=asyncio.subprocess.DEVNULL if input_bytes is None else asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
             env={**repository_environment(), "LC_ALL": "C", "GIT_ALLOW_PROTOCOL": ""},
         )
     except OSError as exc:
         raise ValueError("Git could not start in the selected workspace") from exc
     assert process.stdout is not None
+    feed = asyncio.create_task(_feed_git(process, input_bytes)) if input_bytes is not None else None
     try:
         async with asyncio.timeout(30):
             try:
@@ -136,4 +149,7 @@ async def read_git_output(cwd: Path, *args: str, limit: int) -> bytes:
                 process.kill()
             except ProcessLookupError:
                 pass
+        if feed is not None:
+            feed.cancel()
+            await asyncio.gather(feed, return_exceptions=True)
         await process.communicate()

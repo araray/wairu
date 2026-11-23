@@ -278,6 +278,7 @@ class REPLSession:
         self._project_context_block: str = ""
         self._last_memory_recall: dict | None = None
         self._recorded_project_context: str = ""
+        self._recorded_project_instructions: str = ""
         # F3: pre-image snapshot store backing /undo (set with the
         # dispatcher; None when tool calling is unavailable).
         self._undo_manager: Optional[Any] = None
@@ -810,10 +811,15 @@ class REPLSession:
         else:
             self._recorded_notice(message)
 
-    def _recorded_binding(self, policy: str | None = None) -> str:
+    def _recorded_binding(self, policy: str | None = None, *, managed_source: bool = False) -> str:
         project = ""
         if not self._scoped_recorded_instructions():
-            project = self._recorded_project_context if policy == RECORDED_PROJECT_BINDING else self._project_context_block
+            if managed_source:
+                project = self._recorded_project_instructions
+            elif policy == RECORDED_PROJECT_BINDING:
+                project = self._recorded_project_context
+            else:
+                project = self._project_context_block
         return contract_digest({
             "config": self._config,
             "project_context": project,
@@ -1010,6 +1016,8 @@ class REPLSession:
                 **budget_fields,
                 **({"swarm_scope": swarm_scope} if swarm_scope else {}),
                 **({"program_profile": program_profile} if program_profile else {}),
+                **({"managed_source_binding": self._recorded_binding(managed_source=True)}
+                   if not planning and self._tool_dispatcher.supports_managed_source() else {}),
                 **({"plan_policy": planning} if planning else {}),
                 **({"accepted_plan": accepted} if accepted else {}),
                 **({"task_policy": task_policy} if task_policy else {}),
@@ -1120,7 +1128,14 @@ class REPLSession:
         if dispatcher is None or dispatcher.session_id != opened["llmcore_session_id"]:
             raise UnsettledTurn("session_changed", "The admitted llmcore session is unavailable")
         if self._recorded_binding(opened.get("binding_policy")) != opened["binding"]:
-            raise UnsettledTurn("contract_changed", "Resume with the original configuration, route and persona")
+            # A reviewed Git snapshot travels with the job. Recent Git history
+            # is advisory once that immutable source has an explicit approval.
+            source_approved = any(
+                decision["approved"] is True and decision.get("managed_job", {}).get("source")
+                for decision in receipts.approvals.values()
+            )
+            if not source_approved or opened.get("managed_source_binding") != self._recorded_binding(managed_source=True):
+                raise UnsettledTurn("contract_changed", "Resume with the original configuration, route and persona")
         if instructions := opened.get("workspace_instructions"):
             from wairu.workspace_instructions import instruction_scope
 
@@ -2539,6 +2554,7 @@ class REPLSession:
                     section = wairu_section.get("project", {})
             snapshot = capture_project_context(config=section, include_context_file=not self._scoped_recorded_instructions())
             self._recorded_project_context = snapshot.binding
+            self._recorded_project_instructions = snapshot.instructions
             return snapshot.prompt
         except Exception as e:
             logger.debug(f"Project context skipped: {e}")

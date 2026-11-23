@@ -82,10 +82,11 @@ def _indexed_evidence() -> bool:
 def _managed_docker() -> bool:
     from docker import DockerClient
     from llmcore.agents.sandbox.managed_docker import DockerManagedExecution
+    from llmcore.agents.sandbox.managed_workspace import pack_workspace
 
     return (
         callable(DockerClient) and callable(DockerManagedExecution.start_process)
-        and callable(DockerManagedExecution.lookup_start)
+        and callable(DockerManagedExecution.lookup_start) and callable(pack_workspace)
     )
 
 

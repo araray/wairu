@@ -10,8 +10,11 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from wairu.sessions.managed_source import capture_source, valid_snapshot
+
 START_MANAGED_JOB = "start_managed_job"
-MANAGED_JOB_READS = frozenset({"read_managed_job", "wait_managed_job"})
+MANAGED_SOURCE_READ = "read_managed_source"
+MANAGED_JOB_READS = frozenset({"read_managed_job", "wait_managed_job", MANAGED_SOURCE_READ})
 MANAGED_JOB_TOOLS = MANAGED_JOB_READS | {START_MANAGED_JOB, "stop_managed_job"}
 MANAGED_ADOPTED = "managed_admission_reused"
 _HASH = re.compile(r"[a-f0-9]{64}")
@@ -52,9 +55,10 @@ class ManagedJobScope:
 
     async def prepare(self, operation_key, arguments):
         async with self.backend() as backend:
-            return self._prepare(backend, operation_key, arguments)[1]
+            _, review, _ = await self._prepare(backend, operation_key, arguments)
+            return review
 
-    def _prepare(self, backend, operation_key, arguments):
+    async def _prepare(self, backend, operation_key, arguments, *, saved_source=None):
         from llmcore.agents.sandbox.managed import ProcessRequest
 
         args = launch_arguments(arguments)
@@ -65,38 +69,83 @@ class ManagedJobScope:
         env = backend.describe_environment()
         if not getattr(env, "image_id", None) or not callable(getattr(backend, "lookup_start", None)):
             raise ManagedJobError("The llmcore Docker backend lacks verified managed admissions.")
-        request = ProcessRequest(operation_key=operation_key, environment_revision=env.revision, **args)
-        return request, {
+        fields = {k: v for k, v in args.items() if k != "git_ref"}
+        source = archive = None
+        root = env.workspace_root
+        if ref := args.get("git_ref"):
+            if not (root := getattr(env, "snapshot_root", None)):
+                raise ManagedJobError("The llmcore Docker backend lacks staged workspaces.")
+            from llmcore.agents.sandbox.managed import WorkspaceInput
+
+            if saved_source is None:
+                source, archive = await capture_source(
+                    self.workspace, ref, allowed_dirs=self.settings.get("files_allowed_dirs", ()),
+                )
+            else:
+                source = saved_source
+            fields["workspace"] = WorkspaceInput(**{k: v for k, v in source.items() if k != "file_count"})
+        request = ProcessRequest(operation_key=operation_key, environment_revision=env.revision, **fields)
+        review = {
             "target": {
                 "backend": env.backend, "environment_id": env.id, "environment_revision": env.revision,
-                "workspace_root": env.workspace_root, "image_id": env.image_id,
+                "workspace_root": root, "image_id": env.image_id,
             },
             "arguments": {"operation_key": operation_key, **args},
             "request_sha256": backend.request_fingerprint(request),
         }
+        if source is not None:
+            review["source"] = source
+        return request, review, archive
+
+    async def start(self, operation_key, arguments):
+        async with self.backend() as backend:
+            request, review, archive = await self._prepare(backend, operation_key, arguments)
+            handle = await _start(backend, request, archive)
+            return {"handle": asdict(handle), **({"source": review["source"]} if "source" in review else {})}
 
     async def launch(self, operation_key, arguments, review, *, recover=False):
         async with self.backend() as backend:
-            request, current = self._prepare(backend, operation_key, arguments)
+            request, current, archive = await self._prepare(
+                backend, operation_key, arguments, saved_source=review.get("source") if recover else None,
+            )
             if current != review:
                 raise ManagedJobError("The managed target or command changed since approval.")
-            handle = await (backend.lookup_start(request) if recover else backend.start_process(request))
+            handle = await (backend.lookup_start(request) if recover else _start(backend, request, archive))
             if handle is None:
                 raise ManagedJobError("No matching Docker admission was found.")
-            return {**asdict(handle), "owner": self.owner}
+            return {**asdict(handle), "owner": self.owner, **({"source": review["source"]} if "source" in review else {})}
+
+
+async def _start(backend, request, archive):
+    return await backend.start_process(request, archive=archive) if archive is not None else await backend.start_process(request)
 
 
 def launch_arguments(arguments):
-    if set(arguments) - ({"argv"} | _DEFAULTS.keys()):
-        raise ManagedJobError("The managed launch accepts argv, cwd, timeout_seconds and output_limit.")
+    if set(arguments) - ({"argv", "git_ref"} | _DEFAULTS.keys()):
+        raise ManagedJobError("The managed launch accepts argv, cwd, timeout_seconds, output_limit and git_ref.")
     argv = arguments.get("argv")
     if not isinstance(argv, list) or not argv or not all(isinstance(value, str) for value in argv):
         raise ManagedJobError("Supply a nonempty executable and argument array.")
-    return {"argv": argv, **{key: arguments.get(key, value) for key, value in _DEFAULTS.items()}}
+    ref = arguments.get("git_ref", "")
+    if not isinstance(ref, str) or (ref and (not ref.isprintable() or len(ref) > 128)):
+        raise ManagedJobError("Use a Git ref or commit of up to 128 characters.")
+    return {"argv": argv, **{key: arguments.get(key, value) for key, value in _DEFAULTS.items()},
+            **({"git_ref": ref} if ref else {})}
 
 
 def valid_review(review, key, arguments):
-    if not isinstance(review, dict) or set(review) != {"target", "arguments", "request_sha256"}:
+    if not isinstance(review, dict):
+        return False
+    try:
+        args = launch_arguments(arguments)
+    except ManagedJobError:
+        return False
+    fields = {"target", "arguments", "request_sha256"}
+    if "git_ref" in args:
+        fields.add("source")
+        if not valid_snapshot(review.get("source")):
+            return False
+    if set(review) != fields:
         return False
     target = review["target"]
     if (
@@ -110,17 +159,15 @@ def valid_review(review, key, arguments):
         ))
     ):
         return False
-    try:
-        return review["arguments"] == {"operation_key": key, **launch_arguments(arguments)}
-    except ManagedJobError:
-        return False
+    return review["arguments"] == {"operation_key": key, **args}
 
 
 def valid_admission(job, review, owner):
+    fields = {"operation_key", "environment_id", "environment_revision", "generation", "owner"}
+    if "source" in review:
+        fields.add("source")
     return (
-        isinstance(job, dict) and set(job) == {
-            "operation_key", "environment_id", "environment_revision", "generation", "owner",
-        }
+        isinstance(job, dict) and set(job) == fields and job.get("source") == review.get("source")
         and job["owner"] == owner
         and job["operation_key"] == review["arguments"]["operation_key"]
         and job["environment_id"] == review["target"]["environment_id"]
@@ -130,7 +177,8 @@ def valid_admission(job, review, owner):
 
 
 def review_arguments(review):
-    return {"target": review["target"], **review["arguments"]}
+    return {"target": review["target"], **review["arguments"],
+            **({"source": review["source"]} if "source" in review else {})}
 
 
 async def find_managed_job(backend, operation_key, generation=_UNBOUND_GENERATION):

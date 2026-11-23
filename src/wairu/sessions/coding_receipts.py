@@ -543,6 +543,10 @@ class CodingReceipts(JournalWriter):
                 version not in _INTERACTIVE_VERSIONS or body["binding_policy"] != RECORDED_PROJECT_BINDING
             ):
                 raise ValueError("Invalid recorded project binding policy")
+            if "managed_source_binding" in body and (
+                version not in _INTERACTIVE_VERSIONS or not _valid_digest(body["managed_source_binding"])
+            ):
+                raise ValueError("Invalid recorded managed source binding")
             if "submission_id" in body and (version not in _INTERACTIVE_VERSIONS or not _valid_identifier(body["submission_id"])):
                 raise ValueError("Invalid attached prompt ID")
             if "attached_steering" in body and (

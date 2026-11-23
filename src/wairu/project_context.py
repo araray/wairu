@@ -437,6 +437,7 @@ def write_wairu_md(root: Path, name: str = DEFAULT_CONTEXT_FILE) -> Optional[Pat
 class ProjectContextSnapshot:
     prompt: str = ""
     binding: str = ""
+    instructions: str = ""
 
 
 def build_project_context_block(
@@ -490,6 +491,7 @@ def capture_project_context(
     except Exception as e:
         logger.debug("Project context file skipped: %s", e)
 
+    instructions = "\n\n".join(parts)
     binding = list(parts)
     if config.git:
         try:
@@ -505,7 +507,7 @@ def capture_project_context(
         except Exception as e:
             logger.debug("Git context skipped: %s", e)
 
-    return ProjectContextSnapshot("\n\n".join(parts), "\n\n".join(binding))
+    return ProjectContextSnapshot("\n\n".join(parts), "\n\n".join(binding), instructions)
 
 
 __all__ = [

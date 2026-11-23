@@ -3,13 +3,14 @@
 import asyncio
 import base64
 import json
-import shlex
 from dataclasses import asdict
 from pathlib import Path
 
 import typer
 
-from wairu.sessions.managed_jobs import ManagedJobError, ManagedJobScope, find_managed_job
+from wairu.plugins.registry import workspace_plugin_config
+from wairu.sessions.managed_jobs import ManagedJobScope, find_managed_job
+from wairu.sessions.managed_source import read_source
 
 managed_jobs_app = typer.Typer(help="Run and inspect jobs in the configured managed Docker target.")
 
@@ -22,20 +23,24 @@ def managed_scope(
     ctx.obj = {**(ctx.obj or {}), "managed_owner": session}
 
 
-def _run(ctx, action, *arguments):
+def _run(ctx, action, *arguments, use_scope=False):
     config = (ctx.obj or {}).get("early_config", {}).get("wairu", {})
-    settings = config.get("managed_execution", {})
-    if not isinstance(settings, dict) or settings.get("enabled") is not True:
+    settings = workspace_plugin_config(
+        config.get("plugins"), managed_execution=config.get("managed_execution"),
+    ).get("managed_jobs")
+    if settings is None:
         typer.echo("Enable [wairu.managed_execution] to use managed jobs.", err=True)
         raise typer.Exit(1)
     try:
-        from llmcore.agents.sandbox.managed import ManagedExecutionError, ManagedStartUnknown
+        from llmcore.agents.sandbox.managed import ManagedStartUnknown
     except ImportError as exc:
         typer.echo("Use an llmcore build with managed Docker execution.", err=True)
         raise typer.Exit(1) from exc
 
     async def operation():
         scope = ManagedJobScope(settings, str(Path.cwd().resolve()), ctx.obj["managed_owner"])
+        if use_scope:
+            return await action(scope, *arguments)
         async with scope.backend() as backend:
             return await action(backend, *arguments)
 
@@ -44,7 +49,7 @@ def _run(ctx, action, *arguments):
     except ManagedStartUnknown as exc:
         typer.echo(json.dumps({"state": "unknown_start", "operation_key": arguments[0], "detail": str(exc)}))
         raise typer.Exit(1) from exc
-    except (ManagedExecutionError, ManagedJobError, OSError) as exc:
+    except (ValueError, OSError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
     typer.echo(json.dumps(result, ensure_ascii=False))
@@ -67,23 +72,31 @@ def start_job(
     cwd: str = typer.Option(".", "--cwd", help="Path relative to the configured container workspace root."),
     seconds: int = typer.Option(60, "--timeout", min=1, max=86400),
     output_limit: int = typer.Option(512 * 1024, "--output-limit", min=1, max=512 * 1024),
+    git_ref: str = typer.Option("", "--git-ref", help="Stage the committed workspace at this Git ref."),
 ):
     """Run exact argv in an isolated managed container."""
-    config = (ctx.obj or {}).get("early_config", {}).get("wairu", {})
-    blocked = config.get("plugins", {}).get("shell", {}).get("blocked_commands", ("rm -rf /", ":(){ :|:& };:"))
-    if any(rule in shlex.join(argv) for rule in blocked):
-        typer.echo("Command matches a blocked shell pattern.", err=True)
-        raise typer.Exit(1)
+    async def start(scope, operation_key):
+        return await scope.start(operation_key, {
+            "argv": argv, "cwd": cwd, "timeout_seconds": seconds, "output_limit": output_limit, "git_ref": git_ref,
+        })
 
-    async def start(backend, operation_key):
-        from llmcore.agents.sandbox.managed import ProcessRequest
+    _run(ctx, start, key, use_scope=True)
 
-        request = ProcessRequest(
-            operation_key, backend.describe_environment().revision, tuple(argv), cwd, seconds, output_limit,
+
+@managed_jobs_app.command("source")
+def source(
+    ctx: typer.Context, git_ref: str, path: str, offset: int = typer.Option(0, "--offset", min=0),
+    limit: int = typer.Option(4096, "--limit", min=1, max=32768),
+    raw: bool = typer.Option(False, "--base64"),
+):
+    """Read exact committed source before using it in a managed job."""
+    async def read(scope):
+        return await read_source(
+            scope.workspace, git_ref, path, offset, limit, "base64" if raw else "text",
+            allowed_dirs=scope.settings.get("files_allowed_dirs", ()),
         )
-        return {"handle": asdict(await backend.start_process(request))}
 
-    _run(ctx, start, key)
+    _run(ctx, read, use_scope=True)
 
 
 @managed_jobs_app.command("show")

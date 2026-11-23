@@ -1850,6 +1850,27 @@ On restart, Wairu checks the exact Docker admission before continuing the
 native tool exchange. An unconfirmed launch stays uncertain. Set
 `native = false` in the profile to keep just the operator commands.
 
+#### Run a Docker job against committed source
+
+Read the initial source by ref, then pass the returned commit as the job's
+`--git-ref`. Wairu stages the committed files under the current workspace
+in the container. Within the job, `--cwd` is relative to that staged root.
+
+```sh
+wairu jobs managed source HEAD src/example.py
+wairu jobs managed start source-check --git-ref COMMIT -- python3 src/example.py
+```
+
+In recorded Lite, use `read_managed_source` to get the commit and pass it as
+`git_ref` to `start_managed_job`. Approval shows the resolved commit and
+archive digest. If a ref moves before launch validation, review the new
+commit. Recovery checks the originally admitted archive. It can recover a
+running job after the branch moves.
+
+The snapshot accepts regular committed files, preserves executable bits,
+and is limited to 4096 files and a 32 MiB archive. Edits within the job stay
+in its private container. The source reader pages the committed bytes.
+
 #### Reconnect to an interactive job
 
 Use `--pty` to run an interactive command on a POSIX terminal owned by the

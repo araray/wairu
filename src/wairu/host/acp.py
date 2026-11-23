@@ -261,7 +261,11 @@ class EditorTurn:
                     admission = result["result"]["result"]
                     fields = ("operation_key", "generation", "owner")
                     if isinstance(admission, dict) and all(isinstance(admission.get(field), str) for field in fields):
-                        meta = {"wairu.dev/managedJob": {field: admission[field] for field in fields}}
+                        job = {field: admission[field] for field in fields}
+                        source = admission.get("source")
+                        if isinstance(source, dict) and isinstance(source.get("revision"), str):
+                            job["source_revision"] = source["revision"]
+                        meta = {"wairu.dev/managedJob": job}
                 await self._publish_tool(identifier, name, status, detail, meta=meta)
                 if (proof := (receipts.effects.get(key, {}).get("proof") or {}).get("program")) and (
                     prior != status or status == "in_progress"
