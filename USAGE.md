@@ -1848,7 +1848,7 @@ wairu jobs managed --session CONVERSATION_ID read OPERATION_KEY
 
 On restart, Wairu checks the exact Docker admission before continuing the
 native tool exchange. An unconfirmed launch stays uncertain. Set
-`native = false` in the profile to keep just the operator commands.
+`native = false` in the profile to disable model-controlled managed jobs.
 
 #### Run a Docker job against committed source
 
@@ -1892,6 +1892,12 @@ from a prior listing. For a native job add `--session CONVERSATION_ID`
 before `artifacts` or `export`. Recorded Lite can declare `artifacts` in
 `start_managed_job`, list them with `list_managed_artifacts`, and read byte
 pages with `read_managed_artifact`.
+
+In AVUI, run `/jobs managed` from the conversation that owns the job.
+Select a job to inspect its generation, image, source commit, and artifacts.
+Open stdout or stderr to follow output, or select a ready artifact and
+enter the local destination. Esc returns to the previous view. The same
+inventory is available from `wairu jobs managed --session ID list`.
 
 #### Reconnect to an interactive job
 

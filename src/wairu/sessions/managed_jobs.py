@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from wairu.plugins.workspace import write_new_private_file
 from wairu.sessions.managed_source import capture_source, valid_snapshot
 
 START_MANAGED_JOB = "start_managed_job"
@@ -218,3 +219,9 @@ async def read_managed_artifact(backend, operation_key, generation, path):
         raise ManagedJobError("The llmcore Docker backend lacks retained job artifacts.")
     status = await find_managed_job(backend, operation_key, generation)
     return status.handle, await read_artifact(status.handle, path)
+
+
+async def publish_managed_artifact(content, destination, expected_sha256=None):
+    if expected_sha256 is not None and expected_sha256 != content.receipt.sha256:
+        raise ManagedJobError("The artifact SHA-256 differs from the expected digest.")
+    await asyncio.to_thread(write_new_private_file, destination, content.data)

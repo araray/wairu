@@ -278,6 +278,137 @@ raise SystemExit(7)
         cli("remove", "artifact")
 
 
+async def test_managed_inventory_pages_by_generation_and_filters_owner_and_profile(tmp_path):
+    pytest.importorskip("docker")
+    from llmcore.agents.sandbox.managed import ProcessHandle
+
+    profile = tmp_path / "wairu.toml"
+    profile.write_text("[wairu.managed_execution]\nenabled=true\n" + f"image={json.dumps(IMAGE)}\n")
+    configured = {"image": IMAGE}
+    own = ManagedJobScope(configured, str(tmp_path), "owner")
+    foreign = ManagedJobScope(configured, str(tmp_path), "foreign")
+    old_profile = ManagedJobScope({**configured, "workspace_root": "/"}, str(tmp_path), "owner")
+    admitted = []
+    arguments = {"argv": ["python3", "-c", "pass"]}
+
+    async def list_jobs(*args, owner="owner", fail=False):
+        child = await asyncio.create_subprocess_exec(
+            str(Path(sys.executable).with_name("wairu")), "--config", str(profile),
+            "jobs", "managed", "--session", owner, "list", *args, cwd=tmp_path,
+            env={**os.environ, "HOME": str(tmp_path)}, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        out, err = await asyncio.wait_for(child.communicate(), 20)
+        assert child.returncode == (1 if fail else 0), err.decode()
+        return err.decode() if fail else json.loads(out)
+
+    try:
+        for scope, key in ((own, "older"), (foreign, "another-owner"), (old_profile, "another-profile"), (own, "newer")):
+            admitted.append((scope, key, (await scope.start(key, arguments))["handle"]))
+        page = await list_jobs("--limit", "1")
+        assert [row["handle"]["operation_key"] for row in page["operations"]] == ["newer"]
+        assert page["next_before"] == admitted[-1][2]
+        after = await list_jobs("--limit", "1", "--before", "newer", page["next_before"]["generation"])
+        assert [row["handle"]["operation_key"] for row in after["operations"]] == ["older"]
+        assert after["next_before"] is None
+        assert "No managed job" in await list_jobs("--before", "newer", page["next_before"]["generation"], owner="foreign", fail=True)
+        async with own.backend() as backend:
+            with pytest.raises(ValueError, match="different execution target"):
+                await backend.list_operations(1, before=ProcessHandle(**admitted[1][2]))
+            status = await backend.lookup_operation("newer")
+            await backend.wait_process(status.handle, 5)
+            await backend.remove_process(status.handle)
+            with pytest.raises(ValueError, match="was removed"):
+                await backend.list_operations(1, before=status.handle)
+    finally:
+        for scope, key, _ in admitted:
+            async with scope.backend() as backend:
+                if status := await backend.lookup_operation(key):
+                    await backend.wait_process(status.handle, 5)
+                    await backend.remove_process(status.handle)
+
+
+@pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
+def test_avui_follows_and_exports_the_original_managed_docker_job(plan_host):
+    pytest.importorskip("docker")
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    workspace, _, model, transport, command, env = plan_host
+    profile = Path(command[-1])
+    profile.write_text(profile.read_text() + "\n[wairu.managed_execution]\nenabled=true\n" + f"image={json.dumps(IMAGE)}\n")
+    payload = b"\xff\x00archived\n"
+    revision = _git_fixture(workspace, payload, initialize=True)
+    output_path = workspace / "saved artifact.bin"
+    output_path.write_bytes(b"existing destination")
+    saved = workspace / "other artifact.bin"
+    started = []
+    code = (
+        "import os,pathlib; "
+        "(pathlib.Path(os.environ['LLMCORE_ARTIFACT_DIR'])/'bundle.bin').write_bytes("
+        "pathlib.Path('committed.txt').read_bytes()); print('Docker build diagnostic'); raise SystemExit(7)"
+    )
+
+    def answer(body):
+        messages = body["messages"]
+        if transport.TITLE in json.dumps(messages) and not body.get("tools"):
+            return "AVUI Docker fixture"
+        if any(row["role"] == "user" and row["content"] == "Back to chat." for row in messages):
+            return "Chat continues after Docker inspection."
+        if settled := transport.native_feedback(messages, "docker-exit"):
+            assert json.loads(settled[1][1])["returncode"] == 7
+            return "The Docker job is settled."
+        if result := transport.native_feedback(messages, "docker-avui"):
+            job = json.loads(result[1][1])
+            started.append(job)
+            return "docker-exit", "wait_managed_job", {field: job[field] for field in ("operation_key", "generation")}
+        return "docker-avui", "start_managed_job", {
+            "argv": ["python3", "-c", code], "git_ref": revision, "artifacts": ["bundle.bin"],
+        }
+
+    model.answer = answer
+    try:
+        app = [*command, "run", "--engine", "lite", "--tui-backend", "avui", "--record-turns", "--session", "docker-dashboard"]
+        terminal = {**env, "TERM": "xterm-256color", "LC_ALL": "C"}
+        run_terminal_case(
+            app, terminal,
+            [
+                (b"Enter sends", b"Run the Docker fixture.\r"),
+                (b"/allow 1", b"/allow 1\r"),
+                (b"The Docker job is settled.", b"/quit\r"),
+            ], cwd=workspace, dimensions=(29, 115), line_input=False,
+        )
+        run_terminal_case(
+            app, terminal,
+            [
+                (b"The Docker job is settled.", b"/jobs managed\r"),
+                (b"Docker jobs", b"\r"),
+                (b"Follow stdout", b"\r"),
+                (b"Docker build diagnostic", b"\x1b"),
+                (b"bundle.bin", b"\x1b[B\x1b[B\r"),
+                (b"Enter saves", b"saved artifact.bin\r"),
+                (b"File exists", b"\x01other artifact.bin\r"),
+                (b"Saved", b"\x1b"),
+                (b"Esc returns to chat", b"\x1b"),
+                (b"The Docker job is settled.", b"Back to chat.\r"),
+                (b"Chat continues after Docker inspection.", b"/quit\r"),
+            ], cwd=workspace, dimensions=(29, 115), line_input=False,
+        )
+        assert saved.read_bytes() == payload and saved.stat().st_mode & 0o777 == 0o600
+        assert output_path.read_bytes() == b"existing destination"
+    finally:
+        async def remove(job):
+            scope = ManagedJobScope({"image": IMAGE}, str(workspace), job["owner"])
+            async with scope.backend() as backend:
+                if status := await backend.lookup_operation(job["operation_key"]):
+                    if status.state == "running":
+                        await backend.cancel_process(status.handle)
+                        await backend.wait_process(status.handle, 5)
+                    await backend.remove_process(status.handle)
+
+        for job in started:
+            asyncio.run(remove(job))
+
+
 @pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
 @pytest.mark.parametrize(("cut", "snapshot", "artifact"), [
     ("effect.started", False, False), ("tool.result", False, False), ("tool.result", True, False),

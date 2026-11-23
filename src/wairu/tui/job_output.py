@@ -81,10 +81,11 @@ class JobOutputView(Stack):
                 decoder.reset()
             offset = page["next_offset"]
             row = page["job"]
-            final = offset == page["total_bytes"] and row["state"] not in ACTIVE_JOB_STATES
+            final = page.get("eof", offset == page["total_bytes"] and row["state"] not in ACTIVE_JOB_STATES)
             if text := plain_output(decoder.decode(data, final=final)):
                 self.body.append_bytes(text)
-            self.status.set_text(f"{job_state(row)} · byte {offset} of {page['total_bytes']}")
+            dropped = f" · {page['dropped_bytes']} bytes omitted" if page.get("dropped_bytes") else ""
+            self.status.set_text(f"{job_state(row)} · byte {offset} of {page['total_bytes']}{dropped}")
             if final:
                 self.body.finish_stream()
                 return

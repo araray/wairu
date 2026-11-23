@@ -92,6 +92,7 @@ class WairuAvui:
         self.question_inbox = None
         self.swarm_board = None
         self.job_output = None
+        self.managed_jobs = None
         self.session_browser = None
         self.session_selection = None
         self.foreground_job_id = None
@@ -437,7 +438,7 @@ class WairuAvui:
 
     def _inspection_open(self):
         return any(view is not None for view in (self.picker, self.evidence, self.trace_browser, self.question_inbox,
-                                                self.swarm_board, self.job_output, self.session_browser))
+                                                self.swarm_board, self.job_output, self.managed_jobs, self.session_browser))
 
     async def _open_session_browser(self, query):
         from wairu.sessions.session_history import browse_sessions
@@ -476,6 +477,9 @@ class WairuAvui:
         from wairu.tui.job_output import open_job_output
 
         try:
+            if args == ["managed"]:
+                await self._open_managed_jobs()
+                return
             access = self._job_access()
             if args[:1] == ["follow"]:
                 view = await open_job_output(access, args[1:], self._close_job_output)
@@ -487,6 +491,20 @@ class WairuAvui:
                 self._append(TranscriptRole.SYSTEM, await run_job_command(access, args))
         except (LifecycleError, OSError, ValueError, sqlite3.Error) as exc:
             self._append(TranscriptRole.SYSTEM, str(exc), TranscriptStatus.FAILED)
+
+    async def _open_managed_jobs(self):
+        from wairu.host.managed_job_access import ManagedJobAccess
+        from wairu.tui.managed_jobs_view import ManagedJobsView
+
+        access = ManagedJobAccess.for_session(self.session)
+        view = ManagedJobsView(access, await access.list(), self._close_managed_jobs)
+        self._mount_view(view, view.list)
+        self.managed_jobs = view
+
+    def _close_managed_jobs(self):
+        if self.managed_jobs is not None and self.surface.tree is not None:
+            view, self.managed_jobs = self.managed_jobs, None
+            self._unmount_view(view)
 
     async def _attach_job(self, jobs, args):
         if len(args) not in (1, 2):
@@ -1030,6 +1048,8 @@ class WairuAvui:
                 await self.swarm_board.shutdown()
             if self.job_output is not None:
                 await self.job_output.shutdown()
+            if self.managed_jobs is not None:
+                await self.managed_jobs.shutdown()
             if self.member_actions:
                 await asyncio.gather(*self.member_actions, return_exceptions=True)
             self.session.attach_ui(None)

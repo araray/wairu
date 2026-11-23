@@ -88,6 +88,7 @@ def _managed_docker() -> bool:
         callable(DockerClient) and callable(DockerManagedExecution.start_process)
         and callable(DockerManagedExecution.lookup_start) and callable(pack_workspace)
         and callable(DockerManagedExecution.list_artifacts) and callable(DockerManagedExecution.read_artifact)
+        and callable(DockerManagedExecution.list_operations)
     )
 
 

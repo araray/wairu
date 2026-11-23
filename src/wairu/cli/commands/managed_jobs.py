@@ -9,12 +9,12 @@ from pathlib import Path
 import typer
 
 from wairu.plugins.registry import workspace_plugin_config
-from wairu.plugins.workspace import write_new_private_file
 from wairu.sessions.managed_jobs import (
     ManagedJobError,
     ManagedJobScope,
     find_managed_job,
     list_managed_artifacts,
+    publish_managed_artifact,
     read_managed_artifact,
 )
 from wairu.sessions.managed_source import read_source
@@ -69,6 +69,21 @@ def environment(ctx: typer.Context):
         return asdict(backend.describe_environment())
 
     _run(ctx, describe)
+
+
+@managed_jobs_app.command("list")
+def list_jobs(
+    ctx: typer.Context, limit: int = typer.Option(16, "--limit", min=1, max=32),
+    before: tuple[str, str] | None = typer.Option(None, "--before", help="Operation key and generation from next_before."),
+):
+    """Find the most recent jobs in the configured workspace and conversation."""
+    async def browse(backend):
+        if not callable(list_operations := getattr(backend, "list_operations", None)):
+            raise ManagedJobError("The llmcore Docker backend lacks managed job discovery.")
+        cursor = (await find_managed_job(backend, *before)).handle if before else None
+        return asdict(await list_operations(limit, before=cursor))
+
+    _run(ctx, browse)
 
 
 @managed_jobs_app.command("start")
@@ -152,9 +167,7 @@ def export_artifact(
     """Write one verified artifact to a new private local file."""
     async def export(backend, operation_key):
         handle, content = await read_managed_artifact(backend, operation_key, generation, path)
-        if sha256 is not None and sha256 != content.receipt.sha256:
-            raise ManagedJobError("The artifact SHA-256 differs from the expected digest.")
-        await asyncio.to_thread(write_new_private_file, destination, content.data)
+        await publish_managed_artifact(content, destination, sha256)
         return {"handle": asdict(handle), "artifact": asdict(content.receipt), "destination": str(destination)}
 
     _run(ctx, export, key)
