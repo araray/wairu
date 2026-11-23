@@ -1,0 +1,118 @@
+"""Exercise an atomic MCP profile reload in the real AVUI host."""
+
+import json
+import os
+import sys
+from pathlib import Path
+from threading import Lock
+
+import pytest
+
+
+def test_live_reload_keeps_old_tools_on_failure_and_revokes_the_old_grant(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    pytest.importorskip("openai")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    import wairu
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    server = Path(__file__).resolve().parents[1] / "fixtures" / "mcp_catalog_server.py"
+    old_calls = tmp_path / "old.jsonl"
+    new_calls = tmp_path / "new.jsonl"
+    remote = "demo__record_message"
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests = []
+            self.failures = []
+
+        def answer(self, message):
+            messages = message["messages"]
+            if fixture.TITLE in json.dumps(messages) and not message.get("tools"):
+                return "MCP reload fixture"
+            prompt = next(row["content"] for row in reversed(messages) if row["role"] == "user" and "Reload probe " in str(row["content"]))
+            label = prompt.split("Reload probe ", 1)[1].split(".", 1)[0]
+            names = {tool["function"]["name"] for tool in message.get("tools", [])}
+            if label == "retired":
+                assert remote not in names
+                return "The retired tool is absent."
+            call_id = f"reload-{label}"
+            reply = fixture.native_feedback(messages, call_id)
+            if reply:
+                assert json.loads(reply[-1][1]) == {"text": "Received record_message"}
+                return f"Probe {label} recorded."
+            assert remote in names
+            return call_id, remote, {"text": label}
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
+        profile = tmp_path / "wairu.toml"
+        base = profile.read_text()
+
+        def write_profile(calls, *, allow=False, bad_server=False, restart=False):
+            text = base.replace('tool_loop="coding"', 'tool_loop="legacy"') if restart else base
+            text += f'\n[wairu.mcp.servers.demo]\ncommand = {json.dumps(sys.executable)}\n'
+            text += f'args = {json.dumps([str(server), str(calls), "disconnect"])}\n'
+            if allow:
+                text += 'allow = ["record_message"]\n'
+            if bad_server:
+                text += '\n[wairu.mcp.servers.bad]\ncommand = "no-such-wairu-test-program"\n'
+            profile.write_text(text)
+
+        write_profile(old_calls, allow=True)
+        entry = Path(sys.executable).with_name("wairu")
+        launch = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--tui-backend", "avui",
+                  "--provider", "deepseek", "--model", fixture.MODEL, "--record-turns", "--session", "owner"]
+        with Peer(launch, env, workspace, 60, tmp_path / "terminal.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Reload probe first.\r")
+            peer.terminal(b"Probe first recorded.")
+            peer.terminal(b"turn 1")
+            old_pid = int(old_calls.with_suffix(".pid").read_text())
+
+            profile.write_text("[broken-profile\n")
+            peer.send(b"/config reload\r")
+            peer.terminal(b"Configuration reload rejected the cli layer")
+            write_profile(new_calls, bad_server=True)
+            peer.send(b"/config reload\r")
+            peer.terminal(b"MCP reload could not discover")
+            os.kill(old_pid, 0)
+            with pytest.raises(ProcessLookupError):
+                os.kill(int(new_calls.with_suffix(".pid").read_text()), 0)
+
+            write_profile(new_calls, restart=True)
+            peer.send(b"/config reload\r")
+            peer.terminal(b"Restart required for wairu.protocol.tool_loop")
+            peer.send(b"Reload probe retained.\r")
+            peer.terminal(b"Probe retained recorded.")
+            peer.terminal(b"turn 2")
+
+            write_profile(new_calls)
+            peer.send(b"/config reload\r")
+            peer.terminal(b"Reloaded MCP configuration")
+            with pytest.raises(ProcessLookupError):
+                os.kill(old_pid, 0)
+            peer.send(b"Reload probe changed.\r")
+            peer.terminal(b"/allow 1")
+            assert not new_calls.exists()
+            peer.send(b"/allow 1\r")
+            peer.terminal(b"Probe changed recorded.")
+            peer.terminal(b"turn 3")
+
+            profile.write_text(base)
+            peer.send(b"/config reload\r")
+            peer.terminal(b"0 enabled servers")
+            peer.send(b"Reload probe retired.\r")
+            peer.terminal(b"The retired tool is absent.")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
+        assert [json.loads(line)[1]["text"] for line in old_calls.read_text().splitlines()] == ["first", "retained"]
+        assert [json.loads(line)[1]["text"] for line in new_calls.read_text().splitlines()] == ["changed"]
+    assert not script.failures

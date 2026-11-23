@@ -67,6 +67,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable
+from urllib.parse import urlsplit
 
 from wairu.plugins.base import ToolDefinition
 from wairu.plugins.mcp_resources import (
@@ -282,7 +283,7 @@ class MCPServerConfig:
         )
 
 
-def load_mcp_server_configs(mcp_section: Any) -> list[MCPServerConfig]:
+def load_mcp_server_configs(mcp_section: Any, *, strict: bool = False) -> list[MCPServerConfig]:
     """Parse all server configs from a ``[wairu.mcp]`` section dict.
 
     Args:
@@ -299,10 +300,36 @@ def load_mcp_server_configs(mcp_section: Any) -> list[MCPServerConfig]:
         return []
     configs: list[MCPServerConfig] = []
     for name, section in servers.items():
+        if strict:
+            _validate_mcp_server_config(str(name), section)
         parsed = MCPServerConfig.from_config(str(name), section)
         if parsed is not None:
             configs.append(parsed)
     return configs
+
+
+def _validate_mcp_server_config(name: str, section: Any) -> None:
+    """Validate an entire reload candidate without logging submitted values."""
+    shapes = {
+        "command": str, "args": list, "env": dict, "enabled": bool, "allow": list,
+        "transport": str, "url": str, "headers": dict, "expose_resources": bool, "deferred": bool,
+    }
+    invalid = f"Invalid MCP server settings for {name!r}"
+    if not isinstance(section, dict) or any(type(section[key]) is not kind for key, kind in shapes.items() if key in section):
+        raise ValueError(invalid)
+    transport = section.get("transport", "").strip().lower() or "stdio"
+    if transport == "stdio":
+        if not section.get("command", "").strip():
+            raise ValueError(invalid)
+        return
+    if transport not in TRANSPORTS:
+        raise ValueError(invalid)
+    try:
+        endpoint = urlsplit(section.get("url", "").strip())
+        if endpoint.scheme not in ("http", "https") or not endpoint.hostname or endpoint.port == 0:
+            raise ValueError
+    except ValueError:
+        raise ValueError(invalid) from None
 
 
 def load_mcp_config(config_path: Path | None = None) -> dict[str, Any]:
@@ -597,6 +624,10 @@ class MCPToolSource:
             return "disconnected"
         return self._state
 
+    @property
+    def catalog_ready(self) -> bool:
+        return self.state == "connected" and self._listed_version == self._catalog_version
+
     def health(self) -> dict[str, Any]:
         state = self.state
         reason = "transport_lost" if state == "disconnected" else self._failure
@@ -606,7 +637,7 @@ class MCPToolSource:
         return {
             "server": self._server.name, "transport": self._server.transport, "state": state,
             "reason": reason, "retry_in_seconds": max(0.0, retry_at - time.monotonic()),
-            "tools": len(self._catalog) if state == "connected" and self._listed_version == self._catalog_version else 0,
+            "tools": len(self._catalog) if self.catalog_ready else 0,
         }
 
     # -- ToolSource protocol -------------------------------------------------

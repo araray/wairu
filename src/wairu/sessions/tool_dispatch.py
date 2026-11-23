@@ -1406,6 +1406,10 @@ class ToolDispatcher:
         """
         self._sources.append(source)
 
+    def replace_mcp_sources(self, sources: list[MCPToolSource]) -> None:
+        """Publish the MCP source list at the owning session's idle boundary."""
+        self._sources = [*sources, *(source for source in self._sources if not isinstance(source, MCPToolSource))]
+
     def _aggregate_tools(
         self, *, guarded_peers: bool = False, local_only: bool = False,
     ) -> list[tuple[Any, Optional["ToolSource"]]]:

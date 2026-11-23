@@ -44,6 +44,7 @@ class EffectiveConfig:
     layers: tuple[ConfigLayer, ...]
     provenance: ProvenanceStore | None = field(default=None, repr=False)
     workspace_rejections: tuple[RejectedPreference, ...] = field(default=(), repr=False)
+    mcp: dict[str, Any] | None = field(default=None, repr=False)
 
     def lookup(self, keys: tuple[str, ...]) -> tuple[bool, Any]:
         value: Any = self.values
@@ -105,7 +106,7 @@ def _record_layer(
 
 def resolve_config(
     path: Path | None = None, *, scope: ConfigScope = "cli", track_provenance: bool = False,
-    workspace: Path | None = None,
+    workspace: Path | None = None, include_mcp: bool = False,
 ) -> EffectiveConfig:
     """Read only the selected TOML files and report their accepted or skipped layers."""
     if scope not in CONFIG_SCOPES:
@@ -113,6 +114,7 @@ def resolve_config(
     values: dict[str, Any] = {}
     layers = []
     contributions = []
+    mcp: dict[str, Any] | None = {} if include_mcp else None
     for source, filename in _layers(path, scope):
         try:
             incoming = read_toml(filename)
@@ -120,6 +122,12 @@ def resolve_config(
                 incoming = _mcp_section(incoming)
                 values = _merge_mcp(values, incoming)
             else:
+                if mcp is not None:
+                    wairu = incoming.get("wairu", {})
+                    section = wairu.get("mcp", {}) if isinstance(wairu, dict) else {}
+                    if not isinstance(section, dict) or not isinstance(section.get("servers", {}), dict):
+                        raise ValueError("Invalid MCP settings table")
+                    mcp = _merge_mcp(mcp, section)
                 values = deep_merge(values, incoming)
         except FileNotFoundError:
             state = "missing"
@@ -152,7 +160,7 @@ def resolve_config(
             _record_layer(provenance, source, layer)
     if scope == "mcp":
         values = {"wairu": {"mcp": values}}
-    return EffectiveConfig(values, tuple(layers), provenance, workspace_rejections)
+    return EffectiveConfig(values, tuple(layers), provenance, workspace_rejections, mcp)
 
 
 def parse_key(key: str) -> tuple[str, ...]:

@@ -241,6 +241,7 @@ class REPLSession:
         self._swarm = None
         self._goal_driver = None
         self._processing_input = False
+        self._config_reload_lock = asyncio.Lock()
         # F1: MCP tool sources built from [wairu.mcp.servers.*]; connected
         # lazily on first dispatcher turn and closed in cleanup().
         self._mcp_sources: list[Any] = []
@@ -626,11 +627,11 @@ class REPLSession:
                     display_assistant_message(response)
                 self._record_turn("assistant", response)
 
-            # F12: dim per-turn usage footer + one-shot budget warnings.
-            self._show_usage_footer()
-
             # F2: compact plan panel when the todos plugin holds items.
             await self._maybe_show_todo_panel()
+
+            # Render the completed turn footer once asynchronous work has settled.
+            self._show_usage_footer()
 
         except UnsettledTurn as e:
             if renderer is not None:
@@ -1459,6 +1460,12 @@ class REPLSession:
             console.print(f"[dim]  ↳ subagent {child_index}:[/dim] {line}")
         except Exception as e:
             logger.debug(f"Child activity line skipped: {e}")
+
+    async def reload_configuration(self) -> str:
+        from wairu.repl.config_reload import reload_mcp_configuration
+
+        async with self._config_reload_lock:
+            return await reload_mcp_configuration(self)
 
     def _build_mcp_sources(self) -> list[Any]:
         """Construct MCP tool sources from ``[wairu.mcp.servers.*]`` (F1).

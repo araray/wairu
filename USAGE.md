@@ -4570,6 +4570,14 @@ delay. If a connection drops, a new turn can reconnect after the delay. A call
 that lost its reply reports an unknown outcome. The next connection accepts
 fresh calls and approvals.
 
+After editing MCP server settings, run `/config reload` between turns in
+a Lite session. Wairu opens the added or changed servers and checks their
+tool inventories before switching. If the profile is invalid or a new server
+cannot connect, the session keeps its current servers and approval rules.
+Removed servers disconnect after a successful reload. With Grimoire-backed
+tools, install Grimoire 0.4.1 or later. Other runtime settings take effect
+when you restart Wairu.
+
 ```bash
 wairu mcp list                                   # configured servers + status
 wairu mcp add semantiscan semantiscan-mcp --allow search    # stdio subprocess

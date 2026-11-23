@@ -1185,6 +1185,19 @@ class REPLCommandHandler:
             console.print(f"Local swarm {'on' if swarm.enabled else 'off'}.")
         return True
 
+    @command("config", help="Apply MCP profile edits with /config reload")
+    async def _cmd_config(self, args: str) -> bool:
+        from rich.text import Text
+
+        if args.strip() != "reload":
+            console.print("Usage: /config reload")
+            return True
+        try:
+            console.print(Text(await self.session.reload_configuration()))
+        except ValueError as exc:
+            console.print(Text(str(exc)))
+        return True
+
     @command("mcp", help="Show live MCP server status")
     async def _cmd_mcp(self, args: str) -> bool:
         from rich.markup import escape
