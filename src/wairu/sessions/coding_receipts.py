@@ -444,6 +444,10 @@ class CodingReceipts(JournalWriter):
                 or self.stream_category != "coding" or self.parent or body.get("parent_session")
             ):
                 raise ValueError("Invalid recorded headless MCP profile")
+            if "local_skills" in body and (
+                body["local_skills"] is not True or self.stream_category != "coding"
+            ):
+                raise ValueError("Invalid recorded local skill profile")
             worker_context = self.stream_category == "swarm-turn" and "compaction" in body
             if worker_context:
                 from wairu.sessions.swarm_compaction import validate_worker_compaction_policy

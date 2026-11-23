@@ -564,7 +564,7 @@ class REPLSession:
             display_error(f"Command error: {e}")
             logger.exception(f"Error handling command: {command}")
 
-    async def _chat(self, message: str, *, submission=None) -> None:
+    async def _chat(self, message: str, *, submission=None, selected_skill=None) -> None:
         """
         Send a message through the cognitive cycle.
 
@@ -623,6 +623,7 @@ class REPLSession:
                 # Run cognitive cycle iteration
                 response = await self._run_cognitive_cycle(
                     message, route=route, **({"submission": submission} if submission is not None else {}),
+                    **({"selected_skill": selected_skill} if selected_skill is not None else {}),
                 )
 
             if renderer is not None:
@@ -879,6 +880,7 @@ class REPLSession:
                 persona=self._active_persona.name if self._active_persona else None,
                 display_prompt=display_prompt, prompt=prompt, system_prompt=system_prompt,
                 options=options, binding_policy=RECORDED_PROJECT_BINDING,
+                local_skills=True,
                 binding=self._recorded_binding(RECORDED_PROJECT_BINDING),
                 archive_history_digest=history.pop("archive_digest"), history=history,
                 **({"attached_steering": True} if self.accepts_attached_prompts
@@ -1117,7 +1119,9 @@ class REPLSession:
         except ValueError as exc:
             self._recorded_notice(str(exc))
 
-    async def _run_cognitive_cycle(self, user_message: str, route: Optional[Any] = None, *, submission=None) -> str:
+    async def _run_cognitive_cycle(
+        self, user_message: str, route: Optional[Any] = None, *, submission=None, selected_skill=None,
+    ) -> str:
         """
         Run one iteration of the cognitive cycle.
 
@@ -1134,7 +1138,14 @@ class REPLSession:
         # ([wairu.darwin] repl_routing, default OFF).  ``None`` means
         # "handle normally" — gate off, turn not complex, or Darwin
         # unavailable/failed before producing an answer.
-        darwin_response = None if self._record_coding_turns else await self._maybe_run_darwin_turn(user_message)
+        task = user_message
+        if selected_skill is not None:
+            task += (
+                "\n\nExplicitly selected local skill. Apply its instructions under the task above "
+                "and the current tool and approval policy.\n"
+                + json.dumps(selected_skill, ensure_ascii=False)
+            )
+        darwin_response = None if self._record_coding_turns else await self._maybe_run_darwin_turn(task)
         if darwin_response is not None:
             return clean_assistant_text(darwin_response)
 
@@ -1157,11 +1168,11 @@ class REPLSession:
                 # second turn on the block must ride the user message to
                 # reach the model at all.
                 memory_block = await self._build_long_term_memory_block(user_message)
-                message = user_message
+                message = task
                 if memory_block and getattr(
                     self._tool_dispatcher, "system_message_sent", False
                 ):
-                    message = f"{memory_block}\n\n{user_message}"
+                    message = f"{memory_block}\n\n{message}"
                     memory_block = ""
                 # F7: deliver a freshly-applied persona overlay.  The system
                 # prompt only goes out on the first chat of a session (P5), so
@@ -1207,7 +1218,7 @@ class REPLSession:
         if self._llmcore is not None:
             try:
                 response = await self._llmcore.chat(
-                    message=user_message,
+                    message=task,
                     session_id=self.llmcore_session_id,
                     provider_name=route.provider if route is not None else self.provider,
                     model_name=route.model if route is not None else self.model,
@@ -1340,6 +1351,7 @@ class REPLSession:
                 # R-2: [wairu.protocol] tool_role guard ("auto" default).
                 tool_role=tool_role_mode_from_config(self._wairu_config_section("protocol")),
                 coding_loop=self._record_coding_turns or coding_loop_from_config(self._wairu_config_section("protocol")),
+                local_skills=True,
                 stream_tools=self._wairu_config_section("protocol").get("stream_tools") is True,
                 program_config=self._config if self._wairu_config_section("protocol").get("program_tools") is True else None,
                 # SF-1: [wairu.moderation] guard (None = disabled, the default).

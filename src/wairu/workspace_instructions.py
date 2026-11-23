@@ -46,7 +46,7 @@ def _directory_chain(root: Path, directory: Path) -> tuple[Path, ...]:
     return tuple(root.joinpath(*relative[:depth]) for depth in range(len(relative) + 1))
 
 
-def _capture(directory: Path, name: str, handle: int | None, limit: int) -> tuple[bytes | None, bool]:
+def read_regular_prefix(directory: Path, name: str, handle: int | None, limit: int) -> tuple[bytes | None, bool]:
     """Read only a regular file and return its exact UTF-8 prefix."""
     path = directory / name if handle is None else name
     try:
@@ -71,7 +71,8 @@ def _capture(directory: Path, name: str, handle: int | None, limit: int) -> tupl
     return prefix, truncated
 
 
-def _open_directories(root: Path, chain: tuple[Path, ...], stack: ExitStack) -> list[int | None]:
+def open_directory_chain(root: Path, chain: tuple[Path, ...], stack: ExitStack) -> list[int | None]:
+    """Keep the directory chain open without following symlinks where supported."""
     if not (os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")):
         return [None] * len(chain)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -99,7 +100,7 @@ def _snapshot(root: Path, directories: tuple[Path, ...], selected: Collection[Pa
     scanned = []
     with ExitStack() as handles:
         try:
-            directories_and_handles = list(zip(directories, _open_directories(root, directories, handles), strict=True))
+            directories_and_handles = list(zip(directories, open_directory_chain(root, directories, handles), strict=True))
         except OSError as exc:
             raise ValueError("Could not open the workspace instruction directory chain") from exc
         # Budget the most specific files first, then render their original precedence.
@@ -110,7 +111,7 @@ def _snapshot(root: Path, directories: tuple[Path, ...], selected: Collection[Pa
             for name in reversed(_NAMES):
                 path = (directory / name).relative_to(root).as_posix()
                 try:
-                    prefix, truncated = _capture(directory, name, handle, min(_FILE_BYTES, remaining))
+                    prefix, truncated = read_regular_prefix(directory, name, handle, min(_FILE_BYTES, remaining))
                 except (OSError, ValueError) as exc:
                     raise ValueError(f"Could not capture workspace instructions from {path}. {exc}") from exc
                 if prefix is None or (not truncated and not prefix.strip()):

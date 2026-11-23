@@ -57,6 +57,7 @@ if TYPE_CHECKING:
     from wairu.sessions.trace import TraceRecorder
     from wairu.sessions.undo import UndoManager
 
+from wairu.agent_skills import SKILL_TOOL, AgentSkills
 from wairu.plugins.line_reader import compact_line_page
 from wairu.plugins.mcp_bridge import MCPToolSource
 from wairu.sessions import correlation
@@ -1137,12 +1138,14 @@ class ToolDispatcher:
         member_route: MemberRoute | None = None,
         coding_pool: CodingPool | None = None,
         program_config: dict | None = None,
+        local_skills: bool = False,
     ) -> None:
         self._spend_guard = spend_guard
         self._request_schedule = request_schedule
         self._member_route = member_route
         self._coding_pool = coding_pool
         self._program_config = program_config
+        self._local_skills = local_skills
         self._observe_result_ids: tuple[str, ...] = ()
         self._observed_results: tuple = ()
         self.last_service: dict | None = None
@@ -1656,6 +1659,17 @@ class ToolDispatcher:
         if planning:
             tool_entries = [(td, source) for td, source in tool_entries if trusted_plan_read(td)]
             tool_entries.append((plan_tool, None))
+        skills = None
+        if (
+            self._local_skills and not planning and not worker_turn
+            and (receipts is None or receipts.opened.get("local_skills"))
+            and self._is_tool_allowed(SKILL_TOOL)
+            and not any(td.name == SKILL_TOOL for td, _ in tool_entries)
+        ):
+            catalog = await asyncio.to_thread(AgentSkills.discover, Path(receipts.workspace) if receipts else Path.cwd())
+            if catalog.visible(model=True):
+                skills = catalog
+                tool_entries.append((skills.definition(), None))
         if worker_turn and worker_turn.worker.task_board:
             names = {tool.name for tool in BOARD_TOOLS}
             if (any(td.name in names for td, _ in tool_entries)
@@ -1799,6 +1813,8 @@ class ToolDispatcher:
             }
             if deferred:
                 runtime["deferred_tools"] = {"version": 1, "names": sorted(deferred.definitions)}
+            if skills:
+                runtime["local_skills"] = {"version": 1, "entries": skills.contract()}
             if response_schema:
                 runtime["response_repair_request"] = response_repair_instruction
             legacy_digest = contract_digest(runtime)
@@ -3484,7 +3500,9 @@ class ToolDispatcher:
                 tool_source is None and type(handler_owner) is RecordedOutputReader
                 and handler_owner.turn is receipts and not has_tool_hooks
             )
-            pure_tool_search = tool_source is None and type(handler_owner) is DeferredTools and not has_tool_hooks
+            pure_catalog_read = (
+                tool_source is None and type(handler_owner) in (AgentSkills, DeferredTools) and not has_tool_hooks
+            )
             pure_worker_read = False
             if isinstance(receipts, RecordedWorkerTurn) and not receipts.worker.guarded and not has_tool_hooks:
                 from wairu.plugins.builtin.files import FilesPlugin
@@ -3511,7 +3529,7 @@ class ToolDispatcher:
             if receipts and tool_source is None and call["name"] == "run_command":
                 foreground = self._foreground_binding(tool_def, receipts, step, call)
             job_wait_until = (repeat_read or {}).get("job_wait_until")
-            if receipts and not (pure_output_read or pure_tool_search or pure_worker_read or planning_read or repeat_read):
+            if receipts and not (pure_output_read or pure_catalog_read or pure_worker_read or planning_read or repeat_read):
                 # A pre/post hook can have its own external effects. In that case
                 # file bytes alone cannot establish the outcome of the invocation.
                 proof = {"swarm": recorded_swarm} if recorded_swarm else None

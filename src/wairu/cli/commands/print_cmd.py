@@ -390,6 +390,7 @@ def print_command(
                             **({"response_schema": response_schema.record} if response_schema else {}),
                             **({"output_reader": OUTPUT_READER_VERSION} if CODING_RECEIPT_VERSION > 1 else {}),
                             **({"headless_mcp": True} if mcp_sources else {}),
+                            local_skills=True,
                             prompt=resolved_prompt,
                             attachments=attachments,
                             binding=binding,
@@ -573,6 +574,7 @@ async def _run_headless(
             model=model,
             tools=tools,
             sources=mcp_sources,
+            local_skills=True,
             approval_callback=approval_callback,
             # Single-turn mode: feed denials back so the model can still
             # produce a final answer within this turn (REPL semantics).

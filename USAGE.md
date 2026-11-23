@@ -3766,8 +3766,9 @@ Sub-forms:
 /memory recent            Show the most recent memories
 /memory forget <id>       Forget a memory by id
 
-/skills                   List available skills (runes) and recipes (rituals)
-/skills show <rune>       Show a skill's command contracts
+/skills                   List local skills, Grimoire runes, and recipes
+/skills show <name>       Show local skill instructions or a rune contract
+/skills use <name> <request>  Apply a local skill to this turn
 /skills run <ritual>      Run a recipe step-by-step, with confirmation
 ```
 
@@ -4474,7 +4475,20 @@ Apply with `--persona reviewer` (`run`/`fly`) or `/persona use reviewer` in the
 REPL. A `tool_allow` list is a real security boundary — non-allowed tools are
 hidden **and** blocked if called anyway.
 
-### Skills & recipes (F8, opt-in)
+### Local Agent Skills
+
+Put a `SKILL.md` with YAML `name` and `description` in each skill folder
+under the checkout's `.agents/skills/` or your `~/.agents/skills/`. Use
+`/skills` to list them and `/skills use review Review this change` to select
+one. Use `workspace/review` or `user/review` to choose between variants.
+
+Lite REPL and print also give the model a `skill` tool for search and
+selection. Search sends summaries. Selecting a skill sends its instructions
+and can read supporting text from its own folder. Use
+`disable-model-invocation: true` for manual-only skills or
+`user-invocable: false` to hide a model-only skill from the command.
+
+### Grimoire skills & recipes (F8, opt-in)
 
 With `[wairu.grimoire]` and `[wairu.grimoire.skills]` enabled and a Grimoire
 `repo_path`, wairu reads that repo's typed contracts: **runes** become read-only
