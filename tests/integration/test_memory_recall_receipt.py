@@ -1,7 +1,9 @@
 """Carry one real scoped memory lookup through an ACP turn and reopen its evidence."""
 
 import asyncio
+import importlib.util
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -67,6 +69,28 @@ async def test_recorded_acp_recall_reopens_after_forget_without_retrieval(plan_h
         assert observed["namespace"] == "review" and observed["strategy"].startswith("metastore")
         events = await store.get_events(event_type="memory_searched")
         assert len(events) == 1
+        if os.name == "posix" and importlib.util.find_spec("avui") is not None:
+            from replacement_interactive import Peer
+
+            terminal_command = [
+                *command, "run", "--engine", "lite", "--record-turns", "--session", "memory-terminal",
+                "--tui-backend", "avui", "--provider", "deepseek", "--model", transport.MODEL,
+            ]
+
+            def explain_in_avui():
+                with Peer(
+                    terminal_command, {**env, "TERM": "xterm-256color"}, workspace, 40,
+                    tmp_path / "memory-preview.log",
+                ) as terminal:
+                    terminal.terminal(b"Enter sends")
+                    terminal.send(b"/memory explain memory_item\r")
+                    terminal.terminal(b"Memory recall preview")
+                    terminal.terminal(b"Previewed")
+                    terminal.send(b"/quit\r")
+                    assert terminal.process.wait(timeout=12) == 0
+
+            await asyncio.to_thread(explain_in_avui)
+            assert await store.get_events(event_type="memory_searched") == events
         assert await memory.forget(saved["id"])
         assert await inspect() == observed
         assert await store.get_events(event_type="memory_searched") == events
