@@ -14,7 +14,10 @@ from wairu.sessions.managed_source import capture_source, valid_snapshot
 
 START_MANAGED_JOB = "start_managed_job"
 MANAGED_SOURCE_READ = "read_managed_source"
-MANAGED_JOB_READS = frozenset({"read_managed_job", "wait_managed_job", MANAGED_SOURCE_READ})
+MANAGED_ARTIFACT_LIST = "list_managed_artifacts"
+MANAGED_ARTIFACT_READ = "read_managed_artifact"
+MANAGED_ARTIFACT_TOOLS = frozenset({MANAGED_ARTIFACT_LIST, MANAGED_ARTIFACT_READ})
+MANAGED_JOB_READS = frozenset({"read_managed_job", "wait_managed_job", MANAGED_SOURCE_READ}) | MANAGED_ARTIFACT_TOOLS
 MANAGED_JOB_TOOLS = MANAGED_JOB_READS | {START_MANAGED_JOB, "stop_managed_job"}
 MANAGED_ADOPTED = "managed_admission_reused"
 _HASH = re.compile(r"[a-f0-9]{64}")
@@ -70,6 +73,8 @@ class ManagedJobScope:
         if not getattr(env, "image_id", None) or not callable(getattr(backend, "lookup_start", None)):
             raise ManagedJobError("The llmcore Docker backend lacks verified managed admissions.")
         fields = {k: v for k, v in args.items() if k != "git_ref"}
+        if fields.get("artifacts") and not getattr(env, "artifact_root", None):
+            raise ManagedJobError("The llmcore Docker backend lacks retained job artifacts.")
         source = archive = None
         root = env.workspace_root
         if ref := args.get("git_ref"):
@@ -93,6 +98,8 @@ class ManagedJobScope:
             "arguments": {"operation_key": operation_key, **args},
             "request_sha256": backend.request_fingerprint(request),
         }
+        if args.get("artifacts"):
+            review["target"]["artifact_root"] = env.artifact_root
         if source is not None:
             review["source"] = source
         return request, review, archive
@@ -121,16 +128,19 @@ async def _start(backend, request, archive):
 
 
 def launch_arguments(arguments):
-    if set(arguments) - ({"argv", "git_ref"} | _DEFAULTS.keys()):
-        raise ManagedJobError("The managed launch accepts argv, cwd, timeout_seconds, output_limit and git_ref.")
+    if set(arguments) - ({"argv", "git_ref", "artifacts"} | _DEFAULTS.keys()):
+        raise ManagedJobError("The managed launch accepts argv, cwd, timeout_seconds, output_limit, git_ref and artifacts.")
     argv = arguments.get("argv")
     if not isinstance(argv, list) or not argv or not all(isinstance(value, str) for value in argv):
         raise ManagedJobError("Supply a nonempty executable and argument array.")
     ref = arguments.get("git_ref", "")
     if not isinstance(ref, str) or (ref and (not ref.isprintable() or len(ref) > 128)):
         raise ManagedJobError("Use a Git ref or commit of up to 128 characters.")
+    artifacts = arguments.get("artifacts")
+    if artifacts is not None and (not isinstance(artifacts, list) or not all(isinstance(path, str) for path in artifacts)):
+        raise ManagedJobError("Declare artifact paths as an array of relative names.")
     return {"argv": argv, **{key: arguments.get(key, value) for key, value in _DEFAULTS.items()},
-            **({"git_ref": ref} if ref else {})}
+            **({"git_ref": ref} if ref else {}), **({"artifacts": artifacts} if artifacts else {})}
 
 
 def valid_review(review, key, arguments):
@@ -148,11 +158,17 @@ def valid_review(review, key, arguments):
     if set(review) != fields:
         return False
     target = review["target"]
+    target_fields = {"backend", "environment_id", "environment_revision", "workspace_root", "image_id"}
+    if args.get("artifacts"):
+        target_fields.add("artifact_root")
     if (
         not isinstance(target, dict)
-        or set(target) != {"backend", "environment_id", "environment_revision", "workspace_root", "image_id"}
+        or set(target) != target_fields
         or target["backend"] != "docker"
         or not isinstance(target["workspace_root"], str) or not target["workspace_root"].startswith("/")
+        or ("artifact_root" in target and (
+            not isinstance(target["artifact_root"], str) or not target["artifact_root"].startswith("/")
+        ))
         or not isinstance(target["image_id"], str) or not target["image_id"].startswith("sha256:")
         or not all(isinstance(value, str) and _HASH.fullmatch(value) for value in (
             target["environment_id"], target["environment_revision"], target["image_id"][7:], review["request_sha256"],
@@ -188,3 +204,17 @@ async def find_managed_job(backend, operation_key, generation=_UNBOUND_GENERATIO
     if generation is not _UNBOUND_GENERATION and status.handle.generation != generation:
         raise ManagedJobError("The managed job generation changed.")
     return status
+
+
+async def list_managed_artifacts(backend, operation_key, generation):
+    if not callable(list_artifacts := getattr(backend, "list_artifacts", None)):
+        raise ManagedJobError("The llmcore Docker backend lacks retained job artifacts.")
+    status = await find_managed_job(backend, operation_key, generation)
+    return {"handle": asdict(status.handle), "artifacts": [asdict(row) for row in await list_artifacts(status.handle)]}
+
+
+async def read_managed_artifact(backend, operation_key, generation, path):
+    if not callable(read_artifact := getattr(backend, "read_artifact", None)):
+        raise ManagedJobError("The llmcore Docker backend lacks retained job artifacts.")
+    status = await find_managed_job(backend, operation_key, generation)
+    return status.handle, await read_artifact(status.handle, path)

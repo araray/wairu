@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import subprocess
@@ -50,16 +51,24 @@ import os
 from pathlib import Path
 from wairu.cli.main import main
 from wairu.sessions.coding_receipts import CodingReceipts
-if os.environ.get('WAIRU_MANAGED_LEGACY_CATALOG'):
+if legacy := os.environ.get('WAIRU_MANAGED_LEGACY_CATALOG'):
     from dataclasses import replace
-    from wairu.plugins.builtin.managed_jobs import ManagedJobsPlugin, PRE_WORKSPACE_START_DESCRIPTION
+    from wairu.plugins.builtin.managed_jobs import (
+        ManagedJobsPlugin, PRE_ARTIFACT_START_DESCRIPTION, PRE_WORKSPACE_START_DESCRIPTION,
+    )
     original_tools = ManagedJobsPlugin.get_tools
+    excluded = {'read_managed_artifact', 'list_managed_artifacts'}
+    removed = {'artifacts'}
+    description = PRE_ARTIFACT_START_DESCRIPTION
+    if legacy == 'image':
+        excluded.add('read_managed_source')
+        removed.add('git_ref')
+        description = PRE_WORKSPACE_START_DESCRIPTION
     def legacy_catalog(self):
         return [
-            replace(tool, description=PRE_WORKSPACE_START_DESCRIPTION,
-                    parameters={k: v for k, v in tool.parameters.items() if k != 'git_ref'})
+            replace(tool, description=description, parameters={k: v for k, v in tool.parameters.items() if k not in removed})
             if tool.name == 'start_managed_job' else tool
-            for tool in original_tools(self) if tool.name != 'read_managed_source'
+            for tool in original_tools(self) if tool.name not in excluded
         ]
     ManagedJobsPlugin.get_tools = legacy_catalog
 original = CodingReceipts.add_call
@@ -183,9 +192,77 @@ def test_managed_cli_adopts_reads_and_cancels_in_original_docker_target(tmp_path
     assert cli("show", "probe", check=False).returncode == 1
 
 
+def test_managed_cli_exports_a_settled_generation_without_replacing_files(tmp_path):
+    pytest.importorskip("docker")
+    config = tmp_path / "wairu.toml"
+    config.write_text("[wairu.managed_execution]\nenabled=true\n" + f"image={json.dumps(IMAGE)}\n")
+    command = [str(Path(sys.executable).with_name("wairu")), "--config", str(config), "jobs", "managed"]
+    env = {**os.environ, "HOME": str(tmp_path)}
+
+    def cli(*args, fail=False):
+        proc = subprocess.run([*command, *args], cwd=tmp_path, env=env, text=True, capture_output=True, timeout=20)
+        if fail:
+            assert proc.returncode == 1, proc.stdout
+            return proc.stderr
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+
+    script = """
+import os
+from pathlib import Path
+root = Path(os.environ['LLMCORE_ARTIFACT_DIR'])
+(root / 'build').mkdir()
+blob = root / 'build' / 'blob'
+blob.write_bytes(b'\\xff\\0artifact')
+blob.chmod(0o600)
+(root / 'build').chmod(0o700)
+(root / 'empty').touch()
+(root / 'link').symlink_to('/etc/passwd')
+(root / 'ancestor').symlink_to('/etc', target_is_directory=True)
+(root / 'hardlink').touch()
+os.link(root / 'hardlink', root / 'other-hardlink')
+with (root / 'large').open('wb') as stream:
+    stream.truncate(4 * 1024 * 1024 + 1)
+raise SystemExit(7)
+"""
+    declared = ("build/blob", "empty", "link", "ancestor/passwd", "hardlink", "large", "missing", "build")
+    started = cli("start", "artifact", *(item for path in declared for item in ("--artifact", path)), "--", "python3", "-c", script)
+    handle = started["handle"]
+    pin = ("--generation", handle["generation"])
+    try:
+        assert cli("wait", "artifact")["returncode"] == 7
+        manifest = cli("artifacts", "artifact", *pin)
+        assert manifest["handle"] == handle
+        assert [row["path"] for row in manifest["artifacts"]] == list(declared)
+        assert [row["state"] for row in manifest["artifacts"]] == [
+            "ready", "ready", "unsafe_or_changed", "unsafe_or_changed", "unsafe_or_changed", "too_large",
+            "missing", "unsafe_or_changed",
+        ]
+        receipt = manifest["artifacts"][0]
+        exact = b"\xff\0artifact"
+        assert (receipt["byte_count"], receipt["sha256"]) == (len(exact), hashlib.sha256(exact).hexdigest())
+        export = ("export", "artifact", "build/blob", "bundle.bin")
+        assert "changed" in cli(*export, "--generation", "0" * 64, fail=True)
+        assert "expected digest" in cli(*export, *pin, "--sha256", "0" * 64, fail=True)
+        assert "was not declared" in cli("export", "artifact", "other-hardlink", "bundle.bin", *pin, fail=True)
+        assert not (tmp_path / "bundle.bin").exists()
+        assert cli(*export, *pin, "--sha256", receipt["sha256"])["artifact"] == receipt
+        file = tmp_path / "bundle.bin"
+        assert file.read_bytes() == exact and file.stat().st_mode & 0o777 == 0o600
+        file.write_bytes(b"newer local bytes")
+        assert "File exists" in cli(*export, *pin, fail=True)
+        assert file.read_bytes() == b"newer local bytes"
+        assert cli("export", "artifact", "empty", "empty.bin", *pin)["artifact"]["byte_count"] == 0
+    finally:
+        cli("remove", "artifact")
+
+
 @pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
-@pytest.mark.parametrize(("cut", "snapshot"), [("effect.started", False), ("tool.result", False), ("tool.result", True)])
-async def test_native_docker_approval_recovery_and_control(plan_host, cut, snapshot):
+@pytest.mark.parametrize(("cut", "snapshot", "artifact"), [
+    ("effect.started", False, False), ("tool.result", False, False), ("tool.result", True, False),
+    ("tool.result", True, True),
+])
+async def test_native_docker_approval_recovery_and_control(plan_host, cut, snapshot, artifact):
     pytest.importorskip("docker")
     workspace, _, model, transport, command, env = plan_host
     config = Path(command[-1])
@@ -200,6 +277,11 @@ async def test_native_docker_approval_recovery_and_control(plan_host, cut, snaps
         await asyncio.to_thread((workspace / "committed.txt").write_bytes, b"dirty\n")
         argv = ["python3", "-c", "import pathlib,time; print(pathlib.Path('committed.txt').read_text().strip(),"
                "flush=True); time.sleep(90)"]
+    if artifact:
+        argv = ["python3", "-c", "import os,pathlib; "
+                "(pathlib.Path(os.environ['LLMCORE_ARTIFACT_DIR'])/'record.bin').write_bytes("
+                "b'\\xff\\0'+pathlib.Path('committed.txt').read_bytes()); raise SystemExit(7)"]
+    exact = b"\xff\0approved\n"
     returned = []
 
     def answer(body):
@@ -212,12 +294,17 @@ async def test_native_docker_approval_recovery_and_control(plan_host, cut, snaps
                 return json.loads(exchange[1][1])
             return None
 
-        if settled := result("docker-wait"):
+        settled = result("docker-wait")
+        if settled and not artifact:
             assert settled["state"] == "cancelled"
             return "The managed job was cancelled."
+        if artifact and (page := result("docker-tail")):
+            assert page["eof"] and base64.b64decode(page["base64"]) == exact[2:]
+            return "The original Docker artifact was verified."
         names = {tool["function"]["name"] for tool in body["tools"]}
         assert {"start_managed_job", "read_managed_job", "stop_managed_job", "wait_managed_job"} <= names
         assert ("read_managed_source" in names) is snapshot
+        assert ({"list_managed_artifacts", "read_managed_artifact"} <= names) is artifact
         if not (job := result("docker-open")):
             arguments = {"argv": argv, "timeout_seconds": 90}
             if snapshot:
@@ -225,9 +312,26 @@ async def test_native_docker_approval_recovery_and_control(plan_host, cut, snaps
                     return "docker-source", "read_managed_source", {"git_ref": "HEAD", "path": "committed.txt"}
                 assert source["revision"] == revision and source["text"] == "approved\n"
                 arguments["git_ref"] = "HEAD"
+            if artifact:
+                arguments["artifacts"] = ["record.bin"]
             return "docker-open", "start_managed_job", arguments
         identity = {field: job[field] for field in ("operation_key", "generation")}
         returned[:] = [job]
+        if artifact:
+            if not settled:
+                return "docker-wait", "wait_managed_job", {**identity, "wait_seconds": 5}
+            assert (settled["state"], settled["returncode"]) == ("exited", 7)
+            args = {**identity, "path": "record.bin", "encoding": "base64"}
+            if not (manifest := result("docker-artifacts")):
+                return [
+                    ("docker-artifacts", "list_managed_artifacts", identity),
+                    ("docker-blob", "read_managed_artifact", {**args, "limit": 2}),
+                ]
+            [receipt] = manifest["artifacts"]
+            assert receipt["sha256"] == hashlib.sha256(exact).hexdigest()
+            page = result("docker-blob")
+            assert base64.b64decode(page["base64"]) == exact[:2]
+            return "docker-tail", "read_managed_artifact", {**args, "offset": page["next_offset"]}
         if stopped := result("docker-stop"):
             assert stopped["cancellation"] == "accepted"
             return "docker-wait", "wait_managed_job", {**identity, "wait_seconds": 5}
@@ -239,9 +343,10 @@ async def test_native_docker_approval_recovery_and_control(plan_host, cut, snaps
     model.answer = answer
     owner = EditorClient(workspace)
     path = workspace / "native-docker-cut"
+    patched_env = {} if artifact else {"WAIRU_MANAGED_LEGACY_CATALOG": "workspace" if snapshot else "image"}
     async with acp.spawn_agent_process(
         owner, sys.executable, "-c", _NATIVE_CUT, *command[1:], "acp", cwd=workspace,
-        env={**env, "WAIRU_MANAGED_NATIVE_CUT": cut, **({} if snapshot else {"WAIRU_MANAGED_LEGACY_CATALOG": "1"})},
+        env={**env, "WAIRU_MANAGED_NATIVE_CUT": cut, **patched_env},
         use_unstable_protocol=True,
     ) as (connection, process):
         session = await _new(connection, workspace)
@@ -261,6 +366,8 @@ async def test_native_docker_approval_recovery_and_control(plan_host, cut, snaps
     assert view["target"]["workspace_root"] == ("/llmcore-workspace" if snapshot else "/tmp")
     if snapshot:
         assert view["source"]["revision"] == revision and view["source"]["file_count"] == 2
+    if artifact:
+        assert view["artifacts"] == ["record.bin"] and view["target"]["artifact_root"] == "/llmcore-artifacts"
     key = view["operation_key"]
     scope = ManagedJobScope({"image": IMAGE}, str(workspace), session)
     traces = workspace / "managed-traces"
@@ -273,6 +380,7 @@ async def test_native_docker_approval_recovery_and_control(plan_host, cut, snaps
         if snapshot:
             updated = await asyncio.to_thread(_git_fixture, workspace, b"moved\n")
             assert updated != revision and before.workspace.revision == revision
+        if snapshot and not artifact:
             instructions = workspace / "WAIRU.md"
             instructions.write_text("The project instructions changed since the launch review.\n")
             changed = EditorClient(workspace)
@@ -306,7 +414,7 @@ async def test_native_docker_approval_recovery_and_control(plan_host, cut, snaps
             assert job["owner"] == session and job["generation"] == before.handle.generation
             if snapshot:
                 assert job["source"] == view["source"]
-            assert [permission.title for permission in editor.permissions] == ["stop_managed_job"]
+            assert [permission.title for permission in editor.permissions] == ([] if artifact else ["stop_managed_job"])
             assert any(
                 (getattr(update, "field_meta", None) or {}).get("wairu.dev/managedJob", {}).get("operation_key") == key
                 for _, update in editor.updates
@@ -328,6 +436,15 @@ async def test_native_docker_approval_recovery_and_control(plan_host, cut, snaps
             visible.check_returncode()
             assert json.loads(visible.stdout)["handle"]["generation"] == job["generation"]
             assert (await asyncio.to_thread(cli_show, "unrelated-session")).returncode == 1
+            if artifact:
+                exported = await asyncio.create_subprocess_exec(
+                    *command, "jobs", "managed", "--session", session, "export", key, "record.bin", "received.bin",
+                    "--generation", job["generation"], cwd=workspace, env=env,
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+                )
+                _, error = await asyncio.wait_for(exported.communicate(), 20)
+                assert exported.returncode == 0, error.decode()
+                assert (workspace / "received.bin").read_bytes() == exact
     finally:
         async with scope.backend() as backend:
             if final := await backend.lookup_operation(key):

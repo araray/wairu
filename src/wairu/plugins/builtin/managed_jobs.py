@@ -8,13 +8,24 @@ from pathlib import Path
 from typing import Literal
 
 from wairu.plugins.base import WairuPlugin, tool
-from wairu.sessions.managed_jobs import ManagedJobError, ManagedJobScope, find_managed_job
+from wairu.sessions.managed_jobs import (
+    ManagedJobError,
+    ManagedJobScope,
+    find_managed_job,
+    list_managed_artifacts,
+    read_managed_artifact,
+)
 from wairu.sessions.managed_source import read_source
 
 PRE_WORKSPACE_START_DESCRIPTION = (
     "Start approved exact argv in the configured Docker image, with closed stdin and no host checkout. "
     "cwd is relative to the image workspace. Returns an operation key and generation for read_managed_job and "
     "wait_managed_job. Use in a recorded Lite turn."
+)
+PRE_ARTIFACT_START_DESCRIPTION = (
+    "Start approved exact argv in the configured Docker image. Supply git_ref to stage the committed "
+    "workspace files. cwd is relative to the staged workspace or image root. Returns a managed operation key "
+    "and generation. Use in a recorded Lite turn."
 )
 
 
@@ -36,13 +47,13 @@ class ManagedJobsPlugin(WairuPlugin):
 
     @tool(
         description="Start approved exact argv in the configured Docker image. Supply git_ref to stage the committed "
-        "workspace files. cwd is relative to the staged workspace or image root. Returns a managed operation key "
-        "and generation. Use in a recorded Lite turn.",
+        "workspace files. Declare artifact paths relative to the job's $LLMCORE_ARTIFACT_DIR. "
+        "Returns a managed operation key and generation. Use in a recorded Lite turn.",
         requires_approval=True, risk_level="high", permissions=["exec"], execution_target="sandbox",
     )
     async def start_managed_job(
         self, argv: list[str], cwd: str = ".", timeout_seconds: int = 60, output_limit: int = 512 * 1024,
-        git_ref: str = "",
+        git_ref: str = "", artifacts: list[str] | None = None,
     ) -> dict:
         raise ManagedJobError("Start a managed job through an approved recorded Lite turn.")
 
@@ -79,6 +90,38 @@ class ManagedJobsPlugin(WairuPlugin):
             "utf-8", errors="replace",
         )
         return page
+
+    @tool(
+        description="List declared files retained by a settled Docker job. Requires its operation key and generation. "
+        "Ready files include a byte count and SHA-256 for export.",
+        idempotent=True, execution_target="sandbox",
+    )
+    async def list_managed_artifacts(self, operation_key: str, generation: str) -> dict:
+        async with self.scope.backend() as backend:
+            return await list_managed_artifacts(backend, operation_key, generation)
+
+    @tool(
+        description="Read a byte page of a declared artifact from a settled Docker job in this conversation. "
+        "Use next_offset to continue and base64 for exact bytes.",
+        idempotent=True, execution_target="sandbox",
+    )
+    async def read_managed_artifact(
+        self, operation_key: str, generation: str, path: str, offset: int = 0, limit: int = 4096,
+        encoding: Literal["text", "base64"] = "text",
+    ) -> dict:
+        if (type(offset) is not int or offset < 0 or type(limit) is not int or limit < 1
+                or encoding not in ("text", "base64")):
+            raise ManagedJobError("Use a nonnegative artifact byte cursor, a positive page size and text or base64.")
+        async with self.scope.backend() as backend:
+            _, content = await read_managed_artifact(backend, operation_key, generation, path)
+        if offset > len(content.data):
+            raise ManagedJobError("Artifact byte cursor exceeds the retained size.")
+        end = min(offset + limit, offset + 8192, len(content.data))
+        data = content.data[offset:end]
+        return {
+            **asdict(content.receipt), "offset": offset, "next_offset": end, "eof": end == len(content.data),
+            encoding: base64.b64encode(data).decode("ascii") if encoding == "base64" else data.decode("utf-8", "replace"),
+        }
 
     @tool(
         description="Wait up to ten seconds for a managed Docker job identified by operation key and generation. "

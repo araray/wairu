@@ -9,7 +9,14 @@ from pathlib import Path
 import typer
 
 from wairu.plugins.registry import workspace_plugin_config
-from wairu.sessions.managed_jobs import ManagedJobScope, find_managed_job
+from wairu.plugins.workspace import write_new_private_file
+from wairu.sessions.managed_jobs import (
+    ManagedJobError,
+    ManagedJobScope,
+    find_managed_job,
+    list_managed_artifacts,
+    read_managed_artifact,
+)
 from wairu.sessions.managed_source import read_source
 
 managed_jobs_app = typer.Typer(help="Run and inspect jobs in the configured managed Docker target.")
@@ -73,11 +80,13 @@ def start_job(
     seconds: int = typer.Option(60, "--timeout", min=1, max=86400),
     output_limit: int = typer.Option(512 * 1024, "--output-limit", min=1, max=512 * 1024),
     git_ref: str = typer.Option("", "--git-ref", help="Stage the committed workspace at this Git ref."),
+    artifacts: list[str] = typer.Option(None, "--artifact", help="Retain a path relative to $LLMCORE_ARTIFACT_DIR. Repeat to retain more."),
 ):
     """Run exact argv in an isolated managed container."""
     async def start(scope, operation_key):
         return await scope.start(operation_key, {
             "argv": argv, "cwd": cwd, "timeout_seconds": seconds, "output_limit": output_limit, "git_ref": git_ref,
+            "artifacts": artifacts,
         })
 
     _run(ctx, start, key, use_scope=True)
@@ -126,6 +135,29 @@ def read_job(
         return {**page, "text": data.decode("utf-8", errors="replace")}
 
     _run(ctx, read, key)
+
+
+@managed_jobs_app.command("artifacts")
+def artifacts(ctx: typer.Context, key: str, generation: str = typer.Option(..., "--generation")):
+    """Inspect the declared artifacts of one settled job generation."""
+    _run(ctx, list_managed_artifacts, key, generation)
+
+
+@managed_jobs_app.command("export")
+def export_artifact(
+    ctx: typer.Context, key: str, path: str, destination: Path,
+    generation: str = typer.Option(..., "--generation"),
+    sha256: str | None = typer.Option(None, "--sha256", help="Require this digest from a previous artifact listing."),
+):
+    """Write one verified artifact to a new private local file."""
+    async def export(backend, operation_key):
+        handle, content = await read_managed_artifact(backend, operation_key, generation, path)
+        if sha256 is not None and sha256 != content.receipt.sha256:
+            raise ManagedJobError("The artifact SHA-256 differs from the expected digest.")
+        await asyncio.to_thread(write_new_private_file, destination, content.data)
+        return {"handle": asdict(handle), "artifact": asdict(content.receipt), "destination": str(destination)}
+
+    _run(ctx, export, key)
 
 
 @managed_jobs_app.command("wait")

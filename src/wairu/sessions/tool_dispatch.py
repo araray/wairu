@@ -96,6 +96,7 @@ from wairu.sessions.live_response import (
 from wairu.sessions.batch_patch import PATCH_FILES, PATCH_OBSERVED, BatchPatch, bound_patch
 from wairu.sessions.managed_jobs import (
     MANAGED_ADOPTED,
+    MANAGED_ARTIFACT_TOOLS,
     MANAGED_JOB_READS,
     MANAGED_JOB_TOOLS,
     MANAGED_SOURCE_READ,
@@ -513,7 +514,7 @@ def _legacy_search_names(tools) -> set[str]:
 
 
 def _historical_coding_catalogs(advertised, system_prompt, job_wait):
-    from wairu.plugins.builtin.managed_jobs import PRE_WORKSPACE_START_DESCRIPTION
+    from wairu.plugins.builtin.managed_jobs import PRE_ARTIFACT_START_DESCRIPTION, PRE_WORKSPACE_START_DESCRIPTION
     from wairu.plugins.registry import format_tool_for_prompt
 
     catalogs = [(advertised, system_prompt)]
@@ -535,8 +536,22 @@ def _historical_coding_catalogs(advertised, system_prompt, job_wait):
             yield prior, prompt
     for active, prompt in tuple(catalogs):
         start = next((td for td in active if td.name == START_MANAGED_JOB and _native_managed_plugin(td)), None)
+        if start is None or "artifacts" not in start.parameters:
+            continue
+        old = replace(start, description=PRE_ARTIFACT_START_DESCRIPTION, parameters={
+            name: schema for name, schema in start.parameters.items() if name != "artifacts"
+        })
+        artifact_tools = [td for td in active if td.name in MANAGED_ARTIFACT_TOOLS and _native_managed_plugin(td)]
+        prior = [old if td is start else td for td in active if td not in artifact_tools]
+        for td in artifact_tools:
+            prompt = prompt.replace("\n" + format_tool_for_prompt(td), "")
+        prompt = prompt.replace(format_tool_for_prompt(start), format_tool_for_prompt(old))
+        catalogs.append((prior, prompt))
+        yield prior, prompt
+    for active, prompt in tuple(catalogs):
+        start = next((td for td in active if td.name == START_MANAGED_JOB and _native_managed_plugin(td)), None)
         source = next((td for td in active if td.name == MANAGED_SOURCE_READ and _native_managed_plugin(td)), None)
-        if start is not None and source is not None and "git_ref" in start.parameters:
+        if start is not None and source is not None and "git_ref" in start.parameters and "artifacts" not in start.parameters:
             old = replace(start, description=PRE_WORKSPACE_START_DESCRIPTION, parameters={
                 name: schema for name, schema in start.parameters.items() if name != "git_ref"
             })

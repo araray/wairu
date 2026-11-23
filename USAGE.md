@@ -1871,6 +1871,28 @@ The snapshot accepts regular committed files, preserves executable bits,
 and is limited to 4096 files and a 32 MiB archive. Edits within the job stay
 in its private container. The source reader pages the committed bytes.
 
+#### Retrieve a Docker job artifact
+
+Declare each output with `--artifact PATH`. The command writes those files
+under `$LLMCORE_ARTIFACT_DIR`. Wairu can inspect and export up to eight
+declared files of up to 4 MiB each after the command settles, including
+after a nonzero exit. Use the `generation` from `start` or `show`.
+
+```sh
+wairu jobs managed start build --artifact build.json -- python3 -c \
+  'import os, pathlib; (pathlib.Path(os.environ["LLMCORE_ARTIFACT_DIR"])/"build.json").write_text("{}\n")'
+wairu jobs managed wait build
+wairu jobs managed artifacts build --generation GENERATION
+wairu jobs managed export build build.json ./build.json --generation GENERATION --sha256 SHA256
+```
+
+`export` verifies the retained bytes and writes a new mode-`0600` file. It
+refuses an existing destination. `--sha256` optionally pins the digest
+from a prior listing. For a native job add `--session CONVERSATION_ID`
+before `artifacts` or `export`. Recorded Lite can declare `artifacts` in
+`start_managed_job`, list them with `list_managed_artifacts`, and read byte
+pages with `read_managed_artifact`.
+
 #### Reconnect to an interactive job
 
 Use `--pty` to run an interactive command on a POSIX terminal owned by the
