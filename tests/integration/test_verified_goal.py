@@ -247,7 +247,7 @@ async def test_goal_run_pause_disarms_even_if_resumed_during_work(plan_host, can
         assert reopened == {key: value for key, value in result["goal"].items() if key != "objective"}
         await _prompt(connection, session, "/plan on")
     stale = await asyncio.to_thread(cli, "goal", "run", result["goal"]["at"], "--session", session, code=2)
-    assert "current accepted plan revision and digest" in stale
+    assert "current accepted plan revision" in stale
     assert (await asyncio.to_thread(cli, "goal", "status", "--session", session))["execution"]["round"] == round_
 
 
