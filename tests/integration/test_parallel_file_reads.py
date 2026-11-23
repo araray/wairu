@@ -11,6 +11,8 @@ from tests.integration.test_acp_recorded import EditorClient, _initialize, _new,
 from tests.integration.test_process_jobs import until
 from tests.integration.test_reviewed_plan import FORGED
 from tests.integration.test_reviewed_plan import plan_host as plan_host
+from wairu.sessions.trace import inspect_trace
+from wairu.sessions.trace_links import inspect_effect_link
 
 READS = ("first", "second", "third", "fourth", "fifth")
 ENTRY = """
@@ -41,9 +43,9 @@ def install_read_gates():
     FilesPlugin._read_line_page = gated
 
 
-def connect_gated(editor, workspace, command, env):
+def connect_gated(editor, workspace, command, env, *options):
     return acp.spawn_agent_process(
-        editor, sys.executable, "-c", ENTRY, *command[1:], "acp", cwd=workspace, env=env,
+        editor, sys.executable, "-c", ENTRY, *command[1:], "acp", *options, cwd=workspace, env=env,
         use_unstable_protocol=True,
     )
 
@@ -52,6 +54,8 @@ def connect_gated(editor, workspace, command, env):
 @pytest.mark.parametrize("action", ["recover", "cancel"])
 async def test_reads_refill_and_persist_before_write_barrier(plan_host, action, request):
     workspace, _, model, transport, command, env = plan_host
+    traces = workspace / "traces"
+    traces.mkdir()
     feedback = []
 
     def release_all():
@@ -79,7 +83,7 @@ async def test_reads_refill_and_persist_before_write_barrier(plan_host, action, 
 
     model.answer = answer
     editor = EditorClient(workspace)
-    async with connect_gated(editor, workspace, command, env) as (connection, process):
+    async with connect_gated(editor, workspace, command, env, "--trace-dir=traces") as (connection, process):
         session = await _new(connection, workspace)
         work = asyncio.create_task(_prompt(connection, session, "Read five files, then update answer.py and verify."))
 
@@ -117,6 +121,13 @@ async def test_reads_refill_and_persist_before_write_barrier(plan_host, action, 
         final = await asyncio.to_thread(load_turn)
         assert final.results == partial.results
         assert not editor.permissions and not feedback and (workspace / "answer.py").read_text() == "value = 1\n"
+        (trace,) = traces.iterdir()
+        report = inspect_trace(trace)
+        links = report["effect_links"]
+        assert [link["journal_seq"] for link in links] == list(partial.result_sequences.values())
+        for link in links:
+            detail = inspect_effect_link(final.journal, str(workspace), final.id, link)
+            assert detail["tool"] == "read_file_lines" and detail["disposition"] == "Succeeded"
         return
 
     (workspace / "fifth.txt").write_text("changed after first host exited\n")
