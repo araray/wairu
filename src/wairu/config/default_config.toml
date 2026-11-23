@@ -300,6 +300,10 @@ warn_usd = 0.0
 # Project intelligence (F3): WAIRU.md context injection + git awareness
 # -----------------------------------------------------------------------------
 [wairu.project]
+# Set in your user config or explicit profile to load permitted preferences
+# from .wairu/config.toml at the checkout root.
+# workspace_settings = false
+
 # When true, Wairu looks for a project context file (WAIRU.md by default) at
 # session start — in the working directory or any parent up to the git root,
 # nearest wins — and injects its content into the system prompt as a clearly

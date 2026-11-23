@@ -49,6 +49,7 @@ _EXPECTED_TYPES: dict[str, type | tuple[type, ...]] = {
     "wairu.log_level": str,
     "wairu.data_dir": str,
     "wairu.interactive.show_banner": bool,
+    "wairu.project.workspace_settings": bool,
     "wairu.interactive.auto_save": bool,
     "wairu.interactive.max_history": int,
     "wairu.interactive.prompt_style": str,
@@ -168,6 +169,7 @@ def _show_config(cli_config: Optional[Path], scope: ConfigScope) -> None:
     tree = Tree("[bold]config[/bold]")
     _build_tree(tree, effective, snapshot)
     console.print(tree)
+    _show_workspace_rejections(snapshot)
     console.print()
 
 
@@ -192,6 +194,7 @@ def _explain_config(cli_config: Optional[Path], key: str, scope: ConfigScope) ->
     snapshot = resolve_config(cli_config, scope=scope, track_provenance=True)
     present, value = snapshot.lookup(keys)
     if not present:
+        _show_workspace_rejections(snapshot, keys)
         raise ValueError(f"No effective value for {key!r} in {scope} scope")
     console.print(Text(f"{key} = {_format_value(display_value(value, keys))}"))
     table = Table(box=None)
@@ -205,12 +208,33 @@ def _explain_config(cli_config: Optional[Path], key: str, scope: ConfigScope) ->
             table.add_row(layer.source, layer.state)
     if table.row_count:
         console.print(table)
+    _show_workspace_rejections(snapshot, keys)
+
+
+def _show_workspace_rejections(snapshot: EffectiveConfig, keys: tuple[str, ...] = ()) -> None:
+    rejected = [
+        entry for entry in snapshot.workspace_rejections
+        if entry.keys[:len(keys)] == keys or keys[:len(entry.keys)] == entry.keys
+    ]
+    if not rejected:
+        return
+    table = Table(title="Rejected workspace settings", box=None)
+    table.add_column("Key")
+    table.add_column("Reason")
+    for entry in rejected[:12]:
+        label = ".".join(part[:64] if part.isidentifier() else json.dumps(part[:64]) for part in entry.keys)
+        table.add_row(Text(label), entry.reason)
+    if len(rejected) > 12:
+        table.caption = f"Showing 12 of {len(rejected)}. Use config explain to inspect a key."
+    console.print(table)
 
 
 def _source_style(source: str) -> str:
     """Return a styled source badge."""
     if source == "user":
         return "[bold green](user)[/bold green]"
+    elif source == "workspace":
+        return "[cyan](workspace)[/cyan]"
     elif source == "cli":
         return "[bold blue](cli)[/bold blue]"
     else:

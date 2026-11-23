@@ -8,11 +8,14 @@ import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 
 from confy.loader import deep_merge
 from confy.provenance import ProvenanceStore
+
+if TYPE_CHECKING:
+    from wairu.config.workspace import RejectedPreference
 
 ConfigScope = Literal["cli", "runtime", "mcp"]
 CONFIG_SCOPES = ("cli", "runtime", "mcp")
@@ -40,6 +43,7 @@ class EffectiveConfig:
     values: dict[str, Any] = field(repr=False)
     layers: tuple[ConfigLayer, ...]
     provenance: ProvenanceStore | None = field(default=None, repr=False)
+    workspace_rejections: tuple[RejectedPreference, ...] = field(default=(), repr=False)
 
     def lookup(self, keys: tuple[str, ...]) -> tuple[bool, Any]:
         value: Any = self.values
@@ -101,13 +105,14 @@ def _record_layer(
 
 def resolve_config(
     path: Path | None = None, *, scope: ConfigScope = "cli", track_provenance: bool = False,
+    workspace: Path | None = None,
 ) -> EffectiveConfig:
     """Read only the selected TOML files and report their accepted or skipped layers."""
     if scope not in CONFIG_SCOPES:
         raise ValueError(f"Unknown configuration scope {scope!r}")
     values: dict[str, Any] = {}
     layers = []
-    provenance = ProvenanceStore() if track_provenance else None
+    contributions = []
     for source, filename in _layers(path, scope):
         try:
             incoming = read_toml(filename)
@@ -123,13 +128,31 @@ def resolve_config(
             state = "unreadable"
         else:
             state = "loaded"
-            if provenance is not None:
-                layer = {"wairu": {"mcp": incoming}} if scope == "mcp" else incoming
-                _record_layer(provenance, source, layer)
+            contributions.append((source, incoming))
         layers.append(ConfigLayer(source, filename, state))
+    workspace_rejections = ()
+    wairu = values.get("wairu")
+    project = wairu.get("project") if isinstance(wairu, dict) else None
+    if scope != "mcp" and isinstance(project, dict) and project.get("workspace_settings") is True:
+        from wairu.config.workspace import read_workspace_preferences
+
+        local = read_workspace_preferences(workspace if workspace is not None else Path.cwd())
+        layers.insert(1, ConfigLayer("workspace", local.path, local.state))
+        workspace_rejections = local.rejected
+        if local.values:
+            insert_at = 1 if contributions and contributions[0][0] == "default" else 0
+            contributions.insert(insert_at, ("workspace", local.values))
+            values = {}
+            for _, incoming in contributions:
+                values = deep_merge(values, incoming)
+    provenance = ProvenanceStore() if track_provenance else None
+    if provenance is not None:
+        for source, incoming in contributions:
+            layer = {"wairu": {"mcp": incoming}} if scope == "mcp" else incoming
+            _record_layer(provenance, source, layer)
     if scope == "mcp":
         values = {"wairu": {"mcp": values}}
-    return EffectiveConfig(values, tuple(layers), provenance)
+    return EffectiveConfig(values, tuple(layers), provenance, workspace_rejections)
 
 
 def parse_key(key: str) -> tuple[str, ...]:

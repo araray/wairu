@@ -4702,6 +4702,27 @@ override from the explicit profile when supplied, or the user file by default.
 `wairu init` creates a commented starter and `wairu config explain KEY`
 shows where a setting comes from.
 
+### Workspace preferences
+
+Set `workspace_settings = true` under `[wairu.project]` in your user config
+or explicit profile to load the checkout's `.wairu/config.toml`. Outside
+Git, Wairu uses the working directory as the root.
+
+```toml
+[wairu.interactive]
+tui = true
+tui_backend = "avui"
+
+[wairu.project]
+max_chars = 4096
+```
+
+Workspace preferences sit between packaged defaults and trusted file layers.
+The supported keys are `wairu.interactive.tui` and `tui_backend`,
+`wairu.project.git` and `max_chars`, and the three `wairu.context` caps
+`max_context_tokens`, `max_history_turns` and `max_history_tokens`.
+`config show` and `config explain` report rejected preferences.
+
 ### `[wairu.*]` sections
 
 | Section | Key highlights (one line each) |

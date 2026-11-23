@@ -1,0 +1,89 @@
+"""Use a checkout's preferences through the installed AVUI host and recovery."""
+
+import json
+import sys
+from pathlib import Path
+from threading import Lock
+
+import pytest
+
+
+def test_workspace_preferences_apply_to_avui_and_pin_recorded_turns(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    pytest.importorskip("openai")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    import wairu
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+    prefs = workspace / ".wairu" / "config.toml"
+    prefs.parent.mkdir()
+    (workspace / "WAIRU.md").write_text("Workspace prefix " + "x" * 38 + " ignored-context-tail")
+    note = workspace / "note.txt"
+    marker = workspace / "unexpected-hook"
+    hook = [sys.executable, "-c", "from pathlib import Path; Path('unexpected-hook').touch()"]
+
+    def preferences(max_chars):
+        prefs.write_text(
+            '[wairu.interactive]\ntui = true\ntui_backend = "avui"\n'
+            f'[wairu.project]\nmax_chars = {max_chars}\ngit = false\n'
+            f'[wairu.hooks]\nsession_start = {json.dumps(hook)}\n'
+        )
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests = []
+            self.failures = []
+
+        def answer(self, body):
+            messages = body["messages"]
+            text = json.dumps(messages)
+            if fixture.TITLE in text and not body.get("tools"):
+                return "Workspace settings fixture"
+            assert "Workspace prefix" in text and "ignored-context-tail" not in text
+            reply = fixture.native_feedback(messages, "workspace-note")
+            if not reply:
+                return "workspace-note", "write_file", {"path": "note.txt", "content": "Reviewed.\n"}
+            assert note.read_text() == "Reviewed.\n"
+            return "The approved note was written."
+
+    preferences(20)
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
+        config = tmp_path / "wairu.toml"
+        with config.open("a") as stream:
+            stream.write("\n[wairu.project]\nworkspace_settings = true\n")
+        entry = Path(sys.executable).with_name("wairu")
+        global_args = ["--config", str(config)]
+        launch = [str(entry), *global_args, "run", "--engine", "lite", "--provider", "deepseek", "--model", fixture.MODEL]
+        with Peer([*launch, "--record-turns", "--session", "owner"], env, workspace, 45, tmp_path / "first.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Write one reviewed note.\r")
+            peer.terminal(b"/allow 1")
+            assert not marker.exists() and not note.exists()
+            peer.kill()
+        code, timed_out, stdout, stderr = fixture.invoke(entry, [*global_args, "turn", "list"], env, workspace, 30)
+        assert not timed_out and code == 0, stderr.decode()
+        [turn] = json.loads(stdout)
+        resume = [*launch, "--resume-turn", turn["id"]]
+        preferences(22)
+        with Peer(resume, env, workspace, 45, tmp_path / "changed.log") as peer:
+            peer.terminal(b"contract_changed")
+            assert not note.exists()
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
+        preferences(20)
+        with Peer(resume, env, workspace, 45, tmp_path / "restored.log") as peer:
+            peer.terminal(b"/allow 1")
+            peer.send(b"/allow 1\r")
+            peer.terminal(b"The approved note was written.")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
+    assert not marker.exists() and not script.failures
