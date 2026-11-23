@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,8 @@ from tests.integration.test_process_jobs import PYTHON, settled, until
 from tests.integration.test_reviewed_plan import plan_host as plan_host
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.process_jobs import ProcessJobs
+
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
 
 _CUT = """
 import asyncio

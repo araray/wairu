@@ -70,12 +70,15 @@ async def test_composer_can_submit_review_and_decide_exact_pending_request():
 
 
 async def test_avui_composer_lists_and_reads_scoped_background_jobs(tmp_path, monkeypatch):
+    import os
     import sys
 
     from wairu.repl.commands import REPLCommandHandler
     from wairu.sessions.journal import default_journal
     from wairu.sessions.process_jobs import ProcessJobs
 
+    if os.name != "posix":
+        pytest.skip("Requires POSIX process groups")
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     session = ReviewSession()
