@@ -27,7 +27,7 @@ _TURNS = f"""
         SELECT s.id,s.parent,opening.rowid AS start,opening.at
         {_SCOPED}
         AND opening.rowid<=:through AND (:parent IS NULL OR s.parent=:parent)
-    ), turns AS (
+    ), turns AS MATERIALIZED (
         SELECT scope.id,scope.parent,scope.start,
                coalesce(terminal.rowid,scope.start) AS position,
                coalesce(terminal.at,scope.at) AS at,
@@ -43,15 +43,15 @@ _TURNS = f"""
                count(CASE state WHEN 'settled' THEN 1 END) AS settled_turns
         FROM turns GROUP BY parent
     ), summaries AS (
-        SELECT parents.parent AS session_id,head.id AS latest_turn_id,head.position,head.at AS updated_at,
-               coalesce(open.id,head.id) AS resume_turn_id,
-               CASE WHEN open.id IS NOT NULL THEN 'pending' ELSE head.state END AS state,
+        SELECT parents.parent AS session_id,head.stream AS latest_turn_id,head.rowid AS position,head.at AS updated_at,
+               coalesce(pending.stream,head.stream) AS resume_turn_id,
+               CASE WHEN pending.stream IS NOT NULL THEN 'pending'
+                    WHEN head.kind='turn.closed' THEN 'settled' ELSE 'archived' END AS state,
                parents.settled_turns,substr(json_extract(first.body,'$.display_prompt'),1,500) AS title,
-               substr(json_extract(reply.body,'$.response'),1,900) AS preview
-        FROM parents JOIN turns head ON head.position=parents.latest
-        LEFT JOIN turns open ON open.position=parents.pending
+               CASE WHEN head.kind='turn.closed' THEN substr(json_extract(head.body,'$.response'),1,900) END AS preview
+        FROM parents JOIN events head ON head.rowid=parents.latest
+        LEFT JOIN events pending ON pending.rowid=parents.pending
         LEFT JOIN events first ON first.rowid=parents.first_settled
-        LEFT JOIN events reply ON reply.rowid=head.position AND head.state='settled'
     )
 """
 _SEARCH = """
