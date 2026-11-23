@@ -283,9 +283,10 @@ async def test_native_docker_approval_recovery_and_control(plan_host, cut, snaps
                     await _initialize(connection)
                     await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
                     current_requests = len(model.requests)
-                    await _prompt(connection, session, "resume")
+                    with pytest.raises(acp.RequestError) as blocked:
+                        await _prompt(connection, session, "resume")
+                    assert blocked.value.data["state"] == "contract_changed"
                     assert len(model.requests) == current_requests and not changed.permissions
-                    assert "contract_changed" in _messages(changed, "agent_message_chunk")
             finally:
                 instructions.unlink()
         async with acp.spawn_agent_process(
