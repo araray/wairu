@@ -748,6 +748,8 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
                     "--reviewer", "fixture", "--decision", "approve", reason="Approval requires a closed council")
             count = len(script.requests)
             preview = cli(*review_run, "--preview-roster")
+            review_calls = preview["roster_preview"]["max_model_calls"]
+            assert review_calls == 5
             assert preview["roster_preview"]["sha256"] == created[0]["reviewer_profile"]["roster_sha256"]
             assert preview["roster_preview"]["order"] == "facilitator" and preview["roster_preview"]["knowledge"] == "latest"
             expected_destinations = {row["name"]: row["destination_revision"] for row in preview["roster_preview"]["seats"]}
@@ -765,10 +767,10 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             )
             assert not expired and code == -signal.SIGKILL, (output + error).decode(errors="replace")
             [saved] = cli("council", "list")
-            assert len(script.requests) == count + 5
+            assert len(script.requests) == count + review_calls
             council = cli(*review_run)
             assert council["council_id"] == saved["id"]
-            assert cli(*review_run) == council and len(script.requests) == count + 5
+            assert cli(*review_run) == council and len(script.requests) == count + review_calls
             assert [request["body"]["model"] for request in script.requests[count:]] == [
                 "deepseek-flash", "deepseek-chat", "deepseek-flash", "deepseek-chat", "deepseek-flash",
             ]
@@ -837,7 +839,7 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
                 "--reviewer", "fixture", "--decision", "approve", "--council", council["council_id"],
                 "--council-seat", "primary", reason="The council did not complete the pinned reviewer profile",
             )
-            assert len(script.requests) == count + 4
+            assert len(script.requests) == count + review_calls
         else:
             (worktrees[0] / "left.txt").write_text("candidate after council\n")
             fixture.git(worktrees[0], "add", "left.txt")
