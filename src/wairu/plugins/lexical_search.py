@@ -13,18 +13,51 @@ from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
 from threading import Event
+from time import monotonic
+
+from pathspec import GitIgnoreSpec
+from regex import Pattern as SearchPattern
 
 from wairu.plugins.workspace import open_canonical_directory, open_canonical_file
 
 _VCS = frozenset({".git", ".hg", ".svn"})
 _LINE_BREAK = re.compile(r"\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]")
 _PAGE_CURSOR = re.compile(r"v1\.([1-9][0-9]{0,15})\.([a-f0-9]{64})\.([a-f0-9]{64})")
+_IGNORE_FILES = (".gitignore", ".ignore", ".rgignore")
+_IGNORE_BYTES = 256 * 1024
+_MATCH_SECONDS = 0.5
+_SEARCH_EXPIRED = "The search ran out of time. Narrow the path or pattern and retry."
 
 
 class SearchPageError(ValueError):
     def __init__(self, code: str, message: str):
         super().__init__(message)
         self.code = code
+
+
+class SearchBudget:
+    """A cancellation flag and a wall deadline shared by discovery and matching."""
+
+    def __init__(self, seconds: float):
+        self.stop = Event()
+        self.deadline = monotonic() + seconds
+
+    def check(self) -> float:
+        if self.stop.is_set():
+            raise asyncio.CancelledError
+        remaining = self.deadline - monotonic()
+        if remaining <= 0:
+            raise SearchPageError("search_timeout", _SEARCH_EXPIRED)
+        return remaining
+
+    def match(self, pattern: SearchPattern, line: str):
+        try:
+            match = pattern.search(line, concurrent=True, timeout=min(self.check(), _MATCH_SECONDS))
+        except TimeoutError as exc:
+            self.check()
+            raise SearchPageError("search_timeout", "One regex match took too long. Simplify the pattern and retry.") from exc
+        self.check()
+        return match
 
 
 class SearchPage:
@@ -96,29 +129,76 @@ def _after_recursive_parts(parts: tuple[re.Pattern[str] | None, ...], states: se
     return expanded
 
 
-def discover_files(root: Path, pattern: Path, *, recursive: bool, stop: Event, skipped: Counter[str]) -> Iterator[Path]:
+class IgnoreRules:
+    """Project-local Git-style scopes, grouped in increasing file-kind precedence."""
+
+    def __init__(self, groups=tuple(() for _ in _IGNORE_FILES)):
+        self.groups = groups
+
+    def extend(self, directory: Path, budget: SearchBudget):
+        groups = list(self.groups)
+        for index, name in enumerate(_IGNORE_FILES):
+            budget.check()
+            source = directory / name
+            try:
+                if stat.S_ISLNK(source.lstat().st_mode):
+                    continue
+                data = snapshot_text(source, _IGNORE_BYTES, budget.stop)
+                spec = GitIgnoreSpec.from_lines(data.decode("utf-8-sig").splitlines())
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError) as exc:
+                raise SearchPageError("ignore_rules_unavailable", f"Could not load {name} in {directory}.") from exc
+            if spec:
+                groups[index] = (*groups[index], (directory, spec))
+        return IgnoreRules(tuple(groups))
+
+    def excludes(self, path: Path, *, directory: bool) -> bool:
+        for group in reversed(self.groups):
+            for root, spec in reversed(group):
+                relative = path.relative_to(root).as_posix()
+                decision = spec.check_file(relative + ("/" if directory else "")).include
+                if decision is not None:
+                    return decision
+        return False
+
+
+def inherited_ignore_rules(scope: Path, target: Path, *, directory: bool, budget: SearchBudget) -> IgnoreRules | None:
+    """Read ancestors up to the selected path, or stop at an excluded component."""
+    current = scope
+    rules = IgnoreRules()
+    parts = target.relative_to(scope).parts
+    for index, part in enumerate(parts):
+        rules = rules.extend(current, budget)
+        current /= part
+        if rules.excludes(current, directory=directory or index + 1 < len(parts)):
+            return None
+    return rules
+
+
+def discover_files(root: Path, pattern: Path, *, recursive: bool, budget: SearchBudget,
+                   skipped: Counter[str], rules: IgnoreRules | None = None) -> Iterator[Path]:
     """Yield matched regular files in lexical order, pruning nonmatching branches."""
     segments = (("**",) if recursive else ()) + pattern.parts
     parts = tuple(None if part == "**" else re.compile(fnmatch.translate(os.path.normcase(part))) for part in segments)
     last = len(parts)
     if any(part.lower() in _VCS for part in root.parts):
         return
-    pending = [(root, _after_recursive_parts(parts, {0}), True)]
+    pending = [(root, _after_recursive_parts(parts, {0}), True, rules)]
     while pending:
-        if stop.is_set():
-            raise asyncio.CancelledError
-        path, positions, directory = pending.pop()
+        budget.check()
+        path, positions, directory, inherited = pending.pop()
         if not directory:
             yield path
             continue
+        scoped = inherited.extend(path, budget) if inherited is not None else None
         try:
             with open_canonical_directory(path) as handle:
                 source = handle if handle is not None and os.scandir in os.supports_fd else path
                 with os.scandir(source) as entries:
                     children = []
                     for entry in entries:
-                        if stop.is_set():
-                            raise asyncio.CancelledError
+                        budget.check()
                         if entry.name.lower() in _VCS or entry.is_symlink():
                             continue
                         name = os.path.normcase(entry.name)
@@ -129,10 +209,13 @@ def discover_files(root: Path, pattern: Path, *, recursive: bool, stop: Event, s
                         if not targets:
                             continue
                         states = _after_recursive_parts(parts, targets)
-                        if any(index < last for index in states) and entry.is_dir(follow_symlinks=False):
-                            children.append((path / entry.name, states, True))
-                        elif last in states and entry.is_file(follow_symlinks=False):
-                            children.append((path / entry.name, states, False))
+                        child = path / entry.name
+                        directory = entry.is_dir(follow_symlinks=False)
+                        eligible = any(index < last for index in states) if directory else (
+                            last in states and entry.is_file(follow_symlinks=False)
+                        )
+                        if eligible and (scoped is None or not scoped.excludes(child, directory=directory)):
+                            children.append((child, states, directory, scoped))
         except (OSError, RuntimeError):
             skipped["unavailable_directory"] += 1
             continue

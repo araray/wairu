@@ -99,6 +99,9 @@ def test_recorded_avui_continues_both_searches_after_reopening(tmp_path, monkeyp
     root.mkdir()
     for name in ("a.txt", "c.txt"):
         (root / name).write_text(f"marker in {name}\n")
+    (root / ".gitignore").write_text("/generated/\n")
+    (root / "generated").mkdir()
+    (root / "generated/report.txt").write_text("marker in generated output\n")
     old_continuation = "Older Grimoire follow-up used only in model history."
     overlay = tmp_path / "grimoire"
     spell = overlay / "spells/wairu/turn/continuation_direct_answer.spell.md"
@@ -129,15 +132,17 @@ def test_recorded_avui_continues_both_searches_after_reopening(tmp_path, monkeyp
                 return "Paged file searches"
             schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in request.get("tools", [])}
             assert "cursor" in schemas["glob"]["properties"] and "cursor" in schemas["grep"]["properties"]
+            assert schemas["grep"]["properties"]["include_ignored"]["default"] is True
             step = self.step
             self.step += 1
             match step:
                 case 0:
-                    return "glob-first", "glob", {"pattern": "*.txt", "max_results": 1}
+                    return "glob-first", "glob", {"pattern": "*.txt", "max_results": 1, "include_ignored": False}
                 case 1:
                     first = self.result(messages, "glob-first", "glob")
                     assert first["matches"] == [str(root / "a.txt")] and first["truncated"]
-                    return "grep-first", "grep", {"pattern": "marker", "include": "*.txt", "max_results": 1}
+                    return "grep-first", "grep", {"pattern": "marker", "include": "*.txt", "max_results": 1,
+                                                 "include_ignored": False}
                 case 2:
                     first = self.result(messages, "grep-first", "grep")
                     assert first["matches"][0]["file"] == str(root / "a.txt") and first["truncated"]
@@ -145,12 +150,14 @@ def test_recorded_avui_continues_both_searches_after_reopening(tmp_path, monkeyp
                 case 3:
                     assert any(row["content"] == old_continuation for row in messages)
                     saved = self.result(messages, "glob-first", "glob")
+                    assert saved["next_search"]["include_ignored"] is False
                     return "glob-next", "glob", {**saved["next_search"], "max_results": 2}
                 case 4:
                     second = self.result(messages, "glob-next", "glob")
                     assert second["matches"] == [str(root / name) for name in ("b.txt", "c.txt")]
                     assert "next_search" not in second
                     saved = self.result(messages, "grep-first", "grep")
+                    assert saved["next_search"]["include_ignored"] is False
                     return "grep-next", "grep", {**saved["next_search"], "max_results": 2}
                 case 5:
                     second = self.result(messages, "grep-next", "grep")

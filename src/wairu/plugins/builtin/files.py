@@ -33,14 +33,26 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
+import math
 from collections import Counter
 from pathlib import Path
 from threading import Event
 from typing import Any, ClassVar
 
+import regex
+
 from wairu.plugins.base import WairuPlugin, tool
-from wairu.plugins.lexical_search import SearchPage, SearchPageError, SearchSkip, discover_files, display_lines, snapshot_text
+from wairu.plugins.lexical_search import (
+    IgnoreRules,
+    SearchBudget,
+    SearchPage,
+    SearchPageError,
+    SearchSkip,
+    discover_files,
+    display_lines,
+    inherited_ignore_rules,
+    snapshot_text,
+)
 from wairu.plugins.line_reader import read_line_page
 from wairu.plugins.text_edits import (
     apply_text_edits,
@@ -60,6 +72,7 @@ _DEFAULT_MAX_GREP_FILE_BYTES: int = 5_000_000  # skip files larger than this in 
 _DEFAULT_MAX_GLOB: int = 1_000  # max paths returned by glob
 _SEARCH_REPLY_BYTES = 64 * 1024
 _GREP_PREVIEW_CHARS = 500
+_SEARCH_SECONDS = 30.0
 PRE_PAGE_GLOB_DESCRIPTION = (
     "Find files whose name matches a glob pattern (e.g. '**/*.py', "
     "'src/**/*.toml'). Recursive by default. Returns matching file paths."
@@ -70,6 +83,9 @@ PRE_PAGE_GREP_DESCRIPTION = (
     "to grep/rg. Searches text files recursively."
 )
 _SEARCH_PAGE_HELP = " Pass next_search to this tool for the next page when present."
+PRE_IGNORE_GLOB_DESCRIPTION = PRE_PAGE_GLOB_DESCRIPTION + _SEARCH_PAGE_HELP
+PRE_IGNORE_GREP_DESCRIPTION = PRE_PAGE_GREP_DESCRIPTION + _SEARCH_PAGE_HELP
+_IGNORE_HELP = " Set include_ignored to false to apply project ignore files."
 
 REVISION_LINE_READER_DESCRIPTION = (
     "Read a text file with optional line offset and limit. Returns lines "
@@ -87,6 +103,7 @@ class FilesPlugin(WairuPlugin):
         max_read_size = 1000000       # max characters per read_file_lines
         max_grep_results = 200        # max matching lines from grep
         max_glob_results = 1000       # max paths from glob
+        search_timeout_seconds = 30  # wall time allowed for a native search page
     """
 
     name = "files"
@@ -101,6 +118,9 @@ class FilesPlugin(WairuPlugin):
         self.max_read_size: int = int(self.config.get("max_read_size", _DEFAULT_MAX_READ))
         self.max_grep_results: int = max(1, int(self.config.get("max_grep_results", _DEFAULT_MAX_GREP)))
         self.max_glob_results: int = max(1, int(self.config.get("max_glob_results", _DEFAULT_MAX_GLOB)))
+        self.search_timeout = float(self.config.get("search_timeout_seconds", _SEARCH_SECONDS))
+        if not math.isfinite(self.search_timeout) or self.search_timeout <= 0:
+            raise ValueError("search_timeout_seconds must be a positive finite duration")
         self._initialized = True
 
     # ------------------------------------------------------------------
@@ -187,7 +207,7 @@ class FilesPlugin(WairuPlugin):
         }
 
     @tool(
-        description=PRE_PAGE_GLOB_DESCRIPTION + _SEARCH_PAGE_HELP,
+        description=PRE_IGNORE_GLOB_DESCRIPTION + _IGNORE_HELP,
         risk_level="low",
         idempotent=True,
         owasp=["A01:2021-Broken Access Control"],
@@ -198,6 +218,7 @@ class FilesPlugin(WairuPlugin):
         path: str = ".",
         max_results: int = 0,
         cursor: str = "",
+        include_ignored: bool = True,
     ) -> dict[str, Any]:
         """Find files matching a glob pattern.
 
@@ -206,19 +227,15 @@ class FilesPlugin(WairuPlugin):
             path: Root directory to search from.
             max_results: Page size up to the configured ceiling (0 uses the ceiling).
             cursor: Continuation returned by a previous page.
+            include_ignored: Search ignored paths as usual. False applies project ignore rules.
 
         Returns:
             Dict with ``pattern``, ``path``, ``count`` and ``matches`` (list of paths).
         """
-        stop = Event()
-        try:
-            return await asyncio.to_thread(self._glob, pattern, path, max_results, cursor, stop)
-        except SearchPageError as exc:
-            return {"error": str(exc), "code": exc.code}
-        finally:
-            stop.set()
+        return await self._run_search(self._glob, pattern, path, max_results, cursor, include_ignored)
 
-    def _glob(self, pattern: str, path: str, max_results: int, cursor: str, stop: Event) -> dict[str, Any]:
+    def _glob(self, pattern: str, path: str, max_results: int, cursor: str, include_ignored: bool,
+              budget: SearchBudget) -> dict[str, Any]:
         try:
             resolved = self._resolve(path)
         except PermissionError as exc:
@@ -235,8 +252,14 @@ class FilesPlugin(WairuPlugin):
         skipped = Counter()
         cap = min(max_results, self.max_glob_results) if max_results > 0 else self.max_glob_results
         query = {"pattern": pattern, "path": str(resolved)}
+        if not include_ignored:
+            query["include_ignored"] = False
         page = SearchPage("glob", query, cursor, count_limit=cap, byte_limit=_SEARCH_REPLY_BYTES)
-        for found in discover_files(resolved, parsed, recursive=len(parsed.parts) == 1, stop=stop, skipped=skipped):
+        rules = None if include_ignored else self._ignore_rules(resolved, directory=True, budget=budget)
+        files = discover_files(
+            resolved, parsed, recursive=len(parsed.parts) == 1, budget=budget, skipped=skipped, rules=rules,
+        ) if include_ignored or rules is not None else ()
+        for found in files:
             if not self._search_path_current(found):
                 skipped["unavailable_file"] += 1
                 continue
@@ -253,7 +276,7 @@ class FilesPlugin(WairuPlugin):
         }
 
     @tool(
-        description=PRE_PAGE_GREP_DESCRIPTION + _SEARCH_PAGE_HELP,
+        description=PRE_IGNORE_GREP_DESCRIPTION + _IGNORE_HELP,
         risk_level="low",
         idempotent=True,
         owasp=["A01:2021-Broken Access Control"],
@@ -265,6 +288,7 @@ class FilesPlugin(WairuPlugin):
         include: str = "*",
         max_results: int = 0,
         cursor: str = "",
+        include_ignored: bool = True,
     ) -> dict[str, Any]:
         """Search file contents with a regex.
 
@@ -274,20 +298,28 @@ class FilesPlugin(WairuPlugin):
             include: Glob pattern to filter files (default: all files).
             max_results: Match cap up to the configured ceiling (0 uses the ceiling).
             cursor: Continuation returned by a previous page.
+            include_ignored: Search ignored paths as usual. False applies project ignore rules.
 
         Returns:
             Dict with ``pattern``, ``count`` and ``matches``. Each match is
             ``{file, line, content, revision, column, end_column, content_offset, next_read}``.
         """
-        stop = Event()
+        return await self._run_search(self._grep, pattern, path, include, max_results, cursor, include_ignored)
+
+    async def _run_search(self, operation, *args) -> dict[str, Any]:
+        budget = SearchBudget(self.search_timeout)
         try:
-            return await asyncio.to_thread(self._grep, pattern, path, include, max_results, cursor, stop)
+            async with asyncio.timeout(self.search_timeout):
+                return await asyncio.to_thread(operation, *args, budget)
+        except TimeoutError:
+            return {"error": "The search ran out of time. Narrow the path or pattern and retry.", "code": "search_timeout"}
         except SearchPageError as exc:
             return {"error": str(exc), "code": exc.code}
         finally:
-            stop.set()
+            budget.stop.set()
 
-    def _grep(self, pattern: str, path: str, include: str, max_results: int, cursor: str, stop: Event) -> dict[str, Any]:
+    def _grep(self, pattern: str, path: str, include: str, max_results: int, cursor: str, include_ignored: bool,
+              budget: SearchBudget) -> dict[str, Any]:
         try:
             resolved = self._resolve(path)
         except PermissionError as exc:
@@ -297,8 +329,8 @@ class FilesPlugin(WairuPlugin):
             return {"error": f"Path not found: {path}"}
 
         try:
-            regex = re.compile(pattern)
-        except re.error as exc:
+            pattern_regex = regex.compile(pattern, regex.VERSION0)
+        except (regex.error, ValueError, OverflowError, RecursionError) as exc:
             return {"error": f"Invalid regex: {exc}"}
 
         parsed = Path(include or "*")
@@ -306,25 +338,30 @@ class FilesPlugin(WairuPlugin):
             return {"error": "Include pattern must be relative and stay under the search directory"}
         cap = min(max_results, self.max_grep_results) if max_results > 0 else self.max_grep_results
         skipped = Counter()
-        if resolved.is_file():
-            files = iter((resolved,))
-        elif resolved.is_dir():
-            files = discover_files(resolved, parsed, recursive=True, stop=stop, skipped=skipped)
-        else:
+        directory = resolved.is_dir()
+        if not directory and not resolved.is_file():
             return {"error": f"Search path is not a regular file or directory: {path}"}
 
         query = {"pattern": pattern, "path": str(resolved), "include": include or "*"}
+        if not include_ignored:
+            query["include_ignored"] = False
         page = SearchPage("grep", query, cursor, count_limit=cap, byte_limit=_SEARCH_REPLY_BYTES)
+        rules = None if include_ignored else self._ignore_rules(resolved, directory=directory, budget=budget)
+        if not include_ignored and rules is None:
+            files = ()
+        elif directory:
+            files = discover_files(resolved, parsed, recursive=True, budget=budget, skipped=skipped, rules=rules)
+        else:
+            files = (resolved,)
         files_searched = 0
         pinned = getattr(getattr(self, "worker_checkout", None), "read_revision", None)
         for file_path in files:
-            if stop.is_set():
-                raise asyncio.CancelledError
+            budget.check()
             try:
                 str(file_path).encode("utf-8")
                 if not self._search_path_current(file_path):
                     raise SearchSkip("unavailable_file")
-                payload = snapshot_text(file_path, _DEFAULT_MAX_GREP_FILE_BYTES, stop)
+                payload = snapshot_text(file_path, _DEFAULT_MAX_GREP_FILE_BYTES, budget.stop)
                 revision = byte_revision(payload) if pinned else None
                 if pinned and revision != pinned:
                     raise SearchSkip("admitted_revision_changed")
@@ -340,9 +377,7 @@ class FilesPlugin(WairuPlugin):
 
             files_searched += 1
             for lineno, line in enumerate(display_lines(payload), start=1):
-                if stop.is_set():
-                    raise asyncio.CancelledError
-                if (found := regex.search(line)) is None:
+                if (found := budget.match(pattern_regex, line)) is None:
                     continue
                 revision = revision or byte_revision(payload)
                 start = max(0, min(found.start() - 100, len(line) - _GREP_PREVIEW_CHARS))
@@ -364,6 +399,20 @@ class FilesPlugin(WairuPlugin):
             **page.fields(max_results),
             **({"skipped": dict(skipped)} if skipped else {}),
         }
+
+    def _ignore_rules(self, path: Path, *, directory: bool, budget: SearchBudget) -> IgnoreRules | None:
+        checkout = getattr(self, "worker_checkout", None)
+        if getattr(checkout, "read_revision", None):
+            # An accelerated single-file review has no sibling-file read grant.
+            return IgnoreRules()
+        roots = [Path(root).expanduser().resolve() for root in self.allowed_dirs]
+        if checkout and getattr(checkout, "root", None):
+            roots.append(checkout.root)
+        scope = max((root for root in roots if path.is_relative_to(root)), key=lambda root: len(root.parts), default=None)
+        if scope is None:
+            cwd = Path.cwd().resolve()
+            scope = cwd if path.is_relative_to(cwd) else path if directory else path.parent
+        return inherited_ignore_rules(scope, path, directory=directory, budget=budget)
 
     def _search_path_current(self, path: Path) -> bool:
         try:

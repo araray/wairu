@@ -111,15 +111,18 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         print_cmd.CODING_RECEIPT_VERSION = 1
         tool_dispatch.ToolDispatcher._retains_tool_requests = lambda self: False
     historic_reader = workspace / "historic-reader"
-    historic_search = (workspace / "historic-search").exists()
+    historic_search = workspace / "historic-search"
+    search_version = historic_search.read_text() if historic_search.exists() else None
     revision_aware = historic_reader.exists() and historic_reader.read_text() == "revision"
     if crash and historic_reader.exists():
         install_pre_column_reader(revision_aware=revision_aware)
-    if crash and historic_search:
+    if crash and search_version is not None:
         from wairu.plugins.builtin.files import FilesPlugin
 
         get_tools = FilesPlugin.get_tools
-        FilesPlugin.get_tools = lambda self: tool_dispatch._catalog_before_search_pages(get_tools(self))
+        restore = (tool_dispatch._catalog_before_search_ignores if search_version == "paged"
+                   else tool_dispatch._catalog_before_search_pages)
+        FilesPlugin.get_tools = lambda self: restore(get_tools(self))
     get_context_window = MemoryManager._get_precise_context_length
     spill_fixture = (workspace / "feedback-spill").exists()
     reject_compact = (workspace / "reject-compact").exists()
@@ -181,15 +184,18 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             if revision_aware:
                 expected.update({"column_offset", "expected_revision"})
             assert set(reader.parameters["properties"]) == expected
-        if historic_search and tools:
+        if search_version is not None and tools:
             from wairu.sessions.journal import contract_digest
 
             assert {
                 tool.name: contract_digest(tool.model_dump(mode="json")) for tool in tools if tool.name in {"grep", "glob"}
-            } == {
+            } == ({
+                "glob": "14a406f15a9fd37da6985bceef5de7ed57622d99ee15f044bbf82efe72d0bc78",
+                "grep": "84c5e9559e6bc18d341873f864150281423d9fd2a49f935bed304b36bc0821cc",
+            } if search_version == "paged" else {
                 "glob": "cda80c090c61ef71e676bf6501507e68a498c1c393fb60f9f4a3dfdb7d5e3314",
                 "grep": "d9923a0f0837c7daff3c3aa836d479991d61c6eae484e31a7f3dd75edf664b5f",
-            }
+            })
         assert sum(m.role == "user" and m.content == PROMPT for m in context) == 1
         schema_case = Path("structured-case")
         if schema_case.exists():
@@ -245,17 +251,17 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     reached.set()
                     await asyncio.Event().wait()
                 name, args = "run_command", {"command": f"{shlex.quote(sys.executable)} verify.py"}
-                if historic_search:
+                if search_version is not None:
                     name, args = "grep", {"pattern": "value", "include": "*.py", "max_results": 1}
                 if Path("shell-timeout").exists():
                     args["timeout"] = 1
-            elif historic_search and names[-1] == "grep":
+            elif search_version is not None and names[-1] == "grep":
                 page = json.loads(last.content)
-                assert page["truncated"] and "next_search" not in page
+                assert page["truncated"] and ("next_search" in page) == (search_version == "paged")
                 name, args = "run_command", {"command": f"{shlex.quote(sys.executable)} verify.py"}
             elif names[-1] == "run_command":
                 expected = ["read_file_lines", handoff_tool or "patch_file"]
-                if historic_search:
+                if search_version is not None:
                     expected.append("grep")
                 assert names == [*expected, "run_command"]
                 expected_ids = ["wire/id"] * 3 if Path("reuse-ids").exists() else names
@@ -985,8 +991,9 @@ def test_saved_coding_catalog_uses_its_previous_reader_after_upgrade(workspace, 
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
 
 
-def test_saved_coding_catalog_uses_previous_search_schemas_after_upgrade(workspace):
-    (workspace / "historic-search").touch()
+@pytest.mark.parametrize("version", ["unpaged", "paged"])
+def test_saved_coding_catalog_uses_previous_search_schemas_after_upgrade(workspace, version):
+    (workspace / "historic-search").write_text(version)
     turn = interrupted(workspace, "patch_file")
     code, result, _ = run_host(workspace, ["--resume-turn", turn.id])
     assert code == 0 and result["response"] == "Verified the edit.", result

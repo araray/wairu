@@ -40,6 +40,8 @@ dependencies = [
     "referencing>=0.28.4",
     "aiofiles>=24.0.0",
     "python-dateutil>=2.9,<5",
+    "pathspec>=0.12.1",
+    "regex>=2024.5.10",
 ]
 
 [project.optional-dependencies]

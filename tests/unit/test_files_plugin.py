@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -162,6 +164,27 @@ class TestGrep:
         result = await initialized_plugin.grep(pattern="(unclosed", path=str(tmp_path))
         assert "error" in result
 
+    async def test_a_line_timeout_returns_no_partial_page_and_the_next_search_works(self, initialized_plugin, tmp_path, monkeypatch):
+        from wairu.plugins.builtin import files
+
+        target = tmp_path / "mixed.txt"
+        target.write_text("hit first\ncheck later\n")
+        compile_regex = files.regex.compile
+        first = compile_regex("hit")
+
+        class Matcher:
+            def search(self, line, *, concurrent, timeout):
+                assert concurrent and 0 < timeout <= 0.5
+                if line == "check later":
+                    raise TimeoutError
+                return first.search(line)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(files.regex, "compile", lambda pattern, flags: Matcher())
+            result = await initialized_plugin.grep("hit", str(target))
+        assert result["code"] == "search_timeout" and "matches" not in result and "next_search" not in result
+        assert (await initialized_plugin.grep("hit", str(target)))["count"] == 1
+
     async def test_grep_reports_clamped_caps_binary_and_meaningful_long_line_excerpt(self, plugin, tmp_path):
         plugin.config["max_grep_results"] = 1
         await plugin.initialize()
@@ -238,6 +261,7 @@ class TestGrep:
         assert (await initialized_plugin.grep(**cursor))["matches"][0]["file"] == str(b)
         a.write_text("hit a\nother bytes changed\n")
         assert (await initialized_plugin.grep(**cursor))["code"] == "search_changed"
+
         a.unlink()
         b.unlink()
         assert (await initialized_plugin.grep(**cursor))["code"] == "search_changed"
@@ -272,6 +296,85 @@ class TestGrep:
         result = await tool.grep("hit", str(original / "test.txt"))
         assert swapped and result["matches"] == []
         assert result["skipped"] == {"unavailable_file": 1}
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_search_deadline_and_cancellation_release_the_worker(cancel, initialized_plugin, tmp_path, monkeypatch):
+    from wairu.plugins.builtin import files
+
+    started, retired = Event(), Event()
+    path = tmp_path / "healthy.txt"
+    path.write_text("healthy match\n")
+
+    def held_scan(*args, budget, **kwargs):
+        started.set()
+        try:
+            while not budget.stop.wait(0.005):
+                budget.check()
+            budget.check()
+        finally:
+            retired.set()
+
+    monkeypatch.setattr(files, "discover_files", held_scan)
+    initialized_plugin.search_timeout = 5 if cancel else 0.15
+    task = asyncio.create_task(initialized_plugin.glob("*", str(tmp_path)))
+    assert await asyncio.to_thread(started.wait, 2)
+    assert (await initialized_plugin.grep("healthy", str(path)))["count"] == 1
+    if cancel:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        result = await asyncio.wait_for(task, timeout=2)
+        assert result["code"] == "search_timeout" and "next_search" not in result
+    assert await asyncio.to_thread(retired.wait, 2)
+
+
+async def test_search_prunes_ignored_trees_and_applies_nested_rules_to_each_page(initialized_plugin, tmp_path, monkeypatch):
+    from wairu.plugins import lexical_search
+
+    generated = tmp_path / "generated"
+    nested = tmp_path / "src"
+    generated.mkdir()
+    nested.mkdir()
+    git_rules = tmp_path / ".gitignore"
+    git_rules.write_text("/generated/\nblocked.txt\nsrc/extra.txt\n")
+    (tmp_path / ".rgignore").write_text("!src/extra.txt\n")
+    (nested / ".ignore").write_text("*.txt\n!keep.txt\n")
+    for name in ("a.txt", "blocked.txt", "generated/result.txt", "src/keep.txt", "src/extra.txt", "src/skipped.txt"):
+        (tmp_path / name).write_text("marker\n")
+    assert (await initialized_plugin.glob("*.txt", str(tmp_path)))["count"] == 6
+
+    open_directory = lexical_search.open_canonical_directory
+
+    def checked_directory(path):
+        if path == generated:
+            pytest.fail("An ignored directory must be pruned before opening it")
+        return open_directory(path)
+
+    monkeypatch.setattr(lexical_search, "open_canonical_directory", checked_directory)
+    glob = await initialized_plugin.glob("*.txt", str(tmp_path), include_ignored=False)
+    assert glob["matches"] == [str(tmp_path / name) for name in ("a.txt", "src/extra.txt", "src/keep.txt")]
+    scoped = await initialized_plugin.glob("*.txt", str(nested), include_ignored=False)
+    assert scoped["matches"] == glob["matches"][1:]
+    assert (await initialized_plugin.glob("*.txt", str(generated), include_ignored=False))["matches"] == []
+    assert (await initialized_plugin.grep("marker", str(tmp_path / "blocked.txt"), include_ignored=False))["matches"] == []
+
+    first = await initialized_plugin.grep("marker", str(tmp_path), "*.txt", max_results=1, include_ignored=False)
+    assert first["matches"][0]["file"] == str(tmp_path / "a.txt")
+    cursor = first["next_search"]
+    assert cursor["include_ignored"] is False
+    assert (await initialized_plugin.grep(**{**cursor, "include_ignored": True}))["code"] == "invalid_search_cursor"
+    git_rules.write_text("/generated/\nblocked.txt\nsrc/extra.txt\na.txt\n")
+    assert (await initialized_plugin.grep(**cursor))["code"] == "search_changed"
+
+
+async def test_unreadable_project_rules_do_not_silently_expand_filtered_search(initialized_plugin, tmp_path):
+    (tmp_path / ".ignore").write_bytes(b"\xff\xff")
+    (tmp_path / "candidate.txt").write_text("content\n")
+    filtered = await initialized_plugin.glob("*.txt", str(tmp_path), include_ignored=False)
+    assert filtered["code"] == "ignore_rules_unavailable" and "matches" not in filtered
+    assert (await initialized_plugin.glob("*.txt", str(tmp_path)))["count"] == 1
 
 
 class TestReadFileLines:

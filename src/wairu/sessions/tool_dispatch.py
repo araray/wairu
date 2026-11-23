@@ -396,19 +396,25 @@ def _catalog_before_column_reads(definitions: list[Any]) -> list[Any]:
 
 
 def _catalog_before_search_pages(definitions: list[Any]) -> list[Any]:
-    from wairu.plugins.builtin.files import PRE_PAGE_GLOB_DESCRIPTION, PRE_PAGE_GREP_DESCRIPTION, FilesPlugin
+    from wairu.plugins.builtin.files import (
+        PRE_IGNORE_GLOB_DESCRIPTION,
+        PRE_IGNORE_GREP_DESCRIPTION,
+        PRE_PAGE_GLOB_DESCRIPTION,
+        PRE_PAGE_GREP_DESCRIPTION,
+        FilesPlugin,
+    )
 
     prior = {
-        "glob": (FilesPlugin.glob, PRE_PAGE_GLOB_DESCRIPTION, {"cursor", "max_results"}),
-        "grep": (FilesPlugin.grep, PRE_PAGE_GREP_DESCRIPTION, {"cursor"}),
+        "glob": (FilesPlugin.glob, PRE_IGNORE_GLOB_DESCRIPTION, PRE_PAGE_GLOB_DESCRIPTION, {"cursor", "max_results"}),
+        "grep": (FilesPlugin.grep, PRE_IGNORE_GREP_DESCRIPTION, PRE_PAGE_GREP_DESCRIPTION, {"cursor"}),
     }
     catalog = []
-    for td in definitions:
+    for td in _catalog_before_search_ignores(definitions):
         if td.name in prior:
-            handler, description, added = prior[td.name]
+            handler, paged_description, description, added = prior[td.name]
             if (
                 getattr(getattr(td, "handler", None), "__func__", None) is handler
-                and td.description == handler._tool_definition.description
+                and td.description == paged_description
                 and isinstance(td.parameters, dict)
                 and td.parameters.get("cursor") == {"type": "string", "default": ""}
             ):
@@ -419,12 +425,33 @@ def _catalog_before_search_pages(definitions: list[Any]) -> list[Any]:
     return catalog
 
 
+def _catalog_before_search_ignores(definitions: list[Any]) -> list[Any]:
+    from wairu.plugins.builtin.files import PRE_IGNORE_GLOB_DESCRIPTION, PRE_IGNORE_GREP_DESCRIPTION, FilesPlugin
+
+    prior = {"glob": (FilesPlugin.glob, PRE_IGNORE_GLOB_DESCRIPTION), "grep": (FilesPlugin.grep, PRE_IGNORE_GREP_DESCRIPTION)}
+    catalog = []
+    for td in definitions:
+        if td.name in prior:
+            handler, description = prior[td.name]
+            if (
+                getattr(getattr(td, "handler", None), "__func__", None) is handler
+                and td.description == handler._tool_definition.description
+                and isinstance(td.parameters, dict)
+                and td.parameters.get("include_ignored") == {"type": "boolean", "default": True}
+            ):
+                td = replace(td, description=description, parameters={
+                    key: value for key, value in td.parameters.items() if key != "include_ignored"
+                })
+        catalog.append(td)
+    return catalog
+
+
 def _historical_file_catalogs(definitions: list[Any]) -> Iterable[list[Any]]:
-    without_pages = _catalog_before_search_pages(definitions)
-    if any(current is not prior for current, prior in zip(definitions, without_pages, strict=True)):
-        yield without_pages
-        yield _catalog_before_character_cap(without_pages)
-        yield _catalog_before_column_reads(without_pages)
+    for prior in (_catalog_before_search_ignores(definitions), _catalog_before_search_pages(definitions)):
+        if any(current is not old for current, old in zip(definitions, prior, strict=True)):
+            yield prior
+            yield _catalog_before_character_cap(prior)
+            yield _catalog_before_column_reads(prior)
     yield _catalog_before_character_cap(definitions)
     yield _catalog_before_column_reads(definitions)
 

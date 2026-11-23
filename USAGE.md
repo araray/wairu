@@ -1629,6 +1629,8 @@ Native `grep` searches live files and returns the revision, line and Unicode col
 
 When `glob` or `grep` returns `next_search`, pass that object to the same tool to retrieve the next page. Both tools accept a `max_results` page size. The cursor checks the previously returned matches against the live checkout, including `grep` file revisions. If the tool reports `search_changed`, restart without a cursor.
 
+Both tools include ignored files by default. Set `include_ignored` to `false` to apply project `.gitignore`, `.ignore`, and `.rgignore` rules. If a search reports `search_timeout`, narrow the path or simplify the pattern and retry.
+
 `read_file_lines` can continue within a long line. When the text exceeds the
 configured character budget, pass its `next_read` object back to the same tool.
 The arguments retain the end of the requested range, the next Unicode character
