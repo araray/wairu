@@ -9,6 +9,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from wairu.sessions.coding_receipts import pending_interactive_in
 from wairu.sessions.journal import JournalConflict, UninitializedJournal
+from wairu.sessions.schedule_rules import local_owner_uid
 from wairu.sessions.session_plans import read_plan_in
 from wairu.sessions.worktrees import Worktrees
 
@@ -18,11 +19,15 @@ _TRANSITIONS = {
     "resume": ({"paused"}, "active"),
     "cancel": ({"active", "paused"}, "cancelled"),
 }
-VERIFIED_GOAL_ACTIONS = frozenset({"status", "track", "complete", *_TRANSITIONS})
+VERIFIED_GOAL_ACTIONS = frozenset({"status", "track", "complete", "waive", "revoke-waiver", "history", *_TRANSITIONS})
 _USAGE = (
     "Use /goal status, /goal track ASSIGNMENT PLAN_REVISION DIGEST, "
-    "/goal pause AT, /goal resume AT, /goal cancel AT or /goal complete AT BASE HEAD"
+    "/goal pause AT, /goal resume AT, /goal cancel AT, /goal complete AT BASE HEAD, "
+    "/goal waive AT CHECK REASON, /goal revoke-waiver AT CHECK or /goal history [AFTER]"
 )
+_REASON_LIMIT = 1024
+_HISTORY_PAGE = 20
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 def _stream(workspace, session):
@@ -43,6 +48,7 @@ def _goal_in(db, workspace, session):
     version = body.pop("version", None)
     if type(version) is not int or version != 1:
         raise JournalConflict("Unsupported verified goal contract")
+    body.pop("decision", None)
     return {**body, "at": row["seq"]}
 
 
@@ -54,11 +60,11 @@ def read_verified_goal(journal, workspace, session):
         return {"at": 0, "state": "inactive"}
 
 
-def _append(journal, db, workspace, session, goal, kind, body):
+def _append(journal, db, workspace, session, goal, kind, body, *, decision=None):
     seq = journal.append_in_transaction(
         db, stream=_stream(workspace, session), workspace=workspace, parent=session, category=_CATEGORY,
         expected_tail=goal["at"], command=f"{kind}/{goal['at'] + 1}", kind=kind,
-        body={"version": 1, **body},
+        body={"version": 1, **body, **({"decision": decision} if decision is not None else {})},
     )
     return {**body, "at": seq}
 
@@ -122,25 +128,130 @@ def _transition(journal, workspace, session, action, at):
         )
 
 
-def _complete(journal, workspace, session, at, base, head):
+def _require_active(journal, workspace, session, at):
     goal = read_verified_goal(journal, workspace, session)
     if goal["at"] != at or goal["state"] != "active":
         raise JournalConflict("The goal is not active at that revision. Use /goal status.")
+    return goal
+
+
+def _require_evidence_admission(db, workspace, session, goal):
+    if _goal_in(db, workspace, session) != goal:
+        raise JournalConflict("The goal changed while checking verification. Use /goal status.")
+    _require_idle(db, workspace, session)
+    pin = goal["plan"]
+    _require_plan(db, workspace, session, pin["revision"], pin["digest"], at=pin["at"])
+
+
+def _waiver_basis(goal, evidence, check):
+    return {
+        "goal_id": goal["id"], "plan": goal["plan"], "assignment": goal["assignment"],
+        "profile_sha256": goal["profile_sha256"], "base": evidence["base"], "head": evidence["head"],
+        "round": evidence.get("round"), "check": check,
+    }
+
+
+def _eligible_waiver(goal, evidence, check):
+    waiver = goal.get("waivers", {}).get(check["name"])
+    if waiver and waiver["basis"] == _waiver_basis(goal, evidence, check):
+        return waiver
+    return None
+
+
+def _waive(journal, workspace, session, at, criterion, reason):
+    if not reason or len(reason.encode()) > _REASON_LIMIT or _CONTROL.search(reason):
+        raise ValueError("Enter a one-line waiver reason of up to 1024 UTF-8 bytes")
+    goal = _require_active(journal, workspace, session, at)
+    observed = goal.get("evidence", {})
+    check = next((check for check in observed.get("checks", []) if check["name"] == criterion), None)
+    if check is None or check["state"] == "passed":
+        raise ValueError("Observe the candidate with /goal complete, then choose a non-passing required check")
+    worktrees = Worktrees(journal, Path(workspace))
+    with worktrees.current_verification(
+        goal["assignment"], observed["base"], observed["head"], goal["profile_sha256"],
+    ) as evidence:
+        current = next((row for row in evidence["checks"] if row["name"] == criterion), None)
+        basis = _waiver_basis(goal, observed, check)
+        if basis != _waiver_basis(goal, evidence, current):
+            raise JournalConflict("The check evidence changed. Observe the latest round with /goal complete.")
+        with journal.transaction(write=True) as db:
+            _require_evidence_admission(db, workspace, session, goal)
+            operator = local_owner_uid()
+            previous = _eligible_waiver(goal, observed, check)
+            if previous and previous["reason"] == reason and previous["operator_uid"] == operator:
+                return goal
+            waiver = {"at": goal["at"] + 1, "reviewed_at": at, "basis": basis,
+                      "operator_uid": operator, "reason": reason}
+            return _append(
+                journal, db, workspace, session, goal, "goal.waived",
+                {**_body(goal), "waivers": {**goal.get("waivers", {}), criterion: waiver}}, decision=waiver,
+            )
+
+
+def _revoke_waiver(journal, workspace, session, at, criterion):
+    with journal.transaction(write=True) as db:
+        goal = _goal_in(db, workspace, session)
+        if goal["at"] != at or goal["state"] not in {"active", "paused"}:
+            raise JournalConflict("The goal state or revision changed. Use /goal status.")
+        waivers = dict(goal.get("waivers", {}))
+        if not (revoked := waivers.pop(criterion, None)):
+            raise ValueError("The current goal has no waiver for that check")
+        return _append(
+            journal, db, workspace, session, goal, "goal.waiver_revoked", {**_body(goal), "waivers": waivers},
+            decision={"criterion": criterion, "waiver_at": revoked["at"], "reviewed_at": at,
+                      "operator_uid": local_owner_uid()},
+        )
+
+
+def _completion(goal, evidence):
+    if [check["name"] for check in evidence["checks"]] != goal["criteria"]:
+        raise JournalConflict("Verification differs from the goal's required checks")
+    criteria = []
+    for check in evidence["checks"]:
+        if check["state"] == "passed":
+            criteria.append(check)
+        elif waiver := _eligible_waiver(goal, evidence, check):
+            criteria.append({"name": check["name"], "state": "waived", "waiver_at": waiver["at"]})
+        else:
+            return None
+    return {"state": "waived", "criteria": criteria}
+
+
+def _complete(journal, workspace, session, at, base, head):
+    goal = _require_active(journal, workspace, session, at)
     worktrees = Worktrees(journal, Path(workspace))
     with worktrees.current_verification(goal["assignment"], base, head, goal["profile_sha256"]) as evidence:
         with journal.transaction(write=True) as db:
-            if _goal_in(db, workspace, session) != goal:
-                raise JournalConflict("The goal changed while checking verification. Use /goal status.")
-            _require_idle(db, workspace, session)
-            pin = goal["plan"]
-            _require_plan(db, workspace, session, pin["revision"], pin["digest"], at=pin["at"])
-            if evidence["state"] == "passed":
-                return _append(journal, db, workspace, session, goal, "goal.completed",
-                               {**_body(goal), "state": "completed", "evidence": evidence})
+            _require_evidence_admission(db, workspace, session, goal)
+            completion = _completion(goal, evidence) if evidence["state"] != "passed" else None
+            if evidence["state"] == "passed" or completion:
+                return _append(
+                    journal, db, workspace, session, goal, "goal.completed",
+                    {**_body(goal), "state": "completed", "evidence": evidence,
+                     **({"completion": completion} if completion else {})},
+                )
             if evidence == goal.get("evidence"):
                 return goal
             return _append(journal, db, workspace, session, goal, "goal.evidence",
                            {**_body(goal), "evidence": evidence})
+
+
+def _history(journal, workspace, session, after):
+    goal = read_verified_goal(journal, workspace, session)
+    rows = (
+        journal.events(workspace, _CATEGORY, _stream(workspace, session), after=after, limit=_HISTORY_PAGE + 1)
+        if goal["at"] else []
+    )
+    events = []
+    for row in rows[:_HISTORY_PAGE]:
+        body = row["body"]
+        event = {"at": row["seq"], "time": row["at"], "event": row["kind"], "state": body["state"], "id": body["id"]}
+        if row["kind"] in {"goal.waived", "goal.waiver_revoked"}:
+            event["decision"] = body["decision"]
+        if row["kind"] == "goal.completed" and "completion" in body:
+            event["completion"] = body["completion"]
+        events.append(event)
+    return {"events": events, "next_after": events[-1]["at"] if len(rows) > _HISTORY_PAGE else None}
 
 
 def _revision(value):
@@ -150,7 +261,14 @@ def _revision(value):
 
 
 def verified_goal_command(journal, workspace, session, arguments):
-    action, *parts = (arguments.strip() or "status").split()
+    action, *rest = (arguments.strip() or "status").split(maxsplit=1)
+    if action == "waive" and rest:
+        parts = rest[0].split(maxsplit=2)
+        if len(parts) == 3:
+            at, criterion, reason = parts
+            return _waive(journal, workspace, session, _revision(at), criterion, reason)
+        raise ValueError(_USAGE)
+    parts = rest[0].split() if rest else []
     if action == "status" and not parts:
         return read_verified_goal(journal, workspace, session)
     if action == "track" and len(parts) == 3:
@@ -162,10 +280,27 @@ def verified_goal_command(journal, workspace, session, arguments):
     if action == "complete" and len(parts) == 3:
         at, base, head = parts
         return _complete(journal, workspace, session, _revision(at), base, head)
+    if action == "revoke-waiver" and len(parts) == 2:
+        return _revoke_waiver(journal, workspace, session, _revision(parts[0]), parts[1])
+    if action == "history" and len(parts) <= 1:
+        return _history(journal, workspace, session, _revision(parts[0]) if parts else 0)
     raise ValueError(_USAGE)
 
 
 def format_verified_goal(goal):
+    if "events" in goal:
+        lines = ["Verified goal history"]
+        for event in goal["events"]:
+            line = f"#{event['at']} · {event['event']} · {event['state']}"
+            if decision := event.get("decision"):
+                if basis := decision.get("basis"):
+                    line += f" · {basis['check']['name']} · {decision['reason']}"
+                else:
+                    line += f" · {decision['criterion']} · waiver #{decision['waiver_at']}"
+            lines.append(line)
+        if goal["next_after"] is not None:
+            lines.append(f"More history · /goal history {goal['next_after']}")
+        return "\n".join(lines)
     if goal["state"] == "inactive":
         return "No verified goal. Use /goal track ASSIGNMENT PLAN_REVISION DIGEST after accepting a plan."
     plan = goal["plan"]
@@ -180,9 +315,14 @@ def format_verified_goal(goal):
         lines.append(f"Verification {evidence['state']} · {evidence['base']} → {evidence['head']}")
         if evidence.get("round"):
             lines.append(f"Verifier round {evidence['round']}")
+    if goal.get("completion", {}).get("state") == "waived":
+        lines.append("Completion includes operator waivers")
     checks = {check["name"]: check for check in evidence.get("checks", [])}
     for name in goal["criteria"]:
         check = checks.get(name, {})
         receipt = f" · receipt #{check['seq']}" if "seq" in check else ""
         lines.append(f"  {name} · {check.get('state', 'pending')}{receipt}")
+        if waiver := goal.get("waivers", {}).get(name):
+            label = "waiver" if check and _eligible_waiver(goal, evidence, check) else "earlier waiver"
+            lines.append(f"    {label} #{waiver['at']} · {waiver['reason']}")
     return "\n".join(lines)

@@ -181,6 +181,25 @@ the same operands. `/goal pause AT`, `/goal resume AT` and `/goal cancel AT`
 record lifecycle changes using the displayed revision. A paused goal can
 observe a verifier finish and can resume later in the same session.
 
+##### Waive a goal criterion
+
+Run `goal complete` to record the current check results. To accept the
+candidate with a specific non-passing check, use its name and the new `at`
+revision, then give a one-line reason.
+
+```sh
+wairu goal waive "$goal_revision" "$check" "Reason for this exception" --session "$session"
+wairu goal status --session "$session"
+wairu goal complete "$new_goal_revision" "$base" "$head" --session "$session"
+```
+
+The waiver covers that exact candidate and check result. After a new round,
+review its results and make a fresh decision. Before completion you can run
+`goal revoke-waiver AT CHECK`, and `goal history` shows the decisions by
+revision. AVUI and ACP support the same commands as `/goal waive`,
+`/goal revoke-waiver`, and `/goal history`. Managed worktree review evaluates
+its own passing checks before publication.
+
 #### Budget a recorded interactive run
 
 Choose an existing workspace budget and a priced Kimi or DeepSeek Chat

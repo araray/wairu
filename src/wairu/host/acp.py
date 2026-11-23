@@ -908,6 +908,8 @@ class WairuAcp:
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     raise _invalid(str(exc)) from exc
                 await bridge.send_text(format_verified_goal(goal))
+                if "events" in goal:
+                    return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/goalHistory": goal})
                 return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/goal": {
                     key: value for key, value in goal.items() if key != "objective"
                 }})

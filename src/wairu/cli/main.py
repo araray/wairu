@@ -945,7 +945,8 @@ def goal(
         progress Show goal progress
         clear    Clear all goals
 
-    Recorded session actions use --session SESSION with status, track, pause, resume, cancel or complete.
+    Recorded session actions use --session SESSION with status, track, pause,
+    resume, cancel, complete, waive, revoke-waiver or history.
 
     [bold]Examples:[/bold]
         wairu goal list

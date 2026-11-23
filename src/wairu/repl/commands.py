@@ -352,7 +352,9 @@ class REPLCommandHandler:
             "/goal clear      Clear current goal\n"
             "/goal status     Inspect the current verified goal\n"
             "/goal track ASSIGNMENT PLAN_REVISION DIGEST\n"
-            "/goal complete AT BASE HEAD, or /goal pause|resume|cancel AT"
+            "/goal complete AT BASE HEAD, or /goal pause|resume|cancel AT\n"
+            "/goal waive AT CHECK REASON or /goal revoke-waiver AT CHECK\n"
+            "/goal history [AFTER]"
         ),
     )
     async def _cmd_goal(self, args: str) -> bool:

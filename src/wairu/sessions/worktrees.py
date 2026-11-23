@@ -688,8 +688,11 @@ class Worktrees:
                        "checks": [{"name": check["name"], "state": "pending"} for check in profile["checks"]]}
                 return
             summary = round_summary(profile, latest, verifier_runs(events))
-            if summary["state"] == "passed":
-                runs = check_profile_receipts(events, profile, base, head, [], approving=True, required=True)
+            passing = [check["seq"] for check in summary["checks"] if check["state"] == "passed"]
+            if passing:
+                runs = check_profile_receipts(
+                    events, profile, base, head, passing, approving=True, required=summary["state"] == "passed",
+                )
                 expected = {check["name"]: check for check in profile["checks"]}
                 if any(
                     run["argv"] != expected[run["check"]]["argv"]

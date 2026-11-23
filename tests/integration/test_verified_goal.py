@@ -9,8 +9,15 @@ from uuid import uuid4
 
 import pytest
 
-from tests.integration.test_acp_recorded import EditorClient, _initialize, _new, _prompt, acp
-from tests.integration.test_managed_worktrees import git, write_commit
+from tests.integration.test_acp_recorded import (
+    EditorClient,
+    _initialize,
+    _messages,
+    _new,
+    _prompt,
+    acp,
+)
+from tests.integration.test_managed_worktrees import approval_args, git, write_commit
 from tests.integration.test_reviewed_plan import DRAFT
 from tests.integration.test_reviewed_plan import plan_host as plan_host
 
@@ -62,14 +69,8 @@ def candidate(plan_host):
     return cli, assignment, checkout, state, entered
 
 
-@pytest.mark.skipif(os.name != "posix", reason="exercises a real AVUI terminal and independent verifier process")
-async def test_verified_goal_requires_current_receipts_across_cli_editor_and_terminal(plan_host, candidate):
-    from replacement_interactive import Peer
-
-    pytest.importorskip("avui")
-    workspace, connect, model, transport, command, env = plan_host
-    cli, assignment, checkout, state, entered = candidate
-
+async def _track_goal(plan_host, assignment, *, check_model_claim=False):
+    workspace, connect, model, transport, _, _ = plan_host
     def answer(body):
         messages = body["messages"]
         if transport.TITLE in json.dumps(messages) and not body.get("tools"):
@@ -93,10 +94,22 @@ async def test_verified_goal_requires_current_receipts_across_cli_editor_and_ter
         goal = tracked.field_meta["wairu.dev/goal"]
         assert goal["state"] == "active" and goal["criteria"] == ["syntax", "behavior"]
         assert goal["plan"]["digest"] == digest
-        # A provider's completion claim leaves the durable goal untouched.
-        await _prompt(connection, session_id, "Report whether the goal is complete.")
-        status = await _prompt(connection, session_id, "/goal status")
-        assert status.field_meta["wairu.dev/goal"] == goal
+        if check_model_claim:
+            # A provider's completion claim leaves the durable goal untouched.
+            await _prompt(connection, session_id, "Report whether the goal is complete.")
+            status = await _prompt(connection, session_id, "/goal status")
+            assert status.field_meta["wairu.dev/goal"] == goal
+    return session_id, goal
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises a real AVUI terminal and independent verifier process")
+async def test_verified_goal_requires_current_receipts_across_cli_editor_and_terminal(plan_host, candidate):
+    from replacement_interactive import Peer
+
+    pytest.importorskip("avui")
+    workspace, connect, _, transport, command, env = plan_host
+    cli, assignment, checkout, state, entered = candidate
+    session_id, goal = await _track_goal(plan_host, assignment, check_model_claim=True)
 
     async def goal_cli(*args, code=0):
         return await asyncio.to_thread(cli, "goal", *args, "--session", session_id, code=code)
@@ -184,3 +197,93 @@ async def test_verified_goal_requires_current_receipts_across_cli_editor_and_ter
     assert completed["profile_sha256"] == assignment["verification_profile"]["sha256"]
     assert await goal_cli("status") == completed
     assert (workspace / "answer.py").read_text() == "value = 1\n"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises a real AVUI terminal")
+async def test_waiver_survives_reconnect_but_cannot_cover_a_new_round_or_worktree_review(plan_host, candidate):
+    from replacement_interactive import Peer
+
+    pytest.importorskip("avui")
+    workspace, connect, _, transport, command, env = plan_host
+    cli, assignment, checkout, _, _ = candidate
+    session_id, goal = await _track_goal(plan_host, assignment)
+    assignment_id, base = assignment["assignment"], assignment["base"]
+    head = await asyncio.to_thread(write_commit, checkout, "answer.py", "value = 0\n")
+    verify = ("worktree", "verify-profile", assignment_id, "--base", base, "--head", head)
+    first = await asyncio.to_thread(cli, *verify, code=1)
+
+    async def goal_cli(*args, code=0):
+        return await asyncio.to_thread(cli, "goal", *args, "--session", session_id, code=code)
+
+    observed = await goal_cli("complete", goal["at"], base, head, code=1)
+    passing_check = await goal_cli("waive", observed["at"], "syntax", "Extra waiver", code=2)
+    assert "non-passing required check" in passing_check
+    reason = "Accept this behavior in the fixture's explicitly reviewed candidate."
+    waived = await goal_cli("waive", observed["at"], "behavior", reason)
+    waiver = waived["waivers"]["behavior"]
+    assert waiver["reviewed_at"] == observed["at"] and waiver["at"] == waived["at"]
+    assert waiver["basis"]["head"] == head and waiver["basis"]["round"] == first["round"]
+    assert waiver["basis"]["check"] == first["checks"][1] and waiver["reason"] == reason
+    assert waiver["operator_uid"] == (os.geteuid() if hasattr(os, "geteuid") else None)
+
+    client = EditorClient(workspace)
+    async with connect(client) as (connection, _):
+        await _initialize(connection)
+        await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        status = await _prompt(connection, session_id, "/goal status")
+        assert status.field_meta["wairu.dev/goal"]["waivers"]["behavior"] == waiver
+        assert f"waiver #{waiver['at']}" in _messages(client, "agent_message_chunk")
+
+    second = await asyncio.to_thread(cli, *verify, "--round-id", uuid4().hex, code=1)
+    stale = await goal_cli("waive", waived["at"], "behavior", "Try using the old evidence", code=2)
+    assert "evidence changed" in stale
+    refreshed = await goal_cli("complete", waived["at"], base, head, code=1)
+    assert refreshed["state"] == "active" and refreshed["evidence"] == second
+
+    client = EditorClient(workspace)
+    async with connect(client) as (connection, _):
+        await _initialize(connection)
+        await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        await _prompt(connection, session_id, "/goal status")
+        assert "earlier waiver" in _messages(client, "agent_message_chunk")
+        renewed = await _prompt(connection, session_id, f"/goal waive {refreshed['at']} behavior {reason}")
+        renewed = renewed.field_meta["wairu.dev/goal"]
+        assert renewed["waivers"]["behavior"]["basis"]["round"] == second["round"]
+
+    revoked = await goal_cli("revoke-waiver", renewed["at"], "behavior")
+    review = await goal_cli("complete", revoked["at"], base, head, code=1)
+    assert review["state"] == "active" and not review["waivers"]
+
+    def waive_from_terminal():
+        with Peer(
+            [*command, "run", "--engine", "lite", "--record-turns", "--session", session_id, "--tui-backend", "avui",
+             "--provider", "deepseek", "--model", transport.MODEL],
+            {**env, "TERM": "xterm-256color"}, workspace, 30, workspace.parent / "waiver-terminal.log",
+        ) as terminal:
+            terminal.terminal(b"Enter sends")
+            terminal.send(f"/goal waive {review['at']} behavior {reason}\r".encode())
+            terminal.terminal(b"waiver #")
+            terminal.send(b"/quit\r")
+            assert terminal.process.wait(timeout=12) == 0
+
+    await asyncio.to_thread(waive_from_terminal)
+    final_waiver = await goal_cli("status")
+    assert final_waiver["waivers"]["behavior"]["reason"] == reason
+    completed = await goal_cli("complete", final_waiver["at"], base, head)
+    assert completed["state"] == "completed" and completed["evidence"] == second
+    assert completed["completion"] == {"state": "waived", "criteria": [
+        second["checks"][0], {"name": "behavior", "state": "waived", "waiver_at": final_waiver["at"]},
+    ]}
+    denied = await asyncio.to_thread(cli, "worktree", *approval_args(assignment_id, base, head), code=2)
+    assert "latest verifier profile round" in denied
+
+    history = await goal_cli("history", waiver["at"])
+    events = {row["at"]: row for row in history["events"]}
+    assert events[renewed["at"]]["decision"] == renewed["waivers"]["behavior"]
+    assert events[revoked["at"]]["decision"]["waiver_at"] == renewed["at"]
+    assert events[completed["at"]]["completion"] == completed["completion"]
+    async with connect(EditorClient(workspace)) as (connection, _):
+        await _initialize(connection)
+        await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        result = await _prompt(connection, session_id, f"/goal history {waiver['at']}")
+        assert result.field_meta["wairu.dev/goalHistory"] == history
