@@ -1466,7 +1466,8 @@ async def test_council_evidence_keeps_claim_on_resize_and_only_drafts_refresh(mo
             compared_index={"id": index_id, "seal_scope": "api-custody"},
         )
 
-    def load(council_id, against, allow_source, number, replace, *, recorded_only, against_index):
+    def load(council_id, against, allow_source, number, replace, *, recorded_only, against_index, stop):
+        assert not stop.is_set()
         calls.append((council_id, against, allow_source, number, replace, recorded_only, against_index))
         return snapshot
 
