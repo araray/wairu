@@ -1,12 +1,47 @@
 """Exercise an atomic MCP profile reload in the real AVUI host."""
 
+import asyncio
 import json
 import os
 import sys
 from pathlib import Path
 from threading import Lock
+from types import SimpleNamespace
 
 import pytest
+
+
+@pytest.mark.asyncio
+async def test_reload_finishes_retiring_sources_after_cancellation(monkeypatch):
+    from wairu.repl import config_reload
+
+    started, finish, disconnected = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def close():
+        started.set()
+        await finish.wait()
+        disconnected.set()
+
+    async def no_pending_turn():
+        return None
+
+    source = SimpleNamespace(server=SimpleNamespace(name="removed"), close=close)
+    published = []
+    session = SimpleNamespace(
+        active_engine="lite", config_path=None, _config={}, _mcp_sources=[source], _rune_catalog=None,
+        _tool_dispatcher=SimpleNamespace(replace_mcp_sources=published.append),
+        _pending_recorded_turn=no_pending_turn,
+    )
+    monkeypatch.setattr(config_reload, "resolve_config", lambda *args, **kwargs: SimpleNamespace(layers=(), values={}, mcp={}))
+    reload_task = asyncio.create_task(config_reload.reload_mcp_configuration(session))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    reload_task.cancel()
+    await asyncio.sleep(0)
+    finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(reload_task, timeout=5)
+    assert published == [[]] and session._mcp_sources == []
+    assert disconnected.is_set()
 
 
 def test_live_reload_keeps_old_tools_on_failure_and_revokes_the_old_grant(tmp_path, monkeypatch):

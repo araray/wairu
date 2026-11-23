@@ -89,5 +89,11 @@ async def reload_mcp_configuration(session) -> str:
         published = True
     finally:
         closing = retired if published else staged
-        await asyncio.gather(*(source.close() for source in closing), return_exceptions=True)
+        if closing:
+            cleanup = asyncio.gather(*(source.close() for source in closing), return_exceptions=True)
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                await asyncio.shield(cleanup)
+                raise
     return f"Reloaded MCP configuration. {len(sources)} enabled servers."
