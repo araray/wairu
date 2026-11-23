@@ -108,6 +108,11 @@ def _check_workflow_batch(effect, opened, request):
 
 def require_parent_effect(db, receipt, effect, *, opened=None):
     """Verify the live parent admission inside the batch-opening transaction."""
+    if "goal" in effect:
+        from wairu.sessions.goal_rounds import require_goal_effect
+
+        require_goal_effect(db, receipt, effect, opened=opened, current=opened is not None)
+        return
     if "workflow" in effect:
         _require_workflow_effect(db, receipt, effect, opened)
         return

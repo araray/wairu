@@ -209,6 +209,8 @@ def request_retry(
         if "workflow" in roster:
             raise ValueError("Resume this review through its original workflow")
         effect = _parent_effect(db, batch)
+        if "goal" in effect:
+            raise ValueError("Resume this writer through its original goal runner")
         if "root_batch" in effect:
             raise ValueError("Request recovery through the original root swarm")
         if turn_id is not None and effect.get("turn") != turn_id:

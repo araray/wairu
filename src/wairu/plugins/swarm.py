@@ -749,20 +749,24 @@ class LocalSwarm:
         *,
         _wake_request: str | None = None,
         _parent_effect: dict | None = None,
+        _goal_at: int | None = None,
         _delegating_worker: RecordedWorker | None = None,
         _delegated_system: str | None = None,
     ) -> dict[str, Any]:
         if reason := self._unavailable():
             return {"ok": False, "error": reason}
         workflow_review = (_parent_effect or {}).get("review")
+        goal_round = (_parent_effect or {}).get("goal")
         nested_parent = _parent_effect if _delegating_worker else None
-        if self.nested_reviewers and (_parent_effect is None or workflow_review or nested_parent):
+        if self.nested_reviewers and (_parent_effect is None or workflow_review or nested_parent or goal_round):
             return {"ok": False, "error": "Nested reviewers require a recorded coding parent and approved swarm request"}
         try:
             items, prompts, requests = _review_inputs(
                 description, prompt_template, items, resume_agent_ids,
-                minimum=1 if nested_parent or (workflow_review and workflow_review.get("discovery")) else 2,
+                minimum=1 if goal_round or nested_parent or (workflow_review and workflow_review.get("discovery")) else 2,
             )
+            if goal_round and items:
+                prompts = [prompt_template.replace(ITEM, item, 1) for item in items]
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
         if requests and "resume_agent_ids" not in self._tool.parameters["properties"]:
@@ -836,6 +840,11 @@ class LocalSwarm:
                         self._resolve_routes, choices, budget_id, guarded_stream=guarded,
                         output_cap=workflow_review["output_limit"] if workflow_review else None,
                     )
+                    if goal_round:
+                        from wairu.sessions.coding_pool import checked_destination
+
+                        routes = [replace(route, destination_revision=checked_destination(self.dispatcher._llmcore, route.target))
+                                  for route in routes]
                     if workflow_review:
                         bound = read_member_route(workflow_review["route"])
                         if not isinstance(bound, MemberRoute) or any(
@@ -853,6 +862,7 @@ class LocalSwarm:
             receipt = SwarmReceipts(
                 self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id,
                 _parent_effect["batch"] if _parent_effect else None,
+                goal_at=_goal_at,
             )
             with receipt.claim():
                 scoped, policy = await asyncio.to_thread(self.plugin.review_scope)
@@ -937,9 +947,14 @@ class LocalSwarm:
                             )
                     except Exception as exc:
                         return {"ok": False, "error": f"Cannot freeze parent history: {exc}"}
-                deadline = time.time() + (workflow_review["timeout_seconds"] if workflow_review else GENERATION_SECONDS)
+                duration = workflow_review["timeout_seconds"] if workflow_review else GENERATION_SECONDS
+                if goal_round:
+                    from wairu.sessions.goal_rounds import ROUND_SECONDS
+
+                    duration = ROUND_SECONDS
+                deadline = time.time() + duration
                 controls = self._can_stop_members()
-                steering = not workflow_review and (guarded or self._can_steer())
+                steering = not (workflow_review or goal_round) and (guarded or self._can_steer())
                 ordinals = list(range(1, len(items) + 1))
                 peers = peer_grant(ordinals) if self.allow_peers and len(ordinals) > 1 else None
                 group = self.peer_group
@@ -1087,6 +1102,8 @@ class LocalSwarm:
         workflow_effect: dict | None = None,
         nested_effect: dict | None = None,
         recover_effect: dict | None = None,
+        goal_effect: dict | None = None,
+        goal_at: int | None = None,
     ) -> dict[str, Any]:
         """Operator-only recovery. Finished members retain their original receipts."""
         if reason := self._unavailable():
@@ -1094,7 +1111,7 @@ class LocalSwarm:
         self._running = True
         try:
             receipt = SwarmReceipts(
-                self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id, batch
+                self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id, batch, goal_at=goal_at,
             )
             first = await asyncio.to_thread(
                 self.journal.events, receipt.workspace, "swarm", receipt.id, limit=1
@@ -1163,6 +1180,9 @@ class LocalSwarm:
                     workflow_effect != parent_effect or retry_unknown or retry_request or restart
                 ):
                     raise ValueError("Resume this review through its original workflow")
+                goal_round = (parent_effect or {}).get("goal")
+                if goal_round and (goal_effect != parent_effect or retry_unknown or retry_request or restart or recover_effect):
+                    raise ValueError("Resume this writer through its original goal runner")
                 if parent_effect:
                     _, previous = await asyncio.to_thread(
                         recorded_swarm_result, self.journal, receipt.workspace, receipt.parent, parent_effect,
@@ -1262,14 +1282,16 @@ class LocalSwarm:
                 prompts = (
                     [manifest["member_prompts"][n - 1] for n in ordinals]
                     if sources
-                    else [manifest["prompt_template"].replace(ITEM, item) for item in items]
+                    else [manifest["prompt_template"].replace(ITEM, item, 1 if goal_round else -1) for item in items]
                 )
                 receipt.tail = roster["through_seq"]
                 receipt.generation = generation if attached else roster["generation"] + 1
-                deadline = (
-                    attached["generation_deadline"] if attached
-                    else time.time() + (workflow_review["timeout_seconds"] if workflow_review else GENERATION_SECONDS)
-                )
+                duration = workflow_review["timeout_seconds"] if workflow_review else GENERATION_SECONDS
+                if goal_round:
+                    from wairu.sessions.goal_rounds import ROUND_SECONDS
+
+                    duration = ROUND_SECONDS
+                deadline = attached["generation_deadline"] if attached else time.time() + duration
                 if deadline <= time.time():
                     raise ValueError("The admitted swarm generation deadline elapsed")
                 controls = self._can_stop_members()

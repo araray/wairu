@@ -5,6 +5,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from threading import Event
 from uuid import uuid4
 
 import pytest
@@ -100,6 +101,154 @@ async def _track_goal(plan_host, assignment, *, check_model_claim=False):
             status = await _prompt(connection, session_id, "/goal status")
             assert status.field_meta["wairu.dev/goal"] == goal
     return session_id, goal
+
+
+@pytest.mark.skipif(os.name != "posix", reason="kills the goal coordinator across a native swarm settlement")
+async def test_goal_run_recovers_sealed_round_and_keeps_one_scoped_writer(plan_host, candidate):
+    workspace, _, model, transport, command, env = plan_host
+    cli, assignment, checkout, _, _ = candidate
+    session, goal = await _track_goal(plan_host, assignment)
+    (workspace / "outside.py").write_text("protected\n")
+    budget = await asyncio.to_thread(cli, "budget", "create", "--usd", "1", "--max-output-tokens", "200")
+    seen = []
+
+    def answer(body):
+        messages = body["messages"]
+        latest = [m["content"] for m in messages if m["role"] == "user" and "Accepted plan:" in m["content"]][-1]
+        seen.append(latest)
+        assert "# Update the answer" in latest
+        assert {row["function"]["name"] for row in body["tools"]} == {"read_file_lines", "patch_file", "edit_file"}
+        if "Round 2 of 2" in latest:
+            assert transport.native_feedback(messages, "goal-edit")
+            return "The existing candidate addresses the plan. GOAL_COMPLETE"
+        assert "Round 1 of 2" in latest
+        if receipt := transport.native_feedback(messages, "goal-edit"):
+            assert json.loads(receipt[-1][1])["revision"].startswith("sha256:")
+            assert "denied" in transport.native_feedback(messages, "outside-root")[-1][1].lower()
+            return "Prepare the candidate for review. GOAL_COMPLETE"
+        return [
+            ("goal-edit", "patch_file", {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2"}),
+            ("outside-root", "patch_file", {"path": str(workspace / "outside.py"), "old_string": "protected", "new_string": "bad"}),
+        ]
+
+    model.answer = answer
+    marker = workspace.parent / "before-goal-settlement"
+    cut = """\
+import sys
+import time
+from pathlib import Path
+from wairu.cli.main import app
+from wairu.sessions import goal_runner
+
+marker = Path(sys.argv.pop(1))
+
+def hold(*args):
+    marker.touch()
+    time.sleep(30)
+
+goal_runner.settle_round = hold
+app()
+"""
+    run = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", cut, str(marker), *command[1:], "goal", "run", str(goal["at"]),
+        "--session", session, "--rounds", "2", "--route", f"deepseek/{transport.MODEL}",
+        "--budget", budget["budget_id"], cwd=workspace, env=env,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        async with asyncio.timeout(20):
+            while not marker.exists():
+                if run.returncode is not None:
+                    pytest.fail((await run.communicate())[1].decode())
+                await asyncio.sleep(0.03)
+        pending = await asyncio.to_thread(cli, "goal", "status", "--session", session)
+        first = pending["execution"]["round"]
+        assert first["state"] == "pending" and first["ordinal"] == 1
+        assert (checkout / "answer.py").read_text() == "value = 2\n"
+        assert (workspace / "answer.py").read_text() == "value = 1\n"
+        assert (workspace / "outside.py").read_text() == "protected\n"
+        leased = await asyncio.to_thread(cli, "goal", "run", pending["at"], "--session", session, code=2)
+        assert "Another coordinator owns this stream" in leased
+    finally:
+        if run.returncode is None:
+            run.kill()
+        await asyncio.wait_for(run.communicate(), timeout=10)
+
+    before = len(seen)
+    result = await asyncio.to_thread(cli, "goal", "run", pending["at"], "--session", session)
+    assert result["outcome"] == "limit_reached" and result["goal"]["state"] == "active"
+    assert "evidence" not in result["goal"]
+    second = result["goal"]["execution"]["round"]
+    assert second["ordinal"] == 2 and second["state"] == "settled" and second["generation"] == 1
+    assert second["worker"] == f"{first['batch']}/1" and second["source"] == second["worker"]
+    assert len(seen) == before + 1 and all("Round 2 of 2" in prompt for prompt in seen[before:])
+    history = await asyncio.to_thread(cli, "goal", "history", "--session", session)
+    rounds = [event["round"] for event in history["events"] if "round" in event]
+    assert [(row["ordinal"], row["state"]) for row in rounds] == [
+        (1, "pending"), (1, "settled"), (2, "pending"), (2, "settled"),
+    ]
+    assert [row["batch"] for row in rounds[:2]] == [first["batch"]] * 2
+    assert all(row.get("generation", 1) == 1 for row in rounds)
+    timeline = await asyncio.to_thread(cli, "swarm", "timeline", second["batch"])
+    assert timeline["parent"] == {
+        "kind": "goal", "id": goal["id"], "round": 2, "start_sequence": second["at"],
+    }
+    capped = await asyncio.to_thread(cli, "goal", "run", result["goal"]["at"], "--session", session)
+    assert capped == result and len(seen) == before + 1
+
+
+async def test_goal_run_pause_disarms_even_if_resumed_during_work(plan_host, candidate):
+    workspace, connect, model, transport, command, env = plan_host
+    cli, assignment, _, _, _ = candidate
+    session, goal = await _track_goal(plan_host, assignment)
+    budget = await asyncio.to_thread(cli, "budget", "create", "--usd", "1", "--max-output-tokens", "200")
+    entered, released = Event(), Event()
+
+    def answer(body):
+        latest = [m["content"] for m in body["messages"] if m["role"] == "user" and "Accepted plan:" in m["content"]][-1]
+        assert "Round 1 of 2" in latest
+        entered.set()
+        assert released.wait(15)
+        return "Report progress. GOAL_COMPLETE"
+
+    model.answer = answer
+    run = await asyncio.create_subprocess_exec(
+        *command, "goal", "run", str(goal["at"]), "--session", session, "--rounds", "2",
+        "--route", f"deepseek/{transport.MODEL}", "--budget", budget["budget_id"],
+        cwd=workspace, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        waiting = asyncio.create_task(asyncio.to_thread(entered.wait, 15))
+        exited = asyncio.create_task(run.wait())
+        try:
+            await asyncio.wait({waiting, exited}, return_when=asyncio.FIRST_COMPLETED)
+            if run.returncode is not None:
+                pytest.fail((await run.communicate())[1].decode())
+            assert await waiting
+        finally:
+            exited.cancel()
+        pending = await asyncio.to_thread(cli, "goal", "status", "--session", session)
+        paused = await asyncio.to_thread(cli, "goal", "pause", pending["at"], "--session", session)
+        assert paused["state"] == "paused"
+        resumed = await asyncio.to_thread(cli, "goal", "resume", paused["at"], "--session", session)
+        assert resumed["state"] == "active"
+    finally:
+        released.set()
+        stdout, stderr = await asyncio.wait_for(run.communicate(), timeout=15)
+    assert run.returncode == 0, stderr.decode()
+    result = json.loads(stdout)
+    assert result["outcome"] == "disarmed"
+    round_ = result["goal"]["execution"]["round"]
+    assert round_["ordinal"] == 1 and round_["state"] == "settled"
+    async with connect(EditorClient(workspace)) as (connection, _):
+        await _initialize(connection)
+        await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+        reopened = (await _prompt(connection, session, "/goal status")).field_meta["wairu.dev/goal"]
+        assert reopened == {key: value for key, value in result["goal"].items() if key != "objective"}
+        await _prompt(connection, session, "/plan on")
+    stale = await asyncio.to_thread(cli, "goal", "run", result["goal"]["at"], "--session", session, code=2)
+    assert "current accepted plan revision and digest" in stale
+    assert (await asyncio.to_thread(cli, "goal", "status", "--session", session))["execution"]["round"] == round_
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises a real AVUI terminal and independent verifier process")

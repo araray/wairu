@@ -181,6 +181,38 @@ the same operands. `/goal pause AT`, `/goal resume AT` and `/goal cancel AT`
 record lifecycle changes using the displayed revision. A paused goal can
 observe a verifier finish and can resume later in the same session.
 
+##### Run bounded work on a verified goal
+
+Start with a clean managed assignment at its recorded base with no assigned writer. Use a priced
+guarded-stream route and a workspace budget created with `wairu budget create`.
+The first invocation records the total round limit, route, and budget.
+
+```sh
+wairu goal run "$goal_revision" --session "$session" --rounds 2 \
+  --route "$instance/$model" --budget "$budget_id"
+wairu goal status --session "$session"
+wairu swarm timeline "$batch_id" --tree
+```
+
+The worker can read and make revision-checked edits in the assigned checkout.
+Edits stay in the worktree for review. Each later round continues the same
+worker from its saved transcript and checkout. The goal stays active until
+you commit the candidate, run the verifier profile, and record completion.
+
+Use the latest `at` from status after an interruption. The original limit and
+authority still apply. A pause or cancellation stops later admissions. The
+already admitted round can settle. After pausing, resume the goal first, then
+explicitly run it again.
+
+```sh
+wairu goal run "$goal_revision" --session "$session"
+```
+
+The CLI reports `limit_reached`, `disarmed`, `failed`, or `pending`. For a
+pending round, inspect the recorded batch and reason before resuming. Native
+worker recovery reconciles recorded effects and preserves an uncertain
+provider attempt. AVUI and ACP report the round and batch via `/goal status`.
+
 ##### Waive a goal criterion
 
 Run `goal complete` to record the current check results. To accept the

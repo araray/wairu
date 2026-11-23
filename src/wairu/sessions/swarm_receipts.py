@@ -41,10 +41,12 @@ from wairu.subagents import SubagentResult
 
 class SwarmReceipts(JournalWriter):
     def __init__(
-        self, journal: SessionJournal, workspace: str, parent: str, batch: str | None = None
+        self, journal: SessionJournal, workspace: str, parent: str, batch: str | None = None,
+        *, goal_at: int | None = None,
     ) -> None:
         super().__init__(journal, workspace, parent, "swarm", batch)
         self.generation = 1
+        self.goal_at = goal_at
 
     async def record(
         self, command: str, kind: str, body: dict[str, Any], *, retry_request=None,
@@ -83,6 +85,7 @@ class SwarmReceipts(JournalWriter):
                 workspace=self.workspace,
                 parent=self.parent,
                 sources=body["continuations"],
+                effect=body.get("parent_effect"),
             )
 
         def admit(db):
@@ -94,6 +97,8 @@ class SwarmReceipts(JournalWriter):
                 effect = manifest.get("parent_effect") or {}
                 if "workflow" in effect:
                     require_parent_effect(db, self, effect, opened=manifest)
+                elif "goal" in effect:
+                    require_parent_effect(db, self, effect, opened=manifest if kind == "batch.resumed" else None)
                 elif "root_batch" in effect and kind == "batch.resumed":
                     nested_parent_start(
                         db, self, effect, manifest, current=True, retry_unknown=body.get("retry_unknown", False),
@@ -522,9 +527,11 @@ def read_swarm(
                 member["sent_messages"].sort(
                     key=lambda msg: (msg["sequence"] is None, msg["sequence"] or msg.get("wake_sequence", 0)),
                 )
-    workflow = (opened.get("parent_effect") or {}).get("workflow")
+    effect = opened.get("parent_effect") or {}
+    workflow = effect.get("workflow")
     return {
         **({"workflow": {"run": workflow, "step": opened["parent_effect"]["step"]}} if workflow else {}),
+        **({"goal": {"id": effect["goal"], "round": effect["ordinal"], "at": effect["at"]}} if "goal" in effect else {}),
         **({"peer_messages": opened["peer_messages"], "peer_messages_revoked": peer_revoked(
             journal, workspace, opened["session_id"], batch, generation
         )} if "peer_messages" in opened else {}),

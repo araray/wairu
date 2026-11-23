@@ -929,7 +929,7 @@ def goal(
     ctx: typer.Context,
     action: str = typer.Argument(
         "list",
-        help="Action: list, set, progress, clear",
+        help="Legacy or verified goal action.",
     ),
     goal_text: Optional[str] = typer.Argument(
         None,
@@ -937,6 +937,9 @@ def goal(
     ),
     operands: Optional[list[str]] = typer.Argument(None, help="Additional verified goal operands."),
     session: Optional[str] = typer.Option(None, "--session", help="Recorded session for a verified goal action."),
+    rounds: Optional[int] = typer.Option(None, "--rounds", help="Total round limit for the first verified goal run."),
+    route: Optional[str] = typer.Option(None, "--route", help="Configured INSTANCE/MODEL for the first goal run."),
+    budget: Optional[str] = typer.Option(None, "--budget", help="Workspace spending budget for the first goal run."),
 ) -> None:
     """
     Manage goals.
@@ -949,6 +952,9 @@ def goal(
 
     Recorded session actions use --session SESSION with status, track, pause,
     resume, cancel, complete, waive, revoke-waiver or history.
+    Use goal run AT --session SESSION --rounds N --route INSTANCE/MODEL --budget BUDGET
+    for bounded work on an accepted plan. Reopen an interrupted run with the current
+    revision and session alone.
 
     [bold]Examples:[/bold]
         wairu goal list
@@ -962,6 +968,15 @@ def goal(
     from wairu.sessions.journal import default_journal
     from wairu.sessions.verified_goals import VERIFIED_GOAL_ACTIONS, verified_goal_command
 
+    if action == "run":
+        from wairu.cli.commands.goal_run import goal_run_command
+
+        if not session or not goal_text or operands:
+            raise typer.BadParameter("Use goal run AT --session SESSION")
+        goal_run_command(ctx.obj or {}, default_journal(), session, goal_text, rounds, route, budget)
+        return
+    if any(value is not None for value in (rounds, route, budget)):
+        raise typer.BadParameter("--rounds, --route and --budget apply to goal run")
     if action in VERIFIED_GOAL_ACTIONS:
         if not session:
             raise typer.BadParameter("Choose the recorded session with --session")

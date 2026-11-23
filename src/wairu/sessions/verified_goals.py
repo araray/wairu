@@ -49,11 +49,21 @@ def _goal_in(db, workspace, session):
     ).fetchone()
     if row is None:
         return {"at": 0, "state": "inactive"}
+    return _snapshot(row)
+
+
+def _version(body):
+    if "execution" in body:
+        return 3
+    return 2 if "waiver_signing" in body else 1
+
+
+def _snapshot(row):
     body = json.loads(row["body"])
     version = body.pop("version", None)
     has_policy = "waiver_signing" in body
     if (
-        type(version) is not int or version != (2 if has_policy else 1)
+        type(version) is not int or version != _version(body)
         or (has_policy and not valid_policy(body["waiver_signing"]))
     ):
         raise JournalConflict("Unsupported verified goal contract")
@@ -73,7 +83,7 @@ def _append(journal, db, workspace, session, goal, kind, body, *, decision=None)
     seq = journal.append_in_transaction(
         db, stream=_stream(workspace, session), workspace=workspace, parent=session, category=_CATEGORY,
         expected_tail=goal["at"], command=f"{kind}/{goal['at'] + 1}", kind=kind,
-        body={"version": 2 if "waiver_signing" in body else 1, **body,
+        body={"version": _version(body), **body,
               **({"decision": decision} if decision is not None else {})},
     )
     return {**body, "at": seq}
@@ -315,6 +325,8 @@ def _history(journal, workspace, session, after):
             event["decision"] = body["decision"]
         if row["kind"] == "goal.completed" and "completion" in body:
             event["completion"] = body["completion"]
+        if row["kind"] in {"goal.round.opened", "goal.round.settled"}:
+            event["round"] = body["execution"]["round"]
         events.append(event)
     return {"events": events, "next_after": events[-1]["at"] if len(rows) > _HISTORY_PAGE else None}
 
@@ -364,6 +376,8 @@ def format_verified_goal(goal):
                     line += f" · signer {policy['principal']}"
                 else:
                     line += f" · {decision['criterion']} · waiver #{decision['waiver_at']}"
+            if round_ := event.get("round"):
+                line += f" · round {round_['ordinal']} {round_['state']} · batch {round_['batch']}"
             lines.append(line)
         if goal["next_after"] is not None:
             lines.append(f"More history · /goal history {goal['next_after']}")
@@ -379,6 +393,9 @@ def format_verified_goal(goal):
     ]
     if policy := goal.get("waiver_signing"):
         lines.append(f"Required waiver signer {policy['principal']} · trust {policy['allowed_signers_sha256']}")
+    if execution := goal.get("execution"):
+        round_ = execution["round"]
+        lines.append(f"Goal round {round_['ordinal']}/{execution['limit']} · {round_['state']} · batch {round_['batch']}")
     evidence = goal.get("evidence", {})
     if evidence:
         lines.append(f"Verification {evidence['state']} · {evidence['base']} → {evidence['head']}")

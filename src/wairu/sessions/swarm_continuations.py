@@ -130,7 +130,7 @@ def stable_worker_chain(db, workspace: str, parent: str, worker: str) -> list[Wo
     return chain
 
 
-def claim_sources(db, destination: str, workspace: str, parent: str, sources: list[dict]) -> None:
+def claim_sources(db, destination: str, workspace: str, parent: str, sources: list[dict], *, effect=None) -> None:
     """Run inside the new batch's journal append. Any failed claim rolls back the entire batch."""
     db.execute("""CREATE TABLE IF NOT EXISTS swarm_continuations (
         source TEXT NOT NULL REFERENCES streams(id), member INTEGER NOT NULL,
@@ -154,6 +154,11 @@ def claim_sources(db, destination: str, workspace: str, parent: str, sources: li
             raise JournalConflict(
                 "Source swarm changed during admission. Inspect its current roster."
             )
+        opening = db.execute(
+            "SELECT json_extract(body,'$.parent_effect.goal') FROM events WHERE stream=? AND seq=1", (batch,),
+        ).fetchone()
+        if opening is None or opening[0] != (effect or {}).get("goal"):
+            raise JournalConflict("Continue this writer through its original goal runner")
         if db.execute(
             "SELECT 1 FROM swarm_continuations WHERE source=? AND member=?", (batch, member)
         ).fetchone():

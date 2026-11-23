@@ -1,0 +1,113 @@
+"""Drive recorded goal rounds with the native guarded swarm worker runtime."""
+
+import asyncio
+from pathlib import Path
+
+from wairu.plugins.builtin.files import FilesPlugin
+from wairu.plugins.builtin.subagents import SubagentsPlugin
+from wairu.plugins.swarm import LocalSwarm
+from wairu.sessions.coding_archive import storage_binding
+from wairu.sessions.coding_pool import checked_destination
+from wairu.sessions.goal_rounds import effect_for, prepare_round, settle_round
+from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
+from wairu.sessions.spending import BudgetLedger
+from wairu.sessions.swarm_parent import recorded_swarm_result
+from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.swarm_retry import retry_candidate
+from wairu.sessions.swarm_routes import MemberRoute, split_route
+from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_READS
+from wairu.sessions.tool_dispatch import ToolDispatcher
+from wairu.sessions.verified_goals import _stream, read_verified_goal
+from wairu.sessions.worktrees import Worktrees
+
+
+async def _runtime(client, journal, workspace, session, assignment, route, budget, config):
+    instance, model = split_route(route)
+    files = FilesPlugin(config.get("files", {}))
+    worker = SubagentsPlugin(config.get("subagents", {}))
+    await files.initialize()
+    await worker.initialize()
+    tools = [tool for tool in files.get_tools() if tool.name in WORKTREE_READS | WORKTREE_EDITS]
+    dispatcher = ToolDispatcher(client, session, provider=instance, model=model, tools=tools,
+                                coding_loop=True, continuation_instruction="")
+    worker.set_llmcore(client)
+    worker.configure_parent(dispatcher=dispatcher, provider=instance, model=model)
+    swarm = LocalSwarm(dispatcher, worker, journal=journal)
+    swarm.set_enabled(True, budget_id=budget, routes=[route], guarded_streams=True, worktree_grants=[assignment])
+    ledger = BudgetLedger(journal, workspace)
+    output_limit = (await asyncio.to_thread(ledger.status, budget))["output_token_limit"]
+    resolved = worker.preview_member_route(route, output_limit, guarded_stream=True)
+    if not isinstance(resolved, MemberRoute):
+        raise ValueError("Goal rounds require one configured provider instance and model")
+    destination = checked_destination(client, resolved.target)
+    _, policy = worker.review_scope()
+    _, catalog = worker.worktree_scope()
+    return swarm, {"route": {**resolved.record(), "destination_revision": destination}, "budget": budget,
+                   "store": storage_binding(client), "policy_sha256": contract_digest(policy),
+                   "catalog_sha256": contract_digest(catalog)}
+
+
+async def _drive_round(swarm, journal, workspace, session, goal, arguments):
+    effect = effect_for(goal)
+
+    async def observe():
+        return await asyncio.to_thread(recorded_swarm_result, journal, workspace, session, effect)
+
+    admitted, sealed = await observe()
+    if sealed is not None:
+        return sealed, None
+    if not admitted:
+        outcome = await swarm.run(**arguments, _parent_effect=effect, _goal_at=goal["at"])
+    else:
+        sealed = await swarm.reconcile_recorded_parent(effect)
+        if sealed is not None:
+            return sealed, None
+        roster = await asyncio.to_thread(read_swarm, journal, workspace, effect["batch"], reconcile_stops=True)
+        members = [m["ordinal"] for m in roster["members"] if retry_candidate(m)]
+        outcome = await swarm.resume(effect["batch"], generation=roster["generation"], members=members,
+                                     goal_effect=effect, goal_at=goal["at"]) if members else {}
+    _, sealed = await observe()
+    return sealed, None if sealed is not None else outcome.get("error", "Worker result is unconfirmed")
+
+
+async def run_verified_goal(client_factory, journal, workspace, session, at, *, limit, route, budget, config):
+    """Run an explicit operator invocation under the per-session goal coordinator lease."""
+    lease = JournalWriter(journal, workspace, session, "verified-goal", _stream(workspace, session))
+    with lease.claim():
+        goal = await asyncio.to_thread(read_verified_goal, journal, workspace, session)
+        if goal["at"] != at or goal["state"] != "active":
+            raise JournalConflict("The goal is not active at that revision. Use /goal status.")
+        if execution := goal.get("execution"):
+            if any(value is not None for value in (limit, route, budget)):
+                raise ValueError("This goal already has a recorded round limit and route. Resume with its revision alone.")
+            route = execution["authority"]["route"]["grant"]
+            budget = execution["authority"]["budget"]
+            last = execution["round"]
+            if last["state"] == "failed" or (last["state"] == "settled" and last["ordinal"] == execution["limit"]):
+                return {"goal": goal, "outcome": "failed" if last["state"] == "failed" else "limit_reached"}
+        elif limit is None or not route or not budget:
+            raise ValueError("The first run requires --rounds, --route INSTANCE/MODEL and --budget")
+        else:
+            worktrees = await asyncio.to_thread(Worktrees, journal, Path(workspace))
+            await asyncio.to_thread(worktrees.bind_worker, goal["assignment"])
+        instance, model = split_route(route)
+        async with client_factory(instance, model) as client:
+            swarm, authority = await _runtime(client, journal, workspace, session, goal["assignment"], route, budget, config)
+            while True:
+                goal, arguments = await asyncio.to_thread(
+                    prepare_round, journal, workspace, session, at, authority, limit=limit,
+                )
+                if arguments is None:
+                    return {"goal": goal, "outcome": "limit_reached"}
+                sealed, error = await _drive_round(swarm, journal, workspace, session, goal, arguments)
+                if sealed is None:
+                    status = await asyncio.to_thread(read_verified_goal, journal, workspace, session)
+                    return {"goal": status, "outcome": "pending", "reason": error}
+                goal, uninterrupted = await asyncio.to_thread(
+                    settle_round, journal, workspace, session, effect_for(goal), sealed, goal["at"],
+                )
+                if not uninterrupted:
+                    return {"goal": goal, "outcome": "disarmed"}
+                if not sealed["ok"]:
+                    return {"goal": goal, "outcome": "failed"}
+                at, limit = goal["at"], None
