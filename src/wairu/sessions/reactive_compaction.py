@@ -18,6 +18,7 @@ from wairu.sessions.coding_handoff import (
     handoff_stream,
 )
 from wairu.sessions.coding_receipts import UnsettledTurn, pending_interactive_in
+from wairu.sessions.handoff_images import IMAGE_TOKEN_ESTIMATE, render_images
 from wairu.sessions.handoff_recovery import capture_footer, render_footer, require_footer_revision
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
 
@@ -62,25 +63,31 @@ async def _candidate(client, receipts, rejection, active):
     source = receipts.opened["llmcore_session_id"]
     session = await client.get_session(source)
     prefix = verified_prefix(session.messages, receipts.opened)
-    covered, _ = _select_sources(prefix, receipts.opened["compaction"]["keep_recent"])
+    policy = receipts.opened["compaction"]
+    covered, _, images = await asyncio.to_thread(
+        _select_sources, prefix, policy["keep_recent"], offload_images=policy.get("offload_images", False),
+    )
     if not covered:
         raise ValueError("No eligible settled history precedes the retained messages")
     ids = [m.id for m in covered]
     replaced = covered
+    prior_ids = set()
     if active:
         resolved = resolve_history_handoff(session, active)
         count = len(active.source_message_ids)
         if tuple(ids[:count]) != active.source_message_ids:
             raise ValueError("The candidate cannot preserve the admitted history interval")
         replaced = [resolved.message, *covered[count:]]
+        prior_ids = set(active.source_message_ids)
     footer = await asyncio.to_thread(capture_footer, receipts)
-    suffix = render_footer(footer)
+    suffix = render_footer(footer) + render_images(images)
     try:
         text, _ = _literal_extract(covered, MAX_HANDOFF_BYTES - len(suffix.encode()), head_chars=96, tail_chars=192)
     except ValueError:
         raise ValueError("The eligible history cannot fit a bounded handoff") from None
     text += suffix
     tokens = await LocalMessageCounter().count_message_tokens(replaced)
+    tokens += IMAGE_TOKEN_ESTIMATE * sum(record["message_id"] not in prior_ids for record in images)
     estimate = await _local_estimate(covered, text, source_tokens=tokens)
     if estimate["handoff_tokens"] >= tokens:
         raise ValueError("No smaller settled history handoff is available")
@@ -94,6 +101,8 @@ async def _candidate(client, receipts, rejection, active):
     }
     if footer is not None:
         result["recovery_footer"] = footer
+    if images:
+        result["offloaded_images"] = images
     try:
         resolve_history_handoff(session, _handoff(result))
     except ContextError:

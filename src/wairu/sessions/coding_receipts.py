@@ -171,6 +171,7 @@ def request_fingerprint(request, runtime, options):
         "request": request, "runtime": runtime, "guidance": options.get("request_guidance"),
         "extras": [m.model_dump(mode="json", exclude={"id", "timestamp", "session_id", "tokens"})
                    for m in options.get("extra_messages") or ()],
+        **({"require_inline_images": True} if options.get("require_inline_images") else {}),
     })
 
 
@@ -742,6 +743,7 @@ class CodingReceipts(JournalWriter):
             attempt = self.provider_attempt or {}
             valid_source = (
                 source is None or (source == "history_handoff" and self.active_handoff)
+                or (source == "inline_images" and step == 0 and self.opened.get("options", {}).get("attachment_references"))
                 or (source == "request_guidance" and (
                     self.opened.get("workspace_instructions")
                     or (self.stream_category == "swarm-turn" and (

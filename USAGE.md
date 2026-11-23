@@ -514,6 +514,19 @@ its original turn and artifact ID for `wairu turn output TURN_ID ARTIFACT_ID`.
 References can outlive the retained bytes. The same snapshot is reused after a
 restart and stays outside the request to a separate summary model.
 
+Add `--offload-images` to the preview and commit commands to replace older
+local inline images with references. Inspect `offloaded_images` in the preview
+for the exact message, image index and reference. `keep_recent` still protects
+recent attachments. Set `offload_images = true` under `[wairu.compaction]` to
+allow the same selection in automatic handoffs and enabled history retries.
+
+In the same recorded Lite session, enter `/image-ref REF [message]` on a
+direct vision route. A reference alone queues the image for your next prompt.
+An inline message sends that prompt with the image. Wairu verifies the saved
+bytes and requires them at request preparation. If that request cannot fit,
+`turn show` reports `inline_images` as the preflight source. The reference
+survives subsequent handoffs that include its original occurrence.
+
 Subsequent recorded lite turns use the handoff in provider requests while keeping
 the full saved transcript. `turn show` identifies the exact handoff admitted for
 each turn. A restart checks the original store and source before dispatch.

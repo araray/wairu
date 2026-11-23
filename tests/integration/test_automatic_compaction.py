@@ -16,7 +16,7 @@ from wairu.sessions.handoff_summary import QUERY
 routes = sdk_routes
 
 
-def prepare(routes, monkeypatch, settings, *, recovery=False):
+def prepare(routes, monkeypatch, settings, *, recovery=False, historical_image=False):
     from llmcore.api import LLMCore
     from llmcore.memory.manager import MemoryManager
     from llmcore.providers.kimi_provider import KimiProvider
@@ -35,6 +35,8 @@ def prepare(routes, monkeypatch, settings, *, recovery=False):
     (root / "example.py").write_text("value = 42\n")
     (root / "sessions").mkdir()
     transcript = conversation()
+    if historical_image:
+        transcript.messages[1].metadata["inline_images"] = [{"data": "aW1hZ2U=", "media_type": "image/png"}]
     (root / "sessions/owner.json").write_text(transcript.model_dump_json())
     previous = _closed_turn(root, transcript.messages, provider="kimi", model="kimi-fixture", recovery=recovery)
     monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=8192))

@@ -697,6 +697,22 @@ class REPLCommandHandler:
             await self.session.process_input(inline_message)
         return True
 
+    @command("image-ref", help="Reattach an image from the saved handoff. /image-ref REF [message]")
+    async def _cmd_image_ref(self, args: str) -> bool:
+        parts = args.split(maxsplit=1)
+        if not parts:
+            console.print("Use /image-ref REF [message].")
+            return True
+        try:
+            media_type = await self.session.stage_saved_image(parts[0])
+        except (OSError, ValueError) as exc:
+            console.print(Text(f"Cannot reattach image. {exc}"))
+            return True
+        console.print(Text(f"Queued saved image ({media_type}) for the next message."))
+        if len(parts) == 2:
+            await self.session.process_input(parts[1])
+        return True
+
     @command(
         "persona",
         help=(

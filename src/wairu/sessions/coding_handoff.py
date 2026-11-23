@@ -10,6 +10,14 @@ from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.coding_archive import storage_binding, verified_prefix
 from wairu.sessions.coding_receipts import UnsettledTurn, _archive_binding, pending_interactive_in
+from wairu.sessions.handoff_images import (
+    IMAGE_TOKEN_ESTIMATE,
+    MAX_BYTES,
+    MAX_IMAGES,
+    image_records,
+    recover_images,
+    render_images,
+)
 from wairu.sessions.handoff_recovery import capture_footer, render_footer, require_footer_revision
 from wairu.sessions.handoff_summary import (
     INPUT_BYTES,
@@ -144,30 +152,34 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512, wor
     return "\n".join(lines), excerpts
 
 
-def _select_sources(messages, keep_recent):
+def _select_sources(messages, keep_recent, *, offload_images=False):
     from llmcore.context.messages import tool_exchange_spans
 
-    # Skip initial authority. Stop once the cut reaches any later authority or
-    # media, including media attached to a member of a native tool exchange.
+    # Skip initial authority. Only explicitly selected self-contained images
+    # can cross a media boundary. Native tool groups still enter together.
     text_roles = {"user", "assistant", "tool"}
     start = next((i for i, message in enumerate(messages) if message.role in text_roles), len(messages))
     end = start
+    images, image_bytes = [], 0
     for first, last in tool_exchange_spans(messages):
         if first < start:
             continue
-        if last > len(messages) - keep_recent or any(
-            message.role not in text_roles or any(
-                key.startswith("inline_") or key in {"content_parts", "attachments"}
-                for key in message.metadata
-            )
-            for message in messages[first:last]
-        ):
+        group = messages[first:last]
+        if last > len(messages) - keep_recent or any(message.role not in text_roles for message in group):
             break
+        try:
+            refs = [entry for message in group for entry in image_records(message, enabled=offload_images)]
+        except ValueError:
+            break
+        image_bytes += sum(entry["bytes"] for entry in refs)
+        if len(images) + len(refs) > MAX_IMAGES or image_bytes > MAX_BYTES:
+            break
+        images.extend(refs)
         end = last
-    return messages[start:end], len(messages) - end
+    return messages[start:end], len(messages) - end, images
 
 
-async def _review_source(client, turn, keep_recent, head, previous, store, *, session=None):
+async def _review_source(client, turn, keep_recent, head, previous, store, *, session=None, offload_images=False):
     from llmcore.context import history_handoff_digest
     from llmcore.context.history_handoff import resolve_history_handoff
     from llmcore.context.messages import sanitize_tool_message_pairs
@@ -193,7 +205,9 @@ async def _review_source(client, turn, keep_recent, head, previous, store, *, se
             raise ValueError("The saved worker prefix does not end at a settled response")
     else:
         verified_prefix(messages, turn.opened)
-    covered, retained = _select_sources(messages, keep_recent)
+    covered, retained, images = await asyncio.to_thread(
+        _select_sources, messages, keep_recent, offload_images=offload_images,
+    )
     if not covered:
         raise ValueError("No settled text precedes the retained history")
     ids = tuple(message.id for message in covered)
@@ -210,6 +224,8 @@ async def _review_source(client, turn, keep_recent, head, previous, store, *, se
         "source_ids": list(ids), "source_digest": history_handoff_digest(covered),
         "keep_recent": keep_recent, "retained_messages": retained,
     }
+    if images:
+        review["offloaded_images"] = images
     return session, covered, review
 
 
@@ -221,13 +237,13 @@ def verify_worker_source(turn, session, store):
         raise JournalConflict("The admitted worker conversation changed during compaction")
 
 
-async def _local_estimate(covered, text, *, source_tokens=None):
+async def _local_estimate(covered, text, *, source_tokens=None, images=0):
     from llmcore.models import Message, Role
     from llmcore.tokens import LocalMessageCounter
 
     counter = LocalMessageCounter()
     if source_tokens is None:
-        source_tokens = await counter.count_message_tokens(covered)
+        source_tokens = await counter.count_message_tokens(covered) + images * IMAGE_TOKEN_ESTIMATE
     replacement = await counter.count_message_tokens([Message(role=Role.ASSISTANT, content=text)])
     return {"method": "local", "source_tokens": source_tokens, "handoff_tokens": replacement}
 
@@ -290,6 +306,39 @@ async def attached_handoff(client, turn, session_id):
     return prepared
 
 
+async def restore_offloaded_images(client, journal, workspace, parent, session_id, refs, *, pin=None):
+    """Read only images named by a committed handoff in this exact conversation."""
+    from llmcore.context.history_handoff import resolve_history_handoff
+    from llmcore.exceptions import LLMCoreError
+
+    def read():
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            archive = _archive_binding(db, workspace, parent, session_id)
+            if archive and archive["destination_session"] != session_id:
+                raise ValueError("The source conversation was archived")
+            _, body = _event(db, workspace, parent, session_id, sequence=pin["sequence"] if pin else None)
+            if (
+                body is None or body.get("source_session") != session_id or body.get("policy") != POLICY
+                or not body.get("offloaded_images") or body.get("storage") != storage_binding(client)
+                or (pin and contract_digest(body) != pin["proposal"])
+            ):
+                raise ValueError("The image reference is unavailable in this conversation")
+            return body
+
+    body = await asyncio.to_thread(read)
+    try:
+        session = await client.get_session(session_id)
+
+        def resolve():
+            source = resolve_history_handoff(session, _handoff(body))
+            return recover_images(session.messages[source.start:source.end], body["offloaded_images"], refs)
+
+        return await asyncio.to_thread(resolve)
+    except LLMCoreError as exc:
+        raise ValueError("The saved media source could not be verified") from exc
+
+
 def _staged_review(db, turn, proposal):
     row = db.execute(
         """SELECT e.body FROM streams s JOIN events e ON s.id=e.stream
@@ -325,10 +374,10 @@ async def _model_proposal(
         guard = BudgetLedger(turn.journal, turn.workspace).bind(budget, f"handoff/{turn.id}", attempt_limit=1)
         destinations = {target.spec(): binding["destination"]}
     footer = baseline.get("recovery_footer")
-    rendered_footer = render_footer(footer)
+    rendered_footer = render_footer(footer) + render_images(baseline.get("offloaded_images"))
     evidence = baseline["text"]
     scope_cut = baseline
-    if footer:
+    if rendered_footer:
         # Use the original excerpts for the summary request and identity. A
         # log expiring while the host is down must not initiate another call.
         evidence, excerpts = _literal_extract(covered, MAX_HANDOFF_BYTES)
@@ -432,15 +481,16 @@ async def _literal_proposal(session, covered, review, *, coding_turn=None, worke
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
 
     footer = await asyncio.to_thread(capture_footer, coding_turn) if coding_turn is not None else None
-    suffix = render_footer(footer)
+    images = review.get("offloaded_images", ())
+    suffix = render_footer(footer) + render_images(images)
     # Reserve space for the work snapshot from the optional assistant and
     # tool excerpts. User text keeps the same verbatim contract.
-    excerpt_limits = {"head_chars": 160, "tail_chars": 256} if footer else {}
+    excerpt_limits = {"head_chars": 160, "tail_chars": 256} if suffix else {}
     literal, excerpts = _literal_extract(
         covered, MAX_HANDOFF_BYTES - len(suffix.encode()), worker_evidence=worker_evidence, **excerpt_limits,
     )
     literal += suffix
-    estimate = await _local_estimate(covered, literal)
+    estimate = await _local_estimate(covered, literal, images=len(images))
     body = {**review, "text": literal, "estimate": estimate}
     if footer is not None:
         body["recovery_footer"] = footer
@@ -448,7 +498,7 @@ async def _literal_proposal(session, covered, review, *, coding_turn=None, worke
     return body, excerpts
 
 
-async def _review(client, turn, keep_recent, commit, summary_route, budget):
+async def _review(client, turn, keep_recent, commit, summary_route, budget, *, offload_images=False):
     from llmcore.context.history_handoff import resolve_history_handoff
 
     if not supports_handoff(client):
@@ -469,7 +519,10 @@ async def _review(client, turn, keep_recent, commit, summary_route, budget):
         head, previous = _review_state(db, turn)
     if previous is not None and previous["storage"] != store:
         raise JournalConflict("The previous handoff belongs to a different llmcore session store")
-    session, covered, review = await _review_source(client, turn, keep_recent, head, previous, store)
+    session, covered, review = await _review_source(
+        client, turn, keep_recent, head, previous, store,
+        offload_images=offload_images or bool(staged and staged.get("offloaded_images")),
+    )
     if staged is not None:
         if any(staged.get(key) != value for key, value in review.items()):
             raise JournalConflict("Stale handoff preview. Review the current conversation again.")
@@ -499,7 +552,7 @@ async def _review(client, turn, keep_recent, commit, summary_route, budget):
     return {"sequence": writer.tail, "proposal": proposal, **body}
 
 
-async def review_handoff(turn, keep_recent, commit, config_path, *, summary_route=None, budget=None):
+async def review_handoff(turn, keep_recent, commit, config_path, *, summary_route=None, budget=None, offload_images=False):
     from llmcore.api import LLMCore
     from llmcore.exceptions import LLMCoreError
 
@@ -519,7 +572,7 @@ async def review_handoff(turn, keep_recent, commit, config_path, *, summary_rout
             } or None,
         )
         try:
-            return await _review(client, turn, keep_recent, commit, summary_route, budget)
+            return await _review(client, turn, keep_recent, commit, summary_route, budget, offload_images=offload_images)
         finally:
             await client.close()
     except LLMCoreError as exc:

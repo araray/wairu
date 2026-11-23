@@ -282,6 +282,7 @@ warn_usd = 0.0
 # summary_route = "review-deepseek:deepseek-chat"
 # auto = "literal"       # or "model" to use the configured summary route
 # reactive = true        # one smaller retry after a definitive native SDK rejection
+# offload_images = true  # replace older local inline images with saved references
 # retry_target = "deepseek:deepseek-chat#deepseek-long"  # optional authorized larger-window route
 # threshold = 0.8        # fraction of locally estimated usable input
 # keep_recent = 8        # minimum recent messages outside the cut

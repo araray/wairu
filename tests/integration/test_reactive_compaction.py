@@ -19,6 +19,7 @@ routes = sdk_routes
 def prepare_reactive(
     routes, monkeypatch, *, reject_twice=False, code="context_length_exceeded",
     provider="kimi", prepared_window=32000, retry_target=None, retry_window=65536, recovery=False,
+    historical_image=False,
 ):
     from llmcore.api import LLMCore
     from llmcore.memory.manager import MemoryManager
@@ -30,7 +31,9 @@ def prepare_reactive(
         if not hasattr(LLMCore, "preview_context_retry_target"):
             pytest.skip("requires llmcore authorized retry routing")
         settings += f"\nretry_target={json.dumps(retry_target)}"
-    result = prepare(routes, monkeypatch, settings, recovery=recovery)
+    if historical_image:
+        settings += "\noffload_images=true"
+    result = prepare(routes, monkeypatch, settings, recovery=recovery, historical_image=historical_image)
     profile, _, calls, source, transcript, captures = result
     monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(
         side_effect=lambda adapter, model: retry_window if retry_target and model == "deepseek-fixture" else prepared_window,
@@ -217,7 +220,9 @@ def test_restart_reuses_the_saved_retry_after_a_process_kill(routes, monkeypatch
     from wairu.sessions import reactive_compaction
     from wairu.sessions.journal import JournalWriter
 
-    profile, start, calls, source, _, _ = prepare_reactive(routes, monkeypatch, retry_target=retry_target, recovery=True)
+    profile, start, calls, source, _, _ = prepare_reactive(
+        routes, monkeypatch, retry_target=retry_target, recovery=True, historical_image=retry_target is None,
+    )
     context = multiprocessing.get_context("fork")
     reached = context.Event()
     record = JournalWriter.record
@@ -272,6 +277,9 @@ def test_restart_reuses_the_saved_retry_after_a_process_kill(routes, monkeypatch
         _assert_native_exchange_preserved(before, after)
     else:
         assert prepared["handoff"]["text"] in [m["content"] for m in wire["messages"]]
+        [image] = prepared["handoff"]["offloaded_images"]
+        assert image["index"] == 0 and image["media_type"] == "image/png"
+        assert not any(isinstance(message["content"], list) for message in wire["messages"])
         assert before == after
     status = _command(["turn", "show", turn])
     assert status["closed"] and len(status["calls"]) == 1

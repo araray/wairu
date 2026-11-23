@@ -1780,6 +1780,7 @@ class ToolDispatcher:
         provider: Optional[str] = None,
         model: Optional[str] = None,
         attachments: Optional[list[dict[str, Any]]] = None,
+        attachment_references: bool = False,
         receipts: CodingReceipts | None = None,
         worker_inbox: WorkerInbox | None = None,
         iteration: int = 0,
@@ -2001,6 +2002,28 @@ class ToolDispatcher:
 
         # F12: an image/media attachment rides the FIRST chat of the turn as an
         # extra user message carrying inline_images metadata (None otherwise).
+        if attachment_references:
+            from llmcore.routing.models import Target
+
+            from wairu.sessions.coding_handoff import restore_offloaded_images
+            from wairu.sessions.handoff_images import require_vision_route
+
+            pin = receipts.opened.get("history_handoff") if receipts and receipts.interactive else None
+            if (not pin or self._coding_pool or self._spend_guard or not self._extra_messages_supported()
+                    or not self._supports_chat_field("require_inline_images")):
+                raise UnsettledTurn("image_unavailable", "The recorded attachment requires its original handoff and a direct vision route")
+            refs = [image["saved_ref"] for image in attachments or () if "saved_ref" in image]
+            try:
+                require_vision_route(self._llmcore, provider or self._provider, model or self._model)
+                if retry := receipts.opened.get("context_retry_target"):
+                    target = Target.parse(retry)
+                    require_vision_route(self._llmcore, target.instance or target.provider, target.model)
+                images = iter(await restore_offloaded_images(
+                    self._llmcore, receipts.journal, receipts.workspace, receipts.parent, self._session_id, refs, pin=pin,
+                ))
+            except (OSError, ValueError) as exc:
+                raise UnsettledTurn("image_unavailable", str(exc)) from exc
+            attachments = [next(images) if "saved_ref" in image else image for image in attachments]
         attachment_messages = self._build_attachment_messages(attachments)
 
         if self.coding_loop and max_tool_rounds <= 0:
@@ -2022,6 +2045,8 @@ class ToolDispatcher:
                         break
         request_text = message
         request_options: dict[str, Any] = {"extra_messages": attachment_messages}
+        if attachment_references:
+            request_options["require_inline_images"] = True
         if (
             worker_inbox and worker_inbox.checkpoint and "required_feedback_start" in worker_inbox.checkpoint
             and not self._supports_required_feedback()
@@ -2727,7 +2752,7 @@ class ToolDispatcher:
                 if not exc.request_not_sent:
                     raise UnsettledTurn("provider_outcome_unknown", str(exc)) from exc
                 feedback = isinstance(exc, RequiredFeedbackOverflow)
-                source = "request_guidance" if getattr(exc, "source", None) == "request_guidance" else "history_handoff"
+                source = exc.source if exc.source in ("request_guidance", "inline_images") else "history_handoff"
                 await receipts.add(
                     "attempt.not_sent", attempt, step=step,
                     required_input_tokens=exc.required_input, available_input_tokens=exc.available_input,
@@ -2736,7 +2761,9 @@ class ToolDispatcher:
                 if reactive and retry and retry["step"] == step:
                     await stop_context_retry(receipts, step, "The context retry still exceeded mandatory input")
                 if not feedback:
-                    state = "context_instructions_overflow" if source == "request_guidance" else "context_handoff_overflow"
+                    state = {
+                        "request_guidance": "context_instructions_overflow", "inline_images": "context_images_overflow",
+                    }.get(source, "context_handoff_overflow")
                     raise UnsettledTurn(state, str(exc)) from exc
                 if projection:
                     raise UnsettledTurn("context_feedback_overflow", str(exc)) from exc
@@ -4504,6 +4531,7 @@ class ToolDispatcher:
         window_record_text: Optional[str] = None,
         single_attempt: bool = False,
         required_tool_result_ids: tuple[str, ...] = (),
+        require_inline_images: bool = False,
         history_handoff: Any = None,
         request_guidance: str | None = None,
         context_recovery: Any = None,
@@ -4553,6 +4581,7 @@ class ToolDispatcher:
                 model=model,
                 extra_messages=extra_messages,
                 **({"required_tool_result_ids": required_tool_result_ids} if required_tool_result_ids else {}),
+                **({"require_inline_images": True} if require_inline_images else {}),
                 **({"history_handoff": history_handoff} if history_handoff is not None else {}),
                 **({"request_guidance": request_guidance} if request_guidance is not None else {}),
                 **({"context_recovery": context_recovery} if context_recovery is not None else {}),
@@ -4586,6 +4615,7 @@ class ToolDispatcher:
         model: Optional[str] = None,
         extra_messages: Optional[list[Any]] = None,
         required_tool_result_ids: tuple[str, ...] = (),
+        require_inline_images: bool = False,
         history_handoff: Any = None,
         request_guidance: str | None = None,
         context_recovery: Any = None,
@@ -4640,6 +4670,8 @@ class ToolDispatcher:
             kwargs["extra_messages"] = extra_messages
         if required_tool_result_ids:
             kwargs["required_tool_result_ids"] = required_tool_result_ids
+        if require_inline_images:
+            kwargs["require_inline_images"] = True
         if history_handoff is not None:
             kwargs["history_handoff"] = history_handoff
         if request_guidance is not None:

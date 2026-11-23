@@ -21,17 +21,19 @@ from wairu.sessions.coding_handoff import (
     verify_worker_source,
 )
 from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn, history_receipt
+from wairu.sessions.handoff_images import IMAGE_TOKEN_ESTIMATE
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
-
-_MEDIA_RESERVE = 16_384
 
 
 def compaction_policy(settings):
     mode = settings.get("auto")
     reactive = settings.get("reactive", False)
+    offload = settings.get("offload_images", False)
     retry_target = settings.get("retry_target")
     if type(reactive) is not bool:
         raise ValueError("wairu.compaction.reactive must be a boolean")
+    if type(offload) is not bool:
+        raise ValueError("wairu.compaction.offload_images must be a boolean")
     if retry_target is not None and (not reactive or not isinstance(retry_target, str) or not retry_target.strip()):
         raise ValueError("wairu.compaction.retry_target needs reactive compaction and an exact configured target")
     if mode is None or mode is False:
@@ -49,6 +51,8 @@ def compaction_policy(settings):
     policy = {"auto": mode, "threshold": float(threshold), "keep_recent": keep}
     if reactive:
         policy["reactive"] = True
+    if offload:
+        policy["offload_images"] = True
     if retry_target is not None:
         policy["retry_target"] = retry_target
     if mode == "model":
@@ -103,7 +107,7 @@ def _route_windows(client, provider, model, *, target=None):
 def _media_tokens(messages):
     # Stored media stays in the suffix. Count an explicit, bounded estimate
     # per opaque item without fetching a remote URL or decoding inline blobs.
-    return _MEDIA_RESERVE * sum(
+    return IMAGE_TOKEN_ESTIMATE * sum(
         max(1, len(value)) if isinstance(value, (list, tuple)) else 1
         for message in messages
         for key, value in message.metadata.items()
@@ -178,6 +182,7 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
             raise JournalConflict("The previous handoff belongs to a different store")
         session, covered, review = await _review_source(
             client, closed, policy["keep_recent"], head, previous, store, session=session,
+            offload_images=bool(worker is None and policy.get("offload_images")),
         )
         if worker is None and history_receipt(session.messages) != receipts.opened["history"]:
             raise JournalConflict("The saved llmcore history changed during compaction")
@@ -212,7 +217,7 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
     else:
         old = resolve_history_handoff(session, _handoff(previous))
         additional = covered[len(previous["source_ids"]):]
-        replaced = await LocalMessageCounter().count_message_tokens([old.message, *additional])
+        replaced = await LocalMessageCounter().count_message_tokens([old.message, *additional]) + _media_tokens(additional)
     after = measure["before_tokens"] - replaced + body["estimate"]["handoff_tokens"]
     result = {**measure, "after_tokens": after}
     if after >= measure["before_tokens"]:

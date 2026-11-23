@@ -537,6 +537,25 @@ class REPLSession:
             "count": len(self._pending_attachments),
         }
 
+    async def stage_saved_image(self, reference: str) -> str:
+        from wairu.sessions.coding_handoff import restore_offloaded_images
+        from wairu.sessions.handoff_images import MAX_IMAGES, require_vision_route
+
+        if not self._record_coding_turns or self.active_engine != "lite" or self._recorded_budget is not None:
+            raise ValueError("Open the recorded Lite conversation with a direct vision route")
+        if not self._tool_dispatcher or not self._tool_dispatcher._supports_chat_field("require_inline_images"):
+            raise ValueError("The active dispatcher needs llmcore support for required inline images")
+        if len(self._pending_attachments) >= MAX_IMAGES:
+            raise ValueError(f"Send or clear the {MAX_IMAGES} queued image attachments first")
+        if any(image.get("saved_ref") == reference for image in self._pending_attachments):
+            raise ValueError("This image is already queued")
+        require_vision_route(self._llmcore, self.provider, self.model)
+        [image] = await restore_offloaded_images(
+            self._llmcore, default_journal(), str(Path.cwd().resolve()), self.session_id, self.llmcore_session_id, [reference],
+        )
+        self._pending_attachments.append({"saved_ref": reference})
+        return image["media_type"]
+
     def attach_ui(self, ui: Optional[Any]) -> None:
         """Install (or clear) a full-screen TUI bridge (F2 "Full").
 
@@ -876,7 +895,9 @@ class REPLSession:
                 omissions.append("Automatic compaction runs at send time. Published handoffs are included here.")
             if self._recorded_budget is not None:
                 omissions.append("The recorded spend cap can reduce the context window at send time.")
-        if self._pending_attachments:
+        if any("saved_ref" in image for image in self._pending_attachments):
+            omissions.append("Saved image references are resolved against the committed handoff at send time.")
+        if any("data" in image or "url" in image for image in self._pending_attachments):
             omissions.append("Staged image positions are included. Image token costs require provider accounting.")
         if self._wairu_config_section("memory").get("long_term"):
             omissions.append("Long-term memory recall runs at send time.")
@@ -1304,6 +1325,14 @@ class REPLSession:
                     "model": route.model if route is not None else None,
                 }
                 if submission is None and self._pending_attachments:
+                    if any("saved_ref" in image for image in self._pending_attachments):
+                        from wairu.sessions.handoff_images import require_vision_route
+
+                        if self._recorded_budget is not None:
+                            raise ValueError("Use an unbudgeted direct vision route to reattach a saved image")
+                        require_vision_route(self._llmcore, run_kwargs["provider"] or self.provider,
+                                             run_kwargs["model"] or self.model)
+                        run_kwargs["attachment_references"] = True
                     run_kwargs["attachments"] = self._pending_attachments
                     self._pending_attachments = []
                 if self._swarm is not None and self._swarm.enabled and self._swarm.allow_fork:

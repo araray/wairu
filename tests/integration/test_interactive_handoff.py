@@ -196,6 +196,14 @@ def _install_handoff_provider(root, cut=None, reached=None):
     from wairu.sessions.tool_dispatch import ToolDispatcher
 
     provider = install_coding_provider(root, cut if cut == "feedback.compacted" else None, reached)
+    if (root / "vision-card").exists():
+        from llmcore.api import LLMCore
+        from llmcore.model_cards.schema import ModelCard
+
+        provider.supports_inline_chat_image_data = True
+        LLMCore.get_chat_model_card = lambda self, adapter, model: ModelCard(
+            provider=adapter.get_name(), model_id=model, model_type="chat", capabilities={"vision": True},
+        )
     original = ToolDispatcher.run_turn
     scoped_output = (root / "handoff-artifact").exists()
     summary_configured = "[wairu.compaction]" in (root / "fixture.toml").read_text()
@@ -236,6 +244,7 @@ def _install_handoff_provider(root, cut=None, reached=None):
             assert summary_configured
             assert not (root / "summary-offline").exists()
             assert "Context recovery snapshot" not in context[-1].content
+            assert "Saved images were omitted" not in context[-1].content
             assert not kwargs.get("tools")
             return {"message": {"role": "assistant", "content": json.dumps({"entries": [{
                 "kind": "verification", "text": "The earlier verifier reported a result.",
@@ -803,6 +812,101 @@ def test_history_handoff_and_scoped_output_replay_together(workspace, monkeypatc
     persisted = ChatSession.model_validate_json(store.read_text())
     assert persisted.messages[:len(source.messages)] == source.messages
     assert all("Client refinement:" not in message.content for message in persisted.messages)
+
+
+@pytest.mark.parametrize("automatic", [False, True], ids=["owner-reviewed", "automatic-model"])
+def test_offload_and_restore_the_exact_saved_image(workspace, monkeypatch, automatic):
+    from inspect import signature
+
+    from llmcore.api import LLMCore
+    from llmcore.models import ChatSession, Message
+
+    from wairu.sessions.coding_handoff import CATEGORY
+
+    if "require_inline_images" not in signature(LLMCore.chat).parameters:
+        pytest.skip("requires llmcore required inline images")
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(workspace))
+    older = [{"data": data, "media_type": "image/png"} for data in ("b2xkIG9uZQ==", "b2xkIHR3bw==")]
+    recent = {"data": "cmVjZW50", "media_type": "image/png"}
+    source = conversation()
+    source.messages[-2:-2] = [
+        Message(id="earlier-attachments", role="user", content="Compare the two earlier screenshots.",
+                metadata={"inline_images": older}),
+        Message(id="recent-attachment", role="user", content="", metadata={"inline_images": [recent]}),
+    ]
+    timestamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    for index, message in enumerate(source.messages):
+        message.timestamp = timestamp + timedelta(seconds=index)
+    (workspace / "sessions").mkdir()
+    store = workspace / "sessions/owner.json"
+    store.write_text(source.model_dump_json())
+    closed = _closed_turn(workspace, source.messages)
+    start = ["run", "--engine", "lite", "--no-tui", "--record-turns", "--session", "owner"]
+    marker = workspace / "vision-card"
+    marker.touch()
+    wire_path = workspace / "normalized.jsonl"
+    if automatic:
+        settings = workspace / "fixture.toml"
+        baseline_config = settings.read_text()
+        with settings.open("a") as config:
+            config.write('\n[wairu.compaction]\nauto="model"\nkeep_recent=3\noffload_images=true\n'
+                         'summary_route="fixture:fixture-model"\n')
+        assert "Verified across the handoff." in _complete(workspace, start, prompt="Continue the coding session.")
+        stream, = closed.journal.streams(closed.workspace, CATEGORY)
+        record, = closed.journal.events(closed.workspace, CATEGORY, stream["id"])
+        prepared = record["body"]
+        assert prepared["automatic"]["pressure"]["media_tokens"] == 49_152
+        assert prepared["automatic"]["pressure"]["after_tokens"] < 32_000
+        first = json.loads(wire_path.read_text().splitlines()[0])
+        assert [image for row in first for image in row["metadata"].get("inline_images", [])] == [recent]
+        wire_path.unlink()
+        settings.write_text(baseline_config)
+    else:
+        args = ["turn", "handoff", closed.id, "--session", "owner", "--keep-recent", "3"]
+        assert "offloaded_images" not in json.loads(_complete(workspace, args))
+        args += ["--offload-images"]
+        prepared = json.loads(_complete(workspace, args))
+        _complete(workspace, [*args, "--commit", prepared["proposal"]])
+
+    refs = prepared["offloaded_images"]
+    assert [(row["message_id"], row["index"]) for row in refs] == [
+        ("earlier-attachments", 0), ("earlier-attachments", 1),
+    ]
+    assert len({row["ref"] for row in refs}) == 2
+    assert all(image["data"] not in prepared["text"] for image in older)
+    reference = refs[1]["ref"]
+    prompt = f"/image-ref {reference} Recheck the second screenshot."
+    marker.unlink()
+    refused = _complete(workspace, start, prompt=prompt)
+    assert "known vision support" in " ".join(refused.split())
+    assert not wire_path.exists()
+    marker.touch()
+    if not automatic:
+        current = store.read_text()
+        store.write_text(current.replace(older[1]["data"], "Y2hhbmdlZA=="))
+        assert "could not be verified" in " ".join(_complete(workspace, start, prompt=prompt).split())
+        assert not wire_path.exists()
+        store.write_text(current)
+    process, reached, output = _start(workspace, start, prompt=prompt, cut="admitted")
+    try:
+        _eventually(process, output, reached.is_set)
+        active = _command(["turn", "list"])[0]["id"]
+        [opening] = _command(["turn", "show", active, "--events"])
+        assert opening["body"]["options"]["attachments"] == [{"saved_ref": reference}]
+    finally:
+        _stop(process, output)
+    resume = ["run", "--engine", "lite", "--no-tui", "--resume-turn", active]
+    assert "context_images_overflow" in _complete(workspace, resume, cut="narrow")
+    status = _command(["turn", "show", active])["last_context_preflight"]
+    assert status["context_source"] == "inline_images" and not wire_path.exists()
+    assert "Verified across the handoff." in _complete(workspace, resume)
+    first = json.loads(wire_path.read_text().splitlines()[0])
+    assert all(row["id"] != "earlier-attachments" for row in first)
+    assert any(row["content"] == prepared["text"] for row in first)
+    assert [image for row in first for image in row["metadata"].get("inline_images", [])] == [recent, older[1]]
+    stored = ChatSession.model_validate_json(store.read_text())
+    assert stored.messages[:len(source.messages)] == source.messages
 
 
 if __name__ == "__main__":
