@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
 import os
 import sqlite3
+import stat
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
@@ -17,6 +19,18 @@ from typing import Any
 from wairu.sessions.conversation_index import install_conversation_index
 
 _VERSION = 1
+
+
+def _create_private_database(path: Path) -> None:
+    """Create the private file without disturbing locks on an existing SQLite inode."""
+    # Closing any raw descriptor on an open inode drops that process's POSIX locks.
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except FileExistsError:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise OSError(errno.EINVAL, "Journal path must be a regular file", path) from None
+    else:
+        os.close(fd)
 
 
 def contract_digest(contract: dict[str, Any]) -> str:
@@ -46,8 +60,7 @@ class SessionJournal:
     def transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
         if write:
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            fd = os.open(self.path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            os.close(fd)
+            _create_private_database(self.path)
         elif not self.path.is_file():
             raise FileNotFoundError("No local session journal")
         uri = self.path.absolute().as_uri() + ("?mode=rw" if write else "?mode=ro")
@@ -246,8 +259,7 @@ class JournalWriter:
         directory = self.journal.path.parent
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = directory / f"{self.id}.lease"
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        os.close(fd)
+        _create_private_database(path)
         with closing(sqlite3.connect(path, timeout=wait_seconds, isolation_level=None)) as lock:
             try:
                 lock.execute("BEGIN EXCLUSIVE")

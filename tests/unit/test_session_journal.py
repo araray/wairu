@@ -2,6 +2,8 @@
 
 import multiprocessing
 import os
+import subprocess
+import sys
 
 import pytest
 
@@ -77,6 +79,29 @@ def test_two_processes_cannot_advance_the_same_revision(tmp_path):
                 child.join()
     rows = SessionJournal(tmp_path).events("repo", "swarm", "batch")
     assert [row["seq"] for row in rows] == [1, 2]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX inode locks")
+def test_existing_journal_writer_preserves_locks_on_its_open_database(tmp_path):
+    import fcntl
+
+    journal = SessionJournal(tmp_path)
+    append(journal)
+    probe = """
+import fcntl, sys
+with open(sys.argv[1], 'r+b') as handle:
+    try:
+        fcntl.lockf(handle, fcntl.LOCK_EX | fcntl.LOCK_NB, 1)
+    except BlockingIOError:
+        sys.exit(0)
+    sys.exit('The established inode lock disappeared')
+"""
+    with journal.transaction() as reader, journal.path.open("r+b") as handle:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT tail FROM streams").fetchone()[0] == 1
+        fcntl.lockf(handle, fcntl.LOCK_EX, 1)
+        assert append(journal, expected_tail=1, command="second") == 2
+        subprocess.run([sys.executable, "-c", probe, str(journal.path)], check=True, timeout=5)
 
 
 async def test_repeating_an_old_command_preserves_the_writer_cursor(tmp_path):
