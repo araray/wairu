@@ -7,7 +7,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from wairu.plugins.base import ToolDefinition
 from wairu.sessions.journal import JournalConflict, UninitializedJournal
-from wairu.sessions.session_plans import read_plan_in
+from wairu.sessions.session_plans import accepted_criteria_in
 
 TASK_TURN_VERSION = 23
 _CATEGORY = "session-tasks"
@@ -88,13 +88,6 @@ def _tasks_in(db, workspace, session):
     return {"at": row["seq"], **body}
 
 
-def _approved_plan(db, workspace, session):
-    current = read_plan_in(db, workspace, session)
-    if current["state"] == "accepted" and "criteria" in current:
-        return {key: current[key] for key in ("id", "at", "revision", "digest", "criteria")}
-    return None
-
-
 def _plan_address(approved):
     return {key: approved[key] for key in ("id", "at", "revision", "digest")} if approved else None
 
@@ -102,7 +95,7 @@ def _plan_address(approved):
 def _project(db, workspace, session, view):
     from wairu.sessions.verified_goals import _goal_in, goal_view
 
-    approved = _approved_plan(db, workspace, session)
+    approved = accepted_criteria_in(db, workspace, session)
     address = _plan_address(approved)
     items = view["todos"]
     observed = {}
@@ -173,7 +166,7 @@ def _prepare(journal, workspace, session, arguments, limit):
         if _tasks_in(db, workspace, session)["at"] != expected:
             raise JournalConflict("The task list changed. Read the current revision and retry.")
         linked = {item["criterion_id"] for item in result if "criterion_id" in item}
-        approved = _approved_plan(db, workspace, session) if linked else None
+        approved = accepted_criteria_in(db, workspace, session) if linked else None
         if linked and (not approved or arguments.get("plan_digest") != approved["digest"]
                        or type(arguments.get("plan_at")) is not int or arguments["plan_at"] != approved["at"]
                        or linked - {item["id"] for item in approved["criteria"]}):
@@ -203,7 +196,7 @@ async def record_task_call(receipts, step, call, definition):
             raise JournalConflict("The recorded turn no longer owns this session")
         if not write:
             return
-        if body.get("plan") and body["plan"] != _plan_address(_approved_plan(db, workspace, session)):
+        if body.get("plan") and body["plan"] != _plan_address(accepted_criteria_in(db, workspace, session)):
             raise JournalConflict("The task links refer to a superseded plan")
         journal.append_in_transaction(
             db, stream=_stream(workspace, session), workspace=workspace, parent=session, category=_CATEGORY,

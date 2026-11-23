@@ -168,6 +168,7 @@ class LocalSwarm:
         self.allow_peers = False
         self.peer_group: str | None = None
         self.task_board: dict | None = None
+        self.task_proposals: int | None = None
         self.accept_attached_retries = False
         self.accept_worker_wakes = False
         self._peer_wake_task: asyncio.Task | None = None
@@ -225,6 +226,7 @@ class LocalSwarm:
         allow_peers: bool = False,
         peer_group: str | None = None,
         task_board: dict | None = None,
+        task_proposals: int | None = None,
         accept_attached_retries: bool = False,
         accept_worker_wakes: bool = False,
         budget_id: str | None = None,
@@ -276,6 +278,11 @@ class LocalSwarm:
             if not guarded_streams or not self.dispatcher.coding_loop:
                 raise ValueError("Task boards require a recorded Lite parent and guarded native workers")
             read_board(self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id, task_board["id"])
+        if enabled and task_proposals is not None and (
+            not task_board or type(task_proposals) is not int or task_proposals != 1
+            or not self.dispatcher.supports_board_proposals()
+        ):
+            raise ValueError("Task proposals require an enrolled board and native feedback without tool hooks")
         pins = {}
         for selector in roles or []:
             bound = bind_worker(self.runtime, selector)
@@ -289,6 +296,7 @@ class LocalSwarm:
         self.nested_depth = nested_depth if enabled else None
         self.peer_group = peer_group if enabled else None
         self.task_board = task_board if enabled else None
+        self.task_proposals = task_proposals if enabled else None
         self.accept_attached_retries = enabled and accept_attached_retries
         self.accept_worker_wakes = enabled and accept_worker_wakes
         self.route_grants = tuple(dict.fromkeys(routes or [])) if enabled else ()
@@ -544,6 +552,7 @@ class LocalSwarm:
             **({"nested_reviewers": self.nested_reviewers} if self.nested_reviewers else {}),
             **({"nested_depth": self.nested_depth} if self.nested_depth is not None else {}),
             **({"task_board": self.task_board} if self.task_board else {}),
+            **({"task_proposals": self.task_proposals} if self.task_proposals else {}),
         }
 
     def restore_recorded_scope(self, scope: dict) -> None:

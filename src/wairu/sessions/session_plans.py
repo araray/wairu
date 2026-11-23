@@ -164,6 +164,13 @@ def read_plan_in(db, workspace, session):
     return view
 
 
+def accepted_criteria_in(db, workspace, session):
+    current = read_plan_in(db, workspace, session)
+    if current["state"] == "accepted" and "criteria" in current:
+        return {key: current[key] for key in ("id", "at", "revision", "digest", "criteria")}
+    return None
+
+
 def read_plan(journal, workspace, session, *, diff=False, execution=False):
     try:
         with journal.transaction() as db:

@@ -143,20 +143,25 @@ def _append_task(journal, db, workspace, parent, head, task, command):
     )
 
 
-def add_task(journal, workspace, parent, board, key, subject, description, depends):
+def task_fields(key, subject, description):
     if not isinstance(key, str) or not _ID.fullmatch(key):
         raise ValueError("Use a task ID of up to 64 ASCII letters, digits, underscores or hyphens")
     subject = _text(subject, "a subject", 200)
     if len(subject.splitlines()) != 1:
         raise ValueError("Use one line for the subject")
     description = _text(description, "a description", 4096)
+    return {"id": key, "subject": subject, "description": description}
+
+
+def add_task(journal, workspace, parent, board, key, subject, description, depends):
+    fields = task_fields(key, subject, description)
     with journal.transaction(write=True) as db:
         head = _board_in(db, workspace, parent, board, active=True)
         tasks = _tasks_in(db, board)
         if key in tasks or len(tasks) >= MAX_TASKS:
             raise ValueError("Choose an unused task ID within the board's task limit")
         _validate_dependencies(tasks, key, depends)
-        task = {"id": key, "subject": subject, "description": description, "depends": depends,
+        task = {**fields, "depends": depends,
                 "state": "pending", "revision": 1, "created": head["at"] + 1}
         _append_task(journal, db, workspace, parent, head, task, f"create/{key}")
         return _project(tasks, task)

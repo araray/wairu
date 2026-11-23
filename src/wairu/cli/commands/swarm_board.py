@@ -7,6 +7,7 @@ from pathlib import Path
 import typer
 
 from wairu.sessions.journal import default_journal
+from wairu.sessions.swarm_task_proposals import decide_proposal, list_proposals, read_proposal
 from wairu.sessions.swarm_tasks import (
     add_task,
     create_board,
@@ -105,3 +106,28 @@ def update(
 def revoke(board: str, parent: str = typer.Option(...)) -> None:
     """Freeze a board and retain its claims and submissions for inspection."""
     _command(revoke_board, parent, board)
+
+
+@app.command()
+def proposals(board: str, parent: str = typer.Option(...), limit: int = typer.Option(40, min=1, max=100)) -> None:
+    """List recorded coordinator proposals and their current eligibility."""
+    _command(list_proposals, parent, board, limit=limit)
+
+
+@app.command()
+def proposal(board: str, proposal_id: str, parent: str = typer.Option(...)) -> None:
+    """Inspect the exact proposed graph, captured criteria and digest."""
+    _command(read_proposal, parent, board, proposal_id)
+
+
+@app.command("decide-proposal")
+def review_proposal(
+    board: str,
+    proposal_id: str,
+    digest: str,
+    action: str = typer.Argument(..., help="accept or reject"),
+    parent: str = typer.Option(...),
+    reason: str = typer.Option(...),
+) -> None:
+    """Publish the entire reviewed graph or record its rejection."""
+    _command(decide_proposal, parent, board, proposal_id, digest, action, reason)

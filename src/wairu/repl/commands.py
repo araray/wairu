@@ -1124,6 +1124,7 @@ class REPLCommandHandler:
                         **({"allow_peers": True} if allow_peers else {}),
                         **({"peer_group": peer_group} if peer_group else {}),
                         **({"task_board": {"id": board, "version": BOARD_PROTOCOL}} if board else {}),
+                        **({"task_proposals": BOARD_PROTOCOL} if board and swarm.dispatcher.supports_board_proposals() else {}),
                         **({"accept_attached_retries": True} if accept_retries else {}),
                         **({"accept_worker_wakes": True} if accept_wakes else {}),
                         **({"guarded_streams": True} if guarded_streams else {}),

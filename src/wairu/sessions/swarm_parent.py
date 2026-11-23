@@ -23,7 +23,7 @@ def validate_swarm_scope(scope, session):
     flags = {"allow_fork", "allow_peers", "guarded_streams"}
     grants = {"routes", "roles"}
     selectors = {"peer_group", "budget_id"}
-    optional = {"worktree_grants", "worker_compaction", "nested_reviewers", "nested_depth", "task_board"}
+    optional = {"worktree_grants", "worker_compaction", "nested_reviewers", "nested_depth", "task_board", "task_proposals"}
     if not isinstance(scope, dict) or set(scope) - optional != flags | grants | selectors | {"history"}:
         raise ValueError("Invalid recorded swarm scope")
     if "worker_compaction" in scope:
@@ -46,6 +46,10 @@ def validate_swarm_scope(scope, session):
         validate_binding(scope["task_board"])
         if not scope["guarded_streams"] or not scope["budget_id"]:
             raise ValueError("Task boards require a guarded workspace budget")
+    if "task_proposals" in scope and (
+        "task_board" not in scope or type(scope["task_proposals"]) is not int or scope["task_proposals"] != 1
+    ):
+        raise ValueError("Task proposals require the recorded guarded board grant")
     if any(not isinstance(scope[key], list) or any(not isinstance(item, str) or not item for item in scope[key])
            for key in grants):
         raise ValueError("Invalid recorded swarm grants")
