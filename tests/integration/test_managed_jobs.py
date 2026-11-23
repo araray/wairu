@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.integration._managed_ssh_fixture import ssh_endpoint as ssh_endpoint
 from tests.integration.test_acp_recorded import (
     EditorClient,
     _initialize,
@@ -97,6 +98,95 @@ def _git_fixture(workspace, content, *, initialize=False):
     git("add", "--", "committed.txt", ".gitattributes")
     git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "Snapshot")
     return git("rev-parse", "HEAD").decode("ascii").strip()
+
+
+def _ssh_profile(settings):
+    return "\n[wairu.managed_execution.ssh]\n" + "".join(
+        f"{key}={json.dumps(value)}\n" for key, value in settings.items()
+    )
+
+
+def test_ssh_docker_cli_reconnects_to_exact_job_after_client_loss(tmp_path, ssh_endpoint):
+    pytest.importorskip("docker")
+    target, wrong_keys = ssh_endpoint
+    config = tmp_path / "wairu.toml"
+    local = tmp_path / "local.toml"
+    base = "[wairu.managed_execution]\nenabled=true\n" + f"image={json.dumps(IMAGE)}\n"
+    local.write_text(base)
+    config.write_text(base + _ssh_profile(target))
+    executable = str(Path(sys.executable).with_name("wairu"))
+    env = {**os.environ, "HOME": str(tmp_path)}
+
+    def command(profile):
+        return [executable, "--config", str(profile), "jobs", "managed"]
+
+    def cli(*args, profile=config, fail=False):
+        child = subprocess.run([*command(profile), *args], cwd=tmp_path, env=env, text=True, capture_output=True, timeout=20)
+        assert child.returncode == (1 if fail else 0), child.stderr
+        return child.stderr if fail else json.loads(child.stdout)
+
+    code = (
+        "import os,pathlib; print('SSH generation', flush=True); "
+        "(pathlib.Path(os.environ['LLMCORE_ARTIFACT_DIR'])/'result').write_bytes(b'\\xff\\x00via SSH')"
+    )
+    args = ("start", "echo", "--artifact", "result", "--", "python3", "-c", code)
+    tap = """
+from contextlib import asynccontextmanager
+from pathlib import Path
+from llmcore.agents.sandbox import managed_ssh
+original = managed_ssh.forward_docker_socket
+@asynccontextmanager
+async def under_observation(config):
+    async with original(config) as result:
+        Path('forwarding-socket').write_text(result[0])
+        yield result
+managed_ssh.forward_docker_socket = under_observation
+"""
+    local_job = cli("start", "echo", "--", "python3", "-c", "print('local generation')", profile=local)
+    admitted = False
+    try:
+        wrong = tmp_path / "wrong.toml"
+        wrong.write_text(base + _ssh_profile({**target, "known_hosts": wrong_keys}))
+        assert "host key verification failed" in cli(*args, profile=wrong, fail=True)
+        unavailable = tmp_path / "missing.toml"
+        unavailable.write_text(base + _ssh_profile({**target, "socket_path": target["socket_path"] + ".missing"}))
+        assert "Docker socket on the managed SSH target" in cli(*args, profile=unavailable, fail=True)
+        current = cli("environment")
+        assert current["id"] != cli("environment", profile=local)["id"]
+        assert current["ssh"] == {
+            key: target[key] for key in ("host", "port", "user", "socket_path")
+        } | {"known_hosts_sha256": hashlib.sha256(Path(target["known_hosts"]).read_bytes()).hexdigest()}
+        assert cli("list")["operations"] == []
+        mark = tmp_path / "docker-admitted"
+        with subprocess.Popen(
+            [sys.executable, "-c", tap + _CUT, *command(config)[1:], *args],
+            cwd=tmp_path, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ) as child:
+            try:
+                until(mark.exists)
+                admitted = True
+                original = Path((tmp_path / "forwarding-socket").read_text())
+                assert original.is_socket() and original.parent.stat().st_mode & 0o777 == 0o700
+            finally:
+                child.kill()
+                child.wait(timeout=5)
+        until(lambda: not original.parent.exists())
+        handle = cli("show", "echo")["handle"]
+        assert handle["generation"] == mark.read_text() and handle != local_job["handle"]
+        assert cli(*args)["handle"] == handle
+        assert cli("wait", "echo")["returncode"] == 0
+        assert cli("read", "echo")["text"] == "SSH generation\n"
+        assert cli("read", "echo", profile=local)["text"] == "local generation\n"
+        pin = ("--generation", handle["generation"])
+        [receipt] = cli("artifacts", "echo", *pin)["artifacts"]
+        cli("export", "echo", "result", "copy.bin", *pin, "--sha256", receipt["sha256"])
+        assert (tmp_path / "copy.bin").read_bytes() == b"\xff\x00via SSH"
+    finally:
+        if admitted:
+            cli("wait", "echo")
+            cli("remove", "echo")
+        cli("wait", "echo", profile=local)
+        cli("remove", "echo", profile=local)
 
 
 def test_managed_cli_adopts_reads_and_cancels_in_original_docker_target(tmp_path):
@@ -328,14 +418,17 @@ async def test_managed_inventory_pages_by_generation_and_filters_owner_and_profi
 
 
 @pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
-def test_avui_follows_and_exports_the_original_managed_docker_job(plan_host):
+@pytest.mark.parametrize("ssh", [False, True], ids=["local", "ssh"])
+def test_avui_follows_and_exports_the_original_managed_docker_job(plan_host, ssh, request):
     pytest.importorskip("docker")
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case
 
     workspace, _, model, transport, command, env = plan_host
+    ssh_target = request.getfixturevalue("ssh_endpoint")[0] if ssh else None
     profile = Path(command[-1])
-    profile.write_text(profile.read_text() + "\n[wairu.managed_execution]\nenabled=true\n" + f"image={json.dumps(IMAGE)}\n")
+    profile.write_text(profile.read_text() + "\n[wairu.managed_execution]\nenabled=true\n"
+                       + f"image={json.dumps(IMAGE)}\n" + (_ssh_profile(ssh_target) if ssh else ""))
     payload = b"\xff\x00archived\n"
     revision = _git_fixture(workspace, payload, initialize=True)
     output_path = workspace / "saved artifact.bin"
@@ -382,7 +475,7 @@ def test_avui_follows_and_exports_the_original_managed_docker_job(plan_host):
             [
                 (b"The Docker job is settled.", b"/jobs managed\r"),
                 (b"Docker jobs", b"\r"),
-                (b"Follow stdout", b"\r"),
+                ("SSH · root@127.0.0.1".encode() if ssh else b"Follow stdout", b"\r"),
                 (b"Docker build diagnostic", b"\x1b"),
                 (b"bundle.bin", b"\x1b[B\x1b[B\r"),
                 (b"Enter saves", b"saved artifact.bin\r"),
@@ -397,7 +490,7 @@ def test_avui_follows_and_exports_the_original_managed_docker_job(plan_host):
         assert output_path.read_bytes() == b"existing destination"
     finally:
         async def remove(job):
-            scope = ManagedJobScope({"image": IMAGE}, str(workspace), job["owner"])
+            scope = ManagedJobScope({"image": IMAGE, **({"ssh": ssh_target} if ssh else {})}, str(workspace), job["owner"])
             async with scope.backend() as backend:
                 if status := await backend.lookup_operation(job["operation_key"]):
                     if status.state == "running":
@@ -410,18 +503,19 @@ def test_avui_follows_and_exports_the_original_managed_docker_job(plan_host):
 
 
 @pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
-@pytest.mark.parametrize(("cut", "snapshot", "artifact"), [
-    ("effect.started", False, False), ("tool.result", False, False), ("tool.result", True, False),
-    ("tool.result", True, True),
+@pytest.mark.parametrize(("cut", "snapshot", "artifact", "ssh"), [
+    ("effect.started", False, False, False), ("tool.result", False, False, False),
+    ("tool.result", True, False, False), ("tool.result", True, True, False), ("tool.result", True, True, True),
 ])
-async def test_native_docker_approval_recovery_and_control(plan_host, cut, snapshot, artifact):
+async def test_native_docker_approval_recovery_and_control(plan_host, cut, snapshot, artifact, ssh, request):
     pytest.importorskip("docker")
     workspace, _, model, transport, command, env = plan_host
+    ssh_target = request.getfixturevalue("ssh_endpoint")[0] if ssh else None
     config = Path(command[-1])
     original = await asyncio.to_thread(config.read_text)
     await asyncio.to_thread(config.write_text, original + (
         "\n[wairu.managed_execution]\nenabled=true\n"
-        f"image={json.dumps(IMAGE)}\nworkspace_root=\"/tmp\"\n"
+        f"image={json.dumps(IMAGE)}\nworkspace_root=\"/tmp\"\n" + (_ssh_profile(ssh_target) if ssh else "")
     ))
     argv = ["python3", "-c", "import os,time; print(os.getcwd(),flush=True); time.sleep(90)"]
     if snapshot:
@@ -520,8 +614,16 @@ async def test_native_docker_approval_recovery_and_control(plan_host, cut, snaps
         assert view["source"]["revision"] == revision and view["source"]["file_count"] == 2
     if artifact:
         assert view["artifacts"] == ["record.bin"] and view["target"]["artifact_root"] == "/llmcore-artifacts"
+    if ssh:
+        target = view["target"]["ssh"]
+        assert {key: target[key] for key in ("host", "port", "user", "socket_path")} == {
+            key: ssh_target[key] for key in ("host", "port", "user", "socket_path")
+        }
+        known_hosts = await asyncio.to_thread(Path(ssh_target["known_hosts"]).read_bytes)
+        assert target["known_hosts_sha256"] == hashlib.sha256(known_hosts).hexdigest()
+        assert "identity_file" not in target and "known_hosts" not in target
     key = view["operation_key"]
-    scope = ManagedJobScope({"image": IMAGE}, str(workspace), session)
+    scope = ManagedJobScope({"image": IMAGE, **({"ssh": ssh_target} if ssh else {})}, str(workspace), session)
     traces = workspace / "managed-traces"
     traces.mkdir()
     editor = EditorClient(workspace)

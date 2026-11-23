@@ -1899,6 +1899,35 @@ Open stdout or stderr to follow output, or select a ready artifact and
 enter the local destination. Esc returns to the previous view. The same
 inventory is available from `wairu jobs managed --session ID list`.
 
+#### Run managed Docker jobs over SSH
+
+Add a managed SSH target in your trusted Wairu profile. Use the verified
+host key in a dedicated `known_hosts` file and a key that the selected SSH
+account accepts for batch authentication. The account needs permission to
+forward to the remote Linux Docker socket. The selected image must already
+exist on that engine.
+
+```toml
+[wairu.managed_execution]
+enabled = true
+image = "python:3.11-slim-bookworm"
+workspace_root = "/tmp"
+
+[wairu.managed_execution.ssh]
+host = "build.internal"
+user = "builder"
+port = 22
+known_hosts = "~/.ssh/build_known_hosts"
+identity_file = "~/.ssh/wairu_build"
+socket_path = "/var/run/docker.sock"
+```
+
+Use `wairu --config PROFILE jobs managed environment` to inspect the bound
+target. Run the same `start`, `list`, `read`, `wait`, and `export` commands
+against that profile. Recorded Lite and AVUI use the same setting. An
+unavailable SSH target fails the operation. If the host key file or engine
+changes, the existing jobs stay bound to their original target.
+
 #### Reconnect to an interactive job
 
 Use `--pty` to run an interactive command on a POSIX terminal owned by the

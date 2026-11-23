@@ -47,10 +47,20 @@ class ManagedJobScope:
             raise ManagedJobError("Use an llmcore build with managed Docker execution.") from exc
 
         scope = self.workspace if self.owner is None else json.dumps([self.workspace, self.owner])
+        common = {"image": image, "scope": scope, "root": self.settings.get("workspace_root", "/tmp")}
+        if "ssh" in self.settings:
+            try:
+                from llmcore.agents.sandbox.managed_ssh import DockerSSHConfig
+            except ImportError as exc:
+                raise ManagedJobError("Use an llmcore build with managed Docker over SSH.") from exc
+            if "socket_path" in self.settings:
+                raise ManagedJobError("Set the remote Docker socket path inside the managed SSH table.")
+            target = DockerSSHConfig.from_config(self.settings["ssh"])
+            async with DockerManagedExecution.connect_ssh(target=target, **common) as backend:
+                yield backend
+            return
         backend = await asyncio.to_thread(
-            DockerManagedExecution.connect, image=image, scope=scope,
-            root=self.settings.get("workspace_root", "/tmp"),
-            socket_path=self.settings.get("socket_path", "/var/run/docker.sock"),
+            DockerManagedExecution.connect, socket_path=self.settings.get("socket_path", "/var/run/docker.sock"), **common,
         )
         try:
             yield backend
@@ -101,6 +111,8 @@ class ManagedJobScope:
         }
         if args.get("artifacts"):
             review["target"]["artifact_root"] = env.artifact_root
+        if (ssh := getattr(env, "ssh", None)) is not None:
+            review["target"]["ssh"] = asdict(ssh)
         if source is not None:
             review["source"] = source
         return request, review, archive
@@ -162,6 +174,10 @@ def valid_review(review, key, arguments):
     target_fields = {"backend", "environment_id", "environment_revision", "workspace_root", "image_id"}
     if args.get("artifacts"):
         target_fields.add("artifact_root")
+    if isinstance(target, dict) and "ssh" in target:
+        target_fields.add("ssh")
+        if not _valid_ssh_target(target["ssh"]):
+            return False
     if (
         not isinstance(target, dict)
         or set(target) != target_fields
@@ -177,6 +193,16 @@ def valid_review(review, key, arguments):
     ):
         return False
     return review["arguments"] == {"operation_key": key, **args}
+
+
+def _valid_ssh_target(target):
+    return (
+        isinstance(target, dict) and set(target) == {"host", "port", "user", "socket_path", "known_hosts_sha256"}
+        and type(target["port"]) is int and 1 <= target["port"] <= 65535
+        and all(isinstance(target[field], str) and target[field].isprintable() for field in ("host", "user", "socket_path"))
+        and target["socket_path"].startswith("/")
+        and isinstance(target["known_hosts_sha256"], str) and bool(_HASH.fullmatch(target["known_hosts_sha256"]))
+    )
 
 
 def valid_admission(job, review, owner):

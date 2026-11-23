@@ -36,7 +36,7 @@ class ManagedJobAccess:
             artifacts = ()
             if status.state in {"exited", "cancelled", "timed_out", "failed"}:
                 artifacts = await backend.list_artifacts(handle)
-            return status, artifacts, backend.describe_environment().image_id
+            return status, artifacts, backend.describe_environment()
 
     async def read(self, handle, stream, offset, limit=4096):
         try:

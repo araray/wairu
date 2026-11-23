@@ -175,10 +175,12 @@ class ManagedJobsView(Stack):
         self._browse()
 
     async def _inspect(self, handle):
-        status, artifacts, image = await self.access.inspect(handle)
+        status, artifacts, environment = await self.access.inspect(handle)
         self.handle = handle
         self.heading.set_text(f"Docker job · {job_state({'state': status.state, 'returncode': status.returncode})}")
-        lines = [handle.operation_key, f"Generation · {handle.generation}", f"Image · {image}"]
+        lines = [handle.operation_key, f"Generation · {handle.generation}", f"Image · {environment.image_id}"]
+        if ssh := getattr(environment, "ssh", None):
+            lines.append(f"SSH · {ssh.user}@{ssh.host} port {ssh.port}")
         if status.workspace is not None:
             lines.extend((f"Git · {status.workspace.revision or 'archive'}", f"Archive SHA-256 · {status.workspace.sha256}"))
         if status.detail:
