@@ -2719,6 +2719,13 @@ options to inspect the sealed original after a store has retired.
 
 A native swarm worker can supply the exact file fragment behind a vote. From the swarm’s workspace, run `wairu council reads BATCH --member 1` to inspect the worker’s numbered reads. Each row gives the source path, file revision, first and last row, character columns and a receipt ID. A non-null `confirmation` identifies the assistant response and service whose prepared context contained the paired tool result. The list supports `--generation`, `--after` and `--limit`. In a lite or AVUI session, `/council reads BATCH` displays the same addresses.
 
+To reopen the historical rows, run `wairu swarm reads BATCH --member 1`,
+then `wairu swarm read BATCH READ_ID --member 1`. In `wairu swarm attach BATCH`,
+select a worker and press `l` to open its reads. In council evidence, select
+a claim and use its **Open worker read** action. Confirmed reads show the
+saved rows even after the working file changes. A sealed council passage
+can also verify an older receipt whose native feedback was unavailable.
+
 Grant an individual read to a named seat with the following command. Substitute your batch ID and the `#` number from the read listing. You can also use the full receipt ID after the slash.
 
 ```sh

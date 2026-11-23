@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import sqlite3
 import unicodedata
 
 from avui.core import Rect, Visibility
@@ -10,6 +12,7 @@ from avui.widget import WidgetConfig
 from avui.widgets import Label, ListView, Stack, TextBuffer, TextBufferConfig, TextView, TextWrap
 
 from wairu.sessions.swarm_reads import read_confirmation_label
+from wairu.tui.worker_read_view import WorkerReadDialog
 
 _FIELDS = {
     "rationale": "Rationale",
@@ -96,6 +99,9 @@ class CouncilEvidence:
         self.proposed = None if snapshot.get("recorded_only") else self.counterpart
         self.selected = None
         self.panes = _Passages(self.original, self.counterpart)
+        self.worker_read = WorkerReadDialog()
+        self.read_task = None
+        self.read_actions = []
         instructions = "↑↓ Choose · Enter opens · Tab to read · End for actions"
         if len(self.claim_indexes) >= 2:
             instructions = "↑↓ Choose · Space pin/clear · Enter opens · Tab to read"
@@ -105,6 +111,7 @@ class CouncilEvidence:
             self.details,
             self.panes,
             Label(instructions),
+            self.worker_read,
             id="council-evidence",
         )
         self.actions = []
@@ -115,15 +122,6 @@ class CouncilEvidence:
         self.actions.append(("Return to chat" if draft else "Close evidence", close))
         self._populate()
         self.selection.move_cursor_edge(False)
-        self.root.set_tracks(
-            [
-                Length.cells(1),
-                Length.cells(min(5, len(self.rows) + len(self.actions))),
-                Length.cells(4),
-                Length.fill(),
-                Length.cells(1),
-            ]
-        )
         if pair:
             self.selection.move_cursor(1)
             self.select(self.claim_indexes[pair[1]])
@@ -145,9 +143,37 @@ class CouncilEvidence:
             items.append({"id": index, "label": _display(label)})
         items.extend(
             {"id": index, "label": label}
-            for index, (label, _) in enumerate(self.actions, len(self.rows))
+            for index, (label, _) in enumerate(self.read_actions + self.actions, len(self.rows))
         )
         self.selection.model.replace_all(items)
+        self.root.set_tracks([Length.cells(1), Length.cells(min(5, len(items))), Length.cells(4), Length.fill(),
+                              Length.cells(1), Length.cells(0)])
+
+    def _read_links(self, *rows):
+        from functools import partial
+
+        actions = []
+        for row in rows:
+            for read in row.get("worker_reads", []):
+                label = _display(f"Open {row['seat']}'s worker {read['member']} read · {read['id'][:8]}")
+                actions.append((label, partial(self._open_worker_read, row, read)))
+        if actions != self.read_actions:
+            self.read_actions = actions
+            self._populate()
+
+    def _open_worker_read(self, row, read):
+        if self.read_task is None or self.read_task.done():
+            self.read_task = asyncio.create_task(self._inspect_worker_read(row, read))
+
+    async def _inspect_worker_read(self, row, read):
+        from wairu.sessions.council_sources import inspect_claim_worker_read
+
+        try:
+            report = await asyncio.to_thread(inspect_claim_worker_read, row, read)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.worker_read.display_error(str(exc))
+        else:
+            self.worker_read.display_read(report)
 
     def pin(self, index):
         if index >= len(self.rows) or len(self.claim_indexes) < 2:
@@ -162,13 +188,14 @@ class CouncilEvidence:
 
     def select(self, index):
         if index >= len(self.rows):
-            self.actions[index - len(self.rows)][1]()
+            (self.read_actions + self.actions)[index - len(self.rows)][1]()
             return
         self.selected = index
         row = self.rows[index]
         claim = row.get("claim_id")
         if self.pinned_claim and claim and claim != self.pinned_claim:
             left = self.rows[self.claim_indexes[self.pinned_claim]]
+            self._read_links(left, row)
             self.claim_pair = (self.pinned_claim, claim)
             self._show_counterpart(True)
             self._show(self.details, "Compare claims\nEnter on the pinned claim to inspect its source.")
@@ -176,6 +203,7 @@ class CouncilEvidence:
             self._show(self.counterpart, self._claim_text(row))
             return
         self.claim_pair = None
+        self._read_links(row)
         self._show_counterpart(self.proposed is not None)
         details = [
             self._heading(row),

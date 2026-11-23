@@ -1,0 +1,123 @@
+"""Read-only AVUI view of one worker's delivered file evidence."""
+
+import unicodedata
+
+from avui.core import Visibility
+from avui.layout import Length
+from avui.widget import WidgetConfig
+from avui.widgets import (
+    Dialog,
+    ListSelectionMode,
+    ListView,
+    Stack,
+    TextBuffer,
+    TextBufferConfig,
+    TextView,
+    TextWrap,
+)
+
+from wairu.sessions.swarm_reads import read_confirmation_label
+
+
+def _safe(text):
+    return "".join(char if char in "\n\t" or unicodedata.category(char)[0] != "C" else repr(char)[1:-1] for char in text)
+
+
+def format_worker_read(report):
+    receipt = report["receipt"]
+    lines = [
+        f"Read #{receipt['sequence']} · worker {receipt['member']} · generation {receipt['generation']}",
+        f"{receipt['source']} · lines {receipt['first']} to {receipt['last']}",
+        f"Delivery · {read_confirmation_label(receipt)}",
+        f"Read ID {receipt['id']}",
+        f"File revision {receipt['revision']}",
+    ]
+    if confirmation := receipt["confirmation"]:
+        lines.append(f"Model · {confirmation.get('configured_instance') or confirmation.get('provider')}/{confirmation.get('model')}")
+    if report["lines"] is not None:
+        label = "Verified from the sealed passage" if report["status"] == "verified_sealed_passage" else "Verified native read"
+        lines.extend(("", label, "", *report["lines"]))
+    elif report["status"] == "unconfirmed":
+        lines.extend(("", "Delivery was not confirmed."))
+    else:
+        lines.extend(("", "Historical display rows are unavailable for this receipt."))
+    return _safe("\n".join(lines))
+
+
+class _ReadList(ListView):
+    def __init__(self, select):
+        super().__init__(WidgetConfig("worker-read-list", tab_index=1))
+        self.set_selection_mode(ListSelectionMode.NONE)
+        self.select_read = select
+
+    def activate_cursor(self):
+        return self.cursor_key is not None and self.select_read(self.cursor_key)
+
+
+class WorkerReadDialog(Dialog):
+    def __init__(self, select=None, move=None):
+        super().__init__(WidgetConfig("worker-file-evidence"))
+        self.set_auto_open(False)
+        self.set_dismiss_policy("dismiss")
+        self.set_close_callback(self._closed)
+        self.move = move
+        self.cursors = {}
+        self.list = _ReadList(select) if select else None
+        self.text = TextView(WidgetConfig("worker-read-body", focusable=True, tab_index=2),
+                             TextBuffer(TextBufferConfig(max_lines=8192, max_line_bytes=65536)))
+        self.text.set_wrap(TextWrap.CHAR)
+        self.text.set_selectable(True)
+        self.panel = Stack(*([self.list, self.text] if self.list is not None else [self.text]))
+        self.set_body_widget(self.panel)
+
+    def _configure_actions(self, entries=()):
+        self.cursors = {index: cursor for index, (_, cursor) in enumerate(entries, 1)}
+        self.set_actions([{"label": "Close", "role": "default"}] + [{"label": label} for label, _ in entries])
+
+    def _closed(self, result):
+        if result.reason == "action" and result.action_index in self.cursors:
+            self.move(self.cursors[result.action_index])
+
+    def display_page(self, page, before):
+        actions = []
+        if (older := page["next_before"]) is not None:
+            actions.append(("Older", older))
+        if before is not None:
+            actions.append(("Latest", None))
+        self._configure_actions(actions)
+        self.set_title(f"Worker {page['member']} · file reads")
+        rows = page["reads"]
+        self.list.model.replace_all([
+            {"id": row["id"], "label": _safe(f"#{row['sequence']} · {row['source']} · {row['delivery']}")} for row in rows
+        ])
+        self.text.set_text("" if rows else "No file reads recorded for this worker")
+        self.list.set_visibility(Visibility.VISIBLE if rows else Visibility.HIDDEN)
+        self.text.set_visibility(Visibility.HIDDEN if rows else Visibility.VISIBLE)
+        self.panel.set_tracks([Length.fill(), Length.cells(0)] if rows else [Length.cells(0), Length.fill()])
+        self.list.move_cursor_edge(False)
+        self.open()
+        if rows and self.list.tree is not None:
+            self.list.tree.focus_manager.request_focus(self.list, "worker-reads")
+
+    def display_read(self, report, *, before=None):
+        self._configure_actions([("Reads", before)] if self.move else [])
+        self.set_title("Worker file read")
+        content = format_worker_read(report)
+        self.set_body(content.splitlines()[0])
+        if self.list is not None:
+            self.list.set_visibility(Visibility.HIDDEN)
+            self.panel.set_tracks([Length.cells(0), Length.fill()])
+        self.text.set_visibility(Visibility.VISIBLE)
+        self.text.set_text(content)
+        self.text.scroll_to_line(0)
+        self.open()
+        if self.text.tree is not None:
+            self.text.tree.focus_manager.request_focus(self.text, "worker-read")
+
+    def display_error(self, message):
+        self._configure_actions()
+        self.set_title("Worker read unavailable")
+        self.set_body(message)
+        self.text.set_text(message)
+        self.text.set_visibility(Visibility.VISIBLE)
+        self.open()

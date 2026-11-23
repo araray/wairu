@@ -3109,8 +3109,10 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
             or not hasattr(passage, "from_display_window")):
         pytest.skip("requires paired tool-result observations and exact Unicode display windows")
     from wairu.cli.commands.council import council_command
-    from wairu.sessions.council_sources import freeze_sources
-    from wairu.sessions.swarm_reads import read_receipts
+    from wairu.host.protocol import HostConnection
+    from wairu.host.service import HostService
+    from wairu.sessions.council_sources import freeze_sources, inspect_claim_worker_read
+    from wairu.sessions.swarm_reads import inspect_read_evidence, read_receipts
 
     config, calls = pinned_routes
     markers = {"kimi-fixture": "résumé😀", "deepseek-fixture": "評価🔍"}
@@ -3152,6 +3154,8 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
             [row] = [r for r in rows if r["source"] == model]
             assert row["confirmation"] is None
             assert hashlib.sha256(result["content"].encode()).hexdigest() == row["feedback_sha256"]
+            unconfirmed = inspect_read_evidence(default_journal(), str(config.parent), batch, row["id"])
+            assert unconfirmed["status"] == "unconfirmed" and unconfirmed["lines"] is None
             with pytest.raises(ValueError, match="no confirmed"):
                 freeze_sources([], ["voter"], original, [f"voter={batch}/{row['id']}"])
             seen[model] = row
@@ -3215,6 +3219,46 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
     git("commit", "-qam", "amended evidence")
     newer = git("rev-parse", "HEAD")
     Path("kimi-fixture").write_text("uncommitted work")
+    read = seen["kimi-fixture"]
+    historic = cli(["swarm", "read", batch, f"#{read['sequence']}", "--member", "1"])
+    exact_rows = [f"3|{markers['kimi-fixture']}", "4|end"]
+    assert historic["status"] == "verified" and historic["lines"] == exact_rows
+    page = cli(["swarm", "reads", batch, "--member", "1"])
+    assert [item["id"] for item in page["reads"]] == [read["id"]] and page["next_before"] is None
+    older = cli(["swarm", "reads", batch, "--member", "1", "--before", str(read["sequence"])])
+    assert older["reads"] == [] and older["next_before"] is None
+    assert CliRunner().invoke(app, ["swarm", "read", batch, read["id"], "--member", "2"]).exit_code != 0
+    host = HostConnection(HostService(default_journal(), str(config.parent), read_only=True), "fixture")
+
+    def request(method, **params):
+        payload = json.dumps({"v": 1, "id": "fixture", "method": method, "params": params}).encode()
+        return json.loads(host.reply(payload))
+
+    assert {"swarm.reads", "swarm.read.evidence"} <= set(request("hello", min_minor=0, max_minor=0)["result"]["capabilities"])
+    assert request("swarm.reads", batch_id=batch, member=1)["result"] == page
+    delivered = request("swarm.read.evidence", batch_id=batch, member=1, read_id=read["id"])
+    assert delivered.get("result") == historic, delivered
+    assert "error" in request("swarm.read.evidence", batch_id=batch, member=2, read_id=read["id"])
+    if coding_loop and importlib.util.find_spec("avui"):
+        import socket
+        from tempfile import TemporaryDirectory
+
+        from tests.integration.test_companion_socket import local_host
+
+        if hasattr(socket, "SO_PEERCRED"):
+            observer = config.parent / "observer"
+            observer.mkdir()
+            with TemporaryDirectory(prefix="wairu-read-") as directory:
+                endpoint = Path(directory) / "host.sock"
+                with local_host(config.parent, config.parent, endpoint, "--read-only"):
+                    test_avui_app.run_terminal_case(
+                        [sys.executable, test_avui_app.__file__, "swarm", "attach", batch, "--socket", str(endpoint)],
+                        {**os.environ, "HOME": str(observer), "TERM": "xterm-256color"},
+                        [(b"roster verified", b"\x1b[Bl"), (f"#{read['sequence']} · kimi-fixture".encode(), b"\r"),
+                         (b"Verified native read", b"\x1b"), (b"Stop selected member", b"\x11")],
+                        cwd=config.parent, dimensions=(29, 110), line_input=False,
+                    )
+            assert not (observer / ".local/share/wairu/journal").exists()
     denied = CliRunner().invoke(app, args)
     assert denied.exit_code != 0 and "different file revision" in denied.output
     assert len(calls) == 4 and cli([*base, "list"]) == []
@@ -3256,6 +3300,26 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
         [read] = row["worker_reads"]
         assert read["id"] == seen[model]["id"] and read["commit"] == original
         assert row["quote"]["text"] == markers[model] and row["quote"]["start"] == starts[model]
+    first_row = evidence["rows"][0]
+    [origin] = first_row["worker_reads"]
+    assert inspect_claim_worker_read(first_row, origin)["lines"] == exact_rows
+    journal = default_journal()
+    with journal.transaction(write=True) as db:
+        content = db.execute("SELECT content FROM swarm_read_feedback WHERE id=?", (origin["id"],)).fetchone()["content"]
+        db.execute("UPDATE swarm_read_feedback SET content=? WHERE id=?", (content[:-1] + b".", origin["id"]))
+    with pytest.raises(ValueError, match="fails its receipt digest"):
+        inspect_claim_worker_read(first_row, origin)
+    with journal.transaction(write=True) as db:
+        db.execute("DELETE FROM swarm_read_feedback WHERE id=?", (origin["id"],))
+    historical_passage = inspect_claim_worker_read(first_row, origin)
+    assert historical_passage["status"] == "verified_sealed_passage" and historical_passage["lines"] == exact_rows
+    if coding_loop and importlib.util.find_spec("avui"):
+        test_avui_app.run_terminal_case(
+            [sys.executable, test_avui_app.__file__, *base, "inspect", identifier, "--recorded", "--round", "1", *selection[:4]],
+            {**os.environ, "TERM": "xterm-256color"},
+            [(b"Open reader", b"\x1b[F\x1b[A\r"), (b"Verified from the sealed passage", b"\x1b"),
+             (b"Close evidence", b"\x1b[F\r")], cwd=config.parent, dimensions=(31, 115), line_input=False,
+        )
     refresh = [*base, "review", identifier, "refresh", "--seal", str(first["boundary"]["seal_seq"]),
                "--revision", "1", "--comparison", preview["comparison_sha256"], "--against", newer, *selection]
     from tests.integration.test_council_owner import stopped_command

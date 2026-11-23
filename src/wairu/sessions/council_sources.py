@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -14,7 +15,7 @@ from threading import Event
 from wairu.git_environment import git_blob_blocks, repository_environment
 from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.journal import contract_digest, default_journal
-from wairu.sessions.swarm_reads import read_receipts
+from wairu.sessions.swarm_reads import inspect_read_evidence, read_receipts
 
 GIT_SCHEMA = "wairu.council.git-passages.v1"
 INDEX_SCHEMA = "wairu.council.index-passages.v1"
@@ -178,11 +179,34 @@ def _checked_read(batch: str, address: str) -> dict:
 
 
 def _verify_read_passage(row, span):
+    _verified_display_rows(row, span.text)
+
+
+def _verified_display_rows(row, text):
     # Keep empty trailing display rows when the selected span ends at column zero.
-    lines = re.split(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]", span.text)
+    lines = re.split(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]", text)
     numbered = [f"{n}|{line}" for n, line in enumerate(lines, row["first"])]
     if contract_digest({"lines": numbered}) != row["rows_sha256"]:
         raise ValueError("Git passage differs from the worker's displayed rows")
+    return numbered
+
+
+def inspect_claim_worker_read(row, origin):
+    """Follow a sealed council passage to the original native read receipt."""
+    report = inspect_read_evidence(default_journal(), str(Path.cwd().resolve()), origin["batch"], origin["id"],
+                                   member=origin["member"])
+    receipt = report["receipt"]
+    passage = row["original"]
+    if (
+        not receipt["confirmation"] or passage["source"] != receipt["source"]
+        or hashlib.sha256(passage["text"].encode()).hexdigest() != passage["content_sha256"]
+        or any(receipt[key] != origin[key] for key in ("batch", "id", "member", "generation", "request", "call", "confirmation"))
+    ):
+        raise ValueError("The worker receipt differs from the sealed council source")
+    lines = _verified_display_rows(receipt, passage["text"])
+    if report["status"] == "unavailable":
+        report.update(lines=lines, status="verified_sealed_passage")
+    return report
 
 
 def _coordinates(selection, receipts):

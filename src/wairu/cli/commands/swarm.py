@@ -25,6 +25,7 @@ from wairu.sessions.swarm_peer_groups import (
 )
 from wairu.sessions.swarm_peer_wakes import grant_peer_wake, revoke_peer_wake
 from wairu.sessions.swarm_peers import revoke_peers
+from wairu.sessions.swarm_reads import inspect_read_evidence, inspect_read_page
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import batch_retries, read_retry, request_retry
 from wairu.sessions.swarm_wake import list_wakes, read_wake, request_wake
@@ -72,6 +73,27 @@ def status(batch_id: str) -> None:
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(roster))
+
+
+@app.command("reads")
+def reads(batch_id: str, member: int = typer.Option(..., "--member", min=1, max=128),
+          before: int | None = typer.Option(None, "--before", min=1)) -> None:
+    """List one worker's native file reads, newest first."""
+    try:
+        page = inspect_read_page(default_journal(), str(Path.cwd().resolve()), batch_id, member=member, before=before)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(page, indent=2))
+
+
+@app.command("read")
+def read(batch_id: str, read_id: str, member: int | None = typer.Option(None, "--member", min=1, max=128)) -> None:
+    """Inspect verified historical display rows from a worker's native file read."""
+    try:
+        report = inspect_read_evidence(default_journal(), str(Path.cwd().resolve()), batch_id, read_id, member=member)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(report, indent=2))
 
 
 @app.command("timeline")

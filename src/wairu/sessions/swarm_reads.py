@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -18,11 +19,16 @@ if TYPE_CHECKING:
 
 
 _PAIR_BOUNDARY = "completed_adapter_tool_pair"
+MAX_ARCHIVED_READ_BYTES = 64 * 1024
+WORKER_READ_SCHEMA = "wairu.swarm.read-evidence.v1"
+WORKER_READ_PAGE = "wairu.swarm.read-page.v1"
+READ_PAGE_SIZE = 12
 
 
 def prepare_reads(inbox: WorkerInbox | RecordedWorker, session: str, request: str, results, messages, *, guarded=False) -> dict:
     """Bind successful local read results to the freshly constructed native tool messages."""
     pending = {}
+    archived = {}
     for result, message in zip(results, messages, strict=True):
         page = result.get("result")
         if (
@@ -40,6 +46,7 @@ def prepare_reads(inbox: WorkerInbox | RecordedWorker, session: str, request: st
             continue
         first, column = page["offset"], page.get("column_offset", 0)
         last = first + len(rows) - 1
+        content = message.content.encode()
         body = {
             "schema": "wairu.swarm.line-read.v1",
             "workspace": inbox.workspace,
@@ -57,9 +64,11 @@ def prepare_reads(inbox: WorkerInbox | RecordedWorker, session: str, request: st
             "first_column": column,
             "end_column": len(rows[-1].partition("|")[2]) + (column if first == last else 0),
             "rows_sha256": contract_digest({"lines": rows}),
-            "feedback_sha256": hashlib.sha256(message.content.encode()).hexdigest(),
+            "feedback_sha256": hashlib.sha256(content).hexdigest(),
         }
         pending[message.id] = {**body, "id": contract_digest(body)}
+        if len(content) <= MAX_ARCHIVED_READ_BYTES:
+            archived[message.id] = content
     if not pending:
         return pending
     with inbox.journal.transaction(write=True) as db:
@@ -79,6 +88,10 @@ def prepare_reads(inbox: WorkerInbox | RecordedWorker, session: str, request: st
         db.execute(
             "CREATE INDEX IF NOT EXISTS swarm_file_reads_by_batch ON swarm_file_reads(batch,seq)"
         )
+        db.execute("CREATE INDEX IF NOT EXISTS swarm_file_reads_by_member ON swarm_file_reads(batch,member,seq)")
+        db.execute("""CREATE TABLE IF NOT EXISTS swarm_read_feedback (
+            id TEXT PRIMARY KEY REFERENCES swarm_file_reads(id), content BLOB NOT NULL
+        )""")
         for feedback, record in pending.items():
             if guarded:
                 previous = db.execute(
@@ -91,11 +104,14 @@ def prepare_reads(inbox: WorkerInbox | RecordedWorker, session: str, request: st
                     if {**record, "id": original["id"], "generation": original["generation"]} != original:
                         raise ValueError("The replayed worker read differs from its original receipt")
                     pending[feedback] = original
-                    continue
+                    record = original
             db.execute(
                 "INSERT INTO swarm_file_reads(id,batch,member,generation,body) VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
-                (record["id"], inbox.batch, inbox.member, inbox.generation, json.dumps(record)),
+                (record["id"], inbox.batch, inbox.member, record["generation"], json.dumps(record)),
             )
+            if feedback in archived:
+                db.execute("INSERT INTO swarm_read_feedback VALUES(?,?) ON CONFLICT(id) DO NOTHING",
+                           (record["id"], archived[feedback]))
     return pending
 
 
@@ -256,14 +272,8 @@ def read_receipts(
     if after < 0 or not 1 <= limit <= 500:
         raise ValueError("Invalid read receipt cursor or limit")
     with journal.transaction() as db:
-        if not db.execute(
-            "SELECT 1 FROM streams WHERE id=? AND workspace=? AND category='swarm'",
-            (batch, workspace),
-        ).fetchone():
-            raise ValueError("Unknown swarm in this workspace")
-        if not db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='swarm_file_reads'"
-        ).fetchone():
+        _read_scope(db, workspace, batch)
+        if not _read_table(db, "swarm_file_reads"):
             return []
         where, args = ["batch=?", "seq>?"], [batch, after]
         for column, value in (("member", member), ("generation", generation), ("id", identifier), ("seq", sequence)):
@@ -274,18 +284,105 @@ def read_receipts(
             f"SELECT seq,body,confirmation FROM swarm_file_reads WHERE {' AND '.join(where)} ORDER BY seq LIMIT ?",
             (*args, limit),
         )
-        receipts = []
-        for row in rows:
-            receipt = {**json.loads(row["body"]), "sequence": row["seq"], "confirmation": None}
-            if row["confirmation"]:
-                observed = json.loads(row["confirmation"])
-                if observed.get("boundary") == _PAIR_BOUNDARY:
-                    receipt["confirmation"] = observed
-                else:
-                    # Early preview writers observed the result without certifying its request.
-                    receipt["legacy_observation"] = observed
-            receipts.append(receipt)
-        return receipts
+        return [_receipt_row(row) for row in rows]
+
+
+def _read_table(db, table):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+
+
+def _read_scope(db, workspace, batch):
+    if not db.execute("SELECT 1 FROM streams WHERE id=? AND workspace=? AND category='swarm'",
+                      (batch, workspace)).fetchone():
+        raise ValueError("Unknown swarm in this workspace")
+
+
+def _receipt_row(row):
+    receipt = {**json.loads(row["body"]), "sequence": row["seq"], "confirmation": None}
+    if row["confirmation"]:
+        observed = json.loads(row["confirmation"])
+        if observed.get("boundary") == _PAIR_BOUNDARY:
+            receipt["confirmation"] = observed
+        else:
+            receipt["legacy_observation"] = observed
+    return receipt
+
+
+def _verified_row(row, workspace, batch):
+    receipt = _receipt_row(row)
+    body = {key: value for key, value in receipt.items() if key not in {"id", "sequence", "confirmation", "legacy_observation"}}
+    if (
+        (receipt["workspace"], receipt["batch"], receipt["member"], receipt["generation"])
+        != (workspace, batch, row["member"], row["generation"])
+        or row["id"] != receipt["id"] or contract_digest(body) != receipt["id"]
+    ):
+        raise ValueError("Stored worker read differs from its receipt")
+    return receipt
+
+
+def inspect_read_page(journal, workspace, batch, *, member, before=None):
+    if type(member) is not int or not 1 <= member <= 128 or (
+        before is not None and (type(before) is not int or not 0 < before < 2**63)
+    ):
+        raise ValueError("Invalid worker read member or cursor")
+    with journal.transaction() as db:
+        _read_scope(db, workspace, batch)
+        rows = db.execute(
+            """SELECT seq,id,member,generation,body,confirmation FROM swarm_file_reads
+               WHERE batch=? AND member=? AND (? IS NULL OR seq<?) ORDER BY seq DESC LIMIT ?""",
+            (batch, member, before, before, READ_PAGE_SIZE + 1),
+        ).fetchall() if _read_table(db, "swarm_file_reads") else []
+        summaries = []
+        for row in rows[:READ_PAGE_SIZE]:
+            receipt = _verified_row(row, workspace, batch)
+            summaries.append({key: receipt[key] for key in ("sequence", "id", "source", "generation", "first", "last")}
+                             | {"delivery": read_confirmation_label(receipt)})
+    return {"schema": WORKER_READ_PAGE, "batch_id": batch, "member": member, "reads": summaries,
+            "next_before": summaries[-1]["sequence"] if len(rows) > READ_PAGE_SIZE else None}
+
+
+def inspect_read_evidence(journal, workspace, batch, identifier, *, member=None):
+    """Recover the admitted display rows. Never reload the working file."""
+    if not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{64}|#[1-9][0-9]{0,18}", identifier):
+        raise ValueError("Use a read ID or #SEQUENCE")
+    if member is not None and (type(member) is not int or not 1 <= member <= 128):
+        raise ValueError("Invalid worker read member")
+    selector = "id"
+    value = identifier
+    if identifier.startswith("#"):
+        selector, value = "seq", int(identifier[1:])
+        if value >= 2**63:
+            raise ValueError("Invalid read receipt sequence")
+    with journal.transaction() as db:
+        _read_scope(db, workspace, batch)
+        row = db.execute(
+            f"""SELECT seq,id,member,generation,body,confirmation FROM swarm_file_reads
+                WHERE batch=? AND {selector}=? AND (? IS NULL OR member=?)""",
+            (batch, value, member, member),
+        ).fetchone() if _read_table(db, "swarm_file_reads") else None
+        if row is None:
+            raise ValueError("No matching worker read in this selection")
+        receipt = _verified_row(row, workspace, batch)
+        content = db.execute(
+            "SELECT content FROM swarm_read_feedback WHERE id=?", (receipt["id"],),
+        ).fetchone() if receipt["confirmation"] and _read_table(db, "swarm_read_feedback") else None
+    lines = _verify_feedback(receipt, content["content"]) if content is not None else None
+    return {"schema": WORKER_READ_SCHEMA, "batch_id": batch, "receipt": receipt, "lines": lines,
+            "status": "verified" if lines is not None else "unavailable" if receipt["confirmation"] else "unconfirmed"}
+
+
+def _verify_feedback(receipt, content):
+    if (not isinstance(content, bytes) or len(content) > MAX_ARCHIVED_READ_BYTES
+            or hashlib.sha256(content).hexdigest() != receipt["feedback_sha256"]):
+        raise ValueError("Archived worker feedback fails its receipt digest")
+    page = json.loads(content)
+    if not isinstance(page, dict) or not isinstance(page.get("lines"), list):
+        raise ValueError("Archived worker feedback is not a line read")
+    lines = page["lines"]
+    if (not all(isinstance(line, str) for line in lines)
+            or contract_digest({"lines": lines}) != receipt["rows_sha256"]):
+        raise ValueError("Archived worker lines fail their receipt digest")
+    return lines
 
 
 def read_confirmation_label(read: dict) -> str:

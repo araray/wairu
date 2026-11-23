@@ -454,6 +454,13 @@ class HostClient:
         """Read one immutable presentation across bounded frames on this pipe."""
         return await self._read_view("swarm.view", "swarm.view.page", batch_id=batch_id)
 
+    async def list_swarm_reads(self, batch_id: str, member: int, *, before: int | None = None) -> dict[str, Any]:
+        return await self.call("swarm.reads", batch_id=batch_id, member=member,
+                               **({"before": before} if before is not None else {}))
+
+    async def read_swarm_evidence(self, batch_id: str, member: int, read_id: str) -> dict[str, Any]:
+        return await self.call("swarm.read.evidence", batch_id=batch_id, member=member, read_id=read_id)
+
     async def swarm_board_view(self, view: str, **scope) -> dict[str, Any]:
         if view not in {"view", "history", "timeline", "evidence", "proposals", "proposal"}:
             raise ValueError("Unknown task board view")

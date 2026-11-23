@@ -54,6 +54,7 @@ from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_control import request_member_stop
 from wairu.sessions.swarm_inbox import submit_message, validate_message_id, validate_message_text
 from wairu.sessions.swarm_peer_authority import apply_peer_authority, preview_peer_authority
+from wairu.sessions.swarm_reads import inspect_read_evidence, inspect_read_page
 from wairu.sessions.swarm_peer_groups import revoke_peer_group
 from wairu.sessions.swarm_peer_wakes import revoke_peer_wake
 from wairu.sessions.swarm_peers import revoke_peers
@@ -79,7 +80,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "question.background.list", "question.background.page", "question.background.read",
          "swarm.list", "swarm.tree", "swarm.read", "swarm.retry.status",
          "swarm.address", "swarm.steer.status", "swarm.broadcast.status", "swarm.wake.status", "swarm.wake.history", "swarm.peer_authority.preview",
-         "swarm.view", "swarm.view.page", "swarm.board.view", "swarm.board.history", "swarm.board.timeline", "swarm.board.page",
+         "swarm.view", "swarm.view.page", "swarm.reads", "swarm.read.evidence", "swarm.board.view", "swarm.board.history", "swarm.board.timeline", "swarm.board.page",
          "swarm.board.proposals", "swarm.board.proposal", "swarm.board.evidence")
 _CONTROL = ("turn.submit", "turn.cancel", "turn.steer", "interaction.decide", "question.answer", "question.form.answer",
             "job.stop", "job.detach",
@@ -548,6 +549,16 @@ class HostService:
                 batch = _stream_id(params["batch_id"], "batch_id")
                 before = _number(params["before"], "before", 1) if "before" in params else None
                 return read_batch_wakes(self.journal, self.workspace, batch, before=before)
+            case "swarm.reads" | "swarm.read.evidence":
+                detail = method == "swarm.read.evidence"
+                require_fields(params, ("batch_id", "member", "read_id") if detail else ("batch_id", "member"),
+                               () if detail else ("before",))
+                batch = _stream_id(params["batch_id"], "batch_id")
+                member = _number(params["member"], "member", 1, 128)
+                if detail:
+                    return inspect_read_evidence(self.journal, self.workspace, batch, params["read_id"], member=member)
+                before = _number(params["before"], "before", 1) if "before" in params else None
+                return inspect_read_page(self.journal, self.workspace, batch, member=member, before=before)
             case "swarm.peer_authority.preview":
                 require_fields(params, ("batch_id", "request"))
                 batch = _stream_id(params["batch_id"], "batch_id")

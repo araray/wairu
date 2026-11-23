@@ -39,9 +39,11 @@ from wairu.sessions.swarm_peer_authority import (
     format_peer_authority,
     validate_peer_request,
 )
+from wairu.sessions.swarm_reads import READ_PAGE_SIZE, WORKER_READ_PAGE, WORKER_READ_SCHEMA
 from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
 from wairu.sessions.swarm_wake_history import PAGE_SIZE, WAKE_HISTORY_SCHEMA, format_batch_wakes
 from wairu.tui.swarm_connection import SwarmConnection
+from wairu.tui.worker_read_view import WorkerReadDialog
 
 _STATES = {
     "queued": AgentTaskState.PENDING,
@@ -54,6 +56,8 @@ _STATES = {
 _PEER_PREVIEW = "swarm.peer_authority.preview"
 _PEER_APPLY = "swarm.peer_authority.apply"
 _WAKE_HISTORY = "swarm.wake.history"
+_READ_PAGE = "swarm.reads"
+_READ_EVIDENCE = "swarm.read.evidence"
 _PEER_COMMANDS = {
     "/peer-group-create": ("create_group", ()),
     "/link-peers": ("link", ("sender", "recipient")),
@@ -99,6 +103,8 @@ class SwarmInspector(AgentTaskActionService):
         self.wake_view.set_selectable(True)
         self.wake_dialog.set_body_widget(self.wake_view)
         self.wake_page_actions: dict[int, int | None] = {}
+        self.worker_reads = WorkerReadDialog(self._choose_read, self._move_reads)
+        self.read_member = self.read_before = None
         self.peer_dialog = Dialog(WidgetConfig("peer-permission"))
         self.peer_dialog.set_auto_open(False)
         self.peer_dialog.set_dismiss_policy("dismiss")
@@ -118,13 +124,13 @@ class SwarmInspector(AgentTaskActionService):
             **({"agent_task_action_service": self} if supports_actions else {}),
         )
         help_text = (
-            "↑↓ Select · Enter Details · c Stop selected member · r Retry · l Wakes · Ctrl+Q"
+            "↑↓ Select · Enter Details · c Stop selected member · r Retry · l Reads/Wakes · Ctrl+Q"
             if supports_actions
             else "↑↓ Select · Enter Details · Ctrl+Q Close · use wairu swarm stop to cancel"
         )
-        self.root = Stack(self.graph, self.status, Label(help_text), self.wake_dialog, self.peer_dialog)
+        self.root = Stack(self.graph, self.status, Label(help_text), self.wake_dialog, self.peer_dialog, self.worker_reads)
         self.composer = None
-        self.root.set_tracks([Length.fill(), Length.cells(1), Length.cells(1), Length.cells(0), Length.cells(0)])
+        self.root.set_tracks([Length.fill(), Length.cells(1), Length.cells(1), *([Length.cells(0)] * 3)])
         self.app.set_root(self.root)
 
     def _show_composer(self):
@@ -145,7 +151,7 @@ class SwarmInspector(AgentTaskActionService):
         self.root.add_child(Label(hint))
         self.root.add_child(self.composer)
         self.root.set_tracks([
-            Length.fill(), Length.cells(1), Length.cells(1), Length.cells(0), Length.cells(0),
+            Length.fill(), Length.cells(1), Length.cells(1), *([Length.cells(0)] * 3),
             Length.cells(1), Length.cells(3),
         ])
 
@@ -299,7 +305,7 @@ class SwarmInspector(AgentTaskActionService):
             self.read_error = True
             if field:
                 self._unconfirmed[key] = command_id
-            message = "Shared host disconnected" if method in (_WAKE_HISTORY, _PEER_PREVIEW) else (
+            message = "Shared host disconnected" if method in (_WAKE_HISTORY, _PEER_PREVIEW, _READ_PAGE, _READ_EVIDENCE) else (
                 "Shared host disconnected · action outcome unconfirmed"
             )
             raise HostConnectionError(message) from exc
@@ -435,11 +441,18 @@ class SwarmInspector(AgentTaskActionService):
         return False
 
     def can_open_log(self, node, context):
-        return (
-            node.task_id == self.batch and self.graph.selected_node == node
-            and len(self.graph.selected_task_ids) <= 1 and self._permits(_WAKE_HISTORY)
-            and _WAKE_HISTORY not in self.pending and not self.wake_dialog.is_open
-        )
+        if self.graph.selected_node != node or len(self.graph.selected_task_ids) > 1:
+            return False
+        if node.task_id == self.batch:
+            return self._permits(_WAKE_HISTORY) and _WAKE_HISTORY not in self.pending and not self.wake_dialog.is_open
+        return (self._member_ordinal(node.task_id) is not None and self._permits(_READ_PAGE)
+                and self._permits(_READ_EVIDENCE) and _READ_PAGE not in self.pending and not self.worker_reads.is_open)
+
+    def _member_ordinal(self, node_id):
+        prefix, _, member = node_id.partition("/")
+        if prefix == self.batch and len(member) <= 3 and member.isascii() and member.isdecimal() and 1 <= int(member) <= 128:
+            return int(member)
+        return None
 
     def retry(self, node, context):
         if not self.can_retry(node, context):
@@ -478,10 +491,50 @@ class SwarmInspector(AgentTaskActionService):
 
     def open_log(self, node, context):
         if not self.can_open_log(node, context):
-            return CommandResult.failed("Select the batch to inspect its wake history")
+            return CommandResult.failed("Select a worker or the swarm batch")
         self.graph.focus_graph()
-        self._request_wake_page(None)
+        if node.task_id == self.batch:
+            self._request_wake_page(None)
+        else:
+            self.read_member = self._member_ordinal(node.task_id)
+            self._move_reads(None)
         return CommandResult.pending()
+
+    def _move_reads(self, before):
+        return self._request_reads(before=before)
+
+    def _choose_read(self, read_id):
+        return self._request_reads(read_id=read_id, before=self.read_before)
+
+    def _request_reads(self, *, read_id=None, before=None):
+        if _READ_PAGE in self.pending:
+            return False
+        self.pending[_READ_PAGE] = asyncio.create_task(self._load_reads(self.read_member, read_id, before))
+        return True
+
+    async def _load_reads(self, member, read_id, before):
+        try:
+            scope = {"batch_id": self.batch, "member": member}
+            if read_id is None:
+                page = await self._action(_READ_PAGE, {**scope, **({"before": before} if before is not None else {})})
+                cursor = page.get("next_before")
+                if (page.get("schema") != WORKER_READ_PAGE or page.get("batch_id") != self.batch or page.get("member") != member
+                        or not isinstance(page.get("reads"), list) or len(page["reads"]) > READ_PAGE_SIZE
+                        or (cursor is not None and (type(cursor) is not int or cursor < 1 or (before is not None and cursor >= before)))):
+                    raise ValueError("The host returned a different worker read page")
+                self.read_before = before
+                self.worker_reads.display_page(page, before)
+            else:
+                report = await self._action(_READ_EVIDENCE, {**scope, "read_id": read_id})
+                receipt = report.get("receipt", {})
+                if (report.get("schema") != WORKER_READ_SCHEMA or report.get("batch_id") != self.batch
+                        or receipt.get("member") != member or receipt.get("id") != read_id):
+                    raise ValueError("The host returned a different worker read")
+                self.worker_reads.display_read(report, before=before)
+        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
+            self.status.set_text(f"Cannot inspect worker reads · {exc}")
+        finally:
+            self.pending.pop(_READ_PAGE, None)
 
     def _request_wake_page(self, before):
         self.pending[_WAKE_HISTORY] = asyncio.create_task(self._open_wake_page(before))
@@ -547,7 +600,7 @@ class SwarmInspector(AgentTaskActionService):
 
     def _show_view(self, view: dict) -> None:
         previous = self.last_roster
-        optional = {method for method in (_WAKE_HISTORY, _PEER_APPLY) if self._permits(method)}
+        optional = {method for method in (_WAKE_HISTORY, _PEER_APPLY, _READ_PAGE, _READ_EVIDENCE) if self._permits(method)}
         if previous == view and optional == self.optional_actions:
             return
         self.optional_actions = optional
@@ -561,9 +614,12 @@ class SwarmInspector(AgentTaskActionService):
                 if view.get("peer_group"):
                     commands += "\n/link-peers SENDER RECIPIENT\n/grant-peer-wake SENDER RECIPIENT COUNT TTL_SECONDS"
                 detail = detail + "\n\nPeer permissions in the composer\n" + commands
+            log = "wake history" if is_root and _WAKE_HISTORY in optional else ""
+            if self._member_ordinal(item["id"]) is not None and {_READ_PAGE, _READ_EVIDENCE} <= optional:
+                log = "worker file reads"
             self._put(AgentGraphNode(
                 item["id"], item["label"], delegated_by=item["parent"],
-                log_link="wake history" if is_root and _WAKE_HISTORY in optional else "",
+                log_link=log,
                 state=_STATES.get(item["state"], AgentTaskState.FAILED), detail=detail,
             ))
         if previous is None:
