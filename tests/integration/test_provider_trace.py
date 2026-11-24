@@ -222,6 +222,11 @@ def test_headless_trace_preserves_failed_and_serving_routes(routes, observations
     assert returned["reported_model"] == "kimi-fixture-revision"
     assert returned["representation"] == "semantic_metadata"
     assert report["provider_capture"] == {"missing_observations": 0, "unavailable_calls": []}
+    matches = cli(["trace", "find", str(path), "--where", "rate-limits"])
+    [match] = matches["matches"]
+    assert match["attempt"] == 1 and match["fields"]["instance"]["value"] == "deepseek"
+    assert match["fields"]["http-status"]["value"] == 429
+    assert matches["undetermined"] == int(returned.get("status_code") is None)
     from typer.testing import CliRunner
 
     from wairu.cli.main import app

@@ -901,6 +901,10 @@ def inspect_trace_command(args: str) -> str:
     from wairu.sessions.trace_export import format_trace_report, read_trace_report
 
     parts = shlex.split(args)
+    if parts and parts[0] in ("find", "queries"):
+        from wairu.sessions.trace_find import trace_find_command
+
+        return trace_find_command(parts)
     if parts and parts[0] in ("note", "notes", "checkpoint"):
         from wairu.sessions.trace_notes import trace_note_command
 

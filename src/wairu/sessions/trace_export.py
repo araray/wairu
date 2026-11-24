@@ -302,14 +302,17 @@ def _load(data):
         raise ValueError("Invalid shareable trace JSON") from exc
 
 
-def _read_shareable(stream):
-    header = _load(stream.readline(256))
+def _read_shareable(stream, extent=None):
+    header_line = stream.readline(256 if extent is None else min(256, extent))
+    header = _load(header_line)
     _exact(header, ("schema", "sha256"))
     checksum = header["sha256"]
     _valid(header["schema"] in (SHAREABLE_SCHEMA, SHAREABLE_HTTP_SCHEMA)
            and isinstance(checksum, str) and _DIGEST.fullmatch(checksum))
-    data = stream.read(_MAX_REPORT + 1)
-    if len(data) > _MAX_REPORT or not data.endswith(b"\n") or b"\n" in data[:-1]:
+    limit = _MAX_REPORT + 1 if extent is None else min(_MAX_REPORT + 1, extent - len(header_line))
+    data = stream.read(limit)
+    if (len(data) > _MAX_REPORT or not data.endswith(b"\n") or b"\n" in data[:-1]
+            or (extent is not None and len(data) + len(header_line) != extent)):
         raise ValueError("Invalid shareable trace length")
     if hashlib.sha256(data).hexdigest() != checksum:
         raise ValueError("Shareable trace checksum mismatch")
@@ -324,9 +327,11 @@ def read_trace_report(
     extent: int | None = None,
 ) -> dict:
     """Open a native trace or an exported report from the same entry point."""
+    if extent is not None and extent < 0:
+        raise ValueError("Invalid trace read extent")
     with (path.open("rb") if isinstance(path, Path) else nullcontext(path)) as stream:
         if stream.peek(max(map(len, _PREFIXES))).startswith(_PREFIXES):
-            return _read_shareable(stream)
+            return _read_shareable(stream, extent)
         return inspect_trace(stream, include_context=include_context, on_record=on_record, extent=extent)
 
 

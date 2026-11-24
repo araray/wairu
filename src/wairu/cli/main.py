@@ -477,13 +477,17 @@ def trace(
     path: Path | None = typer.Argument(None, exists=True, dir_okay=False),
     left: str | None = typer.Argument(None, help="Attempt selector, effect journal sequence, or second timeline capture."),
     right: str | None = typer.Argument(None, help="Second comparison attempt, third timeline capture, or note claim."),
+    more: list[Path] = typer.Argument(None, help="Additional capture paths for find or timeline."),
     tree: bool = typer.Option(False, "--tree", help="Render the trace or comparison as text."),
     profile: str | None = typer.Option(None, "--profile", help="Export profile. Defaults to shareable."),
     output: Path | None = typer.Option(None, "--output", "-o", dir_okay=False, help="New local report or body range file."),
     direction: str | None = typer.Option(None, "--direction", help="Request or response for a retained body."),
-    offset: int | None = typer.Option(None, "--offset", min=0, help="Zero-based byte offset for a body range."),
-    limit: int | None = typer.Option(None, "--limit", min=1, max=16384, help="Maximum bytes to write from a retained body."),
-    captures: list[Path] = typer.Option(None, "--capture", help="Additional private timeline capture. Repeat to add more."),
+    offset: int | None = typer.Option(None, "--offset", min=0, help="Body byte offset or number of trace matches to skip."),
+    limit: int | None = typer.Option(None, "--limit", min=1, max=16384, help="Maximum body bytes or trace matches to show."),
+    captures: list[Path] = typer.Option(None, "--capture", help="Additional capture for trace timeline or find. Repeat to add more."),
+    where: list[str] = typer.Option(None, "--where", help="Trace filter or preset. Repeat to require every condition."),
+    save: str | None = typer.Option(None, "--save", help="Save the filters of trace find under a workspace name."),
+    forget: str | None = typer.Option(None, "--forget", help="Remove a workspace preset with trace queries."),
     claim_file: Path | None = typer.Option(None, "--claim-file", help="Read a trace note's claim from a local text file."),
     subject: str | None = typer.Option(None, "--subject", help="Short subject for a trace note."),
     hypothesis: bool = typer.Option(False, "--hypothesis", help="Label a trace note as a hypothesis."),
@@ -516,10 +520,23 @@ def trace(
     from wairu.sessions.trace_tools import format_tool_surfaces, inspect_tool_surfaces
 
     try:
-        if captures and action != "timeline":
-            raise ValueError("--capture applies to trace timeline.")
+        if (captures or more) and action not in ("timeline", "find"):
+            raise ValueError("Additional captures apply to trace timeline or find.")
         if action != "note" and (hypothesis or evidence or any(x is not None for x in (claim_file, subject, counterexample))):
             raise ValueError("Note options apply to trace note.")
+        if action in ("find", "queries"):
+            from wairu.sessions.trace_find import format_trace_query, run_trace_query
+
+            if profile is not None or output is not None or direction is not None:
+                raise ValueError("Body and export options are unavailable in trace searches.")
+            paths = [part for part in (path, left, right) if part is not None] + (more or []) + (captures or [])
+            report = run_trace_query(action, paths, where=where or (), save=save, forget=forget, offset=offset, limit=limit)
+            typer.echo(format_trace_query(report) if tree else json.dumps(report, indent=2))
+            if action == "find" and "captures" in report and not any(row["state"] == "read" for row in report["captures"]):
+                raise typer.Exit(1)
+            return
+        if where or save is not None or forget is not None:
+            raise ValueError("Query options apply to trace find or queries.")
         if action == "prune-bodies" and all(value is None for value in (
             path, left, right, output, profile, direction, offset, limit,
         )) and not tree:
@@ -581,11 +598,11 @@ def trace(
         elif action == "timeline":
             from wairu.sessions.trace_timeline import format_timeline, inspect_local_timeline
 
-            paths = [path, *(Path(part) for part in (left, right) if part is not None), *(captures or ())]
+            paths = [path, *(Path(part) for part in (left, right) if part is not None), *(more or ()), *(captures or ())]
             timeline = inspect_local_timeline(paths)
             typer.echo(format_timeline(timeline) if tree else json.dumps(timeline, indent=2))
         else:
-            raise ValueError("Choose trace show, diff, tools, note, notes, checkpoint, ancestry, inputs, http, effect, timeline, or export.")
+            raise ValueError("Choose a trace action such as show, find, queries, diff, timeline, or export.")
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 

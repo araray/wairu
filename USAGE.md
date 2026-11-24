@@ -2296,6 +2296,40 @@ An exact copy of the capture can verify the notes in the same workspace.
 If the capture prefix changes, the note list counts unverifiable evidence
 and withholds the affected notes. Shareable trace exports omit notes.
 
+### Search captures with reusable trace predicates
+
+Pass native captures or shareable exports to `trace find`. Repeat `--where`
+to require every condition. Built-in predicates include `failures`,
+`rate-limits`, `fallbacks`, `unconfirmed`, and `context-refusals`.
+
+```sh
+wairu trace find first.jsonl second.jsonl --where rate-limits --tree
+wairu trace find --where 'route>1' --where 'outcome=failed' --save failed-fallbacks
+wairu trace find first.jsonl second.jsonl --where @failed-fallbacks --limit 20 --tree
+wairu trace queries --tree
+```
+
+Use `/trace find` and `/trace queries` in either composer and omit `--tree`.
+The `queries` command lists the supported fields and workspace presets.
+Use `trace queries --forget NAME` to remove a preset. Each saved query keeps
+the conditions it resolved when you saved it.
+
+String fields use exact equality or inequality. Numeric fields also support
+`<`, `<=`, `>`, and `>=`. `phase=PHASE` matches a recorded phase. Use
+`FIELD=@observed`, `FIELD=@reconstructed`, `FIELD=@unavailable`, or
+`FIELD=@redacted` to look for a particular kind of evidence. A comparison
+against a missing or redacted value contributes to the undetermined count
+when the other conditions match. Timing in milliseconds is derived from
+recorded boundaries. An unconfirmed outcome is reconstructed when the final
+observation is missing.
+
+Each search reads up to 16 captures within a total 64 MiB input budget. It
+reports skipped captures and capture gaps alongside the matches. Results are
+ordered by input capture and attempt number. Use the reported `--offset` to
+read the next page of the same captures. JSON and text use allowlisted
+metadata. Source order and per-field coverage remain visible when a shareable
+export has withheld route or usage fields.
+
 ### Inspect a saved history handoff in a trace
 
 With `--trace-context` on a recorded interactive turn, use the attempt number

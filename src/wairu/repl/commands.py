@@ -1407,11 +1407,14 @@ class REPLCommandHandler:
         return True
 
     @command(
-        "trace", options=("ancestry", "body", "checkpoint", "diff", "effect", "http", "inputs", "note", "notes",
-                          "timeline", "tools"),
+        "trace", options=("ancestry", "body", "checkpoint", "diff", "effect", "find", "http", "inputs", "note",
+                          "notes", "queries", "timeline", "tools"),
         help=("Inspect private or shareable traces\n"
               "/trace FILE                        Show the trace\n"
               "/trace diff FILE LEFT RIGHT         Compare prepared inputs\n"
+              "/trace find FILE [FILE ...] --where CONDITION   Search captured attempts\n"
+              "/trace find --where CONDITION --save NAME      Save a workspace predicate\n"
+              "/trace queries [--forget NAME]                  List or remove predicates\n"
               "/trace tools FILE [ATTEMPT]          Inspect tool declarations and changes\n"
               "/trace note FILE ATTEMPT CLAIM       Save a private note\n"
               "  --claim-file PATH  --subject TEXT  --hypothesis  --counterexample TEXT  --evidence ATTEMPT\n"
