@@ -24,6 +24,12 @@ def _roles() -> bool:
     return bound == pinned and bool(bound["instructions"])
 
 
+def _runtime_runes() -> bool:
+    from grimoire.bind.wairu import replace_wairu_runtime_runes
+
+    return callable(replace_wairu_runtime_runes)
+
+
 def _guarded_chat() -> bool:
     from llmcore.api import LLMCore
 
@@ -152,6 +158,7 @@ def preview_report() -> dict:
         for name, check in (
             ("layered_config", _layered_config),
             ("versioned_voter_role", _roles),
+            ("atomic_runtime_runes", _runtime_runes),
             ("guarded_chat", _guarded_chat),
             ("native_openai_sdk", _native_sdk),
             ("native_tool_proposal_validation", _tool_proposal_validation),
