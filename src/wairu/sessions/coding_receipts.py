@@ -1748,6 +1748,7 @@ class CodingReceipts(JournalWriter):
         try:
             while True:
                 done, _ = await asyncio.wait({task}, timeout=0.1)
+                prompt_error = None
                 if done:
                     try:
                         await asyncio.to_thread(
@@ -1757,6 +1758,8 @@ class CodingReceipts(JournalWriter):
                     except JournalConflict:
                         # A second client can commit while the prompt was open.
                         pass
+                    except UnsettledTurn as exc:
+                        prompt_error = exc
                 rows = await asyncio.to_thread(
                     self.journal.events, self.workspace, self.category, self.id, after=self.tail, limit=1,
                 )
@@ -1768,6 +1771,8 @@ class CodingReceipts(JournalWriter):
                     self._apply(event["kind"], event["body"], event["seq"])
                     return self.approvals[key]["approved"]
                 if done:
+                    if prompt_error is not None:
+                        raise prompt_error
                     raise UnsettledTurn("approval_changed", "The approval had no durable decision")
         finally:
             task.cancel()

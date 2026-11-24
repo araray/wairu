@@ -99,6 +99,26 @@ async def test_recovery_diagnostic_does_not_consume_the_pending_approval(tmp_pat
     assert decide_interactive_approval(journal, workspace, turn.id, "owner", "pending", cursor, True) == receipt
 
 
+@pytest.mark.parametrize("approved", [True, False])
+async def test_companion_decision_wins_if_the_local_editor_reply_fails(tmp_path, approved):
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = str(tmp_path)
+    turn = CodingReceipts(journal, workspace, parent="owner")
+    await turn.open_interactive(llmcore_session_id="owner")
+    call = {"id": "call", "name": "patch_file", "arguments": {}}
+
+    async def unavailable():
+        [request] = turn.requests.values()
+        decide_interactive_approval(
+            journal, workspace, turn.id, "owner", request["request_id"], turn.tail, approved,
+            arguments_sha256=request["arguments_sha256"],
+        )
+        raise UnsettledTurn("awaiting_editor_approval", "The editor connection failed")
+
+    assert await turn.interactive_approval(call, 0, None, unavailable) is approved
+    assert turn.approval_sequences["0/call"] == turn.requests["0/call"]["sequence"] + 1
+
+
 async def test_archive_checks_exact_prefix_and_complete_native_pairs():
     from llmcore.models import ChatSession, Message
 

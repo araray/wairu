@@ -576,19 +576,43 @@ async def test_acp_cancel_stops_the_turn_during_the_editor_handoff(workspace):
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
 
 
-async def test_acp_reconnect_resumes_original_pending_proposal(workspace):
-    previous = EditorClient(workspace, hold=True)
+@pytest.mark.parametrize("cut", ["before-consent", "after-consent"])
+async def test_acp_reconnect_resumes_original_pending_proposal(workspace, cut):
+    class HeldBufferRead(EditorClient):
+        def __init__(self, workspace):
+            super().__init__(workspace)
+            self.read_pending = asyncio.Event()
+
+        async def read_text_file(self, *args, **kwargs):
+            self.read_pending.set()
+            await self.allow.wait()
+            return await super().read_text_file(*args, **kwargs)
+
+    committed = cut == "after-consent"
+    previous = HeldBufferRead(workspace) if committed else EditorClient(workspace, hold=True)
     async with _connection(workspace, previous) as (connection, process):
         session_id = await _new(connection, workspace)
         work = asyncio.create_task(_prompt(connection, session_id, PROMPT))
-        await asyncio.wait_for(previous.patch_ready.wait(), timeout=15)
-        turn = _turn(workspace, session_id)
-        [request] = turn.requests.values()
-        assert not turn.approvals and (workspace / "answer.py").read_text() == "value = 1\n"
-        process.kill()
-        await process.wait()
-        previous.allow.set()
-        await asyncio.gather(work, return_exceptions=True)
+        try:
+            boundary = previous.read_pending if committed else previous.patch_ready
+            await asyncio.wait_for(boundary.wait(), timeout=15)
+            turn = _turn(workspace, session_id)
+            [request] = turn.requests.values()
+            approval = turn.approvals.get("1/patch_file")
+            sequence = turn.approval_sequences.get("1/patch_file")
+            assert bool(approval) is committed and "1/patch_file" not in turn.effects
+            assert (workspace / "answer.py").read_text() == "value = 1\n"
+            if committed:
+                assert approval["approved"] is True
+                process.stdin.close()
+                assert await asyncio.wait_for(process.wait(), timeout=8) == 0
+            else:
+                process.kill()
+                await process.wait()
+        finally:
+            previous.allow.set()
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
 
     resumed = EditorClient(workspace)
     async with _connection(workspace, resumed) as (connection, _):
@@ -599,12 +623,108 @@ async def test_acp_reconnect_resumes_original_pending_proposal(workspace):
         assert (await _prompt(connection, session_id, "/resume")).stop_reason == "end_turn"
     turn.load()
     assert turn.requests["1/patch_file"]["request_id"] == request["request_id"]
-    assert resumed.permissions[0].tool_call_id == previous.permissions[0].tool_call_id
+    patch_id = previous.permissions[0].tool_call_id
+    if committed:
+        assert all(tool.tool_call_id != patch_id for tool in resumed.permissions)
+        assert turn.approvals["1/patch_file"] == approval and turn.approval_sequences["1/patch_file"] == sequence
+        assert resumed.buffer_reads == [str(workspace / "answer.py")]
+    else:
+        assert resumed.permissions[0].tool_call_id == patch_id
     starts = [update for _, update in resumed.updates if update.session_update == "tool_call"
-              and update.tool_call_id == resumed.permissions[0].tool_call_id]
+              and update.tool_call_id == patch_id]
     assert len(starts) == 1
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+
+
+@pytest.mark.parametrize("failure", ["request-error", "unknown-option", "companion"])
+async def test_acp_unanswered_permission_reopens_without_a_new_proposal(workspace, failure):
+    class UnavailableReview(EditorClient):
+        async def request_permission(self, session_id, tool_call, options, **kwargs):
+            await super().request_permission(session_id, tool_call, options, **kwargs)
+            if failure != "unknown-option":
+                raise acp.RequestError.method_not_found("session/request_permission")
+            return {"outcome": {"outcome": "selected", "optionId": "allow-always"}}
+
+    previous = UnavailableReview(workspace)
+    async with _connection(workspace, previous) as (connection, _):
+        session_id = await _new(connection, workspace)
+        parked = await _prompt(connection, session_id, PROMPT)
+    state = "awaiting_editor_approval"
+    assert parked.stop_reason == "end_turn" and parked.field_meta["wairu.dev/editorApproval"] == state
+    assert "Send `resume`" in _messages(previous, "agent_message_chunk")
+    turn = _turn(workspace, session_id)
+    [offer] = turn.requests.values()
+    assert turn.blocked["state"] == state and not turn.approvals and not turn.closed
+    assert "1/patch_file" not in turn.effects and "1/patch_file" not in turn.results
+    assert not previous.buffer_reads and (workspace / "answer.py").read_text() == "value = 1\n"
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
+
+    decided = None
+    if failure == "companion":
+        decided = HostService(turn.journal, turn.workspace).call("interaction.decide", {
+            "turn_id": turn.id, "request_id": offer["request_id"], "arguments_sha256": offer["arguments_sha256"],
+            "at": turn.tail, "approved": True,
+        })
+    resumed = EditorClient(workspace)
+    async with _connection(workspace, resumed) as (connection, _):
+        await _initialize(connection)
+        loaded = await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        assert (loaded.field_meta or {}).get("wairu.dev/editorApproval") == (None if decided else state)
+        assert (await _prompt(connection, session_id, f"resume {turn.id}")).stop_reason == "end_turn"
+    turn.load()
+    assert turn.requests["1/patch_file"] == offer and turn.approvals["1/patch_file"]["approved"] is True
+    identifier = previous.permissions[0].tool_call_id
+    if decided:
+        assert turn.approval_sequences["1/patch_file"] == decided["sequence"]
+        assert all(tool.tool_call_id != identifier for tool in resumed.permissions)
+    else:
+        assert resumed.permissions[0].tool_call_id == identifier
+        assert resumed.permissions[0].content == previous.permissions[0].content
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+
+
+async def test_acp_unanswered_handoff_keeps_the_original_acknowledgment_open(workspace):
+    class UnavailableHandoff(EditHandoffClient):
+        async def request_permission(self, session_id, tool_call, options, **kwargs):
+            reply = await super().request_permission(session_id, tool_call, options, **kwargs)
+            if options[0].option_id == "verify-saved":
+                raise acp.RequestError.request_cancelled()
+            return reply
+
+    target = workspace / "answer.py"
+    (workspace / "acp-edit-handoff").touch()
+    previous = UnavailableHandoff(workspace, hold_handoff=True)
+    async with _connection(workspace, previous, "--edit-handoff") as (connection, _):
+        session_id = await _new(connection, workspace)
+        work = asyncio.create_task(_prompt(connection, session_id, PROMPT))
+        try:
+            await asyncio.wait_for(previous.handoff_ready.wait(), timeout=15)
+            target.write_text("value = 2\n")
+        finally:
+            previous.verify.set()
+        parked = await work
+    assert parked.field_meta["wairu.dev/editorHandoff"] == "editor_handoff_pending"
+    turn = _turn(workspace, session_id)
+    key = "1/patch_file"
+    sequence = turn.effect_sequences[key]
+    assert turn.approvals[key]["approved"] and key not in turn.results and not turn.closed
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
+
+    resumed = EditHandoffClient(workspace)
+    async with _connection(workspace, resumed) as (connection, _):
+        await _initialize(connection)
+        await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        assert (await _prompt(connection, session_id, "resume")).stop_reason == "end_turn"
+    turn.load()
+    assert turn.effect_sequences[key] == sequence and turn.closed["response"] == "Verified the edit."
+    assert not [tool for tool in resumed.permissions if tool.title == "patch_file"]
+    [confirmed] = resumed.handoffs
+    [original] = previous.handoffs
+    assert confirmed.tool_call_id == original.tool_call_id and confirmed.field_meta == original.field_meta
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "run_command"]
+    assert (workspace / "checks").read_text().splitlines() == ["file checked"]
 
 
 async def test_acp_reviews_and_authorizes_one_pinned_resend_after_the_edit(workspace):

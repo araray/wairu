@@ -80,6 +80,7 @@ _REVIEW_BYTES = 128 * 1024
 _CHUNK_CHARS = 16 * 1024
 _BACKGROUND_PAGE_SIZE = 8
 _TURN_ID = re.compile(r"[a-f0-9]{32}")
+_EDITOR_APPROVAL_PENDING = "awaiting_editor_approval"
 
 
 def _invalid(message):
@@ -334,12 +335,11 @@ class EditorTurn:
         )
 
     async def _permission(self, identifier, definition, arguments, preview, *, meta=None):
-        await self.sync_tools()
         if getattr(preview, "files", None):
             details = preview.diff
             locations = [ToolCallLocation(path=file["path"]) for file in preview.files]
         else:
-            details = json.dumps(arguments, ensure_ascii=False, indent=2)
+            details = json.dumps(arguments, ensure_ascii=False, indent=2, sort_keys=True)
             if preview and preview.diff:
                 details += "\n" + preview.diff
             locations = [ToolCallLocation(path=preview.path)] if preview else None
@@ -347,18 +347,24 @@ class EditorTurn:
             details += "\n\nReview the proposed change. Wairu will ask you to apply and save it after approval."
         if len(details.encode()) > _REVIEW_BYTES:
             return False
-        decision = await self.connection.request_permission(
-            self.session_id,
-            ToolCallUpdate(tool_call_id=identifier, title=definition.name, kind=_tool_kind(definition.name),
-                           content=_text_content(details),
-                           locations=locations, field_meta=meta),
-            [PermissionOption(option_id="allow-once", kind="allow_once", name="Allow once"),
-             PermissionOption(option_id="reject-once", kind="reject_once", name="Reject once")],
-        )
+        try:
+            await self.sync_tools()
+            decision = await self.connection.request_permission(
+                self.session_id,
+                ToolCallUpdate(tool_call_id=identifier, title=definition.name, kind=_tool_kind(definition.name),
+                               content=_text_content(details), locations=locations, field_meta=meta),
+                [PermissionOption(option_id="allow-once", kind="allow_once", name="Allow once"),
+                 PermissionOption(option_id="reject-once", kind="reject_once", name="Reject once")],
+            )
+        except (OSError, RequestError, ValueError) as exc:
+            raise UnsettledTurn(_EDITOR_APPROVAL_PENDING, "The editor did not return a decision.") from exc
         if decision.outcome.outcome == "cancelled":
             await self.cancel()
             return False
-        return decision.outcome.option_id == "allow-once"
+        option = decision.outcome.option_id
+        if option not in {"allow-once", "reject-once"}:
+            raise UnsettledTurn(_EDITOR_APPROVAL_PENDING, "The editor returned an unknown permission option.")
+        return option == "allow-once"
 
     async def prompt_question(self, question):
         await self.sync_tools()
@@ -469,7 +475,6 @@ class EditorTurn:
                    f"Keep any unsaved draft while reviewing the change.\n\n{request['diff']}")
         if len(details.encode()) > _REVIEW_BYTES:
             raise UnsettledTurn("editor_handoff_pending", "The reviewed diff exceeds the editor handoff limit.")
-        await self.sync_tools()
         meta = {"requestId": request["request_id"]}
         if files:
             meta["files"] = files
@@ -480,14 +485,18 @@ class EditorTurn:
                 workflowId=request["workflow_id"], step=request["workflow_step"],
                 parentToolCallId=_tool_id(request["turn_id"], request["step"], request["parent_call_id"]),
             )
-        decision = await self.connection.request_permission(
-            self.session_id,
-            ToolCallUpdate(tool_call_id=identifier, title=f"Verify the saved {subject}", kind="edit",
-                           content=_text_content(details), locations=[ToolCallLocation(path=file["path"]) for file in targets],
-                           field_meta={"wairu.dev/editorHandoff": meta}),
-            [PermissionOption(option_id="verify-saved", kind="allow_once", name=f"Verify saved {subject}"),
-             PermissionOption(option_id="skip-edit", kind="reject_once", name=f"Skip this {subject}")],
-        )
+        try:
+            await self.sync_tools()
+            decision = await self.connection.request_permission(
+                self.session_id,
+                ToolCallUpdate(tool_call_id=identifier, title=f"Verify the saved {subject}", kind="edit",
+                               content=_text_content(details), locations=[ToolCallLocation(path=file["path"]) for file in targets],
+                               field_meta={"wairu.dev/editorHandoff": meta}),
+                [PermissionOption(option_id="verify-saved", kind="allow_once", name=f"Verify saved {subject}"),
+                 PermissionOption(option_id="skip-edit", kind="reject_once", name=f"Skip this {subject}")],
+            )
+        except (OSError, RequestError, ValueError) as exc:
+            raise UnsettledTurn("editor_handoff_pending", "The editor did not acknowledge the saved change.") from exc
         if decision.outcome.outcome != "selected":
             raise UnsettledTurn("editor_handoff_pending", "Reopen the handoff after saving the reviewed edit.")
         if decision.outcome.option_id == "skip-edit":
@@ -637,6 +646,10 @@ class WairuAcp:
                 if pending:
                     turn = CodingReceipts(self.journal, self.workspace, pending, parent=session_id)
                     await asyncio.to_thread(turn.load)
+                    if (turn.blocked or {}).get("state") == _EDITOR_APPROVAL_PENDING and any(
+                        key not in turn.approvals for key in turn.requests
+                    ):
+                        meta["wairu.dev/editorApproval"] = _EDITOR_APPROVAL_PENDING
                     snapshot = turn.provider_recovery_status()
                     if snapshot["recovery"]:
                         await bridge.send_text("\n\n" + _provider_recovery_hint(snapshot))
@@ -1229,6 +1242,11 @@ class WairuAcp:
                 self.replayed_tools[bridge.session_id] = bridge.tools
                 await bridge.send_text(blocked["detail"] + " Send `resume` to reopen the recorded handoff.")
                 meta["wairu.dev/editorHandoff"] = blocked["state"]
+                return PromptResponse(stop_reason="end_turn", field_meta=meta)
+            if blocked.get("state") == _EDITOR_APPROVAL_PENDING:
+                self.replayed_tools[bridge.session_id] = bridge.tools
+                await bridge.send_text(blocked["detail"] + " Send `resume` to continue the recorded approval.")
+                meta["wairu.dev/editorApproval"] = _EDITOR_APPROVAL_PENDING
                 return PromptResponse(stop_reason="end_turn", field_meta=meta)
             if bridge.parked_question:
                 self.replayed_tools[bridge.session_id] = bridge.tools

@@ -138,6 +138,7 @@ async def _decide(store, workflow, sid, record, prompt):
         while True:
             done, _ = await asyncio.wait({task}, timeout=0.1)
             busy = False
+            prompt_error = None
             if done:
                 try:
                     await store.decide_receipt(workflow, digest, task.result(), step=sid)
@@ -146,10 +147,14 @@ async def _decide(store, workflow, sid, record, prompt):
                 except (JournalConflict, WorkflowApprovalError):
                     # A second terminal may already have decided this exact offer.
                     pass
+                except UnsettledTurn as exc:
+                    prompt_error = exc
             status = await asyncio.to_thread(store.approval_status, workflow, digest, step=sid)
             if status["state"] in {"approved", "denied"}:
                 return
             if status["state"] != "pending" or (done and not busy):
+                if prompt_error is not None and status["state"] == "pending":
+                    raise prompt_error
                 raise UnsettledTurn("program_approval_changed", "The native program offer is no longer pending")
             if busy:
                 await asyncio.sleep(0.05)
