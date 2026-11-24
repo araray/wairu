@@ -34,6 +34,7 @@ from wairu.sessions.user_questions import (
     describe_question,
     parse_question_command,
 )
+from wairu.tui.interrupt import InterruptSurface
 from wairu.tui.notices import ActivityNotices
 
 _SYSTEM_ROWS = {
@@ -119,7 +120,10 @@ class TurnObserver:
         self.surface.set_tracks([Length.fill(), Length.cells(0)])
         title = "Wairu conversation" if conversation else "Wairu recorded turn"
         self.app = Application(id="wairu-turn", title=title, backend=backend)
-        self.app.set_root(self.surface)
+        self.app.set_root(InterruptSurface(
+            self.surface, interrupt=self._interrupt_foreground, notice=self.notices.announce,
+            quit_terminal=lambda: self.app.stop(reason="quit confirmed"),
+        ))
 
     def _layout_live(self, visible):
         self.root.set_tracks([
@@ -230,7 +234,7 @@ class TurnObserver:
                         self.conversation and "turn.submit" in methods
                     ) else self.approval_hint
                     if "turn.cancel" in methods:
-                        hint = hint.replace("Ctrl+Q", "/cancel · Ctrl+Q")
+                        hint = hint.replace("Ctrl+Q", "Ctrl+C stops · Ctrl+Q")
                     if "turn.steer" in methods:
                         hint = hint.replace("Ctrl+Q", "/steer · Ctrl+Q")
                     if "turn.provider_retry.inspect" in methods:
@@ -306,6 +310,16 @@ class TurnObserver:
                 await asyncio.sleep(0.5)
             finally:
                 self.client = None
+
+    def _interrupt_foreground(self):
+        if not self.unconfirmed_cancel and (not self.cancel_target or self.cancel_target["state"] == "idle"):
+            return False
+        self._submit("/cancel", self._interrupt_result)
+        return True
+
+    def _interrupt_result(self, accepted, message):
+        if not accepted:
+            self.notices.waiting(message)
 
     def _submit(self, draft, done):
         if self.action is not None:

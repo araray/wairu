@@ -701,7 +701,7 @@ async def test_avui_recipe_review_renders_only_after_explicit_selection(source, 
         assert "Capture to greeting" in backend.plain_text()
         assert "Say hello to World." not in backend.plain_text()
         assert rendered == []
-        key("Esc")
+        key("Ctrl+C")
         await wait_for(host.turn.done)
         assert rendered == []
         assert not host.recipe_review.is_open

@@ -34,6 +34,59 @@ async def wait_for(check):
             await asyncio.sleep(0.01)
 
 
+async def test_ctrl_c_copies_selected_draft_then_stops_the_turn_and_confirms_quit(monkeypatch):
+    from avui.runtime import EventEmitter, VirtualClock
+
+    backend = HeadlessBackend(HeadlessConfig(Size(95, 24)))
+    host = WairuAvui(ReviewSession(), backend)
+    run = asyncio.create_task(host.run())
+    clock = VirtualClock()
+    emitter = EventEmitter(lambda: 1, clock, "interrupt-test")
+    monkeypatch.setattr("wairu.tui.interrupt.monotonic", lambda: clock.now_ms / 1000)
+
+    def press(key):
+        backend.push_event(emitter.emit("input.key.pressed", {"key": key, "repeat": False}))
+
+    try:
+        await wait_for(lambda: host.composer.tree is not None)
+        tree = host.composer.tree
+        confirmation = tree.find("terminal-quit-confirmation")
+        host.submit("Review this", lambda *_: None)
+        await wait_for(lambda: host.pending is not None)
+        host.composer.set_text("Unsent follow-up")
+        host.composer.select_all()
+        assert host.composer.has_selection
+
+        press("Ctrl+C")
+        await wait_for(lambda: not host.composer.has_selection)
+        assert not host.turn.done()
+        press("Ctrl+C")
+        await wait_for(host.turn.done)
+        assert "Quit Wairu?" not in backend.plain_text()
+        assert host.composer.value == "Unsent follow-up"
+
+        press("Ctrl+C")
+        await wait_for(lambda: confirmation.is_open)
+        assert not run.done()
+        press("Esc")
+        await wait_for(lambda: tree.focused_widget is host.composer)
+        assert host.composer.value == "Unsent follow-up"
+
+        press("Ctrl+C")
+        await wait_for(lambda: "Nothing to interrupt" in backend.plain_text())
+        assert not confirmation.is_open
+        press("Ctrl+\\")
+        await wait_for(lambda: confirmation.is_open)
+        stay = tree.focused_widget
+        press("Tab")
+        await wait_for(lambda: tree.focused_widget is not stay)
+        press("Enter")
+        await asyncio.wait_for(asyncio.shield(run), 4)
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_composer_can_submit_review_and_decide_exact_pending_request():
     backend = HeadlessBackend(HeadlessConfig(Size(95, 24)))
     session = ReviewSession()
@@ -657,11 +710,11 @@ async def test_side_question_cancel_restores_the_same_main_approval(monkeypatch)
         side = host.side_chat
         await wait_for(lambda: "Side conversation" in backend.plain_text())
         assert "Main chat needs approval" in side.attention.text
-        await submit(side.composer, "/cancel")
+        emitter = EventEmitter(lambda: 1, VirtualClock(), "side-chat-test")
+        backend.push_event(emitter.emit("input.key.pressed", {"key": "Ctrl+C", "repeat": False}))
         await asyncio.wait_for(cancelled.wait(), 4)
         assert side.task.cancelled() and host.turn is turn and not turn.done()
         assert host.pending is approval and not approval.done()
-        emitter = EventEmitter(lambda: 1, VirtualClock(), "side-chat-test")
         backend.push_event(emitter.emit("input.key.pressed", {"key": "Escape", "repeat": False}))
         await wait_for(lambda: host.side_chat is None)
         await submit(host.composer, "/allow 1")
@@ -1570,6 +1623,18 @@ def test_operator_can_type_and_approve_in_a_real_terminal():
         [sys.executable, str(Path(__file__).resolve())],
         {**os.environ, "TERM": "xterm-256color"},
         [(b"Enter sends", b"review"), (b"/allow 1", b"/allow 1"), (b"Approved.", b"/quit")],
+    )
+
+
+def test_ctrl_c_quit_confirmation_restores_the_real_terminal():
+    import os
+    import sys
+
+    run_terminal_case(
+        [sys.executable, str(Path(__file__).resolve())],
+        {**os.environ, "TERM": "xterm-256color"},
+        [(b"Enter sends", b"\x03\x03"), (b"Quit Wairu?", b"\t\r")],
+        line_input=False,
     )
 
 

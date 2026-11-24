@@ -1449,7 +1449,7 @@ def test_attached_cancel_stops_a_real_verifier_and_reopens_the_verified_history(
                         with pytest.raises(BlockingIOError):
                             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     time.sleep(0.55)
-                    return b"/cancel\r"
+                    return b"\x03"
 
                 def replace_after_stop():
                     _eventually(owner, output, stopped.is_set)
@@ -2304,7 +2304,8 @@ def test_avui_local_followups_survive_process_death_before_and_after_native_admi
         assert turn.opened["display_prompt"] == entry.text and turn.closed["response"] == response
 
 
-def test_avui_owner_cancel_preserves_the_stop_and_paused_queue_across_restart(workspace, monkeypatch):
+@pytest.mark.parametrize("stop", ["slash-command", "ctrl-c", "sigint"])
+def test_avui_owner_cancel_preserves_the_stop_and_paused_queue_across_restart(workspace, monkeypatch, stop):
     fcntl = pytest.importorskip("fcntl")
     from wairu.sessions.followups import ConversationFollowups
 
@@ -2329,7 +2330,10 @@ def test_avui_owner_cancel_preserves_the_stop_and_paused_queue_across_restart(wo
         peer.send(NEXT_PROMPT.encode() + b"\r")
         peer.terminal(b"1 waiting")
         [queued] = queue.entries()
-        peer.send(b"/cancel\r")
+        if stop == "sigint":
+            peer.process.send_signal(signal.SIGINT)
+        else:
+            peer.send(b"\x03" if stop == "ctrl-c" else b"/cancel\r")
         peer.terminal(b"Cancellation queued", b"Turn stopped")
         interrupted = _turn(workspace)
         while not interrupted.cancelled:

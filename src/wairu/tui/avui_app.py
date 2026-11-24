@@ -66,6 +66,7 @@ from wairu.sessions.user_questions import (
     parse_question_command,
 )
 from wairu.tui.followups import TerminalFollowups
+from wairu.tui.interrupt import InterruptSurface
 from wairu.tui.notices import ActivityNotices
 
 if TYPE_CHECKING:
@@ -122,9 +123,9 @@ class WairuAvui:
         )
         self.composer.set_submission_handler(self.submit)
         self.status = Label(
-            "Enter sends · F8 questions · /sessions history · /council · /cancel · /quit"
+            "Enter sends · F8 questions · /sessions history · /council · Ctrl+C stops"
             if self._background_enabled() else
-            "Enter sends · /sessions history · /council · /cancel · /quit"
+            "Enter sends · /sessions history · /council · Ctrl+C stops"
         )
         self.inline_view = TextView(WidgetConfig("inline-details", focusable=True, tab_index=2))
         self.inline_view.set_visibility(Visibility.HIDDEN)
@@ -148,7 +149,10 @@ class WairuAvui:
         self.surface = _WorkspaceSurface(self.root, self.notices, self.recipe_review, self._terminal_shortcut)
         self._composer_observer = self.composer.buffer.add_observer(self._composer_changed)
         self.surface.set_tracks([Length.fill(), Length.cells(0), Length.cells(0)])
-        self.app.set_root(self.surface)
+        self.app.set_root(InterruptSurface(
+            self.surface, interrupt=self._interrupt_foreground, notice=self.notices.announce,
+            quit_terminal=lambda: self.app.stop(reason="quit confirmed"),
+        ))
         self.picker = None
         self.route_picker = None
         self.route_picker_cleanup: asyncio.Task | None = None
@@ -412,17 +416,8 @@ class WairuAvui:
         if command == "/quit":
             self.app.stop(reason="operator quit")
         elif command == "/cancel":
-            if self.picker is not None:
-                self._close_picker(None)
-            elif self.route_picker is not None:
-                self._close_route_picker(None)
-            elif self._start_recorded_cancel(done):
-                return
-            elif self.followups.entries:
-                self._start_queue_action(self._cancel_with_queue, done, self.turn)
-                return
-            else:
-                self._cancel_turn(self.turn)
+            self._request_cancel(done)
+            return
         elif token == "queue":
             args = command.split(maxsplit=1)
             self._start_queue_action(self._queue_command, done, args[1] if len(args) > 1 else "")
@@ -735,6 +730,42 @@ class WairuAvui:
     def _reject_steering(self, message, done):
         self.notices.announce(message, NotificationSeverity.WARNING)
         done(False, message)
+
+    def _interrupt_foreground(self):
+        if self.side_chat is not None:
+            task = self.side_chat.task
+            if task is None or task.done():
+                return False
+            self.side_chat.cancel()
+            return True
+        if not (
+            self.picker is not None or self.route_picker is not None or self._cancel_attempt is not None
+            or (self.turn is not None and not self.turn.done())
+        ):
+            return False
+        self._cancel_prediction()
+        self._request_cancel(self._interrupt_result)
+        return True
+
+    def _interrupt_result(self, accepted, message):
+        if not accepted:
+            self.notices.announce(message, NotificationSeverity.WARNING)
+
+    def _request_cancel(self, done):
+        if self.recipe_review.is_open:
+            self.recipe_review.cancel()
+        elif self.picker is not None:
+            self._close_picker(None)
+        elif self.route_picker is not None:
+            asyncio.get_running_loop().call_soon(self._close_route_picker, None)
+        elif self._start_recorded_cancel(done):
+            return
+        elif self.followups.entries:
+            self._start_queue_action(self._cancel_with_queue, done, self.turn)
+            return
+        else:
+            self._cancel_turn(self.turn)
+        done(True, "")
 
     def _cancel_turn(self, turn):
         if turn is not None and not turn.done():

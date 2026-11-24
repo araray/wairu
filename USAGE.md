@@ -5334,6 +5334,15 @@ message to the agent.
 | `/memory [...]` | | Inspect [long-term memory](#long-term-memory) (F6) |
 | `/skills [...]` | | List/inspect/run [Grimoire skills & recipes](#personas--skills) (F8) |
 
+### Interrupt and quit in AVUI
+
+Press `Ctrl+C` to stop foreground work from the owning or attached terminal.
+When the focused widget has selected text, `Ctrl+C` copies the selection.
+Press `Ctrl+C` twice within one second, or `Ctrl+\`, to open the quit confirmation.
+Escape returns to the previous view and preserves the draft. Confirming closes
+that terminal. An attached terminal can request a stop when the host grants
+cancellation access.
+
 ### Queue follow-ups in AVUI
 
 Press Enter on a plain-text prompt while a chat turn is running, including
@@ -5348,11 +5357,11 @@ holds up to 16 prompts of at most 32 KiB of UTF-8 text each.
   again when chat is idle. `/cancel` interrupts the current turn and pauses
   its waiting follow-ups. A failed turn also pauses the queue.
 
-In recorded Lite, `/cancel` saves the stop request and pauses waiting
-follow-ups together. Wairu stops the active turn and archives it, keeping any
-completed edits in the workspace. The next prompt continues from the verified
-conversation before that turn. If Wairu exits before the archive finishes,
-reopen the turn with `--resume-turn TURN_ID`.
+In recorded Lite, `Ctrl+C` or `/cancel` in the owner terminal saves the stop
+request and pauses waiting follow-ups together. Wairu stops and archives the
+active turn, keeping completed edits in the workspace. The next prompt
+continues from the verified conversation before that turn. If Wairu exits
+before the archive finishes, reopen the turn with `--resume-turn TURN_ID`.
 
 With `--record-turns` on Lite, the queue belongs to the workspace and session.
 Reopen the original AVUI conversation to continue it. If the last turn was
