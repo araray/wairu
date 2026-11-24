@@ -642,6 +642,8 @@ class REPLCommandHandler:
                 route = await choose_route(self.session, PromptSession().prompt_async)
             else:
                 parts = shlex.split(args)
+                if not parts or parts[0].startswith("-"):
+                    raise ValueError("Use /model INSTANCE:MODEL [--effort LEVEL].")
                 if len(parts) == 1:
                     model, effort = parts[0], None
                 elif len(parts) == 3 and parts[1] == "--effort":

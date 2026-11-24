@@ -45,23 +45,20 @@ from wairu.sessions.user_questions import (
 
 
 class _WorkspaceSurface(Stack):
-    def __init__(self, root, shortcut, changed):
+    def __init__(self, root, shortcut):
         super().__init__(root, id="wairu-workspace")
         self._shortcut = shortcut
-        self._changed = changed
-        self._handlers = []
+        self._key_handler = None
 
     def on_mount(self):
         super().on_mount()
         if self.tree is not None and self.tree.router is not None:
-            router = self.tree.router
-            self._handlers.append(router.add_handler(self, "input.key.pressed", self._shortcut, capture=True))
-            self._handlers.append(router.add_handler(self, "text.changed", self._changed, capture=True))
+            self._key_handler = self.tree.router.add_handler(self, "input.key.pressed", self._shortcut, capture=True)
 
     def on_unmount(self):
-        for handler in self._handlers:
-            self.tree.router.remove_handler(handler)
-        self._handlers.clear()
+        if self._key_handler is not None:
+            self.tree.router.remove_handler(self._key_handler)
+            self._key_handler = None
         super().on_unmount()
 
 
@@ -90,7 +87,8 @@ class WairuAvui:
         self.root.set_tracks([Length.fill(), Length.cells(0), Length.cells(1), Length.cells(3)])
         self._slash_notice = ""
         self._before_slash_notice = ""
-        self.surface = _WorkspaceSurface(self.root, self._terminal_shortcut, self._composer_changed)
+        self.surface = _WorkspaceSurface(self.root, self._terminal_shortcut)
+        self._composer_observer = self.composer.buffer.add_observer(self._composer_changed)
         self.surface.set_tracks([Length.fill()])
         self.app.set_root(self.surface)
         self.picker = None
@@ -608,8 +606,9 @@ class WairuAvui:
         handler = getattr(self.session, "_command_handler", None)
         return handler.registry.complete(self.composer.value) if handler is not None else []
 
-    def _composer_changed(self, _context=None):
-        if self.surface.tree.focused_widget() is not self.composer:
+    def _composer_changed(self, _change):
+        tree = self.composer.tree
+        if tree is None or tree.focused_widget is not self.composer:
             return
         candidates = self._slash_candidates()
         if candidates:
@@ -631,7 +630,7 @@ class WairuAvui:
 
     def _terminal_shortcut(self, context):
         key = context.event.payload.get("key")
-        if key == "Tab" and self.surface.tree.focused_widget() is self.composer:
+        if key == "Tab" and self.surface.tree.focused_widget is self.composer:
             candidates = self._slash_candidates()
             draft = self.composer.value
             if candidates:
@@ -641,7 +640,6 @@ class WairuAvui:
                 if prefix != draft and len(prefix) >= len(draft):
                     self.composer.set_text(prefix)
                     self.composer.set_cursor(replace(self.composer.cursor, grapheme=len(prefix)))
-                    self._composer_changed()
                     context.mark_handled()
                     context.prevent_default()
                     context.stop_propagation()
@@ -1200,6 +1198,7 @@ class WairuAvui:
             await self.app.run_until_stopped()
         finally:
             self._closing = True
+            self.composer.buffer.remove_observer(self._composer_observer)
             follow_retries.cancel()
             follow_prompts.cancel()
             follow_questions.cancel()

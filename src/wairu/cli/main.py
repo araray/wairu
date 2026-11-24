@@ -1484,6 +1484,11 @@ def main() -> None:
     This function is called when running `wairu` from the command line.
     It wraps the Typer app with error handling.
     """
+    # A prepared virtual environment can provide tokenizers without a
+    # download on the first provider selection. Respect explicit overrides.
+    tokenizer_cache = Path(sys.prefix) / "share" / "tiktoken"
+    if tokenizer_cache.is_dir() and "DATA_GYM_CACHE_DIR" not in os.environ:
+        os.environ.setdefault("TIKTOKEN_CACHE_DIR", str(tokenizer_cache))
     try:
         app()
     except WairuError as e:

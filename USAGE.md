@@ -3056,6 +3056,11 @@ wairu run --persona reviewer                     # start under a persona (F7)
 
 #### Choose providers and models in the terminal
 
+Start the local build with `/av/venvs/wairu/bin/wairu`. Add
+`run --tui-backend avui` to use the full-screen pickers.
+When present, the CLI uses the tokenizer files in the virtual environment’s
+`share/tiktoken` directory. `TIKTOKEN_CACHE_DIR` can select another location.
+
 Type `/provider` to choose a configured provider and switch to its default
 model. Ready entries appear first. Choose an entry marked as missing to
 enter a key in a hidden prompt. Type `/provider list` to inspect the same
@@ -4468,10 +4473,10 @@ ordinal and observed `generation`. Follow the settlement with
 
 ### Run Wairu in an ACP editor
 
-The pinned `wairu-next` preview includes ACP. For other installs, use Wairu’s
-`acp` extra. Register `wairu acp` as a local stdio agent, using the path to
-`wairu-next` if you want the preview. Pass `--workspace /path/to/project` to
-bind the process to that workspace. Wairu selects the model, tool catalog and
+The pinned preview in `/av/venvs/wairu` includes ACP. For other installs, use
+Wairu’s `acp` extra. Register `/av/venvs/wairu/bin/wairu acp` as a local stdio
+agent. Pass `--workspace /path/to/project` to bind the process to that
+workspace. Wairu selects the model, tool catalog and
 hooks from its own config, which you can select with `--config` before `acp`.
 
 For example, add this entry to Zed's `agent_servers` settings and select

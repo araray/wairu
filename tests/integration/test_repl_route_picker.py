@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import threading
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -74,6 +77,74 @@ async def test_selecting_explicit_openai_model_recovers_from_unavailable_startup
     [request] = fake.requests
     assert request["body"]["model"] == "gpt-6-luna"
     assert fake.failures == []
+
+
+@pytest.mark.parametrize(("provider", "env_name", "separator", "model"), [
+    ("openai", "OPENAI_API_KEY", "/", "gpt-6-luna"),
+    ("openrouter", "OPENROUTER_API_KEY", ":", "thinkingmachines/inkling-2-mini"),
+])
+def test_installed_repl_switches_from_offline_startup_with_exported_key(
+    tmp_path, monkeypatch, provider, env_name, separator, model,
+):
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    fake = Script()
+    authorization = []
+    key = "fixture-exported-provider-key"
+
+    class Handler(replacement.BaseHTTPRequestHandler):
+        def parse_request(self):
+            parsed = super().parse_request()
+            if parsed and self.command == "POST":
+                authorization.append(self.headers.get("Authorization"))
+            return parsed
+
+    monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
+    with replacement.serve(fake) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(
+            TERM="xterm-256color",
+            PROMPT_TOOLKIT_NO_CPR="1",
+            DBUS_SESSION_BUS_ADDRESS=f"unix:path={tmp_path / 'unused-bus'}",
+        )
+        env[env_name] = key
+        profile = tmp_path / "home/.config/wairu/config.toml"
+        profile.parent.mkdir(parents=True)
+        profile.write_text(
+            '[wairu]\ndefault_provider="offline-startup"\n'
+            '[llmcore]\ndefault_provider="offline-startup"\n'
+            f'[providers.{provider}]\nbase_url="{base}/v1"\ndefault_model="{model}"\n'
+            '[storage.vector]\ntype=""\n[storage.session]\ntype="json"\n'
+            f'path={json.dumps(str(tmp_path / "sessions"))}\n[embedding]\nenabled=false\n'
+        )
+
+        transcript = tmp_path / "terminal.log"
+        with Peer([str(entry), "run", "--engine", "lite"], env, tmp_path, 60, transcript) as peer:
+            peer.terminal(b"wairu [")
+            peer.send(f"/model {provider}{separator}{model}\r".encode())
+            peer.terminal(b"Route selected")
+            peer.terminal(b"wairu [")
+            peer.send(b"Hello from the installed terminal.\r")
+            peer.terminal(b"Wairu route verified.")
+            peer.terminal(b"wairu [")
+            peer.send(b"/usage session\r")
+            peer.terminal(b"Saved conversation")
+            peer.terminal(b"provider-reported")
+            peer.terminal(b"wairu [")
+            peer.send(b"/status\r")
+            peer.terminal(b"Last saved chat route")
+            peer.terminal(b"wairu [")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    assert fake.requests and {request["body"]["model"] for request in fake.requests} == {model}
+    assert authorization == [f"Bearer {key}"] * len(fake.requests)
+    assert not fake.failures
+    assert key.encode() not in transcript.read_bytes()
 
 
 @pytest.mark.parametrize("record", [False, True])
@@ -160,6 +231,28 @@ async def test_provider_picker_orders_ready_instances_and_uses_provider_default(
     assert selected.model == "fixture-default"
 
 
+async def test_selecting_a_missing_provider_registers_it_and_uses_its_default(monkeypatch):
+    from wairu import credentials
+
+    session = picker_session(monkeypatch)
+    original = session._llmcore
+    ready = ["openrouter"]
+    original.get_available_providers = lambda: list(ready)
+    register = AsyncMock(return_value=(True, "Credential registered."))
+    monkeypatch.setattr(credentials, "register_provider_credential", register)
+
+    async def initialize(instance):
+        ready.append(instance)
+        return True
+
+    monkeypatch.setattr(session, "_ensure_provider_ready", initialize)
+    registered = await choose_route(session, AsyncMock(return_value="missing"), provider_only=True)
+
+    register.assert_awaited_once_with(session, "missing")
+    assert registered.provider == session.provider == "missing"
+    assert registered.model == "fixture-default"
+
+
 def test_model_parser_preserves_namespaces_and_tags(monkeypatch):
     session = picker_session(monkeypatch)
     assert parse_model_reference(session, "openrouter:thinkingmachines/inkling-2-mini") == (
@@ -175,13 +268,17 @@ def test_model_parser_preserves_namespaces_and_tags(monkeypatch):
 async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     from avui.backend import HeadlessBackend, HeadlessConfig
-    from avui.core import Size
+    from avui.core import Point, Size
+    from avui.render import Attr
+    from avui.runtime import EventEmitter, VirtualClock
 
+    from wairu.repl.commands import REPLCommandHandler
     from wairu.tui.avui_app import WairuAvui
 
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     session = picker_session(monkeypatch)
+    session._command_handler = REPLCommandHandler(session)
     backend = HeadlessBackend(HeadlessConfig(Size(100, 24)))
     host = WairuAvui(session, backend)
     run = asyncio.create_task(host.run())
@@ -192,11 +289,21 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
                 await asyncio.sleep(0.01)
 
     try:
-        await until(lambda: host.composer.tree is not None)
-        host.composer.set_text("/provider")
+        await until(lambda: host.composer.tree is not None and host.composer.tree.focused_widget is host.composer)
+        assert host.composer.insert("/prov")
+        await until(lambda: "Tab completes · /provider" in backend.plain_text())
+        emitter = EventEmitter(lambda: 1, VirtualClock(), "route-picker-test")
+        backend.push_event(emitter.emit("input.key.pressed", {"key": "Tab", "repeat": False}))
+        await until(lambda: host.composer.value == "/provider")
         assert host.composer.submit()
         await until(lambda: host.route_picker is not None and "openrouter · environment" in backend.plain_text())
         assert "missing · missing · add key" in backend.plain_text()
+        lines = backend.plain_text().splitlines()
+        ready_row = next(i for i, line in enumerate(lines) if "openrouter · environment" in line)
+        missing_row = next(i for i, line in enumerate(lines) if "missing · missing · add key" in line)
+        canvas = backend.committed_canvas
+        assert not canvas.cell(Point(0, ready_row)).style.attrs & Attr.DIM
+        assert canvas.cell(Point(0, missing_row)).style.attrs & Attr.DIM
         assert host.route_picker.list.activate_cursor()
         await until(lambda: host.route_picker is None)
         assert session.model == "fixture-default"

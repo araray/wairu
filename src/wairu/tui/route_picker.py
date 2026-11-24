@@ -7,6 +7,7 @@ from functools import partial
 
 from avui.core import Visibility
 from avui.layout import Length
+from avui.render import Attr, Style
 from avui.widget import WidgetConfig
 from avui.widgets import AgentComposer, AgentComposerConfig, Label, ListView, Stack
 
@@ -33,6 +34,31 @@ class _RouteMenu(ListView):
         super().activate_cursor()
         self.actions[index]()
         return True
+
+    def paint_content(self, painter):
+        visible = self.visible_range
+        top = self.content_rect.origin.y
+        dimmed = {
+            top + row - visible.first for row in range(visible.first, visible.end)
+            if self.model.at(row).get("subdued") is True
+        }
+        # Route rows are displayed in model order. Keep AVUI's clipping,
+        # scrolling and cursor styling while adding the credential state.
+        super().paint_content(_DimRows(painter, dimmed) if dimmed else painter)
+
+
+class _DimRows:
+    def __init__(self, painter, rows):
+        self.painter = painter
+        self.rows = rows
+
+    def fill(self, rect, style=None):
+        self.painter.fill(rect, style)
+
+    def write_text(self, point, text, style=None, policy=None):
+        if point.y in self.rows:
+            style = (style or Style()).merge(Style(attrs=Attr.DIM))
+        self.painter.write_text(point, text, style, policy)
 
 
 class RoutePicker:

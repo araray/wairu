@@ -5,36 +5,37 @@ running Wairu as a system service.
 
 ## Install the pinned preview
 
-Build from a checkout of Wairu with the six source repositories available
-under a common directory. Use a local Python 3.12, `uv`, Git, `tar` and a C
-compiler for AVUI's pinned Unicode dependency. The builder resolves runtime
-dependencies and builds missing wheels. The qualified target is Linux x86-64.
+Build from the Wairu checkout with the six source repositories available
+under `/av/repos`. The builder uses the Python that will run Wairu. It needs
+`uv`, Git, `tar` and a C compiler for AVUI's pinned Unicode dependency.
 
 ```sh
-preview_root=$(mktemp -d /tmp/wairu-preview-XXXXXXXX)
-python deploy/preview.py build "$preview_root/bundle" --repos /av/repos --python 3.12
-python "$preview_root/bundle/preview.py" use "$preview_root/bundle"
-"$HOME/.local/opt/wairu-next/current/bin/wairu" run --engine lite --tui-backend avui --record-turns
+(
+    preview_root=$(mktemp -d /av/venvs/wairu/.preview.XXXXXXXX)
+    export TMPDIR="$preview_root" XDG_CACHE_HOME="$preview_root/cache"
+    /av/venvs/wairu/bin/python deploy/preview.py build "$preview_root/bundle" \
+        --python /av/venvs/wairu/bin/python
+    /av/venvs/wairu/bin/python deploy/preview.py install-existing "$preview_root/bundle"
+)
+/av/venvs/wairu/bin/wairu run --engine lite --tui-backend avui --record-turns
 ```
 
 The bundle contains the installer, source commit manifest, SHA-256 lock,
 runtime wheels and the clean-install check report. The builder archives
 committed sources, including Wairu `HEAD` by default. Use `--wairu-ref` to
 select a specific committed Wairu revision. Copy the whole bundle to install
-on a compatible host with `uv` and its own Python 3.12. To check the wheel
+on a compatible host with `uv` and the matching Python version. To check the wheel
 bytes before installing, run `python BUNDLE/preview.py verify BUNDLE`.
 
-The `use` command installs and checks the bundle offline, then switches the
-profile's `current` link. Choose another profile with `use BUNDLE PROFILE`.
-Selecting an earlier bundle reuses its qualified environment when available.
-The launcher path stays stable. Existing commands on PATH and your Wairu
-configuration stay in place. `install BUNDLE ENV` remains available for an
-individual environment at a path you choose.
+`install-existing BUNDLE` installs and checks the bundle in `/av/venvs/wairu`.
+An explicit destination can select another existing virtual environment.
+`install BUNDLE ENV` creates a new environment at the selected path.
+`use BUNDLE PROFILE` selects an offline release under an explicit profile path.
 
 The preview checks the bundled council verifier role, the guarded llmcore APIs,
 native tool-call validation, the AVUI workflow client, indexed evidence and
 MCP. It also negotiates an ACP v1 handshake with editor file-read support.
-Use `current/bin/wairu acp` as the editor’s stdio command.
+Use `/av/venvs/wairu/bin/wairu acp` as the editor’s stdio command.
 
 ## Quick Start
 
