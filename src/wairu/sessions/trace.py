@@ -34,6 +34,7 @@ from wairu.sessions.trace_context import (
     format_preparation_changes,
     manifest_fields,
 )
+from wairu.sessions.trace_council_wire import MAX_WIRE_REQUEST, WIRE_PASSAGES, make_wire_probe
 from wairu.sessions.trace_http import (
     HTTP_KIND,
     HttpProjection,
@@ -349,11 +350,26 @@ class TraceRecorder:
         if "attempt_observer" not in parameters:
             self._event("provider.unavailable", **context)
             return {}
+
+        wire_probe = None
+        wire_requests = {}
+
+        def observe_body(observation):
+            if self._http_bodies is not None:
+                self._http_bodies.submit(observation)
+            if (observation.direction == "request" and observation.offset == 0
+                    and isinstance(data := observation.data, bytes) and 0 < len(data) <= MAX_WIRE_REQUEST):
+                wire_requests[observation.attempt_id, observation.exchange] = (len(data), wire_probe(data))
+
         def observe_http(observation):
             try:
                 fields = http_fields(observation)
             except ValueError:
                 return False
+            if wire_probe is not None and fields["http_phase"] == "request":
+                candidate = wire_requests.pop((fields["provider_attempt"], fields["exchange"]), None)
+                fields[WIRE_PASSAGES] = (candidate[1] if candidate and candidate[0] == fields.get("byte_count")
+                                         else {"state": "incomplete_body"})
             return self._event(HTTP_KIND, **context, **fields)
 
         policy = probe = None
@@ -369,8 +385,18 @@ class TraceRecorder:
                 supported = inspect.signature(AttemptContextPolicy).parameters
                 if self._http_key is not None and "http_observer" in supported:
                     options = {"capture_manifest": self._context_key is not None, "http_observer": observe_http}
-                    if self._http_bodies is not None and "http_body_observer" in supported:
-                        options["http_body_observer"] = self._http_bodies.submit
+                    if "http_body_observer" in supported:
+                        if council_inputs is not None and self._context_key is not None:
+                            basis, _, brief = council_inputs
+                            if basis["passage_count"]:
+                                try:
+                                    wire_probe = make_wire_probe(self._context_key, brief, basis["passage_count"])
+                                except (KeyError, TypeError, ValueError, RecursionError):
+                                    pass  # Older or unsupported request layouts keep semantic evidence.
+                        if wire_probe is not None:
+                            options["http_body_observer"] = observe_body
+                        elif self._http_bodies is not None:
+                            options["http_body_observer"] = self._http_bodies.submit
                 if (council_inputs is not None or worker_input is not None) and "text_probe" in supported:
                     try:
                         from llmcore.routing.context_manifest import (
@@ -545,7 +571,7 @@ class TraceProjection:
         self.outcomes: Counter = Counter()
         self.participants: dict[tuple[int, int, int], dict] = {}
         self.provider_projection = ProviderProjection(include_context=include_context)
-        self.transport_projection = HttpProjection()
+        self.transport_projection = HttpProjection(include_context=include_context)
         self.context_comparison = False
         self.retention = None
         self.context_bindings: dict[str, dict[int, int]] = {
@@ -692,6 +718,8 @@ class TraceProjection:
         elif kind == HTTP_KIND:
             if ("participant" in row) != bool(self.council_id):
                 raise ValueError("Invalid HTTP observation host")
+            if WIRE_PASSAGES in row and not (self.context_comparison and self.council_id):
+                raise ValueError("Council HTTP passages require an opted-in council context trace")
             self.transport_projection.accept(row, validate_scope(row))
         if self.council_id and kind in {
             "seat.started",

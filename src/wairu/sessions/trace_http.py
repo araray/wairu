@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from wairu.sessions.trace_context import _select_attempt
+from wairu.sessions.trace_council_wire import WIRE_PASSAGES, validate_wire_passages
 
 HTTP_KIND = "provider.transport"
 PHASES = ("request", "headers", "progress", "end", "exchange_limit")
@@ -80,8 +81,9 @@ def validate_http_fields(row):
 
 
 class HttpProjection:
-    def __init__(self):
+    def __init__(self, *, include_context=False):
         self.attempts = {}
+        self.include_context = include_context
 
     def accept(self, row, scope):
         event = validate_http_fields(row)
@@ -111,6 +113,14 @@ class HttpProjection:
         if phase == "request" and "headers" in exchange:
             raise ValueError("HTTP request observation followed response headers")
         fields = {key: event[key] for key in _OPTIONAL[phase] if key in event}
+        if WIRE_PASSAGES in row:
+            if phase != "request" or scope.get("participant") not in ("seat", "facilitator"):
+                raise ValueError("Invalid council HTTP passage boundary")
+            evidence = validate_wire_passages(row[WIRE_PASSAGES])
+            if evidence["state"] == "observed" and not event.get("byte_count"):
+                raise ValueError("Passage matches require a buffered HTTP request")
+            if self.include_context:
+                fields[WIRE_PASSAGES] = evidence
         fields["elapsed_ns"] = elapsed
         samples = exchange["response_samples"]
         if phase in ("progress", "end") and samples:

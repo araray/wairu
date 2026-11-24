@@ -2703,15 +2703,25 @@ def test_owner_refresh_replaces_then_withdraws_one_seats_source_at_exact_spend(p
     ledger = cli(["budget", "show", budget, "--attempts"])
     assert ledger["settled"] == 44 and ledger["held"] == 0 and len(ledger["attempts"]) == 4
 
-@pytest.mark.parametrize("guarded_stream", [False, True])
+@pytest.mark.parametrize(("guarded_stream", "changed_brief"), [(False, False), (True, False), (False, True)])
 def test_council_checks_literal_claims_and_filters_facilitator_input_by_recipient(
-    pinned_routes, monkeypatch, guarded_stream,
+    pinned_routes, monkeypatch, guarded_stream, changed_brief,
 ):
     import os
     import subprocess
     import sys
+    from functools import wraps
     from pathlib import Path
+
+    from llmcore.routing.context_manifest import AttemptContextPolicy
+
     pytest.importorskip("semantiscan.indexing.passages")
+    wire_supported = (
+        "http_body_observer" in AttemptContextPolicy.__dataclass_fields__
+        and importlib.util.find_spec("httpx2") is not None
+    )
+    if changed_brief and not wire_supported:
+        pytest.skip("Requires the native HTTP body observer")
     config, calls = pinned_routes
     def git(*args):
         subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", *args],
@@ -2719,7 +2729,25 @@ def test_council_checks_literal_claims_and_filters_facilitator_input_by_recipien
     git("init", "-q")
     Path("guide[1].md").write_text("é keep the verifier running\nsecond part\n")
     Path("secret.md").write_text("unshared rationale\n")
-    git("add", "guide[1].md", "secret.md")
+    extra = {"amended.md": "admitted second passage", "removed.md": "admitted third passage"}
+    if changed_brief:
+        from llmcore.api import LLMCore
+
+        for path, text in extra.items():
+            Path(path).write_text(text + "\n")
+        original = LLMCore.chat_with_usage
+
+        @wraps(original)
+        async def change_query(self, query, **kwargs):
+            material = json.loads(query)
+            if "source_round" in material:
+                first, second, _ = material["source_passages"]
+                material["source_passages"] = [{**second, "text": "changed on the wire"}, first]
+                query = json.dumps(material)
+            return await original(self, query, **kwargs)
+
+        monkeypatch.setattr(LLMCore, "chat_with_usage", change_query)
+    git("add", "guide[1].md", "secret.md", *(extra if changed_brief else ()))
     git("commit", "-qm", "sources")
     budget = create("0.0005")
     base = ["--config", str(config), "council"]
@@ -2728,6 +2756,11 @@ def test_council_checks_literal_claims_and_filters_facilitator_input_by_recipien
             "--seat", f"critic={DEEP}", "--budget", budget, "--facilitator", DEEP, "--max-rounds", "2",
             "--cite", "reader=guide[1].md:1-2", "--cite", "critic=secret.md:1-1", "--cite", "critic=guide[1].md:1-2",
             "--trace-file", str(trace_path), "--trace-context"]
+    if wire_supported:
+        args.append("--trace-http")
+    if changed_brief:
+        args.extend(option for seat in ("reader", "critic") for path in extra
+                    for option in ("--cite", f"{seat}={path}:1-1"))
     if guarded_stream:
         args.append("--guarded-stream")
     responses = []
@@ -2736,7 +2769,9 @@ def test_council_checks_literal_claims_and_filters_facilitator_input_by_recipien
         material = json.loads(wire)
         if "source_round" in material:
             assert "unshared rationale" not in wire
-            assert [e["source"] for e in material["source_passages"]] == ["guide[1].md"]
+            assert [e["source"] for e in material["source_passages"]] == (
+                ["amended.md", "guide[1].md"] if changed_brief else ["guide[1].md"]
+            )
             assert material["previous_round"][1] == {"seat":"critic", "status":"withheld", "ballot":None}
             return {"role":"assistant","content":json.dumps({"challenges":[{"source":"reader", "target":"critic",
                       "field":"verification", "question":"Run the verifier?"}]})}
@@ -2757,7 +2792,7 @@ def test_council_checks_literal_claims_and_filters_facilitator_input_by_recipien
     assert memo["rounds"][0]["seats"][0]["source_citations"][0]["start"] == len("é keep the ".encode())
     evidence = cli([*base, "inspect", memo["council_id"], "--round", "1",
                     "--allow-source", "guide[1].md", "--json"])
-    [reader] = [r for r in evidence["rows"] if r["seat"] == "reader"]
+    [reader] = [r for r in evidence["rows"] if r["seat"] == "reader" and "quote" in r]
     assert reader["quote"]["start"] == len("é keep the ".encode())
     assert reader["quote"]["text"] == "verifier"
     assert "unshared rationale" not in json.dumps(evidence)
@@ -2790,24 +2825,41 @@ def test_council_checks_literal_claims_and_filters_facilitator_input_by_recipien
     info = cli(["trace", "inputs", str(trace_path), attempt["provider_attempt"]])
     assert info["participant"] == "facilitator" and info["status"] == "observed", info
     assert info["adapter_slots"] == {
-        "system": {"position": 1, "status": "matched"}, "query": {"position": 2, "status": "matched"},
+        "system": {"position": 1, "status": "matched"},
+        "query": {"position": 2, "status": "changed" if changed_brief else "matched"},
     }
     assert info["basis"] == {
         "facilitator_started_sequence": started["sequence"],
         "source_round": 1, "source_seal_sequence": first_seal["sequence"], "system_origin": "facilitator_role",
         "ballot_count": 2, "ballots": [{"seat": 1, "state": "included"}, {"seat": 2, "state": "withheld"}],
-        "passage_count": 1,
-        "passages": [{"origin": "git", "start": 0, "end": len("é keep the verifier running\nsecond part\n".encode())}],
+        "passage_count": 3 if changed_brief else 1,
+        "passages": [{"origin": "git", "start": 0, "end": len("é keep the verifier running\nsecond part\n".encode())},
+                     *({"origin": "git", "start": 0, "end": len(text.encode()) + 1}
+                       for text in (extra.values() if changed_brief else ()))],
     }
+    if wire_supported:
+        assert info["wire_exchanges"] == [{
+            "exchange": 1, "state": "observed", "wire_count": 2 if changed_brief else 1,
+            "passages": ([{"status": "matched", "position": 2}, {"status": "changed", "position": 1}, {"status": "absent"}]
+                         if changed_brief else [{"status": "matched", "position": 1}]),
+        }]
+        voter = next(row for row in capture["provider_attempts"] if row.get("seat") == 1)
+        voter_info = cli(["trace", "inputs", str(trace_path), voter["provider_attempt"]])
+        assert voter_info["wire_exchanges"][0]["passages"] == [
+            {"status": "matched", "position": i + 1} for i in range(voter_info["basis"]["passage_count"])
+        ]
     export = isolated / "portable.json"
     cli(["trace", "export", str(trace_path), "--output", str(export)])
-    for private in ("Ship?", "unshared rationale", "guide[1].md", "secret.md", "Run the verifier?"):
+    for private in ("Ship?", "unshared rationale", "guide[1].md", "secret.md", "Run the verifier?",
+                    "changed on the wire", *extra, *extra.values()):
         assert private not in trace_path.read_text() and private not in export.read_text()
-    for field in ("facilitator_input_basis", "facilitator_input_matches", "source_seal_sequence", "ballot_count"):
+    for field in ("facilitator_input_basis", "facilitator_input_matches", "source_seal_sequence", "ballot_count",
+                  "council_wire_passages", "wire_exchanges"):
         assert field not in export.read_text()
+    assert "council_wire_passages" not in json.dumps(capture)
     assert len(calls) == 5
 
-    if not guarded_stream and importlib.util.find_spec("avui"):
+    if not guarded_stream and not changed_brief and importlib.util.find_spec("avui"):
         from tests.unit.test_avui_app import run_terminal_case
 
         program = """import asyncio
@@ -2822,10 +2874,11 @@ class Session:
 
 asyncio.run(WairuAvui(Session()).run())
 """
+        expected = b"Admitted passage 1 \xc2\xb7 matched" if wire_supported else b"Seat 2 \xc2\xb7 withheld"
         run_terminal_case(
             [sys.executable, "-c", program], {**os.environ, "TERM": "xterm-256color"},
             [(b"Enter sends", f'/trace inputs "{trace_path}" {route["number"]}'.encode()),
-             (b"Seat 2 \xc2\xb7 withheld", b"/quit")], cwd=isolated, dimensions=(26, 92),
+             (expected, b"/quit")], cwd=isolated, dimensions=(26, 92),
         )
 
 

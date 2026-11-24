@@ -2432,9 +2432,8 @@ the voting seat’s start receipt to the base or selected Grimoire role and its
 ordered evidence grants. A matched system slot carries the full rendered system
 text. A matched query slot carries the entire scoped brief, including its granted
 passages. The report shows the one-based prepared message positions, each
-sampled passage’s source byte range, and any recorded Semantiscan ranks. A
-changed query leaves delivery of individual passages unresolved. Each fallback
-route has its own result.
+sampled passage’s source byte range, and any recorded Semantiscan ranks. Each
+fallback route has its own result.
 
 For a facilitator attempt, the report identifies its exact start and the
 preceding round seal. It shows which prior ballots were included, withheld by
@@ -2442,6 +2441,16 @@ source scope or unavailable, and the byte ranges of passages granted to every
 voter. The same report shows the dedicated facilitator role and the two
 independent adapter-input checks. In the original workspace, `wairu trace
 timeline FILE --tree` follows the facilitator's start back to that source seal.
+
+Add `--trace-http` to the same recorded council to check individual passages
+in each supported native Chat Completions request. This works even when the
+full brief differs at adapter entry. The report labels each sampled grant
+matched, changed, absent from the recognized passage list, or ambiguous due
+to a repeated entry ID. A match or change includes its one-based position in
+that request. It checks up to 24 grants per exchange and accepts buffered bodies
+up to 1 MiB. Incomplete or unsupported bodies get an unavailable outcome.
+The check records positions and labels without retaining the request body.
+HTTP response status and provider outcomes remain separate observations.
 
 The report opens from the trace alone. To recover exact role or source names,
 use the indicated start sequence and its opening, revision or source seal in

@@ -153,6 +153,8 @@ def validate_council_input_matches(matches, message_count):
 
 
 def inspect_council_inputs(trace, selector: str) -> dict:
+    from wairu.sessions.trace_council_wire import WIRE_PASSAGES
+
     number, attempt = _select_attempt(trace.get("provider_attempts", ()), selector)
     participant = attempt.get("participant")
     if participant not in ("seat", "facilitator"):
@@ -169,11 +171,22 @@ def inspect_council_inputs(trace, selector: str) -> dict:
         status = "adapter_entry_unobserved"
     else:
         status = "producer_match_unavailable"
+    wire = []
+    for exchange in attempt.get("http", {}).get("exchanges", ()):
+        if (evidence := exchange["request"].get(WIRE_PASSAGES)) is None:
+            continue
+        if evidence["state"] == "observed":
+            if basis is None:
+                evidence = {"state": "admission_unavailable"}
+            elif len(evidence["passages"]) != len(basis["passages"]):
+                raise ValueError("HTTP passage observations differ from the recorded grant coverage")
+        wire.append({"exchange": exchange["exchange"], **evidence})
     return {
         "provider_attempt_number": number,
         **{key: attempt[key] for key in ("round", "brief_revision", "attempt", "route_ordinal")},
         **({"participant": "facilitator"} if participant == "facilitator" else {"seat": attempt["seat"]}),
         "status": status, "basis": basis, "adapter_slots": matches,
+        **({"wire_exchanges": wire} if wire else {}),
     }
 
 
@@ -219,4 +232,12 @@ def format_council_inputs(report: dict) -> str:
                 lines.append(f"    Search ranks {ranks}{rest}")
         if omitted := basis["passage_count"] - len(basis["passages"]):
             lines.append(f"  {omitted} more {description.lower()}s")
+    for exchange in report.get("wire_exchanges", ()):
+        state = exchange["state"].replace("_", " ")
+        lines.append(f"HTTP request {exchange['exchange']} · {state}")
+        if exchange["state"] == "observed":
+            lines.append(f"  {exchange['wire_count']} passage entries at the HTTP boundary")
+            for ordinal, row in enumerate(exchange["passages"], 1):
+                position = f" · wire position {row['position']}" if "position" in row else ""
+                lines.append(f"  Admitted passage {ordinal} · {row['status']}{position}")
     return "\n".join(lines)
