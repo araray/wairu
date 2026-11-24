@@ -1522,6 +1522,11 @@ class REPLCommandHandler:
         console.print(message, markup=False, highlight=False)
         return True
 
+    @command("cancel", help="Stop the active turn in the owning AVUI terminal and pause waiting follow-ups. /cancel")
+    def _cmd_cancel(self, args: str) -> bool:
+        console.print("Use /cancel in the owning or attached AVUI terminal while a turn runs.")
+        return True
+
     @command("steer", help="Guide the next model step of the active recorded Lite turn in AVUI. /steer TEXT")
     def _cmd_steer(self, args: str) -> bool:
         console.print("Use /steer TEXT in the owning or attached AVUI terminal while a recorded Lite turn runs.")

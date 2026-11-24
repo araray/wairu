@@ -53,15 +53,21 @@ def cancel_target(db, workspace, turn):
     return {"turn_id": turn, "at": tail, "state": "queued" if request else "ready"}
 
 
-def queue_cancel(journal, workspace, turn, command_id, at):
+def queue_cancel(journal, workspace, turn, command_id, at, *, pause_queue=False):
+    from wairu.sessions.followups import pause_followups
+
     with journal.transaction(write=True) as db:
-        if conversation_parent(db, workspace, turn) is None:
+        parent = conversation_parent(db, workspace, turn)
+        if parent is None:
             raise ValueError("Unknown recorded interactive turn")
         boundaries = _boundaries(db, turn)
         if existing := _request(db, workspace, turn):
             if at is not None and (existing["command_id"], existing["at"]) != (command_id, at):
                 raise JournalConflict("A different cancellation is already recorded for this turn")
-            return _receipt(turn, existing, boundaries)
+            receipt = _receipt(turn, existing, boundaries)
+            if pause_queue and receipt["state"] in ("queued", "stopped"):
+                pause_followups(db, workspace, parent)
+            return receipt
         tail = db.execute("SELECT tail FROM streams WHERE id=?", (turn,)).fetchone()[0]
         # A coordinator handling its own transport's cancellation uses its live
         # turn under this transaction. Companion callers still supply a cursor.
@@ -78,7 +84,18 @@ def queue_cancel(journal, workspace, turn, command_id, at):
         db.execute(
             "INSERT INTO coding_turn_cancels VALUES (?,?,?,?)", (workspace, turn, command_id, at),
         )
+        if pause_queue:
+            pause_followups(db, workspace, parent)
         return _receipt(turn, {"command_id": command_id, "at": at}, {})
+
+
+def describe_cancellation(receipt):
+    return {
+        "queued": "Cancellation queued",
+        "stopped": "Turn stopped · archive pending",
+        "archived": "Turn cancelled and archived",
+        "superseded": "Turn settled or archived before cancellation",
+    }[receipt["state"]]
 
 
 def cancel_status(db, workspace, turn, command_id):

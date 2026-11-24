@@ -40,6 +40,14 @@ def _install(db):
         ON coding_followups(workspace,parent,position) WHERE state IN ('queued','paused')""")
 
 
+def pause_followups(db, workspace, parent):
+    if _exists(db):
+        db.execute(
+            "UPDATE coding_followups SET state='paused' WHERE workspace=? AND parent=? AND state='queued'",
+            (workspace, parent),
+        )
+
+
 def select_followup(entries, identifier):
     matches = [entry for entry in entries if identifier and entry.turn_id.startswith(identifier.lower())]
     if len(matches) != 1:
@@ -112,11 +120,12 @@ class ConversationFollowups:
             if action == "remove":
                 selected = select_followup(entries, identifier)
                 db.execute("UPDATE coding_followups SET state='removed',text=NULL WHERE turn_id=?", (selected.turn_id,))
-            elif entries and action in ("pause", "resume"):
-                state = "paused" if action == "pause" else "queued"
+            elif action == "pause":
+                pause_followups(db, *self.scope)
+            elif entries and action == "resume":
                 db.execute(
-                    "UPDATE coding_followups SET state=? WHERE workspace=? AND parent=? AND state IN ('queued','paused')",
-                    (state, *self.scope),
+                    "UPDATE coding_followups SET state='queued' WHERE workspace=? AND parent=? AND state='paused'",
+                    self.scope,
                 )
             return _entries(db, *self.scope) if entries else []
 

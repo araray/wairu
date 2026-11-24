@@ -5327,6 +5327,7 @@ message to the agent.
 | `/resume [n\|id]` | | List recent llmcore sessions or re-attach to one |
 | `/tools` | `all`, `explain TOOL`, `search TERMS`, `sources [SOURCE]`, `saved [TURN [SEQUENCE]]` | Inspect live or recorded tool inventories and integration readiness |
 | `/queue [list\|pause\|resume\|remove ID]` | | Manage next-turn prompts in the AVUI terminal |
+| `/cancel` | | Stop the active AVUI turn and pause waiting follow-ups |
 | `/steer TEXT` | | Guide the next model step of an active recorded Lite turn |
 | `/undo` | | Revert the most recent file mutation |
 | `/cost` | | Token usage and estimated cost for the session |
@@ -5346,6 +5347,12 @@ holds up to 16 prompts of at most 32 KiB of UTF-8 text each.
 - `/queue pause` holds the waiting prompts. `/queue resume` lets them run
   again when chat is idle. `/cancel` interrupts the current turn and pauses
   its waiting follow-ups. A failed turn also pauses the queue.
+
+In recorded Lite, `/cancel` saves the stop request and pauses waiting
+follow-ups together. Wairu stops the active turn and archives it, keeping any
+completed edits in the workspace. The next prompt continues from the verified
+conversation before that turn. If Wairu exits before the archive finishes,
+reopen the turn with `--resume-turn TURN_ID`.
 
 With `--record-turns` on Lite, the queue belongs to the workspace and session.
 Reopen the original AVUI conversation to continue it. If the last turn was

@@ -1401,14 +1401,7 @@ def test_avui_owner_finishes_its_local_draft_before_accepting_a_fresh_attached_p
     assert len(journal.streams(str(workspace), "coding")) == 3
 
 
-@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
-def test_attached_cancel_stops_a_real_verifier_and_reopens_the_verified_history(workspace):
-    pytest.importorskip("avui")
-    import fcntl
-
-    from tests.unit.test_avui_app import run_terminal_case
-
-    _seed_conversation(workspace)
+def _install_blocking_verifier(workspace):
     (workspace / "verify.py").write_text(
         "import fcntl, time\n"
         "from pathlib import Path\n"
@@ -1419,6 +1412,17 @@ def test_attached_cancel_stops_a_real_verifier_and_reopens_the_verified_history(
         "    time.sleep(60)\n"
         "    Path('verifier.finished').touch()\n"
     )
+
+
+@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
+def test_attached_cancel_stops_a_real_verifier_and_reopens_the_verified_history(workspace):
+    pytest.importorskip("avui")
+    import fcntl
+
+    from tests.unit.test_avui_app import run_terminal_case
+
+    _seed_conversation(workspace)
+    _install_blocking_verifier(workspace)
     profile = ["run", "--engine", "lite", "--no-tui", "--session", "owner", "--record-turns"]
     owner, stopped, output = _start(workspace, profile, crash="cancel-stamped", initial=True)
     observer = workspace / "observer-home"
@@ -2231,29 +2235,34 @@ def test_background_answer_waits_for_a_real_owner_avui_draft(workspace):
     assert len(origin.journal.streams(str(workspace), "coding")) == 3
 
 
-def test_avui_local_followups_survive_process_death_before_and_after_native_admission(workspace, monkeypatch):
+def _recorded_avui_terminal(workspace, monkeypatch):
     pytest.importorskip("avui")
     repo = Path(__file__).resolve().parents[2]
     monkeypatch.syspath_prepend(str(repo / "benchmarks"))
     from replacement_interactive import Peer
 
-    from wairu.sessions.followups import ConversationFollowups
-
-    journal = SessionJournal(workspace / ".local/share/wairu/journal")
-    queue = ConversationFollowups(journal, str(workspace), "owner")
     env = {**os.environ, "TERM": "xterm-256color", "HOME": str(workspace),
            "XDG_DATA_HOME": str(workspace / ".local/share"),
            "PYTHONPATH": os.pathsep.join(filter(None, (str(repo), os.environ.get("PYTHONPATH"))))}
     program = (
-        "import sys; from pathlib import Path;"
+        "import sys; from pathlib import Path; from threading import Event;"
         "from tests.integration.test_interactive_coding import _interactive_host;"
-        "_interactive_host(Path.cwd(), sys.argv[2:], sys.argv[1], None, None, False, terminal=True)"
+        "_interactive_host(Path.cwd(), sys.argv[2:], sys.argv[1], Event(), None, False, terminal=True)"
     )
 
     def terminal(log, *session, fault=""):
         command = [sys.executable, "-B", "-c", program, fault, "run", "--engine", "lite", "--tui-backend", "avui", *session]
         return Peer(command, env, workspace, 40, workspace / log)
 
+    return terminal
+
+
+def test_avui_local_followups_survive_process_death_before_and_after_native_admission(workspace, monkeypatch):
+    from wairu.sessions.followups import ConversationFollowups
+
+    terminal = _recorded_avui_terminal(workspace, monkeypatch)
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    queue = ConversationFollowups(journal, str(workspace), "owner")
     with terminal("queue-first.log", "--record-turns", "--session", "owner") as peer:
         peer.terminal(b"Enter sends")
         peer.send(PROMPT.encode() + b"\r")
@@ -2293,6 +2302,65 @@ def test_avui_local_followups_survive_process_death_before_and_after_native_admi
         turn = CodingReceipts(journal, str(workspace), entry.turn_id, parent="owner")
         turn.load()
         assert turn.opened["display_prompt"] == entry.text and turn.closed["response"] == response
+
+
+def test_avui_owner_cancel_preserves_the_stop_and_paused_queue_across_restart(workspace, monkeypatch):
+    fcntl = pytest.importorskip("fcntl")
+    from wairu.sessions.followups import ConversationFollowups
+
+    _seed_conversation(workspace)
+    _install_blocking_verifier(workspace)
+    terminal = _recorded_avui_terminal(workspace, monkeypatch)
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    queue = ConversationFollowups(journal, str(workspace), "owner")
+    with terminal("cancel-owner.log", "--record-turns", "--session", "owner", fault="cancel-stamped") as peer:
+        peer.terminal(b"Enter sends")
+        peer.send(PROMPT.encode() + b"\r")
+        peer.terminal(b"/allow 1")
+        peer.send(b"/allow 1\r")
+        peer.terminal(b"/allow 2")
+        peer.send(b"/allow 2\r")
+        while not (workspace / "verifier.ready").exists():
+            assert peer.process.poll() is None and time.monotonic() < peer.deadline
+            time.sleep(0.02)
+        with (workspace / "verifier.lock").open("rb") as lock:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        peer.send(NEXT_PROMPT.encode() + b"\r")
+        peer.terminal(b"1 waiting")
+        [queued] = queue.entries()
+        peer.send(b"/cancel\r")
+        peer.terminal(b"Cancellation queued", b"Turn stopped")
+        interrupted = _turn(workspace)
+        while not interrupted.cancelled:
+            assert peer.process.poll() is None and time.monotonic() < peer.deadline
+            time.sleep(0.02)
+            interrupted.load()
+        assert not interrupted.archive_request and not interrupted.closed
+        with (workspace / "verifier.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        peer.kill()
+
+    [paused] = queue.entries()
+    assert (paused.turn_id, paused.text, paused.state) == (queued.turn_id, NEXT_PROMPT, "paused")
+    requests = workspace / "requests"
+    assert requests.read_text().splitlines() == ["request"] * 3
+    with terminal("cancel-recovered.log", "--resume-turn", interrupted.id) as peer:
+        peer.terminal(b"Turn cancelled and archived")
+        assert queue.entries() == [paused]
+        assert requests.read_text().splitlines() == ["request"] * 3
+        peer.send(b"/queue resume\r")
+        peer.terminal(b"Verified conversation continued.")
+        peer.send(b"/quit\r")
+        assert peer.process.wait(timeout=10) == 0
+
+    interrupted.load()
+    assert interrupted.archived["unconfirmed"]["effects"][0]["call_id"] == "run_command"
+    assert queue.entries() == []
+    assert requests.read_text().splitlines() == ["request"] * 3 + ["after archive"]
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+    assert (workspace / "answer.py").read_text() == "value = 2\n"
+    assert not (workspace / "verifier.finished").exists()
 
 
 def test_owner_avui_answers_in_a_separate_composer_and_keeps_its_local_draft(workspace):

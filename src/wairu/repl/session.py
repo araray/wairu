@@ -1172,6 +1172,8 @@ class REPLSession:
                 and self._tool_dispatcher.supports_attached_steering()
             ):
                 steering["attached_steering" if attached else "owner_steering"] = True
+            if callback := getattr(self._ui, "recorded_turn_preparing", None):
+                callback(receipts)
             await receipts.open_interactive(
                 submission=submission,
                 llmcore_session_id=self.llmcore_session_id,
@@ -1248,7 +1250,7 @@ class REPLSession:
             receipts, lambda: self._execute_recorded_turn(receipts, recorder, spending=spending, swarm_retry=swarm_retry),
         )
         if request is not None:
-            await self._finish_attached_cancel(receipts, request)
+            await self._finish_recorded_cancel(receipts, request)
         elif receipts.closed and receipts.steering_steps:
             await self._record_delivered_steering(receipts)
         return response
@@ -1277,7 +1279,7 @@ class REPLSession:
             elif self._ui is None:
                 self._recorded_notice(f"Steer · {escape(row['content'])}")
 
-    async def _finish_attached_cancel(self, receipts, request):
+    async def _finish_recorded_cancel(self, receipts, request):
         from wairu.sessions.coding_archive import complete_archive
         from wairu.sessions.turn_cancellation import confirm_cancel
 
@@ -1409,6 +1411,8 @@ class REPLSession:
         try:
             self._recorded_notice(f"Reopening recorded turn {receipts.id}")
             async with AsyncExitStack() as capture, receipts.coordinate_interactive():
+                if callback := getattr(self._ui, "recorded_turn_preparing", None):
+                    callback(receipts)
                 await asyncio.to_thread(receipts.load)
                 self._last_memory_recall = receipts.opened.get("memory_recall")
                 self._recorded_pool = receipts.pool

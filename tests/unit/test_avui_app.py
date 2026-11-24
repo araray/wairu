@@ -128,6 +128,50 @@ async def test_owner_steering_recovers_lost_acknowledgement_without_retargeting(
         await run
 
 
+async def test_owner_cancel_during_recorded_admission_stops_before_dispatch(tmp_path):
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.turn_cancellation import run_cancellable
+
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    turn = CodingReceipts(journal, workspace, parent="owner")
+    preparing, release = asyncio.Event(), asyncio.Event()
+    requests = []
+
+    async def unexpected_dispatch():
+        pytest.fail("An owner stop submitted during admission must precede model dispatch")
+
+    class Session(ReviewSession):
+        async def _chat(self, prompt):
+            self.ui.recorded_turn_preparing(turn)
+            preparing.set()
+            await release.wait()
+            await turn.open_interactive(llmcore_session_id="owner", display_prompt=prompt)
+            await self.ui.recorded_turn_started(turn)
+            request, _ = await run_cancellable(turn, unexpected_dispatch)
+            requests.append(request)
+            self.ui.recorded_turn_cancelled()
+
+    host = WairuAvui(Session(), HeadlessBackend(HeadlessConfig(Size(80, 24))))
+    run = asyncio.create_task(host.run())
+    try:
+        await wait_for(lambda: host.composer.tree is not None)
+        host.submit("Start the review", lambda *_: None)
+        await asyncio.wait_for(preparing.wait(), 4)
+        acknowledgement = []
+        host.submit("/cancel", lambda *args: acknowledgement.append(args))
+        assert acknowledgement == []
+        release.set()
+        await asyncio.wait_for(host.turn, 4)
+        assert acknowledgement == [(True, "")]
+        [request] = requests
+        assert request["at"] == turn.tail == 1
+    finally:
+        release.set()
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_composer_queues_only_submitted_prompts_and_can_remove_and_resume_them():
     active = asyncio.Event()
     sent = []

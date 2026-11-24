@@ -1,6 +1,7 @@
 """Cancellation is scoped to one reviewed turn and fences later admission."""
 
 import asyncio
+import sqlite3
 from uuid import uuid4
 
 import pytest
@@ -12,8 +13,9 @@ from wairu.sessions.coding_receipts import (
     UnsettledTurn,
     decide_interactive_approval,
 )
+from wairu.sessions.followups import ConversationFollowups
 from wairu.sessions.journal import JournalConflict, SessionJournal
-from wairu.sessions.turn_cancellation import run_cancellable
+from wairu.sessions.turn_cancellation import cancel_status, queue_cancel, run_cancellable
 
 
 async def test_cancel_fences_approvals_and_drains_the_exact_worker(tmp_path):
@@ -106,3 +108,31 @@ async def test_cancellation_is_never_retargeted_and_records_a_competing_archive(
     assert host.call("turn.cancel", original) == {**queued, "state": "superseded"}
     assert host.call("turn.cancel.target", {"anchor_turn_id": owner.id})["turn_id"] == successor.id
     assert host.call("session.transcript", {"turn_id": successor.id})["turn_state"] == "open"
+
+
+async def test_owner_stop_and_its_followup_pause_commit_together(tmp_path):
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    owner = CodingReceipts(journal, workspace, parent="owner")
+    await owner.open_interactive(llmcore_session_id="owner", display_prompt="Original")
+    queues = [ConversationFollowups(journal, scope, parent) for scope, parent in (
+        (workspace, "owner"), (workspace, "other"), (workspace + "/other", "owner"),
+    )]
+    for queue in queues:
+        queue.add(uuid4().hex, "Follow-up")
+    command = uuid4().hex
+
+    with journal.transaction(write=True) as db:
+        db.execute("""CREATE TRIGGER reject_pause BEFORE UPDATE ON coding_followups
+                    BEGIN SELECT RAISE(ABORT,'test pause failure'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="test pause failure"):
+        queue_cancel(journal, workspace, owner.id, command, None, pause_queue=True)
+    with journal.transaction() as db:
+        assert cancel_status(db, workspace, owner.id, command) is None
+    assert all(queue.entries()[0].state == "queued" for queue in queues)
+
+    with journal.transaction(write=True) as db:
+        db.execute("DROP TRIGGER reject_pause")
+    receipt = queue_cancel(journal, workspace, owner.id, command, None, pause_queue=True)
+    assert receipt["state"] == "queued"
+    assert queue_cancel(journal, workspace, owner.id, command, None, pause_queue=True) == receipt
+    assert [queue.entries()[0].state for queue in queues] == ["paused", "queued", "queued"]

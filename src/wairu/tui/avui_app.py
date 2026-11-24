@@ -14,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from avui import Application, LifecycleError
@@ -57,6 +57,7 @@ from wairu.sessions.followups import format_followups, parse_queue_command
 from wairu.sessions.journal import default_journal
 from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.swarm_broadcast import format_broadcast
+from wairu.sessions.turn_cancellation import describe_cancellation, queue_cancel
 from wairu.sessions.turn_steering import describe_steering, queue_steering, steering_status
 from wairu.sessions.user_questions import (
     FORM_COMMANDS,
@@ -66,6 +67,9 @@ from wairu.sessions.user_questions import (
 )
 from wairu.tui.followups import TerminalFollowups
 from wairu.tui.notices import ActivityNotices
+
+if TYPE_CHECKING:
+    from wairu.sessions.coding_receipts import CodingReceipts
 
 
 class _WorkspaceSurface(Stack):
@@ -91,6 +95,14 @@ class _ForegroundChat:
     previous_usage_turn: int
     queued_compaction: Namespace | None = None
     finished: bool = False
+    cancelled: bool = False
+
+
+@dataclass(frozen=True)
+class _RecordedTurn:
+    owner: asyncio.Task
+    receipts: CodingReceipts
+    started: asyncio.Future[None]
 
 
 class WairuAvui:
@@ -153,7 +165,8 @@ class WairuAvui:
         self.session_selection = None
         self.foreground_job_id = None
         self.turn: asyncio.Task | None = None
-        self._steering_target = None
+        self._recorded_turn: _RecordedTurn | None = None
+        self._cancel_attempt: tuple[_RecordedTurn, str] | None = None
         self._unconfirmed_steer = None
         recorded_queue = getattr(session, "recorded_followup_queue", None)
         self.followups = TerminalFollowups(recorded_queue() if callable(recorded_queue) else None)
@@ -233,12 +246,35 @@ class WairuAvui:
     def recorded_steering(self, row: dict) -> None:
         self._append_transcript_row(row)
 
+    def recorded_turn_preparing(self, receipts):
+        owner = asyncio.current_task()
+        if owner is not None and owner is self.turn:
+            self._recorded_turn = _RecordedTurn(owner, receipts, asyncio.get_running_loop().create_future())
+
     async def recorded_turn_started(self, receipts):
         owner = asyncio.current_task()
-        if owner is self.turn:
-            self._steering_target = (
-                (owner, receipts.journal, receipts.workspace, receipts.id) if receipts.steering_enabled else None
-            )
+        if owner is None or owner is not self.turn:
+            return
+        target = self._active_recorded_turn()
+        if target is None or target.receipts is not receipts:
+            target = self._recorded_turn = _RecordedTurn(owner, receipts, asyncio.get_running_loop().create_future())
+        if not target.started.done():
+            target.started.set_result(None)
+        action = self.followup_action
+        if action is not None and self._cancel_attempt is not None and self._cancel_attempt[0] is target:
+            await action
+
+    def _active_recorded_turn(self):
+        target = self._recorded_turn
+        if (
+            target is not None
+            and target.owner is self.turn
+            and not target.owner.done()
+            and target.receipts.closed is None
+            and target.receipts.archived is None
+        ):
+            return target
+        return None
 
     def _append_transcript_row(self, row: dict) -> None:
         role = row.get("role")
@@ -254,6 +290,9 @@ class WairuAvui:
         self.model.append_block(TranscriptRole(role), text, timestamp)
 
     def recorded_turn_cancelled(self) -> None:
+        if chat := self._foreground_chat:
+            chat.cancelled = True
+            self._discard_queued_compaction(chat)
         self.foreground_job_id = None
         self._settle_stream(TranscriptStatus.CANCELLED)
         self.status.set_text("Turn cancelled")
@@ -377,6 +416,8 @@ class WairuAvui:
                 self._close_picker(None)
             elif self.route_picker is not None:
                 self._close_route_picker(None)
+            elif self._start_recorded_cancel(done):
+                return
             elif self.followups.entries:
                 self._start_queue_action(self._cancel_with_queue, done, self.turn)
                 return
@@ -652,10 +693,10 @@ class WairuAvui:
             self._reject_steering("Use /steer TEXT to guide the active recorded Lite turn", done)
             return
         text = parts[1]
-        target = self._steering_target
+        target = self._active_recorded_turn()
         if self._unconfirmed_steer is not None and self._unconfirmed_steer[2] == text:
             attempt = self._unconfirmed_steer
-        elif target is not None and target[0] is self.turn and not target[0].done():
+        elif target is not None and target.started.done() and target.receipts.steering_enabled:
             attempt = (target, uuid4().hex, text)
         else:
             self._reject_steering("No active recorded Lite turn that supports steering", done)
@@ -665,8 +706,10 @@ class WairuAvui:
         action.add_done_callback(self.member_actions.discard)
 
     async def _submit_steering(self, attempt, done):
-        (owner, journal, workspace, turn_id), command_id, text = attempt
-        active = owner is self.turn and not owner.done()
+        target, command_id, text = attempt
+        receipts = target.receipts
+        journal, workspace, turn_id = receipts.journal, receipts.workspace, receipts.id
+        active = target is self._active_recorded_turn()
 
         def send():
             if active:
@@ -696,9 +739,56 @@ class WairuAvui:
     def _cancel_turn(self, turn):
         if turn is not None and not turn.done():
             chat, self._foreground_chat = self._foreground_chat, None
-            if chat is not None and chat.queued_compaction is not None:
-                self._append(TranscriptRole.SYSTEM, "Queued compaction cancelled with the turn.")
+            if chat is not None:
+                self._discard_queued_compaction(chat)
             turn.cancel()
+
+    def _discard_queued_compaction(self, chat):
+        if chat.queued_compaction is not None:
+            chat.queued_compaction = None
+            self._append(TranscriptRole.SYSTEM, "Queued compaction cancelled with the turn.")
+
+    def _start_recorded_cancel(self, done):
+        attempt = self._cancel_attempt
+        if attempt is None:
+            target = self._active_recorded_turn()
+            if target is None:
+                return False
+            attempt = (target, uuid4().hex)
+        if self._queue_busy():
+            done(False, "A queue action is still settling")
+            return True
+        self._cancel_attempt = attempt
+        self._start_queue_action(self._cancel_recorded, done, *attempt)
+        return True
+
+    async def _cancel_recorded(self, target, command_id):
+        if not target.started.done():
+            # Await admission or failure of this exact task. Interrupting an
+            # admission write can leave a committed turn needing recovery.
+            await asyncio.wait((target.started, target.owner), return_when=asyncio.FIRST_COMPLETED)
+        receipts = target.receipts
+        try:
+            receipt = await asyncio.to_thread(
+                queue_cancel, receipts.journal, receipts.workspace, receipts.id, command_id, None, pause_queue=True,
+            )
+        except (OSError, sqlite3.Error) as exc:
+            self.followup_blocked = True
+            self._show_followups()
+            raise ValueError("Cancellation receipt unavailable. Repeat /cancel to check the original request") from exc
+        except ValueError:
+            self._cancel_attempt = None
+            raise
+        self._cancel_attempt = None
+        if receipt["state"] in ("queued", "stopped", "archived"):
+            self.followup_blocked = True
+            try:
+                await self.followups.update("list" if self.followups.store is not None else "pause")
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                self.notices.announce(f"Could not refresh follow-ups: {exc}", NotificationSeverity.WARNING)
+            else:
+                self.followup_blocked = False
+        self.notices.announce(describe_cancellation(receipt))
 
     def _queue_busy(self):
         return self.followup_action is not None and not self.followup_action.done()
@@ -777,6 +867,8 @@ class WairuAvui:
             chat.queued_compaction = None
             self._show_report("Queued compaction cancelled." if queued else "No compaction is queued.")
             return None
+        if chat.cancelled:
+            return "The recorded turn is being cancelled"
         if chat.finished:
             return "Compaction is already running"
         if chat.queued_compaction is not None:
@@ -811,6 +903,8 @@ class WairuAvui:
                     pass  # A failed inspection leaves the foreground turn available.
             result = await operation(*args)
             chat.finished = True
+            if chat.cancelled:
+                return
             if result is False:
                 await self._pause_followups_after_error()
             flags, chat.queued_compaction = chat.queued_compaction, None
@@ -831,6 +925,8 @@ class WairuAvui:
             self.error(str(exc))
             await self._pause_followups_after_error()
         finally:
+            if self._recorded_turn is not None and self._recorded_turn.owner is asyncio.current_task():
+                self._recorded_turn = None
             self._foreground_chat = None
 
     def _mount_view(self, view, focus):

@@ -26,6 +26,7 @@ from wairu.host.client import attach_host
 from wairu.host.job_access import HostJobAccess, JobNotices, run_job_command
 from wairu.host.protocol import HostError
 from wairu.sessions.coding_archive import describe_archive
+from wairu.sessions.turn_cancellation import describe_cancellation
 from wairu.sessions.turn_steering import describe_steering
 from wairu.sessions.user_questions import (
     FORM_COMMANDS,
@@ -460,12 +461,7 @@ class TurnObserver:
 
     def _show_cancellation(self, receipt):
         self.cancellation = receipt
-        self.status.set_text({
-            "queued": "Cancellation queued",
-            "stopped": "Turn stopped · archive pending",
-            "archived": "Turn cancelled and archived",
-            "superseded": "Turn settled or archived before cancellation",
-        }[receipt["state"]])
+        self.status.set_text(describe_cancellation(receipt))
 
     async def _cancel_turn(self):
         client = self._connected("turn.cancel")
