@@ -283,6 +283,65 @@ async def test_file_picker_and_quote_preserve_caret_and_foreground_approval(tmp_
         await run
 
 
+async def test_clipboard_image_does_not_follow_a_moved_caret(tmp_path, monkeypatch):
+    from avui.runtime import EventEmitter, VirtualClock
+
+    from wairu.sessions.handoff_images import encode_draft_image
+    from wairu.tui.clipboard import ClipboardImage
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("wairu.tui.avui_app.clipboard_helpers", lambda: (("fixture", "fixture"),))
+
+    async def read(*_args, **_kwargs):
+        entered.set()
+        await release.wait()
+        return ClipboardImage(b"\x89PNG\r\n\x1a\nfixture", "image/png")
+
+    monkeypatch.setattr("wairu.tui.avui_app.read_clipboard", read)
+
+    class Session(ReviewSession):
+        staged_images = ()
+
+        async def stage_clipboard_image(self, data, media_type, *, accept):
+            assert accept()
+            self.staged_images += (encode_draft_image(data, expected_type=media_type),)
+
+    session = Session()
+    backend = HeadlessBackend(HeadlessConfig(Size(95, 24)))
+    host = WairuAvui(session, backend)
+    run = asyncio.create_task(host.run())
+    emitter = EventEmitter(lambda: 1, VirtualClock(), "clipboard-test")
+
+    def paste():
+        backend.push_event(emitter.emit("input.key.pressed", {"key": "Ctrl+V", "repeat": False}))
+
+    try:
+        await wait_for(lambda: host.composer.mounted)
+        host.submit("Review the changes", lambda *_: None)
+        await wait_for(lambda: host.pending is not None)
+        approval = host.pending
+        host.composer.set_text("An unsent prompt")
+        host.composer.move_document_edge(True)
+        paste()
+        await asyncio.wait_for(entered.wait(), 4)
+        host.composer.move_document_edge(False)
+        release.set()
+        await wait_for(lambda: not host._queue_busy())
+        assert not session.staged_images and host.composer.value == "An unsent prompt"
+        assert host.pending is approval and not approval.done()
+
+        paste()
+        await wait_for(lambda: bool(session.staged_images))
+        assert host.composer.value == "An unsent prompt"
+        assert host.pending is approval and not approval.done()
+        assert not host.followups.entries
+    finally:
+        release.set()
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_live_image_followup_waits_for_vision_and_preserves_the_next_draft():
     image = {"data": "YWJj", "media_type": "image/png"}
     later = {"data": "ZGVm", "media_type": "image/png"}

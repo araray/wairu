@@ -1070,7 +1070,8 @@ class REPLCommandHandler:
         aliases=("img",),
         help=(
             "Stage an image with /image PATH or submit it with /image PATH MESSAGE.\n"
-            "In AVUI, /image lists staged images. Use /image remove NUMBER or /image clear to change the draft. "
+            "In AVUI, /image paste reads a clipboard image and /image lists staged images. "
+            "Use /image remove NUMBER or /image clear to change the draft. "
             "Queued images require a direct Lite vision route."
         ),
     )

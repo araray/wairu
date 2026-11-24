@@ -64,6 +64,7 @@ from wairu.sessions.user_questions import (
     describe_question,
     parse_question_command,
 )
+from wairu.tui.clipboard import ClipboardImage, clipboard_helpers, read_clipboard
 from wairu.tui.draft_editor import DraftComposer
 from wairu.tui.file_picker import DraftFiles, FilePicker, format_mention, mention_at_cursor
 from wairu.tui.followups import TerminalFollowups
@@ -895,7 +896,15 @@ class WairuAvui:
             images = self._staged_images()
             labels = [image.get("media_type", "saved image") for image in images]
             self._show_report("\n".join(f"{index}. {label}" for index, label in enumerate(labels, 1))
-                              if labels else "No images staged. Use /image PATH.")
+                              if labels else "No images staged. Use /image PATH or /image paste.")
+            return
+        if not saved and source == "paste":
+            if text:
+                raise ValueError("Use /image paste to stage the image, then send a prompt")
+            helpers = clipboard_helpers()
+            if not helpers:
+                raise ValueError("Image paste needs wl-paste on Wayland or xclip on X11. A local path also works")
+            await self._paste_desktop_clipboard(helpers, self._clipboard_draft(), image_only=True)
             return
         if not saved and source in ("remove", "clear"):
             if source == "clear" and not text:
@@ -907,7 +916,7 @@ class WairuAvui:
             self._image_submission = None
             return
         if not source:
-            raise ValueError("Use /image-ref REF [MESSAGE]")
+            raise ValueError("Use /image-ref REF [MESSAGE]" if saved else "Use /image PATH [MESSAGE]")
         if text.startswith("/"):
             raise ValueError("Give the image a prompt, or omit the message to stage it")
 
@@ -925,6 +934,33 @@ class WairuAvui:
                 self._show_followups()
         else:
             self.notices.announce("Image staged · Send a prompt to use it")
+
+    def _clipboard_draft(self):
+        return (self.composer.value, self.composer.cursor, self.composer.selection, self.composer.submission_pending)
+
+    async def _paste_desktop_clipboard(self, helpers, draft, *, image_only=False):
+        selection = await read_clipboard(helpers, image_only=image_only)
+
+        def still_current():
+            tree = self.composer.tree
+            return (not self._closing and tree is not None and tree.focused_widget is self.composer
+                    and self._clipboard_draft() == draft)
+
+        if not still_current():
+            raise ValueError("The draft changed before the clipboard paste finished. Paste again")
+        if isinstance(selection, ClipboardImage):
+            stage = getattr(self.session, "stage_clipboard_image", None)
+            if not callable(stage):
+                raise ValueError("Image attachments are unavailable in this session")
+            await stage(selection.data, selection.media_type, accept=still_current)
+            self.notices.announce("Image staged · Send a prompt to use it")
+        elif image_only:
+            raise ValueError("Copy a PNG, JPEG, GIF or WebP image first")
+        elif isinstance(selection, str):
+            if not self.composer.paste(selection.replace("\r\n", "\n")):
+                raise ValueError("The clipboard text could not be inserted")
+        elif not self.composer.paste_clipboard():
+            raise ValueError("The clipboard has no supported text or image")
 
     async def _queue_command(self, args):
         action, identifier = parse_queue_command(args)
@@ -1389,6 +1425,17 @@ class WairuAvui:
             asyncio.get_running_loop().call_soon(self._close_side_chat)
             return
         if self.side_chat is not None:
+            return
+        if key == "Ctrl+V" and self.surface.tree.focused_widget is self.composer and (helpers := clipboard_helpers()):
+            context.mark_handled()
+            context.prevent_default()
+            context.stop_propagation()
+            if context.event.payload.get("repeat"):
+                return
+            if self._queue_busy() or self.composer.submission_pending or self.composer.editor_active:
+                self.notices.waiting("Wait for the current composer action before pasting")
+            else:
+                self._start_queue_action(self._paste_desktop_clipboard, lambda *_: None, helpers, self._clipboard_draft())
             return
         if key in ("Esc", "Escape") and self._stream_report is not None and self.root.visibility is Visibility.VISIBLE:
             self._close_stream_report()

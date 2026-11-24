@@ -15,7 +15,8 @@ from wairu.sessions.journal import contract_digest
 IMAGE_TOKEN_ESTIMATE = 16_384
 MAX_IMAGES = 8
 MAX_BYTES = 64 * 1024 * 1024
-_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+DRAFT_IMAGE_TYPES = ("image/png", "image/jpeg", "image/webp", "image/gif")
 _TYPE = re.compile(r"image/[a-zA-Z0-9][a-zA-Z0-9.+-]{0,63}")
 _REFERENCE = re.compile(r"[0-9a-f]{64}")
 
@@ -43,14 +44,14 @@ def _record(message_id, index, image):
     encoded, mime = image["data"], image["media_type"]
     if (
         not isinstance(mime, str) or not _TYPE.fullmatch(mime)
-        or not isinstance(encoded, str) or len(encoded) > 4 * ((_IMAGE_BYTES + 2) // 3)
+        or not isinstance(encoded, str) or len(encoded) > 4 * ((MAX_IMAGE_BYTES + 2) // 3)
     ):
         raise ValueError("The saved image type or size is unsupported")
     try:
         raw = b64decode(encoded, validate=True)
     except (Error, ValueError):
         raise ValueError("The saved image encoding is invalid") from None
-    if not 0 < len(raw) <= _IMAGE_BYTES:
+    if not 0 < len(raw) <= MAX_IMAGE_BYTES:
         raise ValueError("The saved image size is unsupported")
     record = {"message_id": message_id, "index": index, "media_type": mime,
               "bytes": len(raw), "sha256": sha256(raw).hexdigest()}
@@ -80,14 +81,20 @@ def read_draft_image(path):
         raise ValueError("Could not resolve the selected image path") from exc
     with open_canonical_file(source) as stream:
         before = fstat(stream.fileno())
-        if not S_ISREG(before.st_mode) or not 0 < before.st_size <= _IMAGE_BYTES:
+        if not S_ISREG(before.st_mode) or not 0 < before.st_size <= MAX_IMAGE_BYTES:
             raise ValueError("Choose a nonempty image file up to 20 MiB")
-        data = stream.read(_IMAGE_BYTES + 1)
+        data = stream.read(MAX_IMAGE_BYTES + 1)
         after = fstat(stream.fileno())
     if (len(data) != before.st_size
             or (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
             != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
         raise ValueError("The image changed while it was being read. Attach it again")
+    return encode_draft_image(data)
+
+
+def encode_draft_image(data, *, expected_type=None):
+    if not 0 < len(data) <= MAX_IMAGE_BYTES:
+        raise ValueError("Choose a nonempty image up to 20 MiB")
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         mime = "image/png"
     elif data.startswith(b"\xff\xd8\xff"):
@@ -98,6 +105,8 @@ def read_draft_image(path):
         mime = "image/webp"
     else:
         raise ValueError("Attach a PNG, JPEG, GIF or WebP image")
+    if expected_type is not None and expected_type != mime:
+        raise ValueError("The clipboard bytes do not match the offered image type. Copy the image again")
     return {"data": b64encode(data).decode("ascii"), "media_type": mime}
 
 

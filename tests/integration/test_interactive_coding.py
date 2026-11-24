@@ -2274,11 +2274,41 @@ def _recorded_avui_terminal(workspace, monkeypatch):
     return terminal
 
 
-@pytest.mark.parametrize("with_image", [False, True], ids=["text", "image"])
+@pytest.mark.parametrize("image_source", [
+    pytest.param(None, id="text"),
+    pytest.param("file", id="image"),
+    pytest.param("clipboard", marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux desktop clipboard")),
+    pytest.param("clipboard-command",
+                 marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux desktop clipboard")),
+])
 def test_avui_local_followups_survive_process_death_before_and_after_native_admission(
-    workspace, monkeypatch, with_image,
+    workspace, monkeypatch, image_source,
 ):
     from wairu.sessions.followups import ConversationFollowups
+
+    with_image = image_source is not None
+    use_clipboard = image_source in ("clipboard", "clipboard-command")
+    if use_clipboard:
+        helper = workspace / "xclip"
+        helper.write_text(
+            f"#!{sys.executable} -B\n"
+            "import sys\nfrom pathlib import Path\n"
+            "assert sys.argv[1:5] == ['-selection', 'clipboard', '-out', '-target']\n"
+            "text = Path('clipboard-text').exists()\n"
+            "target = sys.argv[5]\n"
+            "if target == 'TARGETS':\n"
+            "    print('UTF8_STRING' if text else 'UTF8_STRING\\nimage/png')\n"
+            "elif target == 'image/png' and not text:\n"
+            "    sys.stdout.buffer.write(Path('screen detail.png').read_bytes())\n"
+            "elif target == 'UTF8_STRING' and text:\n"
+            "    sys.stdout.write('Finish the local ')\n"
+            "else:\n"
+            "    raise SystemExit(1)\n",
+        )
+        helper.chmod(0o700)
+        monkeypatch.setenv("PATH", str(workspace) + os.pathsep + os.environ["PATH"])
+        monkeypatch.setenv("DISPLAY", ":clipboard-fixture")
+        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
 
     terminal = _recorded_avui_terminal(workspace, monkeypatch)
     journal = SessionJournal(workspace / ".local/share/wairu/journal")
@@ -2291,10 +2321,18 @@ def test_avui_local_followups_survive_process_death_before_and_after_native_admi
         peer.terminal(b"Enter sends")
         peer.send(PROMPT.encode() + b"\r")
         peer.terminal(b"/allow 1")
-        if with_image:
+        if use_clipboard:
+            peer.send(b"\x16" if image_source == "clipboard" else b"/image paste\r")
+            peer.terminal(b"1 staged image")
+            (workspace / "clipboard-text").touch()
+            peer.send(b"\x16")
+            peer.terminal(b"Finish the local")
+            peer.send(b"\x1b[200~draft.\x1b[201~\r")
+        elif with_image:
             peer.send(b'/image "screen detail.png"\r')
             peer.terminal(b"1 staged image")
-        peer.send(LOCAL_DRAFT.encode() + b"\r")
+        if not use_clipboard:
+            peer.send(LOCAL_DRAFT.encode() + b"\r")
         peer.terminal("waiting · /queue".encode())
         peer.send(FRESH_ATTACHED.encode() + b"\r")
         while len(queue.entries()) < 2:

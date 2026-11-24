@@ -587,16 +587,28 @@ class REPLSession:
         return tuple(self._pending_attachments)
 
     async def stage_draft_image(self, path):
-        from wairu.sessions.handoff_images import read_draft_image, validate_draft_images
+        from wairu.sessions.handoff_images import read_draft_image
+
+        await self._stage_new_draft_image(lambda: read_draft_image(path))
+
+    async def stage_clipboard_image(self, data, media_type, *, accept):
+        from wairu.sessions.handoff_images import encode_draft_image
+
+        await self._stage_new_draft_image(lambda: encode_draft_image(data, expected_type=media_type), accept=accept)
+
+    async def _stage_new_draft_image(self, source, *, accept=None):
+        from wairu.sessions.handoff_images import validate_draft_images
 
         current = self.staged_images
 
         def load():
-            image = read_draft_image(path)
+            image = source()
             validate_draft_images((*current, image))
             return image
 
         image = await asyncio.to_thread(load)
+        if accept is not None and not accept():
+            raise ValueError("The draft changed before the clipboard paste finished. Paste again")
         if self.staged_images != current:
             raise ValueError("The staged images changed. Attach the file again")
         self._pending_attachments.append(image)

@@ -5344,6 +5344,13 @@ the list, `/image remove 2` to remove one, or `/image clear` to clear the
 draft's images. Wairu accepts PNG, JPEG, WebP and GIF, up to 20 MiB per file
 and eight images or 64 MiB of local image data per prompt.
 
+On Linux, press `Ctrl+V` in the main composer to stage a desktop clipboard
+image or paste the clipboard's text when it offers no supported image.
+Use `/image paste` when you want the image explicitly or your terminal handles
+the paste shortcut itself. Desktop image paste uses `wl-paste` on Wayland or
+`xclip` on X11 when the appropriate helper is available. Pasted content stays
+in the draft until you submit it.
+
 Press Enter on your prompt to submit its text and the staged images together.
 `/image PATH MESSAGE` stages the image and submits the given message in one
 command. `/queue` lists waiting prompts with their image counts. In recorded
