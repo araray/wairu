@@ -1,6 +1,7 @@
 """Exercise the production headless entry point and llmcore down to the provider boundary."""
 
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -179,12 +180,10 @@ def test_headless_darwin_rejects_text_activity_outside_the_tool_bridge(tmp_path,
     legacy_activity.assert_not_awaited()
 
 
-@pytest.mark.parametrize("valid", [False, True])
-def test_headless_darwin_checks_advertised_write_schema_before_dispatch(tmp_path, monkeypatch, valid):
+@pytest.fixture
+def darwin_provider(tmp_path, monkeypatch):
     from llmcore.providers.base import BaseProvider
     from llmcore.providers.manager import ProviderManager
-
-    from wairu.cli.main import app
 
     provider = AsyncMock(spec=BaseProvider)
     provider.get_name.return_value = "fixture"
@@ -194,21 +193,6 @@ def test_headless_darwin_checks_advertised_write_schema_before_dispatch(tmp_path
     provider.count_tokens.return_value = 12
     provider.count_message_tokens.return_value = 20
     provider.extract_response_content.side_effect = lambda raw: raw["message"]["content"]
-    writes = []
-
-    async def respond(*, tools=None, **kwargs):
-        write = next((tool for tool in tools or () if tool.name == "write_file"), None)
-        if write is None or writes:
-            return {"message": {"role": "assistant", "content": "Final Answer: Finished inspecting the result."}}
-        assert write.parameters["properties"]["content"]["type"] == "string"
-        arguments = {"path": "target.txt", "content": "updated\n" if valid else ["private fixture value"]}
-        writes.append(arguments)
-        return {"message": {"role": "assistant", "content": "", "tool_calls": [{
-            "type": "function", "id": "fixture-write",
-            "function": {"name": "write_file", "arguments": json.dumps(arguments)},
-        }]}}
-
-    provider.chat_completion.side_effect = respond
 
     def load_fixture(manager):
         manager._providers["fixture"] = provider
@@ -227,6 +211,29 @@ def test_headless_darwin_checks_advertised_write_schema_before_dispatch(tmp_path
         f'[storage.session]\ntype="json"\npath={json.dumps(str(tmp_path / "sessions"))}\n'
         '[embedding]\nenabled=false\n',
     )
+    return provider, config
+
+
+@pytest.mark.parametrize("valid", [False, True])
+def test_headless_darwin_checks_advertised_write_schema_before_dispatch(tmp_path, darwin_provider, valid):
+    from wairu.cli.main import app
+
+    provider, config = darwin_provider
+    writes = []
+
+    async def respond(*, tools=None, **kwargs):
+        write = next((tool for tool in tools or () if tool.name == "write_file"), None)
+        if write is None or writes:
+            return {"message": {"role": "assistant", "content": "Final Answer: Finished inspecting the result."}}
+        assert write.parameters["properties"]["content"]["type"] == "string"
+        arguments = {"path": "target.txt", "content": "updated\n" if valid else ["private fixture value"]}
+        writes.append(arguments)
+        return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+            "type": "function", "id": "fixture-write",
+            "function": {"name": "write_file", "arguments": json.dumps(arguments)},
+        }]}}
+
+    provider.chat_completion.side_effect = respond
     target = tmp_path / "target.txt"
     target.write_text("original\n")
     result = CliRunner().invoke(app, [
@@ -240,3 +247,57 @@ def test_headless_darwin_checks_advertised_write_schema_before_dispatch(tmp_path
     assert result.exit_code == 0, result.output
     assert target.read_text() == ("updated\n" if valid else "original\n")
     assert "private fixture value" not in result.output
+
+
+@pytest.fixture
+def darwin_without_tools(darwin_provider, monkeypatch):
+    from llmcore.agents.tools import ToolManager
+
+    from wairu.plugins.registry import PluginRegistry
+
+    provider, config = darwin_provider
+    monkeypatch.setattr(PluginRegistry, "get_all_tools", lambda self: [])
+    load_defaults = Mock(wraps=ToolManager.load_default_tools)
+    monkeypatch.setattr(ToolManager, "load_default_tools", lambda registry: load_defaults(registry))
+    sent = []
+
+    async def respond(*, tools=None, **kwargs):
+        sent.append([tool.name for tool in tools or ()])
+        return {"message": {"role": "assistant", "content": "Final Answer: Finished without tools."}}
+
+    provider.chat_completion.side_effect = respond
+    yield config
+    assert sent and all(not tool_names for tool_names in sent)
+    load_defaults.assert_not_called()
+
+
+def test_headless_darwin_preserves_the_empty_host_catalog(darwin_without_tools):
+    from wairu.cli.main import app
+
+    result = CliRunner().invoke(app, [
+        "--config", str(darwin_without_tools), "-p", "Give a short answer without tools.",
+        "--engine", "darwin", "--output-format", "json",
+    ])
+    assert result.exit_code == 0, result.output
+    output = json.loads(result.stdout)
+    assert output["engine"] == "darwin" and output["response"] == "Finished without tools."
+    assert output["tool_calls"] == []
+
+
+async def test_bounded_fly_darwin_preserves_the_empty_host_catalog(darwin_without_tools):
+    from llmcore.api import LLMCore
+
+    from wairu.sessions.manager import AutonomousSession
+
+    session = AutonomousSession(
+        session_id="bounded-fly", goal="Give a short answer without tools.",
+        provider="fixture", model="review-model", max_iterations=1, max_cost_usd=1.0,
+        deadline=None, manager=SimpleNamespace(), execution_engine="darwin",
+    )
+    async with await LLMCore.create(config_file_path=str(darwin_without_tools)) as client:
+        session._llmcore = client
+        await session._init_darwin_manager()
+        await session._register_darwin_plugin_tools()
+        result = await session._run_darwin_iteration()
+    assert result["engine"] == "darwin" and result["response"] == "Finished without tools.", result
+    assert result["goal_complete"] is True and result["tools_executed"] == []

@@ -839,6 +839,9 @@ class AutonomousSession:
                 manager = factory(**factory_kwargs)
             if inspect.isawaitable(manager):
                 manager = await manager
+            from wairu.sessions.darwin_stream import keep_wairu_tool_catalog
+
+            keep_wairu_tool_catalog(manager)
             self._darwin_manager = manager
             self._execution_engine = "darwin"
             self._darwin_unavailable_reason = None
@@ -2109,6 +2112,14 @@ class AutonomousSession:
             response_text = self._result_value(result, "final_answer", "")
             error = self._result_value(result, "error", None)
             success = bool(self._result_value(result, "success", False))
+            state_answer = self._result_value(result_agent_state, "final_answer", None)
+            if (
+                success and not error and self._result_value(result_agent_state, "is_finished", False) is True
+                and isinstance(state_answer, str) and state_answer.strip()
+            ):
+                # The bounded cycle can return an iteration-limit notice after
+                # it has already committed the final answer to its state.
+                response_text = state_answer
             tokens = int(self._result_value(result, "total_tokens", 0) or 0)
             darwin_iterations = int(self._result_value(result, "iteration_count", 0) or 0)
             iteration_summaries = self._darwin_iteration_summaries(result)

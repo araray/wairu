@@ -6045,6 +6045,9 @@ Darwin accepts native tool calls and text requests that llmcore translates
 to registered tools. Wairu checks their arguments against the declared
 tool schema before running hooks, moderation, or the approval prompt.
 Tools that require approval need an active host approval policy.
+When Wairu exposes no tools, Darwin runs with an empty tool catalog.
+Bounded fly mode uses the completed Darwin answer when the last permitted
+iteration finished it.
 Wairu's REPL, headless, and fly sessions reject text
 requests that would use llmcore's separate activity executor. That executor
 has its own approval policy.

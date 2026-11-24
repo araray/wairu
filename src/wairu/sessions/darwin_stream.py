@@ -13,8 +13,8 @@ llmcore exposes two streaming entry points:
   it accepts a caller-owned ``agent_state``.
 
 This module drives the cycle directly, replicating the thin setup that
-``EnhancedSingleAgent.run()``/``run_streaming()`` perform (tool preload,
-default persona, goal/session/context stamping) via
+``EnhancedSingleAgent.run()``/``run_streaming()`` perform (default persona
+and goal/session/context stamping) via
 :func:`prepare_streaming_state`, and converts each yielded update object
 (``IterationUpdate`` or ``StreamingIterationResult`` — both attribute
 spellings are handled) into one plain dict via
@@ -83,6 +83,24 @@ def streaming_available(manager: Any) -> bool:
     """Whether ``manager`` exposes the cognitive-cycle streaming surface."""
     cycle = cognitive_cycle_of(manager)
     return cycle is not None and callable(getattr(cycle, "run_streaming", None))
+
+
+def keep_wairu_tool_catalog(manager: Any) -> None:
+    """Keep llmcore's bounded runner from priming its own default tools."""
+    from llmcore.agents.tools import ToolManager
+
+    registry = getattr(manager, "_tool_manager", None)
+    if not isinstance(registry, ToolManager):
+        return
+    if registry.get_tool_definitions() or registry.get_tool_names():
+        raise RuntimeError("Wairu needs a fresh Darwin tool registry before registering its tools")
+
+    def retain_host_tools() -> None:
+        # SingleAgentMode.run() calls this on an empty catalog. Empty is valid
+        # when Wairu has no tools to expose. This override is per manager.
+        return None
+
+    registry.load_default_tools = retain_host_tools
 
 
 # ---------------------------------------------------------------------------
@@ -338,14 +356,6 @@ def prepare_streaming_state(
             agent_state.pending_approval_prompt = None
     except Exception as e:
         logger.debug("Darwin streaming state prepare skipped: %s", e)
-
-    # Parity with run()/run_streaming(): load default tools when none exist.
-    try:
-        tool_manager = getattr(single_agent, "tool_manager", None)
-        if tool_manager is not None and not tool_manager.get_tool_definitions():
-            tool_manager.load_default_tools()
-    except Exception as e:
-        logger.debug("Darwin streaming tool preload skipped: %s", e)
 
     # Parity with run(persona=...): resolve + apply the requested persona
     # (None = default). F7 passes an llmcore builtin id here.

@@ -2300,10 +2300,11 @@ class REPLSession:
             if asyncio.iscoroutine(manager):
                 manager = await manager
 
-            from wairu.sessions.darwin_stream import streaming_available
+            from wairu.sessions.darwin_stream import keep_wairu_tool_catalog, streaming_available
 
             if not streaming_available(manager):
                 raise RuntimeError("llmcore cognitive-cycle streaming surface unavailable")
+            keep_wairu_tool_catalog(manager)
 
             if self._plugin_registry is not None:
                 from wairu.sessions.darwin_stream import register_plugin_tools

@@ -235,14 +235,14 @@ class TestStreamingSurface:
         assert state.awaiting_human_approval is False
         assert state.pending_approval_prompt is None
 
-    def test_prepare_loads_default_tools_when_empty(self):
+    def test_prepare_preserves_an_empty_tool_catalog(self):
         tool_manager = MagicMock()
         tool_manager.get_tool_definitions.return_value = []
         single_agent = SimpleNamespace(tool_manager=tool_manager)
         prepare_streaming_state(
             single_agent, make_agent_state(), goal="g", session_id="s"
         )
-        tool_manager.load_default_tools.assert_called_once()
+        tool_manager.load_default_tools.assert_not_called()
 
     def test_prepare_applies_default_persona(self):
         persona = object()

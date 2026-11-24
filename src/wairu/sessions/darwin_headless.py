@@ -129,6 +129,7 @@ async def run_headless_darwin_turn(
     """
     from wairu.sessions.darwin_stream import (
         build_darwin_tool_handler,
+        keep_wairu_tool_catalog,
         record_darwin_usage,
         register_plugin_tools,
         stream_cognitive_updates,
@@ -143,6 +144,7 @@ async def run_headless_darwin_turn(
         manager = factory()
         if asyncio.iscoroutine(manager):
             manager = await manager
+        keep_wairu_tool_catalog(manager)
     except Exception as e:
         raise DarwinUnavailable("Could not initialize Darwin's agent manager") from e
     if not streaming_available(manager):
