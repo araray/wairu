@@ -88,6 +88,24 @@ an edit in a later assignment, and compare both results even when the service
 reuses a tool-call ID. Recorded coding turns check the feedback protocol on
 recovery. Resume with a build that supports the protocol used to save the turn.
 
+#### Limit the tool schemas sent to the model
+
+Set a schema token budget for models with a smaller context window.
+
+```toml
+[wairu.protocol]
+tool_schema_budget = 2304
+```
+
+A positive budget enables dependent tool rounds. File reads, search, edits and
+shell commands stay available, along with enabled questions and swarm delegation.
+The model discovers other permitted tools with `find_tools`. Its result reports
+which tools fit and will be callable on the next step. A persona that needs this
+discovery tool must allow `find_tools`.
+
+Use `/context PROMPT` to see the opening schema estimate. `wairu turn show TURN_ID`
+reports the recorded budget. Set the budget to zero for the regular catalog.
+
 #### Recover an interactive coding turn
 
 Start the lite client with `--record-turns`. Each prompt gets a durable turn ID

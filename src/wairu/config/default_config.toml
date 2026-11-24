@@ -208,6 +208,10 @@ tool_role = "auto"
 # has no tools. "legacy" preserves the original feedback-only request.
 tool_loop = "legacy"
 
+# A positive schema token budget enables the Lite coding loop and loads
+# additional tools through find_tools.
+# tool_schema_budget = 2304
+
 # Stream recorded interactive coding turns on supported direct native routes.
 # stream_tools = true
 

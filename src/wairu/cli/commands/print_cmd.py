@@ -63,6 +63,7 @@ from wairu.sessions.coding_receipts import (
     ProgramApprovalRequired,
     UnsettledTurn,
 )
+from wairu.sessions.deferred_tools import tool_schema_budget_from_config
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE, ResponseSchema
 from wairu.sessions.spending import BudgetLedger, bind_coding_spend
@@ -213,6 +214,11 @@ def print_command(
         wairu_config.get("protocol", {}) if isinstance(wairu_config, dict) else {}
     )
     tool_role = tool_role_mode_from_config(protocol_section)
+    try:
+        tool_schema_budget = tool_schema_budget_from_config(protocol_section)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_FATAL
 
     # F4 x F11: resolve the execution engine — CLI flag first, then
     # [wairu.darwin] engine, else lite.  The darwin section also carries the
@@ -404,6 +410,7 @@ def print_command(
                             **({"output_reader": OUTPUT_READER_VERSION} if CODING_RECEIPT_VERSION > 1 else {}),
                             **({"headless_mcp": True} if mcp_sources else {}),
                             local_skills=GRIMOIRE_SKILLDOC_PROFILE,
+                            **({"tool_schema_budget": tool_schema_budget} if tool_schema_budget else {}),
                             prompt=resolved_prompt,
                             attachments=attachments,
                             binding=binding,
@@ -422,6 +429,7 @@ def print_command(
                     approval_callback=approval_callback,
                     tool_role=tool_role,
                     coding_loop=journaled or coding_loop_from_config(protocol_section),
+                    **({"tool_schema_budget": tool_schema_budget} if tool_schema_budget else {}),
                     **({"receipts": receipts} if receipts else {}),
                     recorder=recorder,
                     plugin_config=plugin_config,
@@ -496,6 +504,7 @@ async def _run_headless(
     grimoire_config: Optional[dict[str, Any]] = None,
     persona_tool_allow: Optional[list[str]] = None,
     coding_loop: bool = False,
+    tool_schema_budget: int = 0,
     recorder: Optional[TraceRecorder] = None,
     receipts: CodingReceipts | None = None,
     stream: HeadlessJsonl | None = None,
@@ -598,6 +607,7 @@ async def _run_headless(
             # R-2: [wairu.protocol] tool_role guard ("auto" default).
             tool_role=tool_role,
             coding_loop=coding_loop,
+            tool_schema_budget=tool_schema_budget,
             **({"on_stream_preview": stream.token} if stream and receipts and not moderation and not response_schema else {}),
             **({"on_token": stream.token} if stream and not receipts and not moderation and not response_schema else {}),
             **({"on_tool_activity": stream.tool_activity} if stream and not receipts else {}),

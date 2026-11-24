@@ -507,6 +507,11 @@ class CodingReceipts(JournalWriter):
                 or self.stream_category != "coding"
             ):
                 raise ValueError("Invalid recorded local skill profile")
+            if "tool_schema_budget" in body and (
+                self.stream_category != "coding" or version == 1 or "plan_policy" in body
+                or type(body["tool_schema_budget"]) is not int or body["tool_schema_budget"] <= 0
+            ):
+                raise ValueError("Invalid recorded tool schema budget")
             worker_context = self.stream_category == "swarm-turn" and "compaction" in body
             if worker_context:
                 from wairu.sessions.swarm_compaction import validate_worker_compaction_policy
@@ -1934,6 +1939,7 @@ class CodingReceipts(JournalWriter):
             "turn_id": self.id,
             "through_seq": self.tail,
             "closed": self.closed is not None,
+            **({"tool_schema_budget": self.opened["tool_schema_budget"]} if "tool_schema_budget" in self.opened else {}),
             **({"program_capability": {
                 "state": "available" if self.program_profile else "unavailable" if self.program_admission else "pending",
                 "bindings": self.program_profile["bindings"] if self.program_profile else [],

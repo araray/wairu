@@ -85,7 +85,7 @@ from wairu.sessions.context_window import (
     count_text_tokens,
     elision_marker,
 )
-from wairu.sessions.deferred_tools import FIND_TOOLS, DeferredTools
+from wairu.sessions.deferred_tools import EAGER_CODING_TOOLS, FIND_TOOLS, DeferredTools, tool_schema_budget_from_config
 from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR, build_post_tool_summary
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.journal import CoordinatorBusy, JournalConflict, contract_digest
@@ -292,8 +292,8 @@ def _accepts_kwarg(fn: Any, name: str) -> bool:
 
 
 def coding_loop_from_config(section: Any) -> bool:
-    """Enable dependent tool rounds only for the explicitly selected coding profile."""
-    return isinstance(section, dict) and section.get("tool_loop") == "coding"
+    """Enable dependent tool rounds for the coding loop or a configured schema budget."""
+    return isinstance(section, dict) and (section.get("tool_loop") == "coding" or bool(tool_schema_budget_from_config(section)))
 
 
 def tool_role_mode_from_config(section: Any) -> str:
@@ -1349,6 +1349,7 @@ class ToolDispatcher:
         tool_role: str = "auto",
         coding_loop: bool = False,
         stream_tools: bool = False,
+        tool_schema_budget: int = 0,
         recorder: Optional["TraceRecorder"] = None,
         moderation: Optional["ModerationGuard"] = None,
         tool_allow: Optional[Iterable[str]] = None,
@@ -1378,6 +1379,7 @@ class ToolDispatcher:
         if spend_guard is not None:
             require_guarded_chat(llmcore)
         self.coding_loop = coding_loop
+        self.tool_schema_budget = tool_schema_budget
         self._recorder = recorder
         self._llmcore = llmcore
         # W3: optional RuneCatalog — the single tool-registration path.
@@ -1800,16 +1802,40 @@ class ToolDispatcher:
         patch = self._local_patch_binding(self._aggregate_tools(local_only=True), self._undo_manager.workspace)
         return await asyncio.to_thread(self._undo_manager.undo_last, resolve_patch=patch.resolve if patch else None)
 
-    def _deferred_catalog(self, entries, max_tool_rounds):
-        if not self.coding_loop or max_tool_rounds <= 1 or not self._is_tool_allowed(FIND_TOOLS):
-            return None
-        if any(td.name == FIND_TOOLS for td, _ in entries):
-            return None
-        candidates = [
-            td for td, source in entries
-            if isinstance(source, MCPToolSource) and source.deferred and self._is_tool_allowed(td.name)
-        ]
-        return DeferredTools(candidates, self._is_tool_allowed) if candidates else None
+    def _deferred_catalog(self, entries, max_tool_rounds, *, schema_budget=0):
+        candidates = []
+        if (self.coding_loop and max_tool_rounds > 1 and self._is_tool_allowed(FIND_TOOLS)
+                and all(td.name != FIND_TOOLS for td, _ in entries)):
+            candidates = [
+                td for td, source in entries if self._is_tool_allowed(td.name) and (
+                    (isinstance(source, MCPToolSource) and source.deferred)
+                    or (schema_budget and td.name not in EAGER_CODING_TOOLS)
+                )
+            ]
+        if not schema_budget:
+            return DeferredTools(candidates, self._is_tool_allowed) if candidates else None
+
+        from llmcore.context.budgeting import estimate_tool_schema_tokens
+        from llmcore.tokens import EstimateCounter
+
+        hidden = {td.name for td in candidates}
+        eager = convert_tools_to_llmcore([
+            td for td, _ in entries if td.name not in hidden and self._is_tool_allowed(td.name)
+        ])
+        available = {tool.name: tool for tool in convert_tools_to_llmcore(candidates)}
+        counter = EstimateCounter()
+
+        def fits(names):
+            return estimate_tool_schema_tokens([*eager, *(available[name] for name in names)], counter=counter) <= schema_budget
+
+        deferred = DeferredTools(candidates, self._is_tool_allowed, fits=fits) if candidates else None
+        if deferred:
+            eager.extend(convert_tools_to_llmcore([deferred.definition()]))
+        if not fits([]):
+            floor = estimate_tool_schema_tokens(eager, counter=counter)
+            raise UnsettledTurn("tool_schema_budget_exceeded", f"The required tool schemas need {floor} estimated tokens. "
+                               f"The configured tool schema budget is {schema_budget}.")
+        return deferred
 
     async def preview_context(
         self, message, system_prompt, *, workspace, recorded, planning, questions, swarm_scope,
@@ -1851,7 +1877,8 @@ class ToolDispatcher:
                 omissions.append("The program tool requires sandbox admission at send time")
             if (patch := self._patch_tool(entries, workspace, editor_mode=self._editor_patch_mode())) is not None:
                 entries.append((patch, None))
-        deferred = self._deferred_catalog(entries, max_tool_rounds=5)
+        deferred = self._deferred_catalog(entries, max_tool_rounds=5,
+                                          schema_budget=0 if planning else self.tool_schema_budget)
         definitions = [td for td, _ in entries if td is plan_tool or self._is_tool_allowed(td.name)]
         if deferred:
             definitions = [td for td in definitions if td.name not in deferred.definitions]
@@ -2101,7 +2128,10 @@ class ToolDispatcher:
         # real definition and is blocked with a typed error there, not merely
         # reported as "unknown".
         advertised = [td for td, _src in tool_entries if self._is_tool_allowed(td.name) or td is plan_tool]
-        deferred = self._deferred_catalog(tool_entries, max_tool_rounds)
+        schema_budget = 0 if planning else (
+            receipts.opened.get("tool_schema_budget", 0) if receipts else self.tool_schema_budget
+        )
+        deferred = self._deferred_catalog(tool_entries, max_tool_rounds, schema_budget=schema_budget)
         if deferred:
             search = deferred.definition()
             tool_entries.append((search, None))
@@ -2215,7 +2245,9 @@ class ToolDispatcher:
                 "tools": _runtime_tool_contract(advertised),
             }
             if deferred:
-                runtime["deferred_tools"] = {"version": 1, "names": sorted(deferred.definitions)}
+                runtime["deferred_tools"] = {"version": 2 if schema_budget else 1, "names": sorted(deferred.definitions)}
+            if schema_budget:
+                runtime["tool_schema_budget"] = schema_budget
             if skills:
                 runtime["local_skills"] = {
                     "version": GRIMOIRE_SKILLDOC_PROFILE if skilldocs else 1, "entries": skills.contract(),

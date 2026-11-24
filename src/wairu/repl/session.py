@@ -51,6 +51,7 @@ from wairu.sessions.coding_receipts import (
     saved_history,
 )
 from wairu.sessions.correlation import correlation_scope
+from wairu.sessions.deferred_tools import tool_schema_budget_from_config
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.session_plans import format_plan, plan_command, plan_document, plan_pin, planning_instruction, read_plan
 from wairu.sessions.spending import bind_coding_spend
@@ -1040,6 +1041,8 @@ class REPLSession:
                 display_prompt=display_prompt, prompt=prompt, system_prompt=system_prompt,
                 options=options, binding_policy=RECORDED_PROJECT_BINDING,
                 local_skills=GRIMOIRE_SKILLDOC_PROFILE,
+                **({"tool_schema_budget": self._tool_dispatcher.tool_schema_budget}
+                   if not planning and self._tool_dispatcher.tool_schema_budget else {}),
                 binding=self._recorded_binding(RECORDED_PROJECT_BINDING, frozen_swarm_preset=frozen_swarm_preset),
                 archive_history_digest=history.pop("archive_digest"), history=history,
                 **({"attached_steering": True} if self.accepts_attached_prompts
@@ -1575,6 +1578,7 @@ class REPLSession:
                 # R-2: [wairu.protocol] tool_role guard ("auto" default).
                 tool_role=tool_role_mode_from_config(self._wairu_config_section("protocol")),
                 coding_loop=self._record_coding_turns or coding_loop_from_config(self._wairu_config_section("protocol")),
+                tool_schema_budget=tool_schema_budget_from_config(self._wairu_config_section("protocol")),
                 local_skills=True,
                 skilldocs=self._require_grimoire_runtime().skilldocs,
                 stream_tools=self._wairu_config_section("protocol").get("stream_tools") is True,
