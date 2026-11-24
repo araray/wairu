@@ -277,9 +277,8 @@ def llmcore_credential_options(create: Any) -> dict[str, Any]:
     return {"provider_api_key_resolver": resolve}
 
 
-def _provider_settings(session: Any) -> dict[str, dict[str, Any]]:
+def _load_provider_config(session: Any) -> Any:
     from llmcore.api import LLMCore
-    from llmcore.providers.manager import PROVIDER_MAP
 
     from wairu.config import llmcore_config_path
 
@@ -287,23 +286,54 @@ def _provider_settings(session: Any) -> dict[str, dict[str, Any]]:
     loader = getattr(LLMCore, "load_config", None)
     if callable(loader):
         try:
-            config = loader(path)
+            return loader(path)
         except Exception:
             raise CredentialError("Unable to load the effective provider configuration.") from None
-    else:
-        client = getattr(session, "_llmcore", None)
-        config = getattr(client, "config", None) or getattr(session, "_config", None) or {}
+    client = getattr(session, "_llmcore", None)
+    return getattr(client, "config", None) or getattr(session, "_config", None) or {}
+
+
+def provider_instance_name(value: Any) -> str | None:
+    if isinstance(value, str) and value.isascii() and _INSTANCE.fullmatch(name := value.lower()):
+        return name
+    return None
+
+
+def _provider_entries(config: Any) -> dict[str, dict[str, Any]]:
     providers = config.get("providers", {})
     if not isinstance(providers, Mapping):
         return {}
     items = {}
     for name, settings in providers.items():
-        if not isinstance(name, str) or not _INSTANCE.fullmatch(name.lower()) or not isinstance(settings, Mapping):
-            continue
-        provider_type = str(settings.get("type", name)).lower()
-        if provider_type in PROVIDER_MAP:
-            items[name.lower()] = {**settings, "type": provider_type}
+        if instance := provider_instance_name(name):
+            items[instance] = ({**settings, "type": provider_instance_name(settings.get("type", instance))}
+                               if isinstance(settings, Mapping) else {"type": None})
     return items
+
+
+def _provider_settings(session: Any) -> dict[str, dict[str, Any]]:
+    from llmcore.providers.manager import PROVIDER_MAP
+
+    return {name: settings for name, settings in _provider_entries(_load_provider_config(session)).items()
+            if settings["type"] in PROVIDER_MAP}
+
+
+def provider_inventory(session: Any, *, instance: str | None = None) -> dict[str, dict[str, Any]]:
+    """Read provider definitions and keyring metadata without returning private configuration."""
+    from llmcore.providers.manager import PROVIDER_MAP
+
+    entries = _provider_entries(_load_provider_config(session))
+    known = {name: settings for name, settings in entries.items()
+             if settings["type"] in PROVIDER_MAP and (instance is None or instance == name)}
+    sources, _ = _credential_rows(known, SecretServiceKeyring())
+    return {
+        name: {
+            "adapter": settings["type"],
+            "default_model": model if isinstance(model := settings.get("default_model"), str) else None,
+            "credential": sources[name][0] if name in sources else None,
+        }
+        for name, settings in entries.items()
+    }
 
 
 def configured_providers(session: Any) -> dict[str, dict[str, str]]:
@@ -334,11 +364,7 @@ async def read_provider_secret(prompt: str) -> str | None:
 
 
 def _credential_rows(providers: dict[str, dict], vault: SecretServiceKeyring):
-    keyring_message = ""
-    try:
-        vault.persistent_collection()
-    except CredentialError as exc:
-        keyring_message = str(exc)
+    keyring_message = None
     states = {}
     for name, settings in sorted(providers.items()):
         try:
@@ -357,6 +383,13 @@ def _credential_rows(providers: dict[str, dict], vault: SecretServiceKeyring):
             continue
         source = _existing_source(binding, settings)
         if not source:
+            if keyring_message is None:
+                try:
+                    vault.persistent_collection()
+                except CredentialError as exc:
+                    keyring_message = str(exc)
+                else:
+                    keyring_message = ""
             try:
                 source = "missing" if keyring_message else vault.status(binding)
             except CredentialError:

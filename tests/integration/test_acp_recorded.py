@@ -206,6 +206,21 @@ async def _wait_for_cut(work, path):
             await asyncio.sleep(0.05)
 
 
+async def test_acp_provider_status_returns_local_metadata_without_starting_a_turn(workspace):
+    client = EditorClient(workspace)
+    async with _connection(workspace, client) as (connection, _):
+        session_id = await _new(connection, workspace)
+        result = await _prompt(connection, session_id, "/status providers openai")
+    assert result.stop_reason == "end_turn"
+    view = result.field_meta["wairu.dev/providers"]
+    [provider] = view["providers"]
+    assert view["backend"] == "untested" and view["selected_route"] is None
+    assert provider["instance"] == "openai" and provider["loaded"] is None
+    assert "reachability untested" in _messages(client, "agent_message_chunk")
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    assert not [row for row in journal.streams(str(workspace), "coding") if row["parent"] == session_id]
+
+
 def _turn(workspace, session_id):
     journal = SessionJournal(workspace / ".local/share/wairu/journal")
     [row] = [item for item in journal.streams(str(workspace), "coding") if item["parent"] == session_id]

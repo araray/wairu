@@ -1,5 +1,6 @@
 """Provider onboarding handles credential values only on the private input and store path."""
 
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -153,3 +154,44 @@ def test_provider_inventory_uses_wairu_user_layer_and_explicit_override(tmp_path
         "type": "openai", "default_model": "user-model",
     }
     assert credentials.configured_providers(SimpleNamespace(config_path=explicit))["work"]["default_model"] == "explicit-model"
+
+
+async def test_status_distinguishes_keys_clients_and_cards_without_fetching_secrets(tmp_path, monkeypatch, vault):
+    from wairu.provider_status import provider_status
+    from wairu.repl.usage_stats import status_rows
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("OPENAI_API_KEY", "environment-secret-fixture")
+    profile = tmp_path / "profile.toml"
+    profile.write_text(
+        '[wairu]\ndefault_provider = "gateway"\n'
+        '[providers.gateway]\ntype = "openrouter"\n'
+        'base_url = "https://gateway.example/private-endpoint/v1"\ndefault_model = "team/team-chat"\n'
+        '[providers.unknown]\ntype = "unknown-adapter"\napi_key = "configured-secret-fixture"\n'
+    )
+    vault.put(credentials._binding("gateway", "openrouter", {
+        "base_url": "https://gateway.example/private-endpoint/v1",
+    }), "keyring-secret-fixture")
+    monkeypatch.delenv("GATEWAY_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    live = SimpleNamespace(
+        config_path=profile,
+        _llmcore=SimpleNamespace(get_available_providers=lambda: ["openai"]),
+        get_session_info=lambda: {"provider": "openai", "model": "gpt-4o"},
+    )
+    view = provider_status(session=live)
+    rows = {row["instance"]: row for row in view["providers"]}
+    assert view["configured_default"] == {"provider": "gateway", "model": "team/team-chat"}
+    assert view["selected_route"] == {"provider": "openai", "model": "gpt-4o"}
+    assert view["backend"] == "untested"
+    assert rows["gateway"]["credential"] == "saved" and rows["gateway"]["loaded"] is False
+    assert rows["gateway"]["model_card"] is None
+    assert rows["openai"]["credential"] == "environment" and rows["openai"]["loaded"] is True
+    assert rows["openai"]["model_card"]["tool_calling"] is True
+    assert rows["unknown"]["configured"] and not rows["unknown"]["adapter_registered"]
+    assert rows["unknown"]["credential"] is None
+    assert "secret-fixture" not in json.dumps(view) and "private-endpoint" not in json.dumps(view)
+    report = dict(await status_rows(live, "providers gateway"))
+    assert report["Configured default"] == "gateway:team/team-chat"
+    assert "credentials: saved" in report["gateway"] and "client not loaded" in report["gateway"]
+    assert "openai" not in report and not vault.reads

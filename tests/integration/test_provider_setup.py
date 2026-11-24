@@ -1,5 +1,7 @@
 """Add and use endpoint profiles through the installed operator commands."""
 
+import json
+import subprocess
 import sys
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
@@ -44,6 +46,26 @@ def test_concurrent_provider_adds_preserve_both_entries(tmp_path):
     assert set(tomllib.loads(profile.read_text())["providers"]) == {"east", "west"}
     assert profile.stat().st_mode & 0o777 == 0o600
     assert list(tmp_path.iterdir()) == [profile]
+
+
+def test_installed_status_reports_one_provider_offline(tmp_path):
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    env, _ = replacement.configure("wairu", tmp_path, "http://127.0.0.1:1")
+    env["OPENAI_API_KEY"] = "status-environment-secret"
+    command = [str(entry), "--config", str(tmp_path / "wairu.toml"), "status"]
+    result = subprocess.run([*command, "--provider", "openai", "--json"], cwd=tmp_path,
+                            env=env, check=True, capture_output=True, text=True, timeout=30)
+    view = json.loads(result.stdout)
+    [openai] = view["providers"]
+    assert openai["configured"] and openai["instance"] == "openai"
+    assert openai["credential"] == "environment" and openai["loaded"] is None
+    assert view["backend"] == "untested"
+    assert env["OPENAI_API_KEY"] not in result.stdout + result.stderr
+    result = subprocess.run(command, cwd=tmp_path, env=env, check=True,
+                            capture_output=True, text=True, timeout=30)
+    assert "deepseek" in result.stdout and "reachability untested" in result.stdout
 
 
 @pytest.mark.parametrize("backend", ["avui", "classic"])
@@ -121,6 +143,13 @@ def test_installed_terminal_adds_an_endpoint_and_switches_without_losing_history
             peer.send(b"/provider lab\r")
             peer.terminal(b"Route selected")
             peer.terminal(b"custom-chat")
+            if backend != "avui":
+                peer.terminal(ready)
+            request_count = len(authorization)
+            peer.send(b"/status providers lab\r")
+            peer.terminal(b"Provider Status")
+            peer.terminal(b"client loaded")
+            assert len(authorization) == request_count
             if backend != "avui":
                 peer.terminal(ready)
             peer.send(b"Use the earlier fixture context.\r")

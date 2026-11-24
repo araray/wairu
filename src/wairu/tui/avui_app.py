@@ -1286,6 +1286,8 @@ class WairuAvui:
         # The foreground handler may be streaming, using the shared console
         # capture, or awaiting an approval. Only append the independent read.
         title, reader = ("Usage", usage_rows) if token == "usage" else ("Session Status", status_rows)
+        if token == "status" and args.strip():
+            title = "Provider Status"
         try:
             rows = await reader(self.session, args, activity=self._terminal_activity())
         except ValueError as exc:
@@ -1294,9 +1296,10 @@ class WairuAvui:
             report, report_status = "Could not read local statistics.", TranscriptStatus.FAILED
         else:
             prediction = self.prediction
-            if prediction.enabled and token != "usage":
+            if prediction.enabled and token == "status" and not args.strip():
                 rows.append(("Prompt suggestions", prediction.unavailable or f"On · {prediction.route}"))
-            elif prediction.enabled and not prediction.unavailable and args.strip().lower() in ("", "run"):
+            elif (token == "usage" and prediction.enabled and not prediction.unavailable
+                  and args.strip().lower() in ("", "run")):
                 tally = prediction.tally
                 observed = f"{tally.input_tokens:,} in / {tally.output_tokens:,} out · {tally.calls} metered"
                 if tally.unmetered_calls:

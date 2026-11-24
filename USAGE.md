@@ -3484,10 +3484,22 @@ wairu goal clear
 
 ```bash
 wairu status [--verbose/-V]
+wairu status --providers
+wairu status --provider openai --json
 ```
 
-Shows configuration status, provider availability, storage backends, and
-sessions. `--verbose` adds detail.
+The full report includes configuration, providers, storage and sessions.
+`--providers` shows just the provider inventory, `--provider INSTANCE` filters
+it, and `--json` emits that inventory as JSON. Use
+`/status providers [INSTANCE]` in the terminal to include the selected session
+route and see which clients are loaded. In ACP, the same command reports the
+launch configuration and returns structured metadata under `wairu.dev/providers`.
+
+The inventory separates configured instances, registered llmcore adapters,
+credential sources and locally known model cards. A key from the environment
+or the system keyring reports its source. Wairu reads keyring metadata for this
+report. Backend reachability and authentication remain untested. Use
+`/provider refresh INSTANCE` to ask a supported provider for its model list.
 
 ### config
 
@@ -5177,7 +5189,7 @@ message to the agent.
 | `/help` | `/h`, `/?` | List available commands |
 | `/quit` | `/exit`, `/q` | Exit wairu |
 | `/goal [set <text>]` | `/g` | Show or set the current goal |
-| `/status` | `/s` | Session status (turns, tokens, provider/model) |
+| `/status [providers [INSTANCE]]` | `/s` | Session status and offline provider diagnostics |
 | `/clear` | `/cls` | Clear the screen |
 | `/history` | | Show conversation history |
 | `/notices` | | Open recent activity notifications in the AVUI terminal |

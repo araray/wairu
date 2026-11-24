@@ -600,6 +600,7 @@ class WairuAcp:
     async def _command_palette(self, session_id):
         await self.connection.session_update(session_id, AvailableCommandsUpdate(available_commands=[
             AvailableCommand(name="resume", description="Resume a pending turn or run a queued answer or prompt"),
+            AvailableCommand(name="status", description="Show offline provider diagnostics (/status providers [INSTANCE])"),
             AvailableCommand(name="recovery", description="Inspect an unsettled model request"),
             AvailableCommand(name="retry-provider", description="Authorize a resend at the reviewed turn and cursor"),
             AvailableCommand(name="archive-review", description="Inspect the verified-prefix archive and uncertain effects"),
@@ -1058,6 +1059,20 @@ class WairuAcp:
             parts = text.split(maxsplit=2)
             command = parts[0]
             name = command.removeprefix("/")
+            if command == "/status":
+                from wairu.provider_status import (
+                    provider_status,
+                    provider_status_args,
+                    provider_status_rows,
+                )
+
+                try:
+                    instance = provider_status_args(" ".join(parts[1:]) or "providers")
+                    view = await asyncio.to_thread(provider_status, self.config, instance=instance)
+                except ValueError as exc:
+                    raise _invalid(str(exc)) from exc
+                await bridge.send_text("\n".join(f"{label} · {value}" for label, value in provider_status_rows(view)))
+                return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/providers": view})
             if command == "/todos":
                 from wairu.sessions.session_tasks import format_tasks, read_tasks
 

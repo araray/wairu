@@ -967,13 +967,16 @@ def status(
         "-V",
         help="Show detailed status",
     ),
+    providers: bool = typer.Option(False, "--providers", help="Show only offline provider diagnostics"),
+    provider: Optional[str] = typer.Option(None, "--provider", metavar="INSTANCE", help="Inspect one provider"),
+    as_json: bool = typer.Option(False, "--json", help="Print offline provider diagnostics as JSON"),
 ) -> None:
     """
     Show system status.
 
     Displays information about:
     - Configuration status
-    - Provider availability
+    - Offline provider diagnostics
     - Storage backends
     - Active sessions
     - Resource usage
@@ -981,11 +984,15 @@ def status(
     [bold]Examples:[/bold]
         wairu status
         wairu status --verbose
+        wairu status --provider openai --json
     """
     from wairu.cli.commands.status import status_command
 
     config_path = ctx.obj.get("config_path") if ctx.obj else None
-    status_command(config=config_path, verbose=verbose)
+    try:
+        status_command(config=config_path, verbose=verbose, providers_only=providers, provider=provider, as_json=as_json)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--provider") from exc
 
 
 @app.command(name="goal")

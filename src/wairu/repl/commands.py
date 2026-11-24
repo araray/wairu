@@ -543,11 +543,11 @@ class REPLCommandHandler:
         else:
             console.print("[yellow]Goal manager not available[/yellow]")
 
-    @command("status", aliases=("s",), help="Show route, runtime, context and usage coverage")
+    @command("status", aliases=("s",), help="Show session status or use /status providers [INSTANCE]")
     async def _cmd_status(self, args: str) -> bool:
         from wairu.repl.usage_stats import status_rows
 
-        await self._show_statistics("Session Status", status_rows, args)
+        await self._show_statistics("Provider Status" if args.strip() else "Session Status", status_rows, args)
         return True
 
     @command(

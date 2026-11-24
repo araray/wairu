@@ -67,7 +67,15 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
 async def status_rows(session, args: str = "", *, activity: TerminalActivity | None = None) -> Rows:
     """Show effective runtime state without preparing context or sending a request."""
     if args.strip():
-        raise ValueError("Usage: /status")
+        from wairu.provider_status import (
+            provider_status,
+            provider_status_args,
+            provider_status_rows,
+        )
+
+        instance = provider_status_args(args)
+        view = await asyncio.to_thread(provider_status, session=session, instance=instance)
+        return provider_status_rows(view)
     info = session.get_session_info()
     saved_id = _saved_session_id(session)
     client = getattr(session, "_llmcore", None)
@@ -137,6 +145,7 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     rows.append(("Last context", await _last_context(client, saved_id)))
     if run_usage:
         rows.append(("This run · Lite", run_usage))
+    rows.append(("Provider details", "/status providers"))
     rows.append(("Usage details", "/usage"))
     return rows
 

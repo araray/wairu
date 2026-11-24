@@ -1,0 +1,171 @@
+"""Offline route and provider diagnostics shared by Wairu clients."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from types import SimpleNamespace
+
+from wairu.credentials import CredentialError, provider_instance_name, provider_inventory
+from wairu.repl.model_catalog import MODEL_ID
+
+
+def _model_id(value):
+    if (isinstance(value, str) and len(value) <= 256 and value != "default"
+            and value.isprintable() and MODEL_ID.fullmatch(value) and "://" not in value):
+        return value
+    return None
+
+
+def _route(provider, model):
+    provider = provider_instance_name(provider)
+    return {"provider": provider, "model": _model_id(model)} if provider else None
+
+
+def _loaded_providers(session):
+    if session is None:
+        return None
+    client = getattr(session, "_llmcore", None)
+    if client is None:
+        return set()
+    try:
+        return {name for value in client.get_available_providers() if (name := provider_instance_name(value))}
+    except (AttributeError, TypeError, RuntimeError):
+        return None
+
+
+def _default_route(config):
+    values = {}
+    for section in ("llmcore", "wairu"):
+        settings = config.get(section)
+        if isinstance(settings, Mapping):
+            values.update({key: settings[key] for key in ("default_provider", "default_model") if settings.get(key)})
+    return _route(values.get("default_provider"), values.get("default_model"))
+
+
+def _model_card(name, adapter, model, adapter_class):
+    if not model or adapter_class is None:
+        return None
+    from llmcore.model_cards import get_model_card_registry
+
+    registry = get_model_card_registry()
+    namespace = getattr(adapter_class, "model_card_provider", None) or adapter
+    for candidate in dict.fromkeys((name, namespace)):
+        card = registry.get(candidate, model)
+        if card is not None:
+            return {
+                "namespace": candidate,
+                "tool_calling": card.capabilities.function_calling,
+                "reasoning": card.capabilities.reasoning,
+                "max_input_tokens": card.context.max_input_tokens if card.context else None,
+            }
+    return None
+
+
+def provider_status(config_path=None, *, session=None, instance: str | None = None) -> dict:
+    """Read configured settings, keyring metadata and any existing client inventory."""
+    from llmcore.providers.manager import PROVIDER_MAP
+
+    from wairu.config.resolver import resolve_config
+
+    if instance is not None:
+        name = provider_instance_name(instance)
+        if name is None:
+            raise ValueError("Use a provider instance name with letters, digits, hyphens or underscores.")
+        instance = name
+    context = session if session is not None else SimpleNamespace(config_path=config_path)
+    configured_default = _default_route(resolve_config(context.config_path).values)
+    selected = None
+    if session is not None:
+        info = session.get_session_info()
+        selected = _route(info.get("provider"), info.get("model"))
+    loaded = _loaded_providers(session)
+    config_error = None
+    try:
+        configured = provider_inventory(context, instance=instance)
+    except CredentialError as exc:
+        configured = {}
+        config_error = str(exc)
+
+    for route in (configured_default, selected):
+        if route and route["model"] is None:
+            route["model"] = _model_id(configured.get(route["provider"], {}).get("default_model"))
+
+    names = set(configured) | (loaded or set())
+    if configured_default:
+        names.add(configured_default["provider"])
+    if selected and selected["provider"] != "pool":
+        names.add(selected["provider"])
+    if instance is not None:
+        if instance not in names and instance not in PROVIDER_MAP and config_error is None:
+            raise ValueError("Provider instance is unavailable in the local inventory.")
+        names = {instance}
+
+    rows = []
+    for name in sorted(names):
+        settings = configured.get(name, {})
+        adapter = settings.get("adapter", name if name in PROVIDER_MAP else None)
+        adapter_class = PROVIDER_MAP.get(adapter)
+        default_model = _model_id(settings.get("default_model"))
+        model = default_model
+        for route in (configured_default, selected):
+            if route and route["provider"] == name:
+                model = route["model"]
+        rows.append({
+            "instance": name,
+            "configured": None if config_error else name in configured,
+            "adapter": adapter,
+            "adapter_registered": adapter_class is not None,
+            "credential": settings.get("credential"),
+            "loaded": None if loaded is None else name in loaded,
+            "default_model": default_model,
+            "model": model,
+            "model_card": _model_card(name, adapter, model, adapter_class),
+        })
+    return {
+        "configured_default": configured_default,
+        "selected_route": selected,
+        "configuration_error": config_error,
+        "backend": "untested",
+        "providers": rows,
+    }
+
+
+def provider_status_args(args: str) -> str | None:
+    parts = args.split()
+    if len(parts) not in (1, 2) or parts[0].lower() != "providers":
+        raise ValueError("Usage: /status providers [INSTANCE]")
+    return parts[1] if len(parts) == 2 else None
+
+
+def provider_status_rows(view: dict) -> list[tuple[str, str]]:
+    rows = []
+    for key, label in (("configured_default", "Configured default"), ("selected_route", "Session route")):
+        if route := view[key]:
+            rows.append((label, f"{route['provider']}:{route['model'] or 'default'}"))
+    if view["configuration_error"]:
+        rows.append(("Configuration", view["configuration_error"]))
+    for row in view["providers"]:
+        configured = {True: "configured", False: "not configured", None: "configuration unknown"}[row["configured"]]
+        loaded = {True: "client loaded", False: "client not loaded", None: "client state unobserved"}[row["loaded"]]
+        adapter = row["adapter"]
+        if row["adapter_registered"]:
+            adapter_label = f"{adapter} adapter"
+        elif adapter:
+            adapter_label = f"unsupported adapter {adapter}"
+        else:
+            adapter_label = "adapter unknown"
+        credential = row["credential"] or "unknown"
+        details = [adapter_label, configured, f"credentials: {credential}", loaded]
+        if row["model"]:
+            details.append(row["model"])
+            if card := row["model_card"]:
+                tools = "yes" if card["tool_calling"] else "no"
+                reasoning = "yes" if card["reasoning"] else "no"
+                details.append(f"model card tools: {tools}, reasoning: {reasoning}")
+                if card["max_input_tokens"]:
+                    details.append(f"{card['max_input_tokens']:,} input tokens")
+            else:
+                details.append("model card unavailable")
+        rows.append((row["instance"], " · ".join(details)))
+    rows.append(("Backend", "Authentication and reachability untested"))
+    return rows
