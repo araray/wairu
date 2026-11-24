@@ -97,6 +97,11 @@ class FreshConversation:
     previous_session: str
     pending_turn: str | None
 
+
+class _UnavailableReply(str):
+    """Displayable failure text for a turn that produced no model reply."""
+
+
 # Display cleanup for model output shown in the REPL.  Reasoning models
 # (e.g. qwen3) emit <think>…</think> blocks, and the tool-results feedback
 # turn instructs the agent to emit control tokens (GOAL_COMPLETE /
@@ -618,7 +623,7 @@ class REPLSession:
                 display_error(f"Command error: {e}")
                 logger.exception("Error handling slash command")
 
-    async def _chat(self, message: str, *, submission=None, selected_skill=None, swarm_task=False) -> None:
+    async def _chat(self, message: str, *, submission=None, selected_skill=None, swarm_task=False) -> bool:
         """
         Send a message through the cognitive cycle.
 
@@ -629,24 +634,25 @@ class REPLSession:
         print one-line activity entries as they execute.  The final message
         is always printed permanently after the live region clears, so
         transcript output is identical whether or not streaming happened.
+        Returns whether the turn completed with a model reply.
         """
         if swarm_task and (self.active_engine != "lite" or self._tool_dispatcher is None or self._swarm is None):
             self._recorded_notice("Local review workers require /engine lite.")
-            return
+            return False
         if pending := await self._pending_recorded_turn():
             self._recorded_notice(f"Resume the pending turn with wairu run --resume-turn {pending}")
-            return
+            return False
         try:
             await self._follow_archive_binding()
         except ValueError as exc:
             self._recorded_notice(str(exc))
-            return
+            return False
         if self._record_coding_turns and (self.active_engine != "lite" or self._tool_dispatcher is None):
             self._recorded_notice("Recorded interactive turns require the lite dispatcher")
-            return
+            return False
         if not self._record_coding_turns and plan_pin(await self._session_plan()):
             self._recorded_notice("Reopen this planning session with --engine lite --record-turns")
-            return
+            return False
         self._turn_count += 1
         if submission is None:
             self._record_turn("user", message)
@@ -701,11 +707,13 @@ class REPLSession:
 
             # Render the completed turn footer once asynchronous work has settled.
             self._show_usage_footer()
+            return not isinstance(response, _UnavailableReply)
 
         except UnsettledTurn as e:
             if renderer is not None:
                 renderer.stop()
             self._recorded_error(e)
+            return False
         except Exception as e:
             if renderer is not None:
                 renderer.stop()
@@ -714,6 +722,7 @@ class REPLSession:
             else:
                 display_error(f"Agent error: {e}")
             logger.exception("Error in cognitive cycle")
+            return False
         finally:
             self._stream_renderer = None
 
@@ -755,7 +764,18 @@ class REPLSession:
             self._llmcore, default_journal(), str(Path.cwd().resolve()), self.session_id, self.llmcore_session_id,
         )
 
-    async def compact_history(self, keep_recent, *, preview=False, commit=None, summarize=False, offload_images=False):
+    async def compaction_anchor(self):
+        from wairu.sessions.coding_handoff import capture_compaction_anchor
+
+        if self.active_engine != "lite" or self._llmcore is None:
+            return None
+        return await asyncio.to_thread(
+            capture_compaction_anchor, default_journal(), str(Path.cwd().resolve()),
+            self.session_id, self.llmcore_session_id,
+        )
+
+    async def compact_history(self, keep_recent, *, preview=False, commit=None, summarize=False,
+                              offload_images=False, anchor=None):
         from wairu.sessions.coding_handoff import review_live_handoff
 
         if self.active_engine != "lite" or self._llmcore is None:
@@ -776,13 +796,13 @@ class REPLSession:
         )
         reviewed = await review_live_handoff(
             *scope, keep_recent, commit, recorded=self._record_coding_turns, summary_route=route,
-            budget=budget, offload_images=offload_images,
+            budget=budget, offload_images=offload_images, anchor=anchor,
         )
         if preview or summarize or commit:
             return reviewed
         return await review_live_handoff(
             *scope, keep_recent, reviewed["proposal"], recorded=self._record_coding_turns,
-            offload_images=offload_images,
+            offload_images=offload_images, anchor=anchor,
         )
 
     async def review_session_plan(self, arguments):
@@ -857,12 +877,13 @@ class REPLSession:
                 return request
         return await self.next_background_reply() if self.accepts_background_replies else None
 
-    async def accept_attached_prompt(self, submission):
+    async def accept_attached_prompt(self, submission) -> bool:
         from wairu.sessions.background_questions import BackgroundFollowup
 
         enabled = self.accepts_background_replies if isinstance(submission, BackgroundFollowup) else self.accepts_attached_prompts
         if enabled:
-            await self._chat(submission.text, submission=submission)
+            return await self._chat(submission.text, submission=submission)
+        return False
 
     async def _find_archive_binding(self, *, fallback=False):
         return await asyncio.to_thread(
@@ -1317,10 +1338,11 @@ class REPLSession:
     def has_turn_to_resume(self) -> bool:
         return self._resume_coding_turn is not None
 
-    async def resume_recorded_turn(self) -> None:
+    async def resume_recorded_turn(self) -> bool:
         receipts, self._resume_coding_turn = self._resume_coding_turn, None
         if receipts is not None:
-            await self._resume_recorded_turn(receipts)
+            return await self._resume_recorded_turn(receipts)
+        return False
 
     async def accept_swarm_retry(self, request_id: str) -> dict:
         from wairu.sessions.swarm_retry import read_retry
@@ -1349,7 +1371,7 @@ class REPLSession:
         receipts = CodingReceipts(default_journal(), str(Path.cwd().resolve()), turn, parent=self.session_id)
         await self._resume_recorded_turn(receipts, swarm_retry=(batch, options))
 
-    async def _resume_recorded_turn(self, receipts: CodingReceipts, *, swarm_retry=None) -> None:
+    async def _resume_recorded_turn(self, receipts: CodingReceipts, *, swarm_retry=None) -> bool:
         try:
             self._recorded_notice(f"Reopening recorded turn {receipts.id}")
             async with AsyncExitStack() as capture, receipts.coordinate_interactive():
@@ -1363,14 +1385,14 @@ class REPLSession:
                         f"Turn {receipts.id} was archived with {count} unconfirmed operations. "
                         f"Inspect its effects with wairu turn show {receipts.id}."
                     )
-                    return
+                    return False
                 if receipts.archive_request and not receipts.cancelled:
                     self._recorded_notice(
                         f"Archive pending. Retry wairu turn archive {receipts.id} "
                         f"--session {shlex.quote(receipts.parent)} "
                         f"--at {receipts.archive_request['reviewed_at']}."
                     )
-                    return
+                    return False
                 if swarm_retry:
                     batch, options = swarm_retry
                     matches = [
@@ -1404,10 +1426,12 @@ class REPLSession:
                 else:
                     self._ui.assistant_message(response)
             self._show_usage_footer()
+            return True
         except UnsettledTurn as exc:
             self._recorded_error(exc)
         except ValueError as exc:
             self._recorded_notice(str(exc))
+        return False
 
     async def _run_cognitive_cycle(
         self, user_message: str, route: Optional[Any] = None, *, submission=None, selected_skill=None, swarm_task=False,
@@ -1520,7 +1544,8 @@ class REPLSession:
                     self._last_memory_recall = bind_recall(*recall, prompt=message, system_prompt=system_prompt)
                 with self._one_turn_swarm() if swarm_task else nullcontext():
                     turn = await self._tool_dispatcher.run_turn(message, system_prompt, **run_kwargs, **handoff_options)
-                return clean_assistant_text(turn.response_text)
+                reply = clean_assistant_text(turn.response_text)
+                return _UnavailableReply(reply) if turn.moderation is not None else reply
             except Exception as e:
                 if self._record_coding_turns or swarm_task or handoff_options:
                     raise
@@ -1563,11 +1588,11 @@ class REPLSession:
         # cause instead of masking it behind a canned reply (the historical
         # bug where a 401 / unknown model looked like a normal answer).
         if self._tool_dispatcher is not None or self._llmcore is not None:
-            return self._format_llm_error(last_error)
+            return _UnavailableReply(self._format_llm_error(last_error))
 
         # No LLM configured at all (llmcore missing or failed to build): the
         # dev/test stub, clearly labelled as such.
-        return await self._simple_response(user_message)
+        return _UnavailableReply(await self._simple_response(user_message))
 
     async def _init_plugins_and_dispatcher(self) -> None:
         """Load plugins and build the ToolDispatcher for interactive tool use.

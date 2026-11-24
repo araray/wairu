@@ -43,6 +43,45 @@ def _escape_terminal_controls(text: str) -> str:
     return _CONTROL.sub(lambda match: repr(match[0])[1:-1], text)
 
 
+def parse_compaction(args: str) -> argparse.Namespace:
+    from wairu.sessions.coding_handoff import DEFAULT_KEEP_RECENT
+
+    parser = argparse.ArgumentParser(prog="/compact", add_help=False, allow_abbrev=False, exit_on_error=False)
+    parser.add_argument("--keep-recent", type=int, default=DEFAULT_KEEP_RECENT)
+    parser.add_argument("--preview", action="store_true")
+    parser.add_argument("--commit")
+    parser.add_argument("--summarize", action="store_true")
+    parser.add_argument("--offload-images", action="store_true")
+    try:
+        flags, unknown = parser.parse_known_args(shlex.split(args))
+    except argparse.ArgumentError as exc:
+        raise ValueError(str(exc)) from exc
+    if unknown or flags.keep_recent < 1:
+        raise ValueError("Use /help compact for options. --keep-recent needs a positive message count.")
+    if flags.commit is not None and (
+        flags.preview or flags.summarize or not re.fullmatch("[0-9a-f]{64}", flags.commit)
+    ):
+        raise ValueError("Use /compact --commit PROPOSAL and the same --keep-recent and media options.")
+    return flags
+
+
+def format_compaction(review, flags) -> str:
+    amount = review["estimate"]
+    applied = "sequence" in review
+    action = "Compacted" if applied else "Proposed handoff for"
+    text = (
+        f"{action} {len(review['source_ids'])} older messages. "
+        f"{review['retained_messages']} recent messages kept. "
+        f"Local estimate for covered context {amount['source_tokens']:,} → {amount['handoff_tokens']:,} tokens."
+    )
+    if not applied:
+        command = f"/compact --commit {review['proposal']} --keep-recent {flags.keep_recent}"
+        if flags.offload_images:
+            command += " --offload-images"
+        text += f"\n{_escape_terminal_controls(review['text'])}\n{command}"
+    return text
+
+
 # ---------------------------------------------------------------------------
 # Command registry (F2)
 # ---------------------------------------------------------------------------
@@ -520,50 +559,28 @@ class REPLCommandHandler:
         return False
 
     @command(
-        "compact", options=("--preview", "--keep-recent", "--summarize", "--offload-images", "--commit"),
+        "compact", options=("cancel", "--preview", "--keep-recent", "--summarize", "--offload-images", "--commit"),
         help=(
             "Compact older Lite context and keep the full transcript\n"
             "/compact [--keep-recent N]\n"
             "/compact --preview [--keep-recent N]\n"
             "/compact --commit PROPOSAL [--keep-recent N]\n"
+            "AVUI can queue it behind a running turn. /compact cancel clears the queue.\n"
             "Add --summarize to request a reviewed model draft for a recorded session.\n"
             "Use --offload-images to include saved image references in a recorded session."
         ),
     )
     async def _cmd_compact(self, args: str) -> bool:
-        from wairu.sessions.coding_handoff import DEFAULT_KEEP_RECENT
-
-        parser = argparse.ArgumentParser(prog="/compact", add_help=False, allow_abbrev=False, exit_on_error=False)
-        parser.add_argument("--keep-recent", type=int, default=DEFAULT_KEEP_RECENT)
-        parser.add_argument("--preview", action="store_true")
-        parser.add_argument("--commit")
-        parser.add_argument("--summarize", action="store_true")
-        parser.add_argument("--offload-images", action="store_true")
+        if args.casefold() == "cancel":
+            console.print("No compaction is queued.")
+            return True
         try:
-            flags, unknown = parser.parse_known_args(shlex.split(args))
-            if unknown or flags.keep_recent < 1:
-                raise ValueError("Use /help compact for options. --keep-recent needs a positive message count.")
-            if flags.commit is not None and (
-                flags.preview or flags.summarize or not re.fullmatch("[0-9a-f]{64}", flags.commit)
-            ):
-                raise ValueError("Use /compact --commit PROPOSAL and the same --keep-recent and media options.")
+            flags = parse_compaction(args)
             review = await self.session.compact_history(**vars(flags))
-        except (argparse.ArgumentError, OSError, ValueError, sqlite3.Error) as exc:
+        except (OSError, ValueError, sqlite3.Error) as exc:
             console.print(Text(str(exc), style="yellow"))
             return True
-        amount = review["estimate"]
-        action = "Compacted" if "sequence" in review else "Proposed handoff for"
-        console.print(Text(
-            f"{action} {len(review['source_ids'])} older messages. "
-            f"{review['retained_messages']} recent messages kept. "
-            f"Local estimate for covered context {amount['source_tokens']:,} → {amount['handoff_tokens']:,} tokens."
-        ))
-        if "sequence" not in review:
-            console.print(Text(_escape_terminal_controls(review["text"])))
-            commit_line = f"/compact --commit {review['proposal']} --keep-recent {flags.keep_recent}"
-            if flags.offload_images:
-                commit_line += " --offload-images"
-            console.print(Text(commit_line))
+        console.print(Text(format_compaction(review, flags)))
         return True
 
     @command("title", aliases=("rename",), help="Show or change the conversation title. /title [TEXT]")

@@ -70,6 +70,65 @@ async def test_composer_can_submit_review_and_decide_exact_pending_request():
     assert list(b.content for b in host.model.blocks).count("Checking.") == 2
 
 
+@pytest.mark.parametrize("ending", ["cancel-queue", "cancel-turn", "cancel-before-start", "failed"])
+async def test_avui_discards_queued_compaction_when_cancelled_or_turn_fails(ending):
+    from unittest.mock import AsyncMock
+
+    from wairu.sessions.coding_handoff import CompactionAnchor
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    session = ReviewSession()
+    session.active_engine = "lite"
+    session.compaction_anchor = AsyncMock(return_value=CompactionAnchor("workspace", "owner", "owner", 0))
+    session.compact_history = AsyncMock()
+
+    async def chat(prompt):
+        entered.set()
+        await release.wait()
+        return ending != "failed"
+
+    session._chat = chat
+    host = WairuAvui(session, HeadlessBackend(HeadlessConfig(Size(95, 24))))
+    run = asyncio.create_task(host.run())
+
+    def submit(command):
+        result = []
+        host.submit(command, lambda accepted, message: result.append((accepted, message)))
+        [answer] = result
+        return answer
+
+    try:
+        await wait_for(lambda: getattr(session, "ui", None) is host)
+        assert submit("Check the evidence.") == (True, "")
+        if ending != "cancel-before-start":
+            await asyncio.wait_for(entered.wait(), 4)
+        accepted, message = submit(f"/compact --commit {'1' * 64}")
+        assert not accepted and "active turn settles" in message
+        assert submit("/compact --preview") == (True, "")
+        accepted, message = submit("/compact")
+        assert not accepted and "already queued" in message
+        if ending == "cancel-queue":
+            assert submit("/compact cancel") == (True, "")
+            assert not host.turn.done()
+        elif ending.startswith("cancel-"):
+            assert submit("/cancel") == (True, "")
+        release.set()
+        await wait_for(lambda: host.turn.done())
+        assert host._foreground_chat is None
+        assert entered.is_set() is (ending != "cancel-before-start")
+        session.compact_history.assert_not_awaited()
+        expected = {
+            "cancel-queue": "Queued compaction cancelled.",
+            "cancel-turn": "Queued compaction cancelled with the turn.",
+            "cancel-before-start": "Queued compaction cancelled with the turn.",
+            "failed": "Skipped queued compaction. No settled Lite conversation was available.",
+        }
+        assert expected[ending] in [b.content for b in host.model.blocks]
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_avui_composer_lists_and_reads_scoped_background_jobs(tmp_path, monkeypatch):
     import os
     import sys

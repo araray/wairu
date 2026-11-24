@@ -8,8 +8,9 @@ import os
 import shlex
 import sqlite3
 import time
+from argparse import Namespace
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -32,7 +33,11 @@ from avui.widgets import (
 from rich.text import Text
 
 from wairu.host.job_access import JobNotices, LocalJobAccess, job_notice, run_job_command
-from wairu.repl.command_input import credential_command_has_extra_input, is_credential_command
+from wairu.repl.command_input import (
+    command_token,
+    credential_command_has_extra_input,
+    is_credential_command,
+)
 from wairu.sessions.journal import default_journal
 from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.swarm_broadcast import format_broadcast
@@ -60,6 +65,12 @@ class _WorkspaceSurface(Stack):
             self.tree.router.remove_handler(self._key_handler)
             self._key_handler = None
         super().on_unmount()
+
+
+@dataclass
+class _ForegroundChat:
+    queued_compaction: Namespace | None = None
+    finished: bool = False
 
 
 class WairuAvui:
@@ -104,6 +115,7 @@ class WairuAvui:
         self.session_selection = None
         self.foreground_job_id = None
         self.turn: asyncio.Task | None = None
+        self._foreground_chat: _ForegroundChat | None = None
         self.inspection: asyncio.Task | None = None
         self.member_actions: set[asyncio.Task] = set()
         self.pending: asyncio.Future[bool] | None = None
@@ -271,6 +283,7 @@ class WairuAvui:
 
     def submit(self, draft: str, done: Callable[[bool, str], None]) -> None:
         command = draft.strip()
+        token = command_token(command)
         self._clear_slash_notice()
         if credential_command_has_extra_input(command):
             self.composer.set_text("")
@@ -285,7 +298,17 @@ class WairuAvui:
             elif self.route_picker is not None:
                 self._close_route_picker(None)
             elif self.turn is not None:
+                if (chat := self._foreground_chat) is not None:
+                    self._foreground_chat = None
+                    if chat.queued_compaction is not None:
+                        chat.queued_compaction = None
+                        self._append(TranscriptRole.SYSTEM, "Queued compaction cancelled with the turn.")
                 self.turn.cancel()
+        elif token == "compact" and (chat := self._foreground_chat) is not None:
+            parts = command.split(maxsplit=1)
+            if problem := self._queue_compaction(chat, parts[1] if len(parts) == 2 else ""):
+                done(False, problem)
+                return
         elif self.picker is not None:
             done(False, "Finish or close the council picker")
             return
@@ -447,8 +470,69 @@ class WairuAvui:
         elif command:
             if not is_credential_command(draft):
                 self._append(TranscriptRole.USER, draft)
-            self.turn = asyncio.create_task(self._process(draft))
+            if command.startswith("/"):
+                self.turn = asyncio.create_task(self._process(draft))
+            else:
+                self._start_foreground_chat(self._process, draft)
         done(True, "")
+
+    def _queue_compaction(self, chat: _ForegroundChat, args: str) -> str | None:
+        from wairu.repl.commands import parse_compaction
+
+        if args.casefold() == "cancel":
+            queued = chat.queued_compaction is not None
+            chat.queued_compaction = None
+            self._append(TranscriptRole.SYSTEM, "Queued compaction cancelled." if queued else "No compaction is queued.")
+            return None
+        if chat.finished:
+            return "Compaction is already running"
+        if chat.queued_compaction is not None:
+            return "Compaction is already queued. Use /compact cancel to remove it."
+        if getattr(self.session, "active_engine", None) != "lite":
+            return "Compaction requires a Lite conversation"
+        try:
+            flags = parse_compaction(args)
+            if flags.commit is not None:
+                raise ValueError("Commit a reviewed extract after the active turn settles.")
+        except ValueError as exc:
+            return str(exc)
+        chat.queued_compaction = flags
+        self._append(TranscriptRole.SYSTEM, "Compaction queued for the end of this turn.")
+        return None
+
+    def _start_foreground_chat(self, operation, *args):
+        chat = self._foreground_chat = _ForegroundChat()
+        self.turn = asyncio.create_task(self._drive_foreground_chat(chat, operation, args))
+
+    async def _drive_foreground_chat(self, chat, operation, args):
+        from wairu.repl.commands import format_compaction
+
+        try:
+            anchor = None
+            capture = getattr(self.session, "compaction_anchor", None)
+            if callable(capture):
+                try:
+                    anchor = await capture()
+                except (OSError, ValueError, sqlite3.Error):
+                    pass  # A failed inspection leaves the foreground turn available.
+            result = await operation(*args)
+            chat.finished = True
+            flags, chat.queued_compaction = chat.queued_compaction, None
+            if flags is None or self._closing:
+                return
+            if result is False or anchor is None:
+                self._append(TranscriptRole.SYSTEM, "Skipped queued compaction. No settled Lite conversation was available.")
+                return
+            try:
+                result = await self.session.compact_history(**vars(flags), anchor=anchor)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                self._append(TranscriptRole.SYSTEM, str(exc))
+            else:
+                self._append(TranscriptRole.SYSTEM, format_compaction(result, flags))
+        except Exception as exc:
+            self.error(str(exc))
+        finally:
+            self._foreground_chat = None
 
     def _mount_view(self, view, focus):
         if self._inspection_open():
@@ -1003,7 +1087,7 @@ class WairuAvui:
         except Exception as exc:
             self._append(TranscriptRole.SYSTEM, f"Council command failed. {exc}", TranscriptStatus.FAILED)
 
-    async def _process(self, draft: str) -> None:
+    async def _process(self, draft: str) -> bool | None:
         try:
             if draft.split(maxsplit=1)[:1] == ["/council"]:
                 await self._council(draft)
@@ -1018,13 +1102,14 @@ class WairuAvui:
                 if not keep_running:
                     self.app.stop(reason="operator quit")
             else:
-                await self.session._chat(draft)
+                return await self.session._chat(draft)
         except asyncio.CancelledError:
             self._settle_stream(TranscriptStatus.CANCELLED)
             self.status.set_text("Turn cancelled")
             raise
         except Exception as exc:
             self.error("Credential command failed." if is_credential_command(draft) else str(exc))
+            return False
         finally:
             self.foreground_job_id = None
             self._settle_stream(TranscriptStatus.COMPLETE)
@@ -1104,7 +1189,7 @@ class WairuAvui:
                         request.turn_id != attempted or (isinstance(request, BackgroundFollowup) and now - attempted_at >= 3)
                     ):
                         attempted, attempted_at = request.turn_id, now
-                        self.turn = asyncio.create_task(self._accept_attached_prompt(request))
+                        self._start_foreground_chat(self._accept_attached_prompt, request)
             await asyncio.sleep(0.25)
 
     def _can_announce_question(self):
@@ -1130,13 +1215,14 @@ class WairuAvui:
 
     async def _accept_attached_prompt(self, request):
         try:
-            await self.session.accept_attached_prompt(request)
+            return await self.session.accept_attached_prompt(request)
         except asyncio.CancelledError:
             self._settle_stream(TranscriptStatus.CANCELLED)
             self.status.set_text("Turn cancelled")
             raise
         except Exception as exc:
             self.error(str(exc))
+            return False
         finally:
             self._settle_stream(TranscriptStatus.COMPLETE)
 
@@ -1194,7 +1280,7 @@ class WairuAvui:
         follow_jobs = asyncio.create_task(self._follow_jobs())
         try:
             if getattr(self.session, "has_turn_to_resume", False):
-                self.turn = asyncio.create_task(self.session.resume_recorded_turn())
+                self._start_foreground_chat(self.session.resume_recorded_turn)
             await self.app.run_until_stopped()
         finally:
             self._closing = True

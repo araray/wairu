@@ -3110,11 +3110,16 @@ and `/help model` shows the complete model command syntax.
 
 #### Compact a long Lite conversation
 
-Run `/compact` when the terminal is idle. It replaces older messages with
-a verified extract on future model requests. The transcript and saved
-tool exchanges stay available, including after closing and reopening Wairu.
-The extract keeps covered user messages verbatim.
+Run `/compact` to replace older messages with a verified extract on future
+model requests. The transcript and saved tool exchanges stay available,
+including after closing and reopening Wairu. The extract keeps covered user
+messages verbatim.
 
+- While AVUI is answering a message, `/compact` queues one request for when
+  the turn settles. If compaction already ran during the turn, Wairu skips
+  the queued request. Use `/compact cancel` to remove it, or `/cancel` to
+  cancel both the turn and the request. Run `/compact --commit` when the
+  terminal is idle to apply a reviewed extract.
 - `/compact --keep-recent N` keeps at least `N` recent messages. The default
   is eight, and the cut preserves complete native tool exchanges.
 - `/compact --preview --keep-recent N` shows the extract and the local

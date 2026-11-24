@@ -4,7 +4,7 @@ import json
 import re
 import sys
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -112,6 +112,92 @@ def test_compact_is_applied_after_reopen_without_rewriting_history(tmp_path, mon
     assert not script.failures and len(script.requests) == 1
     history = json.loads(saved.read_text())["messages"]
     assert [row["id"] for row in history[:len(source.messages)]] == [row.id for row in source.messages]
+
+
+@pytest.mark.parametrize(("recorded", "automatic"), [
+    (False, False), (True, False), (True, True),
+], ids=["ordinary", "recorded", "already-compacted"])
+def test_avui_compact_queues_behind_a_native_tool_turn(tmp_path, monkeypatch, recorded, automatic):
+    pytest.importorskip("openai")
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "evidence.txt").write_text("QUEUE-FIXTURE-EVIDENCE\n")
+    entered, release = Event(), Event()
+    source = conversation()
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            if len(self.requests) == 1:
+                def first_reply():
+                    entered.set()
+                    if not release.wait(30):
+                        raise ValueError("The operator did not queue compaction")
+                    return "queue-read", "read_file_lines", {"path": "evidence.txt"}
+
+                return first_reply
+            feedback = fixture.native_feedback(body["messages"], "queue-read")
+            if len(self.requests) != 2 or "QUEUE-FIXTURE-EVIDENCE" not in json.dumps(feedback):
+                raise ValueError("The native tool result was not delivered")
+            return "QUEUE-FIXTURE-DONE"
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share" / "tiktoken"))
+        monkeypatch.setenv("HOME", env["HOME"])
+        config = tmp_path / "wairu.toml"
+        if automatic:
+            with config.open("a") as stream:
+                stream.write('\n[wairu.compaction]\nauto="literal"\nthreshold=0.009\nkeep_recent=3\n')
+        store = tmp_path / "sessions"
+        store.mkdir()
+        (store / "owner.json").write_text(source.model_dump_json())
+        journal = default_journal()
+        scope = str(workspace), CATEGORY
+        command = [
+            str(entry), "--config", str(config), "run", "--engine", "lite", "--provider", "deepseek",
+            "--model", fixture.MODEL, "--session", "owner", "--tui-backend", "avui",
+        ]
+        previous = None
+        if recorded:
+            command.append("--record-turns")
+            previous = _closed_turn(workspace, source.messages, provider="deepseek", model=fixture.MODEL)
+        with Peer(command, env, workspace, 55, tmp_path / "queued.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Read the evidence file.\r")
+            try:
+                assert entered.wait(20)
+                peer.send(b"/compact --keep-recent 3\r")
+                peer.terminal(b"Compaction queued for the end of this turn.")
+                assert len(script.requests) == 1
+                assert (journal.path.exists() and bool(journal.streams(*scope))) is automatic
+            finally:
+                release.set()
+            peer.terminal(b"QUEUE-FIXTURE-DONE")
+            peer.terminal(b"already compacted" if automatic else b"Compacted ")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    assert not script.failures and len(script.requests) == 2
+    [cut] = journal.streams(*scope)
+    [event] = journal.events(*scope, cut["id"])
+    assert event["kind"] == KIND and ("automatic" in event["body"]) is automatic
+    source_turn = event["body"]["source_turn"]
+    assert (source_turn is not None) is recorded
+    if recorded:
+        assert (source_turn == previous.id) is automatic
 
 
 async def test_local_proposal_cannot_commit_after_history_or_pending_work_changes(tmp_path):

@@ -7,6 +7,7 @@ import inspect
 import json
 import sqlite3
 from contextlib import suppress
+from dataclasses import dataclass
 from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.coding_archive import storage_binding, verified_prefix
@@ -45,6 +46,26 @@ REVIEW_READY = "context.proposed"
 REVIEW_REJECTED = "context.proposal_rejected"
 POLICY = 1
 DEFAULT_KEEP_RECENT = 8
+
+
+@dataclass(frozen=True)
+class CompactionAnchor:
+    workspace: str
+    parent: str
+    session_id: str
+    sequence: int
+
+
+def capture_compaction_anchor(journal, workspace, parent, session_id):
+    sequence = 0
+    with suppress(FileNotFoundError, UninitializedJournal), journal.transaction() as db:
+        sequence, _ = _event(db, workspace, parent, session_id)
+    return CompactionAnchor(workspace, parent, session_id, sequence)
+
+
+def _require_expected_handoff(sequence, expected_sequence):
+    if expected_sequence is not None and sequence != expected_sequence:
+        raise JournalConflict("Skipped queued compaction because the conversation was already compacted.")
 
 
 def supports_handoff(client):
@@ -518,7 +539,8 @@ async def _literal_proposal(session, covered, review, *, coding_turn=None, worke
     return body, excerpts
 
 
-async def _review(client, turn, keep_recent, commit, summary_route, budget, *, offload_images=False):
+async def _review(client, turn, keep_recent, commit, summary_route, budget, *,
+                  offload_images=False, expected_sequence=None):
     from llmcore.context.history_handoff import resolve_history_handoff
 
     if not supports_handoff(client):
@@ -530,13 +552,15 @@ async def _review(client, turn, keep_recent, commit, summary_route, budget, *, o
     with journal.transaction() as db:
         db.execute("BEGIN")
         if commit:
-            seq, existing = _event(db, workspace, parent, session_id, proposal=commit)
-            if existing is not None and existing["source_turn"] == turn.id and existing["keep_recent"] == keep_recent:
-                if existing["storage"] != store:
-                    raise JournalConflict("The reviewed llmcore session store changed")
-                return {"sequence": seq, "proposal": commit, **existing}
+            if expected_sequence is None:
+                seq, existing = _event(db, workspace, parent, session_id, proposal=commit)
+                if existing is not None and existing["source_turn"] == turn.id and existing["keep_recent"] == keep_recent:
+                    if existing["storage"] != store:
+                        raise JournalConflict("The reviewed llmcore session store changed")
+                    return {"sequence": seq, "proposal": commit, **existing}
             staged = _staged_review(db, turn, commit)
         head, previous = _review_state(db, turn)
+        _require_expected_handoff(head, expected_sequence)
     if previous is not None and previous["storage"] != store:
         raise JournalConflict("The previous handoff belongs to a different llmcore session store")
     session, covered, review = await _review_source(
@@ -590,7 +614,8 @@ def _local_review_state(db, workspace, parent, session_id):
     return _event(db, workspace, parent, session_id)
 
 
-async def _review_local(client, journal, workspace, parent, session_id, keep_recent, commit, *, offload_images):
+async def _review_local(client, journal, workspace, parent, session_id, keep_recent, commit, *,
+                        offload_images, expected_sequence=None):
     from llmcore.context.messages import sanitize_tool_message_pairs
     from llmcore.exceptions import SessionNotFoundError
 
@@ -599,13 +624,14 @@ async def _review_local(client, journal, workspace, parent, session_id, keep_rec
     with suppress(FileNotFoundError, UninitializedJournal), journal.transaction() as db:
         db.execute("BEGIN")
         head, previous = _local_review_state(db, workspace, parent, session_id)
-        if commit:
+        if commit and expected_sequence is None:
             seq, existing = _event(db, workspace, parent, session_id, proposal=commit)
             if (existing is not None and existing.get("source_turn") is None
                     and existing["keep_recent"] == keep_recent):
                 if store != existing["storage"]:
                     raise JournalConflict("The reviewed llmcore session store changed")
                 return {"sequence": seq, "proposal": commit, **existing}
+    _require_expected_handoff(head, expected_sequence)
     if previous and previous["storage"] != store:
         raise JournalConflict("The previous handoff belongs to a different llmcore session store")
     try:
@@ -645,7 +671,7 @@ async def _review_local(client, journal, workspace, parent, session_id, keep_rec
 
 
 async def review_live_handoff(client, journal, workspace, parent, session_id, keep_recent, commit, *,
-                             recorded, summary_route=None, budget=None, offload_images=False):
+                             recorded, summary_route=None, budget=None, offload_images=False, anchor=None):
     """Review or publish from the existing Lite client and exact active conversation."""
     from llmcore.exceptions import LLMCoreError
 
@@ -661,6 +687,9 @@ async def review_live_handoff(client, journal, workspace, parent, session_id, ke
 
     if not supports_handoff(client):
         raise ValueError("Update llmcore to a build that accepts a verified history handoff")
+    if anchor is not None and (workspace, parent, session_id) != (anchor.workspace, anchor.parent, anchor.session_id):
+        raise JournalConflict("Skipped queued compaction because the active conversation changed.")
+    expected = anchor.sequence if anchor is not None else None
     try:
         if recorded:
             ident = await asyncio.to_thread(latest)
@@ -671,11 +700,15 @@ async def review_live_handoff(client, journal, workspace, parent, session_id, ke
             _validate_closed(turn)
             if turn.opened["llmcore_session_id"] != session_id:
                 raise ValueError("Complete a recorded turn in the current conversation before compacting it")
-            return await _review(client, turn, keep_recent, commit, summary_route, budget, offload_images=offload_images)
+            return await _review(
+                client, turn, keep_recent, commit, summary_route, budget, offload_images=offload_images,
+                expected_sequence=expected,
+            )
         if summary_route is not None:
             raise ValueError("Model summaries require recorded Lite turns. Use /compact for a local extract.")
         return await _review_local(
             client, journal, workspace, parent, session_id, keep_recent, commit, offload_images=offload_images,
+            expected_sequence=expected,
         )
     except LLMCoreError as exc:
         raise ValueError("Could not verify the handoff in the configured llmcore store") from exc
