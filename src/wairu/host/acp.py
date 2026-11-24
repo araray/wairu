@@ -49,11 +49,14 @@ from wairu.host.acp_questions import (
     question_notice,
 )
 from wairu.host.acp_swarm import (
+    SWARM_CONTROL_METHODS,
     TERMINAL_SWARM_ACTIONS,
+    control_member,
     format_swarm_recovery,
     format_swarm_status,
     inspect_session_swarms,
     inspect_turn_swarms,
+    parse_member_control,
     read_swarm_progress,
     swarm_coordinator_present,
 )
@@ -648,7 +651,10 @@ class WairuAcp:
             self.inbox_monitor = asyncio.create_task(self._watch_inbox())
         return InitializeResponse(protocol_version=1,
                                   agent_capabilities=AgentCapabilities(load_session=True),
-                                  agent_info=Implementation(name="wairu", title="Wairu", version=__version__))
+                                  agent_info=Implementation(name="wairu", title="Wairu", version=__version__),
+                                  field_meta={"wairu.dev/swarmControl": {
+                                      action: "_" + method for method, action in SWARM_CONTROL_METHODS.items()
+                                  }})
 
     def _check_scope(self, cwd, additional_directories, mcp_servers):
         if not self.initialized:
@@ -683,7 +689,7 @@ class WairuAcp:
         await self.connection.session_update(session_id, AvailableCommandsUpdate(available_commands=[
             AvailableCommand(name="resume", description="Resume a pending turn or run a queued answer or prompt"),
             AvailableCommand(name="status", description="Show offline provider diagnostics (/status providers [INSTANCE])"),
-            AvailableCommand(name="swarm", description="Run one review swarm or inspect and recover a recorded swarm"),
+            AvailableCommand(name="swarm", description="Launch, inspect, stop, steer, or recover recorded swarm workers"),
             AvailableCommand(name="recovery", description="Inspect an unsettled model request"),
             AvailableCommand(name="retry-provider", description="Authorize a resend at the reviewed turn and cursor"),
             AvailableCommand(name="archive-review", description="Inspect the verified-prefix archive and uncertain effects"),
@@ -1187,6 +1193,15 @@ class WairuAcp:
                 if len(parts) == 1 or parts[1].lower() == "status":
                     return await self._swarm_status(bridge, parts[2:])
                 action = parts[1].lower()
+                if action in {"stop", "steer"}:
+                    try:
+                        target = parse_member_control(action, parts[2] if len(parts) > 2 else "")
+                    except ValueError as exc:
+                        raise _invalid(str(exc)) from exc
+                    result = await self._swarm_control(session_id, action, target)
+                    label = "Stop requested" if action == "stop" else "Instruction accepted"
+                    await bridge.send_text(f"{label} for worker {result['ordinal']} in generation {result['generation']}.")
+                    return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/swarmControl": result})
                 if action == "recover":
                     swarm_retry = self._swarm_retry(parts[2:])
                 else:
@@ -1514,6 +1529,25 @@ class WairuAcp:
         else:
             reason = "end_turn"
         return PromptResponse(stop_reason=reason, field_meta=meta)
+
+    async def _swarm_control(self, session_id, action, target):
+        if self.closing or not isinstance(session_id, str) or session_id not in self.sessions:
+            raise _invalid("Load the owning Wairu session before controlling a swarm worker")
+        try:
+            return await asyncio.to_thread(control_member, self.journal, self.workspace, session_id, action, target)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            raise _invalid(str(exc)) from exc
+
+    async def ext_method(self, method, params):
+        action = SWARM_CONTROL_METHODS.get(method)
+        if action is None:
+            raise RequestError.method_not_found("_" + method)
+        required = {"sessionId", "batchId", "ordinal", "generation"}
+        if action == "steer":
+            required |= {"messageId", "text"}
+        if not isinstance(params, dict) or required != set(params) - {"_meta"}:
+            raise _invalid("Supply " + ", ".join(sorted(required)))
+        return await self._swarm_control(params["sessionId"], action, params)
 
     async def cancel(self, session_id, **kwargs):
         if bridge := self.active.get(session_id):

@@ -837,6 +837,23 @@ worker, and `--retry-unknown` to authorize resending an unconfirmed request.
 The original permission, settled worker results, and batch ID carry through
 recovery. The resulting report returns to the original conversation.
 
+While the owner prompt is running, an ACP client can call
+`_wairu/swarm/stop` or `_wairu/swarm/steer`. The initialization response
+advertises both names under `wairu.dev/swarmControl`. Send `sessionId` and the
+worker row's `batchId`, `ordinal`, and `generation`. For steering, also send
+`messageId` and `text`. Reuse the message ID with the same payload to retry
+the submission. A stop receipt confirms the request was recorded. A steering
+receipt gives the inbox sequence. The swarm applies the instruction at the
+worker's next safe model boundary.
+
+From a second editor that has loaded the same session, use these commands
+while the original prompt runs.
+
+```text
+/swarm stop BATCH --member 2 --generation 1
+/swarm steer BATCH --member 3 --generation 1 -- Recheck the output against the release criteria
+```
+
 Each worker receives its own expanded prompt, session and permitted local file readers. A batch
 of entirely new reviewers takes 2–128 distinct items. The default concurrency is three, configurable
 with `[wairu.subagents] max_parallel`. Results preserve input order and include
