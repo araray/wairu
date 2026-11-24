@@ -575,6 +575,7 @@ class REPLCommandHandler:
             "/tower artifact BATCH MEMBER --show DIGEST PATH\n"
             "/tower artifact BATCH MEMBER --accept DIGEST | --abort DIGEST\n"
             "/tower artifact BATCH MEMBER --changes-requested DIGEST --reason TEXT\n"
+            "/tower artifact BATCH MEMBER --revise DIGEST  Continue the worker from its rejected delivery\n"
             "/tower stop BATCH MEMBER GENERATION     Stop a selected mission\n"
             "/tower resume BATCH --generation G [--member N] [--retry-unknown]\n"
             "/tower review BATCH MEMBER [--apply DIGEST]  Verify and review a committed mission\n"

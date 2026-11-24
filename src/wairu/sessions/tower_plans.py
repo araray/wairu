@@ -19,7 +19,7 @@ from wairu.sessions.journal import (
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_submissions import operator_manifest, read_manifest
 from wairu.sessions.swarm_tasks import MAX_TASKS, _validate_dependencies
-from wairu.sessions.tower_artifacts import changes_requested, deliverables
+from wairu.sessions.tower_artifacts import artifact_address, changes_requested, deliverables
 from wairu.sessions.tower_findings import FINDINGS_PROTOCOL, valid_finding_selection
 from wairu.sessions.tower_landing import landing_progress
 from wairu.sessions.tower_missions import (
@@ -269,6 +269,15 @@ def _view(tower, identifier, events, *, historical_landings=False):
             if roster is None:
                 continue
             worker = roster["members"][ordinal - 1]
+            if row.get("kind") == "artifact" and worker.get("continued_as"):
+                try:
+                    current_batch, current_member = artifact_address(tower, row["assignment"], (batch, ordinal))
+                except ValueError:
+                    row["state"] = "assignment transferred"
+                    continue
+                _, revision = batch_status(tower, current_batch)
+                worker = revision["members"][current_member - 1]
+                row.update(batch=current_batch, member=current_member, revised_from=batch)
             row["state"] = worker["state"]
             if row["state"] != "completed":
                 continue
@@ -290,8 +299,11 @@ def _view(tower, identifier, events, *, historical_landings=False):
                 row["state"] = "landing changed"
             elif row["state"] == "awaiting acceptance":
                 tip = tower.worktrees._ref(f"refs/heads/wairu/assignments/{assignment}")
-                if tip and changes_requested(tower, assignment, tip):
-                    row["state"] = "changes requested"
+                if tip and (decision := changes_requested(tower, assignment, tip)):
+                    old_revision = row.get("revised_from") and (decision["batch"], decision["member"]) != (
+                        row["batch"], row["member"],
+                    )
+                    row["state"] = "revision awaiting commit" if old_revision else "changes requested"
     for row in rows.values():
         if row["state"] == "waiting":
             row["blocked_by"] = [key for key in row["depends"] if "proof" not in rows[key]]

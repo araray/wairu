@@ -43,6 +43,8 @@ def is_tower_runner(command: str) -> bool:
         return subcommand not in {"show", "list", "apply"}
     if parts[1] == "findings" and len(parts) == 3:
         return parts[2].split(maxsplit=1)[0] == "council"
+    if parts[1] == "artifact" and len(parts) == 3:
+        return parts[2].split(maxsplit=3)[2:3] == ["--revise"]
     if parts[1] == "assign" and len(parts) == 3:
         try:
             return any(word.partition("=")[0] in {"--reviewer-preset", "--review-budget"}
@@ -174,6 +176,13 @@ async def run_tower(args: str, config_path, notify) -> str:
             raise ValueError("Use /tower review BATCH MEMBER --apply DIGEST")
         batch, member, _, digest = rest
         return _review_result(await run_review(tower, batch, _review_member(member), digest, config_path, notify))
+    if action.casefold() == "artifact":
+        from wairu.sessions.tower_artifact_revision import revise_artifact
+
+        if len(rest) != 4 or rest[2] != "--revise":
+            raise ValueError("Use /tower artifact BATCH MEMBER --revise DIGEST")
+        batch, member, _, digest = rest
+        return _batch(*await revise_artifact(tower, batch, _review_member(member), digest, config_path, notify))
     parser = argparse.ArgumentParser(prog="/tower resume", add_help=False, allow_abbrev=False, exit_on_error=False)
     parser.add_argument("batch", nargs="?")
     parser.add_argument("--generation", type=int)
@@ -212,6 +221,9 @@ def _launch_preview(path, submission):
 
 def _batch(plan, roster):
     lines = [f"Tower batch {roster['batch_id']} · {roster['state']} · generation {roster['generation']}"]
+    if revision := plan.get("artifact_revision"):
+        source, ordinal = revision["source"]
+        lines.append(f"Artifact revision of batch {source} member {ordinal} · rejected commit {revision['head']}")
     if roster.get("peer_messages"):
         state = "revoked" if roster.get("peer_messages_revoked") else "enabled"
         lines.append(f"Peer observations {state}")
@@ -713,11 +725,15 @@ def _plan_status(view):
             entry += f" · needs {', '.join(row['blocked_by'])}"
         if row.get("batch"):
             entry += f" · batch {row['batch']} member {row['member']}"
+        if row.get("revised_from"):
+            entry += " · artifact revision"
         lines.append(entry)
         if attached := row.get("findings"):
             lines.append(f"  Findings {', '.join(attached)}")
         if row["state"] in {"awaiting acceptance", "changes requested"}:
             lines.append(f"  /tower artifact {row['batch']} {row['member']}")
+        if row["state"] == "revision awaiting commit":
+            lines.append(f"  Commit the revised deliverables in {row['path']}")
     return "\n".join(lines)
 
 
@@ -802,7 +818,7 @@ def _artifact_command(tower, args, stop):
         return f"Accepted and integrated {result['head']} into {_display_ref(result['target'])}"
     if flag == "--changes-requested" and len(params) == 3 and params[1] == "--reason":
         decision = request_changes(tower, assignment, params[0], params[2], stop=stop)
-        return f"Changes requested for {decision['head']}\n{decision['reason']}"
+        return f"Changes requested for {decision['head']}\n{decision['reason']}\n{command} --revise {params[0]}"
     raise ValueError("Use /help tower for artifact commands")
 
 
@@ -821,7 +837,7 @@ def _artifact_preview(plan, digest, command, state, decision):
     if state == "integrated":
         lines.append("Accepted and integrated.")
     elif decision:
-        lines.extend(("", "Changes requested", decision["reason"]))
+        lines.extend(("", "Changes requested", decision["reason"], f"{command} --revise {digest}"))
     else:
         lines.append(f"{command} --accept {digest}")
         if state == "pending":

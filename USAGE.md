@@ -4571,14 +4571,22 @@ individual small text files from Git.
 /tower artifact BATCH MEMBER --manifest DIGEST
 /tower artifact BATCH MEMBER --show DIGEST reports/release.md
 /tower artifact BATCH MEMBER --changes-requested DIGEST --reason "Clarify the metrics"
+/tower artifact BATCH MEMBER --revise DIGEST
 /tower artifact BATCH MEMBER --accept DIGEST
 ```
 
 Acceptance covers the entire commit and fast-forwards the selected Tower
-target. A new commit or rebase requires a new preview. After requesting changes,
-update the assignment and commit the revision before accepting it. The previous
-decision stays attached to its original commit. If the assignment pins
-verifiers, run them against the exact base and candidate before acceptance.
+target. A new commit or rebase requires a new preview. When the rejected
+commit matches the worker's sealed files, `--revise` continues that worker
+with your recorded feedback in the same checkout and under its original route,
+file scope, and budget. Any linked survey reports and findings remain available
+to the worker. Repeating `--revise` opens the same continuation batch.
+If interrupted, use `/tower resume` with the revision batch ID and generation.
+
+Commit the revised files and preview them with the original artifact address.
+If the assignment pins verifiers, run them against the exact base and new
+candidate before acceptance. The previous decision stays attached to its
+original commit. You can also update and commit the revision yourself.
 
 The accepted report is available through its digest after integration. Repeat
 the same accept command after an interruption to finish that exact operation.

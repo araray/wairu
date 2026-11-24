@@ -54,9 +54,27 @@ def artifact_origin(tower, assignment):
             JOIN json_each(e.body,'$.operator_submission.tower.missions') m
             WHERE s.category='swarm' AND e.kind='batch.opened'
               AND json_extract(e.body,'$.operator_submission.tower.repository')=?
+              AND json_type(e.body,'$.operator_submission.tower.artifact_revision') IS NULL
               AND json_extract(m.value,'$.assignment')=? AND json_extract(m.value,'$.kind')='artifact'""",
             (tower.workspace, assignment)).fetchone()
     return (row["batch"], row["member"]) if row else None
+
+
+def artifact_address(tower, assignment, origin):
+    from wairu.sessions.tower_missions import launch_record
+
+    with tower.journal.transaction() as db:
+        owner = worktree_owner(db, assignment)
+    if owner == origin:
+        return origin
+    if owner and owner[1] == 1:
+        try:
+            revision = launch_record(tower, owner[0]).get("artifact_revision")
+        except ValueError:
+            revision = None
+        if revision and tuple(revision["origin"]) == origin:
+            return owner
+    raise ValueError("The artifact worktree now belongs to another worker")
 
 
 def _verifications(events, manifest, base, head):
@@ -79,6 +97,7 @@ def _verifications(events, manifest, base, head):
 def artifact_candidate(tower, assignment, source):
     from wairu.sessions.tower_missions import batch_status
 
+    source = artifact_address(tower, assignment, source)
     batch, member = source
     launch, roster = batch_status(tower, batch)
     mission, row = launch["missions"][member - 1], roster["members"][member - 1]
@@ -124,16 +143,20 @@ def bind_manifest(candidate, entries):
     artifact["key_paths"] = declared or regular[:12]
 
 
-def _decision_id(tower, assignment, head):
-    return uuid5(NAMESPACE_URL, f"wairu:tower-artifact:{tower.coordinator.id}:{assignment}:{head}").hex
+def _decision_id(tower_id, assignment, head):
+    return uuid5(NAMESPACE_URL, f"wairu:tower-artifact:{tower_id}:{assignment}:{head}").hex
+
+
+def changes_requested_in(db, repository, tower_id, assignment, head):
+    row = db.execute("""SELECT e.body FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
+        WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category=? AND e.kind='artifact.changes_requested'""",
+        (_decision_id(tower_id, assignment, head), repository, assignment, _DISPOSITION)).fetchone()
+    return json.loads(row["body"]) if row else None
 
 
 def changes_requested(tower, assignment, head):
     with tower.journal.transaction() as db:
-        row = db.execute("""SELECT e.body FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
-            WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category=? AND e.kind='artifact.changes_requested'""",
-            (_decision_id(tower, assignment, head), tower.workspace, assignment, _DISPOSITION)).fetchone()
-    return json.loads(row["body"]) if row else None
+        return changes_requested_in(db, tower.workspace, tower.coordinator.id, assignment, head)
 
 
 def request_changes(tower, assignment, digest, reason, *, stop=None):
@@ -155,7 +178,7 @@ def request_changes(tower, assignment, digest, reason, *, stop=None):
         decision = {"head": plan["head"], "base": plan["base"], "digest": digest, "reason": reason,
                     "batch": plan["artifact"]["batch"], "member": plan["artifact"]["member"]}
         tower.journal.append(
-            stream=_decision_id(tower, assignment, plan["head"]), workspace=tower.workspace, parent=assignment,
+            stream=_decision_id(tower.coordinator.id, assignment, plan["head"]), workspace=tower.workspace, parent=assignment,
             category=_DISPOSITION, expected_tail=0, command="request", kind="artifact.changes_requested", body=decision,
         )
         return decision

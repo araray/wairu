@@ -180,7 +180,7 @@ def validate_launch(opened, workspace, marker):
     fields = {"version", "tower", "repository", "workspace", "at", "base", "head", "budget", "missions", "worktrees"}
     if (set(marker) != {"version", "sha256", "tower"} or type(marker["version"]) is not int
             or not isinstance(plan, dict) or type(plan.get("version")) is not int or plan["version"] not in (1, 2)
-            or set(plan) - {"findings", "survey_inputs", "finding_inputs", "peer_messages"} != (
+            or set(plan) - {"findings", "survey_inputs", "finding_inputs", "peer_messages", "artifact_revision"} != (
                 fields | {"wave"} if plan["version"] == 2 else fields
             )
             or ("findings" in plan and (type(plan["findings"]) is not int or plan["findings"] != FINDINGS_PROTOCOL))
@@ -200,15 +200,16 @@ def validate_launch(opened, workspace, marker):
                 or type(wave["number"]) is not int or wave["number"] < 1):
             raise ValueError("Invalid Tower wave address")
     missions = _missions({key: plan[key] for key in ("budget", "missions")})
+    revision = "artifact_revision" in plan
     if "finding_inputs" in plan:
         selected = plan["finding_inputs"]
-        if (not plan.get("wave") or not isinstance(selected, dict) or not selected
+        if (not (plan.get("wave") or revision) or not isinstance(selected, dict) or not selected
                 or selected.keys() - {mission["id"] for mission in missions}
                 or any(not valid_finding_selection(items, plan["repository"], plan["base"]) for items in selected.values())):
             raise ValueError("Invalid Tower plan findings")
     if "survey_inputs" in plan:
         inputs = plan["survey_inputs"]
-        if (not plan.get("wave") or not isinstance(inputs, dict) or not inputs
+        if (not (plan.get("wave") or revision) or not isinstance(inputs, dict) or not inputs
                 or inputs.keys() - {mission["id"] for mission in missions}
                 or any(not isinstance(pins, dict) or not pins
                        or any(not _MISSION_ID.fullmatch(key) or not valid_report_pin(pin) for key, pin in pins.items())
@@ -220,14 +221,16 @@ def validate_launch(opened, workspace, marker):
         raise ValueError("The native peer grant differs from the reviewed Tower launch")
     if (opened.get("session_id") != operator_parent(workspace) or opened.get("budget_id") != plan["budget"]
             or not opened.get("worker_transport") or opened.get("member_control") != 1
+            or ("continuations" in opened) != revision
             or any(field in opened for field in (
-                "parent_effect", "fork", "continuations", "peer_group", "task_board", "wake_request",
+                "parent_effect", "fork", "peer_group", "task_board", "wake_request",
                 "nested_reviewers", "worker_preset", "worker_checkpoint",
             ))):
         raise ValueError("Tower requires a native guarded swarm with independent worktree grants")
     args = _arguments(plan)
     routes = manifest_routes(opened)
-    if (any(opened.get(key) != args[key] for key in ("description", "items", "prompt_template"))
+    if (any(opened.get(key) != args[key] for key in ("description", "prompt_template"))
+            or (not revision and opened.get("items") != args["items"])
             or not all(isinstance(route, MemberRoute) and route.destination_revision for route in routes)
             or [route.grant for route in routes] != args["member_models"]):
         raise ValueError("The swarm objectives or provider routes differ from the reviewed Tower plan")
@@ -236,9 +239,13 @@ def validate_launch(opened, workspace, marker):
     bindings = member_worktrees(opened) or [None] * len(missions)
     if (bindings != plan["worktrees"]
             or [binding and binding["assignment"] for binding in bindings] != [mission.get("assignment") for mission in missions]
-            or any(binding and (binding["common"] != plan["repository"] or binding["base"] != plan["head"])
+            or any(binding and (binding["common"] != plan["repository"] or (not revision and binding["base"] != plan["head"]))
                    for binding in bindings)):
         raise ValueError("The writable roster differs from the reviewed Tower assignments")
+    if revision:
+        from wairu.sessions.tower_artifact_revision import validate_revision_launch
+
+        validate_revision_launch(opened, plan)
 
 
 def require_launch_admission(db, batch, marker):
@@ -252,6 +259,10 @@ def require_launch_admission(db, batch, marker):
         from wairu.sessions.tower_plans import require_wave_launch
 
         require_wave_launch(db, batch, marker)
+    if plan.get("artifact_revision"):
+        from wairu.sessions.tower_artifact_revision import require_revision_admission
+
+        require_revision_admission(db, batch, marker)
     for mission in plan["missions"]:
         if mission.get("kind") == "survey":
             continue
@@ -324,7 +335,12 @@ async def launch_submission(tower, submission, config_path, notify=None):
         from wairu.sessions.tower_plans import check_wave_base
 
         await asyncio.to_thread(check_wave_base, tower, plan)
-    args = _arguments(plan)
+    if revision := plan.get("artifact_revision"):
+        from wairu.sessions.tower_artifact_revision import arguments
+
+        args = arguments(revision)
+    else:
+        args = _arguments(plan)
     if notify is not None:
         notify(f"Starting Tower batch {batch}")
 
