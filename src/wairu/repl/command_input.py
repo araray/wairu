@@ -1,5 +1,7 @@
 """Local slash completion and input handling for interactive terminals."""
 
+import shlex
+
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.history import FileHistory
 
@@ -13,7 +15,19 @@ def command_token(line: str) -> str:
 
 
 def is_credential_command(line: str) -> bool:
-    return command_token(line) in CREDENTIAL_COMMANDS
+    token = command_token(line)
+    if token in CREDENTIAL_COMMANDS:
+        return True
+    if token in {"provider", "providers"}:
+        parts = line.split(maxsplit=1)
+        if len(parts) == 2:
+            try:
+                action = shlex.shlex(parts[1], posix=True)
+                action.whitespace_split = True
+                return (action.get_token() or "").casefold() == "add"
+            except ValueError:
+                return parts[1].lstrip("\"'").casefold().startswith("add")
+    return False
 
 
 def credential_command_has_extra_input(line: str) -> bool:
@@ -30,11 +44,12 @@ def credential_command_has_extra_input(line: str) -> bool:
 
 class OperatorHistory(FileHistory):
     def append_string(self, string):
-        if command_token(string) not in PRIVATE_HISTORY_COMMANDS:
+        if command_token(string) not in PRIVATE_HISTORY_COMMANDS and not is_credential_command(string):
             super().append_string(string)
 
     def load_history_strings(self):
-        return (line for line in super().load_history_strings() if command_token(line) not in PRIVATE_HISTORY_COMMANDS)
+        return (line for line in super().load_history_strings()
+                if command_token(line) not in PRIVATE_HISTORY_COMMANDS and not is_credential_command(line))
 
 
 class SlashCompleter(Completer):

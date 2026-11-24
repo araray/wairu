@@ -55,6 +55,7 @@ def test_file_history_ignores_potential_secret_input(tmp_path):
     history = OperatorHistory(str(path))
     history.append_string("Review the tests")
     history.append_string("  /LoGin openai accidental-entry")
+    history.append_string('/providers "add" lab https://example.org/v1?key=accidental-entry model')
     history.append_string("/btw private side question")
     history.append_string("/auth list")
     assert "accidental-entry" not in path.read_text()

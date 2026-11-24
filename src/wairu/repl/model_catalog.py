@@ -16,7 +16,7 @@ CHAT_TYPES = frozenset({"chat", "multimodal"})
 # These adapter listings reach the configured API and surface failures.
 _LIVE_ADAPTERS = frozenset({"openai", "openrouter", "deepseek", "kimi", "moonshot", "vllm",
                             "xai", "together", "groq", "mistral"})
-_SCOPE_FIELDS = ("base_url", "host", "backend", "transport", "responses_api", "api_key_env_var",
+_SCOPE_FIELDS = ("base_url", "host", "backend", "transport", "responses_api", "api_key_env_var", "wairu_auth",
                  "organization", "project", "location", "region", "vertex_ai", "openrouter_backend")
 _OPENAI_SCOPE_ENV = (("base_url", "OPENAI_BASE_URL"), ("organization", "OPENAI_ORG_ID"),
                      ("project", "OPENAI_PROJECT_ID"))
@@ -137,7 +137,7 @@ async def _fetch(name, settings):
     from llmcore.providers.base import adapter_name
     from llmcore.providers.manager import ProviderManager
 
-    from wairu.credentials import llmcore_credential_options
+    from wairu.credentials import llmcore_credential_options, require_compatible_provider_key
 
     adapter = _adapter(name, settings)
     resolver = llmcore_credential_options(LLMCore.create).get("provider_api_key_resolver")
@@ -147,6 +147,7 @@ async def _fetch(name, settings):
     )
     try:
         instance = manager.get_provider(name)
+        require_compatible_provider_key(instance)
         async with asyncio.timeout(_DISCOVERY_TIMEOUT):
             details = await _list_models(instance, adapter, settings)
         namespaces = dict.fromkeys((adapter, adapter_name(instance), name))
@@ -207,7 +208,7 @@ async def refresh_catalogs(session, name: str | None = None, *, client=None) -> 
     names = [name] if name is not None else [
         provider for provider, settings in sorted(config.items())
         if _adapter(provider, settings) in _LIVE_ADAPTERS
-        and states.get(provider) in {"configured key", "environment", "saved", "local"}
+        and states.get(provider) in {"configured key", "environment", "saved", "local", "no key required"}
         and (_adapter(provider, settings) != "vllm" or settings.get("base_url"))
     ]
     if not names:

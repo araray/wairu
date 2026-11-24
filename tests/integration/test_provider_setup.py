@@ -1,0 +1,215 @@
+"""Add and use endpoint profiles through the installed operator commands."""
+
+import sys
+import tomllib
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+from benchmarks import replacement
+from tests.integration.test_repl_route_picker import Script
+from wairu import credentials
+from wairu.config.provider_setup import _write_provider, parse_provider_setup
+from wairu.repl.session import REPLSession
+
+
+def test_provider_add_preserves_an_inline_table_and_rejects_collisions(tmp_path):
+    profile = tmp_path / "profile.toml"
+    original = b'# my profile\nproviders = { local = { type = "vllm" } } # keep this note\n'
+    profile.write_bytes(original)
+    profile.chmod(0o640)
+    setup = parse_provider_setup(["trusted", "https://provider.example/v1", "team/model", "--no-key"])
+    _, settings = _write_provider(profile, setup, [])
+    updated = profile.read_text()
+    assert "# my profile" in updated and "# keep this note" in updated
+    assert tomllib.loads(updated) == {"providers": {"local": {"type": "vllm"}, "trusted": settings}}
+    assert profile.stat().st_mode & 0o777 == 0o640
+    for name in ("trusted", "local", "deepseek"):
+        collision = parse_provider_setup([name, setup.url, setup.model])
+        with pytest.raises(ValueError, match="already exists"):
+            _write_provider(profile, collision, [])
+    assert profile.read_text() == updated
+    assert list(tmp_path.iterdir()) == [profile]
+
+
+def test_concurrent_provider_adds_preserve_both_entries(tmp_path):
+    profile = tmp_path / "new.toml"
+    url = "https://provider.example/v1"
+    setups = [parse_provider_setup([name, url, "group/chat"]) for name in ("east", "west")]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [pool.submit(_write_provider, profile, setup, []) for setup in setups]
+        for result in results:
+            result.result()
+    assert set(tomllib.loads(profile.read_text())["providers"]) == {"east", "west"}
+    assert profile.stat().st_mode & 0o777 == 0o600
+    assert list(tmp_path.iterdir()) == [profile]
+
+
+@pytest.mark.parametrize("backend", ["avui", "classic"])
+def test_installed_terminal_adds_an_endpoint_and_switches_without_losing_history(tmp_path, monkeypatch, backend):
+    if backend == "avui":
+        pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    script = Script()
+    authorization = []
+    gateway_account_headers = []
+
+    class Handler(replacement.BaseHTTPRequestHandler):
+        def parse_request(self):
+            ok = super().parse_request()
+            if ok and self.command in {"GET", "POST"}:
+                authorization.append((self.path, self.headers.get("Authorization")))
+                if self.path.startswith("/gateway/"):
+                    gateway_account_headers.append(
+                        (self.headers.get("OpenAI-Organization"), self.headers.get("OpenAI-Project"))
+                    )
+            return ok
+
+    monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
+    model = "another-team/custom-chat"
+    bad_secret = "fixture-key-never-echo"
+    authenticated = backend == "avui"
+    auth_flags = "--key-env WAIRU_TEST_LAB_KEY" if authenticated else "--no-key"
+    auth_header = "Bearer fixture-approved-endpoint-key" if authenticated else "Bearer EMPTY"
+    with replacement.serve(script) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(
+            TERM="xterm-256color",
+            PROMPT_TOOLKIT_NO_CPR="1",
+            TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"),
+            OPENAI_API_KEY="fixture-unrelated-account-key",
+            OPENAI_ORG_ID="fixture-unrelated-organization",
+            OPENAI_PROJECT_ID="fixture-unrelated-project",
+            LAB_API_KEY="fixture-unrelated-alias-key",
+            WAIRU_TEST_LAB_KEY="fixture-approved-endpoint-key",
+        )
+        profile = tmp_path / "wairu.toml"
+        profile.write_text("# marker retained\n" + profile.read_text())
+        before = tomllib.loads(profile.read_text())
+        command = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--provider", "deepseek",
+                   "--model", replacement.MODEL]
+        extra = ["--tui-backend", "avui"] if backend == "avui" else ["--no-tui"]
+        ready = b"Enter sends" if backend == "avui" else b"wairu ["
+        with Peer([*command, *extra], env, tmp_path, 60, tmp_path / "terminal.log") as peer:
+            peer.terminal(ready)
+            peer.send(b"Remember the pineapple fixture.\r")
+            peer.terminal(b"Wairu route verified.")
+            if backend != "avui":
+                peer.terminal(ready)
+            peer.send(f"/provider add rejected {base}/gateway/v1?token={bad_secret} {model}\r".encode())
+            peer.terminal(b"HTTP loopback address without URL credentials")
+            if backend != "avui":
+                peer.terminal(ready)
+            peer.send(f"/provider add lab {base}/gateway/v1 {model} {auth_flags} --context 65536\r".encode())
+            peer.terminal(b"Added provider lab")
+            assert not gateway_account_headers
+            if backend != "avui":
+                peer.terminal(ready)
+                peer.send(b"/provider list\r")
+                peer.terminal(b"no key required")
+                peer.terminal(ready)
+            peer.send(b"/provider refresh lab\r")
+            peer.terminal(b"1 listed by provider")
+            if backend != "avui":
+                peer.terminal(ready)
+            peer.send(b"/provider lab\r")
+            peer.terminal(b"Route selected")
+            peer.terminal(b"custom-chat")
+            if backend != "avui":
+                peer.terminal(ready)
+            peer.send(b"Use the earlier fixture context.\r")
+            peer.terminal(b"Wairu route verified.")
+            if backend != "avui":
+                peer.terminal(ready)
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        after = tomllib.loads(profile.read_text())
+        [custom] = [name for name in after["providers"] if name not in before["providers"]]
+        assert custom == "lab" and "# marker retained" in profile.read_text()
+        assert after["providers"]["lab"] == {
+            "type": "vllm", "transport": "httpx", "base_url": f"{base}/gateway/v1", "default_model": model,
+            "api_key_env_var": "WAIRU_TEST_LAB_KEY" if authenticated else "",
+            "wairu_auth": "key" if authenticated else "none",
+            "fallback_context_length": 65536,
+        }
+        transcript = (tmp_path / "terminal.log").read_bytes()
+        if backend == "avui":
+            assert bad_secret.encode() not in transcript
+        assert b"fixture-approved-endpoint-key" not in transcript
+        assert bad_secret not in profile.read_text()
+    assert ("/v1/chat/completions", f"Bearer {replacement.KEY}") in authorization
+    gateway = [request for request in authorization if request[0].startswith("/gateway/")]
+    assert set(gateway) == {("/gateway/v1/models", auth_header), ("/gateway/v1/chat/completions", auth_header)}
+    assert gateway.count(("/gateway/v1/chat/completions", auth_header)) == 1
+    assert all(headers == (None, None) for headers in gateway_account_headers)
+    assert script.requests[-1]["body"]["model"] == model
+    assert any("Remember the pineapple fixture." in str(message.get("content", ""))
+               for message in script.requests[-1]["body"]["messages"] if message.get("role") == "user")
+    assert not script.failures
+
+
+async def test_new_endpoint_uses_its_vault_key_with_no_ambient_fallback(tmp_path, monkeypatch, capsys):
+    from tests.integration.test_repl_route_picker import setup_workspace
+    from wairu.cli.commands.print_cmd import _create_llmcore
+
+    script = Script()
+    key = "fixture-custom-vault-key"
+    entries = {}
+
+    class Vault:
+        def persistent_collection(self):
+            return "/fixture/private"
+
+        def status(self, binding):
+            return "saved" if binding.fingerprint in entries else "missing"
+
+        def lookup(self, binding):
+            return entries.get(binding.fingerprint)
+
+        def put(self, binding, value):
+            entries[binding.fingerprint] = value
+
+    async def prompt(message):
+        assert message.startswith("Enter key for vault-endpoint (")
+        return key
+
+    monkeypatch.setattr(credentials, "SecretServiceKeyring", Vault)
+    monkeypatch.setattr(credentials, "read_provider_secret", prompt)
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-unrelated-openai-key")
+    monkeypatch.setenv("VAULT-ENDPOINT_API_KEY", "fixture-unrelated-named-key")
+    with replacement.serve(script) as base:
+        config = setup_workspace(tmp_path, monkeypatch, base, startup="deepseek", name="deepseek",
+                                 adapter="deepseek", model=replacement.MODEL)
+        session = REPLSession(config_path=config, provider="deepseek", model=replacement.MODEL, enable_tui=False)
+        await session.initialize()
+        try:
+            await session.process_input(f"/provider add vault-endpoint {base}/vault/v1 custom-chat")
+            await session.process_input("/provider refresh vault-endpoint")
+            assert "Credentials required" in capsys.readouterr().out and not script.requests
+            await session.process_input("/provider vault-endpoint")
+            assert session.get_session_info()["provider"] == "vault-endpoint"
+            adapter = session._llmcore.get_provider("vault-endpoint")
+            assert adapter.api_key == key
+            assert key not in capsys.readouterr().out and key not in config.read_text()
+            assert await session._run_cognitive_cycle("Reply with the fixture answer.") == "Wairu route verified."
+        finally:
+            await session._llmcore.close()
+        config.write_text(config.read_text().replace("/vault/v1", "/moved/v1"))
+        changed = REPLSession(config_path=config, provider="vault-endpoint", model="custom-chat", enable_tui=False)
+        await changed.initialize()
+        assert changed._llmcore is None
+        assert credentials.credential_states(changed)["vault-endpoint"] == "missing"
+        default_profile = tmp_path / ".config/wairu/config.toml"
+        default_profile.parent.mkdir(parents=True)
+        default_profile.write_bytes(config.read_bytes())
+        with pytest.raises(ValueError, match="needs its own API key"):
+            await _create_llmcore(None, "vault-endpoint", "custom-chat")
+    assert len(entries) == 1 and script.requests[0]["body"]["model"] == "custom-chat"
+    assert len(script.requests) == 1

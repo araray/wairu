@@ -926,13 +926,15 @@ class REPLCommandHandler:
     @command(
         "provider",
         aliases=("providers",),
-        options=("list", "refresh"),
+        options=("add", "list", "refresh"),
         help=(
             "Choose a provider, with key setup for missing credentials\n"
             "/provider             Open the provider picker\n"
             "/provider INSTANCE    Select that provider's default model\n"
             "/provider list        List configured providers\n"
-            "/provider refresh [INSTANCE]    Fetch the model list of one provider or all ready providers"
+            "/provider refresh [INSTANCE]    Fetch one provider's model list or all ready lists\n"
+            "/provider add NAME BASE_URL MODEL [--key-env VARIABLE | --no-key] [--context TOKENS]\n"
+            "    Add an OpenAI-compatible endpoint"
         ),
     )
     async def _cmd_provider(self, args: str) -> bool:
@@ -941,7 +943,11 @@ class REPLCommandHandler:
 
         try:
             parts = shlex.split(args)
-            if parts and parts[0].casefold() == "refresh":
+            if parts and parts[0].casefold() == "add":
+                from wairu.config.provider_setup import add_provider
+
+                console.print(Text(await add_provider(self.session, parts[1:])))
+            elif parts and parts[0].casefold() == "refresh":
                 if len(parts) > 2:
                     raise ValueError("Use /provider refresh [INSTANCE].")
                 results = await refresh_catalogs(self.session, parts[1] if len(parts) == 2 else None)

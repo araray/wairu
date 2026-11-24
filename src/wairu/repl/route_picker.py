@@ -127,13 +127,16 @@ def configured_credential_env(session, name: str) -> str | None:
 
 async def prepare_provider_selection(session, provider: str):
     """Load a catalog for a selected provider while the current route stays active."""
+    from wairu.credentials import require_compatible_provider_key
+
     await ensure_provider_credential(session, provider)
     llm = getattr(session, "_llmcore", None)
     if llm is None:
         return await _new_client(session, provider, None)
     if provider not in llm.get_available_providers():
         await session._ensure_provider_ready(provider)
-    _provider(llm, provider)
+    _, instance = _provider(llm, provider)
+    require_compatible_provider_key(instance)
     return None
 
 
@@ -225,6 +228,8 @@ def parse_model_reference(session, reference: str) -> tuple[str | None, str]:
 async def apply_route(session, *, provider: str | None = None, model: str | None = None,
                       effort: str | None = None, default_model: bool = False, draft_client=None) -> RouteChoice:
     """Validate all selection fields before mutating the session."""
+    from wairu.credentials import compatible_provider_needs_key
+
     if getattr(session, "recorded_pool_name", None):
         raise ValueError("Start a new run to change the route of a guarded model pool.")
     previous = current_route(session)
@@ -251,7 +256,7 @@ async def apply_route(session, *, provider: str | None = None, model: str | None
             llm = await _new_client(session, provider, model)
         else:
             llm = draft_client
-    elif provider not in llm.get_available_providers():
+    elif provider not in llm.get_available_providers() or compatible_provider_needs_key(llm.get_provider(provider)):
         await prepare_provider_selection(session, provider)
     try:
         choice = _validate_route(session, llm, previous, provider, model, effort)
@@ -303,7 +308,10 @@ async def apply_worker_route(session, provider: str | None, model: str | None) -
 
 
 def _validate_route(session, llm, previous, provider, model, effort) -> RouteChoice:
+    from wairu.credentials import require_compatible_provider_key
+
     _, instance = _provider(llm, provider)
+    require_compatible_provider_key(instance)
     model = model if model is not None else instance.default_model
     if not isinstance(model, str) or not MODEL_ID.fullmatch(model):
         raise ValueError("This provider has no default text model. Enter a model ID with /model.")

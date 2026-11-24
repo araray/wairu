@@ -106,7 +106,8 @@ def _origin(url: str) -> str:
 
 def _binding(instance: str, provider_type: str, settings: Mapping[str, Any]) -> _Binding:
     kind = _ALIASES.get(provider_type, provider_type)
-    provider = _PROVIDERS.get(kind)
+    managed_compatible = kind == "vllm" and settings.get("wairu_auth") == "key"
+    provider = _Provider("", ()) if managed_compatible else _PROVIDERS.get(kind)
     if not _INSTANCE.fullmatch(instance) or provider is None:
         raise CredentialError("This provider uses its existing environment or SDK credential setup.")
     if kind == "gemini" and (
@@ -148,7 +149,7 @@ def _binding(instance: str, provider_type: str, settings: Mapping[str, Any]) -> 
     fallback = settings.get("api_key_env_var")
     if isinstance(fallback, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", fallback):
         env_names = (fallback, *env_names)
-    elif instance != provider_type and "-" not in instance:
+    elif not managed_compatible and instance != provider_type and "-" not in instance:
         env_names = (instance.upper() + "_API_KEY", *env_names)
     digest = hashlib.sha256(json.dumps([instance, provider_type, urls]).encode()).hexdigest()
     return _Binding(instance, provider_type, digest, origins, tuple(dict.fromkeys(env_names)))
@@ -348,6 +349,8 @@ def _credential_rows(providers: dict[str, dict], vault: SecretServiceKeyring):
                 mode = "configured key"
             elif isinstance(env, str) and os.getenv(env):
                 mode = "environment"
+            elif settings["type"] == "vllm" and settings.get("wairu_auth") == "none":
+                mode = "no key required"
             else:
                 mode = "local" if settings["type"] in {"ollama", "vllm"} else "external setup"
             states[name] = (mode, None)
@@ -399,7 +402,30 @@ def provider_credential_env(session: Any, instance: str) -> str | None:
         binding, _ = _require_binding(_provider_settings(session), instance)
     except CredentialError:
         return None
-    return binding.env_names[0]
+    return next(iter(binding.env_names), None)
+
+
+def compatible_provider_needs_key(instance) -> bool:
+    """Identify a registered endpoint initialized with the vLLM placeholder."""
+    config = getattr(instance, "config", None)
+    return (isinstance(config, Mapping) and config.get("wairu_auth") == "key"
+            and getattr(instance, "api_key", None) == "EMPTY")
+
+
+def require_compatible_provider_key(instance) -> None:
+    if compatible_provider_needs_key(instance):
+        raise ValueError("This endpoint needs its own API key. Check /auth and reopen Wairu if the key was just saved.")
+
+
+async def check_selected_provider_key(client, provider):
+    """Validate an explicitly selected endpoint before the host can send a prompt."""
+    if provider is not None and provider in client.get_available_providers():
+        try:
+            require_compatible_provider_key(client.get_provider(provider))
+        except ValueError:
+            await client.close()
+            raise
+    return client
 
 
 async def register_provider_credential(session: Any, instance: str) -> tuple[bool, str]:

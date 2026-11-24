@@ -947,7 +947,8 @@ async def _create_llmcore(
     """
     from llmcore.api import LLMCore
 
-    from wairu.credentials import llmcore_credential_options
+    from wairu.config import llmcore_config_path
+    from wairu.credentials import check_selected_provider_key, llmcore_credential_options
 
     config_overrides: dict[str, Any] = {}
     if provider:
@@ -955,14 +956,15 @@ async def _create_llmcore(
     if model:
         config_overrides["llmcore.default_model"] = model
 
-    return await LLMCore.create(
-        config_file_path=str(config) if config else None,
+    client = await LLMCore.create(
+        config_file_path=llmcore_config_path(config),
         config_overrides=config_overrides or None,
         grimoire_instance=grimoire_instance,
         **llmcore_credential_options(LLMCore.create),
         **({"defer_grimoire_rune_requirement": defer_grimoire_rune_requirement}
            if defer_grimoire_rune_requirement is not None else {}),
     )
+    return await check_selected_provider_key(client, provider)
 
 
 async def _load_tools(

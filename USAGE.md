@@ -3084,6 +3084,19 @@ model. Ready entries appear first. Choose an entry marked as missing to
 enter a key in a hidden prompt. Type `/provider list` to inspect the same
 entries, or `/provider openai` to select one directly.
 
+Add an OpenAI-compatible endpoint to the active TOML profile with
+`/provider add NAME BASE_URL MODEL`. Supply an HTTPS address or an HTTP
+loopback address and the provider's exact model ID. Select the new provider
+to open hidden key setup, or use `/auth add NAME` to save its key separately.
+Add `--key-env VARIABLE` to designate an exported key, or `--no-key` for an
+endpoint that accepts unauthenticated requests. Use `--context TOKENS` when
+the endpoint does not report its model's context window.
+
+```text
+/provider add research-gateway https://relay.example/v1 team/chat-model
+/provider research-gateway
+```
+
 Type `/model` to choose a provider, a chat model and its supported reasoning
 effort. A typed route uses `INSTANCE:MODEL`, so slashes in model IDs are
 preserved. The older `INSTANCE/MODEL` spelling also works for configured

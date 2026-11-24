@@ -3099,18 +3099,19 @@ class REPLSession:
         from llmcore.api import LLMCore
 
         from wairu.config import llmcore_config_path
-        from wairu.credentials import llmcore_credential_options
+        from wairu.credentials import check_selected_provider_key, llmcore_credential_options
 
         overrides = {
             f"llmcore.default_{key}": value
             for key, value in (("provider", provider), ("model", model)) if value
         }
-        return await LLMCore.create(
+        client = await LLMCore.create(
             config_file_path=llmcore_config_path(self.config_path),
             config_overrides=overrides or None,
             **self._grimoire_runtime.llmcore_options(),
             **llmcore_credential_options(LLMCore.create),
         )
+        return await check_selected_provider_key(client, provider)
 
     async def _ensure_provider_ready(self, provider: str) -> bool:
         """Load a missing provider into the live client without replacing session state."""

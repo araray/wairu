@@ -42,6 +42,7 @@ dependencies = [
     "python-dateutil>=2.9,<5",
     "pathspec>=0.12.1",
     "regex>=2024.5.10",
+    "tomlkit>=0.13,<1",
 ]
 
 [project.optional-dependencies]
