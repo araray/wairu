@@ -193,9 +193,11 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                 review = roster["members"][0]["auto_review"]
                 assert review["state"] == "reviewing" and len(model.reviews) == 2
             else:
-                peer.send((f"/tower draft --route {route} --budget {budget} --kind build --owns left.txt --auto-review "
+                peer.send((f"/tower draft --route {route} --budget {budget} --kind build --owns left.txt "
+                           f"--auto-review --auto-rebase "
                            f"--review-profile-from {assignment['assignment']} -- Prepare the left file.\r").encode())
                 peer.terminal(b"Automatically run pinned checks and council review")
+                peer.terminal(b"Automatically rebase committed work")
                 draft = draft_status(tower, list_drafts(tower)[0]["id"])
                 peer.send(f"/tower draft apply {draft['id']} {draft['sha256']}\r".encode())
                 peer.terminal("writer · ready".encode())
@@ -203,6 +205,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                 peer.send(f"{run}\r".encode())
                 peer.terminal(b"review awaiting commit")
                 worker, = plan_status(tower, draft["plan_id"])["missions"]
+                assert worker["auto_rebase"] is True
                 batch = worker["batch"]
                 checkout = Path(worker["path"])
                 assert not checked.exists() and not model.reviews

@@ -4531,11 +4531,23 @@ in the journal. A mission can include `verifier_profile` with a TOML file path
 or `review_profile_from` with an assignment ID that already pins its checks
 and council. Tower keeps those profiles with the reviewed plan.
 
+Set `"auto_rebase": true` on a build or artifact mission to keep its committed
+checkout current as other missions land. Drafts take `/tower draft --auto-rebase`
+with the usual route, budget, and objective. Add `"auto_commit": true` to commit
+the worker's settled changes automatically as well.
+
 `/tower run PLAN` starts the ready missions as one parallel batch. With
 `--watch`, the operator can keep working in AVUI and Tower starts each next
 batch when its prerequisites have landed. A dependent checkout starts from
 the target commit that includes those landings. Use the existing review and
 landing commands on the assignments shown by `/tower graph PLAN`.
+
+Running an opted-in plan also rebases eligible finished missions. A watcher
+picks them up as the target advances, even while siblings are still working.
+Each successful rebase requires fresh review or artifact acceptance. Conflicts
+leave the checkout at its original commit and appear in `/tower graph PLAN`.
+An interrupted automatic rebase can resume when the same plan runs again. Use
+`/tower rebase ASSIGNMENT` to inspect or abort the pending replay.
 
 After restarting Wairu, run the same plan to continue. An interrupted worker
 uses `/tower resume` with its original batch ID. `/tower pause PLAN` holds

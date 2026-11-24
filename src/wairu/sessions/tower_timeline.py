@@ -145,6 +145,8 @@ def _assignment_entries(db, receipt, plan, mission, ordinal, results, opened_at)
             source = proposal.get("writer") or proposal.get("source")
             facts = {"before": proposal["head"], "onto": proposal["onto"],
                      **_subset(opening.get("publication", {}), "head")}
+            if automatic := proposal.get("automatic"):
+                facts["plan"] = automatic["plan"]
         elif category == "tower-landing":
             if (opening.get("tower"), opening.get("target"), opening.get("assignment")) != (
                 plan["tower"], plan["base"], assignment,

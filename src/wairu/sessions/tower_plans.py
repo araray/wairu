@@ -5,9 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import sqlite3
 from contextlib import suppress
 from itertools import combinations
 from pathlib import Path
+from threading import Event
+from time import monotonic
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from wairu.sessions.journal import (
@@ -29,6 +32,7 @@ from wairu.sessions.tower_missions import (
     batch_status,
     launch_submission,
 )
+from wairu.sessions.tower_rebase import apply_rebase, automatic_rebase_status, preview_rebase
 from wairu.sessions.tower_surveys import report_in, survey_report, survey_scope
 from wairu.sessions.worktree_verifiers import read_profile
 from wairu.sessions.worktrees import WORKTREE_CATEGORIES, _git, _owned_path
@@ -41,6 +45,7 @@ _PAUSED = "tower.plan_paused"
 _RESUMED = "tower.plan_resumed"
 _ID = re.compile(r"[0-9a-f]{32}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
+_REBASE_CANDIDATES = {"ready", "pending"}
 
 
 def _plan_id(tower, digest):
@@ -95,7 +100,8 @@ def prepare_plan(tower, raw, *, pinned_profile=None, selected_findings=None):
     workspace = str(Path.cwd().resolve())
     common = {"id", "objective", "route"}
     required = common | {"path", "owns"}
-    optional = {"depends", "verifier_profile", "review_profile_from", "kind", "findings", "auto_commit", "auto_review"}
+    optional = {"depends", "verifier_profile", "review_profile_from", "kind", "findings", "auto_commit", "auto_review",
+                "auto_rebase"}
     missions, paths = [], []
     for mission in raw["missions"]:
         if (not isinstance(mission, dict) or not common <= mission.keys()
@@ -123,6 +129,8 @@ def prepare_plan(tower, raw, *, pinned_profile=None, selected_findings=None):
                 or any(not isinstance(item, str) for item in mission["owns"])
                 or not isinstance(mission["path"], str) or not mission["path"]):
             raise ValueError("Supply each mission's id, objective, route, unused checkout path, and owned paths")
+        if "auto_rebase" in mission and type(mission["auto_rebase"]) is not bool:
+            raise ValueError("Set auto_rebase to true or false")
         checkout = Path(mission["path"])
         if checkout.is_symlink():
             raise ValueError("Choose an unused worktree directory")
@@ -145,7 +153,7 @@ def prepare_plan(tower, raw, *, pinned_profile=None, selected_findings=None):
         missions.append({
             **{key: mission[key] for key in ("id", "objective", "route")}, "path": str(checkout),
             "owns": owns, "depends": mission.get("depends", []), **profile, **artifact, **links,
-            **{policy: mission[policy] for policy in ("auto_commit", "auto_review") if policy in mission},
+            **{policy: mission[policy] for policy in ("auto_commit", "auto_review", "auto_rebase") if policy in mission},
         })
     if selected_findings and {key for mission in missions for key in mission.get("findings", [])} != selected_findings.keys():
         raise ValueError("Every selected finding needs at least one follow-up mission")
@@ -285,6 +293,8 @@ def _view(tower, identifier, events, *, historical_landings=False):
                 worker = revision["members"][current_member - 1]
                 row.update(batch=current_batch, member=current_member, revised_from=batch)
             row["state"] = worker["state"]
+            if row.get("auto_rebase") and "stop_requested_at" in worker:
+                row["stopped"] = True
             if commit := worker.get("auto_commit"):
                 row["commit"] = commit
             if review := worker.get("auto_review"):
@@ -305,15 +315,25 @@ def _view(tower, identifier, events, *, historical_landings=False):
         if row["state"] in {"awaiting review", "awaiting acceptance"}:
             if proof := _landed(tower, assignment, progress, head, historical=historical_landings):
                 row.update(state="landed", proof=proof)
+                continue
             elif progress.get(assignment, {}).get("state") == "integrated":
                 row["state"] = "landing changed"
-            elif row["state"] == "awaiting acceptance":
-                tip = tower.worktrees._ref(f"refs/heads/wairu/assignments/{assignment}")
-                if tip and (decision := changes_requested(tower, assignment, tip)):
-                    old_revision = row.get("revised_from") and (decision["batch"], decision["member"]) != (
-                        row["batch"], row["member"],
-                    )
-                    row["state"] = "revision awaiting commit" if old_revision else "changes requested"
+                continue
+            if row["state"] == "awaiting review" and not row.get("auto_rebase"):
+                continue
+            tip = tower.worktrees._ref(f"refs/heads/wairu/assignments/{assignment}")
+            if tip and row["state"] == "awaiting acceptance" and (decision := changes_requested(tower, assignment, tip)):
+                old_revision = row.get("revised_from") and (decision["batch"], decision["member"]) != (
+                    row["batch"], row["member"],
+                )
+                row["state"] = "revision awaiting commit" if old_revision else "changes requested"
+                continue
+            if row.get("auto_rebase") and not row.get("stopped") and tip and head:
+                diverged = not _ancestor(tower, head, tip) and not _ancestor(tower, tip, head)
+                rebase = automatic_rebase_status(tower, assignment, _rebase_grant(identifier, row),
+                                                 tip, head, diverged=diverged)
+                if rebase:
+                    row["rebase"] = rebase
     for row in rows.values():
         if row["state"] == "waiting":
             row["blocked_by"] = [key for key in row["depends"] if "proof" not in rows[key]]
@@ -328,6 +348,94 @@ def _view(tower, identifier, events, *, historical_landings=False):
 
 def plan_status(tower, identifier):
     return _view(tower, identifier, _events(tower, identifier))
+
+
+def _rebase_grant(identifier, row):
+    return {"plan": identifier, "batch": row["batch"], "member": row["member"]}
+
+
+def _rebase_mission(tower, identifier, mission, candidate, stop):
+    lease = JournalWriter(tower.journal, tower.workspace, tower.coordinator.id, _CATEGORY, identifier)
+    with lease.claim():
+        view = plan_status(tower, identifier)
+        row = next(row for row in view["missions"] if row["id"] == mission)
+        if not view["active"] or row.get("rebase") != candidate:
+            return None
+        assignment = row["assignment"]
+        grant = _rebase_grant(identifier, row)
+        digest = candidate.get("digest")
+        if digest is None:
+            proposal, _ = preview_rebase(tower, assignment, automatic=grant)
+            if proposal.get("automatic") != grant or (proposal["head"], proposal["onto"]) != (
+                candidate["before"], candidate["onto"],
+            ):
+                return None
+            digest = contract_digest(proposal)
+        return apply_rebase(tower, assignment, digest, stop=stop, automatic=grant)
+
+
+async def _advance_rebase(tower, identifier, mission, candidate):
+    stop = Event()
+    task = asyncio.create_task(asyncio.to_thread(_rebase_mission, tower, identifier, mission, candidate, stop))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        stop.set()
+        with suppress(OSError, ValueError, sqlite3.Error):
+            await task
+        raise
+
+
+async def _drive_rebases(tower, view, notify, errors):
+    changed = False
+    for row in view["missions"]:
+        candidate = row.get("rebase", {})
+        if candidate.get("state") not in _REBASE_CANDIDATES:
+            continue
+        mission = row["id"]
+        key = (candidate["before"], candidate["onto"], candidate.get("digest"))
+        failed_key, previous, retry_at = errors.get(mission, (None, "", 0))
+        if failed_key == key and monotonic() < retry_at:
+            continue
+        try:
+            result = await _advance_rebase(tower, view["id"], mission, candidate)
+        except CoordinatorBusy:
+            continue
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            reason = str(exc)[:800]
+            if (key, reason) != (failed_key, previous):
+                notify(f"Tower automatic rebase for {mission} is waiting · {reason}")
+            errors[mission] = (key, reason, monotonic() + 5)
+        else:
+            if not result:
+                continue
+            changed = True
+            errors.pop(mission, None)
+            if result["state"] == "conflict":
+                notify(f"Tower automatic rebase found conflicts for {mission} · {', '.join(result['paths'])}")
+            elif result["state"] == "rebased":
+                action = "acceptance" if row["state"] == "awaiting acceptance" else "review"
+                notify(f"Tower automatically rebased {mission} · {result['head']}. Fresh {action} required.")
+    return changed
+
+
+async def _watch_wave(tower, identifier, submission, config_path, notify, errors):
+    launch = asyncio.create_task(launch_submission(tower, submission, config_path, notify))
+    try:
+        while not launch.done():
+            done, _ = await asyncio.wait((launch,), timeout=0.70)
+            if done:
+                break
+            view = await asyncio.to_thread(plan_status, tower, identifier)
+            if not view["active"]:
+                break
+            await _drive_rebases(tower, view, notify, errors)
+        return await launch
+    finally:
+        if not launch.done():
+            launch.cancel()
+            with suppress(asyncio.CancelledError):
+                await launch
 
 
 def finding_completion(tower, identifier, finding):
@@ -547,16 +655,21 @@ async def _run_plan(tower, identifier, config_path, notify, watch):
 
     last = None
     retry_blocked = True
+    rebase_errors = {}
     while True:
         view = await asyncio.to_thread(plan_status, tower, identifier)
         if view["complete"] or not view["active"]:
             return view
+        if await _drive_rebases(tower, view, notify, rebase_errors):
+            continue
         commit_states = {"pending", "blocked", "committed"} if retry_blocked else {"pending"}
         review_states = ACTIVE_REVIEW_STATES | {"blocked"} if retry_blocked else ACTIVE_REVIEW_STATES
         pending = {}
         for row in view["missions"]:
+            review = row.get("review", {})
             if "proof" not in row and (row.get("commit", {}).get("state") in commit_states
-                                       or row.get("review", {}).get("state") in review_states):
+                                       or (review.get("state") in review_states
+                                           and (not row.get("rebase") or review.get("handoff")))):
                 pending.setdefault(row["batch"], set()).add(row["member"])
         if pending:
             for batch, members in pending.items():
@@ -574,7 +687,10 @@ async def _run_plan(tower, identifier, config_path, notify, watch):
                 await asyncio.sleep(0.70)
                 continue
             if submission is not None:
-                await launch_submission(tower, submission, config_path, notify)
+                if watch and any(row.get("auto_rebase") for row in view["missions"]):
+                    await _watch_wave(tower, identifier, submission, config_path, notify, rebase_errors)
+                else:
+                    await launch_submission(tower, submission, config_path, notify)
                 last = None
                 if not watch:
                     return await asyncio.to_thread(plan_status, tower, identifier)

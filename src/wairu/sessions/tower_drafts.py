@@ -170,7 +170,8 @@ async def _context(origin, head, objective, scopes, reads, kinds, evidence):
 
 
 async def _selection(tower, objective, route, worker_route, budget, root, owns, evidence, profile,
-                     reads=(), kinds=(), survey_route=None, findings=(), peer_messages=False, auto_commit=False, auto_review=False):
+                     reads=(), kinds=(), survey_route=None, findings=(), peer_messages=False, auto_commit=False,
+                     auto_review=False, auto_rebase=False):
     if not objective.strip() or len(objective.encode("utf-8")) > 4096:
         raise ValueError("Supply a development objective of up to 4096 UTF-8 bytes")
     if not _ID.fullmatch(budget):
@@ -196,6 +197,8 @@ async def _selection(tower, objective, route, worker_route, budget, root, owns, 
     writable = any(kind != "survey" for kind in kinds)
     if auto_commit and not writable:
         raise ValueError("Select a writable mission kind for --auto-commit")
+    if auto_rebase and not writable:
+        raise ValueError("Select a writable mission kind for --auto-rebase")
     pinned = await asyncio.to_thread(_profile, tower, profile, workspace) if writable else {}
     if auto_review:
         from wairu.sessions.tower_reviews import review_profile_pins
@@ -216,6 +219,7 @@ async def _selection(tower, objective, route, worker_route, budget, root, owns, 
             **({"peer_messages": True} if peer_messages else {}),
             **({"auto_commit": True} if auto_commit else {}),
             **({"auto_review": True} if auto_review else {}),
+            **({"auto_rebase": True} if auto_rebase else {}),
             "schema": schema.digest, "instruction": instruction}
 
 
@@ -289,7 +293,8 @@ def _draft_mission(row, identifier, selection):
     path = Path(selection["checkout_root"]) / f"wairu-{identifier[:12]}-{row['id']}"
     return {**row, "route": selection["worker_route"], "path": str(path),
             **({"auto_commit": True} if selection.get("auto_commit") else {}),
-            **({"auto_review": True} if kind == "build" and selection.get("auto_review") else {})}
+            **({"auto_review": True} if kind == "build" and selection.get("auto_review") else {}),
+            **({"auto_rebase": True} if selection.get("auto_rebase") else {})}
 
 
 def _candidate(tower, identifier, selection, text):
@@ -332,9 +337,10 @@ def accept_draft(tower, identifier, digest):
 
 
 async def generate_draft(tower, config_path, notify, *, objective, route, worker_route, budget, root, owns, evidence, profile,
-                         reads=(), kinds=(), survey_route=None, findings=(), peer_messages=False, auto_commit=False, auto_review=False):
+                         reads=(), kinds=(), survey_route=None, findings=(), peer_messages=False, auto_commit=False,
+                         auto_review=False, auto_rebase=False):
     selection = await _selection(tower, objective, route, worker_route, budget, root, owns, evidence, profile,
-                                 reads, kinds, survey_route, findings, peer_messages, auto_commit, auto_review)
+                                 reads, kinds, survey_route, findings, peer_messages, auto_commit, auto_review, auto_rebase)
     return await _drive(tower, _identifier(tower, selection), config_path, notify, selection=selection)
 
 

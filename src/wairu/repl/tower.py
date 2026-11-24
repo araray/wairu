@@ -231,6 +231,8 @@ def _launch_preview(tower, path, submission):
                 lines.append("Automatically commit the settled worker files")
             if mission.get("auto_review"):
                 lines.append("Automatically run pinned checks and council review for this build")
+            if mission.get("auto_rebase"):
+                lines.append("Automatically rebase committed work when the plan target advances")
                 reservation = tower.worktrees._events(binding["assignment"])[0]["body"]
                 lines.extend(_profile_lines(reservation["verification_profile"], reservation["reviewer_profile"]))
         else:
@@ -750,6 +752,7 @@ async def _run_draft(tower, payload, config_path, notify):
     parser.add_argument("--peer-messages", action="store_true")
     parser.add_argument("--auto-commit", action="store_true")
     parser.add_argument("--auto-review", action="store_true")
+    parser.add_argument("--auto-rebase", action="store_true")
     try:
         options, extras = parser.parse_known_args(options_text)
     except argparse.ArgumentError as exc:
@@ -763,7 +766,8 @@ async def _run_draft(tower, payload, config_path, notify):
                                  owns=options.owns, reads=options.reads, kinds=options.kind,
                                  survey_route=options.survey_route, evidence=options.evidence, profile=profile,
                                  findings=options.finding, peer_messages=options.peer_messages,
-                                 auto_commit=options.auto_commit, auto_review=options.auto_review)
+                                 auto_commit=options.auto_commit, auto_review=options.auto_review,
+                                 auto_rebase=options.auto_rebase)
     return _render_draft(draft)
 
 
@@ -808,13 +812,37 @@ def _plan_status(view):
             lines.append(f"  {describe_commit(commit)}")
         if review := row.get("review"):
             lines.append(f"  {describe_review(review)}")
-            if review.get("recommendation") == "approve" and row["state"] == "awaiting review":
+            if review.get("recommendation") == "approve" and row["state"] == "awaiting review" and not row.get("rebase"):
                 lines.append(f"  /tower land {row['assignment']}")
+        if rebase := row.get("rebase"):
+            lines.extend(_plan_rebase_lines(row, rebase))
         if row["state"] in {"awaiting acceptance", "changes requested"}:
             lines.append(f"  /tower artifact {row['batch']} {row['member']}")
         if row["state"] == "revision awaiting commit":
             lines.append(f"  Commit the revised deliverables in {row['path']}")
     return "\n".join(lines)
+
+
+def _plan_rebase_lines(row, rebase):
+    state = rebase["state"]
+    command = f"/tower rebase {row['assignment']}"
+    if state == "rebased":
+        yield f"  Automatically rebased onto {rebase['onto']} · {rebase['head']}"
+        if row["state"] == "awaiting review":
+            if row.get("reviewers"):
+                yield f"  Fresh review · /tower review {row['batch']} {row['member']}"
+            else:
+                yield "  Fresh worktree review required"
+    elif state == "conflict":
+        yield f"  Automatic rebase conflicts · {', '.join(rebase['paths'])}"
+        yield f"  {command}"
+    elif state == "stale":
+        yield "  The target or assignment moved during automatic rebase"
+        yield f"  {command} --abort {rebase['digest']}"
+    elif state == "manual":
+        yield f"  Manual rebase pending · {command}"
+    else:
+        yield f"  Automatic rebase {state} · {command}"
 
 
 def _plan_findings(plan):

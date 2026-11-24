@@ -3,16 +3,19 @@
 import json
 import sys
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
+from time import monotonic, sleep
 
 import pytest
 
 from tests.integration.test_managed_worktrees import git, repo
-from wairu.sessions import tower_plans
+from wairu.sessions import tower_plans, tower_rebase
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.tower import Tower
+from wairu.sessions.tower_artifacts import ARTIFACT_REVIEW, request_changes
 from wairu.sessions.tower_landing import apply_landing, preview_landing
+from wairu.sessions.tower_timeline import inspect_tower_timeline
 from wairu.sessions.worktrees import Worktrees
 
 
@@ -41,6 +44,11 @@ def test_tower_plan_rejects_cycles_and_unknown_dependencies_before_admission(tmp
     spec["missions"][1]["depends"] = ["missing"]
     path.write_text(json.dumps(spec))
     with pytest.raises(ValueError, match="Prerequisites must name missions"):
+        tower_plans.preview_plan(tower, path)
+    spec["missions"][1]["depends"] = []
+    spec["missions"][1]["auto_rebase"] = "yes"
+    path.write_text(json.dumps(spec))
+    with pytest.raises(ValueError, match="auto_rebase to true or false"):
         tower_plans.preview_plan(tower, path)
     assert journal.streams(tower.workspace, "tower-plan") == []
     assert tower.status()["assignments"] == []
@@ -192,3 +200,171 @@ def test_installed_tower_watches_for_landing_then_launches_the_dependent_mission
     assert not model.failures and model.calls == {"parser": 2, "guide": 3, "notes": 2}
     assert (origin / "left.txt").read_text() == "parser after landing\n"
     assert (origin / "right.txt").read_text() == "guide and release notes\n"
+
+
+@pytest.mark.parametrize("recover", [False, True])
+def test_installed_tower_rebases_only_opted_in_missions_and_keeps_conflicts(tmp_path, monkeypatch, recover):
+    pytest.importorskip("avui")
+    pytest.importorskip("openai")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    origin = repo(tmp_path / "source")
+    monkeypatch.chdir(origin)
+    edits = {"base": "left.txt", "guide": "right.txt", "conflict": "left.txt", "manual": "right.txt"}
+
+    class Model:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+            self.waiting, self.release = Event(), Event()
+
+        def answer(self, body):
+            messages = body["messages"]
+            prompt = next(row["content"] for row in messages if row["role"] == "user")
+            mission, = [item for item in edits if f"Mission {item}\n" in prompt]
+            if not fixture.native_feedback(messages, "edit"):
+                return "edit", "patch_file", {"path": edits[mission], "old_string": "base", "new_string": f"from {mission}"}
+            if mission == "manual" and not recover:
+                def hold():
+                    self.waiting.set()
+                    if not self.release.wait(30):
+                        raise ValueError("The parallel mission barrier timed out")
+                    return "Finished. GOAL_COMPLETE"
+
+                return hold
+            return "Finished. GOAL_COMPLETE"
+
+    model = Model()
+    with fixture.serve(model) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        tower = Tower(Worktrees(journal, origin))
+        original = tower.set_mode(True)["head"]
+        budget = BudgetLedger(journal, str(origin)).create(1_000_000_000, 320)
+        path = origin / "plan.json"
+        path.write_text(json.dumps({"budget": budget, "missions": [
+            {"id": name, "objective": f"Update {filename}.", "route": f"deepseek:{fixture.MODEL}",
+             "path": str(tmp_path / name), "owns": [filename], "auto_rebase": name in {"guide", "conflict"}}
+            | ({"kind": "artifact", "deliverables": [filename], "auto_rebase": True}
+               if recover and name == "manual" else {})
+            for name, filename in edits.items()
+        ]}))
+        identifier, _, digest = tower_plans.preview_plan(tower, path)
+        tower_plans.admit_plan(tower, path, digest)
+        path.unlink()
+        command = [str(entry), "--config", str(tmp_path / "wairu.toml"), "run", "--engine", "lite",
+                   "--provider", "deepseek", "--model", fixture.MODEL, "--tui-backend", "avui"]
+
+        def missions():
+            return {row["id"]: row for row in tower_plans.plan_status(tower, identifier)["missions"]}
+
+        heads, reviews = {}, {}
+        def commit(name, row):
+            checkout = Path(row["path"])
+            assert (checkout / edits[name]).read_text() == f"from {name}\n"
+            git(checkout, "add", edits[name])
+            git(checkout, "commit", "-qm", f"finished {name}")
+            heads[name] = git(checkout, "rev-parse", "HEAD")
+            if name in {"base", "guide"}:
+                verdict = tower.worktrees.review(row["assignment"], original, heads[name], "operator", "approve", [])
+                tower.worktrees.prepare(row["assignment"], verdict["seq"])
+                reviews[name] = verdict["seq"]
+
+        def land():
+            assignment = missions()["base"]["assignment"]
+            _, landing = preview_landing(tower, assignment, reviews["base"])
+            apply_landing(tower, assignment, reviews["base"], landing)
+
+        if recover:
+            with Peer(command, env, origin, 75, tmp_path / "first.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(f"/tower run {identifier}\r".encode())
+                peer.terminal(b"Starting Tower batch")
+                peer.terminal("manual · awaiting acceptance".encode())
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+            for name, row in missions().items():
+                commit(name, row)
+            artifact = missions()["manual"]["assignment"]
+            _, decision = preview_landing(tower, artifact, ARTIFACT_REVIEW)
+            request_changes(tower, artifact, decision, "Clarify the release notes.")
+            land()
+            candidate = missions()["guide"]["rebase"]
+            write = tower_rebase._write_phase
+
+            def cut(*args):
+                write(*args)
+                raise RuntimeError("cut after staging checkout contents")
+
+            with monkeypatch.context() as crash:
+                crash.setattr(tower_rebase, "_write_phase", cut)
+                with pytest.raises(RuntimeError, match="cut after staging"):
+                    tower_plans._rebase_mission(tower, identifier, "guide", candidate, Event())
+            assert missions()["guide"]["rebase"]["state"] == "pending"
+            assert git(tmp_path / "guide", "rev-parse", "HEAD") == heads["guide"]
+
+        with Peer(command, env, origin, 75, tmp_path / "watch.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(f"/tower run {identifier} --watch\r".encode())
+            try:
+                if not recover:
+                    peer.terminal(b"Starting Tower batch")
+                    assert model.waiting.wait(12)
+                    selected = ("base", "guide", "conflict")
+                    expiry = monotonic() + 12
+                    while monotonic() < expiry:
+                        rows = missions()
+                        if all(rows[name]["state"] == "awaiting review" for name in selected):
+                            break
+                        sleep(0.10)
+                    else:
+                        pytest.fail("The other parallel missions did not settle")
+                    for name in selected:
+                        commit(name, rows[name])
+                    land()
+                peer.terminal(b"automatically rebased guide")
+                peer.terminal(b"rebase found conflicts for conflict")
+                if not recover:
+                    assert missions()["manual"]["state"] == "started"
+            finally:
+                model.release.set()
+            if not recover:
+                peer.terminal(b"watching for ready missions")
+                commit("manual", missions()["manual"])
+            peer.send(f"/tower graph {identifier}\r".encode())
+            peer.terminal(b"Fresh worktree review required")
+            peer.terminal(b"Automatic rebase conflicts")
+            peer.send(f"/tower pause {identifier}\r".encode())
+            peer.terminal(b"Paused Tower plan")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        result = missions()
+        guide = result["guide"]
+        rebase = result["guide"]["rebase"]
+        assert git(origin, "rev-parse", "HEAD") == heads["base"]
+        assert rebase["state"] == "rebased" and rebase["before"] == heads["guide"] and rebase["onto"] == heads["base"]
+        assert git(tmp_path / "guide", "rev-parse", "HEAD^") == heads["base"]
+        assert not git(tmp_path / "guide", "status", "--porcelain")
+        assert (tmp_path / "guide" / "right.txt").read_text() == "from guide\n"
+        assert (tmp_path / "guide" / "left.txt").read_text() == "from base\n"
+        with pytest.raises(ValueError):
+            preview_landing(tower, guide["assignment"], reviews["guide"])
+        assert result["conflict"]["rebase"] == {"state": "conflict", "paths": ["left.txt"]}
+        assert "rebase" not in result["manual"]
+        if recover:
+            assert result["manual"]["state"] == "changes requested"
+        for name in ("conflict", "manual"):
+            assert git(tmp_path / name, "rev-parse", "HEAD") == heads[name]
+            assert not git(tmp_path / name, "status", "--porcelain")
+        timeline = inspect_tower_timeline(tower, guide["batch"], guide["member"])
+        published, = [item for item in timeline["tower_events"] if item["kind"] == "tower.rebase_settled"]
+        assert published["plan"] == identifier and published["head"] == rebase["head"]
+        assert len(journal.streams(tower.workspace, "tower-rebase")) == 2
+    assert not model.failures and len(model.requests) == 8
