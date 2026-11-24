@@ -17,6 +17,7 @@ from wairu.sessions.swarm_submissions import (
     read_manifest,
 )
 from wairu.sessions.tower import Tower, tower_configuration, tower_identity
+from wairu.sessions.tower_findings import FINDINGS_PROTOCOL
 
 _ID = re.compile(r"[0-9a-f]{32}")
 _HASH = re.compile(r"[0-9a-f]{64}")
@@ -71,7 +72,7 @@ def preview_launch(tower: Tower, path: Path) -> OperatorSubmission:
     return _preview_launch(tower, specification)
 
 
-def _preview_launch(tower, specification, *, wave=None):
+def _preview_launch(tower, specification, *, wave=None, findings=FINDINGS_PROTOCOL):
     missions = _missions(specification)
     state, members = tower._snapshot()
     if not state["enabled"]:
@@ -94,7 +95,9 @@ def _preview_launch(tower, specification, *, wave=None):
     return _submission({
         "version": 2 if wave else 1, "tower": tower.coordinator.id, "repository": tower.workspace,
         "workspace": workspace, "at": state["through_seq"], "base": base, "head": head,
-        "budget": budget, "missions": missions, "worktrees": worktrees, **({"wave": wave} if wave else {}),
+        "budget": budget, "missions": missions, "worktrees": worktrees,
+        **({"findings": findings} if findings is not None else {}),
+        **({"wave": wave} if wave else {}),
     })
 
 
@@ -115,7 +118,8 @@ def validate_launch(opened, workspace, marker):
     fields = {"version", "tower", "repository", "workspace", "at", "base", "head", "budget", "missions", "worktrees"}
     if (set(marker) != {"version", "sha256", "tower"} or type(marker["version"]) is not int
             or not isinstance(plan, dict) or type(plan.get("version")) is not int or plan["version"] not in (1, 2)
-            or set(plan) != (fields | {"wave"} if plan["version"] == 2 else fields)
+            or set(plan) - {"findings"} != (fields | {"wave"} if plan["version"] == 2 else fields)
+            or ("findings" in plan and (type(plan["findings"]) is not int or plan["findings"] != FINDINGS_PROTOCOL))
             or plan["workspace"] != workspace or not Path(workspace).is_absolute()
             or not isinstance(plan["repository"], str) or not Path(plan["repository"]).is_absolute()
             or plan["tower"] != tower_identity(plan["repository"])

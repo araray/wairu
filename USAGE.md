@@ -4469,6 +4469,37 @@ Use `/tower draft list` to find recorded drafts. After an interruption,
 sending it again. A change to the target commit calls for a new draft before
 approval.
 
+#### Track findings across Tower missions
+
+A Tower worker can file a finding with `tower_finding` while working in its
+assigned checkout. The report links the native tool call, worker generation,
+mission and exact base commit. With a file path the report also records the
+Git blob and whether the path falls within the writer's assignment. An optional
+line records a fingerprint of the original line. The worker can report a file
+owned by a different mission while its existing write boundaries still apply.
+
+```text
+/tower findings
+/tower findings list --batch BATCH --state open
+/tower findings show FINDING
+/tower findings route FINDING ASSIGNMENT --at 1 --reason "Review original item order"
+/tower findings list --assignment ASSIGNMENT
+/tower findings resolve FINDING COMMIT --at 2 --reason "Order fix integrated"
+/tower findings dismiss FINDING --at 1 --reason "Duplicate finding"
+```
+
+Use the displayed revision for each triage decision. A route selects an enrolled,
+active assignment on the finding's original target branch. If the report names a
+file, that assignment must own its path. A Tower worker for the selected
+assignment can read routed findings with `tower_findings_inbox`. Routing takes
+effect when the worker reads its inbox. Launch the assignment through the usual
+Tower commands.
+
+Resolving records your reason and the exact commit already integrated into the
+original target. Dismissing records your reason and closes the finding. Both keep
+the original evidence. Findings stay available after worker restart and checkout
+retirement. Use the displayed next command to page through a long list.
+
 #### Review a finished Tower mission
 
 To enroll a mission for verification and independent council review, pin

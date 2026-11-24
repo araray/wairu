@@ -23,6 +23,8 @@ def is_tower_inspection(command: str) -> bool:
     draft = [part.casefold() for part in parts[:2]]
     if (len(parts) == 3 and draft == ["draft", "show"]) or (len(parts) == 2 and draft == ["draft", "list"]):
         return True
+    if draft[:1] == ["findings"]:
+        return len(parts) == 1 or (len(parts) > 1 and parts[1] in {"list", "show"})
     return not parts or (len(parts) == 1 and parts[0].casefold() in {"graph", "status", "teardown"})
 
 
@@ -75,6 +77,8 @@ def tower_report(args: str, *, stop=None) -> str:
         return _plan_command(tower, action.lower(), rest, stop)
     if action.lower() == "draft":
         return _draft_command(tower, rest, stop)
+    if action.lower() == "findings":
+        return _findings_command(tower, rest, stop)
     if action.lower() == "pause":
         from wairu.sessions.tower_plans import set_paused
 
@@ -167,6 +171,8 @@ def _batch(plan, roster):
             lines.append(f"  {detail}")
         if handoff := worker.get("worktree", {}).get("handoff"):
             lines.append(f"  Handoff {handoff['id']} · {handoff['state']}")
+    if plan.get("findings"):
+        lines.extend(("", f"/tower findings list --batch {roster['batch_id']}"))
     return "\n".join(lines)
 
 
@@ -198,6 +204,78 @@ def _review_result(job):
         lines.append(f"  Council {council['id']} · {council['recommendation'] or council['status']}")
     elif block := job.get("block"):
         lines.append(f"  Council {block['council']} · review blocked")
+    return "\n".join(lines)
+
+
+def _findings_command(tower, args, stop):
+    from wairu.sessions.tower_findings import (
+        FINDING_STATES,
+        list_findings,
+        show_finding,
+        triage_finding,
+    )
+
+    class FindingParser(argparse.ArgumentParser):
+        def error(self, message):
+            raise ValueError(f"{message}. See /help tower.")
+
+    parser = FindingParser(prog="/tower findings", add_help=False, allow_abbrev=False)
+    actions = parser.add_subparsers(dest="action", required=True)
+    listing = actions.add_parser("list", add_help=False, allow_abbrev=False)
+    listing.add_argument("--state", choices=FINDING_STATES)
+    listing.add_argument("--assignment")
+    listing.add_argument("--batch")
+    listing.add_argument("--before")
+    listing.add_argument("--limit", type=int, default=30)
+    for action in ("show", "route", "resolve", "dismiss"):
+        sub = actions.add_parser(action, add_help=False, allow_abbrev=False)
+        sub.add_argument("id")
+        if action != "show":
+            if action in {"route", "resolve"}:
+                sub.add_argument("target", metavar="ASSIGNMENT" if action == "route" else "COMMIT")
+            sub.add_argument("--at", type=int, required=True)
+            sub.add_argument("--reason", required=action != "route")
+    options = vars(parser.parse_args(args or ["list"]))
+    action = options.pop("action")
+    if action == "list":
+        rows, cursor = list_findings(tower, **options)
+        lines = [f"{row['id']} · {row['state']} · {row['severity']} · {row['title']}" for row in rows]
+        if cursor:
+            filters = "".join(f" --{key} {shlex.quote(str(value))}" for key, value in options.items()
+                              if key != "before" and value is not None)
+            lines.extend(("", f"/tower findings list{filters} --before {cursor}"))
+        return "\n".join(lines) or "No matching Tower findings."
+    identifier = options.pop("id")
+    if action == "show":
+        return _finding(show_finding(tower, identifier))
+    revision = options.pop("at")
+    return _finding(triage_finding(tower, identifier, revision, action, stop=stop, **options))
+
+
+def _finding(row):
+    origin = row["source"]
+    lines = [
+        f"Tower finding {row['id']} · {row['state']} · revision {row['revision']}",
+        f"{row['severity']} · {row['kind']} · {row['title']}",
+        f"Mission {origin['mission']} · batch {origin['batch']} · member {origin['member']} · generation {origin['generation']}",
+        f"Source assignment {origin['assignment']} · turn {origin['turn']} · step {origin['step']} · call {origin['call']}",
+        f"Base {_display_ref(origin['target'])} · {origin['head']}",
+    ]
+    if evidence := row["evidence"]:
+        location = f"{evidence['path']}:{evidence['line']}" if "line" in evidence else evidence["path"]
+        scope = "within reporting scope" if evidence["within_assignment"] else "outside reporting scope"
+        lines.append(f"Evidence {location} · {scope} · blob {evidence['blob']}")
+        if "line_sha256" in evidence:
+            lines.append(f"Line SHA-256 {evidence['line_sha256']}")
+    lines.extend(("", row["details"]))
+    if suggestion := row["suggestion"]:
+        lines.extend(("", "Suggested follow-up", suggestion))
+    if assignment := row["assignment"]:
+        lines.append(f"Routed assignment {assignment}")
+    if proof := row.get("resolution"):
+        lines.append(f"Resolution commit {proof['commit']} · target at decision {proof['target_head']}")
+    if reason := row.get("reason"):
+        lines.extend(("", "Triage reason", reason))
     return "\n".join(lines)
 
 

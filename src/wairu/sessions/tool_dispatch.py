@@ -155,6 +155,7 @@ from wairu.sessions.tool_outcomes import (
     tool_effect_ok,
     tool_outcome_ok,
 )
+from wairu.sessions.tower_findings import FINDING_INBOX, FINDING_TOOL, allows_findings, file_finding, read_inbox
 from wairu.sessions.turn_steering import (
     CONTINUE_STEERED_TURN,
     MAX_GUIDANCE_BYTES,
@@ -2109,6 +2110,11 @@ class ToolDispatcher:
                 or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))):
                 raise UnsettledTurn("contract_changed", "The recorded task board requires native tools without tool hooks or name collisions")
             tool_entries.extend((tool, None) for tool in BOARD_TOOLS)
+        if worker_turn and await asyncio.to_thread(allows_findings, worker_turn.worker):
+            if (any(td.name in {FINDING_TOOL.name, FINDING_INBOX.name} for td, _ in tool_entries)
+                or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))):
+                raise UnsettledTurn("contract_changed", "Tower findings require the recorded native tool")
+            tool_entries.extend(((FINDING_TOOL, None), (FINDING_INBOX, None)))
         if receipts and receipts.interactive and (lead_version := receipts.opened.get("swarm_scope", {}).get("task_proposals")):
             definitions = lead_tools(lead_version)
             names = {tool.name for tool in definitions}
@@ -3673,6 +3679,27 @@ class ToolDispatcher:
                 raise UnsettledTurn("contract_changed", "Guarded peer tools require their admitted execution policy")
             result = await self._recorded_peer_call(receipts, step, call, source)
             executed.append(result)
+        elif (
+            isinstance(receipts, RecordedWorkerTurn) and (definition is FINDING_TOOL or definition is FINDING_INBOX)
+            and source is None
+            and self._is_tool_allowed(call["name"]) and call["name"] in (advertised_names or ())
+        ):
+            if moderation_reason is not None:
+                (result,) = await self._moderation_blocked_round([call], moderation_reason)
+            else:
+                await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)
+                if recorder:
+                    ref = recorder.propose(call["name"])
+                try:
+                    run = file_finding if definition is FINDING_TOOL else read_inbox
+                    result = await run(receipts, step, call)
+                except StopBeforeDispatch:
+                    raise asyncio.CancelledError(MEMBER_STOP) from None
+                except ValueError as exc:
+                    result = {"tool_name": call["name"], "call_id": call_id, "success": False,
+                              "result": None, "error": str(exc)}
+                else:
+                    executed.append(result)
         elif (read_proof := (receipts.effects.get(key) or {}).get("proof") or {}) and (
             read_proof.get("local_read") is True or "job_wait_until" in read_proof
         ):

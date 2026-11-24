@@ -19,6 +19,7 @@ from wairu.sessions.journal import (
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_submissions import operator_manifest, read_manifest
 from wairu.sessions.swarm_tasks import MAX_TASKS, _validate_dependencies
+from wairu.sessions.tower_findings import FINDINGS_PROTOCOL
 from wairu.sessions.tower_landing import landing_progress
 from wairu.sessions.tower_missions import (
     _missions,
@@ -299,14 +300,16 @@ def next_wave(tower, identifier):
             if not ready:
                 return None
             dependencies = {key: rows[key]["proof"] for mission in ready for key in rows[mission]["depends"]}
-            wave = {"number": len(view["waves"]) + 1, "head": head, "missions": ready, "prerequisites": dependencies}
+            wave = {"number": len(view["waves"]) + 1, "head": head, "missions": ready,
+                    "prerequisites": dependencies, "findings": FINDINGS_PROTOCOL}
             at = _append(tower, identifier, at, f"wave:{wave['number']}", _OPENED, wave)
         if head != wave["head"] or any(rows[key].get("proof") != value for key, value in wave["prerequisites"].items()):
             raise ValueError("The target or a prerequisite changed before dispatch. The reserved wave is retained.")
         missions = [_launch_item(rows[key], _provision(tower, rows[key], identifier, plan["target"], head))
                     for key in wave["missions"]]
         address = {"plan": identifier, "number": wave["number"]}
-        submission = _preview_launch(tower, {"budget": plan["budget"], "missions": missions}, wave=address)
+        submission = _preview_launch(tower, {"budget": plan["budget"], "missions": missions},
+                                     wave=address, findings=wave.get("findings"))
         if submission.tower_plan["head"] != wave["head"]:
             raise ValueError("The target advanced before binding the Tower wave")
         if wave.get("batch") != submission.batch:
@@ -324,6 +327,10 @@ def require_wave_launch(db, batch, marker):
         (identifier, plan["repository"], _CATEGORY, plan["tower"], _BOUND, number)).fetchone()
     if not row or json.loads(row["body"]) != {"number": number, "batch": batch, "sha256": marker["sha256"]}:
         raise ValueError("The guarded batch differs from the admitted Tower wave")
+    opened = db.execute("""SELECT e.body FROM events e WHERE e.stream=? AND e.kind=?
+        AND json_extract(e.body,'$.number')=?""", (identifier, _OPENED, number)).fetchone()
+    if not opened or json.loads(opened["body"]).get("findings") != plan.get("findings"):
+        raise ValueError("The guarded batch's finding grant differs from the reserved Tower wave")
     latest = db.execute("SELECT kind FROM events WHERE stream=? AND kind IN (?,?) ORDER BY seq DESC LIMIT 1",
                         (identifier, _PAUSED, _RESUMED)).fetchone()
     if latest and latest["kind"] == _PAUSED:
