@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import json
 import time
-from dataclasses import dataclass
 
 from wairu.sessions.journal import JournalConflict, SessionJournal
-from wairu.sessions.swarm_continuations import member_ref, stable_worker_head
+from wairu.sessions.swarm_continuations import WorkerAddress, member_ref, stable_worker_head
 
 # Task.cancel preserves this identity in CancelledError.args. Parent shutdown
 # and whole-batch cancellation must continue to propagate independently.
@@ -33,14 +32,7 @@ def request_member_stop(
         return _record_stop(db, workspace, batch, member, generation)
 
 
-@dataclass(frozen=True)
-class WorkerStopTarget:
-    worker_id: str
-    position: str
-    generation: int
-
-
-def request_worker_stop(journal: SessionJournal, workspace: str, parent: str, target: WorkerStopTarget) -> dict:
+def request_worker_stop(journal: SessionJournal, workspace: str, parent: str, target: WorkerAddress) -> dict:
     """Resolve the stable worker and fence the displayed head inside stop admission."""
     batch, member = member_ref(target.position)
     if type(target.generation) is not int or target.generation < 1:

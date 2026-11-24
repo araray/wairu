@@ -72,11 +72,13 @@ async def test_composer_can_submit_review_and_decide_exact_pending_request():
 
 async def test_tasks_opens_worker_and_live_job_output_during_an_approval(tmp_path, monkeypatch):
     import sys
+    import time
 
     from avui.runtime import Event
 
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.process_jobs import ProcessJobs
+    from wairu.sessions.swarm_addresses import read_worker_message
     from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 
     monkeypatch.chdir(tmp_path)
@@ -84,7 +86,7 @@ async def test_tasks_opens_worker_and_live_job_output_during_an_approval(tmp_pat
     swarm = SwarmReceipts(journal, str(tmp_path), "provider-session")
     await swarm.record("open", "batch.opened", {
         "version": 1, "session_id": swarm.parent, "items": ["Parser", "Emitter"], "description": "Concurrent review",
-        "member_control": 1,
+        "member_control": 1, "steering": 1, "generation_deadline": time.time() + 300,
     })
     jobs = ProcessJobs(journal, tmp_path, "conversation")
     job = await asyncio.to_thread(
@@ -102,6 +104,9 @@ async def test_tasks_opens_worker_and_live_job_output_during_an_approval(tmp_pat
 
     def key(value):
         host.surface.tree.router.dispatch_input(Event("input.key.pressed", source="test", payload={"key": value}))
+
+    def text(value):
+        host.surface.tree.router.dispatch_input(Event("input.text", source="test", payload={"text": value}))
 
     def choose(view, identifier, keys):
         view.selection.move_cursor_edge(False)
@@ -123,8 +128,40 @@ async def test_tasks_opens_worker_and_live_job_output_during_an_approval(tmp_pat
             "ordinal": 1, "result": {"ok": True, "summary": "Worker found a missing return."},
         })
         await wait_for(lambda: "Worker found a missing return." in backend.plain_text())
-        choose(view, f"{swarm.id}/2", view.nodes)
-        host.surface.tree.router.dispatch_input(Event("input.text", source="test", payload={"text": "c"}))
+        worker_id = f"{swarm.id}/2"
+        choose(view, worker_id, view.nodes)
+        text("m")
+        await wait_for(lambda: host.surface.tree.focused_widget is view.editor)
+        assert view.message_target.position == worker_id and view.message_target.generation == 1
+        send = view.store.message_worker
+        message_ids = []
+
+        def lose_first_acknowledgment(target, message_id, draft):
+            receipt = send(target, message_id, draft)
+            message_ids.append(message_id)
+            if len(message_ids) == 1:
+                raise OSError("Acknowledgment interrupted")
+            return receipt
+
+        monkeypatch.setattr(view.store, "message_worker", lose_first_acknowledgment)
+        draft = "Review carefully"
+        for char in draft:
+            text(char)
+        assert view.editor.value == draft
+        key("Enter")
+        await wait_for(lambda: "Acknowledgment interrupted" in backend.plain_text() and not view.editor.submission_pending)
+        assert view.editor.value == draft
+        key("Enter")
+        await wait_for(lambda: "Queued message" in backend.plain_text() and view.message_target is None)
+        assert len(message_ids) == 2 and message_ids[0] == message_ids[1]
+        queued = await asyncio.to_thread(
+            read_worker_message, journal, str(tmp_path), swarm.parent, worker_id, message_ids[0],
+        )
+        assert queued["state"] == "queued" and queued["text"] == draft and queued["target"] == worker_id
+        roster = await asyncio.to_thread(read_swarm, journal, str(tmp_path), swarm.id)
+        assert [len(member.get("messages", ())) for member in roster["members"]] == [0, 1]
+        choose(view, worker_id, view.nodes)
+        text("c")
         await wait_for(lambda: "Stop requested for worker 2" in backend.plain_text())
         roster = await asyncio.to_thread(read_swarm, journal, str(tmp_path), swarm.id)
         assert [member["state"] for member in roster["members"]] == ["completed", "stop_requested"]
@@ -136,7 +173,7 @@ async def test_tasks_opens_worker_and_live_job_output_during_an_approval(tmp_pat
         key("Esc")
         await wait_for(lambda: "Build fixtures" in backend.plain_text() and view.output is None)
         assert view.selection.cursor_key == f"job:{job['job_id']}"
-        host.surface.tree.router.dispatch_input(Event("input.text", source="test", payload={"text": "s"}))
+        text("s")
         await wait_for(lambda: "Retained error output" in backend.plain_text())
         key("Esc")
         await wait_for(lambda: view.output is None)

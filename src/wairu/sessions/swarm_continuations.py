@@ -60,6 +60,15 @@ def successors(journal: SessionJournal, batch: str, workspace: str) -> dict[int,
 
 
 @dataclass(frozen=True)
+class WorkerAddress:
+    """The stable worker and the batch position and generation observed by the caller."""
+
+    worker_id: str
+    position: str
+    generation: int
+
+
+@dataclass(frozen=True)
 class WorkerPosition:
     batch: str
     member: int

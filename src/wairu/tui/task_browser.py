@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+from uuid import uuid4
 
 from avui.core import Visibility
 from avui.layout import Length
 from avui.widget import WidgetConfig
-from avui.widgets import Label, Stack, TextView, TextWrap
+from avui.widgets import AgentComposer, AgentComposerConfig, Label, Stack, TextView, TextWrap
 
 from wairu.host.job_access import LocalJobAccess, plain_output
 from wairu.sessions.tasks import task_label
@@ -27,13 +28,21 @@ class TaskBrowser(Stack):
         self.rows = {}
         self.nodes = {}
         self.stop_targets = {}
+        self.message_targets = {}
+        self.message_target = self.message_attempt = None
         self.title = Label("Tasks")
         self.hint = Label("")
         self.selection = TraceEntryList(self.activate, identifier="task-entries")
         self.detail = TextView(WidgetConfig("task-detail", focusable=True, tab_index=2))
         self.detail.set_selectable(True)
         self.detail.set_wrap(TextWrap.WORD)
-        self.panel = Stack(self.title, self.selection, self.detail, self.hint, id="task-list")
+        self.editor = AgentComposer(
+            WidgetConfig("task-worker-message", focusable=True, tab_index=3),
+            AgentComposerConfig(persist_history=False),
+        )
+        self.editor.set_submission_handler(self._submit_message)
+        self.editor.set_visibility(Visibility.HIDDEN)
+        self.panel = Stack(self.title, self.selection, self.detail, self.hint, self.editor, id="task-list")
         super().__init__(self.panel, id="task-browser")
         self.set_tracks([Length.fill()])
         self.show_tasks(rows)
@@ -72,11 +81,16 @@ class TaskBrowser(Stack):
         if key in ("Esc", "Escape"):
             if self.output is not None:
                 self._start(self._close_output)
+            elif self.message_target is not None:
+                if self.editor.submission_pending or (self.operation is not None and not self.operation.done()):
+                    self.hint.set_text("Sending message…")
+                else:
+                    self._close_message()
             elif self.batch:
                 self._start(self._refresh_tasks)
             else:
                 self.close(self)
-        elif self.output is not None:
+        elif self.output is not None or self.message_target is not None:
             return
         elif key == "c" and self.batch:
             selected = self.selection.cursor_key if self.tree.focused_widget is self.selection else self.worker
@@ -85,6 +99,15 @@ class TaskBrowser(Stack):
                 self.hint.set_text("Select a queued or running worker to stop.")
             elif not self._start(self._stop_worker, self.batch, target):
                 self.hint.set_text("Wait for the current roster operation, then press c again.")
+        elif key == "m" and self.batch:
+            selected = self.selection.cursor_key if self.tree.focused_widget is self.selection else self.worker
+            target = self.message_targets.get(selected)
+            if target is None:
+                self.hint.set_text("Select a worker with an open inbox.")
+            elif self.operation is not None and not self.operation.done():
+                self.hint.set_text("Wait for the current roster operation, then press m again.")
+            else:
+                self._open_message(target)
         elif key == "r":
             if self.batch:
                 self._start(self._refresh_swarm, self.batch)
@@ -120,7 +143,7 @@ class TaskBrowser(Stack):
         if previous in keys:
             self.selection.move_cursor(keys.index(previous))
         self.panel.set_tracks([Length.cells(1), Length.cells(min(8, max(1, len(entries)))),
-                               Length.fill(), Length.cells(1)])
+                               Length.fill(), Length.cells(1), Length.cells(0)])
 
     def _focus(self, widget):
         if self.tree is not None:
@@ -137,6 +160,7 @@ class TaskBrowser(Stack):
         self.batch = self.worker = None
         self.nodes = {}
         self.stop_targets = {}
+        self.message_targets = {}
         self.rows = {f"{row['kind']}:{row['id']}": row for row in rows}
         self.title.set_text("Tasks")
         self._menu([{"id": key, "label": task_label(row)} for key, row in self.rows.items()], previous)
@@ -150,9 +174,12 @@ class TaskBrowser(Stack):
 
     async def _refresh_swarm(self, batch, following=False):
         view = await asyncio.to_thread(self.store.swarm, batch)
+        if self.message_target is not None:
+            return
         nodes = {node["id"]: node for node in view["nodes"] if node.get("parent") in (None, batch)}
         targets = view["stop_targets"]
-        if following and self.nodes == nodes and self.stop_targets == targets:
+        messages = view["message_targets"]
+        if following and self.nodes == nodes and self.stop_targets == targets and self.message_targets == messages:
             return
         previous = self.selection.cursor_key if self.batch == batch else batch
         if self.batch != batch:
@@ -160,14 +187,8 @@ class TaskBrowser(Stack):
         self.batch = batch
         self.nodes = nodes
         self.stop_targets = targets
-        self.title.set_text(f"Swarm {batch}")
-        self._menu([
-            {"id": key, "label": plain_output(f"{node['state'].replace('_', ' ')} · {node['label']}")}
-            for key, node in self.nodes.items()
-        ], previous)
-        self._show_detail(self.nodes.get(self.worker, self.nodes[batch])["detail"])
-        action = " · c stops worker" if self.stop_targets else ""
-        self.hint.set_text(f"Enter shows worker output{action} · r refreshes · Esc returns to tasks")
+        self.message_targets = messages
+        self._render_swarm(previous)
         if not following:
             self._focus(self.selection)
         if nodes[batch]["state"] == "open":
@@ -177,10 +198,24 @@ class TaskBrowser(Stack):
             self.watch.cancel()
             self.watch = None
 
+    def _render_swarm(self, previous):
+        self.title.set_text(f"Swarm {self.batch}")
+        self._menu([
+            {"id": key, "label": plain_output(f"{node['state'].replace('_', ' ')} · {node['label']}")}
+            for key, node in self.nodes.items()
+        ], previous)
+        self._show_detail(self.nodes.get(self.worker, self.nodes[self.batch])["detail"])
+        actions = ["Enter details"]
+        if self.stop_targets:
+            actions.append("c stop")
+        if self.message_targets:
+            actions.append("m message")
+        self.hint.set_text(" · ".join([*actions, "r refresh", "Esc tasks"]))
+
     async def _follow_swarm(self, batch):
         while self.batch == batch:
             await asyncio.sleep(1)
-            if self.batch == batch:
+            if self.batch == batch and self.message_target is None:
                 self._start(self._refresh_swarm, batch, True)
 
     async def _stop_worker(self, batch, target):
@@ -191,6 +226,59 @@ class TaskBrowser(Stack):
         except (OSError, ValueError, sqlite3.Error):
             message += " · roster refresh unavailable"
         self.hint.set_text(message)
+
+    def _open_message(self, target):
+        self.message_target = target
+        self.message_attempt = None
+        self.worker = target.position
+        self.title.set_text("Message to worker")
+        self._show_detail(
+            f"{self.nodes[target.position]['label']}\n"
+            f"Worker {target.worker_id}\nPosition {target.position} · generation {target.generation}",
+        )
+        self.hint.set_text("Enter queues the message · Esc discards draft")
+        self.selection.set_visibility(Visibility.HIDDEN)
+        self.editor.set_text("")
+        self.editor.set_visibility(Visibility.VISIBLE)
+        self.panel.set_tracks([Length.cells(1), Length.cells(0), Length.fill(), Length.cells(1), Length.cells(4)])
+        self._focus(self.editor)
+
+    def _close_message(self):
+        position = self.message_target.position
+        self.message_target = self.message_attempt = None
+        self.editor.set_visibility(Visibility.HIDDEN)
+        self.editor.set_text("")
+        self.selection.set_visibility(Visibility.VISIBLE)
+        self._render_swarm(position)
+        self._focus(self.selection)
+
+    def _submit_message(self, draft, done):
+        if self.message_target is None or not draft.strip():
+            done(False, "Enter a message for the selected worker.")
+            return
+        if self.message_attempt is None or self.message_attempt[0] != draft:
+            self.message_attempt = draft, uuid4().hex
+        if self._start(self._send_message, self.message_target, self.message_attempt[1], draft, done):
+            self.hint.set_text("Sending message…")
+        else:
+            done(False, "Wait for the current roster operation, then press Enter again.")
+
+    async def _send_message(self, target, message_id, text, done):
+        try:
+            receipt = await asyncio.to_thread(self.store.message_worker, target, message_id, text)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            error = plain_output(str(exc))
+            self.hint.set_text(error)
+            done(False, error)
+            return
+        done(True, "")
+        self._close_message()
+        status = f"Queued message {receipt['sequence']} for worker {receipt['member']} · generation {receipt['generation']}"
+        try:
+            await self._refresh_swarm(receipt["batch_id"], True)
+        except (OSError, ValueError, sqlite3.Error):
+            status += " · roster refresh unavailable"
+        self.hint.set_text(status)
 
     def activate(self, key):
         if self.batch and key in self.nodes:

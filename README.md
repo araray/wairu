@@ -117,9 +117,9 @@ wairu run --provider deepseek --model deepseek-chat
 Enter `/tasks` or `/task` to see this conversation's jobs and swarm batches.
 In AVUI, Enter opens live job output or a swarm roster that updates while the
 batch runs. Select an individual worker to read its result. Press `s` for job
-stderr, `c` to stop the selected queued or running worker, `r` to refresh,
-and Esc to go back. The stop is bound to the worker position and generation you
-viewed. From a second terminal, inspect with `wairu swarm address WORKER --parent ID`
+stderr, `c` to stop the selected worker, `m` to message a worker with an
+open inbox, `r` to refresh, and Esc to go back. Stops and messages are bound
+to the worker position and generation you viewed. From a second terminal, inspect with `wairu swarm address WORKER --parent ID`
 and submit `wairu swarm stop-worker WORKER --parent ID --target BATCH/MEMBER --generation N`.
 
 Autonomous goal:

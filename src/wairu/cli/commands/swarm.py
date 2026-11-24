@@ -16,7 +16,8 @@ from wairu.sessions.swarm_addresses import (
     submit_worker_message,
 )
 from wairu.sessions.swarm_broadcast import broadcast_message, read_broadcast
-from wairu.sessions.swarm_control import WorkerStopTarget, request_member_stop, request_worker_stop
+from wairu.sessions.swarm_continuations import WorkerAddress
+from wairu.sessions.swarm_control import request_member_stop, request_worker_stop
 from wairu.sessions.swarm_inbox import read_message, submit_message
 from wairu.sessions.swarm_peer_groups import (
     create_peer_group,
@@ -398,7 +399,7 @@ def stop_worker(
     """Stop a stable worker at the exact address you inspected."""
     try:
         receipt = request_worker_stop(
-            default_journal(), str(Path.cwd().resolve()), parent, WorkerStopTarget(worker, target, generation),
+            default_journal(), str(Path.cwd().resolve()), parent, WorkerAddress(worker, target, generation),
         )
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc

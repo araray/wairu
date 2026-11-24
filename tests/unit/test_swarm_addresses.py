@@ -8,9 +8,11 @@ import pytest
 
 from wairu.sessions.journal import JournalConflict, SessionJournal
 from wairu.sessions.swarm_addresses import inspect_worker_address, submit_worker_message
-from wairu.sessions.swarm_control import WorkerStopTarget, member_stops, request_worker_stop
+from wairu.sessions.swarm_continuations import WorkerAddress
+from wairu.sessions.swarm_control import member_stops, request_worker_stop
 from wairu.sessions.swarm_inbox import read_message
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
+from wairu.sessions.tasks import ConversationTasks
 
 
 async def open_batch(journal, workspace="project", parent="owner"):
@@ -129,18 +131,38 @@ async def test_stop_requires_current_stable_worker_address_and_never_retargets(t
     target = f"{successor.id}/1"
 
     with pytest.raises(JournalConflict, match="Worker moved"):
-        request_worker_stop(journal, origin.workspace, origin.parent, WorkerStopTarget(worker, worker, 1))
+        request_worker_stop(journal, origin.workspace, origin.parent, WorkerAddress(worker, worker, 1))
     with pytest.raises(ValueError, match="Unknown worker"):
-        request_worker_stop(journal, origin.workspace, "other-parent", WorkerStopTarget(worker, target, 1))
+        request_worker_stop(journal, origin.workspace, "other-parent", WorkerAddress(worker, target, 1))
     with pytest.raises(JournalConflict, match="Stale generation"):
-        request_worker_stop(journal, origin.workspace, origin.parent, WorkerStopTarget(worker, target, 2))
+        request_worker_stop(journal, origin.workspace, origin.parent, WorkerAddress(worker, target, 2))
     assert member_stops(journal, origin.workspace, origin.id) == {}
     assert member_stops(journal, origin.workspace, successor.id) == {}
 
-    address = WorkerStopTarget(worker, target, 1)
+    address = WorkerAddress(worker, target, 1)
     receipt = request_worker_stop(journal, origin.workspace, origin.parent, address)
     assert request_worker_stop(journal, origin.workspace, origin.parent, address) == receipt
     assert receipt["batch_id"] == successor.id and receipt["member"] == 1
     assert receipt["worker_id"] == worker and receipt["target"] == target
     assert member_stops(journal, origin.workspace, origin.id) == {}
     assert [m["state"] for m in read_swarm(journal, origin.workspace, successor.id)["members"]] == ["stop_requested"]
+
+
+async def test_task_message_draft_keeps_the_reviewed_address_after_transfer(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    origin = await open_batch(journal, workspace=str(tmp_path))
+    tasks = ConversationTasks(journal, tmp_path, "conversation", origin.parent)
+    worker = f"{origin.id}/1"
+    reviewed = tasks.swarm(origin.id)["message_targets"][worker]
+    successor = SwarmReceipts(journal, origin.workspace, origin.parent)
+    await successor.record("open", "batch.opened", continuation(origin, worker))
+
+    with pytest.raises(JournalConflict, match="Stale worker address"):
+        tasks.message_worker(reviewed, "draft", "Review the error handling")
+    target = f"{successor.id}/1"
+    assert worker not in tasks.swarm(origin.id)["message_targets"]
+    current = tasks.swarm(successor.id)["message_targets"][target]
+    assert current.worker_id == worker and current.position == target
+    assert not read_swarm(journal, origin.workspace, successor.id)["members"][0].get("messages")
+    receipt = tasks.message_worker(current, "new-address", "Review the error handling")
+    assert receipt["target"] == target
