@@ -1601,7 +1601,7 @@ class WairuAvui:
         if self.pending is None and self.pending_question is None:
             self.status.set_text(message)
 
-    async def _open_evidence(self, args):
+    async def _open_evidence(self, args, *, replacing=None, selected_entry=None):
         from wairu.cli.commands.council import council_evidence_snapshot
         from wairu.tui.council_evidence import CouncilEvidence
 
@@ -1612,12 +1612,28 @@ class WairuAvui:
             if as_json:
                 self._append(TranscriptRole.SYSTEM, json.dumps(snapshot, ensure_ascii=True, indent=2))
                 return
-            evidence = CouncilEvidence(snapshot, self._close_evidence, draft=self._close_evidence)
+            evidence = CouncilEvidence(
+                snapshot, self._close_evidence, draft=self._close_evidence,
+                compare=self._compare_evidence, selected_entry=selected_entry,
+            )
+            if replacing is not None:
+                if self.evidence is not replacing or self.surface.tree is None:
+                    return
+                self._finish_evidence(replacing, None)
             self._mount_view(evidence.root, evidence.selection)
             self.evidence = evidence
         except Exception as exc:
-            self._append(TranscriptRole.SYSTEM, f"Could not inspect council evidence. {exc}",
-                         TranscriptStatus.FAILED)
+            if replacing is None:
+                self._append(TranscriptRole.SYSTEM, f"Could not inspect council evidence. {exc}",
+                             TranscriptStatus.FAILED)
+            elif self.evidence is replacing:
+                replacing.comparison_error(exc)
+
+    def _compare_evidence(self, arguments, selected_entry):
+        if self.evidence is not None and (self.inspection is None or self.inspection.done()):
+            self.inspection = asyncio.create_task(self._open_evidence(
+                shlex.join(arguments), replacing=self.evidence, selected_entry=selected_entry,
+            ))
 
     def _close_evidence(self, arguments=None):
         asyncio.get_running_loop().call_soon(self._finish_evidence, self.evidence, arguments)

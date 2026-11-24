@@ -6,6 +6,7 @@ import asyncio
 import json
 import sqlite3
 import unicodedata
+from functools import partial
 
 from avui.core import Rect, Visibility
 from avui.layout import Axis, Length
@@ -83,8 +84,9 @@ class _Passages(Stack):
 
 
 class CouncilEvidence:
-    def __init__(self, snapshot, close, *, draft=None):
+    def __init__(self, snapshot, close, *, draft=None, compare=None, selected_entry=None):
         self.snapshot = snapshot
+        self.compare = compare
         self.rows = snapshot["rows"]
         self.claim_indexes = {
             row["claim_id"]: i for i, row in enumerate(self.rows) if "claim_id" in row
@@ -107,7 +109,7 @@ class CouncilEvidence:
         self.panes = _Passages(self.original, self.counterpart)
         self.worker_read = WorkerReadDialog()
         self.read_task = None
-        self.read_actions = []
+        self.row_actions = []
         instructions = "↑↓ Choose · Enter opens · Tab to read · End for actions"
         if len(self.claim_indexes) >= 2:
             instructions = "↑↓ Choose · Space pin/clear · Enter opens · Tab to read"
@@ -132,7 +134,10 @@ class CouncilEvidence:
             self.selection.move_cursor(1)
             self.select(self.claim_indexes[pair[1]])
         elif self.rows:
-            self.select(0)
+            start = next((i for i, row in enumerate(self.rows) if row["entry_id"] == selected_entry), 0)
+            if start:
+                self.selection.move_cursor(start)
+            self.select(start)
         else:
             self.details.set_text("The selected round has no delivered or cited passages.")
             self._show_counterpart(False)
@@ -149,23 +154,37 @@ class CouncilEvidence:
             items.append({"id": index, "label": _display(label)})
         items.extend(
             {"id": index, "label": label}
-            for index, (label, _) in enumerate(self.read_actions + self.actions, len(self.rows))
+            for index, (label, _) in enumerate(self.row_actions + self.actions, len(self.rows))
         )
         self.selection.model.replace_all(items)
         self.root.set_tracks([Length.cells(1), Length.cells(min(5, len(items))), Length.cells(4), Length.fill(),
                               Length.cells(1), Length.cells(0)])
 
-    def _read_links(self, *rows):
-        from functools import partial
-
+    def _update_row_actions(self, *rows):
         actions = []
+        offered = set()
+        comparison = self.snapshot.get("replacement_preview_arguments")
         for row in rows:
             for read in row.get("worker_reads", []):
                 label = _display(f"Open {row['seat']}'s worker {read['member']} read · {read['id'][:8]}")
                 actions.append((label, partial(self._open_worker_read, row, read)))
-        if actions != self.read_actions:
-            self.read_actions = actions
+            entry_id = row["entry_id"]
+            if (self.compare and comparison and entry_id not in offered
+                    and row["entry_status"] == "changed" and "json_pointer" in row):
+                replacement = f"{entry_id}=#{row['json_pointer']}"
+                if replacement.isprintable():
+                    offered.add(entry_id)
+                    arguments = [*comparison, "--replace", replacement]
+                    for claim in self.snapshot.get("claim_pair", ()):
+                        arguments.extend(("--claim", claim))
+                    label = "Preview changed JSON value" if len(rows) == 1 else f"Preview {row['seat']}'s changed JSON value"
+                    actions.append((_display(label), partial(self.compare, arguments, entry_id)))
+        if actions != self.row_actions:
+            self.row_actions = actions
             self._populate()
+
+    def comparison_error(self, problem):
+        self._show(self.details, f"Could not compare the changed JSON value. {problem}")
 
     def _open_worker_read(self, row, read):
         if self.read_task is None or self.read_task.done():
@@ -194,14 +213,14 @@ class CouncilEvidence:
 
     def select(self, index):
         if index >= len(self.rows):
-            (self.read_actions + self.actions)[index - len(self.rows)][1]()
+            (self.row_actions + self.actions)[index - len(self.rows)][1]()
             return
         self.selected = index
         row = self.rows[index]
         claim = row.get("claim_id")
         if self.pinned_claim and claim and claim != self.pinned_claim:
             left = self.rows[self.claim_indexes[self.pinned_claim]]
-            self._read_links(left, row)
+            self._update_row_actions(left, row)
             self.claim_pair = (self.pinned_claim, claim)
             self._show_counterpart(True)
             self._show(self.details, "Compare claims\nEnter on the pinned claim to inspect its source.")
@@ -209,7 +228,7 @@ class CouncilEvidence:
             self._show(self.counterpart, self._claim_text(row))
             return
         self.claim_pair = None
-        self._read_links(row)
+        self._update_row_actions(row)
         self._show_counterpart(self.proposed is not None)
         details = [
             self._heading(row),

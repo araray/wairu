@@ -412,8 +412,14 @@ def test_json_pointer_replacement_rechecks_and_seals_the_selected_value(tmp_path
     duplicate = sources(*replacement, *replacement)
     assert duplicate.exit_code == 2 and "unique entry" in duplicate.output
 
-    snapshot = CliRunner().invoke(app, ["council", "inspect", identifier, "--allow-source", "config.json",
-                                       "--json", *replacement])
+    baseline = CliRunner().invoke(app, ["council", "inspect", identifier, "--allow-source", "config.json", "--json"])
+    assert baseline.exit_code == 0, (baseline.output, baseline.exception)
+    command = json.loads(baseline.stdout)["replacement_preview_arguments"]
+    expected = ["inspect", identifier, "--round", "1"]
+    if not workspace:
+        expected.extend(("--against", changed["compared_commit"]))
+    assert command == [*expected, "--allow-source", "config.json"]
+    snapshot = CliRunner().invoke(app, ["council", *command, "--json", *replacement])
     assert snapshot.exit_code == 0, (snapshot.output, snapshot.exception)
     inspected = json.loads(snapshot.stdout)
     [row] = inspected["rows"]

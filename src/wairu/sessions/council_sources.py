@@ -711,12 +711,17 @@ def _visible_passages(report, original, proposed):
 
 
 def refresh_arguments(report, allow_source, replace):
-    arguments = [
+    return [
         "review", report["council_id"], "refresh",
         "--seal", str(report["seal_seq"]),
         "--revision", str(report["brief_revision"]),
         "--comparison", report["comparison_sha256"],
+        *_source_arguments(report, allow_source, replace),
     ]
+
+
+def _source_arguments(report, allow_source, replace):
+    arguments = []
     if commit := report["compared_commit"]:
         arguments.extend(("--against", commit))
     if index := report.get("compared_index"):
@@ -789,12 +794,18 @@ def inspect_sources(
             if key not in citations:
                 rows.append(_evidence_row(seat, record, roles.get(name), entries[key], passages))
     refresh = None
+    replacement_preview = None
     if not recorded_only and opening.get("version") in OWNER_VERSIONS:
         live = CouncilReview(council_id, events).inspect()
         if live.get("boundary", {}).get("seal_seq") == report["seal_seq"]:
             arguments = refresh_arguments(report, allow_source, replace)
             if all(arg.isprintable() for arg in arguments):
                 refresh = arguments
+                if any(row["entry_status"] == "changed" and "json_pointer" in row for row in rows):
+                    replacement_preview = [
+                        "inspect", council_id, "--round", str(report["round"]),
+                        *_source_arguments(report, allow_source, replace),
+                    ]
     return {
         **{key: report[key] for key in (
             "council_id", "round", "seal_seq", "brief_revision", "original_commit",
@@ -807,6 +818,7 @@ def inspect_sources(
         **({"workspace_sources": True} if report.get("workspace_sources") else {}),
         "rows": rows,
         "refresh_arguments": refresh,
+        **({"replacement_preview_arguments": replacement_preview} if replacement_preview else {}),
     }
 
 

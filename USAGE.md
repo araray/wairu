@@ -3395,6 +3395,11 @@ comparison digest. Use `--replace 'ENTRY_ID=#'` for the root value or
 `--replace ENTRY_ID=FIRST-LAST` for a line range. The comparison must resolve
 the replacement before Wairu can approve it.
 
+In a running AVUI session, select a changed JSON citation and choose **Preview
+changed JSON value**. Wairu opens the comparison with the current value at
+the recorded pointer. From there, **Draft source refresh** puts the pinned
+approval in the composer for you to submit.
+
 ```sh
 first=$(wairu council run --preset migration --question "Which migration should we ship?" \
   --option expand-first --option cutover --review-between-rounds \

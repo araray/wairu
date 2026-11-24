@@ -42,7 +42,7 @@ def council_http(tmp_path):
                 "strongest_objection": "Reversal cost.",
                 "verification": "Run tests.",
             }
-            if wire["stream"]:
+            if wire.get("stream", False):
                 text = json.dumps(ballot)
                 middle = len(text) // 2
                 chunk = {
@@ -159,6 +159,48 @@ def require_metered_streams():
 
     if not getattr(LLMCore, "supports_scheduled_guarded_streams", False):
         pytest.skip("requires llmcore scheduled guarded streams")
+
+
+def test_terminal_previews_a_changed_json_value_before_drafting_approval(tmp_path, council_http):
+    pytest.importorskip("avui")
+    pytest.importorskip("semantiscan.indexing.passage_stream")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    source = tmp_path / "config.json"
+    source.write_text('{"policy":"initial-value"}')
+    first = council_http.cli(
+        "council", "run", "--question", "Which policy should we use?", "--option", "A", "--option", "B",
+        "--seat", "reader=aa-kimi/moonshot-v1-8k", "--seat", "critic=ab-deep/deepseek-chat",
+        "--source-workspace", "--cite-json", "reader=config.json#/policy", "--review-between-rounds", "--max-rounds", "2",
+    )
+    identifier = first["council_id"]
+    initial_calls = list(council_http.calls)
+    assert sum(path.endswith("/chat/completions") for path, _ in initial_calls) == 2
+    assert first["votes"] == {"A": 1, "B": 1}
+    source.write_text('{"decoy":"private-sibling","policy":"updated-value"}')
+    down_enter = b"\x1b[B\r"
+
+    def draft_approval():
+        assert council_http.calls == initial_calls
+        return down_enter
+
+    run_terminal_case(
+        [*council_http.exe, "run", "--tui-backend", "avui", "--engine", "lite",
+         "--provider", "aa-kimi", "--model", "moonshot-v1-8k"],
+        council_http.env,
+        [
+            (b"Enter sends", f"/council inspect {identifier} --allow-source config.json\r".encode()),
+            (b"Preview changed JSON value", down_enter),
+            (b"updated-value", draft_approval),
+            (b"/council review", b"\x03\x03"),
+            (b"Quit Wairu?", b"\t\r"),
+        ],
+        cwd=tmp_path,
+        dimensions=(32, 120),
+        line_input=False,
+    )
+    assert council_http.calls == initial_calls
+    assert council_http.cli("council", "show", identifier)["boundary"] == first["boundary"]
 
 
 @pytest.mark.parametrize(("with_role", "guarded_stream", "fixed"), [
