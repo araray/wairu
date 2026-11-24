@@ -13,7 +13,16 @@ from unittest.mock import AsyncMock
 import pytest
 
 from benchmarks import replacement
-from wairu.repl.route_picker import apply_route, choose_route, effort_choices, parse_model_reference, provider_choices
+from wairu.repl.model_catalog import discovered_models
+from wairu.repl.route_picker import (
+    apply_route,
+    choose_route,
+    effort_choices,
+    parse_model_reference,
+    prepare_provider_selection,
+    provider_choices,
+    route_candidates,
+)
 from wairu.repl.session import REPLSession
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import default_journal
@@ -79,6 +88,108 @@ async def test_selecting_explicit_openai_model_recovers_from_unavailable_startup
     assert fake.failures == []
 
 
+@pytest.mark.parametrize("source", ["environment", "vault", "public"])
+async def test_catalog_refresh_uses_the_bound_provider_and_retains_failed_inventory(tmp_path, monkeypatch, capsys, source):
+    from wairu import credentials
+
+    key = "fixture-discovery-key"
+    fake = Script()
+    listed = ["research-team/new-chat", "openai/text-embedding-3-small"]
+    public = source == "public"
+    if public:
+        listed.append("research-team/renderer")
+    requests = []
+    status = 200
+
+    class Handler(replacement.BaseHTTPRequestHandler):
+        def parse_request(self):
+            if not super().parse_request():
+                return False
+            if self.command != "GET":
+                return True
+            requests.append((self.path, self.headers.get("Authorization")))
+            if status == 200:
+                body = {"data": [
+                    {"id": item, "object": "model", "owned_by": "fixture",
+                     "architecture": {"output_modalities": ["image" if item.endswith("/renderer") else "text"]}}
+                    for item in listed
+                ]}
+            else:
+                body = {"error": {"message": "The key is rejected: " + key, "type": "invalid_request_error"}}
+            self.send(status, "application/json", json.dumps(body))
+            return False
+
+    monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
+    with replacement.serve(fake) as base:
+        config = setup_workspace(tmp_path, monkeypatch, base, startup="offline-startup", name="openrouter",
+                                 adapter="openrouter", model="fixture-default")
+        monkeypatch.setenv("WAIRU_PICKER_FIXTURE_KEY", key)
+        if public:
+            from llmcore.providers import openrouter_provider
+
+            config.write_text(config.read_text().replace(f"{base}/v1", openrouter_provider.OPENROUTER_BASE_URL))
+            monkeypatch.setattr(openrouter_provider, "OPENROUTER_MODELS_URL", f"{base}/v1/models")
+        elif source == "vault":
+            monkeypatch.delenv("WAIRU_PICKER_FIXTURE_KEY")
+
+            class Vault:
+                def persistent_collection(self):
+                    return "/session/fixture"
+
+                def status(self, binding):
+                    return "saved" if binding.instance == "openrouter" else "missing"
+
+                def lookup(self, binding):
+                    assert binding.instance == "openrouter" and binding.destination == base
+                    return key
+
+            monkeypatch.setattr(credentials, "SecretServiceKeyring", Vault)
+
+        session = REPLSession(config_path=config, provider="offline-startup", enable_tui=False)
+        await session.initialize()
+        assert session._llmcore is None
+        await session.process_input("/provider list")
+        assert not requests
+        assert "research-team/new-chat" not in route_candidates(session, "openrouter")
+
+        await session.process_input("/provider refresh openrouter")
+        first = capsys.readouterr().out
+        assert "1 listed by provider" in first and "1 added, 0 removed" in first
+        assert session.provider == "offline-startup" and session._llmcore is None
+
+        draft = await prepare_provider_selection(session, "openrouter")
+        try:
+            assert route_candidates(session, "openrouter", draft_client=draft)[:2] == [
+                "fixture-default", "research-team/new-chat",
+            ]
+            redirected = SimpleNamespace(config={"providers": {
+                "openrouter": {"type": "openrouter", "base_url": "http://127.0.0.1:1/v1"},
+            }})
+            assert not discovered_models(session, "openrouter", redirected)
+
+            status = 401
+            await session.process_input("/provider refresh openrouter")
+            failure = capsys.readouterr().out
+            assert "listing was rejected" in failure and key not in failure
+            assert "research-team/new-chat" in discovered_models(session, "openrouter", draft)
+
+            status = 200
+            listed[:] = ["research-team/replacement"]
+            await session.process_input("/provider refresh openrouter")
+            update = capsys.readouterr().out
+            assert "1 added, 1 removed" in update
+            choices = route_candidates(session, "openrouter", draft_client=draft)
+            assert choices[:2] == ["fixture-default", "research-team/replacement"]
+            assert "research-team/new-chat" not in choices
+            assert session._llmcore is None and not fake.requests
+        finally:
+            await draft.close()
+    if public:
+        assert requests == [("/v1/models?output_modalities=all&limit=1000&offset=0", None)] * 3
+    else:
+        assert requests == [("/v1/models", f"Bearer {key}")] * 3
+
+
 @pytest.mark.parametrize(("provider", "env_name", "separator", "model"), [
     ("openai", "OPENAI_API_KEY", "/", "gpt-6-luna"),
     ("openrouter", "OPENROUTER_API_KEY", ":", "thinkingmachines/inkling-2-mini"),
@@ -125,6 +236,10 @@ def test_installed_repl_switches_from_offline_startup_with_exported_key(
         transcript = tmp_path / "terminal.log"
         with Peer([str(entry), "run", "--engine", "lite"], env, tmp_path, 60, transcript) as peer:
             peer.terminal(b"wairu [")
+            if provider == "openrouter":
+                peer.send(b"/provider refresh openrouter\r")
+                peer.terminal(b"1 listed by provider")
+                peer.terminal(b"wairu [")
             peer.send(f"/model {provider}{separator}{model}\r".encode())
             peer.terminal(b"Route selected")
             peer.terminal(b"wairu [")
@@ -253,6 +368,40 @@ async def test_selecting_a_missing_provider_registers_it_and_uses_its_default(mo
     assert registered.model == "fixture-default"
 
 
+async def test_bulk_refresh_and_classic_picker_limit_requests_to_eligible_providers(monkeypatch):
+    from wairu import credentials
+    from wairu.repl import model_catalog
+
+    session = picker_session(monkeypatch)
+    session._llmcore.config = {"providers": {
+        "openrouter": {"type": "openrouter"}, "missing": {"type": "openai"},
+        "incomplete": {"type": "vllm"}, "unsupported": {"type": "anthropic"},
+    }}
+    monkeypatch.setattr(credentials, "credential_states", lambda session: {
+        "openrouter": "environment", "missing": "missing", "incomplete": "local", "unsupported": "saved",
+    })
+    fetch = AsyncMock(side_effect=[frozenset({"team/previous"}), frozenset({"team/new"})])
+    monkeypatch.setattr(model_catalog, "_fetch", fetch)
+    result, = await model_catalog.refresh_catalogs(session)
+    assert result.provider == "openrouter" and result.count == 1
+    fetch.assert_awaited_once_with("openrouter", {"type": "openrouter"})
+    assert (await model_catalog.refresh_catalogs(session, "missing"))[0].problem.startswith("Credentials required")
+    assert (await model_catalog.refresh_catalogs(session, "unsupported"))[0].problem.startswith("Live catalog is unavailable")
+    assert fetch.await_count == 1
+
+    replies = iter(("openrouter", ":refresh", "team/new"))
+    prompts = []
+
+    async def pick(text):
+        prompts.append(text)
+        return next(replies)
+
+    route = await choose_route(session, pick)
+    assert route.model == "team/new" and route.provider == "openrouter"
+    assert "team/new · listed by provider" in prompts[-1] and "team/previous" not in prompts[-1]
+    assert "1 added, 1 removed" in prompts[-1] and fetch.await_count == 2
+
+
 def test_model_parser_preserves_namespaces_and_tags(monkeypatch):
     session = picker_session(monkeypatch)
     assert parse_model_reference(session, "openrouter:thinkingmachines/inkling-2-mini") == (
@@ -272,12 +421,16 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
     from avui.render import Attr
     from avui.runtime import EventEmitter, VirtualClock
 
+    from wairu.repl import model_catalog
     from wairu.repl.commands import REPLCommandHandler
     from wairu.tui.avui_app import WairuAvui
 
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     session = picker_session(monkeypatch)
+    session._llmcore.config = {"providers": {"openrouter": {"type": "openrouter"}}}
+    fetch = AsyncMock(return_value=frozenset({"thinkingmachines/inkling-2-mini"}))
+    monkeypatch.setattr(model_catalog, "_fetch", fetch)
     session._command_handler = REPLCommandHandler(session)
     backend = HeadlessBackend(HeadlessConfig(Size(100, 24)))
     host = WairuAvui(session, backend)
@@ -315,8 +468,17 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         assert host.route_picker.list.activate_cursor()
         await until(lambda: "Choose a model on openrouter" in backend.plain_text())
         search = host.route_picker.search
-        search.set_text("=thinkingmachines/inkling-2-mini")
+        fetch.assert_not_awaited()
+        search.set_text(":refresh")
         assert search.submit()
+        await until(lambda: "1 listed by provider" in backend.plain_text())
+        fetch.assert_awaited_once()
+        assert session.model == "fixture-default"
+        search.set_text("inkling-2")
+        assert search.submit()
+        await until(lambda: "1 match for inkling-2" in backend.plain_text())
+        assert "thinkingmachines/inkling-2-mini · listed by provider" in backend.plain_text()
+        assert host.route_picker.list.activate_cursor()
         await until(lambda: "Choose effort" in backend.plain_text())
         assert host.route_picker.list.activate_cursor()
         await until(lambda: host.route_picker is None)

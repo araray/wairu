@@ -1,0 +1,204 @@
+"""Explicit, session-local discovery from configured llmcore providers."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+_INSTANCE = re.compile(r"[\w.-]+")
+MODEL_ID = re.compile(r"[^\s?#\x00-\x1f\x7f]+")
+CHAT_TYPES = frozenset({"chat", "multimodal"})
+# These adapter listings reach the configured API and surface failures.
+_LIVE_ADAPTERS = frozenset({"openai", "openrouter", "deepseek", "kimi", "moonshot", "vllm",
+                            "xai", "together", "groq", "mistral"})
+_SCOPE_FIELDS = ("base_url", "backend", "transport", "api_key_env_var", "organization", "project",
+                 "openrouter_backend")
+_DISCOVERY_TIMEOUT = 20
+_PARALLEL_DISCOVERIES = 4
+
+
+@dataclass(frozen=True)
+class ModelCatalog:
+    scope: str
+    models: frozenset[str]
+
+
+@dataclass(frozen=True)
+class CatalogRefresh:
+    provider: str
+    count: int = 0
+    added: int = 0
+    removed: int = 0
+    problem: str = ""
+
+    def __str__(self) -> str:
+        if self.problem:
+            return f"{self.provider} · {self.problem}"
+        return (f"{self.provider} · {self.count} listed by provider · "
+                f"{self.added} added, {self.removed} removed")
+
+
+def _configured(config):
+    providers = config.get("providers", {}) if config is not None else {}
+    if not isinstance(providers, Mapping):
+        return {}
+    return {name.lower(): dict(settings) for name, settings in providers.items()
+            if isinstance(name, str) and _INSTANCE.fullmatch(name) and isinstance(settings, dict)}
+
+
+def _adapter(name, settings):
+    return str(settings.get("type", name)).lower()
+
+
+def _catalog_scope(name, settings):
+    adapter = _adapter(name, settings)
+    scope = [name, adapter, *(settings.get(key) for key in _SCOPE_FIELDS)]
+    if adapter in {"openai", "openrouter", "xai", "together", "groq"}:
+        scope.extend(settings.get(field) or os.getenv(env) for field, env in (
+            ("base_url", "OPENAI_BASE_URL"), ("organization", "OPENAI_ORG_ID"), ("project", "OPENAI_PROJECT_ID"),
+        ))
+    return hashlib.sha256(json.dumps(scope, default=str).encode()).hexdigest()
+
+
+def discovered_models(session, name, client=None) -> frozenset[str]:
+    snapshot = getattr(session, "_model_catalogs", {}).get(name)
+    if snapshot is not None:
+        client = client if client is not None else getattr(session, "_llmcore", None)
+        settings = _configured(getattr(client, "config", {})).get(name)
+        if settings is not None and snapshot.scope == _catalog_scope(name, settings):
+            return snapshot.models
+    return frozenset()
+
+
+def invalidate_catalog(session, name):
+    catalogs = getattr(session, "_model_catalogs", None)
+    if catalogs is not None:
+        catalogs.pop(name, None)
+
+
+def _catalog_config(session, client):
+    from llmcore.api import LLMCore
+
+    from wairu.config import llmcore_config_path
+
+    client = client if client is not None else getattr(session, "_llmcore", None)
+    if client is not None:
+        return client.config
+    return LLMCore.load_config(llmcore_config_path(session.config_path))
+
+
+async def _list_models(instance, adapter, settings):
+    from llmcore.providers.openai_provider import OpenAIProvider
+    from llmcore.providers.openrouter_provider import OPENROUTER_BASE_URL
+
+    custom_url = settings.get("base_url")
+    if adapter == "openrouter" and custom_url and custom_url.rstrip("/") != OPENROUTER_BASE_URL.rstrip("/"):
+        # The native public OpenRouter catalog is independent of base_url.
+        return await OpenAIProvider.get_models_details(instance)
+    return await instance.get_models_details()
+
+
+def _text_models(details, namespaces):
+    from llmcore.model_cards import get_model_card_registry
+
+    registry = get_model_card_registry()
+    cards = {card.model_id: card for namespace in namespaces for card in registry.list_cards(provider=namespace)}
+    models = set()
+    for row in details:
+        if row.model_type not in CHAT_TYPES or not MODEL_ID.fullmatch(row.id) or not row.id.isprintable():
+            continue
+        outputs = row.metadata.get("output_modalities")
+        if isinstance(outputs, (list, tuple)) and outputs and "text" not in outputs:
+            continue
+        card = cards.get(row.id)
+        if card is None or (card.model_type in CHAT_TYPES and getattr(card, "status", None) != "retired"):
+            models.add(row.id)
+    return frozenset(models)
+
+
+async def _fetch(name, settings):
+    from llmcore.api import LLMCore
+    from llmcore.providers.base import adapter_name
+    from llmcore.providers.manager import ProviderManager
+
+    from wairu.credentials import llmcore_credential_options
+
+    adapter = _adapter(name, settings)
+    resolver = llmcore_credential_options(LLMCore.create).get("provider_api_key_resolver")
+    manager = ProviderManager(
+        {"providers": {name: settings}, "llmcore.default_provider": name},
+        **({"api_key_resolver": resolver} if resolver else {}),
+    )
+    try:
+        instance = manager.get_provider(name)
+        async with asyncio.timeout(_DISCOVERY_TIMEOUT):
+            details = await _list_models(instance, adapter, settings)
+        namespaces = dict.fromkeys((adapter, adapter_name(instance), name))
+        return _text_models(details, namespaces)
+    finally:
+        await manager.close_providers()
+
+
+def _listing_problem(exc):
+    cause = exc.__cause__ or exc.__context__
+    status = getattr(exc, "status_code", None) or getattr(cause, "status_code", None)
+    status = status or getattr(getattr(cause, "response", None), "status_code", None)
+    if status in (401, 403):
+        return "Model listing was rejected. Check /auth."
+    if status == 404:
+        return "The configured endpoint has no model listing."
+    return "Could not load models from the configured provider."
+
+
+async def refresh_catalogs(session, name: str | None = None, *, client=None) -> tuple[CatalogRefresh, ...]:
+    """Replace each successful provider inventory and retain earlier results on failure."""
+    from wairu.credentials import credential_states
+
+    if name is not None and not _INSTANCE.fullmatch(name):
+        raise ValueError("Use /provider refresh [INSTANCE].")
+    try:
+        config = _configured(await asyncio.to_thread(_catalog_config, session, client))
+    except Exception:
+        raise ValueError("Could not read the effective provider configuration.") from None
+    name = name.lower() if name is not None else None
+    if name is not None and name not in config:
+        raise ValueError("Unknown configured provider instance.")
+    if not config:
+        raise ValueError("No provider instances are configured.")
+    states = await asyncio.to_thread(credential_states, session)
+    batches = asyncio.Semaphore(_PARALLEL_DISCOVERIES)
+    catalogs = session._model_catalogs
+
+    async def refresh(provider):
+        settings = config[provider]
+        if _adapter(provider, settings) not in _LIVE_ADAPTERS:
+            return CatalogRefresh(provider, problem="Live catalog is unavailable for this adapter. Bundled models are still available.")
+        if states.get(provider) in {"missing", "locked"}:
+            return CatalogRefresh(provider, problem=f"Credentials required. Use /auth add {provider}.")
+        async with batches:
+            try:
+                models = await _fetch(provider, settings)
+            except TimeoutError:
+                return CatalogRefresh(provider, problem="Model listing timed out.")
+            except Exception as exc:
+                return CatalogRefresh(provider, problem=_listing_problem(exc))
+        scope = _catalog_scope(provider, settings)
+        previous = catalogs.get(provider)
+        old_models = previous.models if previous is not None and previous.scope == scope else frozenset()
+        catalogs[provider] = ModelCatalog(scope, models)
+        return CatalogRefresh(provider, len(models), len(models - old_models), len(old_models - models))
+
+    names = [name] if name is not None else [
+        provider for provider, settings in sorted(config.items())
+        if _adapter(provider, settings) in _LIVE_ADAPTERS
+        and states.get(provider) in {"configured key", "environment", "saved", "local"}
+        and (_adapter(provider, settings) != "vllm" or settings.get("base_url"))
+    ]
+    if not names:
+        raise ValueError("No configured providers with live listing and available credentials. Check /provider list.")
+    return tuple(await asyncio.gather(*(refresh(provider) for provider in names)))

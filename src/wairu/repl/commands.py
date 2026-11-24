@@ -916,20 +916,28 @@ class REPLCommandHandler:
     @command(
         "provider",
         aliases=("providers",),
-        options=("list",),
+        options=("list", "refresh"),
         help=(
             "Choose a provider, with key setup for missing credentials\n"
             "/provider             Open the provider picker\n"
             "/provider INSTANCE    Select that provider's default model\n"
-            "/provider list        List configured providers"
+            "/provider list        List configured providers\n"
+            "/provider refresh [INSTANCE]    Fetch the model list of one provider or all ready providers"
         ),
     )
     async def _cmd_provider(self, args: str) -> bool:
+        from wairu.repl.model_catalog import refresh_catalogs
         from wairu.repl.route_picker import apply_route, choose_route, current_route, provider_choices
 
         try:
             parts = shlex.split(args)
-            if not parts and getattr(self.session, "_ui", None) is None:
+            if parts and parts[0].casefold() == "refresh":
+                if len(parts) > 2:
+                    raise ValueError("Use /provider refresh [INSTANCE].")
+                results = await refresh_catalogs(self.session, parts[1] if len(parts) == 2 else None)
+                for result in results:
+                    console.print(Text(str(result), style="yellow" if result.problem else None))
+            elif not parts and getattr(self.session, "_ui", None) is None:
                 from prompt_toolkit import PromptSession
 
                 route = await choose_route(self.session, PromptSession().prompt_async, provider_only=True)

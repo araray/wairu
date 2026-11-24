@@ -421,6 +421,9 @@ async def register_provider_credential(session: Any, instance: str) -> tuple[boo
         if len(key) > 4096 or any(not 32 < ord(char) < 127 for char in key):
             return False, "The key must contain only visible ASCII characters without spaces."
         await asyncio.to_thread(vault.put, binding, key)
+        from wairu.repl.model_catalog import invalidate_catalog
+
+        invalidate_catalog(session, binding.instance)
         suffix = " The configured credential source still takes precedence." if _existing_source(binding, settings) else ""
         return True, f"Saved the credential for {binding.instance} in the system keyring.{suffix}"
     except CredentialError as exc:
@@ -459,6 +462,9 @@ async def handle_credentials(session: Any, args: str) -> str:
             return await asyncio.to_thread(_list_credentials, providers, vault)
         binding, _ = _require_binding(providers, fields[1])
         if await asyncio.to_thread(vault.remove, binding):
+            from wairu.repl.model_catalog import invalidate_catalog
+
+            invalidate_catalog(session, binding.instance)
             return f"Removed the saved credential for {binding.instance}. Reopen Wairu to stop using the current client."
         return f"No saved credential for {binding.instance} at the current destination."
     except CredentialError as exc:

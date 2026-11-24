@@ -265,6 +265,7 @@ class REPLSession:
 
         # Components initialized in initialize()
         self._llmcore: Optional[Any] = None  # LLMCore instance (handles confy config)
+        self._model_catalogs = {}
         self._config: Optional[Any] = None
         self._agent_state: Optional[Any] = None
         self._goal_manager: Optional[Any] = None

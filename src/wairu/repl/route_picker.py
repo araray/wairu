@@ -8,10 +8,10 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+from wairu.repl.model_catalog import CHAT_TYPES, MODEL_ID, discovered_models, refresh_catalogs
+
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
-_CHAT_TYPES = ("chat", "multimodal")
 _INSTANCE = re.compile(r"[\w.-]+")
-_MODEL = re.compile(r"[^\s?#\x00-\x1f\x7f]+")
 _PAGE = 24
 _NEEDS_KEY = {"missing", "locked"}
 
@@ -57,7 +57,7 @@ def _card(llm, provider, model):
 
 
 def route_candidates(session, provider: str | None = None, *, draft_client=None) -> list[str]:
-    """Read configured instance names or local text model IDs without network discovery."""
+    """Read configured providers, bundled text cards and the latest explicit refresh."""
     from wairu.credentials import configured_providers
 
     llm = draft_client if draft_client is not None else getattr(session, "_llmcore", None)
@@ -88,14 +88,16 @@ def route_candidates(session, provider: str | None = None, *, draft_client=None)
         default = instance.default_model
     models = {
         c.model_id for c in cards
-        if c.model_type in _CHAT_TYPES and getattr(c, "status", None) != "retired"
+        if c.model_type in CHAT_TYPES and getattr(c, "status", None) != "retired"
     }
     excluded = {c.model_id for c in cards if c.model_id not in models}
     current = current_route(session)
     preferred = [current.model] if current.provider == provider and current.model != "default" else []
     preferred.append(default)
     defaults = list(dict.fromkeys(model for model in preferred if model and model not in excluded))
-    return [*defaults, *sorted(models.difference(defaults), key=str.casefold)]
+    listed = discovered_models(session, provider, llm) - excluded
+    return [*defaults, *sorted(listed.difference(defaults), key=str.casefold),
+            *sorted(models.difference(defaults, listed), key=str.casefold)]
 
 
 async def provider_choices(session) -> list[ProviderChoice]:
@@ -235,7 +237,7 @@ async def apply_route(session, *, provider: str | None = None, model: str | None
     if model is None and not default_model:
         if provider == previous.provider and previous.model != "default":
             model = previous.model
-    if model is not None and not _MODEL.fullmatch(model):
+    if model is not None and not MODEL_ID.fullmatch(model):
         raise ValueError("Enter a valid model ID without spaces, query options or a fragment.")
     if effort not in (None, "default"):
         if reason := _effort_unavailable(session):
@@ -288,7 +290,7 @@ async def apply_worker_route(session, provider: str | None, model: str | None) -
         return None
     if getattr(session, "active_engine", None) != "lite" or swarm is None or llm is None:
         raise ValueError("Select a working Lite parent route with /model before setting the worker default.")
-    if provider is None or model is None or not _INSTANCE.fullmatch(provider) or not _MODEL.fullmatch(model):
+    if provider is None or model is None or not _INSTANCE.fullmatch(provider) or not MODEL_ID.fullmatch(model):
         raise ValueError("Use /secondary-model INSTANCE:MODEL with a configured provider instance.")
     await prepare_provider_selection(session, provider)
     route = _validate_route(session, llm, RouteChoice(provider, model), provider, model, "default")
@@ -303,10 +305,10 @@ async def apply_worker_route(session, provider: str | None, model: str | None) -
 def _validate_route(session, llm, previous, provider, model, effort) -> RouteChoice:
     _, instance = _provider(llm, provider)
     model = model if model is not None else instance.default_model
-    if not isinstance(model, str) or not _MODEL.fullmatch(model):
+    if not isinstance(model, str) or not MODEL_ID.fullmatch(model):
         raise ValueError("This provider has no default text model. Enter a model ID with /model.")
     card = _card(llm, instance, model)
-    if card is not None and card.model_type not in _CHAT_TYPES:
+    if card is not None and card.model_type not in CHAT_TYPES:
         raise ValueError("Choose a chat or multimodal model.")
     if effort is None:
         effort = previous.effort if (provider, model) == (previous.provider, previous.model) else None
@@ -325,7 +327,7 @@ def route_request(llm, provider: str, model: str, effort: str | None = None) -> 
     """Pin the configured instance even when llmcore has its own routing graph."""
     from llmcore.routing import Target
 
-    if not _INSTANCE.fullmatch(provider) or not _MODEL.fullmatch(model):
+    if not _INSTANCE.fullmatch(provider) or not MODEL_ID.fullmatch(model):
         raise ValueError("The selected route no longer has a valid provider and model ID.")
     if provider not in llm.get_available_providers():
         raise ValueError("The selected provider is unavailable. Choose another with /model.")
@@ -348,21 +350,28 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
     if not providers:
         raise ValueError("No provider instances are configured. Check llmcore configuration and /auth.")
 
-    async def choose(title: str, choices: list[str], *, labels=None, manual: bool = False) -> str | None:
+    async def choose(title: str, choices: list[str], *, labels=None, refresh=None) -> str | None:
         matches = choices
+        notice = ""
         while True:
             visible = matches[:_PAGE]
             lines = [title, *(f"  {n}. {labels[row] if labels else row}" for n, row in enumerate(visible, 1))]
             if len(matches) > _PAGE:
                 lines.append(f"Showing {_PAGE} of {len(matches)}. Type part of a name to filter.")
-            if manual:
-                lines.append("Enter = followed by a custom model ID.")
+            if refresh:
+                lines.append("Type :refresh to fetch models or =MODEL to enter a custom ID.")
+            if notice:
+                lines.append(notice)
             reply = (await prompt("\n".join([*lines, "Number or search, blank cancels > "]))).strip()
             if not reply:
                 return None
             if reply.isascii() and reply.isdecimal() and len(reply) < 10 and 1 <= int(reply) <= len(visible):
                 return visible[int(reply) - 1]
-            if manual and reply.startswith("="):
+            if refresh and reply == ":refresh":
+                choices, labels, notice = await refresh()
+                matches = choices
+                continue
+            if refresh and reply.startswith("="):
                 return reply[1:].strip()
             if reply in choices:
                 return reply
@@ -376,9 +385,18 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
         if provider_only:
             return await apply_route(session, provider=provider, default_model=True, effort="default")
         draft_client = await prepare_provider_selection(session, provider)
-        model = await choose(
-            f"Choose a model on {provider}", route_candidates(session, provider, draft_client=draft_client), manual=True,
-        )
+
+        def models():
+            choices = route_candidates(session, provider, draft_client=draft_client)
+            listed = discovered_models(session, provider, draft_client)
+            return choices, {key: f"{key} · listed by provider" if key in listed else key for key in choices}
+
+        async def refresh():
+            result, = await refresh_catalogs(session, provider, client=draft_client)
+            return (*models(), str(result))
+
+        choices, labels = models()
+        model = await choose(f"Choose a model on {provider}", choices, labels=labels, refresh=refresh)
         if model is None:
             return None
         if worker:

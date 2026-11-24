@@ -11,6 +11,7 @@ from avui.render import Attr, Style
 from avui.widget import WidgetConfig
 from avui.widgets import AgentComposer, AgentComposerConfig, Label, ListView, Stack
 
+from wairu.repl.model_catalog import discovered_models, refresh_catalogs
 from wairu.repl.route_picker import (
     apply_route,
     apply_worker_route,
@@ -150,24 +151,44 @@ class RoutePicker:
             self.pending = None
 
     def models(self, provider):
-        models = route_candidates(self.session, provider, draft_client=self.draft_client)
-        self._show_models(provider, models, "")
+        self._show_models(provider, "")
 
-    def _show_models(self, provider, models, query):
+    def _show_models(self, provider, query, notice=""):
         def search(text, done):
             value = text.strip()
-            asyncio.get_running_loop().call_soon(self._model_query, provider, models, value)
+            asyncio.get_running_loop().call_soon(self._model_query, provider, value)
             done(True, "")
 
-        choices = [(model, partial(self.select_model, provider, model)) for model in models if query.casefold() in model.casefold()]
-        suffix = f" · {len(choices)} matches for {query}" if query else f" · {len(choices)} local models"
+        models = route_candidates(self.session, provider, draft_client=self.draft_client)
+        listed = discovered_models(self.session, provider, self.draft_client)
+        choices = [(f"{model} · listed by provider" if model in listed else model,
+                    partial(self.select_model, provider, model)) for model in models if query.casefold() in model.casefold()]
+        count = len(choices)
+        suffix = f" · {count} {'match' if count == 1 else 'matches'} for {query}" if query else f" · {count} models"
+        choices.append(("Refresh from provider", partial(self.refresh, provider, query)))
         self._menu(f"Choose a model on {provider}{suffix}", choices, search=search, back=self.providers)
+        self.hint.set_text(notice or "↑↓ Choose · Tab searches · :refresh fetches models · =MODEL enters an ID")
 
-    def _model_query(self, provider, models, query):
+    def _model_query(self, provider, query):
         if query.startswith("="):
             self._activate(partial(self.select_model, provider, query[1:].strip()))
+        elif query == ":refresh":
+            self._activate(partial(self.refresh, provider, ""))
         else:
-            self._show_models(provider, models, query)
+            self._show_models(provider, query)
+
+    def refresh(self, provider, query):
+        self.hint.set_text(f"Fetching models from {provider}…")
+        self.pending = asyncio.create_task(self._refresh_models(provider, query))
+
+    async def _refresh_models(self, provider, query):
+        try:
+            result, = await refresh_catalogs(self.session, provider, client=self.draft_client)
+            self._show_models(provider, query, str(result))
+        except ValueError as exc:
+            self.hint.set_text(str(exc))
+        finally:
+            self.pending = None
 
     def select_model(self, provider, model):
         if self.worker:

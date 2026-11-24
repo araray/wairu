@@ -3089,6 +3089,14 @@ effort. A typed route uses `INSTANCE:MODEL`, so slashes in model IDs are
 preserved. The older `INSTANCE/MODEL` spelling also works for configured
 instances.
 
+Use `/provider refresh INSTANCE` to fetch that configured provider's model
+list. Omit the instance to refresh ready providers that support live listing.
+Inside `/model`, type `:refresh` in the model search or choose **Refresh from
+provider** in AVUI. The picker keeps the current and configured defaults first,
+then shows provider-listed IDs and bundled models. Wairu keeps successful
+listings for the current run, even if a later refresh fails. Refresh leaves the
+active route alone and does not send a chat request.
+
 ```text
 /model openai:gpt-6-luna
 /model openrouter:thinkingmachines/inkling-2-mini
