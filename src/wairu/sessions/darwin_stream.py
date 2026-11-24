@@ -368,7 +368,6 @@ async def stream_cognitive_updates(
     provider: Optional[str] = None,
     model: Optional[str] = None,
     context: str = "",
-    approval_callback: Optional[Callable[[str], bool]] = None,
     persona: Optional[str] = None,
     skip_validation: bool = True,
 ) -> AsyncIterator[dict[str, Any]]:
@@ -384,13 +383,11 @@ async def stream_cognitive_updates(
         provider: Optional provider override.
         model: Optional model override.
         context: Optional prompt augmentation stamped onto the state.
-        approval_callback: Optional ``(prompt) -> bool`` HITL callback —
-            llmcore consults it on its activity-fallback execution path.
         persona: Optional llmcore persona id (F7) applied to the agent_state
             (``None`` = default persona).
         skip_validation: Bypass llmcore's internal VALIDATE safety phase
-            (default True).  wairu already governs every tool call at its
-            bridged handler — HITL approval, SF-1 moderation, the F7 persona
+            (default True). Wairu governs plugin tools at its bridged
+            handler — HITL approval, SF-1 moderation, the F7 persona
             allowlist, and F3 pre/post-tool hooks — so llmcore's separate
             LLM safety-validator is redundant and, worse, non-deterministically
             REJECTS legitimate tool calls (registry + safety judge), which
@@ -423,7 +420,6 @@ async def stream_cognitive_updates(
         "max_iterations": max_iterations,
         "provider_name": provider,
         "model_name": model,
-        "approval_callback": approval_callback,
         "skip_validation": skip_validation,
     }
     agents_config = getattr(single_agent, "_agents_config", None)

@@ -1,7 +1,7 @@
 """Exercise the production headless entry point and llmcore down to the provider boundary."""
 
 import json
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from typer.testing import CliRunner
 
@@ -98,3 +98,81 @@ def test_real_llmcore_preserves_tool_evidence_and_metering(tmp_path, monkeypatch
     assert [c["name"] for c in output["tool_calls"]] == ["read_file_lines", "patch_file"]
     assert output["tokens_used"] > 0
     assert (tmp_path / "input.txt").read_text() == "updated\n"
+
+
+def test_headless_darwin_rejects_text_activity_outside_the_tool_bridge(tmp_path, monkeypatch):
+    from llmcore.agents.cognitive.phases import act, think
+    from llmcore.providers.base import BaseProvider
+    from llmcore.providers.manager import ProviderManager
+
+    from wairu.cli.main import app
+
+    legacy_activity = AsyncMock(side_effect=AssertionError("unmediated activity path entered"))
+    monkeypatch.setattr(act, "_act_phase_with_activities", legacy_activity)
+    think_error = Mock()
+    monkeypatch.setattr(think.logger, "error", think_error)
+
+    provider = AsyncMock(spec=BaseProvider)
+    provider.get_name.return_value = "fixture"
+    provider.default_model = "review-model"
+    provider.get_max_context_length.return_value = 32000
+    provider.get_supported_parameters.return_value = {}
+    provider.count_tokens.side_effect = lambda text, model=None: len(text.split())
+    provider.count_message_tokens.side_effect = lambda messages, model=None: sum(
+        len((msg.content or "").split()) for msg in messages
+    )
+    provider.extract_response_content.side_effect = lambda raw: raw["message"]["content"]
+    native_attempts = []
+    text_attempts = []
+
+    async def reject_native_tools(*, tools=None, context, **kwargs):
+        if tools:
+            native_attempts.append({tool.name for tool in tools})
+            raise ValueError("fixture model does not support tools")
+        content = "{}"
+        if "native function calling is not available" in context[0].content:
+            text_attempts.append(True)
+            content = (
+                "<activity_request><activity>think_aloud</activity>"
+                "<parameters><thought>fixture</thought></parameters></activity_request>"
+            )
+        return {"message": {"role": "assistant", "content": content}}
+
+    provider.chat_completion.side_effect = reject_native_tools
+
+    def load_fixture(manager):
+        manager._providers["fixture"] = provider
+        manager._default_provider_name = "fixture"
+
+    monkeypatch.setattr(ProviderManager, "_load_configured_providers", load_fixture)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    config = tmp_path / "fixture.toml"
+    config.write_text(
+        '[wairu]\ndefault_provider="fixture"\ndefault_model="review-model"\n'
+        '[wairu.darwin]\nheadless_max_iterations=1\nskip_validation=true\n'
+        '[llmcore]\ndefault_provider="fixture"\ndefault_model="review-model"\n'
+        '[agents.activities]\nenabled=true\n'
+        '[agents.capability_check]\nstrict_mode=false\n'
+        '[storage.vector]\ntype=""\n'
+        f'[storage.session]\ntype="json"\npath={json.dumps(str(tmp_path / "sessions"))}\n'
+        "[embedding]\nenabled=false\n"
+    )
+
+    result = CliRunner().invoke(app, [
+        "--config", str(config), "-p", "Read the workspace file",
+        "--engine", "darwin", "--permission-mode", "approve-all", "--output-format", "json",
+    ])
+
+    assert result.exit_code == 1, (result.output, result.exception)
+    outcome = json.loads(result.stdout)
+    assert outcome["engine"] == "darwin" and outcome["terminal_mode"] == "interrupted"
+    assert outcome["tool_calls"] == []
+    assert any("read_file_lines" in names for names in native_attempts)
+    assert text_attempts
+    assert any(
+        "Darwin text activity does not name a tool available through Wairu" in str(call.args[0])
+        for call in think_error.call_args_list
+    )
+    legacy_activity.assert_not_awaited()

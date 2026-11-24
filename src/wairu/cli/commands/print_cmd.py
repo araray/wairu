@@ -575,7 +575,6 @@ async def _run_headless(
                 approval_callback=approval_callback,
                 hooks=hooks,
                 moderation=moderation,
-                permission_mode=permission_mode,
                 darwin_config=darwin_config or {},
                 output_format=output_format,
                 attachments=attachments,
@@ -807,7 +806,6 @@ async def _run_headless_darwin(
     approval_callback: ApprovalCallback,
     hooks: Optional[Any],
     moderation: Optional[Any],
-    permission_mode: str,
     darwin_config: dict[str, Any],
     output_format: str,
     attachments: Optional[list[dict[str, Any]]],
@@ -867,7 +865,6 @@ async def _run_headless_darwin(
             moderation=moderation,
             skip_validation=skip_validation,
             max_iterations=max_iterations,
-            activity_fallback_approves=(permission_mode == "approve-all"),
             rune_catalog=rune_catalog,
             persona_tool_allow=persona_tool_allow,
         )

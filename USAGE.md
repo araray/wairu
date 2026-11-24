@@ -6010,6 +6010,11 @@ the resolved file and its byte revision.
 If the target or its contents change while the prompt is open, Wairu rejects
 the edit and asks the model to read the current file before proposing another.
 
+Darwin accepts native tool calls and text requests that llmcore translates
+to registered tools. Wairu's REPL, headless, and fly sessions reject text
+requests that would use llmcore's separate activity executor. That executor
+has its own approval policy.
+
 ## Plugin & Tool Catalog
 
 Built-in plugins are loaded automatically; toggle them with `wairu plugin` and

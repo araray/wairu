@@ -1176,20 +1176,6 @@ async def _run_darwin_streaming_loop(
     stop_reason: str | None = None
     prompt_augmentation = ""
 
-    def approval_callback(prompt: str) -> bool:
-        """Interactive HITL prompt for llmcore's activity-fallback path."""
-        progress.stop()
-        try:
-            console.print(
-                Panel(str(prompt), title="Darwin approval", border_style="yellow")
-            )
-            answer = console.input("[bold]Approve? (y/n):[/bold] ")
-            return answer.strip().lower() in ("y", "yes")
-        except (EOFError, KeyboardInterrupt):
-            return False
-        finally:
-            progress.start()
-
     with Progress(
         SpinnerColumn(),
         TextColumn("[progress.description]{task.description}"),
@@ -1228,7 +1214,6 @@ async def _run_darwin_streaming_loop(
             stream = session.run_darwin_streaming(
                 prompt_augmentation=prompt_augmentation,
                 max_iterations=max_iterations - iteration,
-                approval_callback=approval_callback,
             )
             # aclosing → breaking on a limit deterministically closes the
             # stream (and llmcore's generator underneath) instead of

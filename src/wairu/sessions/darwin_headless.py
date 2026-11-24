@@ -92,7 +92,6 @@ async def run_headless_darwin_turn(
     moderation: Optional[Any] = None,
     skip_validation: bool = True,
     max_iterations: int = 10,
-    activity_fallback_approves: bool = False,
     rune_catalog: Optional[Any] = None,
     persona_tool_allow: Optional[list[str]] = None,
 ) -> DarwinHeadlessResult:
@@ -115,11 +114,6 @@ async def run_headless_darwin_turn(
         skip_validation: Bypass llmcore's internal VALIDATE phase (default
             True — wairu already gates every tool at the bridged handler).
         max_iterations: Darwin iteration budget for this turn.
-        activity_fallback_approves: Value returned by the synchronous
-            activity-fallback HITL callback llmcore may consult on its
-            no-matching-tool path.  Headless has no human, so this defaults
-            to ``False`` (fail-closed) and is set ``True`` only under an
-            ``approve-all`` policy.
         rune_catalog: Optional W3
             :class:`~wairu.plugins.rune_catalog.RuneCatalog` — stamps the
             rune-carried policy onto the definitions before bridging.
@@ -197,14 +191,11 @@ async def run_headless_darwin_turn(
         logger.info("Headless Darwin: bridged %d tool(s)", count)
 
     try:
-        from llmcore.agents.cognitive.models import EnhancedAgentState
+        from wairu.sessions.darwin_state import WairuDarwinState
 
-        state = EnhancedAgentState(goal=prompt, session_id=session_id)
+        state = WairuDarwinState(goal=prompt, session_id=session_id)
     except Exception as e:
         raise DarwinUnavailable("llmcore EnhancedAgentState unavailable") from e
-
-    def _activity_approval(_prompt: str) -> bool:
-        return activity_fallback_approves
 
     iterations = 0
     final_error: Optional[str] = None
@@ -218,7 +209,6 @@ async def run_headless_darwin_turn(
         max_iterations=max_iterations,
         provider=provider,
         model=model,
-        approval_callback=_activity_approval,
         skip_validation=skip_validation,
     )
     try:

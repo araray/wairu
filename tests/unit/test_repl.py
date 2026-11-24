@@ -1248,66 +1248,6 @@ class TestCostCommandTally:
         assert "Last turn" not in out
 
 
-class TestDarwinActivityApproval:
-    """The darwin activity-fallback approval callback must be UI-aware.
-
-    llmcore invokes this callback synchronously on the event-loop thread; a
-    blocking ``console.input()`` under the Textual TUI would freeze the app, so
-    with a UI bridge attached it must degrade fail-closed without touching
-    stdin instead.
-    """
-
-    @staticmethod
-    def _session():
-        return REPLSession(session_id="darwin-approval", enable_tui=False)
-
-    def test_ui_attached_degrades_without_blocking_input(self, monkeypatch):
-        """With a UI bridge, the callback never calls the blocking
-        ``console.input()`` — it surfaces a system message and denies."""
-        from wairu.repl import session as session_mod
-
-        s = self._session()
-        s._ui = MagicMock()
-
-        # Fail loudly if the callback ever reaches the blocking stdin prompt.
-        blocking = MagicMock(side_effect=AssertionError("console.input() called under TUI"))
-        monkeypatch.setattr(session_mod.console, "input", blocking)
-
-        result = s._darwin_activity_approval("Activity 'x' requires approval.\nApprove?")
-
-        assert result is False  # fail-closed deny
-        blocking.assert_not_called()
-        s._ui.system.assert_called_once()
-        msg = s._ui.system.call_args.args[0]
-        assert "auto-denied" in msg
-        assert "Activity 'x'" in msg
-
-    def test_no_ui_uses_console_input(self, monkeypatch):
-        """In the plain REPL (no UI bridge) the interactive prompt is used."""
-        from wairu.repl import session as session_mod
-
-        s = self._session()
-        assert s._ui is None
-
-        monkeypatch.setattr(session_mod.console, "input", lambda *a, **k: "y")
-        assert s._darwin_activity_approval("approve?") is True
-
-        monkeypatch.setattr(session_mod.console, "input", lambda *a, **k: "n")
-        assert s._darwin_activity_approval("approve?") is False
-
-    def test_no_ui_eof_denies(self, monkeypatch):
-        """EOF/interrupt at the prompt fails closed (deny)."""
-        from wairu.repl import session as session_mod
-
-        s = self._session()
-
-        def _raise(*_a, **_k):
-            raise EOFError
-
-        monkeypatch.setattr(session_mod.console, "input", _raise)
-        assert s._darwin_activity_approval("approve?") is False
-
-
 class TestCleanAssistantText:
     """The REPL strips reasoning blocks + control tokens from displayed replies."""
 

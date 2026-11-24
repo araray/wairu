@@ -2094,8 +2094,12 @@ class AutonomousSession:
             persona_id = self._persona_llmcore_id()
             if persona_id:
                 run_kwargs["persona"] = persona_id
-            if self._agent_state is not None:
-                run_kwargs["agent_state"] = self._agent_state
+            from wairu.sessions.darwin_state import bind_darwin_state
+
+            self._agent_state = bind_darwin_state(
+                self._agent_state, goal=self.goal, session_id=run_kwargs["session_id"],
+            )
+            run_kwargs["agent_state"] = self._agent_state
 
             result = await self._darwin_manager.run(**run_kwargs)
             result_agent_state = self._result_value(result, "agent_state", None)
@@ -2218,7 +2222,6 @@ class AutonomousSession:
         self,
         prompt_augmentation: str = "",
         max_iterations: Optional[int] = None,
-        approval_callback: Optional[Any] = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream Darwin cognitive iterations as Wairu iteration-result dicts (F4).
 
@@ -2247,11 +2250,6 @@ class AutonomousSession:
                 (e.g. the approved-tool retry note).
             max_iterations: Darwin iteration budget for this segment
                 (default: the session's ``max_iterations``).
-            approval_callback: Optional ``(prompt) -> bool`` HITL callback
-                forwarded to llmcore's activity-fallback execution path.
-                Plugin-tool approval continues to flow through the bridged
-                handlers (``pending_tool_approval`` + :meth:`approve_tool`),
-                unchanged from the bounded path.
         """
         if self._darwin_manager is None or not self.darwin_streaming_available:
             result = await self.run_iteration(prompt_augmentation=prompt_augmentation)
@@ -2264,23 +2262,17 @@ class AutonomousSession:
         if budget <= 0:
             return
 
+        from wairu.sessions.darwin_state import bind_darwin_state
         from wairu.sessions.darwin_stream import stream_cognitive_updates
 
-        if self._agent_state is None:
-            try:
-                from llmcore.agents.cognitive.models import EnhancedAgentState
-
-                self._agent_state = EnhancedAgentState(
-                    goal=self.goal,
-                    session_id=f"fly-{self.session_id}",
-                )
-            except Exception as e:
-                logger.debug("Darwin streaming state creation failed: %s", e)
+        self._agent_state = bind_darwin_state(
+            self._agent_state, goal=self.goal, session_id=f"fly-{self.session_id}",
+        )
 
         self._darwin_pending_tool_approval = []
         self._reset_darwin_tool_results()
-        # [wairu.darwin] skip_validation (default True): wairu governs every
-        # tool at its bridged handler, so llmcore's internal VALIDATE phase is
+        # [wairu.darwin] skip_validation (default True): Wairu governs plugin
+        # tools at its bridged handler, so llmcore's internal VALIDATE phase is
         # redundant; set False to re-enable it as an extra safety layer.
         sv = self._wairu_config_section("darwin").get("skip_validation")
         if sv is None:
@@ -2298,7 +2290,6 @@ class AutonomousSession:
             provider=self.provider,
             model=self.model,
             context=prompt_augmentation,
-            approval_callback=approval_callback,
             # F7: apply the persona to the Darwin cognitive cycle when the
             # profile maps to an llmcore builtin (None = default persona).
             persona=self._persona_llmcore_id(),

@@ -257,8 +257,6 @@ class TestStreamingSurface:
         cycle = FakeCycle([make_update(), make_update(iteration=2, is_final=True)])
         manager = make_darwin_manager(cycle)
         state = make_agent_state()
-        callback = MagicMock()
-
         updates = await collect(
             stream_cognitive_updates(
                 manager,
@@ -268,7 +266,6 @@ class TestStreamingSurface:
                 max_iterations=7,
                 provider="ollama",
                 model="m",
-                approval_callback=callback,
             )
         )
 
@@ -280,7 +277,6 @@ class TestStreamingSurface:
         assert kwargs["max_iterations"] == 7
         assert kwargs["provider_name"] == "ollama"
         assert kwargs["model_name"] == "m"
-        assert kwargs["approval_callback"] is callback
         assert cycle.closed is True
 
     async def test_stream_raises_when_surface_missing(self):
@@ -410,12 +406,29 @@ class TestRunDarwinStreaming:
         await collect(darwin_session.run_darwin_streaming(prompt_augmentation="retry"))
         assert darwin_session._agent_state.context == "retry"
 
-    async def test_approval_callback_forwarded(self, darwin_session):
+    async def test_resuming_stream_clears_legacy_activities(self, darwin_session):
+        from llmcore.agents.cognitive.models import EnhancedAgentState
+        from llmcore.models import ToolCall
+
+        state = EnhancedAgentState(goal="saved work")
+        state.set_working_memory("use_activity_execution", True)
+        state.set_working_memory("using_activity_fallback", True)
+        state.set_working_memory("pending_activities_text", "saved proposal")
+        state.set_working_memory("parsed_activity_requests", ["saved proposal"])
+        state.set_working_memory("unrelated", "retained")
+        state.pending_tool_call = ToolCall(id="old", name="activity:example", arguments={})
+        darwin_session._agent_state = state
         cycle = FakeCycle([make_update(is_final=True, status="complete")])
         wire_streaming(darwin_session, cycle)
-        callback = MagicMock()
-        await collect(darwin_session.run_darwin_streaming(approval_callback=callback))
-        assert cycle.calls[0]["approval_callback"] is callback
+        await collect(darwin_session.run_darwin_streaming())
+        state = darwin_session._agent_state
+        assert cycle.calls[0]["agent_state"] is state
+        assert state.get_working_memory("use_activity_execution") is True
+        assert state.get_working_memory("using_activity_fallback") is False
+        assert state.get_working_memory("pending_activities_text") is None
+        assert state.get_working_memory("parsed_activity_requests") is None
+        assert state.get_working_memory("unrelated") == "retained"
+        assert state.pending_tool_call is None
 
     async def test_skip_validation_passed_by_default(self, darwin_session):
         """wairu drives the cycle with skip_validation=True — its bridged

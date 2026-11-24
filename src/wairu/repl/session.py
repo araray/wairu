@@ -2352,10 +2352,10 @@ class REPLSession:
             max_iterations = 10
 
         try:
-            from llmcore.agents.cognitive.models import EnhancedAgentState
+            from wairu.sessions.darwin_state import WairuDarwinState
 
             darwin_session_id = f"repl-darwin-{self.session_id}"
-            state = EnhancedAgentState(goal=message, session_id=darwin_session_id)
+            state = WairuDarwinState(goal=message, session_id=darwin_session_id)
         except Exception as e:
             logger.warning(f"REPL Darwin state unavailable: {e}")
             self._darwin_unavailable = True
@@ -2375,7 +2375,6 @@ class REPLSession:
             max_iterations=max_iterations,
             provider=self.provider,
             model=self.model,
-            approval_callback=self._darwin_activity_approval,
             skip_validation=skip_validation,
         )
         # The legacy cycle can act before its first update. Only pre-cycle
@@ -2489,41 +2488,6 @@ class REPLSession:
         except Exception as e:
             logger.debug(f"Darwin approval context skipped: {e}")
             return None
-
-    def _darwin_activity_approval(self, prompt: str) -> bool:
-        """Synchronous HITL prompt for llmcore's activity-fallback path.
-
-        llmcore's activity executor invokes this callback *synchronously* from
-        inside the running cognitive-cycle coroutine — i.e. on the event-loop
-        thread.  In the plain REPL that thread is free to block on
-        ``console.input()``.  Under the full-screen Textual TUI, however, stdin
-        is owned by Textual's input driver and this callback runs on the app's
-        event loop, so a blocking ``input()`` here would freeze the whole UI
-        (deadlock) with no way for the user to answer.  A modal cannot be
-        awaited from a synchronous on-loop callback either, so when a UI bridge
-        is attached we degrade fail-closed: surface the request as a system
-        message and deny the activity (consistent with the EOF/interrupt branch
-        below and :meth:`_repl_approve_tool`).
-        """
-        if self._ui is not None:
-            self._ui.system(
-                "[yellow]⚠ Darwin activity approval required but interactive "
-                "prompting is unavailable in the TUI — auto-denied:[/yellow]\n"
-                f"{prompt}"
-            )
-            return False
-        renderer = self._stream_renderer
-        if renderer is not None:
-            renderer.pause()
-        try:
-            console.print(f"\n[yellow]⚠ Darwin approval required:[/yellow]\n{prompt}")
-            answer = console.input("Approve? [y/N] ")
-            return answer.strip().lower() in ("y", "yes")
-        except (EOFError, KeyboardInterrupt):
-            return False
-        finally:
-            if renderer is not None:
-                renderer.resume()
 
     def _usage_tally(self) -> Optional[Any]:
         """The dispatcher's session :class:`UsageTally`, or ``None`` (F12)."""
