@@ -2958,8 +2958,8 @@ how the requesting voter assessed it. [Evidence request design](docs/COUNCIL_EVI
 
 ### Preview what evidence a council will receive
 
-When `--preview-roster` includes `--swarm-evidence`, `--cite`, `--cite-read`,
-`--cite-index` or `--cite-search`, it also returns `evidence_preview`. Check the
+When `--preview-roster` includes `--swarm-evidence`, `--cite`, `--cite-json`,
+`--cite-read`, `--cite-index` or `--cite-search`, it also returns `evidence_preview`. Check the
 swarm batch, members and journal cursor under `swarm`. Check `sources.seats` for
 each voter's passage IDs and `sources.entries` for the corresponding paths,
 revisions and byte ranges. The preview shows receipt and ranking references
@@ -2989,7 +2989,8 @@ Use `/council pick BATCH` to open a known batch. To use a historical read, add
 
 ### Cite uncommitted workspace files
 
-Add `--source-workspace` to `wairu council run` with `--cite` or `--cite-read`.
+Add `--source-workspace` to `wairu council run` with `--cite`, `--cite-json`
+or `--cite-read`.
 In AVUI, switch **Source** to **current workspace** under **Worker reads**, or
 start with `/council pick --source-workspace`. A confirmed worker read requires
 the same full-file digest and display rows as the original read. Preview
@@ -3302,7 +3303,7 @@ The search, consultation, revocation and inspection commands also work with
 
 ### Compare Git and indexed evidence in one council
 
-Combine `--cite` or `--cite-read` with `--cite-index` on the same council.
+Combine `--cite`, `--cite-json` or `--cite-read` with `--cite-index` on the same council.
 `--source-ref` selects the Git commit. Each `--cite-index` names a chunk
 from the registered generation. A seat can receive either kind of evidence
 or both. Each source retains its own byte coordinates and revision.
@@ -3366,6 +3367,24 @@ git_source_max_mib = 64
 ```
 
 The setting applies to new citations and live comparisons in the CLI, REPL, and AVUI. Accepted refreshes resume from the frozen packet. The streaming path verifies each granted blob in blocks and checks quotes and replacement lines in the same scan.
+
+Use `--cite-json 'analyst=config.json#/database/timeout'` with `council run`,
+`council poll`, or their `/council` equivalents to grant one exact JSON value.
+Git `HEAD` is the default. Select another commit with `--source-ref`, or use
+`--source-workspace` for the current working copy. Repeat `--cite-json` to
+grant additional values. `--preview-roster` shows the recorded pointer and byte
+range before a run. Pointer syntax follows RFC 6901. Use `~1` for `/`, `~0` for
+`~`, and `0` for the first array element. An empty pointer after `#` selects
+the root value. Use a relative source path without `#`.
+
+Wairu parses up to 8 MiB of UTF-8 JSON per file, with up to 128 levels of
+nesting and 2,048 UTF-8 bytes per pointer. Duplicate keys and invalid JSON
+fail admission. The evidence preserves original spelling and whitespace
+inside the selected value. The 64 KiB packet limit still applies. Comparisons
+re-resolve the pointer in the granted revision. Identical bytes at a new offset
+are reanchored. A changed or missing value requires review even if its old
+text appears under another key. To explicitly replace a value with a line
+range, use `--replace ENTRY_ID=FIRST-LAST` during comparison and refresh.
 
 ```sh
 first=$(wairu council run --preset migration --question "Which migration should we ship?" \

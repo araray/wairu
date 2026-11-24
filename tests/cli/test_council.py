@@ -1,6 +1,7 @@
 """Offline council runs through the public CLI and shared Grimoire pack."""
 
 import json
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -217,6 +218,116 @@ def test_facilitator_order_uses_roster_when_all_ballots_are_private(tmp_path, mo
     memo = json.loads(result.stdout)
     assert memo["voting_order"] == {"seats": ["one", "two"], "source": "roster", "reason": "no_source_ballots"}
     assert [target for _, target, _ in provider.calls] == ["p:a#p", "q:b#q"] * 2
+
+
+@pytest.mark.parametrize("workspace", [False, True], ids=["git", "workspace"])
+def test_json_pointer_evidence_keeps_the_field_and_its_byte_offsets(tmp_path, monkeypatch, workspace):
+    pytest.importorskip("semantiscan.indexing.passage_stream")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    def git(*args):
+        subprocess.run(
+            ["git", "-c", "core.hooksPath=/dev/null", "-c", "user.name=Fixture", "-c", "user.email=test@invalid", *args],
+            check=True, capture_output=True,
+        )
+
+    git("init", "-q")
+    source = tmp_path / "config.json"
+    value = '"São\\u0020Paulo"'
+    original = f'{{"outro":"☂",\r\n "a/b~c": [{value}]}}\r\n'.encode()
+    expected_source = original
+    source.write_bytes(original)
+    git("add", "config.json")
+    git("commit", "-qm", "original")
+    pointer = "/a~1b~0c/0"
+    flags = ["--cite-json", f"one=config.json#{pointer}", "--review-between-rounds", "--max-rounds", "2"]
+    if workspace:
+        flags.append("--source-workspace")
+    seats = ["one=p/a", "two=q/b"]
+
+    def cite_value(brief, _):
+        [passage] = brief["source_passages"]
+        assert passage["json_pointer"] == pointer and passage["text"] == value
+        assert expected_source[passage["start"]:passage["end"]] == value.encode()
+        return json.dumps({"choice": "A", "rationale": "One value", "strongest_objection": "Cost",
+                           "verification": "Check it", "citations": [
+                               {"field": "rationale", "entry_id": passage["entry_id"], "quote": "São"},
+                           ]}), SimpleNamespace(provider="p", configured_instance="p", model="a", prompt_tokens=5,
+                                                completion_tokens=5, total_tokens=10)
+
+    outcomes = {"p:a#p": cite_value, "q:b#q": ("A", "b")}
+    result, provider = run_council(tmp_path, monkeypatch, seats, outcomes, *flags, "--preview-roster")
+    assert result.exit_code == 0 and not provider.calls, (result.output, result.exception)
+    preview = json.loads(result.stdout)["evidence_preview"]
+    [entry] = preview["sources"]["entries"].values()
+    assert entry["json_pointer"] == pointer and "text" not in entry
+    result, provider = run_council(tmp_path, monkeypatch, seats, outcomes, *flags, "--expect-evidence", preview["sha256"])
+    assert result.exit_code == 0, (result.output, result.exception)
+    identifier = json.loads(result.stdout)["council_id"]
+    [other] = [json.loads(wire) for wire, target, _ in provider.calls if target == "q:b#q"]
+    assert other["source_passages"] == []
+
+    def compare(grant):
+        args = ["council", "sources", identifier, "--show-passages"]
+        result = CliRunner().invoke(app, args + (["--allow-source", "config.json"] if grant else []))
+        assert result.exit_code == 0, (result.output, result.exception)
+        return json.loads(result.stdout)
+
+    for selected, status in ((value, "reanchored"), ('"changed"', "changed"), (None, "missing")):
+        field = f', "a/b~c": [{selected}]' if selected is not None else ""
+        current = f'{{"decoy":{value}{field}}}'.encode()
+        source.write_bytes(current)
+        if not workspace:
+            git("commit", "-qam", status)
+        report = compare(True)
+        [compared] = report["entries"]
+        assert compared["json_pointer"] == pointer and compared["status"] == status
+        [claim] = report["seats"][0]["cited_claims"]
+        assert claim["status"] == status
+        if status == "reanchored":
+            assert compared["start"] == current.rindex(value.encode())
+            assert current[claim["start"]:claim["end"]] == "São".encode()
+            successor = report["passages"][compared["successor_id"]]
+            assert successor["json_pointer"] == pointer and claim["in_successor"]
+        else:
+            assert "successor_id" not in compared and not claim["in_successor"]
+    source.write_bytes(b'{"a/b~c": [], "a/b~c": []}')
+    if not workspace:
+        git("commit", "-qam", "duplicate keys")
+    [invalid] = compare(True)["entries"]
+    assert invalid["status"] == "unverifiable" and "successor_id" not in invalid
+    report = compare(False)
+    [withheld] = report["entries"]
+    assert withheld["status"] == "withdrawn"
+    assert "json_pointer" not in withheld and "source" not in withheld and report["passages"] == {}
+
+    expected_source = f'{{"a/b~c":[{value}]}}'.encode()
+    source.write_bytes(expected_source)
+    if not workspace:
+        git("commit", "-qam", "move the field back")
+    snapshot = CliRunner().invoke(app, ["council", "inspect", identifier, "--allow-source", "config.json", "--json"])
+    assert snapshot.exit_code == 0, (snapshot.output, snapshot.exception)
+    inspected = json.loads(snapshot.stdout)
+    assert any(row.get("json_pointer") == pointer for row in inspected["rows"])
+    result = CliRunner().invoke(app, ["council", *inspected["refresh_arguments"]])
+    assert result.exit_code == 0, (result.output, result.exception)
+    final = json.loads(result.stdout)
+    assert len(final["rounds"]) == 2 and final["seats"][1]["carried_from"]["round"] == 1
+    assert len(provider.calls) == 3 and provider.calls[-1][1] == "p:a#p"
+
+    poll_args = ["council", "poll", identifier, "verify", "--question", "Still valid?", "--option", "A", "--option", "B"]
+    poll_args.extend(["--cite-json", f"one=config.json#{pointer}"])
+    if workspace:
+        poll_args.append("--source-workspace")
+    poll = CliRunner().invoke(app, [*poll_args, "--preview"])
+    assert poll.exit_code == 0, (poll.output, poll.exception)
+    plan = json.loads(poll.stdout)
+    assert len(plan["source_grants"]["one"]) == 1 and plan["source_grants"]["two"] == []
+    assert plan["poll"]["packet_sha256"]
+    poll = CliRunner().invoke(app, [*poll_args, "--expect-plan", plan["poll"]["sha256"]])
+    assert poll.exit_code == 0, (poll.output, poll.exception)
+    assert json.loads(poll.stdout)["poll"] == plan["poll"]
 
 
 def test_latest_ballots_keep_transitive_source_grants(tmp_path, monkeypatch):

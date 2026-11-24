@@ -16,6 +16,7 @@ from threading import Event
 from wairu.git_environment import git_blob_blocks, repository_environment
 from wairu.plugins.text_edits import byte_revision
 from wairu.plugins.workspace import open_canonical_file
+from wairu.sessions.council_json import JsonPointer, JsonSelectionError, locate_json_values
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.swarm_reads import inspect_read_evidence, read_receipts
 
@@ -27,6 +28,7 @@ WORKSPACE_SOURCE_PROTOCOL = 10
 _MIB = 1024 * 1024
 _DEFAULT_GIT_SOURCE_MIB = 8
 _MAX_GIT_SOURCE_MIB = 64
+_JSON_SOURCE_BYTES = 8 * _MIB
 _PASSAGE_BYTES = 65_536
 
 
@@ -122,10 +124,68 @@ def _blob(commit: str, source: str, *, max_mib: int) -> tuple[int | None, str | 
     return length, revision
 
 
+def _json_windows(source, revision, content, pointers, stop):
+    if not pointers:
+        return {}
+    if content is None or len(content) > _JSON_SOURCE_BYTES:
+        error = JsonSelectionError("JSON evidence requires a source of at most 8 MiB")
+        return dict.fromkeys(pointers, error)
+    try:
+        ranges = locate_json_values(content, pointers, stop=stop)
+    except JsonSelectionError as exc:
+        return dict.fromkeys(pointers, exc)
+    span_type = passage_type()
+    passages = {}
+    for pointer in pointers:
+        if pointer not in ranges:
+            passages[pointer] = JsonSelectionError("The JSON Pointer does not locate a value", "missing")
+            continue
+        start, end = ranges[pointer]
+        passages[pointer] = (
+            span_type(source, revision, start, end, content[start:end].decode("utf-8"))
+            if end - start <= _PASSAGE_BYTES else JsonSelectionError("The JSON value exceeds 64 KiB")
+        )
+    return passages
+
+
+def _scan_file_blocks(source, revision, size, blocks, windows, comparisons, stop, expected_revision):
+    from semantiscan.indexing.passage_stream import PassageWindow, scan_source
+
+    pointers = [window for window in windows if isinstance(window, JsonPointer)]
+    capture = bytearray() if pointers and size <= _JSON_SOURCE_BYTES else None
+
+    def captured():
+        for block in blocks:
+            if len(capture) + len(block) <= _JSON_SOURCE_BYTES:
+                capture.extend(block)
+            yield block
+
+    result = scan_source(
+        source, revision or "workspace", captured() if capture is not None else blocks,
+        windows=[PassageWindow(*window) for window in windows if not isinstance(window, JsonPointer)],
+        comparisons=comparisons, input_limit=size, passage_limit=_PASSAGE_BYTES,
+        expected_revision=expected_revision,
+    )
+    selected_revision = revision or result.revision
+    line_spans, compared = result.passages, result.comparisons
+    if revision is None:
+        line_spans = tuple(replace(span, revision=selected_revision) for span in line_spans)
+        compared = tuple({**item, "revision": selected_revision} for item in compared)
+    if not pointers:
+        return selected_revision, line_spans, compared
+    structured = _json_windows(source, selected_revision, capture, pointers, stop)
+    lines = iter(line_spans)
+    passages = tuple(
+        structured[window] if isinstance(window, JsonPointer) else next(lines)
+        for window in windows
+    )
+    return selected_revision, passages, compared
+
+
 def _scan_blob(source, revision, size, windows, comparisons=(), *, stop=None, expected_revision=None):
     try:
         from semantiscan.indexing.passage_stream import (
-            PassageWindow, SourceChanged, SourceLimit, SourceNotText, scan_source,
+            SourceChanged, SourceLimit, SourceNotText,
         )
     except ImportError as exc:
         if size > _DEFAULT_GIT_SOURCE_MIB * _MIB:
@@ -135,10 +195,8 @@ def _scan_blob(source, revision, size, windows, comparisons=(), *, stop=None, ex
         return _scan_resident_blob(source, revision, size, windows, comparisons, stop, expected_revision)
     try:
         with git_blob_blocks(Path.cwd(), revision, size, stop=stop) as blocks:
-            result = scan_source(
-                source, revision, blocks, windows=[PassageWindow(*coords) for coords in windows],
-                comparisons=comparisons, input_limit=size, passage_limit=_PASSAGE_BYTES,
-                expected_revision=expected_revision,
+            _, passages, observed = _scan_file_blocks(
+                source, revision, size, blocks, windows, comparisons, stop, expected_revision,
             )
     except SourceChanged as exc:
         raise ValueError(f"Worker read belongs to a different file revision: {source}") from exc
@@ -148,7 +206,7 @@ def _scan_blob(source, revision, size, windows, comparisons=(), *, stop=None, ex
         raise UnsupportedSource(f"Citation requires UTF-8 text in {source}") from exc
     except SourceLimit as exc:
         raise ValueError("Selected source passages exceed 64 KiB") from exc
-    return result.passages, result.comparisons
+    return passages, observed
 
 
 def _scan_resident_blob(source, revision, size, windows, comparisons, stop, expected_revision):
@@ -168,8 +226,12 @@ def _scan_resident_blob(source, revision, size, windows, comparisons, stop, expe
     if expected_revision is not None and byte_revision(content) != expected_revision:
         raise ValueError(f"Worker read belongs to a different file revision: {source}")
     span_type = passage_type()
+    structured = _json_windows(source, revision, content, [w for w in windows if isinstance(w, JsonPointer)], stop)
     passages = []
     for coords in windows:
+        if isinstance(coords, JsonPointer):
+            passages.append(structured[coords])
+            continue
         locate = span_type.from_lines if len(coords) == 2 else getattr(span_type, "from_display_window", None)
         if not callable(locate):
             raise ValueError("Worker citations require Semantiscan with display window support")
@@ -183,11 +245,9 @@ def _scan_workspace(source, windows, comparisons=(), *, max_mib, stop=None, expe
     try:
         from semantiscan.indexing.passage_stream import (
             SOURCE_BLOCK_BYTES,
-            PassageWindow,
             SourceChanged,
             SourceLimit,
             SourceNotText,
-            scan_source,
         )
     except ImportError as exc:
         raise ValueError("Workspace citations require Semantiscan with streaming passage support") from exc
@@ -214,10 +274,8 @@ def _scan_workspace(source, windows, comparisons=(), *, max_mib, stop=None, expe
                 ) or not os.path.samestat(after, path.stat(follow_symlinks=False)):
                     raise SourceChanged("Workspace path changed during the scan")
 
-            result = scan_source(
-                source, "workspace", blocks(), windows=[PassageWindow(*coords) for coords in windows],
-                comparisons=comparisons, input_limit=before.st_size, passage_limit=_PASSAGE_BYTES,
-                expected_revision=expected_revision,
+            result = _scan_file_blocks(
+                source, None, before.st_size, blocks(), windows, comparisons, stop, expected_revision,
             )
     except FileNotFoundError:
         return None, (), ()
@@ -229,11 +287,7 @@ def _scan_workspace(source, windows, comparisons=(), *, max_mib, stop=None, expe
         raise UnsupportedSource(f"Cannot verify workspace text file: {source}") from exc
     except SourceLimit as exc:
         raise UnsupportedSource(f"Workspace file changed or selected passages exceed 64 KiB: {source}") from exc
-    return (
-        result.revision,
-        tuple(replace(span, revision=result.revision) for span in result.passages),
-        tuple({**item, "revision": result.revision} for item in result.comparisons),
-    )
+    return result
 
 
 def _checked_read(batch: str, address: str) -> dict:
@@ -292,9 +346,20 @@ def _coordinates(selection, receipts):
     return row["first"], row["last"], row["first_column"], row["end_column"]
 
 
+def _file_entry(span, pointer=None):
+    return {
+        **asdict(span),
+        "entry_id": span.entry_id if pointer is None else contract_digest({
+            "passage": span.entry_id, "json_pointer": pointer.text,
+        }),
+        "content_sha256": span.content_sha256,
+        **({"json_pointer": pointer.text} if pointer is not None else {}),
+    }
+
+
 def freeze_sources(
     specs: list[str], seats: list[str], ref: str, reads: list[str] | None = None, *,
-    config_path: Path | None = None, stop=None, workspace=False,
+    config_path: Path | None = None, stop=None, workspace=False, json_specs=None,
 ) -> dict:
     passage_type()
     max_mib = _source_max_mib(config_path, workspace=workspace)
@@ -309,6 +374,12 @@ def freeze_sources(
             raise ValueError("Use --cite SEAT=PATH:FIRST-LAST with inclusive line numbers")
         seat, source, first, last = match.groups()
         selections.append((seat, source, (int(first), int(last))))
+    for spec in json_specs or []:
+        seat, _, address = spec.partition("=")
+        source, separator, pointer = address.partition("#")
+        if not re.fullmatch(r"[\w.-]+", seat) or not source or not separator:
+            raise ValueError("Use --cite-json SEAT=PATH#POINTER")
+        selections.append((seat, source, JsonPointer.parse(pointer)))
     for spec in reads or []:
         match = re.fullmatch(r"([\w.-]+)=([A-Za-z0-9_.-]{1,128})/([a-f0-9]{64}|#[1-9][0-9]{0,18})", spec)
         if not match:
@@ -342,13 +413,15 @@ def freeze_sources(
                 raise ValueError(f"Missing cited source {source}")
             passages, _ = _scan_blob(source, revision, size, windows, **scan_options)
         for selection, span in zip(ranges, passages, strict=True):
+            if isinstance(span, JsonSelectionError):
+                raise span
             if isinstance(selection, str):
                 _verify_read_passage(receipts[selection], span)
-            entry_id = span.entry_id
+            fields = _file_entry(span, selection if isinstance(selection, JsonPointer) else None)
+            entry_id = fields["entry_id"]
             ranges[selection] = entry_id
             if entry_id in entries:
                 continue
-            fields = {**asdict(span), "entry_id": entry_id, "content_sha256": span.content_sha256}
             if workspace:
                 fields["origin"] = "workspace"
             packet_bytes += len(json.dumps(fields, ensure_ascii=False).encode())
@@ -444,11 +517,13 @@ def freeze_index_sources(specs: list[str], seats: list[str], search_specs=None) 
 
 def freeze_evidence(
     cite, cite_read, cite_index, seats, source_ref, cite_search=None, *, config_path=None, stop=None, workspace=False,
+    cite_json=None,
 ):
     """Resolve both sources before any provider or council admission."""
     files = (
-        freeze_sources(cite or [], seats, source_ref, cite_read, config_path=config_path, stop=stop, workspace=workspace)
-        if cite or cite_read else None
+        freeze_sources(cite or [], seats, source_ref, cite_read, config_path=config_path, stop=stop,
+                       workspace=workspace, json_specs=cite_json)
+        if cite or cite_read or cite_json else None
     )
     indexed = freeze_index_sources(cite_index or [], seats, cite_search) if cite_index or cite_search else None
     if files is None:
@@ -758,6 +833,8 @@ def _evidence_row(seat, record, role, entry, passages):
     }
     if "origin" in entry:
         row["origin"] = entry["origin"]
+    if "json_pointer" in entry:
+        row["json_pointer"] = entry["json_pointer"]
     if role:
         row["role"] = {k: role[k] for k in ("id", "name", "version", "layer", "sha256")}
     if carried := record.get("carried_from"):
@@ -833,6 +910,17 @@ def _inspect_claim(claim, observed, successor):
             and successor.start <= observed["start"]
             and observed["end"] <= successor.end
         ),
+    }
+
+
+def _json_comparison(original, current, revision):
+    if isinstance(current, JsonSelectionError):
+        return {"status": current.status, "revision": revision}
+    if current.text != original.text:
+        return {"status": "changed", "revision": revision}
+    return {
+        "status": "unchanged" if original.start == current.start else "reanchored",
+        "revision": revision, "start": current.start, "end": current.end,
     }
 
 
@@ -952,6 +1040,8 @@ def prepare_comparison(
         observations = None
         selected = {}
         originals = {key: _restore(row) for key, row in rows}
+        pointers = {key: JsonPointer.parse(row["json_pointer"]) for key, row in rows if "json_pointer" in row}
+        resolved = {}
         claim_spans = {
             key: [(seat, claim, _claim_excerpt(originals[key], claim))
                   for seat, claim in claims_by_entry.get(key, [])]
@@ -963,19 +1053,22 @@ def prepare_comparison(
             try:
                 probes = []
                 for key in originals:
-                    probes.append(originals[key])
-                    probes.extend(span for _, _, span in claim_spans[key])
+                    if key not in pointers:
+                        probes.append(originals[key])
+                        probes.extend(span for _, _, span in claim_spans[key])
                 windows = {key: replacements[key] for key in originals if key in replacements}
+                requested = [*windows.values(), *pointers.values()]
                 if workspace:
                     revision, passages, scanned = _scan_workspace(
-                        source, list(windows.values()), probes, max_mib=max_mib, stop=stop,
+                        source, requested, probes, max_mib=max_mib, stop=stop,
                     )
                 else:
                     size, revision = _blob(commit, source, max_mib=max_mib)
                     if size is not None:
-                        passages, scanned = _scan_blob(source, revision, size, list(windows.values()), probes, stop=stop)
+                        passages, scanned = _scan_blob(source, revision, size, requested, probes, stop=stop)
                 if revision is not None:
-                    selected = dict(zip(windows, passages, strict=True))
+                    selected = dict(zip(windows, passages[:len(windows)], strict=True))
+                    resolved = dict(zip(pointers, passages[len(windows):], strict=True))
                     observations = iter(scanned)
             except UnsupportedSource:
                 unsupported = True
@@ -991,14 +1084,19 @@ def prepare_comparison(
             span = originals[key]
             if recorded_only:
                 comparisons[key] = {"status": "recorded" if granted else "withdrawn"}
+            elif key in resolved:
+                comparisons[key] = _json_comparison(span, resolved[key], revision)
             else:
                 comparisons[key] = observe(span)
             item = comparisons[key]
+            structured_basis = item.copy() if key in pointers else None
             item["entry_id"] = key
             if mixed or workspace:
                 item["origin"] = origin
             if granted:
                 item["source"] = source
+                if key in pointers:
+                    item["json_pointer"] = pointers[key].text
             successor = None
             if key in replacements:
                 if key in selected:
@@ -1013,10 +1111,8 @@ def prepare_comparison(
             elif item["status"] in {"unchanged", "reanchored"}:
                 successor = span_type(source, revision, item["start"], item["end"], span.text)
             if successor:
-                entry = (_indexed_entry(successor, chunk, selection_id) if chunk is not None else {
-                    **asdict(successor), "entry_id": successor.entry_id,
-                    "content_sha256": successor.content_sha256,
-                })
+                entry = (_indexed_entry(successor, chunk, selection_id) if chunk is not None else
+                         _file_entry(successor, None if key in replacements else pointers.get(key)))
                 if mixed or workspace:
                     entry["origin"] = origin
                 next_id = entry["entry_id"]
@@ -1036,7 +1132,14 @@ def prepare_comparison(
                     claim_checks[seat].append(check)
             else:
                 for seat, claim, excerpt in claim_spans[key]:
-                    claim_checks[seat].append(_inspect_claim(claim, observe(excerpt), successor))
+                    if structured_basis is None:
+                        observed = observe(excerpt)
+                    elif "start" in structured_basis:
+                        delta = structured_basis["start"] - span.start
+                        observed = {**structured_basis, "start": excerpt.start + delta, "end": excerpt.end + delta}
+                    else:
+                        observed = structured_basis
+                    claim_checks[seat].append(_inspect_claim(claim, observed, successor))
     seats = []
     for member in events[0]["body"]["roster"]:
         seat = member["seat"]

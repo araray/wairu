@@ -403,7 +403,7 @@ async def poll_options(
     *, parent, name, question, question_file, option, voter, reuse_evidence=False, budget=None,
     answer_request=None, cite=None, cite_read=None, cite_index=None, cite_search=None, source_ref=None,
     source_workspace=False, workgroup=None, preview_only=False, expected_plan=None, trace_file=None,
-    config=None, grimoire=None, session=None,
+    config=None, grimoire=None, session=None, cite_json=None,
 ):
     if (question_file is None) == (question is None):
         raise ValueError("Supply one of --question or --question-file")
@@ -415,6 +415,7 @@ async def poll_options(
         prepare_poll, journal, workspace, parent, name, question, options, voter,
         reuse_evidence=reuse_evidence, budget=budget, answer_request=answer_request,
         cite=cite, cite_read=cite_read, cite_index=cite_index, cite_search=cite_search,
+        cite_json=cite_json,
         source_ref=source_ref, source_workspace=source_workspace, workgroup=workgroup,
         config_path=config if config is not None else getattr(session, "config_path", None),
     )
@@ -453,6 +454,7 @@ def poll(
     reuse_evidence: bool = typer.Option(False, "--reuse-evidence", help="Keep the selected seats' original passage grants."),
     answer_request: str | None = typer.Option(None, "--answer-request", help="Link a sealed evidence request from the parent."),
     cite: list[str] = typer.Option([], "--cite", help="Send SEAT=PATH:FIRST-LAST from the selected revision."),
+    cite_json: list[str] = typer.Option([], "--cite-json", help="Send SEAT=PATH#POINTER from a JSON source."),
     cite_read: list[str] = typer.Option([], "--cite-read", help="Grant SEAT=BATCH/READ_ID from a verified worker read."),
     cite_index: list[str] = typer.Option([], "--cite-index", help="Grant SEAT=INDEX_ID/CHUNK_ID from a registered index."),
     cite_search: list[str] = typer.Option([], "--cite-search", help="Grant SEAT=SEARCH_ID/RANK from a ranked search."),
@@ -597,6 +599,7 @@ async def consult_options(
     trace_http_bodies: int | None = None,
     review_between_rounds: bool = False,
     cite: list[str] | None = None,
+    cite_json: list[str] | None = None,
     cite_read: list[str] | None = None,
     cite_index: list[str] | None = None,
     cite_search: list[str] | None = None,
@@ -639,7 +642,7 @@ async def consult_options(
             if any((question_file, question is not None, seat, option, preset, seat_role, rounds is not None,
                     order is not None, knowledge is not None,
                     facilitator, budget, expected_roster, review_between_rounds, cite, cite_read, cite_index,
-                    cite_search, source_ref, source_workspace, seat_seconds != 120, evidence_requests)):
+                    cite_search, cite_json, source_ref, source_workspace, seat_seconds != 120, evidence_requests)):
                 raise ValueError("The pinned reviewer profile supplies the roster, brief, sources and budget")
             budget, expected_roster = policy["budget"], policy["roster_sha256"]
             guarded_stream = True
@@ -697,18 +700,19 @@ async def consult_options(
         raise ValueError("Council pools require --budget and --guarded-stream")
     if review_between_rounds and rounds < 2:
         raise ValueError("Review between rounds requires two or three rounds")
-    if source_ref is not None and not (cite or cite_read):
-        raise ValueError("--source-ref requires --cite or --cite-read")
-    if source_workspace and (source_ref is not None or not (cite or cite_read)):
-        raise ValueError("Use --source-workspace with --cite or --cite-read and without --source-ref")
+    if source_ref is not None and not (cite or cite_read or cite_json):
+        raise ValueError("--source-ref requires --cite, --cite-read or --cite-json")
+    if source_workspace and (source_ref is not None or not (cite or cite_read or cite_json)):
+        raise ValueError("Use --source-workspace with --cite, --cite-read or --cite-json and without --source-ref")
     evidence = await asyncio.to_thread(swarm_evidence, swarm, member) if swarm else None
     source_packet = (
         await scan_evidence_in_thread(
             freeze_evidence, cite, cite_read, cite_index, [s.name for s in seats], source_ref or "HEAD",
             cite_search=cite_search,
+            cite_json=cite_json,
             workspace=source_workspace,
             config_path=config if config is not None else getattr(session, "config_path", None),
-        ) if cite or cite_read or cite_index or cite_search else None
+        ) if cite or cite_read or cite_index or cite_search or cite_json else None
     )
     if decision_method is not None:
         validate_method_inputs(decision_method, source_packet, seats, moderator)
@@ -1405,6 +1409,7 @@ def run(
         "--cite",
         help="Send SEAT=PATH:FIRST-LAST from the selected Git commit and record the council.",
     ),
+    cite_json: list[str] = typer.Option([], "--cite-json", help="Send SEAT=PATH#POINTER from a JSON source."),
     cite_read: list[str] = typer.Option(
         [], "--cite-read", help="Grant SEAT=BATCH/READ_ID or SEAT=BATCH/#SEQUENCE after verifying the worker read against Git."
     ),
@@ -1877,7 +1882,7 @@ async def council_command(
             "Use /council workgroup PARENT NAME --member SEAT --invite NAME=PROVIDER/MODEL to appoint future voters. "
             "/council workgroups PARENT lists them. Use --workgroup NAME when opening a poll. "
             "Use --worktree ID --base SHA --head SHA --verification SEQ for a pinned patch review. "
-            "--swarm-evidence and --member also work. --trace-file FILE captures timing and outcomes. Use --cite SEAT=PATH:FIRST-LAST for a source passage. /council reads BATCH lists worker reads for --cite-read SEAT=BATCH/#SEQUENCE or SEAT=BATCH/READ_ID. /council index-search INDEX_ID --allow-source PATH --vector-file FILE records hits for --cite-search SEAT=SEARCH_ID/RANK. /council index-search-revoke SEARCH_ID withdraws future admission. /council sources ID --allow-source PATH checks it against HEAD. /council inspect ID --allow-source PATH opens the evidence view in AVUI. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
+            "--swarm-evidence and --member also work. --trace-file FILE captures timing and outcomes. Use --cite SEAT=PATH:FIRST-LAST for source lines or --cite-json SEAT=PATH#POINTER for a JSON value. /council reads BATCH lists worker reads for --cite-read SEAT=BATCH/#SEQUENCE or SEAT=BATCH/READ_ID. /council index-search INDEX_ID --allow-source PATH --vector-file FILE records hits for --cite-search SEAT=SEARCH_ID/RANK. /council index-search-revoke SEARCH_ID withdraws future admission. /council sources ID --allow-source PATH checks it against HEAD. /council inspect ID --allow-source PATH opens the evidence view in AVUI. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
         )
     if tokens[0] == "index-register":
         raise ValueError("Run wairu council index-register from the workspace terminal")
@@ -1945,6 +1950,8 @@ async def council_command(
                 )
                 path = entry.get("source", "Withheld source")
                 label = path if path.isprintable() else json.dumps(path, ensure_ascii=True)
+                if "json_pointer" in entry:
+                    label += " · JSON Pointer " + json.dumps(entry["json_pointer"], ensure_ascii=True)
                 if origin := entry.get("origin"):
                     label = f"{origin}:{label}"
                 lines.append(f"{label} · {entry['status']}{location}")

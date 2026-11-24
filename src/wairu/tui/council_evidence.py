@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 import unicodedata
 
@@ -241,6 +242,8 @@ class CouncilEvidence:
 
     def _provenance(self, row):
         details = []
+        if "json_pointer" in row:
+            details.append("JSON Pointer " + json.dumps(row["json_pointer"], ensure_ascii=True))
         if role := row.get("role"):
             details.append(
                 f"Role · {role['name']} {role['version']} · {role['layer']} · {role['id']}"
