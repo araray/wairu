@@ -717,19 +717,31 @@ class Workflows:
 
             scheduler = None
             model_steps = {step["id"]: step for step in plan["steps"] if step["tool"] == ASK}
-            if jobs > 1 and any(
-                record["state"] in {"approved", "running"}
+            ready_model_states = {
+                record["state"] for sid, record in outcomes.items()
+                if record["state"] in {"approved", "running"}
                 and (spec := model_steps.get(record.get("map_step", sid))) is not None
                 and ("map_step" in record or "for_each" not in spec)
-                for sid, record in outcomes.items()
-            ):
-                await writer.record(
-                    f"dispatch:{writer.tail + 1}", "workflow.dispatched", {"jobs": jobs}
-                )
+            }
+            if ready_model_states:
+                routes = RouteScheduler(self.journal, self.workspace)
+                if jobs > 1:
+                    await writer.record(
+                        f"dispatch:{writer.tail + 1}", "workflow.dispatched", {"jobs": jobs}
+                    )
+                    scheduled_model = True
+                else:
+                    groups = await asyncio.to_thread(routes.capacities)
+                    instance = plan["model"]["instance"]
+                    scheduled_model = any(instance in group["instances"] for group in groups)
                 generation = writer.tail
-                scheduler = RouteScheduler(self.journal, self.workspace)
-                await asyncio.to_thread(scheduler.start_generation, run_id, generation)
-                ordinals = {step["id"]: index for index, step in enumerate(plan["steps"], 1)}
+                if scheduled_model or "running" in ready_model_states:
+                    # Retire the lost coordinator's slot even if the group
+                    # was removed before this recovery.
+                    await asyncio.to_thread(routes.start_generation, run_id, generation, recover_existing=jobs == 1)
+                if scheduled_model:
+                    scheduler = routes
+                    ordinals = {step["id"]: index for index, step in enumerate(plan["steps"], 1)}
 
             async def service_step(step, record, recovering):
                 if step["tool"] == PRESENT:
@@ -782,6 +794,7 @@ class Workflows:
                         generation,
                         ordinal,
                         time.time() + MODEL_TIMEOUT_SECONDS,
+                        shared_only=jobs == 1,
                     )
                     if scheduler
                     else None,

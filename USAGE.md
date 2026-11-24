@@ -3833,6 +3833,11 @@ pending model approval before sending the evidence. Use `workflow decide`
 with its digest, then run again. A later patch based on the response still
 requires its own diff approval.
 
+A model step whose instance belongs to a shared capacity group waits for a
+slot before it sends the request or reserves spend. This applies to the
+default single-job workflow and to parallel runs. If a process exits while
+waiting, the next run retires its old ticket and uses the same approval.
+
 A resumed run verifies the saved response against its original provider
 destination and spending receipt. An admitted attempt with no matching
 reply stays unconfirmed and keeps its hold or charge. A request interrupted

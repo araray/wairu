@@ -41,17 +41,20 @@ import signal
 from wairu.cli.main import main
 from wairu.sessions.journal import JournalWriter
 from wairu.sessions.spending import BudgetGuard
+from wairu.sessions.swarm_scheduling import RouteScheduler
 
 record = JournalWriter.record
-async def observed(self, command, kind, body, **kwargs):
-    await record(self, command, kind, body, **kwargs)
-    if os.getenv("MODEL_CUT") == "before_admission" and kind == "step.started" and body.get("step") == "ask":
-        os.killpg(os.getpid(), signal.SIGKILL)
-
 async def cut_reply(self, command, kind, body, **kwargs):
     if os.getenv("MODEL_CUT") == "after_reply" and kind == "step.finished" and body.get("step") == "ask":
         os.killpg(os.getpid(), signal.SIGKILL)
-    await observed(self, command, kind, body, **kwargs)
+    await record(self, command, kind, body, **kwargs)
+
+poll = RouteScheduler.poll
+def cut_while_queued(self, token, owner, provider, model):
+    delay = poll(self, token, owner, provider, model)
+    if os.getenv("MODEL_CUT") == "while_queued" and delay and delay > 0:
+        os.killpg(os.getpid(), signal.SIGKILL)
+    return delay
 
 admit = BudgetGuard.admit
 async def cut_after_admission(self, attempt, quote):
@@ -60,6 +63,7 @@ async def cut_after_admission(self, attempt, quote):
         os.killpg(os.getpid(), signal.SIGKILL)
 
 JournalWriter.record = cut_reply
+RouteScheduler.poll = cut_while_queued
 BudgetGuard.admit = cut_after_admission
 main()
 """
@@ -70,6 +74,9 @@ def test_workflow_model_binds_spend_saved_response_destination_and_patch_approva
     tmp_path, monkeypatch
 ):
     pytest.importorskip("openai")
+    from wairu.sessions.journal import JournalWriter, SessionJournal
+    from wairu.sessions.swarm_scheduling import RouteScheduler
+
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     import replacement as fixture
 
@@ -200,10 +207,34 @@ def test_workflow_model_binds_spend_saved_response_destination_and_patch_approva
 
         note.write_text("Pending\n")
         fresh, fresh_offer = approve_model(budget)
-        cli("workflow", "run", fresh, cut="before_admission", status=-signal.SIGKILL)
-        assert len(script.requests) == 1
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        workspace = str(root)
+        scheduler = RouteScheduler(journal, workspace)
+        peer = JournalWriter(journal, workspace, "peer", "swarm")
+        cli("swarm", "capacity", "set", "team", "--limit", "1", "deepseek", "review-alias")
+
+        def tickets(run_id):
+            with journal.transaction() as db:
+                rows = db.execute("SELECT state FROM swarm_slots WHERE batch=? ORDER BY seq", (run_id,))
+                return [row["state"] for row in rows]
+
+        with peer.claim():
+            scheduler.start_generation(peer.id, 1)
+            holder = scheduler.bind(peer.id, 1, 1, float("inf"))
+            assert scheduler.poll("active-swarm", holder, "review-alias", "other-model") == 0
+            for expected in (["queued"], ["abandoned", "queued"], ["abandoned", "abandoned", "queued"]):
+                cli("workflow", "run", fresh, cut="while_queued", status=-signal.SIGKILL)
+                assert tickets(fresh) == expected
+                assert len(script.requests) == 1
+                assert cli("budget", "show", budget, "--attempts")["attempts"] == [attempt]
+            [group] = scheduler.capacities()
+            assert (group["active"], group["queued"]) == (1, 1)
+            scheduler.finish("active-swarm", "completed")
+
         resumed = cli("workflow", "run", fresh)
         assert resumed["steps"]["ask"]["recovery"] == "unadmitted_request_dispatched"
+        assert tickets(fresh) == ["abandoned", "abandoned", "abandoned", "completed"]
+        assert all(event["kind"] != "workflow.dispatched" for event in journal.replay(workspace, "workflow", fresh))
         assert (
             resumed["steps"]["ask"]["service"]["attempt"] == fresh_offer["call_id"]
             and len(script.requests) == 2
@@ -211,7 +242,10 @@ def test_workflow_model_binds_spend_saved_response_destination_and_patch_approva
 
         held, held_offer = approve_model(budget)
         cli("workflow", "run", held, cut="after_admission", status=-signal.SIGKILL)
+        assert tickets(held) == ["active"]
+        cli("swarm", "capacity", "remove", "team")
         blocked = cli("workflow", "run", held, status=1)
+        assert tickets(held) == ["abandoned"]
         assert blocked["steps"]["ask"]["state"] == "unconfirmed"
         assert blocked["steps"]["write"]["reason"] == "dependency_unsatisfied"
         attempts = cli("budget", "show", budget, "--attempts")["attempts"]
