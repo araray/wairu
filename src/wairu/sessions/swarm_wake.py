@@ -27,6 +27,9 @@ def _initialize(db):
     db.execute("""CREATE INDEX IF NOT EXISTS swarm_wake_head
         ON swarm_wakes(workspace,parent,source,member,generation,sequence)""")
     db.execute("""CREATE INDEX IF NOT EXISTS swarm_wake_destination ON swarm_wakes(destination,sequence)""")
+    db.execute("""CREATE INDEX IF NOT EXISTS swarm_peer_wake_tree_by_root
+        ON events(json_extract(body,'$.wake_ancestry.root_batch'))
+        WHERE seq=1 AND kind='batch.opened' AND json_type(body,'$.wake_ancestry.native_group')='text'""")
     db.execute("""CREATE TRIGGER IF NOT EXISTS require_swarm_wake_protocol BEFORE INSERT ON events
         WHEN NEW.kind='batch.resumed' AND EXISTS(
           SELECT 1 FROM events e WHERE e.stream=NEW.stream AND e.kind='batch.opened'
@@ -302,12 +305,18 @@ def public_wake_ancestry(ancestry):
     return {key: ancestry[key] for key in ("root_batch", "original_batch", "original_member", "depth", "delegated_by")}
 
 
-def require_wake_ancestry(db, receipt, opening):
+def recorded_wake_source(db, receipt, opening):
+    """Verify the original wake receipt after admission, including after the root closes."""
     row = _find(db, receipt.workspace, receipt.parent, opening["wake_request"])
     if (row["destination"] != receipt.id or opening["wake_ancestry"] != _request_ancestry(
         db, receipt.journal, receipt.workspace, receipt.parent, row,
     )):
         raise ValueError("The wake differs from its recorded review ancestry")
+    return row
+
+
+def require_wake_ancestry(db, receipt, opening):
+    recorded_wake_source(db, receipt, opening)
     if opening["wake_ancestry"].get("native_group"):
         from wairu.sessions.swarm_nested import require_live_wake_root
 

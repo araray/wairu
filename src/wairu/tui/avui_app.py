@@ -1797,9 +1797,14 @@ class WairuAvui:
             self._mount_timeline(report, selected=selected)
 
     def _mount_timeline(self, report, *, selected=None) -> None:
+        from wairu.sessions.swarm_tree import SCHEMA, inspect_local_swarm_tree
         from wairu.tui.trace_timeline_view import TraceTimelineView
 
-        view = TraceTimelineView(report, self._close_trace_browser, selected=selected)
+        async def load_tree(batch, *, before):
+            return await asyncio.to_thread(inspect_local_swarm_tree, batch, before=before)
+
+        view = TraceTimelineView(report, self._close_trace_browser, selected=selected,
+                                 tree_loader=load_tree if report["schema"] == SCHEMA else None)
         self._mount_view(view, view.selection)
         self.trace_browser = view
 

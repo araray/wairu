@@ -370,12 +370,13 @@ def lineage(
 def tree(
     batch_id: str,
     text: bool = typer.Option(False, "--text", help="Show readable batch states and parent links."),
+    before: int | None = typer.Option(None, "--before", min=1, help="Show wake activations before this sequence."),
 ) -> None:
     """Show the verified local review tree from any of its batches."""
     from wairu.sessions.swarm_tree import format_swarm_tree, inspect_local_swarm_tree
 
     try:
-        report = inspect_local_swarm_tree(batch_id)
+        report = inspect_local_swarm_tree(batch_id, before=before)
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(format_swarm_tree(report) if text else json.dumps(report, indent=2))

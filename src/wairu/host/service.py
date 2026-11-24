@@ -450,10 +450,11 @@ class HostService:
                     raise HostError("not_found", "No such background question")
                 return question
             case "swarm.tree":
-                require_fields(params, ("batch_id",))
+                require_fields(params, ("batch_id",), ("before",))
                 batch = _stream_id(params["batch_id"], "batch_id")
                 self._scope("swarm", batch)
-                return inspect_swarm_tree(self.journal, self.workspace, batch)
+                before = _number(params["before"], "before", 1) if "before" in params else None
+                return inspect_swarm_tree(self.journal, self.workspace, batch, before=before)
             case "swarm.view":
                 require_fields(params, ("batch_id",))
                 batch = _stream_id(params["batch_id"], "batch_id")

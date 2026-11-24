@@ -20,6 +20,7 @@ import wairu
 from tests.integration.test_companion_socket import local_host, ready_socket
 from wairu.host.client import attach_host, connect_host
 from wairu.host.protocol import HostError
+from wairu.sessions import swarm_tree
 from wairu.sessions.handoff_summary import QUERY as SUMMARY_QUERY
 from wairu.sessions.handoff_summary import WORKER_EVIDENCE, WORKER_SYSTEM
 from wairu.sessions.journal import SessionJournal
@@ -1203,6 +1204,45 @@ class ColdPeerScript:
         return "Finished the branch. GOAL_COMPLETE"
 
 
+async def _inspect_attached_wake_tree(command, env, workspace, destination, expected):
+    from tests.unit.test_avui_app import run_terminal_case
+
+    script = """
+from wairu.cli.main import main
+from wairu.sessions import swarm_tree
+
+swarm_tree.WAKE_PAGE_SIZE = 1
+main()
+"""
+    first, last = expected["nodes"][-2:]
+    originals = expected["nodes"][:-2]
+    before = last["wake"]["sequence"]
+    with TemporaryDirectory(prefix="wairu-tree-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        launch = [command[0], "-c", script, *command[3:], "host"]
+        with local_host(workspace, Path(env["HOME"]), endpoint, "--read-only", command=launch) as host:
+            async with ready_socket(host, endpoint, workspace) as client:
+                report = await client.call("swarm.tree", batch_id=destination)
+                assert report == {**expected, "nodes": [*originals, last], "wake_page": {"before": None, "next_before": before}}
+                page = await client.call("swarm.tree", batch_id=expected["root_batch"], before=before)
+                assert page["nodes"] == [*originals, first]
+            observer = Path(directory) / "observer"
+            observer.mkdir()
+            await asyncio.to_thread(
+                run_terminal_case, [*command, "swarm", "attach", destination, "--socket", str(endpoint)],
+                {**env, "HOME": str(observer), "XDG_DATA_HOME": str(observer)},
+                [
+                    (b"roster verified", b"\t/tree\r"),
+                    (b"Parked at", b"\x1b[B\r"),
+                    (b"Latest peer wakes", b"\x1b[B" * len(originals) + b"\r"),
+                    (f"Parked at {first['wake']['parked']}".encode(), b"\x1b"),
+                    (b"GEN MEMBER TEXT", b"\x11"),
+                ],
+                cwd=workspace, dimensions=(30, 105), line_input=False,
+            )
+            assert not (observer / "wairu" / "journal").exists()
+
+
 @pytest.mark.parametrize("revoke", [False, True], ids=["recover", "revoke"])
 def test_native_peer_wake_recovers_the_parked_cousin_under_the_live_root(tmp_path, monkeypatch, revoke):
     pytest.importorskip("avui")
@@ -1218,6 +1258,7 @@ def test_native_peer_wake_recovers_the_parked_cousin_under_the_live_root(tmp_pat
     with fixture.serve(script) as endpoint:
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
+        monkeypatch.setenv("XDG_DATA_HOME", env["XDG_DATA_HOME"])
         command = [sys.executable, "-c", "from wairu.cli.main import main; main()", "--config", str(tmp_path / "wairu.toml")]
 
         def cli(*args):
@@ -1273,6 +1314,8 @@ def test_native_peer_wake_recovers_the_parked_cousin_under_the_live_root(tmp_pat
                     assert cli("swarm", "wake-status", blocked["id"], "--parent", "owner")["state"] == "blocked"
                     [saved] = read_peer_group(journal, str(workspace), "owner", group)["wake_grants"]
                     assert saved["activations"] == 0 and saved["revoked"]
+                    tree = cli("swarm", "tree", root["batch_id"])
+                    assert len(tree["nodes"]) == 3 and all("wake" not in node for node in tree["nodes"])
                     return
                 peer.kill()
             finally:
@@ -1299,3 +1342,38 @@ def test_native_peer_wake_recovers_the_parked_cousin_under_the_live_root(tmp_pat
         assert used["activations"] == 2
         with pytest.raises(ValueError, match="root has closed"):
             grant_peer_wake(journal, str(workspace), "owner", group, sender, recipient, 1, 60)
+
+        first, second = script.wakes
+        root_id = root["batch_id"]
+        by_root = cli("swarm", "tree", root_id)
+        by_activation = cli("swarm", "tree", second["destination"])
+        assert by_activation == {**by_root, "selected_batch": second["destination"]}
+        assert by_root["nested_limit"] == by_root["nested_used"] == 2
+        initial, *delegations, accepted, repeated = by_root["nodes"]
+        assert initial["batch_id"] == root_id and len(delegations) == 2
+        assert accepted["wake"]["parked"] == recipient and accepted["generation"] == 2
+        assert repeated["wake"]["parked"] == f"{first['destination']}/1"
+        for node, wake in zip((accepted, repeated), script.wakes, strict=True):
+            assert node["batch_id"] == wake["destination"] and node["depth"] == 1
+            assert node["wake"]["sender"] == wake["sender"] and node["wake"]["worker_id"] == recipient
+            assert node["wake"]["delivery"]["state"] == "delivered"
+        assert "Check the saved sample again" not in json.dumps(by_root)
+
+        with monkeypatch.context() as pager:
+            pager.setattr(swarm_tree, "WAKE_PAGE_SIZE", 1)
+            latest = swarm_tree.inspect_swarm_tree(journal, str(workspace), root_id)
+            assert latest["nodes"][-1] == repeated and latest["wake_page"]["next_before"] == second["sequence"]
+            older = swarm_tree.inspect_swarm_tree(journal, str(workspace), root_id, before=second["sequence"])
+            assert older["nodes"][-1] == accepted and older["wake_page"]["next_before"] is None
+            anchored = swarm_tree.inspect_swarm_tree(journal, str(workspace), first["destination"])
+            assert anchored["nodes"][-1] == accepted and anchored["selected_batch"] == first["destination"]
+        with journal.transaction(write=True) as db:
+            seal = db.execute("SELECT seal FROM swarm_wakes WHERE id=?", (second["id"],)).fetchone()["seal"]
+            db.execute("UPDATE swarm_wakes SET seal=? WHERE id=?", ("0" * 64, second["id"]))
+        try:
+            with pytest.raises(ValueError, match="differs from its approved tree or source"):
+                swarm_tree.inspect_swarm_tree(journal, str(workspace), second["destination"])
+        finally:
+            with journal.transaction(write=True) as db:
+                db.execute("UPDATE swarm_wakes SET seal=? WHERE id=?", (seal, second["id"]))
+        asyncio.run(_inspect_attached_wake_tree(command, env, workspace, second["destination"], by_activation))

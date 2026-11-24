@@ -1554,7 +1554,7 @@ class REPLCommandHandler:
             "/swarm status\n"
             "/swarm usage BATCH [--member N] [--generation G] [--attempts]\n"
             "/swarm timeline BATCH [--member N] [--capture FILE ...]\n"
-            "/swarm lineage WORKER [--capture FILE ...] | tree BATCH\n"
+            "/swarm lineage WORKER [--capture FILE ...] | tree BATCH [--before SEQUENCE]\n"
             "/swarm on [--preset NAME] [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] "
             "[--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] "
             "[--route INSTANCE/MODEL|pool:NAME] [--role ROLE] | off\n"

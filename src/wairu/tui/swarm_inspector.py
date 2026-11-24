@@ -12,6 +12,7 @@ from functools import partial
 
 from avui import Application
 from avui.commands import CommandResult
+from avui.core import Visibility
 from avui.layout import Length
 from avui.widget import WidgetConfig
 from avui.widgets import (
@@ -42,10 +43,12 @@ from wairu.sessions.swarm_peer_authority import (
     validate_peer_request,
 )
 from wairu.sessions.swarm_reads import READ_PAGE_SIZE, WORKER_READ_PAGE, WORKER_READ_SCHEMA
+from wairu.sessions.swarm_tree import SCHEMA as SWARM_TREE_SCHEMA
 from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
 from wairu.sessions.swarm_wake_history import PAGE_SIZE, WAKE_HISTORY_SCHEMA, format_batch_wakes
 from wairu.tui.swarm_connection import SwarmConnection
 from wairu.tui.swarm_peer_picker import PeerPicker
+from wairu.tui.trace_timeline_view import TraceTimelineView
 from wairu.tui.worker_read_view import WorkerReadDialog
 
 _STATES = {
@@ -60,6 +63,7 @@ _PEER_PREVIEW = "swarm.peer_authority.preview"
 _PEER_APPLY = "swarm.peer_authority.apply"
 _PEER_CANDIDATES = "swarm.peer_authority.candidates"
 _WAKE_HISTORY = "swarm.wake.history"
+_TREE = "swarm.tree"
 _READ_PAGE = "swarm.reads"
 _READ_EVIDENCE = "swarm.read.evidence"
 _PEER_COMMANDS = {
@@ -96,6 +100,7 @@ class SwarmInspector(AgentTaskActionService):
         self.peer_picker = PeerPicker()
         self.graph = AgentGraph(WidgetConfig("roster", tab_index=1))
         self.status = Label("")
+        self.tree_view = None
         self.wake_dialog = Dialog(WidgetConfig("wake-history"))
         self.wake_dialog.set_auto_open(False)
         self.wake_dialog.set_dismiss_policy("dismiss")
@@ -137,7 +142,9 @@ class SwarmInspector(AgentTaskActionService):
                           self.worker_reads, self.peer_picker)
         self.composer = None
         self.root.set_tracks([Length.fill(), Length.cells(1), Length.cells(1), *([Length.cells(0)] * 4)])
-        self.app.set_root(self.root)
+        self.surface = Stack(self.root)
+        self.surface.set_tracks([Length.fill()])
+        self.app.set_root(self.surface)
 
     def _show_composer(self):
         self.composer = AgentComposer(WidgetConfig("steer", focusable=True, tab_index=2),
@@ -156,6 +163,8 @@ class SwarmInspector(AgentTaskActionService):
             hint += " · /revoke-peers GENERATION"
         if self.last_roster.get("peer_group") and self._permits(_PEER_CANDIDATES) and self._permits(_PEER_APPLY):
             hint += " · /link-peers"
+        if self._permits(_TREE):
+            hint += " · /tree"
         self.root.add_child(Label(hint))
         self.root.add_child(self.composer)
         self.root.set_tracks([
@@ -174,6 +183,12 @@ class SwarmInspector(AgentTaskActionService):
             return
         if parts and parts[0] in _PEER_COMMANDS:
             self._queue_peer_review(draft.split(), done)
+            return
+        if parts == ["/tree"]:
+            if _TREE in self.pending or self.tree_view is not None:
+                self._reject(done, "A review tree is already open")
+            else:
+                self.pending[_TREE] = asyncio.create_task(self._open_tree(done))
             return
         if parts[:1] == ["/retry"]:
             tokens = draft.split()[1:]
@@ -313,7 +328,7 @@ class SwarmInspector(AgentTaskActionService):
             self.read_error = True
             if field:
                 self._unconfirmed[key] = command_id
-            message = "Shared host disconnected" if method in (_WAKE_HISTORY, _PEER_PREVIEW, _PEER_CANDIDATES,
+            message = "Shared host disconnected" if method in (_TREE, _WAKE_HISTORY, _PEER_PREVIEW, _PEER_CANDIDATES,
                                                                _READ_PAGE, _READ_EVIDENCE) else (
                 "Shared host disconnected · action outcome unconfirmed"
             )
@@ -321,6 +336,45 @@ class SwarmInspector(AgentTaskActionService):
         if key:
             self._unconfirmed.pop(key, None)
         return receipt
+
+    async def _read_tree(self, batch, *, before=None):
+        params = {"batch_id": batch, **({"before": before} if before is not None else {})}
+        report = await self._action(_TREE, params)
+        if report.get("schema") != SWARM_TREE_SCHEMA or report.get("selected_batch") != batch:
+            raise ValueError("The host returned a different review tree")
+        return report
+
+    async def _open_tree(self, done):
+        try:
+            report = await self._read_tree(self.batch)
+            view = TraceTimelineView(report, self._close_tree,
+                                     return_label="Return to roster", tree_loader=self._read_tree)
+            tree = self.surface.tree
+            if tree is None:
+                return
+            tree.mount(self.surface, view)
+            self.surface.set_tracks([Length.cells(0), Length.fill()])
+            self.root.set_visibility(Visibility.HIDDEN)
+            self.tree_view = view
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self._reject(done, str(exc))
+        else:
+            done(True, "")
+            tree.focus_manager.request_focus(view.selection, "swarm-review-tree")
+        finally:
+            self.pending.pop(_TREE, None)
+
+    def _close_tree(self):
+        asyncio.get_running_loop().call_soon(self._restore_roster)
+
+    def _restore_roster(self):
+        tree, view = self.surface.tree, self.tree_view
+        if tree is not None and view is not None:
+            self.root.set_visibility(Visibility.VISIBLE)
+            tree.focus_manager.request_focus(self.composer, "swarm-roster")
+            tree.unmount(view.identifier)
+            self.surface.set_tracks([Length.fill()])
+            self.tree_view = None
 
     def _queue_peer_review(self, tokens, done):
         action, fields = _PEER_COMMANDS[tokens[0]]
@@ -663,7 +717,7 @@ class SwarmInspector(AgentTaskActionService):
 
     def _show_view(self, view: dict) -> None:
         previous = self.last_roster
-        optional = {method for method in (_WAKE_HISTORY, _PEER_APPLY, _PEER_CANDIDATES, _READ_PAGE, _READ_EVIDENCE)
+        optional = {method for method in (_TREE, _WAKE_HISTORY, _PEER_APPLY, _PEER_CANDIDATES, _READ_PAGE, _READ_EVIDENCE)
                     if self._permits(method)}
         if previous == view and optional == self.optional_actions:
             return
@@ -699,6 +753,7 @@ class SwarmInspector(AgentTaskActionService):
         self.last_roster = view
         if self.composer is None and (
             view["composer"] or _PEER_APPLY in optional
+            or _TREE in optional
             or (view.get("steering") and self._permits("swarm.broadcast.status"))
         ):
             self._show_composer()

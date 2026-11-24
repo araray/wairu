@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from avui.layout import Length
 from avui.widget import WidgetConfig
 from avui.widgets import Label, Stack, TextBuffer, TextView, TextWrap
@@ -25,14 +27,17 @@ _PAGE_SIZE = 256
 
 
 class TraceTimelineView(Stack):
-    def __init__(self, report, close, *, selected=None, return_label="Return to chat"):
+    def __init__(self, report, close, *, selected=None, return_label="Return to chat", tree_loader=None):
         self.report = report
         self.close = close
         self.return_label = return_label
         self.start = 0
-        self.swarm = report["schema"] == "wairu.swarm.timeline.v1"
-        self.lineage = report["schema"] == "wairu.swarm.lineage.v1"
-        self.swarm_tree = report["schema"] == SWARM_TREE_SCHEMA
+        self.tree_loader = tree_loader
+        self.tree_load = None
+        schema = report["schema"]
+        self.swarm = schema == "wairu.swarm.timeline.v1"
+        self.lineage = schema == "wairu.swarm.lineage.v1"
+        self.swarm_tree = schema == SWARM_TREE_SCHEMA
         self.count = len(report.get("captures", ()))
         if self.swarm_tree:
             self.count = len(report["nodes"])
@@ -51,8 +56,9 @@ class TraceTimelineView(Stack):
         self.details = TextView(WidgetConfig("trace-timeline-detail", focusable=True, tab_index=2), TextBuffer())
         self.details.set_wrap(TextWrap.WORD)
         self.details.set_selectable(True)
+        self.title = Label(title)
         super().__init__(
-            Label(title), self.selection, Label("↑↓ Choose · Enter inspect · Tab read · Esc close"),
+            self.title, self.selection, Label("↑↓ Choose · Enter inspect · Tab read · Esc close"),
             self.details, id="trace-timeline",
         )
         if self.swarm_tree:
@@ -74,6 +80,8 @@ class TraceTimelineView(Stack):
     def on_unmount(self):
         if self.key_handler is not None:
             self.router.remove_handler(self.key_handler)
+        if self.tree_load is not None:
+            self.tree_load.cancel()
         super().on_unmount()
 
     def _on_key(self, context):
@@ -107,6 +115,11 @@ class TraceTimelineView(Stack):
             rows.append({"id": index, "label": self._text(index).partition("\n")[0]})
         if end < self.count:
             rows.append({"id": "next", "label": "Next entries"})
+        if self.tree_loader and (page := self.report.get("wake_page")):
+            if page["next_before"] is not None:
+                rows.append({"id": "older-wakes", "label": "Older peer wakes"})
+            if page["before"] is not None:
+                rows.append({"id": "latest-wakes", "label": "Latest peer wakes"})
         rows.append({"id": "close", "label": self.return_label})
         self.selection.model.replace_all(rows)
         self.selection.move_cursor_edge(False)
@@ -120,6 +133,29 @@ class TraceTimelineView(Stack):
         elif key in ("next", "previous"):
             self.start += _PAGE_SIZE if key == "next" else -_PAGE_SIZE
             self._populate()
+        elif key in ("older-wakes", "latest-wakes") and self.tree_load is None:
+            before = self.report["wake_page"]["next_before"] if key == "older-wakes" else None
+            self.tree_load = asyncio.create_task(self._load_tree(before))
         elif type(key) is int:
             self.details.set_text(self._text(key))
             self.details.scroll_to_line(0)
+
+    async def _load_tree(self, before):
+        try:
+            report = await self.tree_loader(self.report["root_batch"], before=before)
+        except (OSError, ValueError) as exc:
+            self.details.set_text(str(exc))
+        else:
+            self.show_tree(report)
+        finally:
+            self.tree_load = None
+
+    def show_tree(self, report):
+        self.report = report
+        self.count = len(report["nodes"])
+        self.start = 0
+        self.title.set_text(swarm_tree_title(report))
+        self._populate()
+        selected = next(i for i, node in enumerate(report["nodes"]) if node["batch_id"] == report["selected_batch"])
+        self.selection.move_cursor(selected)
+        self.activate(selected)

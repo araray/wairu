@@ -995,8 +995,12 @@ root is running. Reusing a group ID in another review tree leaves the trees
 isolated. `wairu swarm revoke-peer-group GROUP --parent SESSION` revokes future sends in every batch
 enrolled in that group.
 
-`wairu swarm tree BATCH --text` shows the whole review tree from any of its
-batches. In AVUI, `/swarm tree BATCH` opens the same view. The timeline for
+`wairu swarm tree BATCH --text` shows the original review tree and its recent
+peer wakes from any batch in the tree. In AVUI, use `/swarm tree BATCH` in chat
+or `/tree` in an attached swarm. Each wake identifies the earlier parked
+position, the sender, and the delivery receipt. Wakes retain their original
+reviewer depth and leave the fresh reviewer count unchanged. Browse older wakes
+with `--before SEQUENCE` or **Older peer wakes** in AVUI. The timeline for
 each batch shows the originating worker and exact tool receipt.
 Recover an interrupted child through the original root reviewer with
 `/swarm recover ROOT --generation G --member N`. Inspect an unconfirmed child
