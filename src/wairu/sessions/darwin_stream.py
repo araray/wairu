@@ -60,6 +60,10 @@ logger = logging.getLogger(__name__)
 #:   ("denied by approval policy").
 ApprovalStrategy = Callable[[Any, dict[str, Any]], Awaitable[None]]
 
+DARWIN_INTERRUPTED_MESSAGE = (
+    "Darwin stopped before returning an answer. Check for effects from this turn before retrying."
+)
+
 
 # ---------------------------------------------------------------------------
 # Surface discovery

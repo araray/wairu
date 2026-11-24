@@ -414,7 +414,7 @@ class TestHeadlessSurface:
             approval_callback=None,
             persona_tool_allow=["read_file"],
         )
-        assert result.terminal_mode in ("fallback", "error")
+        assert result.terminal_mode == "interrupted"
         handler = registered["write_file"]
         with pytest.raises(PermissionError, match="not permitted by the active persona"):
             await handler(path="x")

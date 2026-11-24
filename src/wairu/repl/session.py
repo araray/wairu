@@ -21,7 +21,7 @@ import re
 import shlex
 import sqlite3
 import uuid
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1463,7 +1463,7 @@ class REPLSession:
         # F4: COMPLEX turns can route through the streaming Darwin engine
         # ([wairu.darwin] repl_routing, default OFF).  ``None`` means
         # "handle normally" — gate off, turn not complex, or Darwin
-        # unavailable/failed before producing an answer.
+        # unavailable during setup.
         task = user_message
         self._last_memory_recall = None
         if selected_skill is not None:
@@ -1474,6 +1474,8 @@ class REPLSession:
             )
         darwin_response = None if self._record_coding_turns else await self._maybe_run_darwin_turn(task)
         if darwin_response is not None:
+            if isinstance(darwin_response, _UnavailableReply):
+                return darwin_response
             return clean_assistant_text(darwin_response)
         handoff_options = {}
         if not self._record_coding_turns and self._llmcore is not None:
@@ -2218,12 +2220,12 @@ class REPLSession:
           classified ``complex`` route (the historical ``repl_routing``
           behaviour).
 
-        Best-effort: any unavailability or failure returns ``None`` so the turn
-        falls through to the normal dispatcher path.
+        Setup failures fall through to the normal dispatcher path. Once the
+        cycle starts, a failure is reported as an interrupted turn.
 
         Returns:
-            The Darwin run's final answer text, or ``None`` to handle the
-            turn normally.
+            The Darwin answer or interruption message, or ``None`` to
+            handle the turn normally.
         """
         engine = self.active_engine
         if engine == "lite":
@@ -2258,11 +2260,7 @@ class REPLSession:
         manager = await self._ensure_repl_darwin_manager()
         if manager is None:
             return None
-        try:
-            return await self._run_darwin_turn(message, manager)
-        except Exception as e:
-            logger.warning(f"Darwin turn failed — falling back to chat: {e}")
-            return None
+        return await self._run_darwin_turn(message, manager)
 
     async def _moderate_darwin_input(self, message: str) -> Optional[str]:
         """Pre-flight moderation of a REPL-Darwin turn input (SF-1).
@@ -2333,22 +2331,14 @@ class REPLSession:
         dedicated llmcore session id.  Live one-line phase/action/
         observation entries print as iterations land.
 
-        W5: the cycle itself guarantees an answer on forced paths (in-loop
-        forced finalize + synthesis fallback), so wairu's grace-synthesis
-        crutch is retired — an answerless run maps its
-        ``termination_reason`` through
-        :func:`~wairu.sessions.darwin_stream.terminal_mode_from_termination_reason`
-        and only the ``fallback``/``error`` modes surface the
-        falling-back-to-lite notice.
-
         Returns:
-            The final answer text, or ``None`` when the run produced no
-            final answer (caller falls back to the normal chat path).
+            The final answer, a displayable failure after cycle entry,
+            or ``None`` when the cycle cannot be set up.
         """
         from wairu.sessions.darwin_stream import (
+            DARWIN_INTERRUPTED_MESSAGE,
             record_darwin_usage,
             stream_cognitive_updates,
-            terminal_mode_from_termination_reason,
         )
 
         section = self._wairu_config_section("darwin")
@@ -2376,9 +2366,8 @@ class REPLSession:
             self._ui.system(f"[dim]{note} → darwin engine[/dim]")
         else:
             console.print(f"[dim]{note} → darwin engine[/dim]")
-        final_error: Optional[str] = None
         final_reason: Optional[str] = None
-        async for update in stream_cognitive_updates(
+        updates = stream_cognitive_updates(
             manager,
             agent_state=state,
             session_id=darwin_session_id,
@@ -2388,18 +2377,27 @@ class REPLSession:
             model=self.model,
             approval_callback=self._darwin_activity_approval,
             skip_validation=skip_validation,
-        ):
-            line = format_darwin_stream_line(update)
-            if line:
-                if self._ui is not None:
-                    self._ui.system(line)
-                else:
-                    console.print(line)
-            if update.get("is_final"):
-                final_error = update.get("error")
-                final_reason = update.get("termination_reason") or final_reason
-
-        await record_darwin_usage(self._llmcore, darwin_session_id, getattr(state, "iterations", None))
+        )
+        # The legacy cycle can act before its first update. Only pre-cycle
+        # setup can establish that switching to Lite is safe.
+        try:
+            async with aclosing(updates):
+                async for update in updates:
+                    line = format_darwin_stream_line(update)
+                    if line:
+                        if self._ui is not None:
+                            self._ui.system(line)
+                        else:
+                            console.print(line)
+                    if update.get("is_final"):
+                        final_reason = update.get("termination_reason") or final_reason
+        except Exception as e:
+            logger.warning("Darwin stream interrupted (%s)", type(e).__name__)
+            return _UnavailableReply(DARWIN_INTERRUPTED_MESSAGE)
+        finally:
+            await record_darwin_usage(
+                self._llmcore, darwin_session_id, getattr(state, "iterations", None)
+            )
 
         # The cycle's synthesized answer lives on EnhancedAgentState.final_answer
         # — the SAME field llmcore's run() returns and the fly path reads.  The
@@ -2411,33 +2409,9 @@ class REPLSession:
         if answer:
             return answer
 
-        if final_error and not getattr(state, "is_finished", False):
-            logger.warning(f"Darwin turn ended with error: {final_error}")
-
-        # No answer: since llmcore's in-cycle forced-finalize + synthesis
-        # fallback guarantee one on every forced path, this only happens on
-        # hard errors, approval pauses, or defensive unknowns.  Map the
-        # termination reason and surface the lite-fallback notice only for
-        # the fallback/error modes (an answerless converged/forced exit is a
-        # cycle bug — log it, fall back silently).
         reason = getattr(state, "termination_reason", None) or final_reason
-        mode = terminal_mode_from_termination_reason(reason)
-        logger.info(
-            "Darwin turn produced no final answer (termination_reason=%s, "
-            "mode=%s); falling back to lite chat",
-            reason,
-            mode,
-        )
-        if mode in ("fallback", "error"):
-            note = (
-                "[yellow]⚠ The Darwin engine did not reach a final answer for "
-                "this turn; answering with the standard engine instead.[/yellow]"
-            )
-            if self._ui is not None:
-                self._ui.system(note)
-            else:
-                console.print(note)
-        return None
+        logger.info("Darwin turn interrupted (termination_reason=%s)", reason)
+        return _UnavailableReply(DARWIN_INTERRUPTED_MESSAGE)
 
     def _make_repl_darwin_tool_handler(self, tool_def: Any) -> Any:
         """llmcore ToolManager implementation for one bridged REPL tool.

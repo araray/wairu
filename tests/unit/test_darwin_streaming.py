@@ -931,11 +931,9 @@ class TestReplDarwinRouting:
         # Manager cached for later turns.
         assert session._darwin_manager is manager
 
-    async def test_no_final_answer_falls_back_to_lite_not_echo(self):
-        """When the cycle ends WITHOUT a final answer (e.g. it exhausted the
-        iteration budget), the REPL must NOT return the tool-activity echo and
-        must NOT fabricate one — it returns None so the turn falls back to the
-        reliable lite (ToolDispatcher) path."""
+    async def test_no_final_answer_reports_interruption_without_replay(self):
+        from wairu.repl.session import _UnavailableReply
+
         session = make_repl_session(repl_routing=True, repl_max_iterations=3)
         cycle = FakeCycle(
             [
@@ -955,9 +953,10 @@ class TestReplDarwinRouting:
         # darwin path when the cycle did not converge.
         session._llmcore.chat = AsyncMock(return_value="should not be used")
 
-        response = await session._maybe_run_darwin_turn("research something hard")
+        response = await session._run_cognitive_cycle("research something hard")
 
-        assert response is None
+        assert isinstance(response, _UnavailableReply)
+        assert "Check for effects from this turn before retrying" in response
         session._llmcore.chat.assert_not_awaited()
 
     async def test_forced_finalize_answer_is_returned_without_grace(self):
@@ -1006,14 +1005,26 @@ class TestReplDarwinRouting:
         assert await session._maybe_run_darwin_turn("another complex ask") is None
         assert session._llmcore.create_enhanced_agent_manager.call_count == 1
 
-    async def test_error_final_falls_back(self):
+    @pytest.mark.parametrize("raises_before_update", [False, True])
+    async def test_stream_failure_does_not_run_lite(self, raises_before_update):
+        from wairu.repl.session import _UnavailableReply
+
+        effects = []
+
+        async def stream(**kwargs):
+            effects.append("action started")
+            if raises_before_update:
+                raise RuntimeError("interrupted after action")
+            yield make_update(is_final=True, status="error", error="exploded", message="")
+
         session = make_repl_session(repl_routing=True)
-        cycle = FakeCycle(
-            [make_update(is_final=True, status="error", error="exploded", message="")]
-        )
-        manager = make_darwin_manager(cycle)
+        manager = make_darwin_manager(SimpleNamespace(run_streaming=stream))
         session._llmcore.create_enhanced_agent_manager = MagicMock(return_value=manager)
-        assert await session._maybe_run_darwin_turn("complex ask") is None
+        session._tool_dispatcher = SimpleNamespace(run_turn=AsyncMock())
+        response = await session._run_cognitive_cycle("complex ask")
+        assert isinstance(response, _UnavailableReply)
+        assert effects == ["action started"]
+        session._tool_dispatcher.run_turn.assert_not_awaited()
 
     async def test_repl_tool_handler_enforces_approval(self):
         from wairu.plugins.base import ToolDefinition

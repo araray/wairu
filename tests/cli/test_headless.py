@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -421,42 +422,69 @@ class TestHeadlessEngine:
         assert payload["termination_reason"] == "finish_tool"
         assert "391" in payload["response"]
 
-    def test_darwin_fallback_runs_lite(self, monkeypatch, make_mock_llmcore):
-        """A darwin run with terminal_mode='fallback' and no answer drops
-        through to the lite path so the turn still answers."""
-        from wairu.sessions.darwin_headless import DarwinHeadlessResult
+    @pytest.mark.parametrize(
+        ("output_format", "crash"),
+        [("json", False), ("jsonl", True), ("text", True)],
+    )
+    def test_interrupted_darwin_never_replays_tool(
+        self, monkeypatch, make_mock_llmcore, output_format, crash
+    ):
+        tool, calls = make_tool()
+        handlers = {}
 
-        async def fake_darwin(**kwargs: Any) -> DarwinHeadlessResult:
-            return DarwinHeadlessResult(
-                response="", iterations=3, terminal_mode="fallback", tool_calls=[]
+        def register_tool(definition, key, handler, metadata=None):
+            handlers[definition.name] = handler
+
+        async def run_streaming(**kwargs):
+            await handlers["run_command"](command="record this once")
+            if crash:
+                raise RuntimeError("internal provider details")
+            yield SimpleNamespace(
+                iteration=2, is_final=True, termination_reason="human_approval_required"
             )
 
-        monkeypatch.setattr(
-            "wairu.sessions.darwin_headless.run_headless_darwin_turn", fake_darwin
+        manager = SimpleNamespace(
+            _tool_manager=SimpleNamespace(register_runtime_tool=register_tool),
+            single_agent=SimpleNamespace(
+                cognitive_cycle=SimpleNamespace(run_streaming=run_streaming)
+            ),
         )
         llm = make_mock_llmcore(final_text="lite answered.")
-        with headless_env(monkeypatch, llm, []):
+        llm.create_enhanced_agent_manager = lambda: manager
+        with headless_env(monkeypatch, llm, [tool]):
             result = runner.invoke(
-                app, ["-p", "hi", "--engine", "darwin", "--output-format", "json"]
+                app,
+                [
+                    "-p", "hi", "--engine", "darwin", "--permission-mode", "approve-all",
+                    "--output-format", output_format,
+                ],
             )
-        assert result.exit_code == 0
-        payload = json.loads(result.stdout)
-        # Fell through to lite: engine flips back to 'lite' and the mock's
-        # final text is the response.
-        assert payload["engine"] == "lite"
-        assert payload["response"] == "lite answered."
+        assert result.exit_code == 1, (result.stdout, result.stderr)
+        assert llm.call_count == 0
+        assert calls == [{"command": "record this once"}]
+        assert "internal provider details" not in result.output
+        if output_format == "text":
+            assert not result.stdout
+            assert "Check for effects from this turn before retrying" in result.stderr
+            return
+        if output_format == "jsonl":
+            start, terminal = map(json.loads, result.stdout.splitlines())
+            assert (start["type"], terminal["type"], terminal["exit_code"]) == ("start", "result", 1)
+            payload = terminal["result"]
+        else:
+            payload = json.loads(result.stdout)
+        assert payload["engine"] == "darwin"
+        assert payload["terminal_mode"] == "interrupted"
+        assert payload["response"] == ""
+        assert payload["tool_calls"] == [{"name": "run_command", "approved": True, "ok": True}]
+        assert "Check for effects from this turn before retrying" in payload["error"]
+        if not crash:
+            assert payload["iterations"] == 2
+            assert payload["termination_reason"] == "human_approval_required"
 
     def test_darwin_unavailable_falls_back_to_lite(self, monkeypatch, make_mock_llmcore):
-        """If the llmcore build lacks the streaming surface (RuntimeError),
-        headless darwin degrades to lite rather than failing the turn."""
-
-        async def boom(**kwargs: Any):
-            raise RuntimeError("cognitive-cycle streaming surface unavailable")
-
-        monkeypatch.setattr(
-            "wairu.sessions.darwin_headless.run_headless_darwin_turn", boom
-        )
         llm = make_mock_llmcore(final_text="lite fallback.")
+        llm.create_enhanced_agent_manager = lambda: SimpleNamespace(single_agent=object())
         with headless_env(monkeypatch, llm, []):
             result = runner.invoke(app, ["-p", "hi", "--engine", "darwin"])
         assert result.exit_code == 0

@@ -16,7 +16,7 @@ exactly like the lite path.
 
 The turn returns a :class:`DarwinHeadlessResult` carrying the final answer
 plus per-turn diagnostics — iteration count, terminal mode
-(``converged`` / ``forced`` / ``fallback`` / ``error``), and the executed
+(``converged`` / ``forced`` / ``interrupted``), and the executed
 tool calls — so ``-p --output-format json`` and the Darwin-vs-Lite
 benchmark can compare the two engines on equal footing.
 
@@ -33,21 +33,24 @@ in :func:`~wairu.sessions.darwin_stream.terminal_mode_from_termination_reason`):
     The cycle forced an answer at the budget edge (forced finalize /
     synthesis fallback / max-iterations synthesis) — an answer exists, it
     just was not a native convergence.
-``fallback``
-    No answer (approval pause, update-stop, or an unknown reason); the
-    caller should fall back to the lite engine.
-``error``
-    The stream raised (or the cycle aborted) before producing an answer.
+``interrupted``
+    The started cycle stopped without an answer. A tool or activity may
+    already have run. Only a setup failure permits automatic Lite fallback.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Any, Optional, Sequence
 
 logger = logging.getLogger(__name__)
+
+
+class DarwinUnavailable(RuntimeError):
+    """Darwin could not be set up before entering its cycle."""
 
 
 @dataclass
@@ -55,11 +58,9 @@ class DarwinHeadlessResult:
     """Outcome of one headless Darwin turn.
 
     Attributes:
-        response: The final answer text (empty when ``terminal_mode`` is
-            ``fallback``/``error`` — the caller then runs the lite path).
+        response: The final answer text, empty for an interrupted turn.
         iterations: Highest Darwin iteration number observed in the stream.
-        terminal_mode: ``converged`` | ``forced`` | ``fallback`` | ``error``
-            (W5 — ``grace`` retired; see the module docstring).
+        terminal_mode: ``converged`` | ``forced`` | ``interrupted``.
         termination_reason: llmcore's raw ``termination_reason`` for WHY the
             cycle stopped (``finish_tool``, ``forced_finalize``,
             ``max_iterations``, ...) — the un-mapped signal behind
@@ -130,8 +131,7 @@ async def run_headless_darwin_turn(
         A :class:`DarwinHeadlessResult`.
 
     Raises:
-        RuntimeError: When the llmcore build lacks the cognitive-cycle
-            streaming surface (the caller should fall back to lite).
+        DarwinUnavailable: When setup fails before cycle entry.
     """
     from wairu.sessions.darwin_stream import (
         build_darwin_tool_handler,
@@ -144,12 +144,15 @@ async def run_headless_darwin_turn(
 
     factory = getattr(llmcore, "create_enhanced_agent_manager", None)
     if factory is None:
-        raise RuntimeError("LLMCore does not expose create_enhanced_agent_manager()")
-    manager = factory()
-    if asyncio.iscoroutine(manager):
-        manager = await manager
+        raise DarwinUnavailable("LLMCore does not expose create_enhanced_agent_manager()")
+    try:
+        manager = factory()
+        if asyncio.iscoroutine(manager):
+            manager = await manager
+    except Exception as e:
+        raise DarwinUnavailable("Could not initialize Darwin's agent manager") from e
     if not streaming_available(manager):
-        raise RuntimeError("llmcore cognitive-cycle streaming surface unavailable")
+        raise DarwinUnavailable("llmcore cognitive-cycle streaming surface unavailable")
 
     executed: list[dict[str, Any]] = []
 
@@ -198,7 +201,7 @@ async def run_headless_darwin_turn(
 
         state = EnhancedAgentState(goal=prompt, session_id=session_id)
     except Exception as e:
-        raise RuntimeError(f"llmcore EnhancedAgentState unavailable: {e}") from e
+        raise DarwinUnavailable("llmcore EnhancedAgentState unavailable") from e
 
     def _activity_approval(_prompt: str) -> bool:
         return activity_fallback_approves
@@ -206,69 +209,43 @@ async def run_headless_darwin_turn(
     iterations = 0
     final_error: Optional[str] = None
     final_reason: Optional[str] = None
-    try:
-        async for update in stream_cognitive_updates(
-            manager,
-            agent_state=state,
-            session_id=session_id,
-            goal=prompt,
-            max_iterations=max_iterations,
-            provider=provider,
-            model=model,
-            approval_callback=_activity_approval,
-            skip_validation=skip_validation,
-        ):
-            iterations = max(iterations, int(update.get("darwin_iteration", 0) or 0))
-            if update.get("is_final"):
-                final_error = update.get("error")
-                final_reason = update.get("termination_reason") or final_reason
-    except Exception as e:
-        logger.warning("Headless Darwin stream failed: %s", e)
-        await record_darwin_usage(
-            llmcore, session_id, getattr(state, "iterations", None)
-        )
-        return DarwinHeadlessResult(
-            response="",
-            iterations=iterations,
-            terminal_mode="error",
-            termination_reason=_reason_text(
-                getattr(state, "termination_reason", None) or final_reason
-            ),
-            tool_calls=executed,
-            error=str(e),
-        )
-
-    # 2.7: flush the cycle's per-phase token/cost usage into the llmcore
-    # session (best-effort) so get_session_token_stats — and the headless
-    # JSON's tokens_used — report Darwin turns.
-    await record_darwin_usage(llmcore, session_id, getattr(state, "iterations", None))
-
-    # W5: map WHY the run stopped (the final update's termination_reason,
-    # else the state's) to the terminal mode.  The cycle guarantees an
-    # answer on forced paths, so an empty answer degrades the mode to
-    # fallback/error — never a wairu-side synthesis (grace is retired).
-    reason = getattr(state, "termination_reason", None) or final_reason
-    mode = terminal_mode_from_termination_reason(reason)
-    answer = (getattr(state, "final_answer", None) or "").strip()
-    if answer:
-        return DarwinHeadlessResult(
-            response=answer,
-            iterations=iterations,
-            terminal_mode=mode if mode in ("converged", "forced") else "converged",
-            termination_reason=_reason_text(reason),
-            tool_calls=executed,
-            error=final_error,
-        )
-
-    logger.info(
-        "Headless Darwin produced no answer (termination_reason=%s, mode=%s)",
-        reason,
-        mode,
+    stream_failed = False
+    updates = stream_cognitive_updates(
+        manager,
+        agent_state=state,
+        session_id=session_id,
+        goal=prompt,
+        max_iterations=max_iterations,
+        provider=provider,
+        model=model,
+        approval_callback=_activity_approval,
+        skip_validation=skip_validation,
     )
+    try:
+        async with aclosing(updates):
+            async for update in updates:
+                iterations = max(iterations, int(update.get("darwin_iteration", 0) or 0))
+                if update.get("is_final"):
+                    final_error = update.get("error")
+                    final_reason = update.get("termination_reason") or final_reason
+    except Exception as e:
+        stream_failed = True
+        final_error = str(e)
+        logger.warning("Headless Darwin stream interrupted (%s)", type(e).__name__)
+    finally:
+        await record_darwin_usage(llmcore, session_id, getattr(state, "iterations", None))
+
+    reason = getattr(state, "termination_reason", None) or final_reason
+    answer = "" if stream_failed else (getattr(state, "final_answer", None) or "").strip()
+    if answer:
+        mode = "forced" if terminal_mode_from_termination_reason(reason) == "forced" else "converged"
+    else:
+        mode = "interrupted"
+        logger.info("Headless Darwin turn interrupted (termination_reason=%s)", reason)
     return DarwinHeadlessResult(
-        response="",
+        response=answer,
         iterations=iterations,
-        terminal_mode="error" if mode == "error" else "fallback",
+        terminal_mode=mode,
         termination_reason=_reason_text(reason),
         tool_calls=executed,
         error=final_error,
@@ -294,4 +271,4 @@ async def _invoke_policy_approval(
         return False
 
 
-__all__ = ["DarwinHeadlessResult", "run_headless_darwin_turn"]
+__all__ = ["DarwinHeadlessResult", "DarwinUnavailable", "run_headless_darwin_turn"]

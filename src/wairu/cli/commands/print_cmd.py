@@ -561,10 +561,8 @@ async def _run_headless(
         # before rune creation) so both engines enforce the same policy.
         rune_catalog = _build_rune_catalog(runtime, grimoire_config or {}, tools)
 
-        # F4 x F11: resolve auto → lite/darwin, then route darwin turns to the
-        # cognitive-cycle runner.  A darwin run that produces no answer
-        # (terminal_mode "fallback"/"error") drops through to the lite path so
-        # the turn still returns a best-effort answer.
+        # A Darwin setup failure can fall through to Lite. Once the cycle
+        # runs, its outcome ends the turn because tools may have executed.
         run_engine = _resolve_headless_engine(engine, llmcore, prompt)
         if run_engine == "darwin":
             handled, exit_code = await _run_headless_darwin(
@@ -587,7 +585,6 @@ async def _run_headless(
             )
             if handled:
                 return exit_code
-            # Not handled → darwin yielded no answer; fall through to lite.
 
         dispatcher = ToolDispatcher(
             llmcore,
@@ -827,14 +824,12 @@ async def _run_headless_darwin(
     forced paths, so wairu no longer synthesizes one).
 
     Returns:
-        ``(handled, exit_code)``.  ``handled`` is ``True`` when the darwin
-        run produced an answer and output was printed — the caller returns
-        ``exit_code`` immediately.  ``False`` means the run yielded no
-        answer (terminal_mode ``fallback``/``error``); the caller drops
-        through to the lite path so the turn still answers.
+        ``(handled, exit_code)``. A started Darwin cycle is always handled.
+        Setup failures return ``False`` so the caller can try Lite.
     """
     from wairu.repl.session import clean_assistant_text
-    from wairu.sessions.darwin_headless import run_headless_darwin_turn
+    from wairu.sessions.darwin_headless import DarwinUnavailable, run_headless_darwin_turn
+    from wairu.sessions.darwin_stream import DARWIN_INTERRUPTED_MESSAGE
 
     if attachments:
         # The cognitive cycle takes a text goal; image attachments have no
@@ -876,15 +871,8 @@ async def _run_headless_darwin(
             rune_catalog=rune_catalog,
             persona_tool_allow=persona_tool_allow,
         )
-    except RuntimeError as e:
-        # Streaming surface unavailable on this llmcore build — fall back to
-        # lite so the turn still runs (matches the REPL's degrade path).
+    except DarwinUnavailable as e:
         logger.warning("Headless darwin unavailable (%s) — falling back to lite", e)
-        return False, EXIT_OK
-
-    if result.terminal_mode in ("fallback", "error") and not result.response:
-        # Nothing to show — let the caller run the lite path instead (W5:
-        # matches the REPL invariant; an error WITH an answer still prints).
         return False, EXIT_OK
 
     response = clean_assistant_text(result.response)
@@ -902,10 +890,14 @@ async def _run_headless_darwin(
             "tokens_used": await _tokens_used(llmcore, session_id),
             "tool_calls": result.tool_calls,
         }
+        if not response:
+            payload["error"] = DARWIN_INTERRUPTED_MESSAGE
         _emit_headless(payload, output_format, stream)
+    elif not response:
+        print(DARWIN_INTERRUPTED_MESSAGE, file=sys.stderr)
     else:
         print(response)
-    return True, EXIT_OK
+    return True, EXIT_OK if response else EXIT_FATAL
 
 
 def _resolve_prompt(prompt: str) -> str:

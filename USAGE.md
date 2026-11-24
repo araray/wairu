@@ -5998,6 +5998,12 @@ wairu fly "Quick doc fix" --engine lite
 Routing COMPLEX-classified REPL turns through the streaming Darwin engine is
 opt-in via `[wairu.darwin] repl_routing = true`.
 
+In the REPL and `wairu -p`, Wairu can switch to Lite automatically if Darwin
+setup fails. Once the cycle starts, a stop without an answer ends the turn.
+Check for effects from the interrupted turn before retrying. Headless Darwin
+reports exit code 1 and includes `terminal_mode: "interrupted"`, the
+termination reason if available, and known tool outcomes in JSON or JSONL.
+
 ## Plugin & Tool Catalog
 
 Built-in plugins are loaded automatically; toggle them with `wairu plugin` and

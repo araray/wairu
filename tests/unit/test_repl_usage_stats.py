@@ -200,7 +200,8 @@ async def test_stats_are_safe_without_live_or_saved_usage():
 
 
 @pytest.mark.asyncio
-async def test_repl_darwin_turn_persists_phase_usage_for_session_view(monkeypatch):
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_repl_darwin_turn_persists_phase_usage_for_session_view(monkeypatch, interrupted):
     from wairu.repl.session import REPLSession
     from wairu.sessions import darwin_stream
 
@@ -217,6 +218,8 @@ async def test_repl_darwin_turn_persists_phase_usage_for_session_view(monkeypatc
         agent_state.iterations.append(SimpleNamespace(
             think_output=SimpleNamespace(usage=phase), completed_at=datetime(2026, 8, 1, tzinfo=timezone.utc),
         ))
+        if interrupted:
+            raise RuntimeError("stream lost after a billed phase")
         agent_state.final_answer = "settled"
         yield {"is_final": True}
 
@@ -224,7 +227,8 @@ async def test_repl_darwin_turn_persists_phase_usage_for_session_view(monkeypatc
     monkeypatch.setattr("wairu.repl.session.format_darwin_stream_line", lambda update: "")
     instance = REPLSession(session_id="owner", engine="darwin", enable_tui=False)
     client = instance._llmcore = Agents()
-    assert await instance._run_darwin_turn("work", object()) == "settled"
+    reply = await instance._run_darwin_turn("work", object())
+    assert reply == (darwin_stream.DARWIN_INTERRUPTED_MESSAGE if interrupted else "settled")
     assert client.recorded[0]["timestamp"] == "2026-08-01T00:00:00+00:00"
     rows = dict(await usage_rows(session(client), "session"))
     assert rows["Saved Darwin phases"] == "1 record · 1 Darwin phase"
