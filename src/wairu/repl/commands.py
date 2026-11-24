@@ -1527,6 +1527,11 @@ class REPLCommandHandler:
         console.print("Use /cancel in the owning or attached AVUI terminal while a turn runs.")
         return True
 
+    @command("editor", options=("auto",), help="Choose the editor launched by Ctrl+G in AVUI. /editor [COMMAND|auto]")
+    def _cmd_editor(self, args: str) -> bool:
+        console.print("Use /editor in AVUI to choose the editor for that terminal.")
+        return True
+
     @command("steer", help="Guide the next model step of the active recorded Lite turn in AVUI. /steer TEXT")
     def _cmd_steer(self, args: str) -> bool:
         console.print("Use /steer TEXT in the owning or attached AVUI terminal while a recorded Lite turn runs.")

@@ -2564,6 +2564,9 @@ class REPLSession:
         section = wairu_section.get(name, {})
         return section if isinstance(section, dict) else {}
 
+    def draft_editor_command(self):
+        return self._wairu_config_section("editor").get("command")
+
     def _build_budget_watcher(self) -> Optional[Any]:
         """Build the ``[wairu.budget]`` watcher (F12); ``None`` = disabled.
 

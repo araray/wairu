@@ -32,6 +32,7 @@ def test_workspace_scope_validation_and_precedence(tmp_path, monkeypatch):
         '[wairu.project]\nworkspace_settings = false\nmax_chars = 144\ncontext_file = "/private.txt"\n'
         '[wairu.context]\nmax_history_turns = 0\nmax_history_tokens = true\nmax_context_tokens = 9000\n'
         '[wairu.mcp.servers.demo]\ncommand = "untrusted-command"\n'
+        '[wairu.editor]\ncommand = "untrusted-editor"\n'
     )
     nested = tmp_path / "src"
     nested.mkdir()
@@ -49,7 +50,9 @@ def test_workspace_scope_validation_and_precedence(tmp_path, monkeypatch):
     assert snapshot.values["wairu"]["context"]["max_history_tokens"] == 24000
     assert snapshot.values["wairu"]["project"]["context_file"] == "WAIRU.md"
     assert snapshot.lookup(("providers", "fake")) == (False, None)
+    assert snapshot.lookup(("wairu", "editor", "command")) == (False, None)
     assert ("wairu", "mcp") in {entry.keys for entry in snapshot.workspace_rejections}
+    assert ("wairu", "editor") in {entry.keys for entry in snapshot.workspace_rejections}
     assert [(entry.source, entry.value) for entry in snapshot.history(("wairu", "project", "max_chars"))] == [
         ("default", 8000), ("workspace", 144), ("user", 200), ("cli", 300),
     ]

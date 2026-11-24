@@ -1638,6 +1638,118 @@ def test_ctrl_c_quit_confirmation_restores_the_real_terminal():
     )
 
 
+def test_ctrl_g_edits_an_unsent_draft_and_reacquires_the_real_terminal(tmp_path):
+    import os
+    import shlex
+    import sys
+
+    editor = tmp_path / "editor command.py"
+    editor.write_text(
+        "import os, stat, sys\n"
+        "from pathlib import Path\n"
+        "assert sys.argv[1] == 'option with spaces'\n"
+        "draft = Path(sys.argv[2])\n"
+        "assert stat.S_IMODE(draft.stat().st_mode) == 0o600\n"
+        "assert stat.S_IMODE(draft.parent.stat().st_mode) == 0o700\n"
+        "assert all(os.isatty(fd) for fd in (0, 1, 2))\n"
+        "assert draft.read_text() == 'Before editing'\n"
+        "Path('editor-scratch').write_text(str(draft.parent))\n"
+        "print('Editor has the terminal', flush=True)\n"
+        "assert input() == 'save'\n"
+        "draft.write_bytes(b'Edited draft\\r\\nSecond\\x1b[31m line')\n"
+    )
+    program = (
+        "import asyncio; from pathlib import Path\n"
+        "from tests.unit.test_avui_app import ReviewSession\n"
+        "from wairu.tui.avui_app import WairuAvui\n"
+        "class Session(ReviewSession):\n"
+        "    async def _chat(self, prompt):\n"
+        "        assert Path('operator-enter').exists()\n"
+        "        assert prompt == 'Edited draft\\nSecond line'\n"
+        "        Path('dispatched').touch()\n"
+        "        self.ui.assistant_message('Edited draft was sent.')\n"
+        "asyncio.run(WairuAvui(Session()).run())"
+    )
+
+    def send():
+        assert not (tmp_path / "dispatched").exists()
+        assert not Path((tmp_path / "editor-scratch").read_text()).exists()
+        (tmp_path / "operator-enter").touch()
+        return b"\r"
+
+    configure = "/editor " + shlex.join([sys.executable, str(editor), "option with spaces"])
+    run_terminal_case(
+        [sys.executable, "-B", "-c", program],
+        {**os.environ, "TERM": "xterm-256color", "VISUAL": "false", "TMPDIR": str(tmp_path)},
+        [
+            (b"Enter sends", configure.encode() + b"\r"),
+            (b"Editor from /editor", b"Before editing\x07"),
+            (b"Editor has the terminal", b"save\r"),
+            (b"Second line", send),
+            (b"Edited draft was sent.", b"/quit\r"),
+        ],
+        cwd=tmp_path, line_input=False,
+    )
+    assert (tmp_path / "dispatched").exists()
+
+
+def test_attached_avui_edits_with_the_local_editor(tmp_path):
+    import os
+    import shlex
+    import sys
+
+    edit = (
+        "import sys; from pathlib import Path; "
+        "draft = Path(sys.argv[1]); assert draft.read_text() == 'Local note'; draft.write_text('Edited locally')"
+    )
+    program = (
+        "import asyncio\n"
+        "from wairu.tui.turn_observer import TurnObserver\n"
+        "async def wait_for_host(): await asyncio.Event().wait()\n"
+        "observer = TurnObserver('unused', '.', 'unused', conversation=True)\n"
+        "observer._follow = wait_for_host\n"
+        "asyncio.run(observer.run())"
+    )
+    run_terminal_case(
+        [sys.executable, "-B", "-c", program],
+        {**os.environ, "TERM": "xterm-256color", "VISUAL": shlex.join([sys.executable, "-B", "-c", edit])},
+        [(b"Connecting to shared host", b"Local note\x07"), (b"Edited locally", b"\x01/quit\r")],
+        cwd=tmp_path, line_input=False,
+    )
+
+
+def test_ctrl_c_in_the_external_editor_returns_to_the_original_draft(tmp_path, monkeypatch):
+    import os
+    import shlex
+    import sys
+
+    pytest.importorskip("pty")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    script = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "assert Path(sys.argv[1]).read_text() == 'Original draft'\n"
+        "print('Editor waiting', flush=True)\n"
+        "try: input()\n"
+        "except KeyboardInterrupt: raise SystemExit(130)\n"
+    )
+    env = {**os.environ, "TERM": "xterm-256color", "VISUAL": shlex.join([sys.executable, "-B", "-c", script])}
+    with Peer([sys.executable, str(Path(__file__).resolve())], env, tmp_path, 20, tmp_path / "terminal.log") as peer:
+        peer.terminal(b"Enter sends")
+        peer.send(b"Original draft\x07")
+        peer.terminal(b"Editor waiting")
+        peer.send(b"\x03")
+        peer.terminal(b"exited with status 130")
+        peer.send(b"\x07")
+        peer.terminal(b"Editor waiting")
+        peer.send(b"\r")
+        peer.terminal(b"Original draft")
+        peer.send(b"\x01/quit\r")
+        assert peer.process.wait(timeout=5) == 0
+
+
 def test_run_cli_avui_approves_edit_and_cancels_a_live_verifier(tmp_path):
     import os
     import sys

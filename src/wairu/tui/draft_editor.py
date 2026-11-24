@@ -1,0 +1,168 @@
+"""Edit an unsent AVUI draft with a local terminal editor."""
+
+import asyncio
+import os
+import shlex
+import signal
+from contextlib import ExitStack, suppress
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import current_thread, main_thread
+
+from avui import LifecycleError
+from avui.runtime import RuntimeSessionError
+from avui.widgets import DEFAULT_COMPOSER_PASTE_BYTES, AgentComposer, AgentComposerConfig
+
+from wairu.workspace_instructions import read_regular_prefix
+
+_MAX_DRAFT_BYTES = DEFAULT_COMPOSER_PASTE_BYTES
+
+
+def _editor_argv(command):
+    if not isinstance(command, str):
+        raise ValueError("The editor command must be text")
+    try:
+        argv = shlex.split(command)
+    except ValueError as exc:
+        raise ValueError("Check the quoting in the editor command") from exc
+    if not argv or not argv[0] or "\0" in command:
+        raise ValueError("Enter an editor executable and any arguments")
+    return argv
+
+
+async def _edit_draft(argv, draft):
+    data = draft.encode("utf-8")
+    if len(data) > _MAX_DRAFT_BYTES:
+        raise ValueError(f"The draft exceeds the {_MAX_DRAFT_BYTES // 1024} KiB composer limit")
+    with TemporaryDirectory(prefix="wairu-draft-") as temporary, ExitStack() as signals:
+        directory = Path(temporary)
+        path = directory / "draft.txt"
+        path.touch(mode=0o600, exist_ok=False)
+        path.write_bytes(data)
+        if os.isatty(0) and current_thread() is main_thread():
+            # The editor inherits the foreground process group. A caught
+            # handler resets on exec, so terminal interrupts reach the editor.
+            for signum in (signal.SIGINT, signal.SIGQUIT):
+                previous = signal.getsignal(signum)
+                if previous is not None:
+                    signal.signal(signum, lambda *_: None)
+                    signals.callback(signal.signal, signum, previous)
+        try:
+            editor = await asyncio.create_subprocess_exec(*argv, str(path))
+        except OSError as exc:
+            raise ValueError("Could not start the editor. Check /editor and the executable on PATH") from exc
+        try:
+            code = await editor.wait()
+        except asyncio.CancelledError:
+            with suppress(ProcessLookupError):
+                editor.terminate()
+            try:
+                await asyncio.wait_for(editor.wait(), timeout=1)
+            except TimeoutError:
+                with suppress(ProcessLookupError):
+                    editor.kill()
+                await editor.wait()
+            raise
+        if code:
+            raise ValueError(f"The editor exited with status {code}. The original draft is still in the composer")
+        try:
+            saved, truncated = read_regular_prefix(directory, path.name, None, _MAX_DRAFT_BYTES)
+        except (ValueError, OSError) as exc:
+            raise ValueError("The editor must save a regular UTF-8 file") from exc
+        if truncated:
+            raise ValueError(f"The editor output exceeds the {_MAX_DRAFT_BYTES // 1024} KiB composer limit")
+        # Some editors remove a recovery or scratch file when closing unsaved.
+        return None if saved is None or saved == data else saved.decode("utf-8").replace("\r\n", "\n")
+
+
+class DraftComposer(AgentComposer):
+    def __init__(self, widget, *, suspend, notice, setting=None):
+        super().__init__(widget, AgentComposerConfig(
+            persist_history=False, max_paste_bytes=_MAX_DRAFT_BYTES,
+        ))
+        self._suspend_editor = suspend
+        self._editor_notice = notice
+        self._editor_setting = setting
+        self._editor_override = None
+        self._editor_task = None
+        self._editor_key = None
+
+    def on_mount(self):
+        super().on_mount()
+        if self.tree is not None and self.tree.router is not None:
+            self._editor_key = self.tree.router.add_handler(self, "input.key.pressed", self._draft_shortcut)
+
+    def on_unmount(self):
+        if self._editor_key is not None:
+            self.tree.router.remove_handler(self._editor_key)
+            self._editor_key = None
+        super().on_unmount()
+
+    def _selected_editor(self):
+        if self._editor_override is not None:
+            return self._editor_override, "/editor"
+        setting = self._editor_setting() if self._editor_setting else None
+        for command, source in ((setting, "Wairu config"), (os.environ.get("VISUAL"), "$VISUAL"),
+                                (os.environ.get("EDITOR"), "$EDITOR")):
+            if command is not None and command != "":
+                return _editor_argv(command), source
+        return None, None
+
+    def configure_editor(self, command):
+        if command == "auto":
+            self._editor_override = None
+        elif command:
+            self._editor_override = _editor_argv(command)
+        _, source = self._selected_editor()
+        if source is None:
+            return "Set $VISUAL or $EDITOR, or use /editor COMMAND."
+        return f"Editor from {source}. Press Ctrl+G to edit the current draft."
+
+    @property
+    def editor_active(self):
+        return self._editor_task is not None and not self._editor_task.done()
+
+    def _draft_shortcut(self, context):
+        if context.event.payload.get("key") != "Ctrl+G":
+            return
+        context.mark_handled()
+        context.prevent_default()
+        context.stop_propagation()
+        if context.event.payload.get("repeat") or self.editor_active:
+            return
+        if self.submission_pending:
+            self._editor_notice("Wait for the current submission before editing the draft.")
+            return
+        if self._suspend_editor is None or os.name != "posix":
+            self._editor_notice("External draft editing needs AVUI terminal handoff on POSIX.")
+            return
+        self._editor_task = asyncio.create_task(self._open_editor(self.value))
+
+    async def _open_editor(self, draft):
+        try:
+            argv, _ = self._selected_editor()
+            if argv is None:
+                raise ValueError("Set $VISUAL or $EDITOR, or use /editor COMMAND.")
+            saved = await self._suspend_editor(lambda: _edit_draft(argv, draft))
+            if saved is None or not self.mounted:
+                return
+            if self.value != draft or self.submission_pending:
+                raise ValueError("The current draft changed while the editor was open")
+            self.select_all()
+            if (saved or draft) and not self.paste(saved):
+                self.clear_selection()
+                raise ValueError("The editor output could not be inserted")
+        except (LifecycleError, RuntimeSessionError):
+            if self.mounted:
+                self._editor_notice("The terminal is unavailable for the editor right now.")
+        except ValueError as exc:
+            if self.mounted:
+                self._editor_notice(str(exc))
+        except OSError:
+            if self.mounted:
+                self._editor_notice("Could not read or write the temporary editor draft.")
+
+    async def shutdown_editor(self):
+        if self.editor_active:
+            self._editor_task.cancel()
+            await asyncio.gather(self._editor_task, return_exceptions=True)

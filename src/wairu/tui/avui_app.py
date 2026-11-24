@@ -22,8 +22,6 @@ from avui.core import Visibility
 from avui.layout import Length
 from avui.widget import WidgetConfig
 from avui.widgets import (
-    AgentComposer,
-    AgentComposerConfig,
     AgentTranscript,
     AgentTranscriptModel,
     Dialog,
@@ -65,6 +63,7 @@ from wairu.sessions.user_questions import (
     describe_question,
     parse_question_command,
 )
+from wairu.tui.draft_editor import DraftComposer
 from wairu.tui.followups import TerminalFollowups
 from wairu.tui.interrupt import InterruptSurface
 from wairu.tui.notices import ActivityNotices
@@ -117,15 +116,16 @@ class WairuAvui:
         self.transcript = AgentTranscript(
             WidgetConfig("conversation", focusable=False), model=self.model
         )
-        self.composer = AgentComposer(
+        self.composer = DraftComposer(
             WidgetConfig("prompt", focusable=True, tab_index=1),
-            AgentComposerConfig(persist_history=False),
+            suspend=getattr(self.app, "suspend_for", None), notice=lambda message: self.notices.announce(message),
+            setting=getattr(session, "draft_editor_command", None),
         )
         self.composer.set_submission_handler(self.submit)
         self.status = Label(
-            "Enter sends · F8 questions · /sessions history · /council · Ctrl+C stops"
+            "Enter sends · Ctrl+G edits · Ctrl+C stops · /sessions · /council · F8 questions"
             if self._background_enabled() else
-            "Enter sends · /sessions history · /council · Ctrl+C stops"
+            "Enter sends · Ctrl+G edits · Ctrl+C stops · /sessions · /council"
         )
         self.inline_view = TextView(WidgetConfig("inline-details", focusable=True, tab_index=2))
         self.inline_view.set_visibility(Visibility.HIDDEN)
@@ -436,6 +436,14 @@ class WairuAvui:
         elif self.route_picker is not None:
             done(False, "Finish or close the model picker")
             return
+        elif token == "editor":
+            args = command.split(maxsplit=1)
+            try:
+                self.notices.announce(self.composer.configure_editor(args[1] if len(args) == 2 else ""))
+            except ValueError as exc:
+                self.notices.waiting(str(exc))
+                done(False, str(exc))
+                return
         elif token == "btw":
             parts = command.split(maxsplit=1)
             try:
@@ -1198,6 +1206,7 @@ class WairuAvui:
     def _prediction_current(self, request):
         tree = self.composer.tree
         return (not self._closing and not self.composer.value and not self.composer.submission_pending
+                and not self.composer.editor_active
                 and tree is not None and tree.focused_widget is self.composer
                 and self.root.visibility is Visibility.VISIBLE and not self._inspection_open()
                 and not self.pending and not self.pending_question and not self.tower_runs
@@ -1919,6 +1928,7 @@ class WairuAvui:
             and self.route_picker is None
             and self.question_inbox is None
             and self.session_browser is None
+            and not self.composer.editor_active
             and not self._ready_followup()
             and not self._queue_busy()
             and (self.turn is None or self.turn.done())
@@ -1956,6 +1966,7 @@ class WairuAvui:
             and (self.turn is None or self.turn.done())
             and not self._inspection_open()
             and (self.inspection is None or self.inspection.done())
+            and not self.composer.editor_active
             and not self.composer.value.strip()
             and not self._ready_followup()
             and not self._queue_busy()
@@ -1969,7 +1980,7 @@ class WairuAvui:
             and (self.inspection is None or self.inspection.done())
             and (self.pending is None or self.pending.done())
             and (self.pending_question is None or self.pending_question[1].done())
-            and not self.composer.submission_pending and not self._queue_busy()
+            and not self.composer.submission_pending and not self.composer.editor_active and not self._queue_busy()
         )
 
     def _can_accept_prompt(self):
@@ -2121,6 +2132,7 @@ class WairuAvui:
             await self.app.run_until_stopped()
         finally:
             self._closing = True
+            await self.composer.shutdown_editor()
             self._cancel_prediction()
             if self._prediction_task is not None:
                 await asyncio.gather(self._prediction_task, return_exceptions=True)

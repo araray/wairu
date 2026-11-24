@@ -11,8 +11,6 @@ from avui.core import Visibility
 from avui.layout import Length
 from avui.widget import WidgetConfig
 from avui.widgets import (
-    AgentComposer,
-    AgentComposerConfig,
     AgentTranscript,
     AgentTranscriptModel,
     Label,
@@ -34,6 +32,7 @@ from wairu.sessions.user_questions import (
     describe_question,
     parse_question_command,
 )
+from wairu.tui.draft_editor import DraftComposer
 from wairu.tui.interrupt import InterruptSurface
 from wairu.tui.notices import ActivityNotices
 
@@ -97,9 +96,11 @@ class TurnObserver:
         self.jobs = HostJobAccess(self._connected, turn_id, conversation=conversation)
         self.model = AgentTranscriptModel()
         self.transcript = AgentTranscript(WidgetConfig("turn-transcript", tab_index=2), model=self.model)
-        self.composer = AgentComposer(
+        title = "Wairu conversation" if conversation else "Wairu recorded turn"
+        self.app = Application(id="wairu-turn", title=title, backend=backend)
+        self.composer = DraftComposer(
             WidgetConfig("turn-command", focusable=True, tab_index=1),
-            AgentComposerConfig(persist_history=False),
+            suspend=getattr(self.app, "suspend_for", None), notice=lambda message: self.notices.announce(message),
         )
         self.composer.set_submission_handler(self._submit)
         self.status = Label("Connecting to shared host…")
@@ -118,8 +119,6 @@ class TurnObserver:
         self.notices = ActivityNotices()
         self.surface = Stack(self.root, self.notices)
         self.surface.set_tracks([Length.fill(), Length.cells(0)])
-        title = "Wairu conversation" if conversation else "Wairu recorded turn"
-        self.app = Application(id="wairu-turn", title=title, backend=backend)
         self.app.set_root(InterruptSurface(
             self.surface, interrupt=self._interrupt_foreground, notice=self.notices.announce,
             quit_terminal=lambda: self.app.stop(reason="quit confirmed"),
@@ -336,6 +335,9 @@ class TurnObserver:
             command, *rest = words
             if command == "/quit" and not rest:
                 self.app.stop(reason="operator quit")
+            elif command == "/editor":
+                args = draft.split(maxsplit=1)
+                self.notices.announce(self.composer.configure_editor(args[1].strip() if rest else ""))
             elif command == "/notices":
                 if rest:
                     raise ValueError("Use /notices")
@@ -912,6 +914,7 @@ class TurnObserver:
         try:
             await self.app.run_until_stopped()
         finally:
+            await self.composer.shutdown_editor()
             if self.action is not None:
                 await asyncio.gather(self.action, return_exceptions=True)
             update.cancel()

@@ -5328,11 +5328,28 @@ message to the agent.
 | `/tools` | `all`, `explain TOOL`, `search TERMS`, `sources [SOURCE]`, `saved [TURN [SEQUENCE]]` | Inspect live or recorded tool inventories and integration readiness |
 | `/queue [list\|pause\|resume\|remove ID]` | | Manage next-turn prompts in the AVUI terminal |
 | `/cancel` | | Stop the active AVUI turn and pause waiting follow-ups |
+| `/editor [COMMAND\|auto]` | | Show or choose the external editor for this AVUI terminal |
 | `/steer TEXT` | | Guide the next model step of an active recorded Lite turn |
 | `/undo` | | Revert the most recent file mutation |
 | `/cost` | | Token usage and estimated cost for the session |
 | `/memory [...]` | | Inspect [long-term memory](#long-term-memory) (F6) |
 | `/skills [...]` | | List/inspect/run [Grimoire skills & recipes](#personas--skills) (F8) |
+
+### Edit a draft in an external editor
+
+Press `Ctrl+G` in the main AVUI composer on POSIX. The editor opens the current
+draft in a private temporary file. Save and close to bring the text back into
+the composer, then press Enter when ready to send it. Closing without saving
+or exiting with an error keeps the original draft. The composer accepts up to
+256 KiB of UTF-8 text and removes terminal control sequences on return.
+While the editor has the terminal, `Ctrl+C` goes to the editor.
+
+`/editor COMMAND` selects an editor for this terminal. Use `/editor` to see
+where the choice comes from, and `/editor auto` to clear the override. The
+owning terminal next checks `[wairu.editor].command` in trusted configuration.
+Both the owning and attached terminals then try `$VISUAL` and `$EDITOR` in
+that order. The command can include quoted arguments, such as `code --wait`.
+Use an editor that waits for the draft to close before exiting.
 
 ### Interrupt and quit in AVUI
 
