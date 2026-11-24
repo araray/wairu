@@ -9,7 +9,7 @@ import sqlite3
 from base64 import b64encode
 from uuid import UUID, uuid4
 
-from wairu.host.artifacts import CATALOG_LIMIT, artifact_catalog, artifact_range
+from wairu.host.artifacts import CATALOG_LIMIT, ArtifactTransfer, artifact_catalog, artifact_range
 from wairu.host.protocol import MAX_VIEW_BYTES, VIEW_CHUNK, HostError, require_fields
 from wairu.host.transcript import TEXT_RANGE_LIMIT, read_conversation, read_text
 from wairu.host.transcript import read_page as read_transcript_page
@@ -63,7 +63,7 @@ from wairu.sessions.swarm_tree import inspect_swarm_tree
 from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
 from wairu.sessions.swarm_wake import read_wake, request_wake
 from wairu.sessions.swarm_wake_history import read_batch_wakes
-from wairu.sessions.tool_artifacts import RANGE_LIMIT, artifact_directory
+from wairu.sessions.tool_artifacts import RANGE_LIMIT, TRANSFER_CHUNK, artifact_directory
 from wairu.sessions.tool_inventory_receipts import read_tool_inventory
 from wairu.sessions.turn_cancellation import cancel_status, cancel_target, queue_cancel
 from wairu.sessions.turn_steering import queue_steering, steering_status, validate_steer_text
@@ -72,7 +72,7 @@ from wairu.sessions.user_questions import question_status, resolve_question
 
 _READ = ("session.list", "session.load", "session.read", "session.transcript", "session.transcript.text",
          "job.list", "job.read", "job.completions",
-         "artifact.list", "artifact.open", "workflow.view", "workflow.view.page",
+         "artifact.list", "artifact.open", "artifact.transfer", "artifact.transfer.page", "workflow.view", "workflow.view.page",
          "workflow.approval.read", "workflow.approval.status", "workflow.timeline",
          "conversation.transcript", "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
          "turn.steer.status", "turn.provider_retry.inspect", "turn.archive.inspect", "interaction.read",
@@ -172,6 +172,7 @@ class HostService:
         reads = _READ + (("session.live",) if live_response_supported() else ())
         self.capabilities = reads if read_only else reads + _CONTROL
         self._view: tuple[str, str, bytes] | None = None
+        self._artifact_transfer: ArtifactTransfer | None = None
 
     def for_connection(self):
         return HostService(self.journal, self.workspace, read_only=self.read_only, config_path=self.config_path)
@@ -588,8 +589,10 @@ class HostService:
                 expected = _digest(params["expected"], "expected")
                 command_id = _stream_id(params["command_id"], "command_id")
                 return apply_peer_authority(self.journal, self.workspace, batch, params["request"], expected, command_id)
-            case "artifact.list" | "artifact.open":
+            case "artifact.list" | "artifact.open" | "artifact.transfer":
                 return self._artifact(method, params)
+            case "artifact.transfer.page":
+                return self._artifact_transfer_page(params)
             case "job.list" | "job.read" | "job.completions" | "job.stop" | "job.detach":
                 return self._job(method, params)
             case "workflow.view" | "workflow.approval.read" | "workflow.approval.status" | "workflow.approval.decide" | "workflow.timeline":
@@ -753,13 +756,15 @@ class HostService:
         from wairu.sessions.produced_artifacts import PRODUCED_KINDS, produced_artifact_receipts
 
         listing = method == "artifact.list"
+        transfer = method == "artifact.transfer"
         if listing:
             require_fields(params, ("kind", "stream_id"), ("after", "through", "limit"))
             after = _number(params.get("after", 0), "after", 0)
             through = _number(params["through"], "through", 1) if "through" in params else None
             limit = _number(params.get("limit", CATALOG_LIMIT), "limit", 1, CATALOG_LIMIT)
         else:
-            require_fields(params, ("kind", "stream_id", "artifact_id"), ("offset", "limit", "expected"))
+            optional = ("expected",) if transfer else ("offset", "limit", "expected")
+            require_fields(params, ("kind", "stream_id", "artifact_id"), optional)
             artifact = _stream_id(params["artifact_id"], "artifact_id")
             offset = _number(params.get("offset", 0), "offset", 0)
             limit = _number(params.get("limit", 4096), "limit", 1, RANGE_LIMIT)
@@ -783,7 +788,25 @@ class HostService:
             raise HostError("invalid_params", "Choose a media, research, workflow, or recorded turn artifact")
         if listing:
             return artifact_catalog(kind, stream, directory, tail, records, after=after, through=through, limit=limit)
+        if transfer:
+            self._artifact_transfer = None
+            opened, header = ArtifactTransfer.start(kind, stream, directory, records, artifact, expected)
+            if opened.digests:
+                self._artifact_transfer = opened
+            return header
         return artifact_range(kind, stream, directory, records, artifact, offset=offset, limit=limit, expected=expected)
+
+    def _artifact_transfer_page(self, params):
+        require_fields(params, ("transfer_id", "offset"))
+        identifier = _stream_id(params["transfer_id"], "transfer_id")
+        offset = _number(params["offset"], "offset", 0)
+        transfer = self._artifact_transfer
+        if transfer is None or transfer.id != identifier:
+            raise HostError("snapshot_gone", "Open a new artifact transfer on this connection")
+        result = transfer.page(offset)
+        if offset + TRANSFER_CHUNK >= transfer.record["retained_bytes"]:
+            self._artifact_transfer = None
+        return result
 
     def _job(self, method, params):
         required, optional = {

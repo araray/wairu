@@ -5,11 +5,13 @@ import json
 import os
 import re
 import socket
+import stat
 import subprocess
 import sys
 import threading
 from base64 import b64decode, b64encode
 from contextlib import ExitStack
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -25,7 +27,9 @@ from wairu.host.artifact_access import ArtifactAccess
 from wairu.host.protocol import HostError
 from wairu.repl.session import REPLSession
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.produced_artifacts import ProducedArtifact, publish_artifact_batch
 from wairu.sessions.research_receipt import verify_research_receipt
+from wairu.sessions.tool_artifacts import TRANSFER_CHUNK, artifact_directory
 from wairu.sessions.workflow_plan import PRESENT
 from wairu.sessions.workflows import Workflows, WorkflowTools
 
@@ -196,7 +200,6 @@ async def test_research_command_retains_exact_exports_for_cli_and_companion(tmp_
 def test_research_quota_rejection_publishes_no_partial_catalog(tmp_path, monkeypatch):
     from wairu.host.service import HostService
     from wairu.sessions import tool_artifacts
-    from wairu.sessions.produced_artifacts import ProducedArtifact, publish_artifact_batch
 
     monkeypatch.setattr(tool_artifacts, "WORKSPACE_LIMIT", 9)
     journal = SessionJournal(tmp_path / "journal")
@@ -211,6 +214,72 @@ def test_research_quota_rejection_publishes_no_partial_catalog(tmp_path, monkeyp
     result = service.call("artifact.list", {"kind": "research", "stream_id": stream["id"]})
     assert result["artifacts"] == []
     assert tool_artifacts.WorkspaceOutputQuota(journal, workspace).reclaim()["used_or_reserved_bytes"] == 0
+
+
+async def test_artifact_export_recovers_multichunk_binary_from_companion(tmp_path):
+    from wairu.host.client import attach_host
+
+    root, home, viewer = (tmp_path / name for name in ("workspace", "owner", "viewer"))
+    for directory in (root, home, viewer):
+        directory.mkdir()
+    original = bytes(range(256)) * (TRANSFER_CHUNK // 128) + b"verified tail"
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+    catalog, (record,) = publish_artifact_batch(
+        journal, str(root), "media-session", kind="media",
+        outputs=(ProducedArtifact("Binary fixture", "application/octet-stream", original),),
+    )
+    artifact = record["artifact_id"]
+    expected = sha256(original).hexdigest()
+    retained = artifact_directory(journal.path, catalog) / f"{artifact}.bin"
+    request = {"kind": "media", "stream_id": catalog, "artifact_id": artifact, "expected": expected}
+    destination = root / "recovered.bin"
+
+    def cli_export(output, env, *flags):
+        run = subprocess.run(
+            [*CLI, "artifact", "export", "media", catalog, artifact, "--output", str(output),
+             "--expected", expected, *flags], cwd=root, env=env, capture_output=True, timeout=20,
+        )
+        assert run.returncode == 0, run.stderr.decode(errors="replace")
+        assert json.loads(run.stdout)["artifact"]["sha256"] == expected
+        assert output.read_bytes() == original
+        assert stat.S_IMODE(output.stat().st_mode) == 0o600
+
+    await asyncio.to_thread(cli_export, root / "local-copy.bin", {**os.environ, "HOME": str(home)})
+
+    with TemporaryDirectory(prefix="wairu-sock-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        access = ArtifactAccess(str(root), "media", catalog, socket_path=endpoint)
+        with local_host(root, home, endpoint, "--read-only") as process:
+            async with ready_socket(process, endpoint, root) as host:
+                header = await host.call("artifact.transfer", **request)
+                transfer = header["transfer_id"]
+                assert header["chunk_bytes"] == TRANSFER_CHUNK
+                async with attach_host(endpoint, workspace=root) as unrelated:
+                    with pytest.raises(HostError) as foreign:
+                        await unrelated.call("artifact.transfer.page", transfer_id=transfer, offset=0)
+                    assert foreign.value.error["code"] == "snapshot_gone"
+                with pytest.raises(HostError) as misaligned:
+                    await host.call("artifact.transfer.page", transfer_id=transfer, offset=1)
+                assert misaligned.value.error["code"] == "invalid_params"
+                await asyncio.to_thread(retained.write_bytes, original[:TRANSFER_CHUNK] + b"!" + original[TRANSFER_CHUNK + 1:])
+                first = await host.call("artifact.transfer.page", transfer_id=transfer, offset=0)
+                assert b64decode(first["base64"]) == original[:TRANSFER_CHUNK]
+                with pytest.raises(HostError) as altered:
+                    await host.call("artifact.transfer.page", transfer_id=transfer, offset=TRANSFER_CHUNK)
+                assert altered.value.error["code"] == "artifact_invalid"
+                with pytest.raises(HostError, match="could not be verified"):
+                    await access.export(artifact, destination, expected=expected)
+                assert not destination.exists()
+                await asyncio.to_thread(retained.write_bytes, original)
+
+            with pytest.raises(HostError) as mismatch:
+                await access.export(artifact, destination, expected="0" * 64)
+            assert mismatch.value.error["code"] == "conflict"
+            await asyncio.to_thread(cli_export, destination, {**os.environ, "HOME": str(viewer)}, "--socket", str(endpoint))
+            with pytest.raises(FileExistsError):
+                await access.export(artifact, destination, expected=expected)
+            assert await asyncio.to_thread(destination.read_bytes) == original
+            assert not list(root.glob(".wairu-*"))
 
 
 async def test_approved_media_tools_publish_exact_inline_bytes(tmp_path, monkeypatch):

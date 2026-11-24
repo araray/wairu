@@ -1,10 +1,22 @@
 """Read the same artifact view directly or through an authenticated local host."""
 
 import asyncio
+import hashlib
+from contextlib import asynccontextmanager
+from pathlib import Path
 from uuid import UUID
 
 from wairu.host.artifacts import CATALOG_LIMIT
-from wairu.host.client import attach_host, decode_artifact_range, validate_artifact_catalog
+from wairu.host.client import (
+    HostConnectionError,
+    attach_host,
+    decode_artifact_range,
+    decode_artifact_transfer_page,
+    validate_artifact_catalog,
+    validate_artifact_transfer,
+)
+from wairu.plugins.workspace import stage_new_private_file
+from wairu.sessions.tool_artifacts import TRANSFER_CHUNK
 
 
 class ArtifactAccess:
@@ -14,16 +26,25 @@ class ArtifactAccess:
         self.stream_id = UUID(stream_id).hex
         self.socket_path = socket_path
 
-    async def _call(self, method, params):
-        scope = {"kind": self.kind, "stream_id": self.stream_id, **params}
+    @asynccontextmanager
+    async def _connection(self):
         if self.socket_path is not None:
             async with attach_host(self.socket_path, workspace=self.workspace) as client:
-                return await client.call(method, **scope)
-        from wairu.host.service import HostService
-        from wairu.sessions.journal import default_journal
+                yield client.call
+        else:
+            from wairu.host.service import HostService
+            from wairu.sessions.journal import default_journal
 
-        service = HostService(default_journal(), self.workspace, read_only=True)
-        return await asyncio.to_thread(service.call, method, scope)
+            service = HostService(default_journal(), self.workspace, read_only=True)
+
+            async def call(method, **params):
+                return await asyncio.to_thread(service.call, method, params)
+
+            yield call
+
+    async def _call(self, method, params):
+        async with self._connection() as call:
+            return await call(method, kind=self.kind, stream_id=self.stream_id, **params)
 
     async def catalog(self, *, after=0, through=None, limit=CATALOG_LIMIT):
         params = {"after": after, "limit": limit}
@@ -39,3 +60,24 @@ class ArtifactAccess:
             params["expected"] = expected
         reply = await self._call("artifact.open", params)
         return decode_artifact_range(reply, self.kind, self.stream_id, identifier, offset, limit, expected)
+
+    async def export(self, artifact_id, destination: Path, *, expected=None) -> dict:
+        """Publish a fresh file after checking the full retained digest."""
+        identifier = UUID(artifact_id).hex
+        params = {"expected": expected} if expected is not None else {}
+        async with self._connection() as call:
+            reply = await call("artifact.transfer", kind=self.kind, stream_id=self.stream_id,
+                               artifact_id=identifier, **params)
+            transfer, record = validate_artifact_transfer(reply, self.kind, self.stream_id, identifier, expected)
+            size = record["retained_bytes"]
+            digest = hashlib.sha256()
+            with stage_new_private_file(destination) as sink:
+                for offset in range(0, size, TRANSFER_CHUNK):
+                    page = await call("artifact.transfer.page", transfer_id=transfer, offset=offset)
+                    data = decode_artifact_transfer_page(page, transfer, offset, size)
+                    digest.update(data)
+                    if sink.write(data) != len(data):
+                        raise OSError("Short write to artifact export")
+                if digest.hexdigest() != record["sha256"]:
+                    raise HostConnectionError("Exported artifact digest differs from its receipt")
+        return record

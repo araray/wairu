@@ -14,10 +14,17 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from wairu.host.artifacts import CATALOG_LIMIT, CATALOG_SCHEMA, RANGE_SCHEMA
+from wairu.host.artifacts import (
+    CATALOG_LIMIT,
+    CATALOG_SCHEMA,
+    RANGE_SCHEMA,
+    TRANSFER_PAGE_SCHEMA,
+    TRANSFER_SCHEMA,
+)
 from wairu.host.protocol import MAJOR, MAX_FRAME, MAX_VIEW_BYTES, MINOR, VIEW_CHUNK, HostError
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, COMPLETION_LIMIT, STREAMS
+from wairu.sessions.tool_artifacts import TRANSFER_CHUNK, TURN_LIMIT
 
 _HANDLE = re.compile(r"[0-9a-f]{32}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -108,6 +115,35 @@ def decode_artifact_range(reply, kind, stream, artifact_id, offset, limit, expec
         raise HostConnectionError("Retained artifact range or digest differs from the request") from exc
     return reply, data
 
+
+def validate_artifact_transfer(reply, kind, stream, artifact_id, expected):
+    record = reply.get("artifact")
+    identifier = reply.get("transfer_id")
+    if (
+        (reply.get("schema"), reply.get("kind"), reply.get("stream_id")) != (TRANSFER_SCHEMA, kind, stream)
+        or not isinstance(identifier, str) or not _HANDLE.fullmatch(identifier)
+        or not _artifact_record(record) or record["artifact_id"] != artifact_id
+        or (expected is not None and record["sha256"] != expected)
+        or record["retained_bytes"] > TURN_LIMIT
+        or type(reply.get("chunk_bytes")) is not int or reply["chunk_bytes"] != TRANSFER_CHUNK
+    ):
+        raise HostConnectionError("Invalid retained artifact transfer receipt")
+    return identifier, record
+
+
+def decode_artifact_transfer_page(reply, identifier, offset, size):
+    try:
+        if (
+            (reply.get("schema"), reply.get("transfer_id")) != (TRANSFER_PAGE_SCHEMA, identifier)
+            or type(reply.get("offset")) is not int or reply["offset"] != offset
+        ):
+            raise ValueError
+        data = b64decode(reply["base64"], validate=True)
+        if len(data) != min(TRANSFER_CHUNK, size - offset):
+            raise ValueError
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HostConnectionError("Artifact transfer chunk differs from the request") from exc
+    return data
 
 def _submission_reply(reply, command_id, *, at=None):
     turn, position = reply.get("turn_id"), reply.get("at")

@@ -10,7 +10,7 @@ import sqlite3
 import stat
 import tempfile
 import time
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -20,6 +20,7 @@ STREAM_LIMIT = 64 * 1024 * 1024
 TURN_LIMIT = 128 * 1024 * 1024
 WORKSPACE_LIMIT = 512 * 1024 * 1024
 RANGE_LIMIT = 16 * 1024
+TRANSFER_CHUNK = 128 * 1024
 MODEL_RANGE_LIMIT = 4 * 1024
 MODEL_SPILL_MINIMUM = 4 * 1024
 RETENTION_SECONDS = 24 * 60 * 60
@@ -369,6 +370,37 @@ def publish_snapshot(
                 quota.release(directory)
 
 
+@contextmanager
+def _open_retained_artifact(directory: Path, record: dict):
+    size = record["retained_bytes"]
+    if time.time() >= record["expires_at"]:
+        raise ArtifactExpired("Tool output expired")
+    for parent in (directory.parent, directory):
+        _private_directory(parent)
+    path = directory / f"{UUID(record['artifact_id']).hex}.bin"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_size != size:
+            raise ValueError("Tool output size, permissions or type differs from its receipt")
+        yield stream
+
+
+def _verify_artifact(directory: Path, record: dict, consume, *, block_size: int = 65_536) -> None:
+    digest = hashlib.sha256()
+    size = record["retained_bytes"]
+    with _open_retained_artifact(directory, record) as stream:
+        for cursor in range(0, size, block_size):
+            length = min(block_size, size - cursor)
+            block = stream.read(length)
+            if len(block) != length:
+                raise ValueError("Tool output length differs from its receipt")
+            digest.update(block)
+            consume(cursor, block)
+        if stream.read(1) or digest.hexdigest() != record["sha256"]:
+            raise ValueError("Tool output bytes differ from their receipt")
+
+
 def read_artifact(directory: Path, record: dict, offset: int, limit: int) -> bytes:
     """Verify and extract a range from one receipt-bound byte stream."""
     size = record["retained_bytes"]
@@ -376,29 +408,39 @@ def read_artifact(directory: Path, record: dict, offset: int, limit: int) -> byt
         raise ArtifactExpired("Tool output expired")
     if not (0 <= offset < size or offset == size == 0) or not 1 <= limit <= RANGE_LIMIT:
         raise ValueError("Tool output byte range is outside the retained stream or read limit")
-    for parent in (directory.parent, directory):
-        _private_directory(parent)
-    path = directory / f"{UUID(record['artifact_id']).hex}.bin"
-    digest = hashlib.sha256()
     selected = bytearray()
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    with os.fdopen(os.open(path, flags), "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_size != size:
-            raise ValueError("Tool output size, permissions or type differs from its receipt")
-        cursor = 0
-        end = min(size, offset + limit)
-        while cursor < size:
-            block = stream.read(min(65536, size - cursor))
-            if not block:
-                break
-            digest.update(block)
-            if cursor < end and cursor + len(block) > offset:
-                selected.extend(block[max(0, offset - cursor):end - cursor])
-            cursor += len(block)
-        if cursor != size or stream.read(1) or digest.hexdigest() != record["sha256"]:
-            raise ValueError("Tool output bytes differ from their receipt")
+    end = min(size, offset + limit)
+
+    def select(cursor, block):
+        if cursor < end and cursor + len(block) > offset:
+            selected.extend(block[max(0, offset - cursor):end - cursor])
+
+    _verify_artifact(directory, record, select)
     return bytes(selected)
+
+
+def verify_artifact_chunks(directory: Path, record: dict) -> tuple[bytes, ...]:
+    """Return chunk digests calculated during verification of the original receipt."""
+    if not 0 <= record["retained_bytes"] <= TURN_LIMIT:
+        raise ValueError("Tool output exceeds the transfer byte limit")
+    digests = []
+
+    def remember(_offset, chunk):
+        digests.append(hashlib.sha256(chunk).digest())
+
+    _verify_artifact(directory, record, remember, block_size=TRANSFER_CHUNK)
+    return tuple(digests)
+
+
+def read_artifact_chunk(directory: Path, record: dict, offset: int, expected: bytes) -> bytes:
+    """Serve one chunk from an already verified transfer, even across file replacements."""
+    length = min(TRANSFER_CHUNK, record["retained_bytes"] - offset)
+    with _open_retained_artifact(directory, record) as stream:
+        stream.seek(offset)
+        data = stream.read(length)
+    if len(data) != length or hashlib.sha256(data).digest() != expected:
+        raise ValueError("Tool output changed during transfer")
+    return data
 
 
 def recover_snapshot(directory: Path, record: dict) -> bool:

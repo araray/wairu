@@ -2,14 +2,26 @@
 
 import hashlib
 from base64 import b64encode
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from uuid import uuid4
 
 from wairu.host.protocol import HostError
 from wairu.sessions.produced_artifacts import PRODUCED_KINDS
-from wairu.sessions.tool_artifacts import ArtifactExpired, read_artifact
+from wairu.sessions.tool_artifacts import (
+    TRANSFER_CHUNK,
+    ArtifactExpired,
+    read_artifact,
+    read_artifact_chunk,
+    verify_artifact_chunks,
+)
 from wairu.sessions.workflow_artifacts import artifact_state
 
 CATALOG_SCHEMA = "wairu.artifact.catalog.v1"
 RANGE_SCHEMA = "wairu.artifact.range.v1"
+TRANSFER_SCHEMA = "wairu.artifact.transfer.v1"
+TRANSFER_PAGE_SCHEMA = "wairu.artifact.transfer.page.v1"
 CATALOG_LIMIT = 8
 _COMMON = ("artifact_id", "sha256", "retained_bytes", "expires_at", "step")
 _FIELDS = {
@@ -44,24 +56,35 @@ def artifact_catalog(kind, stream, directory, tail, records, *, after, through, 
     }
 
 
-def artifact_range(kind, stream, directory, records, identifier, *, offset, limit, expected):
+def _select_artifact(records, identifier, expected):
     match = next(((seq, row) for seq, row in records if row.get("artifact_id") == identifier), None)
     if match is None:
         raise HostError("not_found", "No settled artifact with that ID in this stream")
     sequence, record = match
     if expected is not None and record["sha256"] != expected:
         raise HostError("conflict", "The artifact differs from the reviewed digest")
-    size = record["retained_bytes"]
-    if not (0 <= offset < size or offset == size == 0):
-        raise HostError("invalid_params", "Byte offset is outside the retained artifact")
+    return sequence, record
+
+
+@contextmanager
+def _storage_errors():
     try:
-        payload = read_artifact(directory, record, offset, limit)
+        yield
     except ArtifactExpired as exc:
         raise HostError("artifact_expired", "The retained artifact expired") from exc
     except FileNotFoundError as exc:
         raise HostError("artifact_missing", "The retained artifact is missing") from exc
     except (OSError, ValueError) as exc:
         raise HostError("artifact_invalid", "The retained artifact could not be verified") from exc
+
+
+def artifact_range(kind, stream, directory, records, identifier, *, offset, limit, expected):
+    sequence, record = _select_artifact(records, identifier, expected)
+    size = record["retained_bytes"]
+    if not (0 <= offset < size or offset == size == 0):
+        raise HostError("invalid_params", "Byte offset is outside the retained artifact")
+    with _storage_errors():
+        payload = read_artifact(directory, record, offset, limit)
     end = offset + len(payload)
     return {
         "schema": RANGE_SCHEMA, "kind": kind, "stream_id": stream,
@@ -70,3 +93,33 @@ def artifact_range(kind, stream, directory, records, identifier, *, offset, limi
         "page_sha256": hashlib.sha256(payload).hexdigest(),
         "base64": b64encode(payload).decode("ascii"),
     }
+
+
+@dataclass(frozen=True)
+class ArtifactTransfer:
+    id: str
+    directory: Path
+    record: dict
+    digests: tuple[bytes, ...]
+
+    @classmethod
+    def start(cls, kind, stream, directory, records, identifier, expected):
+        sequence, record = _select_artifact(records, identifier, expected)
+        with _storage_errors():
+            digests = verify_artifact_chunks(directory, record)
+        transfer = cls(uuid4().hex, directory, record, digests)
+        return transfer, {
+            "schema": TRANSFER_SCHEMA, "transfer_id": transfer.id, "kind": kind, "stream_id": stream,
+            "artifact": _public(kind, sequence, record), "chunk_bytes": TRANSFER_CHUNK,
+        }
+
+    def page(self, offset: int) -> dict:
+        index, remainder = divmod(offset, TRANSFER_CHUNK)
+        if remainder or not 0 <= index < len(self.digests):
+            raise HostError("invalid_params", "Offset is outside the transfer chunk boundaries")
+        with _storage_errors():
+            data = read_artifact_chunk(self.directory, self.record, offset, self.digests[index])
+        return {
+            "schema": TRANSFER_PAGE_SCHEMA, "transfer_id": self.id, "offset": offset,
+            "base64": b64encode(data).decode("ascii"),
+        }

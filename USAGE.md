@@ -3744,11 +3744,16 @@ From the same workspace, use the printed catalog ID to reopen the outputs.
 wairu artifact list research CATALOG_ID
 wairu artifact list research CATALOG_ID --tui
 wairu artifact open research CATALOG_ID ARTIFACT_ID --expected SHA256 --offset 0 --limit 4096
+wairu artifact export research CATALOG_ID ARTIFACT_ID --expected SHA256 --output recovered.md
 ```
 
 `artifact open` returns a verified byte range as base64 in JSON. Use
-`next_offset` to request the following range. Both artifact commands accept
-`--socket PATH` for an owner-private companion host in the same workspace.
+`next_offset` to request the following range. `artifact export` verifies and
+recovers the whole retained byte stream to a new owner-only file. It accepts
+media, research, workflow, and recorded turn artifacts. Give `--expected` the
+digest from your reviewed catalog row to pin that revision. The list, open,
+and export commands accept `--socket PATH` for a companion host in the same
+workspace. Whole-file export requires a host that supports artifact transfers.
 
 ### goal
 
@@ -6662,7 +6667,7 @@ retained bytes.
 ```bash
 wairu artifact recent media
 wairu artifact list media CATALOG_ID --tui
-wairu artifact open media CATALOG_ID ARTIFACT_ID --expected SHA256
+wairu artifact export media CATALOG_ID ARTIFACT_ID --expected SHA256 --output recovered.png
 ```
 
 Attach an image to a turn:

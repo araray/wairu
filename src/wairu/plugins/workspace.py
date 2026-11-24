@@ -64,8 +64,9 @@ def open_canonical_file(path: Path):
                 yield stream
 
 
-def write_new_private_file(path: Path, data: bytes) -> None:
-    """Publish a complete owner-only file without replacing a destination."""
+@contextmanager
+def stage_new_private_file(path: Path):
+    """Publish an owner-only file when its writer returns successfully."""
     path = path.expanduser()
     directory = path.parent.resolve(strict=True)
     name = f".wairu-{uuid4().hex}"
@@ -75,10 +76,16 @@ def write_new_private_file(path: Path, data: bytes) -> None:
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
         try:
             with os.fdopen(fd, "wb") as stream:
-                if stream.write(data) != len(data):
-                    raise OSError("Short write to portable file")
+                yield stream
                 stream.flush()
                 os.fsync(stream.fileno())
             os.link(temporary, destination, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
         finally:
             os.unlink(temporary, dir_fd=parent)
+
+
+def write_new_private_file(path: Path, data: bytes) -> None:
+    """Publish a complete owner-only file without replacing a destination."""
+    with stage_new_private_file(path) as stream:
+        if stream.write(data) != len(data):
+            raise OSError("Short write to portable file")
