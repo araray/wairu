@@ -476,7 +476,7 @@ class WairuAvui:
             self.inspection = asyncio.create_task(self._open_evidence(command.split(maxsplit=1)[1]))
         elif command.split()[:2] in (["/council", "list"], ["/council", "polls"], ["/council", "show"], ["/council", "sources"],
                                      ["/council", "reads"], ["/council", "requests"], ["/council", "presets"],
-                                     ["/council", "usage"], ["/council", "workgroups"],
+                                     ["/council", "memo"], ["/council", "usage"], ["/council", "workgroups"],
                                      ["/council", "index-search-revoke"], ["/council", "pause"]):
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
@@ -1496,13 +1496,13 @@ class WairuAvui:
                 self.session, parts[1] if len(parts) == 2 else "",
                 on_evidence_preview=lambda report, draft: self._present_council_evidence(report, draft, command),
             )
-            self._append(TranscriptRole.SYSTEM, text)
+            self._show_report(text)
         except CouncilRosterChanged as exc:
             if picker is not None:
                 await self._open_picker(picker, exc)
             self.error(str(exc))
         except Exception as exc:
-            self._append(TranscriptRole.SYSTEM, f"Council command failed. {exc}", TranscriptStatus.FAILED)
+            self._show_report(f"Council command failed. {exc}", TranscriptStatus.FAILED)
 
     async def _run_prompt_recipe(self, ritual_id: str) -> None:
         prior_status = self.status.text

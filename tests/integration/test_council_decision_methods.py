@@ -159,6 +159,13 @@ def test_matched_decision_methods_on_the_same_migration_evidence(comparison, met
         assert [row["seat"] for row in memo["seats"]] == ["primary"]
     if method == "facilitated":
         assert memo["support"]["replay-writes"]["distinct_model_identities"] == 2
+        portable = cli("council", "memo", memo["council_id"], "--format", "json", "--shareable")
+        assert portable["method"] == "facilitated" and portable["recommendation"] == 2
+        assert [entry["votes"] for entry in portable["rounds"]] == [[1, 1], [0, 2]]
+        assert portable["rounds"][1]["seats"][0]["citations"][0]["passage"] == 1
+        assert portable["rounds"][0]["seats"][0]["citations"][0]["passage"] == 1
+        assert QUESTION not in json.dumps(portable) and EVIDENCE not in json.dumps(portable)
+        assert len(script.phases) == calls
     ledger = cli("budget", "show", budget, "--attempts")
     assert ledger["held"] == 0 and ledger["settled"] > 0 and len(ledger["attempts"]) == calls
     assert all(row["state"] == "settled" for row in ledger["attempts"])
@@ -237,6 +244,9 @@ def test_avui_stages_a_pinned_self_critique_before_dispatch(comparison):
         peer.terminal(b"replay-writes")
         peer.terminal(b"Council ID")
         [row] = cli("council", "list")
+        memo = cli("council", "memo", row["id"], "--format", "json", "--shareable")
+        peer.send(f"/council memo {row['id']} --shareable\r".encode())
+        peer.terminal(memo["sha256"].encode())
         peer.send(f"/council usage {row['id']} --round 2 --attempts\r".encode())
         peer.terminal(b"Council usage")
         peer.terminal(b"Known tokens")

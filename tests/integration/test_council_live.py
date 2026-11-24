@@ -238,4 +238,9 @@ def test_closing_a_revised_paused_round_keeps_prior_recommendation_in_history(wo
     assert memo == invoke(end) and memo["rounds"][0] == first["rounds"][0]
     assert memo["question"] == "Defer?" and memo["brief_revision"] == 2
     assert memo["status"] == "ended" and memo["recommendation"] is None and len(sent(workspace)) == 2
+    report = invoke(["council", "memo", identifier, "--format", "json", "--shareable"])
+    assert report["status"] == "ended" and report["recommendation"] is None
+    assert report["rounds"][0]["recommendation"] == 1
+    assert report["interrupted_round"] == {"round": 2, "unconfirmed": 0}
+    assert "Defer?" not in json.dumps(report) and len(sent(workspace)) == 2
     assert inspect_trace(trace)["counts"]["council.closed"] == 1

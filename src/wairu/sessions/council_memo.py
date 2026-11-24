@@ -1,0 +1,252 @@
+"""Export a closed council decision independently of its model conversation."""
+
+from __future__ import annotations
+
+import html
+import json
+import re
+from uuid import UUID
+
+from wairu.sessions.council_decision import METHODS
+from wairu.sessions.journal import contract_digest
+from wairu.sessions.spending import format_usd
+
+_SCHEMA = "wairu.council.memo.v1"
+_OUTCOMES = {"advisory", "unresolved", "ended"}
+_SEAT_STATES = {
+    "voted", "abstained", "failed", "timed_out", "identity_unknown", "route_mismatch",
+    "destination_changed", "budget_denied", "budget_unconfirmed", "invalid_ballot",
+    "pool_changed", "schedule_release_failed", "schedule_denied",
+}
+_CITATION_FIELDS = {"rationale", "strongest_objection", "verification"}
+_VOTE_TEXT = ("rationale", "strongest_objection", "verification")
+
+
+def closed_council_row_in(db, workspace: str, council_id: str):
+    return db.execute(
+        """SELECT e.seq, e.kind, e.body FROM streams AS s JOIN events AS e ON e.stream=s.id AND e.seq=s.tail
+           WHERE s.workspace=? AND s.category='council' AND s.id=? AND e.kind='council.closed'""",
+        (workspace, council_id),
+    ).fetchone()
+
+
+def read_council_memo(journal, workspace: str, council_id: str, *, shareable: bool = False) -> dict:
+    try:
+        identifier = UUID(council_id).hex
+    except (ValueError, AttributeError):
+        raise ValueError("Supply a recorded council ID") from None
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        row = closed_council_row_in(db, workspace, identifier)
+        if row is None:
+            raise ValueError("A memo export requires a closed council in this workspace")
+        memo = json.loads(row["body"])
+        seals = [(e["seq"], json.loads(e["body"])) for e in db.execute(
+            "SELECT seq, body FROM events WHERE stream=? AND seq<? AND kind='round.sealed' ORDER BY seq",
+            (identifier, row["seq"]),
+        )]
+    if memo.get("council_id") != identifier or memo.get("status") not in _OUTCOMES:
+        raise ValueError("Invalid closed council memo")
+    rounds = memo.get("rounds", [memo])
+    if len(rounds) != len(seals) or (not rounds and memo["status"] != "ended"):
+        raise ValueError("The closed council memo differs from its sealed rounds")
+    for number, (decision, (_, seal)) in enumerate(zip(rounds, seals, strict=True), 1):
+        if seal.get("round") != number or ("decision" in seal and seal["decision"] != decision):
+            raise ValueError("The closed council memo differs from its sealed rounds")
+    if memo["status"] != "ended" and any(
+        memo.get(key) != rounds[-1].get(key) for key in ("question", "options", "seats", "status", "recommendation")
+    ):
+        raise ValueError("The council recommendation differs from its final seal")
+    try:
+        report = _project(memo, rounds, seals, shareable=shareable)
+    except (KeyError, TypeError, AttributeError):
+        raise ValueError("Malformed evidence in the closed council memo") from None
+    if not shareable:
+        report["source"] = {"id": identifier, "memo_seq": row["seq"], "memo_sha256": contract_digest(memo)}
+    return {**report, "sha256": contract_digest(report)}
+
+
+def _project(memo, rounds, seals, *, shareable):
+    options = {name: number for number, name in enumerate(memo["options"], 1)}
+    seats, passages, claims = {}, {}, {}
+    history = []
+    for number, (decision, (at, seal)) in enumerate(zip(rounds, seals, strict=True), 1):
+        if decision["options"] != memo["options"]:
+            raise ValueError("A sealed council round changed its decision options")
+        revision = decision.get("brief_revision", 1)
+        votes = [decision["votes"].get(option, 0) for option in options]
+        if (decision["status"] not in ("advisory", "unresolved") or type(revision) is not int or revision < 1
+                or any(type(value) is not int or value < 0 for value in votes)):
+            raise ValueError("Invalid tally in a sealed council round")
+        recommendation = _choice(options, decision["recommendation"])
+        roster = [
+            _voter(row, options, seats, passages, claims, recommendation, shareable=shareable)
+            for row in decision["seats"]
+        ]
+        observed = [0] * len(options)
+        for vote in roster:
+            if vote["status"] == "voted":
+                if vote["choice"] is None:
+                    raise ValueError("A recorded vote has no decision option")
+                observed[vote["choice"] - 1] += 1
+        if observed != votes or len({vote["seat"] for vote in roster}) != len(roster):
+            raise ValueError("The sealed tally differs from its recorded ballots")
+        summary = {
+            "round": number, "brief_revision": revision,
+            "status": decision["status"], "recommendation": recommendation,
+            "votes": votes,
+            "seats": roster,
+        }
+        if not shareable:
+            summary.update(question=decision["question"], seal_seq=at, seal_sha256=contract_digest(seal))
+        history.append(summary)
+    report = {
+        "schema": _SCHEMA, "profile": "shareable" if shareable else "private",
+        "status": memo["status"], "recommendation": _choice(options, memo["recommendation"]),
+        "options": [{"number": number, **({} if shareable else {"label": option})}
+                    for option, number in options.items()],
+        "rounds": history,
+    }
+    if memo.get("decision_method") in METHODS:
+        report["method"] = memo["decision_method"]
+    if interrupted := memo.get("interrupted_round"):
+        number = interrupted.get("round")
+        if type(number) is not int or number != len(history) + 1:
+            raise ValueError("Invalid interrupted round in the closed council memo")
+        report["interrupted_round"] = {"round": number, "unconfirmed": len(interrupted.get("unconfirmed", ()))}
+    if not shareable:
+        report["question"] = memo["question"]
+        if spend := memo.get("spend"):
+            report["local_spend"] = {key: spend[key] for key in ("settled", "held", "unconfirmed_hold")}
+            if spend.get("usage_samples"):
+                report["known_usage"] = {key: spend[key] for key in ("input_tokens", "output_tokens", "usage_samples")}
+        elif observed := _round_usage(rounds):
+            report["known_usage"] = observed
+    return report
+
+
+def _choice(options, value):
+    if value is None:
+        return None
+    if value not in options:
+        raise ValueError("A sealed vote names an option outside its brief")
+    return options[value]
+
+
+def _voter(row, options, seats, passages, claims, recommendation, *, shareable):
+    name = row["seat"]
+    number = seats.setdefault(name, len(seats) + 1)
+    ballot = row.get("ballot")
+    choice = _choice(options, ballot["choice"]) if ballot else None
+    state = row["status"]
+    vote = {
+        "seat": number, "status": state if state in _SEAT_STATES else "other",
+        "choice": choice,
+        "dissent": state == "voted" and recommendation is not None and choice != recommendation,
+        "citations": [_citation(c, number, passages, claims, shareable=shareable)
+                      for c in row.get("source_citations", ())],
+    }
+    if carried := row.get("carried_from"):
+        if type(carried.get("round")) is not int or carried["round"] < 1:
+            raise ValueError("Invalid carried ballot in a sealed council round")
+        vote["carried_from_round"] = carried["round"]
+    if not shareable:
+        vote["label"] = name
+        if route := row.get("resolved"):
+            vote["resolved_route"] = route
+        if ballot:
+            vote["ballot"] = {key: ballot[key] for key in _VOTE_TEXT}
+        if usage := row.get("usage"):
+            vote["usage"] = {key: usage[key] for key in ("prompt_tokens", "completion_tokens") if key in usage}
+    return vote
+
+
+def _round_usage(rounds):
+    samples = []
+    for decision in rounds:
+        participants = [*decision["seats"], decision.get("facilitation") or {}]
+        for row in participants:
+            if row.get("carried_from") or not (usage := row.get("usage")):
+                continue
+            pair = usage.get("prompt_tokens"), usage.get("completion_tokens")
+            if all(type(value) is int and value >= 0 for value in pair):
+                samples.append(pair)
+    if samples:
+        return {"input_tokens": sum(row[0] for row in samples), "output_tokens": sum(row[1] for row in samples),
+                "usage_samples": len(samples)}
+    return None
+
+
+def _citation(citation, seat, passages, claims, *, shareable):
+    field, entry = citation["field"], citation["entry_id"]
+    if field not in _CITATION_FIELDS:
+        raise ValueError("Invalid field in sealed council citation")
+    start, end, digest = (citation[key] for key in ("start", "end", "quote_sha256"))
+    claim = claims.setdefault((seat, field, entry, start, end, digest), len(claims) + 1)
+    passage = passages.setdefault(entry, len(passages) + 1)
+    return {
+        "claim": claim, "field": field, "passage": passage,
+        **({} if shareable else {"entry_id": entry, "start": start, "end": end, "quote_sha256": digest}),
+    }
+
+
+def _md(value: str) -> str:
+    plain = " ".join("".join(ch if ch.isprintable() else " " for ch in value).split())
+    return re.sub(r"([\\`*_{}\[\]()#!|~])", r"\\\1", html.escape(plain, quote=False))
+
+
+def format_council_memo(report: dict) -> str:
+    options = {row["number"]: _md(row.get("label", f"Option {row['number']}")) for row in report["options"]}
+    lines = ["# Council decision memo", "", f"**Outcome** {report['status']}"]
+    if recommendation := report["recommendation"]:
+        lines.append(f"**Recommendation** {options[recommendation]}")
+    if method := report.get("method"):
+        lines.append(f"**Method** {method}")
+    if source := report.get("source"):
+        lines.extend((f"**Council** `{source['id']}` · memo #{source['memo_seq']}",
+                      "", "## Decision question", "", _md(report["question"])))
+    lines.extend(("", "## Options", "", *(f"{n}. {label}" for n, label in options.items())))
+    for decision in report["rounds"]:
+        lines.extend(("", f"## Round {decision['round']} · brief {decision['brief_revision']}", ""))
+        if "seal_seq" in decision:
+            lines.extend((f"Seal #{decision['seal_seq']}", ""))
+            if decision["question"] != report["question"]:
+                lines.extend((_md(decision["question"]), ""))
+        tally = ", ".join(f"{options[n]} ({count})" for n, count in enumerate(decision["votes"], 1))
+        lines.extend((f"**Outcome** {decision['status']} · **Tally** {tally}", ""))
+        if decision["recommendation"]:
+            lines.extend((f"**Round recommendation** {options[decision['recommendation']]}", ""))
+        for vote in decision["seats"]:
+            name = f"Seat {vote['seat']}"
+            if "label" in vote:
+                name += f" ({_md(vote['label'])})"
+            stance = options[vote["choice"]] if vote["choice"] is not None else vote["status"].replace("_", " ")
+            label = f"- **{name}** · {stance}"
+            if vote["dissent"]:
+                label += " · dissent"
+            if prior := vote.get("carried_from_round"):
+                label += f" · carried from round {prior}"
+            lines.append(label)
+            if route := vote.get("resolved_route"):
+                lines.append(f"  - **Served by** {_md(route)}")
+            if ballot := vote.get("ballot"):
+                lines.extend(f"  - **{title}** {_md(ballot[key])}" for key, title in
+                             zip(_VOTE_TEXT, ("Rationale", "Objection", "Verification"), strict=True))
+            if vote["citations"]:
+                lines.append("  - **Citations** " + ", ".join(
+                    f"claim {c['claim']} → passage {c['passage']} ({c['field'].replace('_', ' ')})"
+                    for c in vote["citations"]
+                ))
+    if spend := report.get("local_spend"):
+        lines.extend(("", f"**Local spend** {format_usd(spend['settled'])} settled · "
+                      f"{format_usd(spend['held'])} held ({format_usd(spend['unconfirmed_hold'])} unconfirmed)"))
+    if usage := report.get("known_usage"):
+        lines.extend(("", f"**Observed tokens** {usage['input_tokens']:,} in / {usage['output_tokens']:,} out "
+                      f"across {usage['usage_samples']} replies"))
+    if interrupted := report.get("interrupted_round"):
+        lines.extend(("", f"Round {interrupted['round']} ended before seal · "
+                      f"{interrupted['unconfirmed']} unconfirmed requests"))
+    if source and report["status"] in {"advisory", "unresolved"}:
+        lines.extend(("", f"**Plan preview** `/council plan {source['id']}`"))
+    lines.extend(("", f"**Report SHA-256** `{report['sha256']}`"))
+    return "\n".join(lines)

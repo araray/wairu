@@ -3,6 +3,7 @@
 import json
 import re
 
+from wairu.sessions.council_memo import closed_council_row_in
 from wairu.sessions.journal import JournalConflict, contract_digest
 from wairu.sessions.session_plans import publish_council_plan_in, read_plan_in
 
@@ -77,11 +78,8 @@ def _draft(memo: dict, source: dict) -> str:
 
 
 def _sealed_memo(db, workspace, council_id):
-    row = db.execute("""
-        SELECT e.seq,e.kind,e.body FROM streams AS s JOIN events AS e ON e.stream=s.id AND e.seq=s.tail
-        WHERE s.workspace=? AND s.category='council' AND s.id=?
-    """, (workspace, council_id)).fetchone()
-    if row is None or row["kind"] != "council.closed":
+    row = closed_council_row_in(db, workspace, council_id)
+    if row is None:
         raise ValueError("A plan requires a closed council memo from this workspace")
     seal = db.execute("""
         SELECT seq,body FROM events WHERE stream=? AND seq<? AND kind='round.sealed' ORDER BY seq DESC LIMIT 1

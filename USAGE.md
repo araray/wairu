@@ -2747,6 +2747,22 @@ wairu council run --method paired \
 Use `--preview-roster` to inspect the method's planned calls and pricing.
 Use the same flags with `/council run` in AVUI. [Decision methods](docs/COUNCIL_DECISION_METHODS.md)
 
+### Export a closed council memo
+
+```sh
+wairu council memo ID
+wairu council memo ID --format json --shareable
+```
+
+Use `/council memo ID` in a terminal session or ACP editor. The private
+report includes the decision question, each sealed round, dissenting
+ballots, proposed checks, and the journal coordinates for reopening the
+decision. The shareable profile uses numbered choices, seats, claims and
+passages. It preserves the tally, dissenting stances and carried-ballot
+links. The report checksum covers the exported data and lets you compare
+copies of the same projection. The CLI writes either format to standard
+output.
+
 ### Turn a council memo into a session plan
 
 In a recorded Lite terminal or an ACP editor, use `/council plan ID` to

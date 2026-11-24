@@ -1388,7 +1388,7 @@ class REPLCommandHandler:
 
     @command(
         "council",
-        options=("index-search", "index-search-revoke", "inspect", "list", "pause", "plan", "poll", "polls", "presets",
+        options=("index-search", "index-search-revoke", "inspect", "list", "memo", "pause", "plan", "poll", "polls", "presets",
                  "reads", "requests", "resume", "review", "roles", "run", "show", "sources", "usage", "workgroup", "workgroups"),
         help="Consult selected models and inspect recorded decisions. Use /council for options.",
     )

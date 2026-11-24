@@ -10,6 +10,7 @@ import sqlite3
 import uuid
 from collections.abc import Callable
 from contextlib import nullcontext
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -26,6 +27,7 @@ from wairu.sessions.council import (
 )
 from wairu.sessions.council_decision import method_rounds, terminal_seal, validate_method_inputs
 from wairu.sessions.council_evidence_requests import read_requests
+from wairu.sessions.council_memo import format_council_memo, read_council_memo
 from wairu.sessions.council_plan import council_plan
 from wairu.sessions.council_polls import list_polls, poll_id, prepare_poll, read_poll_question
 from wairu.sessions.council_presets import preset_names, resolve_preset, restore_preset
@@ -187,6 +189,31 @@ def show(council_id: str) -> None:
     """Read a completed memo or partial seat receipts without consulting a model."""
     try:
         typer.echo(json.dumps(recorded_memo(council_id), ensure_ascii=False, indent=2))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+class MemoFormat(str, Enum):
+    markdown = "markdown"
+    json = "json"
+
+
+def _memo_text(journal, workspace, council_id, output_format, shareable):
+    report = read_council_memo(journal, workspace, council_id, shareable=shareable)
+    if output_format == MemoFormat.json:
+        return json.dumps(report, ensure_ascii=True, indent=2)
+    return format_council_memo(report)
+
+
+@app.command("memo")
+def export_memo(
+    council_id: str,
+    output_format: MemoFormat = typer.Option(MemoFormat.markdown, "--format"),
+    shareable: bool = typer.Option(False, "--shareable", help="Use numbered seats, choices and evidence references."),
+) -> None:
+    """Export a closed council decision as Markdown or JSON."""
+    try:
+        typer.echo(_memo_text(default_journal(), str(Path.cwd().resolve()), council_id, output_format, shareable))
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
@@ -1775,13 +1802,19 @@ def _council_context(tokens):
     verb, *values = tokens
     cmd = get_command(app).commands.get(verb)
     if cmd is None:
-        raise ValueError("Use /council run, poll, polls, plan, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list, show or usage")
+        raise ValueError("Use /council run, poll, polls, plan, memo, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list, show or usage")
     try:
         context = cmd.make_context(f"/council {verb}", values, help_option_names=[])
     except Exception as exc:
         # Typer may use its vendored Click. Keep parser diagnostics on the session console.
         raise ValueError(str(exc)) from exc
     return verb, context
+
+
+async def council_memo_command(args, journal, workspace):
+    _, context = _council_context(["memo", *shlex.split(args)])
+    with context:
+        return await asyncio.to_thread(_memo_text, journal, workspace, **context.params)
 
 
 async def council_evidence_snapshot(args: str, *, config_path: Path | None = None) -> tuple[dict, bool]:
@@ -1838,6 +1871,7 @@ async def council_command(
             "Use /council poll PARENT NAME --question TEXT --option A --option B --preview for a named follow-up. "
             "Use --method single, self-critique, paired or facilitated to select a fixed decision method. "
             "Use /council usage ID to inspect spend and token usage for one council. "
+            "Use /council memo ID [--shareable] to export a closed decision. "
             "Use /council plan ID to preview a sealed decision as a reviewable session plan. "
             "Add --evidence-requests to a run and use /council requests ID to reopen its sealed requests. "
             "Use /council workgroup PARENT NAME --member SEAT --invite NAME=PROVIDER/MODEL to appoint future voters. "
@@ -1852,6 +1886,8 @@ async def council_command(
         return json.dumps(snapshot, ensure_ascii=True, indent=2)
     verb, context = _council_context(tokens)
     with context:
+        if verb == "memo":
+            return await asyncio.to_thread(_memo_text, default_journal(), str(Path.cwd().resolve()), **context.params)
         if verb == "plan":
             if context.params["at"] is not None and (not session._record_coding_turns or session.active_engine != "lite"):
                 raise ValueError("Planning requires --engine lite --record-turns")
