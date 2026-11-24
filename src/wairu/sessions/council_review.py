@@ -6,6 +6,7 @@ import hashlib
 import re
 from dataclasses import dataclass
 
+from wairu.sessions.council_evidence_requests import REQUEST_PROTOCOL, sealed_requests
 from wairu.sessions.council_sources import WORKSPACE_SOURCE_PROTOCOL, packet_at
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
 
@@ -155,6 +156,11 @@ class CouncilReview:
             from wairu.sessions.council_polls import validate_poll_opening
 
             validate_poll_opening(self.council_id, self.opened)
+        if "evidence_requests" in self.opened and (
+            type(self.opened["evidence_requests"]) is not int or self.opened["evidence_requests"] != REQUEST_PROTOCOL
+            or not self.live or type(self.opened.get("pause_between_rounds")) is not bool
+        ):
+            raise ValueError("Invalid council evidence request protocol")
         if self.ordered:
             opened, roster = self.opened, self.opened.get("roster_preview")
             base = self.base_version
@@ -314,7 +320,7 @@ class CouncilReview:
     @property
     def automatic(self) -> bool:
         return self.workflow_owned or self.profiled_worktree or self.finding_owned or (
-            (self.pooled or self.ordered) and not self.opened["pause_between_rounds"]
+            (self.pooled or self.ordered or "evidence_requests" in self.opened) and not self.opened["pause_between_rounds"]
         )
 
     @property
@@ -429,6 +435,8 @@ class CouncilReview:
                 **({"knowledge": self.knowledge} if self.knowledge == "latest" else {}),
                 **({"voter_roles": self.opened["voter_roles"]} if "voter_roles" in self.opened else {}),
                 **({"poll": self.opened["poll"]} if "poll" in self.opened else {}),
+                **({"evidence_requests": sealed_requests(self.council_id, self.seals)}
+                   if "evidence_requests" in self.opened else {}),
                 "ended_by_pause": request,
                 "interrupted_round": {
                     **boundary, "unconfirmed": pending, "through_seq": writer.tail,
@@ -487,6 +495,8 @@ class CouncilReview:
         last = seals[-1]
         history = [e["body"]["decision"] for e in seals]
         result = {**history[-1], "council_id": self.council_id, "rounds": history}
+        if "evidence_requests" in self.opened:
+            result["evidence_requests"] = sealed_requests(self.council_id, seals)
         for key in ("preset", "roster_preview", "review_evidence", "voter_roles", "ballot_instructions", "transport",
                     "workflow", "finding_review", "poll"):
             if key in self.opened:

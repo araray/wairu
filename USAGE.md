@@ -2669,6 +2669,26 @@ under its original owner context. The memo includes the parent and its sealed
 round. The same commands are available as `/council poll`, `/council polls`,
 and `/council resume` in AVUI and the classic REPL. [Poll design](docs/COUNCIL_POLLS.md)
 
+### Answer a council evidence request
+
+Add `--evidence-requests` to a council run to let voters ask for specific
+sources or verification. Named polls already enable requests. List the
+requests from sealed rounds with `wairu council requests PARENT` or
+`/council requests PARENT`.
+
+After the parent closes, select passages for the voter who made the request.
+Use the voter name shown in the request list.
+
+```sh
+wairu council poll PARENT verify-result --answer-request REQUEST \
+  --cite reviewer=checks.md:1-4 --question "Does this report establish the result?" \
+  --option established --option needs-more-evidence --preview
+```
+
+Review the grants and remove `--preview` to run it. The request list links
+back to each answer poll and shows whether Wairu delivered the packet and
+how the requesting voter assessed it. [Evidence request design](docs/COUNCIL_EVIDENCE_REQUESTS.md)
+
 ### Preview what evidence a council will receive
 
 When `--preview-roster` includes `--swarm-evidence`, `--cite`, `--cite-read`,

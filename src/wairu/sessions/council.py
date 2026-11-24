@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from wairu.sessions.coding_pool import CodingPool, checked_destination
+from wairu.sessions.council_evidence_requests import ASSESSMENTS, REQUEST_PROTOCOL, parse_requests
 from wairu.sessions.council_review import (
     FACILITATOR_ORDER_VERSION,
     FINDING_COUNCIL_VERSION,
@@ -172,7 +173,7 @@ def council_roster(
     llm: Any, seats: list[Seat] | tuple[Seat, ...], facilitator: Seat | None,
     rounds: int, budget_id: str | None, output_limit: int | None, *, roles: dict | None = None,
     guarded_stream: bool = False, bind_destinations: bool = False, order: str = "concurrent",
-    knowledge: str = "previous-round",
+    knowledge: str = "previous-round", evidence_requests: bool = False,
 ) -> tuple[list[Seat], Seat | None, dict]:
     """Preview exact configured routes and local card prices without submitting requests."""
     from llmcore.routing.reservations import SpendError, SpendQuote
@@ -232,6 +233,7 @@ def council_roster(
             voting_routes.add((seat.instance, seat.model))
     projection = {
         "schema": "wairu.council.roster.v1",
+        **({"evidence_requests": REQUEST_PROTOCOL} if evidence_requests else {}),
         **({"order": order} if ordered else {}),
         **({"knowledge": knowledge} if latest else {}),
         **({"transport": POOLED_STREAM_TRANSPORT if pooled else SCHEDULED_STREAM_TRANSPORT}
@@ -275,10 +277,17 @@ def _read_object(text: str) -> dict:
     return obj
 
 
-def _ballot(text: str, options: list[str], *, with_sources: bool = False) -> dict[str, Any]:
+def _ballot(
+    text: str, options: list[str], *, with_sources: bool = False,
+    with_requests: bool = False, can_assess: bool = False,
+) -> dict[str, Any]:
     ballot = _read_object(text)
     required = ("rationale", "strongest_objection", "verification")
     fields = set(ballot) - ({"citations"} if with_sources else set())
+    if with_requests:
+        fields.discard("evidence_requests")
+    if can_assess:
+        fields.discard("evidence_assessment")
     if fields != {"choice", *required}:
         raise ValueError("invalid ballot fields")
     if ballot["choice"] is not None and ballot["choice"] not in options:
@@ -408,11 +417,16 @@ async def _ask(
     return {**record, "status": "returned"}
 
 
-def _vote(record: dict, options: list[str], entries: dict | None = None) -> dict:
+def _vote(record: dict, options: list[str], entries: dict | None = None, *, with_requests=False, can_assess=False) -> dict:
     if record["status"] != "returned":
         return record
     try:
-        ballot = _ballot(record["response"], options, with_sources=entries is not None)
+        ballot = _ballot(record["response"], options, with_sources=entries is not None,
+                         with_requests=with_requests, can_assess=can_assess)
+        requests = parse_requests(ballot.pop("evidence_requests", []))
+        if "evidence_assessment" in ballot and ballot["evidence_assessment"] not in ASSESSMENTS:
+            raise ValueError("Invalid evidence assessment")
+        assessment = ballot.pop("evidence_assessment", None)
         citations = (
             bind_citations(ballot.pop("citations", []), entries) if entries is not None else None
         )
@@ -422,6 +436,8 @@ def _vote(record: dict, options: list[str], entries: dict | None = None) -> dict
         **record,
         "status": "abstained" if ballot["choice"] is None else "voted",
         "ballot": ballot,
+        **({"evidence_requests": requests} if requests else {}),
+        **({"evidence_assessment": assessment} if assessment else {}),
         **({"source_citations": citations} if citations is not None else {}),
     }
 
@@ -567,10 +583,15 @@ async def deliberate(
     order: str = "concurrent",
     knowledge: str = "previous-round",
     poll: dict | None = None,
+    evidence_requests: bool = False,
 ) -> dict:
     from wairu.sessions.council_polls import require_poll_parent, require_poll_voters
 
     poll = previous.opened.get("poll") if previous else poll
+    evidence_requests = previous.opened.get("evidence_requests") == REQUEST_PROTOCOL if previous else evidence_requests
+    if evidence_requests and writer is None:
+        raise ValueError("Evidence requests require a recorded council")
+    answer_request = poll.get("answer_request", {}).get("request") if poll else None
     order = previous.opened.get("order", "concurrent") if previous else order
     ordered = council_order(order, facilitator, rounds) != "concurrent"
     choose_order = order == "facilitator"
@@ -601,12 +622,12 @@ async def deliberate(
         or review_between_rounds or intent or source_packet
     ):
         raise ValueError("A workflow council requires its original guarded roster and brief")
-    owner_review = review_between_rounds or pooled or profiled or workflow_owned or finding_owned or (
+    owner_review = evidence_requests or review_between_rounds or pooled or profiled or workflow_owned or finding_owned or (
         ordered and writer is not None
     )
     pause_between_rounds = (
         False if profiled or workflow_owned or finding_owned
-        else previous.opened["pause_between_rounds"] if previous and (previous.pooled or previous.ordered)
+        else previous.opened["pause_between_rounds"] if previous and (previous.pooled or previous.ordered or evidence_requests)
         else review_between_rounds
     )
     transport = previous.stream_transport if previous else (
@@ -619,7 +640,7 @@ async def deliberate(
         facilitator_system = previous.opened.get("facilitator_system")
         roles = previous.opened.get("voter_roles", {})
     else:
-        system = voter_system(runtime, knowledge)
+        system = voter_system(runtime, knowledge, evidence_requests=evidence_requests)
         if workflow_owned:
             system += WORKFLOW_EVIDENCE_GUIDANCE
         try:
@@ -681,6 +702,7 @@ async def deliberate(
                 seats, facilitator, preview = council_roster(
                     llm, seats, facilitator, rounds, budget_id, output_limit, roles=roles,
                     order=order, knowledge=knowledge, guarded_stream=guarded_stream,
+                    evidence_requests=evidence_requests,
                     bind_destinations=bind_poll_destinations or workflow_owned or finding_owned or bool(
                         evidence and evidence.get("reviewer_profile_version") == 2
                     ),
@@ -960,6 +982,7 @@ async def deliberate(
             {
                 "version": opening_version,
                 **({"poll": poll} if poll else {}),
+                **({"evidence_requests": REQUEST_PROTOCOL} if evidence_requests else {}),
                 **({"order": order, "base_version": base_version} if ordered and owner_review else {}),
                 **({"knowledge": knowledge} if latest else {}),
                 **({"workflow": workflow_effect} if workflow_owned else {}),
@@ -975,7 +998,7 @@ async def deliberate(
                         "facilitator_system": facilitator_system,
                         "pinned_seats": [s.record() for s in seats],
                         "pinned_facilitator": facilitator.record() if facilitator else None,
-                        **({"pause_between_rounds": pause_between_rounds} if pooled or ordered else {}),
+                        **({"pause_between_rounds": pause_between_rounds} if pooled or ordered or evidence_requests else {}),
                     }
                     if owner_review
                     else {}
@@ -1098,7 +1121,10 @@ async def deliberate(
             admitted = (
                 {k: source_packet["entries"][k] for k in source_ids} if source_packet else None
             )
-            record = {"seat": seat.name, **_vote(reply, options, admitted)}
+            record = {"seat": seat.name, **_vote(
+                reply, options, admitted, with_requests=evidence_requests,
+                can_assess=bool(answer_request and answer_request["seat"] == seat.name),
+            )}
             if worktree_review and record["status"] == "voted":
                 record["worktree_delivery"] = {
                     "evidence_sha256": evidence["sha256"], "brief_sha256": brief_digest,
@@ -1142,6 +1168,11 @@ async def deliberate(
             else material
             for seat in seats
         }
+        if answer_request:
+            name = answer_request["seat"]
+            seat_material[name] = {**seat_material[name], "evidence_request": {
+                key: answer_request[key] for key in ("id", "kind", "need", "why")
+            }}
         if source_refresh:
             for name, value in seat_material.items():
                 value["removed_source_outcomes"] = source_refresh["removed"][name]

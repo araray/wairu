@@ -7,7 +7,8 @@ import re
 from pathlib import Path
 from uuid import UUID
 
-from wairu.sessions.council_sources import packet_at, select_packet_voters
+from wairu.sessions.council_evidence_requests import select_request
+from wairu.sessions.council_sources import freeze_evidence, packet_at, select_packet_voters
 from wairu.sessions.journal import contract_digest
 from wairu.workspace_instructions import read_regular_prefix
 
@@ -56,7 +57,11 @@ def require_poll_voters(plan: dict, seats) -> None:
         raise ValueError("The frozen poll electorate's configured routes changed")
 
 
-def prepare_poll(journal, workspace, parent, name, question, options, voters, *, reuse_evidence=False, budget=None):
+def prepare_poll(
+    journal, workspace, parent, name, question, options, voters, *, reuse_evidence=False, budget=None,
+    answer_request=None, cite=None, cite_read=None, cite_index=None, cite_search=None, source_ref=None,
+    source_workspace=False, config_path=None, stop=None,
+):
     from wairu.sessions.council import Seat
 
     parent = UUID(parent).hex
@@ -89,12 +94,33 @@ def prepare_poll(journal, workspace, parent, name, question, options, voters, *,
     roles = {
         key: f"{row['id']}@{row['sha256']}" for key, row in opened.get("voter_roles", {}).items() if key in names
     }
+    request = select_request(parent, events, answer_request) if answer_request is not None else None
+    new_evidence = bool(cite or cite_read or cite_index or cite_search)
+    if reuse_evidence and new_evidence:
+        raise ValueError("Choose the parent's packet or fresh citations for this poll")
+    if (source_ref is not None or source_workspace) and not (cite or cite_read):
+        raise ValueError("Select file passages with --cite or --cite-read to set a source revision")
+    if source_ref is not None and source_workspace:
+        raise ValueError("Choose either --source-ref or --source-workspace")
+    if request and (not new_evidence or request["seat"] not in names):
+        raise ValueError("An evidence follow-up needs fresh citations and the original requesting voter")
     packet = None
-    if reuse_evidence:
+    if new_evidence:
+        packet = freeze_evidence(
+            cite, cite_read, cite_index, [seat.name for seat in seats], source_ref or "HEAD",
+            cite_search=cite_search, workspace=source_workspace, config_path=config_path, stop=stop,
+        )
+    elif reuse_evidence:
         previous = packet_at(events, seal["seq"])
         if previous is None:
             raise ValueError("The parent round has no seat-scoped source packet to reuse")
         packet = select_packet_voters(previous, [seat.name for seat in seats])
+    response = None
+    if request:
+        entries = packet["seats"][request["seat"]]
+        if not entries:
+            raise ValueError("Grant at least one fresh passage to the requesting voter")
+        response = {"request": request, "entries": entries}
     parent_budget = opened.get("budget_id")
     budget = budget or parent_budget
     guarded = bool(opened.get("transport")) or any(seat.pool_name for seat in seats)
@@ -107,6 +133,7 @@ def prepare_poll(journal, workspace, parent, name, question, options, voters, *,
         "brief_sha256": contract_digest({"question": question, "options": options}),
         "packet_sha256": packet["sha256"] if packet else None,
         "budget": budget, "guarded_stream": guarded, "seat_seconds": opened.get("seat_seconds", 120),
+        **({"answer_request": response} if response else {}),
     }
     return {**plan, "sha256": contract_digest(plan)}, seats, packet
 
@@ -127,6 +154,13 @@ def validate_poll_opening(council_id: str, opened: dict) -> None:
     ):
         raise ValueError("Invalid frozen council poll admission")
     require_poll_voters(plan, [Seat.from_record(seat) for seat in opened["pinned_seats"]])
+    if answer := plan.get("answer_request"):
+        request = answer["request"]
+        entries = answer["entries"]
+        packet = opened.get("source_packet", {})
+        if (request["council_id"] != plan["parent"] or not entries
+                or entries != packet.get("seats", {}).get(request["seat"])):
+            raise ValueError("The poll's evidence grant does not match its linked request")
 
 
 def require_poll_parent(db, *, writer, opened: dict) -> None:
@@ -142,6 +176,15 @@ def require_poll_parent(db, *, writer, opened: dict) -> None:
         (plan["seal"], "round.sealed", plan["seal_sha256"]), (plan["memo"], "council.closed", plan["memo_sha256"]),
     ]:
         raise ValueError("The poll's parent memo or sealed round changed")
+    if answer := plan.get("answer_request"):
+        request = answer["request"]
+        rows = [
+            {"seq": row["seq"], "kind": row["kind"], "body": json.loads(row["body"])}
+            for row in db.execute("SELECT seq,kind,body FROM events WHERE stream=? AND seq IN (1,?) ORDER BY seq",
+                                  (plan["parent"], request["seal"]))
+        ]
+        if select_request(plan["parent"], rows, request["id"]) != request:
+            raise ValueError("The poll's sealed evidence request changed")
 
 
 def list_polls(journal, workspace, parent):

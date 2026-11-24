@@ -37,6 +37,10 @@ contains ranked search results. Parent ballot text stays in its memo. The
 child memo records the parent, sealed revision, current ballots, dissent, and
 verification proposals.
 
+Use the council citation options to supply a fresh packet. `--answer-request`
+links the packet to a sealed request and requires an explicit grant for the
+requesting voter. [Evidence request design](COUNCIL_EVIDENCE_REQUESTS.md)
+
 Qualification spans a real terminal process cut before the second voter
 returns. Recovery keeps the first voter, admits one authorized retry, and
 shows the same memo from another local process. The evidence fixture gives
