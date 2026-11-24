@@ -250,6 +250,7 @@ def test_installed_tower_reviews_a_completed_writer_and_recovers_its_running_sib
     from wairu.sessions.tower_landing import preview_landing
     from wairu.sessions.tower_missions import batch_status, preview_launch
     from wairu.sessions.tower_rebase import preview_rebase
+    from wairu.sessions.tower_reviewed_landing import HANDOFF_REVIEW
     from wairu.sessions.tower_reviews import admit_review, preview_review
     from wairu.sessions.tower_timeline import inspect_tower_timeline
     from wairu.sessions.worktree_handoffs import WorktreeHandoffs
@@ -445,6 +446,8 @@ def test_installed_tower_reviews_a_completed_writer_and_recovers_its_running_sib
                 peer.send(f"{review} --apply {digest}\r".encode())
                 peer.terminal(b"candidate \xc2\xb7 passed")
                 [rebased_handoff] = [row for row in WorktreeHandoffs(tower.worktrees).list() if row["head"] == after]
+                directly, _ = preview_landing(tower, assignment, HANDOFF_REVIEW)
+                assert directly["handoff"]["id"] == rebased_handoff["id"] and (directly["base"], directly["head"]) == (onto, after)
                 checks = tuple(check["seq"] for check in rebased_handoff["verification"]["checks"])
                 verdict = tower.worktrees.review(assignment, onto, after, "operator", "approve", [], checks,
                                                  rebased_handoff["council"]["id"])

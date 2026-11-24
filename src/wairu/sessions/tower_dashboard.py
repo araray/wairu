@@ -74,6 +74,8 @@ def _batch(tower, record, budgets):
             action = f"/tower resume {identifier} --generation {roster['generation']} --member {ordinal}"
         elif review and review["state"] == "awaiting_commit":
             action = f"/tower commit {address}"
+        elif review and review.get("recommendation") == "approve":
+            action = f"/tower land {worker['worktree']['assignment']}"
         elif state == "completed":
             operation = {"survey": "survey", "artifact": "artifact", "build": "review"}[kind]
             action = f"/tower {operation} {address}"

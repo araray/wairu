@@ -4817,8 +4817,24 @@ and landing follow the existing commands.
 
 #### Integrate a reviewed Tower mission
 
-From the checkout on the selected Tower base branch, use the sequence of its
-latest approved and prepared worktree review.
+From the checkout on the selected Tower base branch, preview a build with a
+completed Tower handoff and an approving council recommendation.
+
+```text
+/tower land ASSIGNMENT
+/tower land ASSIGNMENT --apply DIGEST
+```
+
+The preview shows the worker, exact commit and changed paths, passing check
+receipts, and the council memo. Applying it records your explicit approval
+in the Tower integration receipt and fast-forwards the base. Open the memo
+through the displayed `/council show` command. A later verdict requesting
+changes, stale checks, or a different candidate requires a new review before
+landing. The timeline links the approval and publication to the original
+handoff.
+
+For a build with a separate approved and prepared worktree review, use its
+review sequence.
 
 ```text
 /tower land ASSIGNMENT REVIEW

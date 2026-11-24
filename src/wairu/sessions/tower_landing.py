@@ -23,6 +23,7 @@ from wairu.sessions.tower_artifacts import (
     bind_manifest,
     changes_requested,
 )
+from wairu.sessions.tower_reviewed_landing import HANDOFF_REVIEW, reviewed_candidate
 from wairu.sessions.worktrees import _PATH_DIFF, _git, _git_path, _hash_file, _physical_entries
 
 _CATEGORY = "tower-landing"
@@ -159,6 +160,8 @@ def _plan(tower, assignment, review):
         candidate = artifact_candidate(tower, assignment, artifact)
     elif review == ARTIFACT_REVIEW:
         raise ValueError("Choose a settled Tower artifact assignment")
+    elif review == HANDOFF_REVIEW:
+        candidate = reviewed_candidate(tower, assignment, members[assignment])
     else:
         candidate = tower.worktrees.prepared_landing(assignment, review)
     if candidate["target"] != state["base"]:
@@ -198,11 +201,19 @@ def _require_idle_target(tower, target):
 def integration_command(plan, digest):
     if artifact := plan.get("artifact"):
         return f"/tower artifact {artifact['batch']} {artifact['member']} --accept {digest}"
+    if plan["review"] == HANDOFF_REVIEW:
+        return f"/tower land {plan['assignment']} --apply {digest}"
     return f"/tower land {plan['assignment']} {plan['review']} --apply {digest}"
 
 
 def preview_landing(tower, assignment, review):
     with tower.coordinator.claim(), tower.worktrees.coordinator.claim():
+        if review == HANDOFF_REVIEW:
+            pending = landing_progress(tower).get(assignment, {})
+            if (pending.get("review"), pending.get("state")) == (review, "pending"):
+                digest = pending["digest"]
+                [opening, *_] = _stream_events(tower, _stream_id(tower, digest))
+                return opening["body"], digest
         plan = _plan(tower, assignment, review)
         _require_idle_target(tower, plan["target"])
         checkout = Path(plan["checkout"])
@@ -308,14 +319,20 @@ def _abort_checkout(checkout, plan, *, started, current):
 
 def apply_landing(tower, assignment, review, digest, *, abort=False, stop=None):
     if not re.fullmatch(r"[0-9a-f]{64}", digest):
-        raise ValueError("Use the exact digest from /tower land ASSIGNMENT REVIEW")
+        raise ValueError("Use the exact digest from the Tower integration preview")
     stream = _stream_id(tower, digest)
     marker = f"refs/wairu/worktrees/{assignment}/landed/{digest}"
     worktrees = tower.worktrees
 
     def record(tail, kind, body):
+        def verify(db):
+            from wairu.sessions.tower_reviews import _check_source
+
+            _check_source(db, assignment, body["handoff"]["source"])
+
         return tower.journal.append(stream=stream, workspace=tower.workspace, parent=assignment, category=_CATEGORY,
-                                    expected_tail=tail, command=kind, kind=kind, body=body)
+                                    expected_tail=tail, command=kind, kind=kind, body=body,
+                                    before_insert=verify if kind == _ADMITTED and "handoff" in body else None)
 
     with tower.coordinator.claim(), worktrees.coordinator.claim():
         if stop is not None and stop.is_set():

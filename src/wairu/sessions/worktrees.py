@@ -1042,15 +1042,18 @@ class Worktrees:
             profile = manifest.get("reviewer_profile")
             runs = _check_verifiers(events, base, head, verifications,
                                    required=bool(manifest.get("require_verification")), approving=bool(profile))
-            patch = review_patch(self.origin, base, head)
             paths, touched = self._changed_paths(manifest, base, head)
-            packet = review_packet(assignment, base, head, patch, paths, touched, runs, profile)
+            packet = self._council_evidence(assignment, base, head, paths, touched, runs, profile)
             pin = f"refs/wairu/worktrees/{assignment}/advice/{packet['sha256']}"
             self._transaction(
                 f"verify {manifest['branch']} {head}", f"verify {manifest['target']} {base}",
                 f"create {pin} {head}" if self._ref(pin) is None else f"verify {pin} {head}",
             )
             return packet
+
+    def _council_evidence(self, assignment, base, head, paths, touched, runs, profile):
+        patch = review_patch(self.origin, base, head)
+        return review_packet(assignment, base, head, patch, paths, touched, runs, profile)
 
     def review(
         self,
@@ -1086,11 +1089,10 @@ class Worktrees:
             )
             runs = _check_verifiers(events, base, head, verifications, required=bool(require_receipts),
                                     approving=approving)
-            patch = review_patch(self.origin, base, head) if council_id is not None else None
             paths, touched = self._changed_paths(manifest, base, head)
             advice = None
-            if patch is not None:
-                evidence = review_packet(assignment, base, head, patch, paths, touched, runs, profile)
+            if council_id is not None:
+                evidence = self._council_evidence(assignment, base, head, paths, touched, runs, profile)
                 advice = council_advice(self.journal, council_id, council_seat, evidence, decision, profile)
             result = {
                 "base": base, "head": head, "reviewer": reviewer.strip(), "decision": decision,

@@ -49,8 +49,21 @@ def before_settlement(**event):
 
 land._git = after_checkout
 journal.append = before_settlement
-land.apply_landing(tower, assignment, int(review), digest)
+land.apply_landing(tower, assignment, int(review) if review.isdecimal() else review, digest)
 """
+
+
+def interrupt_landing(tower, assignment, review, digest, cut):
+    origin = tower.worktrees.origin
+    process = subprocess.run([sys.executable, "-B", "-c", _CUT, str(tower.journal.path.parent), str(origin),
+                              assignment, str(review), digest, cut], start_new_session=True, timeout=30,
+                             capture_output=True)
+    assert process.returncode == -signal.SIGKILL, process.stderr.decode()
+    deadline = time.monotonic() + 5
+    head_lock = Path(git(origin, "rev-parse", "--absolute-git-dir")) / "HEAD.lock"
+    while head_lock.exists():
+        assert time.monotonic() < deadline, "Git did not roll back its abandoned transaction"
+        time.sleep(0.02)
 
 
 def prepared(tower, path, contents, *, new_file=False):
@@ -111,15 +124,7 @@ def test_tower_landing_preserves_local_edits_and_recovers_the_reviewed_update(tm
     assert git(origin, "rev-parse", "HEAD") == base
 
     cut = "published" if recovery == "resume-published" else "checkout"
-    process = subprocess.run([sys.executable, "-B", "-c", _CUT, str(journal.path.parent), str(origin),
-                              assignment, str(review), digest, cut], start_new_session=True, timeout=30,
-                             capture_output=True)
-    assert process.returncode == -signal.SIGKILL, process.stderr.decode()
-    deadline = time.monotonic() + 5
-    head_lock = Path(git(origin, "rev-parse", "--absolute-git-dir")) / "HEAD.lock"
-    while head_lock.exists():
-        assert time.monotonic() < deadline, "Git did not roll back its abandoned transaction"
-        time.sleep(0.02)
+    interrupt_landing(tower, assignment, review, digest, cut)
     assert (origin / "left.txt").read_text() == "reviewed change\n"
     assert git(origin, "rev-parse", "HEAD") == (head if cut == "published" else base)
     if cut == "checkout":

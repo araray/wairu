@@ -154,6 +154,11 @@ def _assignment_entries(db, receipt, plan, mission, ordinal, results, opened_at)
                 continue
             source = opening.get("artifact")
             facts = _subset(opening, "base", "head", "review")
+            if handoff := opening.get("handoff"):
+                source = handoff["source"]
+                facts.update(handoff=handoff["id"], council=handoff["council"]["id"],
+                             council_sequence=handoff["council"]["seq"], checks=handoff["checks"],
+                             decision=handoff["decision"])
         elif category == COMMIT_CATEGORY:
             if (opening.get("assignment") != assignment
                     or key != commit_stream_id(plan["tower"], receipt.id, ordinal)):

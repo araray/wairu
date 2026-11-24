@@ -17,7 +17,7 @@ def is_tower_inspection(command: str) -> bool:
         _, *parts = shlex.split(command)
     except ValueError:
         return False
-    if len(parts) == 2 and parts[0].casefold() in {"batch", "graph", "launch", "plan", "rebase"}:
+    if len(parts) == 2 and parts[0].casefold() in {"batch", "graph", "land", "launch", "plan", "rebase"}:
         return True
     if len(parts) == 3 and parts[0].casefold() in {"land", "review", "survey"}:
         return True
@@ -270,6 +270,8 @@ def _batch(plan, roster):
             lines.append(f"  {describe_commit(commit)}")
         if review:
             lines.append(f"  {describe_review(review)}")
+            if review.get("recommendation") == "approve":
+                lines.append(f"  /tower land {worker['worktree']['assignment']}")
         if ((commit and commit["state"] != "committed")
                 or (review and review["state"] in ACTIVE_REVIEW_STATES | {"blocked"})):
             lines.append(f"  /tower resume {roster['batch_id']} --generation {roster['generation']} --member {worker['ordinal']}")
@@ -806,6 +808,8 @@ def _plan_status(view):
             lines.append(f"  {describe_commit(commit)}")
         if review := row.get("review"):
             lines.append(f"  {describe_review(review)}")
+            if review.get("recommendation") == "approve" and row["state"] == "awaiting review":
+                lines.append(f"  /tower land {row['assignment']}")
         if row["state"] in {"awaiting acceptance", "changes requested"}:
             lines.append(f"  /tower artifact {row['batch']} {row['member']}")
         if row["state"] == "revision awaiting commit":
@@ -826,28 +830,42 @@ def _plan_findings(plan):
 
 
 def _land_command(tower, args, stop):
-    from wairu.sessions.tower_landing import apply_landing, preview_landing
+    from wairu.sessions.tower_landing import apply_landing, integration_command, preview_landing
+    from wairu.sessions.tower_reviewed_landing import HANDOFF_REVIEW
 
-    if len(args) in (2, 4):
-        assignment, review, *action = args
-        if review.isascii() and review.isdecimal() and int(review) > 0:
-            if not action:
-                plan, digest = preview_landing(tower, assignment, int(review))
-                return "\n".join([
-                    f"Tower integration · {_display_ref(plan['target'])}", f"Checkout {plan['checkout']}",
-                    f"Base {plan['base']}", f"Reviewed commit {plan['head']}",
-                    f"Changes {', '.join(plan['paths'])}", "", f"/tower land {assignment} {review} --apply {digest}",
-                ])
-            flag, digest = action
-            if flag in {"--apply", "--abort"}:
-                result = apply_landing(tower, assignment, int(review), digest, abort=flag == "--abort", stop=stop)
-                if result["state"] == "aborted":
-                    if reason := result.get("reason"):
-                        return f"Tower integration released. Inspect the current target checkout.\n{reason}"
-                    return "Tower integration aborted."
-                return (f"Integrated {result['head']} into {_display_ref(result['target'])}\n"
-                        f"Review {review} · assignment {assignment}")
-    raise ValueError("Use /tower land ASSIGNMENT REVIEW [--apply DIGEST | --abort DIGEST]")
+    usage = "Use /tower land ASSIGNMENT [REVIEW] [--apply DIGEST | --abort DIGEST]"
+    if not args:
+        raise ValueError(usage)
+    assignment, *action = args
+    review = HANDOFF_REVIEW
+    if action and not action[0].startswith("--"):
+        sequence = action.pop(0)
+        if not sequence.isascii() or not sequence.isdecimal() or int(sequence) < 1:
+            raise ValueError(usage)
+        review = int(sequence)
+    if not action:
+        plan, digest = preview_landing(tower, assignment, review)
+        lines = [f"Tower integration · {_display_ref(plan['target'])}", f"Checkout {plan['checkout']}",
+                 f"Base {plan['base']}", f"Reviewed commit {plan['head']}", f"Changes {', '.join(plan['paths'])}"]
+        if handoff := plan.get("handoff"):
+            source = handoff["source"]
+            lines.extend((f"Worker {source['batch']}/{source['member']} · generation {source['generation']}",
+                          f"Handoff {handoff['id']}",
+                          *(f"Check {check['name']} · {check['state']} · #{check['seq']}" for check in handoff["checks"]),
+                          f"Council recommends approval · /council show {handoff['council']['id']}",
+                          "Apply to approve and integrate this exact commit."))
+        return "\n".join([*lines, "", integration_command(plan, digest)])
+    if len(action) != 2 or action[0] not in {"--apply", "--abort"}:
+        raise ValueError(usage)
+    flag, digest = action
+    result = apply_landing(tower, assignment, review, digest, abort=flag == "--abort", stop=stop)
+    if result["state"] == "aborted":
+        if reason := result.get("reason"):
+            return f"Tower integration released. Inspect the current target checkout.\n{reason}"
+        return "Tower integration aborted."
+    evidence = f"Handoff {result['handoff']['id']}" if "handoff" in result else f"Review {review}"
+    return (f"Integrated {result['head']} into {_display_ref(result['target'])}\n"
+            f"{evidence} · assignment {assignment}")
 
 
 def _artifact_command(tower, args, stop):

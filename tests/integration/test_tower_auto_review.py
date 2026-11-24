@@ -8,10 +8,12 @@ from threading import Event, Lock
 import pytest
 
 from tests.integration.test_managed_worktrees import git, repo
+from tests.integration.test_tower_landing import interrupt_landing
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.tower import Tower
 from wairu.sessions.tower_drafts import draft_status, list_drafts
+from wairu.sessions.tower_landing import apply_landing, preview_landing
 from wairu.sessions.tower_missions import (
     _submission,
     batch_status,
@@ -19,9 +21,57 @@ from wairu.sessions.tower_missions import (
     require_launch_admission,
 )
 from wairu.sessions.tower_plans import plan_status
+from wairu.sessions.tower_reviewed_landing import HANDOFF_REVIEW
 from wairu.sessions.tower_timeline import inspect_tower_timeline
 from wairu.sessions.worktree_handoffs import WorktreeHandoffs
 from wairu.sessions.worktrees import Worktrees
+
+
+def _land_reviewed_build(peer, tower, root, batch, assignment, handoff, base):
+    head = handoff["head"]
+    plan, digest = preview_landing(tower, assignment, HANDOFF_REVIEW)
+    assert plan["head"] == head and plan["handoff"]["id"] == handoff["id"]
+    peer.send(f"/tower land {assignment}\r".encode())
+    peer.terminal(b"Check exact-candidate")
+    peer.terminal(b"Council recommends approval")
+    peer.terminal(digest.encode())
+    assert tower.journal.streams(tower.workspace, "tower-landing") == []
+    assert git(root, "rev-parse", "HEAD") == base
+
+    tower.worktrees.review(assignment, base, head, "owner", "changes-requested", [])
+    with pytest.raises(ValueError, match="owner requested changes"):
+        apply_landing(tower, assignment, HANDOFF_REVIEW, digest)
+    checks = tuple(check["seq"] for check in handoff["verification"]["checks"])
+    approval = tower.worktrees.review(assignment, base, head, "owner", "approve", [], checks, handoff["council"]["id"])
+    with pytest.raises(ValueError, match="preview changed"):
+        apply_landing(tower, assignment, HANDOFF_REVIEW, digest)
+    _, digest = preview_landing(tower, assignment, HANDOFF_REVIEW)
+
+    left, right = root / "left.txt", root / "right.txt"
+    right.write_text("keep the owner's staged content\n")
+    git(root, "add", "right.txt")
+    right.write_text("keep the owner's unstaged content\n")
+    left.write_text("a new edit in the target\n")
+    with pytest.raises(ValueError, match="Target checkout differs in a reviewed path"):
+        apply_landing(tower, assignment, HANDOFF_REVIEW, digest)
+    assert left.read_text() == "a new edit in the target\n"
+    assert tower.journal.streams(tower.workspace, "tower-landing") == []
+    left.write_text("base\n")
+
+    interrupt_landing(tower, assignment, HANDOFF_REVIEW, digest, "checkout")
+    assert git(root, "rev-parse", "HEAD") == base and left.read_text() == "ready for review\n"
+    assert preview_landing(tower, assignment, HANDOFF_REVIEW)[1] == digest
+    peer.send(f"/tower land {assignment} --apply {digest}\r".encode())
+    peer.terminal(f"Integrated {head}".encode())
+    assert git(root, "rev-parse", "HEAD") == head
+    assert git(root, "show", ":right.txt") == "keep the owner's staged content"
+    assert right.read_text() == "keep the owner's unstaged content\n"
+    assignment_status = tower.worktrees.show(assignment)
+    assert assignment_status["reviews"][-1]["seq"] == approval["seq"] and assignment_status["prepared"] == []
+    timeline = inspect_tower_timeline(tower, batch, 1)
+    result, = [row for row in timeline["tower_events"] if row["kind"] == "tower.land_settled"]
+    assert result["decision"] == "approve" and result["handoff"] == handoff["id"]
+    assert result["council"] == handoff["council"]["id"] and result["checks"][0]["seq"] == checks[0]
 
 
 @pytest.mark.parametrize("mode", ["commit-and-recover", "draft-with-failing-check"])
@@ -181,5 +231,12 @@ runpy.run_path(sys.argv[0], run_name='__main__')
             assert any(row.get("automatic_review") == "enabled" for row in timeline["tower_events"])
             assert any(row["kind"] == "tower.reviewed_candidate" and row["head"] == state["head"]
                        for row in timeline["tower_events"])
+            if live:
+                handoff = WorktreeHandoffs(tower.worktrees).show(state["handoff"])
+                _land_reviewed_build(restarted, tower, root, batch, handoff["assignment"], handoff, base)
+                assert len(model.requests) == calls and checked.read_text() == "checked\n"
+            else:
+                with pytest.raises(ValueError, match="Finish the current checks"):
+                    preview_landing(tower, worker["assignment"], HANDOFF_REVIEW)
             restarted.kill()
         assert not model.failures
