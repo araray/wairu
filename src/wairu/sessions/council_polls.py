@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 from uuid import UUID
 
 from wairu.sessions.council_evidence_requests import select_request
 from wairu.sessions.council_sources import freeze_evidence, packet_at, select_packet_voters
+from wairu.sessions.council_workgroups import (
+    parent_roles,
+    parent_seats,
+    read_workgroups,
+    reference,
+    require_current_workgroup,
+    require_name,
+)
 from wairu.sessions.journal import contract_digest
 from wairu.workspace_instructions import read_regular_prefix
 
 _SCHEMA = "wairu.council.poll.v1"
-_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*", re.ASCII)
 MAX_POLL_QUESTION_BYTES = 24 * 1024
 
 
@@ -60,13 +66,12 @@ def require_poll_voters(plan: dict, seats) -> None:
 def prepare_poll(
     journal, workspace, parent, name, question, options, voters, *, reuse_evidence=False, budget=None,
     answer_request=None, cite=None, cite_read=None, cite_index=None, cite_search=None, source_ref=None,
-    source_workspace=False, config_path=None, stop=None,
+    source_workspace=False, config_path=None, stop=None, workgroup=None,
 ):
     from wairu.sessions.council import Seat
 
     parent = UUID(parent).hex
-    if len(name) > 64 or not _NAME.fullmatch(name):
-        raise ValueError("Use a lowercase poll name with letters, digits and single hyphens")
+    require_name(name, "poll")
     if (not question or len(question.encode()) > MAX_POLL_QUESTION_BYTES or not 2 <= len(options) <= 12
             or any(not option or len(option.encode()) > 256 for option in options) or len(set(options)) != len(options)):
         raise ValueError("Supply a question up to 24 KiB and 2 to 12 distinct options of at most 256 bytes each")
@@ -77,23 +82,26 @@ def prepare_poll(
     seal = next((event for event in reversed(events) if event["kind"] == "round.sealed"), None)
     if seal is None:
         raise ValueError("The parent council has no sealed round")
-    if pinned := opened.get("pinned_seats"):
-        roster = [Seat.from_record(row) for row in pinned]
+    group = None
+    if workgroup is not None:
+        if voters:
+            raise ValueError("Choose a workgroup or individual voters")
+        group = read_workgroups(journal, workspace, parent, workgroup)
+        if budget is not None and budget != group["budget"]:
+            raise ValueError("The workgroup's revision supplies this poll's shared budget")
+        seats = [Seat.from_record(row) for row in group["seats"]]
+        names, roles = {seat.name for seat in seats}, group["roles"]
+        budget, guarded = group["budget"], group["guarded_stream"]
     else:
-        roster = []
-        for row in opened["roster"]:
-            target = row["target"]
-            if not target.startswith("pool:"):
-                provider, _, model = target.partition(":")
-                target = f"{provider}/{model}"
-            roster.append(Seat.from_spec(f"{row['seat']}={target}"))
-    names = set(voters) if voters else {seat.name for seat in roster}
-    if (voters and len(voters) != len(names)) or not 2 <= len(names) <= 16 or names - {seat.name for seat in roster}:
-        raise ValueError("Choose 2 to 16 distinct voting seats from the parent council")
-    seats = [seat for seat in roster if seat.name in names]
-    roles = {
-        key: f"{row['id']}@{row['sha256']}" for key, row in opened.get("voter_roles", {}).items() if key in names
-    }
+        roster = parent_seats(opened)
+        available = {seat.name for seat in roster}
+        names = set(voters) if voters else available
+        if (voters and len(voters) != len(names)) or not 2 <= len(names) <= 16 or names - available:
+            raise ValueError("Choose 2 to 16 distinct voting seats from the parent council")
+        seats = [seat for seat in roster if seat.name in names]
+        roles = parent_roles(opened, names)
+        budget = budget or opened.get("budget_id")
+        guarded = bool(opened.get("transport")) or any(seat.pool_name for seat in seats)
     request = select_request(parent, events, answer_request) if answer_request is not None else None
     new_evidence = bool(cite or cite_read or cite_index or cite_search)
     if reuse_evidence and new_evidence:
@@ -121,9 +129,6 @@ def prepare_poll(
         if not entries:
             raise ValueError("Grant at least one fresh passage to the requesting voter")
         response = {"request": request, "entries": entries}
-    parent_budget = opened.get("budget_id")
-    budget = budget or parent_budget
-    guarded = bool(opened.get("transport")) or any(seat.pool_name for seat in seats)
     if guarded and not budget:
         raise ValueError("The inherited routes require a guarded shared budget")
     plan = {
@@ -133,6 +138,7 @@ def prepare_poll(
         "brief_sha256": contract_digest({"question": question, "options": options}),
         "packet_sha256": packet["sha256"] if packet else None,
         "budget": budget, "guarded_stream": guarded, "seat_seconds": opened.get("seat_seconds", 120),
+        **({"workgroup": reference(group)} if group else {}),
         **({"answer_request": response} if response else {}),
     }
     return {**plan, "sha256": contract_digest(plan)}, seats, packet
@@ -165,6 +171,8 @@ def validate_poll_opening(council_id: str, opened: dict) -> None:
 
 def require_poll_parent(db, *, writer, opened: dict) -> None:
     """Check both immutable parent coordinates inside the child's opening transaction."""
+    from wairu.sessions.council import Seat
+
     validate_poll_opening(writer.id, opened)
     plan = opened["poll"]
     events = db.execute(
@@ -176,6 +184,13 @@ def require_poll_parent(db, *, writer, opened: dict) -> None:
         (plan["seal"], "round.sealed", plan["seal_sha256"]), (plan["memo"], "council.closed", plan["memo_sha256"]),
     ]:
         raise ValueError("The poll's parent memo or sealed round changed")
+    if workgroup := plan.get("workgroup"):
+        group = require_current_workgroup(db, writer.workspace, plan["parent"], workgroup)
+        if (
+            plan["voters"] != [_route(Seat.from_record(row)) for row in group["seats"]]
+            or any(plan[key] != group[key] for key in ("roles", "budget", "guarded_stream", "seat_seconds"))
+        ):
+            raise ValueError("The poll differs from its appointed workgroup")
     if answer := plan.get("answer_request"):
         request = answer["request"]
         rows = [

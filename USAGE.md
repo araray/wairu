@@ -2669,6 +2669,25 @@ under its original owner context. The memo includes the parent and its sealed
 round. The same commands are available as `/council poll`, `/council polls`,
 and `/council resume` in AVUI and the classic REPL. [Poll design](docs/COUNCIL_POLLS.md)
 
+### Appoint a workgroup for future polls
+
+Keep selected voters from a sealed council and appoint new voters by route.
+Use the workgroup name when previewing or opening a poll.
+
+```sh
+wairu council workgroup PARENT audit --member reviewer \
+  --invite verifier=deepseek/deepseek-v4-pro --budget BUDGET
+wairu council poll PARENT verify --workgroup audit \
+  --question "Which verification is stronger?" --option first --option second --preview
+```
+
+`wairu council workgroups PARENT` shows the current revisions. To replace the
+electorate, give `workgroup` the complete new member and invite list with
+`--expect-revision N`. Earlier polls retain their admitted electorate. Use
+`--revision N` on `workgroups PARENT NAME` to inspect an earlier appointment.
+The same verbs are available under `/council` in AVUI and the classic REPL.
+[Workgroup design](docs/COUNCIL_WORKGROUPS.md)
+
 ### Answer a council evidence request
 
 Add `--evidence-requests` to a council run to let voters ask for specific

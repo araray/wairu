@@ -517,7 +517,7 @@ def select_packet_voters(packet: dict, voters: list[str]) -> dict:
     """Carry a sealed packet to a new vote using only each retained seat's grants."""
     if packet.get("sha256") != contract_digest({key: value for key, value in packet.items() if key != "sha256"}):
         raise ValueError("The source packet failed digest verification")
-    seats = {name: packet["seats"][name] for name in voters}
+    seats = {name: packet["seats"].get(name, []) for name in voters}
     retained = {entry for ids in seats.values() for entry in ids}
     if not retained:
         raise ValueError("The selected voters have no source passages to reuse")

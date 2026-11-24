@@ -16,7 +16,14 @@ from typing import TYPE_CHECKING
 import typer
 
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
-from wairu.sessions.council import Seat, council_knowledge, council_order, deliberate, parse_seats
+from wairu.sessions.council import (
+    Seat,
+    council_knowledge,
+    council_order,
+    council_roster,
+    deliberate,
+    parse_seats,
+)
 from wairu.sessions.council_evidence_requests import read_requests
 from wairu.sessions.council_polls import list_polls, poll_id, prepare_poll, read_poll_question
 from wairu.sessions.council_presets import preset_names, resolve_preset, restore_preset
@@ -48,6 +55,7 @@ from wairu.sessions.council_sources import (
     select_claim_pair,
     source_origin,
 )
+from wairu.sessions.council_workgroups import prepare_workgroup, read_workgroups, save_workgroup
 from wairu.sessions.journal import (
     CoordinatorBusy,
     JournalConflict,
@@ -201,10 +209,102 @@ def requests(council_id: str) -> None:
         raise typer.BadParameter(str(exc)) from exc
 
 
+def _workspace_workgroups(parent: str, name: str | None = None, revision: int | None = None):
+    return read_workgroups(default_journal(), str(Path.cwd().resolve()), parent, name, revision)
+
+
+@app.command("workgroups")
+def workgroups(
+    parent: str,
+    name: str | None = typer.Argument(None),
+    revision: int | None = typer.Option(None, "--revision", min=1),
+) -> None:
+    """Read appointed workgroups or inspect a saved revision."""
+    try:
+        typer.echo(json.dumps(_workspace_workgroups(parent, name, revision), ensure_ascii=False, indent=2))
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+async def appoint_workgroup(
+    *, parent, name, member, invite, seat_role, budget, expect_revision, config=None, grimoire=None, session=None,
+):
+    from llmcore.exceptions import LLMCoreError
+
+    from wairu.cli.commands.print_cmd import _create_llmcore
+    from wairu.sessions.spending import BudgetLedger, require_guarded_chat
+
+    journal, workspace = default_journal(), str(Path.cwd().resolve())
+    draft, members, invited = await asyncio.to_thread(
+        prepare_workgroup, journal, workspace, parent, name, member, invite, budget, expect_revision,
+    )
+    selectors = seat_roles(seat_role, invited)
+    roles = dict(draft["roles"])
+    limit = None
+    if draft["budget"]:
+        balance = await asyncio.to_thread(BudgetLedger(journal, workspace).status, draft["budget"])
+        limit = min(1200, balance["output_token_limit"])
+    if invited:
+        llm = getattr(session, "_llmcore", None)
+        owned = llm is None
+        runtime = session._require_grimoire_runtime() if session is not None else build_grimoire_runtime(grimoire or {})
+        if selectors:
+            base = voter_system(runtime, "previous-round", evidence_requests=True)
+            for seat, row in voter_roles(runtime, selectors, base).items():
+                roles[seat] = f"{row['id']}@{row['sha256']}"
+        try:
+            if owned:
+                first = next((seat for seat in invited if seat.provider), invited[0])
+                startup = runtime.llmcore_options()
+                llm = await _create_llmcore(
+                    config, first.provider, first.model, startup.pop("grimoire_instance", None), **startup,
+                )
+            if limit is not None:
+                require_guarded_chat(llm, stream=draft["guarded_stream"])
+            invited, _, preview = council_roster(
+                llm, invited, None, 1, draft["budget"], limit,
+                guarded_stream=draft["guarded_stream"], bind_destinations=limit is not None,
+            )
+            if limit is not None and preview["one_attempt_total_nusd"] is None:
+                raise ValueError("Budgeted workgroup invitations need model pricing in llmcore")
+        except LLMCoreError as exc:
+            raise ValueError(str(exc)) from exc
+        finally:
+            if owned and llm is not None:
+                await llm.close()
+    return await asyncio.to_thread(
+        save_workgroup, journal, workspace, draft, members + invited, roles, expect_revision,
+    )
+
+
+@app.command("workgroup")
+def workgroup(
+    ctx: typer.Context,
+    parent: str,
+    name: str,
+    member: list[str] = typer.Option([], "--member", help="Keep a voting seat from the parent roster."),
+    invite: list[str] = typer.Option([], "--invite", help="Appoint a new NAME=PROVIDER/MODEL or NAME=pool:NAME."),
+    seat_role: list[str] = typer.Option([], "--seat-role", help="Bind a Grimoire role to one invited seat."),
+    budget: str | None = typer.Option(None, "--budget", help="Share this budget across the group's polls."),
+    expect_revision: int = typer.Option(0, "--expect-revision", min=0, help="Current revision. Omit when creating."),
+) -> None:
+    """Appoint a complete electorate for future polls of a sealed council."""
+    config = ctx.obj or {}
+    try:
+        report = asyncio.run(appoint_workgroup(
+            **ctx.params, config=config.get("config_path"),
+            grimoire=config.get("early_config", {}).get("wairu", {}).get("grimoire", {}),
+        ))
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+
+
 async def poll_options(
     *, parent, name, question, question_file, option, voter, reuse_evidence=False, budget=None,
     answer_request=None, cite=None, cite_read=None, cite_index=None, cite_search=None, source_ref=None,
-    source_workspace=False, preview_only=False, expected_plan=None, trace_file=None, config=None, grimoire=None, session=None,
+    source_workspace=False, workgroup=None, preview_only=False, expected_plan=None, trace_file=None,
+    config=None, grimoire=None, session=None,
 ):
     if (question_file is None) == (question is None):
         raise ValueError("Supply one of --question or --question-file")
@@ -216,7 +316,7 @@ async def poll_options(
         prepare_poll, journal, workspace, parent, name, question, options, voter,
         reuse_evidence=reuse_evidence, budget=budget, answer_request=answer_request,
         cite=cite, cite_read=cite_read, cite_index=cite_index, cite_search=cite_search,
-        source_ref=source_ref, source_workspace=source_workspace,
+        source_ref=source_ref, source_workspace=source_workspace, workgroup=workgroup,
         config_path=config if config is not None else getattr(session, "config_path", None),
     )
     if expected_plan is not None and expected_plan != plan["sha256"]:
@@ -250,6 +350,7 @@ def poll(
     question_file: Path | None = typer.Option(None, "--question-file", exists=True, dir_okay=False),
     option: list[str] = typer.Option(..., "--option", help="Decision option. Repeat for each choice."),
     voter: list[str] = typer.Option([], "--voter", help="One seat from the parent roster. Defaults to all voting seats."),
+    workgroup: str | None = typer.Option(None, "--workgroup", help="Use the current revision of an appointed workgroup."),
     reuse_evidence: bool = typer.Option(False, "--reuse-evidence", help="Keep the selected seats' original passage grants."),
     answer_request: str | None = typer.Option(None, "--answer-request", help="Link a sealed evidence request from the parent."),
     cite: list[str] = typer.Option([], "--cite", help="Send SEAT=PATH:FIRST-LAST from the selected revision."),
@@ -313,7 +414,6 @@ async def preview_roster(
     llm, seats, moderator, rounds, budget, *, runtime=None, selectors=None, guarded_stream=False, workspace=None,
     bind_destinations=False, order="concurrent", knowledge="previous-round", journal=None, evidence_requests=False,
 ):
-    from wairu.sessions.council import council_roster
     from wairu.sessions.spending import BudgetLedger, require_guarded_chat
 
     limit = available = None
@@ -1309,10 +1409,29 @@ def _format_poll_preview(report: dict) -> str:
         lines.append(f"  {name} · {voter['target']} · source passages {count}")
     if plan["budget"]:
         lines.append(f"Budget · {plan['budget']}")
+    if group := plan.get("workgroup"):
+        lines.append(f"Workgroup · {group['name']} · revision {group['revision']}")
     if answer := plan.get("answer_request"):
         lines.append(f"Evidence request · {answer['request']['id']} · {answer['request']['seat']}")
     lines.extend([f"Poll ID · {report['council_id']}", f"Plan · {plan['sha256']}"])
     return "\n".join(lines)
+
+
+def _format_workgroups(report: dict | list[dict]) -> str:
+    groups = [report] if isinstance(report, dict) else report
+    lines = []
+    for group in groups:
+        lines.append(f"Workgroup · {group['name']} · revision {group['revision']}")
+        if group["budget"]:
+            lines.append(f"  Budget · {group['budget']}")
+        for seat in group["seats"]:
+            name = seat["name"]
+            route = Seat.from_record(seat).target
+            source = "invited" if name in group["invited"] else "parent"
+            lines.append(f"  {name} · {route} · {source}")
+            if role := group["roles"].get(name):
+                lines.append(f"    Role · {role.partition('@')[0]}")
+    return "\n".join(lines) or "No appointed workgroups."
 
 
 def format_evidence_requests(rows: list[dict]) -> str:
@@ -1333,6 +1452,8 @@ def format_memo(report: dict) -> str:
     heading = []
     if followup := report.get("poll"):
         heading = [f"Poll · {followup['name']} · parent {followup['parent']} · seal #{followup['seal']}"]
+        if group := followup.get("workgroup"):
+            heading.append(f"Workgroup · {group['name']} · revision {group['revision']}")
         if answer := followup.get("answer_request"):
             heading.append(f"Evidence request · {answer['request']['id']} · {answer['request']['seat']}")
     if report["status"] in {"incomplete", "running", "paused"}:
@@ -1550,7 +1671,7 @@ def _council_context(tokens):
     verb, *values = tokens
     cmd = get_command(app).commands.get(verb)
     if cmd is None:
-        raise ValueError("Use /council run, poll, polls, requests, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list or show")
+        raise ValueError("Use /council run, poll, polls, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list or show")
     try:
         context = cmd.make_context(f"/council {verb}", values, help_option_names=[])
     except Exception as exc:
@@ -1612,6 +1733,8 @@ async def council_command(
             "Use /council show ID to get the active round and its pause command. "
             "Use /council poll PARENT NAME --question TEXT --option A --option B --preview for a named follow-up. "
             "Add --evidence-requests to a run and use /council requests ID to reopen its sealed requests. "
+            "Use /council workgroup PARENT NAME --member SEAT --invite NAME=PROVIDER/MODEL to appoint future voters. "
+            "/council workgroups PARENT lists them. Use --workgroup NAME when opening a poll. "
             "Use --worktree ID --base SHA --head SHA --verification SEQ for a pinned patch review. "
             "--swarm-evidence and --member also work. --trace-file FILE captures timing and outcomes. Use --cite SEAT=PATH:FIRST-LAST for a source passage. /council reads BATCH lists worker reads for --cite-read SEAT=BATCH/#SEQUENCE or SEAT=BATCH/READ_ID. /council index-search INDEX_ID --allow-source PATH --vector-file FILE records hits for --cite-search SEAT=SEARCH_ID/RANK. /council index-search-revoke SEARCH_ID withdraws future admission. /council sources ID --allow-source PATH checks it against HEAD. /council inspect ID --allow-source PATH opens the evidence view in AVUI. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
         )
@@ -1638,6 +1761,13 @@ async def council_command(
             return "\n".join(f"{row['poll']['name']} · {row['state']} · {row['council_id']}" for row in rows) or "No follow-up polls."
         if verb == "requests":
             return format_evidence_requests(await asyncio.to_thread(_workspace_requests, **context.params))
+        if verb == "workgroups":
+            return _format_workgroups(await asyncio.to_thread(_workspace_workgroups, **context.params))
+        if verb == "workgroup":
+            report = await appoint_workgroup(
+                **context.params, config=getattr(session, "config_path", None), session=session,
+            )
+            return _format_workgroups(report)
         if verb == "poll":
             report = await poll_options(session=session, **context.params)
             return _format_poll_preview(report) if context.params["preview_only"] else format_memo(report)

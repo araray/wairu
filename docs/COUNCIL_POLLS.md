@@ -1,10 +1,11 @@
 # Named council follow-up polls
 
 A closed advisory council can sponsor a single-round poll. The operator names
-the poll, supplies a question and 2 to 12 distinct options, and can choose a
-group of 2 to 16 voting seats from the parent's roster. Omit the seat selection
-to use that roster within the same bound. The fixed order follows the parent.
-Every voter receives the common question independently.
+the poll, supplies a question and 2 to 12 distinct options, and can choose
+2 to 16 voting seats from the parent's roster. Omit the seat selection to use
+that roster within the same bound. The order follows the parent. An appointed
+workgroup can extend the future electorate with new voters. Every voter
+receives the common question independently. [Workgroup design](COUNCIL_WORKGROUPS.md)
 
 | Command | Result |
 |---|---|
