@@ -21,8 +21,19 @@ _CUT = """
 import os
 import signal
 from wairu.cli.main import main
+from wairu.sessions import tower_drafts
 from wairu.sessions.journal import JournalWriter
 
+selection = tower_drafts._selection
+async def legacy_selection(*args, **kwargs):
+    request = await selection(*args, **kwargs)
+    for key in ('allowed_reads', 'allowed_kinds'):
+        request['context'].pop(key)
+    request.pop('survey_route')
+    return {**request, 'version': 1, 'schema': tower_drafts._BUILD_SCHEMA.digest,
+            'instruction': tower_drafts._BUILD_INSTRUCTION}
+
+tower_drafts._selection = legacy_selection
 record = JournalWriter.record
 async def after_saved_completion(self, command, kind, body, **kwargs):
     if kind == 'tower.draft_checked' and body['state'] == 'drafted':
@@ -97,6 +108,7 @@ def test_installed_avui_recovers_a_draft_and_admits_only_the_exact_reviewed_grap
         [pending] = list_drafts(tower)
         identifier = pending["id"]
         assert pending["state"] == "pending" and model.drafts == [objective]
+        assert draft_status(tower, identifier)["selection"]["version"] == 1
         assert list_plans(tower) == [] and not list(root.iterdir())
         assert len(ledger.status(budget, attempts=True)["attempts"]) == 1
 
@@ -136,3 +148,115 @@ def test_installed_avui_recovers_a_draft_and_admits_only_the_exact_reviewed_grap
     assert len(attempts) == len(model.drafts) == 3 and not model.failures
     assert all(row["owner"].startswith("tower-draft/") and row["state"] == "settled" for row in attempts)
     assert (workspace / "left.txt").read_text() == "owner uncommitted information\n"
+
+
+def test_installed_avui_drafts_and_runs_a_mixed_plan_with_separate_permissions(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    pytest.importorskip("openai")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    workspace = repo(tmp_path / "source")
+    (workspace / "right.txt").write_text("uncommitted survey input\n")
+    root = tmp_path / "worktrees"
+    root.mkdir()
+    check = workspace / "checks.toml"
+    argv = [sys.executable, "-c", "pass"]
+    check.write_text(f'version=1\n[[checks]]\nname="candidate"\nargv={json.dumps(argv)}\ntimeout_seconds=10\n')
+    objective = "Inspect the fixture, fix the parser, then prepare a release guide."
+    report = "The committed input has one line with the base value."
+
+    class Model:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures, self.roles = [], [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            user = next(row["content"] for row in messages if row["role"] == "user")
+            if "Mission inspect\n" in user:
+                assert body["model"] == "deepseek-chat"
+                assert {tool["function"]["name"] for tool in body["tools"]} == {"tower_survey_read", "tower_survey_list"}
+                self.roles.append("survey")
+                if prior := fixture.native_feedback(messages, "observe"):
+                    assert json.loads(prior[-1][1])["lines"][0]["text"] == "base"
+                    return report + " GOAL_COMPLETE"
+                return "observe", "tower_survey_read", {"path": "right.txt"}
+            assert body["model"] == fixture.MODEL and not body.get("tools")
+            self.roles.append("planner")
+            brief = json.loads(user.partition("\n\n")[0])
+            requested = brief["instruction"].rsplit("\n", 1)[-1]
+            evidence = brief["evidence"]
+            if "Only survey" in requested:
+                assert evidence["allowed_kinds"] == ["survey"] and evidence["allowed_paths"] == []
+                assert evidence["committed_paths"] == ["right.txt"]
+                return json.dumps({"missions": [{"id": "write", "kind": "build", "owns": ["left.txt"],
+                                                 "objective": "Change the left file."}]})
+            assert evidence["allowed_reads"] == ["right.txt"] and evidence["allowed_paths"] == ["left.txt", "reports"]
+            assert evidence["allowed_kinds"] == ["build", "survey", "artifact"]
+            assert evidence["committed_paths"] == ["left.txt", "right.txt"] and not evidence["excerpts"]
+            survey = {"id": "inspect", "kind": "survey", "objective": "Inspect the pinned input.", "scope": ["right.txt"]}
+            if "Reject read" in requested:
+                return json.dumps({"missions": [{**survey, "scope": ["left.txt"]}]})
+            assert requested == objective
+            return json.dumps({"missions": [
+                survey,
+                {"id": "parser", "kind": "build", "owns": ["left.txt"], "objective": "Fix the parser.", "depends": ["inspect"]},
+                {"id": "guide", "kind": "artifact", "owns": ["reports"], "deliverables": ["reports/guide.md"],
+                 "objective": "Write the release guide.", "depends": ["parser"]},
+            ]})
+
+    model = Model()
+    with fixture.serve(model) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        tower = Tower(Worktrees(journal, workspace))
+        base = tower.set_mode(True)["head"]
+        ledger = BudgetLedger(journal, str(workspace.resolve()))
+        budget = ledger.create(1_000_000_000, 1800)
+        options = ["--config", str(tmp_path / "wairu.toml"), "run", "--engine", "lite", "--provider", "deepseek",
+                   "--model", fixture.MODEL, "--tui-backend", "avui"]
+        common = (f"/tower draft --route deepseek:{fixture.MODEL} --budget {budget} "
+                  f"--reads right.txt --owns left.txt --owns reports --root '{root}'")
+        command = (common + f" --worker-route deepseek:{fixture.MODEL} --survey-route deepseek:deepseek-chat "
+                   "--verifier-profile checks.toml -- ")
+        with Peer([str(entry), *options], env, workspace, 75, tmp_path / "typed.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(f"{command}{objective}\r".encode())
+            peer.terminal(b"Key deliverables reports/guide.md")
+            [draft] = list_drafts(tower)
+            identifier = draft["id"]
+            accepted = draft_status(tower, identifier)
+            assert accepted["selection"]["version"] == 2
+            survey, build, artifact = accepted["plan"]["missions"]
+            assert survey["scope"] == ["right.txt"] and survey["route"] == "deepseek:deepseek-chat"
+            assert "path" not in survey and "verification" not in survey
+            assert build["id"] == "parser" and "kind" not in build
+            assert artifact["kind"] == "artifact" and artifact["deliverables"] == ["reports/guide.md"]
+            assert build["verification"] == artifact["verification"]
+            assert not list(root.iterdir()) and not list_plans(tower)
+            peer.send(f"/tower draft apply {identifier} {accepted['sha256']}\r".encode())
+            peer.terminal("guide · waiting · needs parser".encode())
+            plan = accepted["plan_id"]
+            assert not list(root.iterdir()) and plan_status(tower, plan)["missions"][0]["state"] == "ready"
+            peer.send(f"/tower run {plan}\r".encode())
+            peer.terminal("inspect · survey complete".encode())
+            progress = plan_status(tower, plan)["missions"]
+            assert progress[0]["proof"]["head"] == base
+            assert [row["state"] for row in progress] == ["survey complete", "ready", "waiting"]
+            assert not list(root.iterdir()) and tower.status()["assignments"] == []
+
+            peer.send(f"{common} -- Reject read outside the selected scope.\r".encode())
+            peer.terminal(b"survey reads paths outside the selected survey scope")
+            peer.send(f"{common} --kind survey -- Only survey the selected input.\r".encode())
+            peer.terminal(b"build mission outside the selected kinds")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    assert not model.failures and model.roles == ["planner", "survey", "survey", "planner", "planner"]
+    assert len(list_plans(tower)) == 1 and len(ledger.status(budget, attempts=True)["attempts"]) == len(model.roles)

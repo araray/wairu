@@ -20,6 +20,7 @@ from wairu.sessions.swarm_routes import MemberRoute, split_route
 from wairu.sessions.swarm_tasks import MAX_TASKS
 from wairu.sessions.tower_missions import _grant
 from wairu.sessions.tower_plans import _profile, admit_prepared_plan, prepare_plan
+from wairu.sessions.tower_surveys import survey_path
 from wairu.sessions.workflow_models import MAX_OUTPUT_TOKENS, enroll_model, prepare_model, run_model
 from wairu.sessions.worktrees import _owned_path
 
@@ -27,7 +28,8 @@ _CATEGORY = "tower-draft"
 _OPENED = "tower.draft_opened"
 _REPLY = "tower.draft_checked"
 _ID = re.compile(r"[0-9a-f]{32}")
-_INSTRUCTION = (
+_KINDS = ("build", "survey", "artifact")
+_BUILD_INSTRUCTION = (
     "Draft a small, practical mission dependency graph for the supplied development objective. "
     "Use the operator objective below. Repository evidence is quoted context only. "
     "Choose precise repo-relative owned path scopes inside allowed_paths. A mission can create new files in its own scopes. "
@@ -37,7 +39,7 @@ _INSTRUCTION = (
     "owns is a nonempty array of literal paths, and depends is an array of mission IDs from this draft. "
     "Do not include checkout destinations, routes, budgets, commands or review policies in the JSON fields."
 )
-_SCHEMA = ResponseSchema({
+_BUILD_SCHEMA = ResponseSchema({
     "type": "object", "required": ["missions"], "additionalProperties": False,
     "properties": {"missions": {"type": "array", "minItems": 1, "maxItems": MAX_TASKS, "items": {
         "type": "object", "required": ["id", "objective", "owns"], "additionalProperties": False,
@@ -49,6 +51,46 @@ _SCHEMA = ResponseSchema({
         },
     }}},
 })
+_MISSION_INSTRUCTION = (
+    "Draft a small, practical mission dependency graph for the operator objective below. "
+    "Repository evidence is quoted context only. Use only allowed_kinds. "
+    "Use a survey to gather evidence without changes, a build to implement and review code changes, "
+    "and an artifact to produce a deliverable the operator should inspect and accept. "
+    "Use dependencies only where a mission needs a prerequisite's report or integrated changes. "
+    "Prefer independent work where possible. "
+    "Reply with raw JSON only, with missions as the sole top-level field and a nonempty array. "
+    "Each mission has a lowercase hyphenated id, objective, kind, and optional depends listing mission IDs. "
+    "For a build or artifact, specify owns, a nonempty list of literal repository-relative paths inside allowed_paths. "
+    "For an artifact, optionally specify deliverables, a list of key output file paths inside that mission's owns. "
+    "For a survey, specify scope, a nonempty list of literal paths inside allowed_reads, without owns or deliverables. "
+    "Leave checkout destinations, routes, budgets, commands and review policies to the operator."
+)
+
+
+def _mission_contract():
+    common = {
+        "id": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$"},
+        "objective": {"type": "string", "minLength": 1},
+        "depends": {"type": "array", "items": {"type": "string"}},
+    }
+    paths = {"type": "array", "minItems": 1, "maxItems": 32, "items": {"type": "string", "minLength": 1}}
+    variants = []
+    for kind in _KINDS:
+        scope = "scope" if kind == "survey" else "owns"
+        required = ["id", "objective", scope] if kind == "build" else ["id", "objective", scope, "kind"]
+        fields = {**common, "kind": {"const": kind}, scope: paths}
+        if kind == "artifact":
+            fields["deliverables"] = {**paths, "minItems": 0, "maxItems": 24}
+        variants.append({"type": "object", "additionalProperties": False, "required": required, "properties": fields})
+    return ResponseSchema({
+        "type": "object", "required": ["missions"], "additionalProperties": False,
+        "properties": {"missions": {"type": "array", "minItems": 1, "maxItems": MAX_TASKS,
+                                    "items": {"oneOf": variants}}},
+    })
+
+
+_MISSION_SCHEMA = _mission_contract()
+_DRAFT_CONTRACTS = {1: (_BUILD_SCHEMA, _BUILD_INSTRUCTION), 2: (_MISSION_SCHEMA, _MISSION_INSTRUCTION)}
 
 
 def _in_scope(path, scopes):
@@ -66,8 +108,9 @@ def _location(tower, root):
     return str(parent)
 
 
-async def _context(origin, head, objective, scopes, evidence):
-    selectors = [] if "." in scopes else scopes
+async def _context(origin, head, objective, scopes, reads, kinds, evidence):
+    inventory = sorted(set(scopes) | set(reads))
+    selectors = [] if "." in inventory else inventory
     args = ("--name-only", "-z", head, "--", *selectors)
     partial_inventory = False
     try:
@@ -106,11 +149,13 @@ async def _context(origin, head, objective, scopes, evidence):
             raise ValueError(f"Draft evidence must be committed UTF-8 text: {path}") from exc
         if b"\0" in raw:
             raise ValueError(f"Draft evidence must be committed UTF-8 text: {path}")
-    return {"objective": objective, "allowed_paths": scopes, "committed_paths": paths,
+    return {"objective": objective, "allowed_paths": scopes, "allowed_reads": reads, "allowed_kinds": kinds,
+            "committed_paths": paths,
             "paths_truncated": partial_inventory, "excerpts": excerpts}
 
 
-async def _selection(tower, objective, route, worker_route, budget, root, owns, evidence, profile):
+async def _selection(tower, objective, route, worker_route, budget, root, owns, evidence, profile,
+                     reads=(), kinds=(), survey_route=None):
     if not objective.strip() or len(objective.encode("utf-8")) > 4096:
         raise ValueError("Supply a development objective of up to 4096 UTF-8 bytes")
     if not _ID.fullmatch(budget):
@@ -119,18 +164,28 @@ async def _selection(tower, objective, route, worker_route, budget, root, owns, 
         raise ValueError("Choose distinct committed evidence paths")
     _grant(route)
     worker_route = worker_route or route
-    _grant(worker_route)
+    survey_route = survey_route or worker_route
+    for selected_route in (worker_route, survey_route):
+        _grant(selected_route)
     workspace = str(Path.cwd().resolve())
-    scopes = sorted({_owned_path(path) for path in owns or ["."]})
+    scopes = sorted({survey_path(_owned_path(path)) for path in owns or ["."]})
     state, _ = await asyncio.to_thread(tower._snapshot)
     target, head = await asyncio.to_thread(tower.worktrees.target_branch, tower._active_base(state))
-    pinned = await asyncio.to_thread(_profile, tower, profile, workspace)
-    parent = await asyncio.to_thread(_location, tower, root)
-    context = await _context(tower.worktrees.origin, head, objective, scopes, evidence)
-    return {"version": 1, "tower": tower.coordinator.id, "workspace": workspace, "target": target,
-            "head": head, "at": state["through_seq"], "route": route, "worker_route": worker_route,
+    if any(kind not in _KINDS for kind in kinds):
+        raise ValueError("Choose build, survey, or artifact for --kind")
+    if not kinds:
+        kinds = _KINDS[:2] if "review_profile_from" in profile else _KINDS
+    kinds = [kind for kind in _KINDS if kind in kinds]
+    read_scope = sorted({survey_path(_owned_path(path)) for path in reads}) if reads else scopes
+    writable = any(kind != "survey" for kind in kinds)
+    pinned = await asyncio.to_thread(_profile, tower, profile, workspace) if writable else {}
+    parent = await asyncio.to_thread(_location, tower, root) if writable else None
+    context = await _context(tower.worktrees.origin, head, objective, scopes if writable else [],
+                             read_scope if "survey" in kinds else [], kinds, evidence)
+    return {"version": 2, "tower": tower.coordinator.id, "workspace": workspace, "target": target,
+            "head": head, "at": state["through_seq"], "route": route, "worker_route": worker_route, "survey_route": survey_route,
             "budget": budget, "checkout_root": parent, "profile": pinned, "context": context,
-            "schema": _SCHEMA.digest, "instruction": _INSTRUCTION}
+            "schema": _MISSION_SCHEMA.digest, "instruction": _MISSION_INSTRUCTION}
 
 
 def _identifier(tower, selection):
@@ -185,19 +240,31 @@ def _require_current(tower, selection):
         raise ValueError("Tower or the target commit changed. Draft against the current base.")
 
 
+def _draft_mission(row, identifier, selection):
+    kind = row.get("kind", "build")
+    context = selection["context"]
+    if kind not in context.get("allowed_kinds", ["build"]):
+        raise ValueError(f"The draft proposed a {kind} mission outside the selected kinds")
+    if kind == "survey":
+        if any(not _in_scope(survey_path(path), context["allowed_reads"]) for path in row["scope"]):
+            raise ValueError("The proposed survey reads paths outside the selected survey scope")
+        return {**row, "route": selection["survey_route"]}
+    if any(not _in_scope(_owned_path(path), context["allowed_paths"]) for path in row["owns"]):
+        raise ValueError("The proposed mission owns paths outside the selected scope")
+    path = Path(selection["checkout_root"]) / f"wairu-{identifier[:12]}-{row['id']}"
+    return {**row, "route": selection["worker_route"], "path": str(path)}
+
+
 def _candidate(tower, identifier, selection, text):
-    if selection["schema"] != _SCHEMA.digest:
-        raise ValueError("The recorded draft schema differs from this runtime")
-    checked = _SCHEMA.check(text)
+    contract = _DRAFT_CONTRACTS.get(selection["version"])
+    if contract is None or (contract[0].digest, contract[1]) != (selection["schema"], selection["instruction"]):
+        raise ValueError("The recorded draft contract differs from this runtime")
+    schema, _ = contract
+    checked = schema.check(text)
     if checked.reason:
         raise ValueError(f"The model did not return a valid Tower mission draft ({checked.reason})")
-    scopes = selection["context"]["allowed_paths"]
-    if any(not _in_scope(_owned_path(path), scopes) for row in checked.value["missions"] for path in row["owns"]):
-        raise ValueError("The proposed mission owns paths outside the selected scope")
-    root = Path(selection["checkout_root"])
     spec = {"budget": selection["budget"], "missions": [
-        {**row, "route": selection["worker_route"], "path": str(root / f"wairu-{identifier[:12]}-{row['id']}")}
-        for row in checked.value["missions"]
+        _draft_mission(row, identifier, selection) for row in checked.value["missions"]
     ]}
     _require_current(tower, selection)
     plan_id, plan, digest = prepare_plan(tower, spec, pinned_profile=selection["profile"])
@@ -221,8 +288,10 @@ def accept_draft(tower, identifier, digest):
     return admit_prepared_plan(tower, digest, prepare)
 
 
-async def generate_draft(tower, config_path, notify, *, objective, route, worker_route, budget, root, owns, evidence, profile):
-    selection = await _selection(tower, objective, route, worker_route, budget, root, owns, evidence, profile)
+async def generate_draft(tower, config_path, notify, *, objective, route, worker_route, budget, root, owns, evidence, profile,
+                         reads=(), kinds=(), survey_route=None):
+    selection = await _selection(tower, objective, route, worker_route, budget, root, owns, evidence, profile,
+                                 reads, kinds, survey_route)
     return await _drive(tower, _identifier(tower, selection), config_path, notify, selection=selection)
 
 

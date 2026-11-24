@@ -121,6 +121,8 @@ def prepare_plan(tower, raw, *, pinned_profile=None):
         profile = _profile(tower, mission, workspace) if pinned_profile is None else pinned_profile
         artifact = {}
         if kind == "artifact":
+            if pinned_profile is not None:
+                profile = {key: profile[key] for key in ("verification",) if key in profile}
             if profile.get("reviewers"):
                 raise ValueError("Artifact missions use owner acceptance and may pin a verifier profile")
             artifact = {"kind": kind, "deliverables": deliverables(mission.get("deliverables", []), owns)}

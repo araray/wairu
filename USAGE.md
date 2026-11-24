@@ -4530,24 +4530,30 @@ Give Tower an objective and a budgeted planner route. The text after `--` is
 the objective, including any apostrophes or punctuation.
 
 ```text
-/tower draft --route deepseek:deepseek-flash --budget ID --owns src/parser --owns docs -- Fix quoted tokens and document the behavior
+/tower draft --route deepseek:deepseek-flash --budget ID --reads src/parser --owns src/parser --owns docs -- Inspect quoted tokens, fix the parser, and produce a migration guide for acceptance
 /tower draft show DRAFT
 /tower draft apply DRAFT DIGEST
 /tower run PLAN --watch
 ```
 
 The planner gets a bounded inventory of paths at the selected Git commit.
-Use `--evidence PATH` to include committed reference files. `--owns` limits
-the proposed writes. Drafting uses one metered request with tools disabled.
-It creates a journaled proposal with missions, scoped paths, and dependencies.
-The apply command publishes the exact proposal after you review it. Running
-the plan is a separate action.
+Use `--evidence PATH` to include committed reference files. Repeat `--owns PATH`
+to bound the writable missions and `--reads PATH` to bound survey scopes.
+Survey scopes default to the selected write scope. Repeat `--kind` to allow
+specific mission kinds from `build`, `survey`, and `artifact`. The preview
+shows each survey's read scope, the writable missions' checkout paths, and
+any key artifact files the planner proposed. Drafting uses one metered request
+with tools disabled. Apply publishes the exact proposal for you to run.
 
 Use `--worker-route INSTANCE:MODEL` to give the workers a different route.
+`--survey-route INSTANCE:MODEL` overrides the worker route for surveys.
 `--root DIR` selects the parent directory for planned checkouts. The default
 is the parent of the current checkout. `--verifier-profile FILE` pins checks
-for all missions. `--review-profile-from ASSIGNMENT` copies existing pinned
-checks and reviewers instead.
+for writable missions. `--review-profile-from ASSIGNMENT` pins the existing
+checks and council for builds. With that option the planner may draft builds
+and surveys by default. Include `--kind artifact` explicitly to allow owner
+acceptance missions using those checks. Include the other desired kinds
+alongside it.
 
 Use `/tower draft list` to find recorded drafts. After an interruption,
 `/tower draft resume DRAFT` can adopt a saved provider response without

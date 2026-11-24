@@ -396,9 +396,11 @@ async def _run_draft(tower, payload, config_path, notify):
     else:
         raise ValueError("Use /tower draft --route INSTANCE:MODEL --budget ID -- OBJECTIVE")
     parser = argparse.ArgumentParser(prog="/tower draft", add_help=False, allow_abbrev=False, exit_on_error=False)
-    for flag in ("route", "worker-route", "budget", "root", "verifier-profile", "review-profile-from"):
+    for flag in ("route", "worker-route", "survey-route", "budget", "root", "verifier-profile", "review-profile-from"):
         parser.add_argument(f"--{flag}")
     parser.add_argument("--owns", action="append", default=[])
+    parser.add_argument("--reads", action="append", default=[])
+    parser.add_argument("--kind", action="append", choices=("build", "survey", "artifact"), default=[])
     parser.add_argument("--evidence", action="append", default=[])
     try:
         options, extras = parser.parse_known_args(options_text)
@@ -410,7 +412,8 @@ async def _run_draft(tower, payload, config_path, notify):
                                              "review_profile_from": options.review_profile_from}.items() if value is not None}
     draft = await generate_draft(tower, config_path, notify, objective=objective.strip(), route=options.route,
                                  worker_route=options.worker_route, budget=options.budget, root=options.root,
-                                 owns=options.owns, evidence=options.evidence, profile=profile)
+                                 owns=options.owns, reads=options.reads, kinds=options.kind,
+                                 survey_route=options.survey_route, evidence=options.evidence, profile=profile)
     return _render_draft(draft)
 
 
