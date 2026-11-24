@@ -4,7 +4,7 @@
 ``build_darwin_tool_handler`` replaces the three divergent per-surface
 closures with a FIXED enforcement order::
 
-    persona → pre_tool → moderation → approval → execute →
+    persona → argument schema → pre_tool → moderation → approval → execute →
     record-result → post_tool
 
 Covered here:
@@ -95,6 +95,47 @@ def _instrumented_stages(recorder: _Recorder, *, approve: bool = True):
 
 
 class TestFixedOrder:
+    @pytest.mark.parametrize(
+        "arguments",
+        [{}, {"path": ["private-data"]}, {"path": "target", "extra": True}, {"path": "target", "limit": float("nan")}],
+    )
+    async def test_invalid_arguments_do_not_reach_hooks_or_approval(self, arguments):
+        recorder = _Recorder()
+        persona, hooks, guard, approval, record = _instrumented_stages(recorder)
+        tool = _make_tool(recorder, requires_approval=True)
+        tool.parameters = {
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "limit": {"type": "number"}},
+            "required": ["path"],
+            "additionalProperties": False,
+        }
+        outcomes = []
+        handler = build_darwin_tool_handler(
+            tool,
+            persona_allow=persona,
+            hooks=lambda: hooks,
+            moderation=lambda: guard,
+            approval=approval,
+            recorder=record,
+            on_outcome=lambda name, approved, ok: outcomes.append((name, approved, ok)),
+        )
+        with pytest.raises(ValueError, match=r"argument schema|non-JSON arguments") as rejected:
+            await handler(**arguments)
+        assert "private-data" not in str(rejected.value)
+        assert recorder.events == ["persona"]
+        assert outcomes == [("probe", False, False)]
+
+        assert await handler(path="target") == {"out": "fine"}
+        assert recorder.events[2:] == ["pre_tool", "moderation", "approval", "execute", "record", "post_tool"]
+        assert outcomes[-1] == ("probe", True, True)
+
+    async def test_gated_tool_without_approval_strategy_is_denied(self):
+        recorder = _Recorder()
+        handler = build_darwin_tool_handler(_make_tool(recorder, requires_approval=True))
+        with pytest.raises(PermissionError, match="requires a host approval strategy"):
+            await handler()
+        assert recorder.events == []
+
     async def test_full_pipeline_order(self):
         recorder = _Recorder()
         persona, hooks, guard, approval, record = _instrumented_stages(recorder)

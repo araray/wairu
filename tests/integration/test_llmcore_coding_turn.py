@@ -3,6 +3,7 @@
 import json
 from unittest.mock import AsyncMock, Mock
 
+import pytest
 from typer.testing import CliRunner
 
 
@@ -176,3 +177,66 @@ def test_headless_darwin_rejects_text_activity_outside_the_tool_bridge(tmp_path,
         for call in think_error.call_args_list
     )
     legacy_activity.assert_not_awaited()
+
+
+@pytest.mark.parametrize("valid", [False, True])
+def test_headless_darwin_checks_advertised_write_schema_before_dispatch(tmp_path, monkeypatch, valid):
+    from llmcore.providers.base import BaseProvider
+    from llmcore.providers.manager import ProviderManager
+
+    from wairu.cli.main import app
+
+    provider = AsyncMock(spec=BaseProvider)
+    provider.get_name.return_value = "fixture"
+    provider.default_model = "review-model"
+    provider.get_max_context_length.return_value = 32000
+    provider.get_supported_parameters.return_value = {}
+    provider.count_tokens.return_value = 12
+    provider.count_message_tokens.return_value = 20
+    provider.extract_response_content.side_effect = lambda raw: raw["message"]["content"]
+    writes = []
+
+    async def respond(*, tools=None, **kwargs):
+        write = next((tool for tool in tools or () if tool.name == "write_file"), None)
+        if write is None or writes:
+            return {"message": {"role": "assistant", "content": "Final Answer: Finished inspecting the result."}}
+        assert write.parameters["properties"]["content"]["type"] == "string"
+        arguments = {"path": "target.txt", "content": "updated\n" if valid else ["private fixture value"]}
+        writes.append(arguments)
+        return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+            "type": "function", "id": "fixture-write",
+            "function": {"name": "write_file", "arguments": json.dumps(arguments)},
+        }]}}
+
+    provider.chat_completion.side_effect = respond
+
+    def load_fixture(manager):
+        manager._providers["fixture"] = provider
+        manager._default_provider_name = "fixture"
+
+    monkeypatch.setattr(ProviderManager, "_load_configured_providers", load_fixture)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    config = tmp_path / "fixture.toml"
+    config.write_text(
+        '[wairu]\ndefault_provider="fixture"\ndefault_model="review-model"\n'
+        '[wairu.darwin]\nheadless_max_iterations=2\nskip_validation=true\n'
+        '[llmcore]\ndefault_provider="fixture"\ndefault_model="review-model"\n'
+        '[storage.vector]\ntype=""\n'
+        f'[storage.session]\ntype="json"\npath={json.dumps(str(tmp_path / "sessions"))}\n'
+        '[embedding]\nenabled=false\n',
+    )
+    target = tmp_path / "target.txt"
+    target.write_text("original\n")
+    result = CliRunner().invoke(app, [
+        "--config", str(config), "-p", "Update the file with the write_file tool.",
+        "--engine", "darwin", "--permission-mode", "approve-all", "--output-format", "json",
+    ])
+
+    output = json.loads(result.stdout)
+    assert output["engine"] == "darwin" and len(writes) == 1, result.output
+    assert output["tool_calls"] == [{"name": "write_file", "approved": valid, "ok": valid}], result.output
+    assert result.exit_code == 0, result.output
+    assert target.read_text() == ("updated\n" if valid else "original\n")
+    assert "private fixture value" not in result.output

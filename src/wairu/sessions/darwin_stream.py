@@ -41,6 +41,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from contextlib import aclosing
+from copy import deepcopy
 from datetime import datetime
 from typing import Any, Optional
 
@@ -466,7 +467,7 @@ def build_darwin_tool_handler(
     Replaces the three divergent per-surface closures (fly manager, REPL,
     headless) with one pipeline in a FIXED enforcement order:
 
-        persona → pre_tool → moderation → approval → execute →
+        persona → argument schema → pre_tool → moderation → approval → execute →
         record-result → post_tool
 
     Rationale (plan §3.4): the persona allowlist is the cheapest security
@@ -498,8 +499,8 @@ def build_darwin_tool_handler(
         approval: The per-surface :data:`ApprovalStrategy`; consulted only
             when ``tool_def.requires_approval`` and expected to RAISE
             ``PermissionError`` to deny. It can return revision-bound
-            arguments for the writer. Without a strategy, the builder skips
-            approval (the caller guarantees the surface has no approval concept).
+            arguments for the writer. A tool that requires approval is denied
+            when the host has no approval strategy.
         recorder: Optional F9 raw-result sink ``(tool_name, structured)`` —
             called on success BEFORE ``post_tool`` so records carry the dict
             shape source-extraction needs (fly passes
@@ -512,8 +513,17 @@ def build_darwin_tool_handler(
         The async handler registered into llmcore's ToolManager.
     """
 
+    from wairu.sessions.tool_dispatch import (
+        TOOL_NOT_ALLOWED_ERROR,
+        execute_tool,
+        tool_argument_schema,
+        validate_tool_arguments,
+    )
+
+    name = tool_def.name
+    schema = deepcopy(tool_argument_schema(tool_def))
+
     async def handler(**arguments: Any) -> Any:
-        name = str(getattr(tool_def, "name", ""))
         risk = str(getattr(tool_def, "risk_level", "unknown"))
 
         # 1. Persona allowlist — the cheapest security boundary, first.
@@ -524,9 +534,13 @@ def build_darwin_tool_handler(
                 name,
             )
             _emit_outcome(on_outcome, name, False, False)
-            from wairu.sessions.tool_dispatch import TOOL_NOT_ALLOWED_ERROR
-
             raise PermissionError(TOOL_NOT_ALLOWED_ERROR.format(name=name))
+
+        try:
+            validate_tool_arguments(arguments, schema, label=f"Tool '{name}'")
+        except ValueError:
+            _emit_outcome(on_outcome, name, False, False)
+            raise
 
         # 2. pre_tool — the operator's deterministic veto, before paying for
         # remote moderation.  Only a deliberate block (falsy return) stops
@@ -559,8 +573,10 @@ def build_darwin_tool_handler(
 
         # 4. Approval — the final gate on the EXACT call about to execute.
         execution_arguments = arguments
-        if getattr(tool_def, "requires_approval", False) and approval is not None:
+        if getattr(tool_def, "requires_approval", False):
             try:
+                if approval is None:
+                    raise PermissionError(f"Tool '{name}' requires a host approval strategy")
                 bound = await approval(tool_def, arguments)
                 if bound is not None:
                     execution_arguments = bound
@@ -569,8 +585,6 @@ def build_darwin_tool_handler(
                 raise
 
         # 5. Execute.
-        from wairu.sessions.tool_dispatch import execute_tool
-
         result = await execute_tool(tool_def, execution_arguments)
         ok = bool(result.get("success"))
         structured = result.get("result")

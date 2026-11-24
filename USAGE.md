@@ -6042,7 +6042,10 @@ If the target or its contents change while the prompt is open, Wairu rejects
 the edit and asks the model to read the current file before proposing another.
 
 Darwin accepts native tool calls and text requests that llmcore translates
-to registered tools. Wairu's REPL, headless, and fly sessions reject text
+to registered tools. Wairu checks their arguments against the declared
+tool schema before running hooks, moderation, or the approval prompt.
+Tools that require approval need an active host approval policy.
+Wairu's REPL, headless, and fly sessions reject text
 requests that would use llmcore's separate activity executor. That executor
 has its own approval policy.
 

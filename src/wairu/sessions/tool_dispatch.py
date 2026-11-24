@@ -372,23 +372,20 @@ def convert_tools_to_llmcore(
     """
     from llmcore.models import Tool
 
-    llmcore_tools: list[Tool] = []
+    return [
+        Tool(name=tool.name, description=tool.description, parameters=tool_argument_schema(tool))
+        for tool in tool_definitions
+    ]
 
-    for td in tool_definitions:
-        schema = _parameters_to_json_schema(td.parameters)
-        handler = getattr(td, "handler", None)
-        if hasattr(handler, "_tool_definition") and inspect.ismethod(handler):
-            if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in inspect.signature(handler).parameters.values()):
-                schema.setdefault("additionalProperties", False)
-        llmcore_tools.append(
-            Tool(
-                name=td.name,
-                description=td.description,
-                parameters=schema,
-            )
-        )
 
-    return llmcore_tools
+def tool_argument_schema(tool: Any) -> dict[str, Any]:
+    """Build the argument schema used in the provider's tool declaration."""
+    schema = _parameters_to_json_schema(tool.parameters)
+    handler = getattr(tool, "handler", None)
+    if hasattr(handler, "_tool_definition") and inspect.ismethod(handler):
+        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in inspect.signature(handler).parameters.values()):
+            schema.setdefault("additionalProperties", False)
+    return schema
 
 
 def _catalog_before_tail_reads(definitions: list[Any]) -> list[Any]:
@@ -748,28 +745,33 @@ def _normalize_schema_properties(
     return properties, list(dict.fromkeys(required))
 
 
-def _validate_coding_group(calls: list[dict[str, Any]], catalog: dict[str, Any]) -> None:
-    """Validate every invocation against the advertised schema before permitting effects."""
+def validate_tool_arguments(arguments: dict[str, Any], schema: dict[str, Any], *, label: str) -> None:
+    """Validate JSON arguments without network lookups or echoing argument values."""
     from jsonschema import Draft202012Validator
     from jsonschema.exceptions import SchemaError, ValidationError
     from jsonschema.validators import validator_for
     from referencing import Registry
     from referencing.exceptions import Unresolvable
 
+    try:
+        cls = validator_for(schema, default=Draft202012Validator)
+        # A schema reference cannot trigger a network request.
+        cls.check_schema(schema)
+        cls(schema, registry=Registry()).validate(arguments)
+        json.dumps(arguments, allow_nan=False)
+    except ValidationError as exc:
+        raise ValueError(f"{label} violates its argument schema ({exc.validator})") from None
+    except (SchemaError, Unresolvable, RecursionError, TypeError, ValueError):
+        raise ValueError(f"{label} has an invalid schema or non-JSON arguments") from None
+
+
+def _validate_coding_group(calls: list[dict[str, Any]], catalog: dict[str, Any]) -> None:
+    """Validate every invocation against the advertised schema before permitting effects."""
     for position, call in enumerate(calls, 1):
         schema = catalog.get(call["name"])
         if schema is None:
             raise ValueError(f"call {position} requested a tool outside the advertised catalog")
-        try:
-            cls = validator_for(schema, default=Draft202012Validator)
-            # Use a local-only registry: a schema reference cannot trigger a network request.
-            cls.check_schema(schema)
-            cls(schema, registry=Registry()).validate(call["arguments"])
-            json.dumps(call["arguments"], allow_nan=False)
-        except ValidationError as exc:
-            raise ValueError(f"call {position} violates its argument schema ({exc.validator})") from None
-        except (SchemaError, Unresolvable, RecursionError, ValueError) as exc:
-            raise ValueError(f"call {position} has an invalid schema or non-JSON arguments") from exc
+        validate_tool_arguments(call["arguments"], schema, label=f"call {position}")
 
 
 def _unique_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
