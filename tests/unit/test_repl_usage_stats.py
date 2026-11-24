@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from wairu.repl.usage_stats import TerminalActivity, status_rows, usage_rows
-from wairu.sessions.usage import UsageTally
+from wairu.sessions.usage import UsageRoute, UsageTally
 
 
 class StoredUsage:
@@ -98,6 +98,88 @@ async def test_provider_receipt_overrides_estimates_and_distinguishes_reported_f
     assert client.price_checks[0]["cache_write_tokens"] == 10
 
 
+async def test_saved_usage_uses_the_serving_instance_tariff_and_reasoning_coverage():
+    class InstanceCards(StoredUsage):
+        def get_model_card(self, namespace, model):
+            if namespace in {"office", "unpriced", "foreign"}:
+                return object()
+            return None
+
+        def estimate_cost(self, **counts):
+            self.price_checks.append(counts)
+            namespace = counts["provider_name"]
+            if namespace == "unpriced":
+                return SimpleNamespace(pricing_source="unavailable")
+            if namespace == "foreign":
+                return SimpleNamespace(pricing_source="model_card", total_cost=9, currency="CNY")
+            assert namespace in ("office", "alpha")
+            return SimpleNamespace(pricing_source="model_card", total_cost=0.12 if namespace == "office" else 0.03,
+                                   currency="USD")
+
+    chat = SimpleNamespace(messages=[
+        assistant(provider="alpha", model="same", configured_instance="office",
+                  llmcore_provider_usage={"version": 1, "prompt_tokens": 10, "completion_tokens": 7,
+                                          "reasoning_tokens": 5, "cached_tokens": 3}),
+        assistant(provider="alpha", model="same", configured_instance="default-card", prompt_tokens=2,
+                  completion_tokens=3, reasoning_tokens=10),
+        assistant(provider="alpha", model="same", configured_instance="unpriced", prompt_tokens=10, completion_tokens=2),
+        assistant(provider="alpha", model="same", configured_instance="foreign", prompt_tokens=10, completion_tokens=2),
+    ])
+    client = InstanceCards(chat)
+    rows = dict(await usage_rows(session(client), "session"))
+    assert rows["Recorded input / output"] == "32 / 14 tokens · 46 total"
+    assert rows["Recorded reasoning output"] == "5 tokens within output · 1/4 records"
+    assert rows["Model-card estimate"].startswith("$0.1500 USD · 2/4 priced")
+    assert rows["office/same"].endswith("$0.1200 USD · 1/1 priced")
+    assert rows["default-card/same"].endswith("$0.0300 USD · 1/1 priced")
+    assert rows["unpriced/same"].endswith("Unavailable") and rows["foreign/same"].endswith("Unavailable")
+    assert [row["provider_name"] for row in client.price_checks] == ["office", "alpha", "unpriced", "foreign"]
+    assert client.price_checks[0]["reasoning_tokens"] == 5 and "reasoning_tokens" not in client.price_checks[1]
+
+
+async def test_live_route_coverage_uses_served_usage_and_keeps_child_charges_out_of_the_turn():
+    from wairu.sessions.tool_dispatch import ToolDispatcher
+
+    class InstanceCost(StoredUsage):
+        def get_model_card(self, namespace, model):
+            return object() if namespace == "served" else None
+
+        def estimate_cost(self, **counts):
+            self.price_checks.append(counts)
+            assert counts["provider_name"] == "served"
+            return SimpleNamespace(pricing_source="model_card", total_cost=0.05, currency="USD")
+
+    client = InstanceCost()
+    dispatcher = ToolDispatcher(client, "attached", provider="requested", model="not-served")
+    tally = dispatcher.usage_tally
+    tally.begin_turn()
+    route = {"provider": "alpha", "model": "working", "configured_instance": "served"}
+    for counts in ({"prompt_tokens": 100, "completion_tokens": 20}, {"prompt_tokens": 12}, {}):
+        dispatcher._record_usage(SimpleNamespace(**route, **counts))
+    dispatcher._record_usage(SimpleNamespace(prompt_tokens=6, completion_tokens=1))
+    worker = UsageTally()
+    worker.record_call(40, 5, route=UsageRoute("beta", "worker"))
+    tally.merge_session(worker)
+
+    owner = session(client, tally=tally)
+    run = dict(await usage_rows(owner, "run"))
+    assert run["This run · input / output"] == "158 / 26 tokens"
+    assert run["This run · served/working"].startswith("2 (+1 unmetered) calls · 1 partial · 112 in / 20 out · $0.0500")
+    assert run["This run · beta/worker"].startswith("1 calls · 40 in / 5 out · Unavailable")
+    assert run["This run · serving route coverage"] == "4/5 calls"
+    assert run["This run · token coverage"] == "1/5 calls have only one token count"
+    assert len(client.price_checks) == 1
+
+    last = dict(await usage_rows(owner, "last"))
+    assert last["Last turn · serving route coverage"] == "3/4 calls"
+    assert last["Last turn · served/working"].endswith("1/3 priced · before cache adjustments")
+    assert "beta/worker" not in str(last) and "requested" not in str(last)
+
+    tally.begin_turn()
+    assert "Last turn · served/working" not in dict(await usage_rows(owner, "last"))
+    assert "This run · served/working" in dict(await usage_rows(owner, "run"))
+
+
 @pytest.mark.asyncio
 async def test_usage_scopes_keep_live_worker_tally_out_of_saved_history():
     chat = SimpleNamespace(messages=[assistant(provider="alpha", model="a", prompt_tokens=16, completion_tokens=4)])
@@ -116,6 +198,7 @@ async def test_usage_scopes_keep_live_worker_tally_out_of_saved_history():
     assert rows["This run · Lite calls"] == "2 (+1 unmetered)"
     assert rows["This run · input / output"] == "23 / 7 tokens"
     assert "1/3 priced" in rows["This run · estimate"]
+    assert rows["This run · serving route coverage"] == "0/3 calls"
     assert "Last turn · Lite" not in rows
 
     last = dict(await usage_rows(current, "last"))

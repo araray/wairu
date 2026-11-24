@@ -951,7 +951,7 @@ async def test_live_statistics_leave_the_active_stream_and_task_intact(tmp_path,
     from wairu.sessions import swarm_usage
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.swarm_receipts import SwarmReceipts
-    from wairu.sessions.usage import UsageTally
+    from wairu.sessions.usage import UsageRoute, UsageTally
     from wairu.subagents import SubagentResult
 
     monkeypatch.chdir(tmp_path)
@@ -994,6 +994,7 @@ async def test_live_statistics_leave_the_active_stream_and_task_intact(tmp_path,
     async def chat(_):
         await prepare.wait()
         tally.begin_turn()
+        tally.record_call(12, 3, route=UsageRoute("deepseek", "text", "served"))
         session.ui.token("Alpha ")
         await settle.wait()
         session.ui.token("beta")
@@ -1028,6 +1029,9 @@ async def test_live_statistics_leave_the_active_stream_and_task_intact(tmp_path,
         block = host.streaming_block
         await inspect("/status", "Activity · Receiving a response")
         emitter = EventEmitter(lambda: 1, VirtualClock(), "statistics-test")
+        backend.push_event(emitter.emit("input.key.pressed", {"key": "Escape", "repeat": False}))
+        await wait_for(lambda: host._stream_report is None)
+        await inspect("/usage last", "Current turn · served/text")
         backend.push_event(emitter.emit("input.key.pressed", {"key": "Escape", "repeat": False}))
         await wait_for(lambda: host._stream_report is None)
         await inspect("/usage account", "Available balance · USD · 14.00")

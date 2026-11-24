@@ -1,5 +1,6 @@
-"""Exercise the Wairu account command with the installed provider SDKs."""
+"""Exercise Wairu account and usage views with the installed provider SDKs."""
 
+import json
 from types import SimpleNamespace
 
 import httpx
@@ -140,3 +141,86 @@ async def test_balance_errors_hide_the_provider_response(accounts, monkeypatch):
     with pytest.raises(ValueError, match="rejected the balance lookup") as exc:
         await usage_rows(session, "account")
     assert "SECRET-FIXTURE-BODY" not in str(exc.value)
+
+
+async def test_model_switch_prices_live_and_reopened_usage_on_the_actual_instance(accounts, tmp_path, monkeypatch):
+    from llmcore.model_cards.registry import ModelCardRegistry
+
+    from wairu.cli.commands.print_cmd import _create_llmcore
+    from wairu.sessions.tool_dispatch import ToolDispatcher
+
+    monkeypatch.setattr(ModelCardRegistry, "_instance", None)
+    cards = tmp_path / "cards"
+    cards.mkdir()
+    config = accounts[0].config_path
+    config.write_text(
+        '[llmcore]\ndefault_provider="deepseek-lab"\ndefault_model="usage-fixture"\n'
+        '[embedding]\nenabled=false\n[storage.vector]\ntype=""\n[storage.session]\ntype="json"\n'
+        f'path={json.dumps(str(tmp_path / "sessions"))}\n'
+        f'[model_cards]\nuser_cards_path={json.dumps(str(cards))}\n'
+        + "".join(
+            f'[providers.{instance}]\ntype="deepseek"\napi_key_env_var="WAIRU_TEST_DEEPSEEK_KEY"\n'
+            f'base_url="http://127.0.0.1:{port}/v1"\ndefault_model="usage-fixture"\nthinking="disabled"\n'
+            for instance, port in (("deepseek-lab", 18027), ("deepseek-alt", 18028))
+        )
+    )
+    for instance, rate in (("deepseek-lab", 10), ("deepseek-alt", 30)):
+        (cards / f"{instance}.json").write_text(json.dumps({
+            "provider": instance, "model_id": "usage-fixture", "model_type": "chat",
+            "context": {"max_input_tokens": 8192, "max_output_tokens": 1000},
+            "pricing": {"currency": "USD", "per_million_tokens": {"input": rate, "output": rate, "cached_input": rate * 0.4}},
+        }))
+    ModelCardRegistry.get_instance().load(user_path=cards)
+
+    completions, requests = [], []
+
+    def respond(request):
+        requests.append(request)
+        if request.url.path != "/v1/chat/completions":
+            return 404, {"error": {"message": "Completion endpoint only"}}
+        completions.append(request.url.port)
+        return 200, {
+            "id": f"call-{len(completions)}", "object": "chat.completion", "model": "usage-fixture",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "Fixture reply"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120, "prompt_cache_hit_tokens": 50},
+        }
+
+    intercept_requests(monkeypatch, respond)
+
+    def info():
+        return {"session_id": "owner", "provider": "deepseek-alt", "model": "usage-fixture", "engine": "lite"}
+
+    client = await _create_llmcore(config, "deepseek-lab", "usage-fixture")
+    try:
+        dispatcher = ToolDispatcher(client, "two-instances", provider="deepseek-lab", model="usage-fixture")
+        for instance in ("deepseek-lab", "deepseek-alt"):
+            result = await dispatcher.run_turn("Finish the fixture reply", "Reply briefly.", provider=instance,
+                                               model="usage-fixture", manual_route=True)
+            assert result.response_text == "Fixture reply"
+        assert completions == [18027, 18028]
+        before = list(requests)
+        active = SimpleNamespace(_llmcore=client, _tool_dispatcher=dispatcher, get_session_info=info)
+        run = dict(await usage_rows(active, "run"))
+        totals = {route.instance or route.provider: usage for route, usage in dispatcher.usage_tally.routes.items()}
+        assert set(totals) == {"deepseek-lab", "deepseek-alt"}
+        for instance, rate in (("deepseek-lab", 10), ("deepseek-alt", 30)):
+            usage = totals[instance]
+            assert usage.cost_usd == pytest.approx((usage.input_tokens + usage.output_tokens) * rate / 1_000_000)
+            assert run[f"This run · {instance}/usage-fixture"].endswith("1/1 priced · before cache adjustments")
+        last = dict(await usage_rows(active, "last"))
+        assert "Last turn · deepseek-alt/usage-fixture" in last
+        assert "Last turn · deepseek-lab/usage-fixture" not in last
+    finally:
+        await client.close()
+
+    reopened = await _create_llmcore(config, "deepseek-alt", "usage-fixture")
+    try:
+        resumed = SimpleNamespace(_llmcore=reopened, llmcore_session_id="two-instances", get_session_info=info)
+        rows = dict(await usage_rows(resumed, "session"))
+        assert rows["Saved conversation"] == "2 records · 2 provider-reported"
+        assert rows["Model-card estimate"].startswith("$0.0036 USD · 2/2 priced")
+        assert rows["deepseek-lab/usage-fixture"].endswith("$0.0009 USD · 1/1 priced")
+        assert rows["deepseek-alt/usage-fixture"].endswith("$0.0027 USD · 1/1 priced")
+        assert requests == before
+    finally:
+        await reopened.close()

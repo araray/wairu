@@ -3596,7 +3596,11 @@ already held by an authenticated client.
 
 `/usage [session|run|last]` separates saved conversation usage, process
 usage and the latest observed turn. It labels estimates and incomplete
-coverage. `/status` shows the selected and last observed routes, engine,
+coverage. The run and turn views break down counts by the serving route and
+show coverage when some calls have no route or token counts. The run includes
+merged workers. Estimates use the serving instance's model card when available,
+or the recorded adapter's card when the instance has no card. Provider-reported
+fees are shown separately from estimates. `/status` shows the selected and last observed routes, engine,
 workspace, context and session state. `/help` lists commands alphabetically
 and `/help model` shows the complete model command syntax.
 

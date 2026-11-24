@@ -21,6 +21,8 @@ tests and UIs without the full stack.
 
 from __future__ import annotations
 
+import logging
+import math
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -30,6 +32,72 @@ __all__ = [
     "build_budget_watcher",
     "format_usage_footer",
 ]
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class UsageRoute:
+    """Identity from a usage observation that actually served a call."""
+
+    provider: str | None
+    model: str
+    instance: str | None = None
+
+    @classmethod
+    def observed(cls, provider, model, instance=None) -> UsageRoute | None:
+        if model and (provider or instance):
+            return cls(provider or instance, model, instance if provider and provider != instance else None)
+        return None
+
+
+def estimate_route_cost(client, route: UsageRoute, prompt_tokens, completion_tokens, **details) -> float | None:
+    """Use the instance tariff when present, then the observed adapter's card."""
+    estimator = getattr(client, "estimate_cost", None)
+    if not callable(estimator):
+        return None
+    namespaces = tuple(dict.fromkeys(name for name in (route.instance, route.provider) if name))
+    get_card = getattr(client, "get_model_card", None)
+    try:
+        if len(namespaces) == 2 and callable(get_card):
+            instance, provider = namespaces
+            namespaces = (instance,) if get_card(instance, route.model) is not None else (provider,)
+        for namespace in namespaces:
+            estimate = estimator(
+                provider_name=namespace, model_name=route.model,
+                prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, **details,
+            )
+            source = getattr(estimate, "pricing_source", None)
+            if source == "unavailable":
+                continue
+            if source == "model_card" and getattr(estimate, "currency", None) == "USD":
+                cost = getattr(estimate, "total_cost", None)
+                if type(cost) in (int, float) and cost >= 0 and math.isfinite(cost):
+                    return float(cost)
+            break
+    except Exception as exc:
+        logger.debug("Local route pricing unavailable (%s)", type(exc).__name__)
+    return None
+
+
+@dataclass
+class RouteUsage:
+    input_tokens: int = 0
+    output_tokens: int = 0
+    calls: int = 0
+    unmetered_calls: int = 0
+    partial_calls: int = 0
+    priced_calls: int = 0
+    cost_usd: float = 0.0
+
+    def merge(self, other: RouteUsage) -> None:
+        self.input_tokens += other.input_tokens
+        self.output_tokens += other.output_tokens
+        self.calls += other.calls
+        self.unmetered_calls += other.unmetered_calls
+        self.partial_calls += other.partial_calls
+        self.priced_calls += other.priced_calls
+        self.cost_usd += other.cost_usd
 
 
 @dataclass
@@ -71,6 +139,10 @@ class UsageTally:
     turn_unmetered_calls: int = 0
     turn_cost_usd: float = 0.0
     turn_priced_calls: int = 0
+    partial_calls: int = 0
+    turn_partial_calls: int = 0
+    routes: dict[UsageRoute, RouteUsage] = field(default_factory=dict)
+    turn_routes: dict[UsageRoute, RouteUsage] = field(default_factory=dict)
 
     @property
     def total_tokens(self) -> int:
@@ -101,6 +173,8 @@ class UsageTally:
         self.turn_unmetered_calls = 0
         self.turn_cost_usd = 0.0
         self.turn_priced_calls = 0
+        self.turn_partial_calls = 0
+        self.turn_routes.clear()
 
     def record_call(
         self,
@@ -108,6 +182,8 @@ class UsageTally:
         output_tokens: int,
         *,
         cost_usd: Optional[float] = None,
+        route: UsageRoute | None = None,
+        complete: bool = True,
     ) -> None:
         """Fold one metered LLM call into the tally.
 
@@ -116,6 +192,8 @@ class UsageTally:
             output_tokens: Completion tokens of the call.
             cost_usd: Estimated USD cost of the call, or ``None`` when no
                 pricing was available (the call still counts its tokens).
+            route: Serving identity from the usage observation, if known.
+            complete: Whether both input and output counts were available.
         """
         input_tokens = max(0, int(input_tokens))
         output_tokens = max(0, int(output_tokens))
@@ -125,16 +203,31 @@ class UsageTally:
         self.turn_input_tokens += input_tokens
         self.turn_output_tokens += output_tokens
         self.turn_calls += 1
+        if not complete:
+            self.partial_calls += 1
+            self.turn_partial_calls += 1
+            cost_usd = None
         if cost_usd is not None:
             self.cost_usd += float(cost_usd)
             self.priced_calls += 1
             self.turn_cost_usd += float(cost_usd)
             self.turn_priced_calls += 1
+        if route is not None:
+            self._record_route(route, RouteUsage(
+                input_tokens=input_tokens, output_tokens=output_tokens, calls=1, partial_calls=int(not complete),
+                priced_calls=int(cost_usd is not None), cost_usd=float(cost_usd) if cost_usd is not None else 0.0,
+            ))
 
-    def record_unmetered(self) -> None:
+    def record_unmetered(self, *, route: UsageRoute | None = None) -> None:
         """Count one LLM call that completed without usage information."""
         self.unmetered_calls += 1
         self.turn_unmetered_calls += 1
+        if route is not None:
+            self._record_route(route, RouteUsage(unmetered_calls=1))
+
+    def _record_route(self, route: UsageRoute, usage: RouteUsage) -> None:
+        self.routes.setdefault(route, RouteUsage()).merge(usage)
+        self.turn_routes.setdefault(route, RouteUsage()).merge(usage)
 
     def merge_session(self, other: "UsageTally") -> None:
         """Fold another tally's SESSION totals into this one (F10 subagents).
@@ -156,6 +249,9 @@ class UsageTally:
         self.unmetered_calls += other.unmetered_calls
         self.cost_usd += other.cost_usd
         self.priced_calls += other.priced_calls
+        self.partial_calls += other.partial_calls
+        for route, usage in other.routes.items():
+            self.routes.setdefault(route, RouteUsage()).merge(usage)
 
 
 def format_usage_footer(tally: UsageTally, turn: int) -> Optional[str]:

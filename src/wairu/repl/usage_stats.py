@@ -7,13 +7,14 @@ import inspect
 import logging
 import math
 import sqlite3
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
 from wairu import __version__
-from wairu.sessions.usage import UsageTally
+from wairu.sessions.usage import UsageRoute, UsageTally, estimate_route_cost
 
 logger = logging.getLogger(__name__)
 Rows = list[tuple[str, str]]
@@ -253,6 +254,7 @@ class _Call:
     cache_read: int | None
     cache_write: int | None
     cache_write_in_prompt: bool | None
+    reasoning: int | None
     reported_usd: float | None
     timestamp: datetime | None
     source: str
@@ -261,14 +263,20 @@ class _Call:
     def from_record(cls, data: Mapping, timestamp, *, source: str, observed: Mapping | None = None) -> _Call:
         usage = observed if observed is not None else data
         prompt = _nonnegative_int(usage.get("prompt_tokens"))
+        completion = _nonnegative_int(usage.get("completion_tokens"))
         cached = _nonnegative_int(usage.get("cached_tokens"))
         if cached is not None and (prompt is None or cached > prompt):
             cached = None
         write_included = usage.get("cache_write_in_prompt") if observed is not None else False
+        reasoning = _nonnegative_int(usage.get("reasoning_tokens"))
+        if reasoning is not None and (completion is None or reasoning > completion):
+            reasoning = None
         return cls(
-            _text(data.get("provider")), _text(data.get("model")), _text(data.get("configured_instance")),
-            prompt, _nonnegative_int(usage.get("completion_tokens")), cached,
+            _text(data.get("adapter_provider")) or _text(data.get("provider")),
+            _text(data.get("model")), _text(data.get("configured_instance")),
+            prompt, completion, cached,
             _nonnegative_int(usage.get("cache_write_tokens")), write_included if type(write_included) is bool else None,
+            reasoning,
             _nonnegative_usd(usage.get("reported_cost_usd")) if observed is not None else None,
             _timestamp(timestamp), source,
         )
@@ -276,6 +284,10 @@ class _Call:
     @property
     def counted(self) -> bool:
         return self.prompt is not None and self.completion is not None
+
+    @property
+    def route(self) -> UsageRoute | None:
+        return UsageRoute.observed(self.provider, self.model, self.instance)
 
 
 def _conversation_calls(saved) -> list[_Call]:
@@ -317,6 +329,8 @@ class _SavedUsage:
     cache_read_coverage: int = 0
     cache_write: int = 0
     cache_write_coverage: int = 0
+    reasoning: int = 0
+    reasoning_coverage: int = 0
     prices: list[float] = field(default_factory=list)
     reported_fees: list[float] = field(default_factory=list)
 
@@ -335,6 +349,9 @@ class _SavedUsage:
         if call.cache_write is not None:
             self.cache_write += call.cache_write
             self.cache_write_coverage += 1
+        if call.reasoning is not None:
+            self.reasoning += call.reasoning
+            self.reasoning_coverage += 1
         if cost is not None:
             self.prices.append(cost)
         if call.reported_usd is not None:
@@ -342,10 +359,8 @@ class _SavedUsage:
 
 
 def _estimate(client, call: _Call) -> float | None:
-    if not call.counted or not call.provider or not call.model:
-        return None
-    estimator = getattr(client, "estimate_cost", None)
-    if not callable(estimator):
+    route = call.route
+    if not call.counted or route is None:
         return None
     inputs = call.prompt
     if call.cache_write:
@@ -355,18 +370,11 @@ def _estimate(client, call: _Call) -> float | None:
             inputs -= call.cache_write
             if inputs < (call.cache_read or 0):
                 return None
-    try:
-        estimate = estimator(
-            provider_name=call.provider, model_name=call.model,
-            prompt_tokens=inputs, completion_tokens=call.completion,
-            cached_tokens=call.cache_read or 0, cache_write_tokens=call.cache_write or 0,
-        )
-        if (getattr(estimate, "pricing_source", None) == "model_card"
-                and getattr(estimate, "currency", None) == "USD"):
-            return _nonnegative_usd(getattr(estimate, "total_cost", None))
-    except Exception as exc:
-        logger.debug("Local pricing unavailable (%s)", type(exc).__name__)
-    return None
+    return estimate_route_cost(
+        client, route, inputs, call.completion, cached_tokens=call.cache_read or 0,
+        cache_write_tokens=call.cache_write or 0,
+        **({"reasoning_tokens": call.reasoning} if call.reasoning is not None else {}),
+    )
 
 
 def _cost(prices: list[float], calls: int) -> str:
@@ -392,12 +400,11 @@ def _nonnegative_usd(value) -> float | None:
 
 def _saved_usage_rows(label: str, calls: list[_Call], client) -> Rows:
     total = _SavedUsage()
-    by_route: dict[str, _SavedUsage] = {}
+    by_route: dict[UsageRoute | None, _SavedUsage] = {}
     for call in calls:
         price = _estimate(client, call)
         total.add(call, price)
-        route = _route(call.instance or call.provider, call.model)
-        by_route.setdefault(route, _SavedUsage()).add(call, price)
+        by_route.setdefault(call.route, _SavedUsage()).add(call, price)
     incomplete = total.calls - sum(total.sources.values())
     coverage = [f"{count:,} {source}" for source, count in sorted(total.sources.items())]
     if incomplete:
@@ -415,6 +422,9 @@ def _saved_usage_rows(label: str, calls: list[_Call], client) -> Rows:
         if kind == "read" and total.cache_read_prompt:
             detail += f" · {count / total.cache_read_prompt:.1%} of input where known"
         rows.append((f"Recorded cache {kind}", detail))
+    if total.reasoning_coverage:
+        rows.append(("Recorded reasoning output", f"{total.reasoning:,} tokens within output · "
+                     f"{total.reasoning_coverage:,}/{total.calls:,} records"))
     price_note = " · cache adjustment where recorded" if total.prices else ""
     rows.append(("Model-card estimate", _cost(total.prices, total.calls) + price_note))
     if total.reported_fees:
@@ -424,9 +434,20 @@ def _saved_usage_rows(label: str, calls: list[_Call], client) -> Rows:
         elapsed = _duration((max(timestamped) - min(timestamped)).total_seconds())
         rows.append(("Recorded interaction span", f"{elapsed} · {len(timestamped):,}/{total.calls:,} timestamped"))
     if len(by_route) > 1:
-        for route, totals in sorted(by_route.items()):
+        for route, totals in _named_routes(by_route):
             rows.append((route, f"{_records(totals.calls)} · {totals.prompt:,} in / {totals.completion:,} out · {_cost(totals.prices, totals.calls)}"))
     return rows
+
+
+def _named_routes(routes):
+    labels = {route: _route(route.instance or route.provider, route.model) if route else "Serving route unavailable"
+              for route in routes}
+    counts = Counter(labels.values())
+    return sorted(
+        ((label if counts[label] == 1 else f"{label} ({_display(route.provider)})", routes[route])
+         for route, label in labels.items()),
+        key=lambda row: row[0],
+    )
 
 
 def _tally(session) -> UsageTally | None:
@@ -454,6 +475,7 @@ def _live_usage_rows(session, scope: str, current_turn_meter: bool | None) -> Ro
             ("This run · estimate", _live_cost(tally.cost_usd, tally.priced_calls, tally.calls + tally.unmetered_calls)),
             ("Live accounting scope", "Lite dispatcher counts, including local estimates, merged workers and resumed conversations"),
         ])
+        rows.extend(_live_route_rows("This run", tally.routes, tally.calls + tally.unmetered_calls, tally.partial_calls))
     if scope != "run":
         if current_turn_meter is not False and tally is not None and (tally.turn_calls or tally.turn_unmetered_calls):
             name = "Current turn" if current_turn_meter else "Last turn"
@@ -463,6 +485,9 @@ def _live_usage_rows(session, scope: str, current_turn_meter: bool | None) -> Ro
             rows.append((f"{name} · estimate", _live_cost(
                 tally.turn_cost_usd, tally.turn_priced_calls, tally.turn_calls + tally.turn_unmetered_calls,
             )))
+            rows.extend(_live_route_rows(
+                name, tally.turn_routes, tally.turn_calls + tally.turn_unmetered_calls, tally.turn_partial_calls,
+            ))
         elif current_turn_meter is not None:
             rows.append(("Current turn · Lite", "No settled Lite usage observed yet"))
         if current_turn_meter is not False:
@@ -470,6 +495,26 @@ def _live_usage_rows(session, scope: str, current_turn_meter: bool | None) -> Ro
     if not rows and scope:
         detail = "No usage recorded for the latest turn" if has_run_usage else "No live usage in this process"
         rows.append(("Lite dispatcher", detail))
+    return rows
+
+
+def _live_route_rows(label, routes, calls, partial_calls) -> Rows:
+    rows: Rows = []
+    if partial_calls:
+        rows.append((f"{label} · token coverage", f"{partial_calls:,}/{calls:,} calls have only one token count"))
+    covered = 0
+    for route, usage in _named_routes(routes):
+        total = usage.calls + usage.unmetered_calls
+        covered += total
+        detail = f"{_calls(usage.calls, usage.unmetered_calls)} calls"
+        if usage.partial_calls:
+            detail += f" · {usage.partial_calls:,} partial"
+        if usage.calls:
+            detail += (f" · {usage.input_tokens:,} in / {usage.output_tokens:,} out"
+                       f" · {_live_cost(usage.cost_usd, usage.priced_calls, total)}")
+        rows.append((f"{label} · {route}", detail))
+    if covered < calls:
+        rows.append((f"{label} · serving route coverage", f"{covered:,}/{calls:,} calls"))
     return rows
 
 
@@ -498,5 +543,6 @@ async def _last_context(client, saved_id: str | None) -> str:
     if not window or messages is None:
         return "Unavailable in this process"
     used = messages + (schema or 0)
-    route = _route(getattr(details, "provider", None), getattr(details, "model", None))
+    provider = getattr(details, "configured_instance", None) or getattr(details, "provider", None)
+    route = _route(provider, getattr(details, "model", None))
     return f"{used:,}/{window:,} tokens ({used / window:.0%}) · local estimate · {route}"

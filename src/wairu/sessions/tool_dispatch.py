@@ -176,7 +176,7 @@ from wairu.sessions.turn_steering import (
     queued_steering,
     with_steering_guidance,
 )
-from wairu.sessions.usage import UsageTally
+from wairu.sessions.usage import UsageRoute, UsageTally, estimate_route_cost
 from wairu.sessions.user_questions import (
     BACKGROUND_QUESTION_TOOL,
     QUESTION_FORM_TOOL,
@@ -5471,35 +5471,35 @@ class ToolDispatcher:
             key: value for key in ("provider", "model", "reported_model", "configured_instance")
             if isinstance(value := getattr(usage, key, None), str) and value
         }
-        if ((self._coding_pool or self._member_route)
-                and isinstance(adapter := getattr(usage, "adapter_provider", None), str) and adapter):
-            self.last_service["adapter_provider"] = adapter
+        adapter = getattr(usage, "adapter_provider", None)
+        provider = self.last_service.get("provider")
+        if isinstance(adapter, str) and adapter:
+            provider = adapter
+            if self._coding_pool or self._member_route:
+                self.last_service["adapter_provider"] = adapter
+        route = UsageRoute.observed(provider, self.last_service.get("model"), self.last_service.get("configured_instance"))
         prompt = getattr(usage, "prompt_tokens", None)
         completion = getattr(usage, "completion_tokens", None)
         if self._recorder is not None and trace_usage:
             self._recorder.usage(prompt, completion)
-        if prompt is None and completion is None:
-            self._usage_tally.record_unmetered()
+        has_prompt = type(prompt) is int and prompt >= 0
+        has_completion = type(completion) is int and completion >= 0
+        if not (has_prompt or has_completion):
+            self._usage_tally.record_unmetered(route=route)
             return
-        try:
-            prompt_tokens = int(prompt or 0)
-            completion_tokens = int(completion or 0)
-        except (TypeError, ValueError):
-            self._usage_tally.record_unmetered()
-            return
-        cost = self._estimate_call_cost(
-            prompt_tokens,
-            completion_tokens,
-            getattr(usage, "provider", None),
-            getattr(usage, "model", None),
+        complete = has_prompt and has_completion
+        prompt_tokens = prompt if has_prompt else 0
+        completion_tokens = completion if has_completion else 0
+        cost = estimate_route_cost(self._llmcore, route, prompt_tokens, completion_tokens) if route and complete else None
+        self._usage_tally.record_call(
+            prompt_tokens, completion_tokens, cost_usd=cost, route=route, complete=complete,
         )
-        self._usage_tally.record_call(prompt_tokens, completion_tokens, cost_usd=cost)
         # S-3: best-effort per-correlation attribution.  No-op unless a
         # correlation scope is active (fly iteration / REPL turn) AND
         # llmcore ships the S-3-capable CostTracker; never raises.
         correlation.record_attribution(
-            provider=getattr(usage, "provider", None) or self._provider,
-            model=getattr(usage, "model", None) or self._model,
+            provider=self.last_service.get("configured_instance") or provider,
+            model=self.last_service.get("model"),
             input_tokens=prompt_tokens,
             output_tokens=completion_tokens,
             session_id=self._session_id,
@@ -5526,41 +5526,6 @@ class ToolDispatcher:
             self._usage_tally.record_unmetered()
             return
         self._record_usage(details)
-
-    def _estimate_call_cost(
-        self,
-        prompt_tokens: int,
-        completion_tokens: int,
-        provider: Optional[str],
-        model: Optional[str],
-    ) -> Optional[float]:
-        """Best-effort USD cost of one call via llmcore model-card pricing.
-
-        Returns ``None`` (call counts as unpriced) when llmcore does not
-        expose ``estimate_cost``, the serving provider/model is unknown, or
-        the model card has no pricing data (local models).
-        """
-        provider = provider or self._provider
-        model = model or self._model
-        estimator = getattr(self._llmcore, "estimate_cost", None)
-        if not callable(estimator) or not provider or not model:
-            return None
-        try:
-            estimate = estimator(
-                provider_name=str(provider),
-                model_name=str(model),
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-            )
-        except Exception as e:
-            logger.debug("Cost estimate failed: %s", e)
-            return None
-        if getattr(estimate, "pricing_source", "unavailable") == "unavailable":
-            return None
-        try:
-            return float(getattr(estimate, "total_cost", 0.0))
-        except (TypeError, ValueError):
-            return None
 
     async def _consume_stream(self, chunks: Any) -> str:
         """Drain a streamed response, emitting each delta to ``on_token``."""

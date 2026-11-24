@@ -260,7 +260,7 @@ class TestDispatcherUsageAccumulation:
             def estimate_cost(self, **kwargs: Any) -> Any:
                 assert kwargs["provider_name"] == "mock"
                 assert kwargs["model_name"] == "m1"
-                return SimpleNamespace(pricing_source="model_card", total_cost=0.01)
+                return SimpleNamespace(pricing_source="model_card", total_cost=0.01, currency="USD")
 
         dispatcher = _make_dispatcher(PricedUsageMock())
         await dispatcher.run_turn("do it", "system prompt")
