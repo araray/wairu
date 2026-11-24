@@ -4386,6 +4386,59 @@ the original directory after interruption. Add `--retry-unknown` if you accept
 another provider request for an unconfirmed attempt. `wairu swarm status BATCH`
 and `wairu swarm resume BATCH --generation G` also work from that directory.
 
+#### Run a Tower mission graph
+
+For dependent missions, start with one JSON plan. Give each mission a worktree
+destination and its owned paths. Resolve relative paths from the checkout
+where you review and run the plan.
+
+```json
+{
+  "budget": "BUDGET_ID",
+  "missions": [
+    {
+      "id": "parser",
+      "objective": "Fix handling of quoted tokens.",
+      "route": "deepseek:deepseek-flash",
+      "path": "../parser-mission",
+      "owns": ["src/parser"]
+    },
+    {
+      "id": "guide",
+      "objective": "Document the new quoted-token behavior.",
+      "route": "deepseek:deepseek-flash",
+      "path": "../guide-mission",
+      "owns": ["docs"],
+      "depends": ["parser"]
+    }
+  ]
+}
+```
+
+```text
+/tower plan missions.json
+/tower plan missions.json --apply DIGEST
+/tower graph PLAN
+/tower run PLAN --watch
+```
+
+Plan approval stores the graph, routes, workspace budget, and checkout scope
+in the journal. A mission can include `verifier_profile` with a TOML file path
+or `review_profile_from` with an assignment ID that already pins its checks
+and council. Tower keeps those profiles with the reviewed plan.
+
+`/tower run PLAN` starts the ready missions as one parallel batch. With
+`--watch`, the operator can keep working in AVUI and Tower starts each next
+batch when its prerequisites have landed. A dependent checkout starts from
+the target commit that includes those landings. Use the existing review and
+landing commands on the assignments shown by `/tower graph PLAN`.
+
+After restarting Wairu, run the same plan to continue. An interrupted worker
+uses `/tower resume` with its original batch ID. `/tower pause PLAN` holds
+new batches for that plan while its admitted workers can finish. Run the plan
+again to resume scheduling. `/tower off` disarms watchers at the next
+scheduling boundary. Plan receipts stay accessible through `/tower graph`.
+
 #### Review a finished Tower mission
 
 To enroll a mission for verification and independent council review, pin

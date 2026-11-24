@@ -15,11 +15,11 @@ def is_tower_inspection(command: str) -> bool:
         _, *parts = shlex.split(command)
     except ValueError:
         return False
-    if len(parts) == 2 and parts[0].casefold() in {"batch", "launch"}:
+    if len(parts) == 2 and parts[0].casefold() in {"batch", "graph", "launch", "plan"}:
         return True
     if len(parts) == 3 and parts[0].casefold() in {"land", "review"}:
         return True
-    return not parts or (len(parts) == 1 and parts[0].casefold() in {"status", "teardown"})
+    return not parts or (len(parts) == 1 and parts[0].casefold() in {"graph", "status", "teardown"})
 
 
 def is_tower_runner(command: str) -> bool:
@@ -32,7 +32,7 @@ def is_tower_runner(command: str) -> bool:
                        for word in shlex.split(parts[2]))
         except ValueError:
             return False
-    return parts[1] == "resume" or (parts[1] in {"launch", "review"} and not is_tower_inspection(command))
+    return parts[1] in {"resume", "run"} or (parts[1] in {"launch", "review"} and not is_tower_inspection(command))
 
 
 def tower_report(args: str, *, stop=None) -> str:
@@ -64,6 +64,15 @@ def tower_report(args: str, *, stop=None) -> str:
         return _review_preview(*preview_review(tower, batch, _review_member(member)))
     if action.lower() == "land":
         return _land_command(tower, rest, stop)
+    if action.lower() in {"graph", "plan"}:
+        return _plan_command(tower, action.lower(), rest, stop)
+    if action.lower() == "pause":
+        from wairu.sessions.tower_plans import set_paused
+
+        if len(rest) != 1:
+            raise ValueError("Use /tower pause PLAN")
+        view = set_paused(tower, rest[0])
+        return f"Paused Tower plan {view['id']}."
     if action.lower() == "stop" and len(rest) == 3:
         from wairu.sessions.swarm_control import request_member_stop
         from wairu.sessions.tower_missions import launch_record
@@ -79,7 +88,7 @@ def tower_report(args: str, *, stop=None) -> str:
             return _teardown(tower.preview_teardown())
         if len(rest) == 2 and rest[0] == "--apply":
             return _outcome(tower.apply_teardown(rest[1], stop=stop))
-    elif (action.lower() not in {"status", "on", "off", "base", "assign", "enroll", "launch", "batch", "resume", "stop", "review"}
+    elif (action.lower() not in {"status", "on", "off", "base", "assign", "enroll", "launch", "batch", "resume", "run", "stop", "review"}
           and not rest and not action.startswith("-")):
         return _status(tower.set_mode(True, action))
     raise ValueError("Use /help tower for command arguments.")
@@ -90,6 +99,12 @@ async def run_tower(args: str, config_path, notify) -> str:
 
     action, *rest = shlex.split(args)
     tower = Tower(await asyncio.to_thread(Worktrees, default_journal(), Path.cwd()))
+    if action.casefold() == "run":
+        from wairu.sessions.tower_plans import run_plan
+
+        if not rest or rest[1:] not in ([], ["--watch"]):
+            raise ValueError("Use /tower run PLAN [--watch]")
+        return _plan_status(await run_plan(tower, rest[0], config_path, notify, watch=len(rest) == 2))
     if action.casefold() == "assign":
         return _assignment(await _assign_reviewed(tower, rest, config_path))
     if action.casefold() == "launch":
@@ -171,6 +186,51 @@ def _review_result(job):
         lines.append(f"  Council {council['id']} · {council['recommendation'] or council['status']}")
     elif block := job.get("block"):
         lines.append(f"  Council {block['council']} · review blocked")
+    return "\n".join(lines)
+
+
+def _plan_command(tower, action, args, stop):
+    from wairu.sessions.tower_plans import admit_plan, list_plans, plan_status, preview_plan
+
+    if action == "graph":
+        if not args:
+            return "\n".join(f"{row['id']} · {_display_ref(row['target'])} · {row['missions']} missions"
+                             for row in list_plans(tower)) or "No reviewed Tower plans."
+        if len(args) == 1:
+            return _plan_status(plan_status(tower, args[0]))
+        raise ValueError("Use /tower graph [PLAN]")
+    if len(args) == 1:
+        identifier, plan, digest = preview_plan(tower, Path(args[0]))
+        lines = [f"Tower plan · {_display_ref(plan['target'])} · {plan['anchor']}",
+                 f"Plan {identifier} · budget {plan['budget']}"]
+        for mission in plan["missions"]:
+            lines.extend(("", f"{mission['id']} · {mission['route']}", mission["objective"],
+                          f"Checkout {mission['path']} · owns {', '.join(mission['owns'])}"))
+            if mission["depends"]:
+                lines.append(f"After {', '.join(mission['depends'])}")
+            if policy := mission.get("verification"):
+                lines.append(f"Checks {', '.join(check['name'] for check in policy['checks'])}")
+            if policy := mission.get("reviewers"):
+                lines.append(f"Council {policy['preset']['name']} · budget {policy['budget']}")
+        lines.extend(("", f"/tower plan {shlex.quote(args[0])} --apply {digest}"))
+        return "\n".join(lines)
+    if len(args) == 3 and args[1] == "--apply":
+        if stop is not None and stop.is_set():
+            raise ValueError("Tower plan admission cancelled")
+        return _plan_status(admit_plan(tower, Path(args[0]), args[2]))
+    raise ValueError("Use /tower plan FILE [--apply DIGEST]")
+
+
+def _plan_status(view):
+    state = "complete" if view["complete"] else "open" if view["active"] else "paused"
+    lines = [f"Tower plan {view['id']} · {state} · {_display_ref(view['target'])}"]
+    for row in view["missions"]:
+        entry = f"{row['id']} · {row['state']}"
+        if row.get("blocked_by"):
+            entry += f" · needs {', '.join(row['blocked_by'])}"
+        if row.get("batch"):
+            entry += f" · batch {row['batch']} member {row['member']}"
+        lines.append(entry)
     return "\n".join(lines)
 
 

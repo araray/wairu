@@ -539,7 +539,7 @@ class REPLCommandHandler:
 
     @command(
         "tower",
-        options=("assign", "base", "batch", "enroll", "land", "launch", "off", "on", "resume", "review", "status", "stop", "teardown"),
+        options=("assign", "base", "batch", "enroll", "graph", "land", "launch", "off", "on", "pause", "plan", "resume", "review", "run", "status", "stop", "teardown"),
         help=(
             "Coordinate managed worktrees in this Git repository\n"
             "/tower [status]                         Show base and assignments\n"
@@ -549,6 +549,10 @@ class REPLCommandHandler:
             "  With --verifier-profile, add --reviewer-preset NAME --review-budget ID for council review\n"
             "/tower enroll ASSIGNMENT                Include an existing managed worktree\n"
             "/tower launch FILE [--apply DIGEST]     Review or launch parallel missions\n"
+            "/tower plan FILE [--apply DIGEST]       Review a mission dependency graph\n"
+            "/tower graph [PLAN]                     Inspect planned missions and dependencies\n"
+            "/tower run PLAN [--watch]               Launch ready missions and optionally watch for landings\n"
+            "/tower pause PLAN                       Disarm new waves for a plan\n"
             "/tower batch BATCH                      Inspect mission results\n"
             "/tower stop BATCH MEMBER GENERATION     Stop a selected mission\n"
             "/tower resume BATCH --generation G [--member N] [--retry-unknown]\n"

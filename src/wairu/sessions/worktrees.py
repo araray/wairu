@@ -426,6 +426,7 @@ class Worktrees:
         verification_profile: dict | None = None,
         reviewer_profile: dict | None = None,
         *, tower_id: str | None = None,
+        reservation: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
         version = 2 if require_verification else 1
         if verification_profile is not None:
@@ -438,6 +439,8 @@ class Worktrees:
             version = 5 if reviewer_profile["version"] == 2 else 4
         if tower_id is not None and not _ASSIGNMENT_ID.fullmatch(tower_id):
             raise ValueError("Invalid Tower identifier")
+        if reservation is not None and (not _ASSIGNMENT_ID.fullmatch(reservation[0]) or not _OID.fullmatch(reservation[1])):
+            raise ValueError("Invalid planned assignment or base commit")
         owned = sorted({_owned_path(raw) for raw in owned_paths}) or ["."]
         if path.is_symlink():
             raise ValueError("Choose an unused worktree directory")
@@ -445,7 +448,9 @@ class Worktrees:
         with self.coordinator.claim():
             self._check_destination(path)
             target, base = self.target_branch(target)
-            assignment = uuid.uuid4().hex
+            if reservation is not None and base != reservation[1]:
+                raise ValueError("The local target advanced before provisioning the planned assignment")
+            assignment = reservation[0] if reservation else uuid.uuid4().hex
             baseline = _tree_status(self.origin)
             manifest = {
                 "version": version,

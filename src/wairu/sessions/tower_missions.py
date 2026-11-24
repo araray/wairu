@@ -71,7 +71,7 @@ def preview_launch(tower: Tower, path: Path) -> OperatorSubmission:
     return _preview_launch(tower, specification)
 
 
-def _preview_launch(tower, specification):
+def _preview_launch(tower, specification, *, wave=None):
     missions = _missions(specification)
     state, members = tower._snapshot()
     if not state["enabled"]:
@@ -92,9 +92,9 @@ def _preview_launch(tower, specification):
         except ValueError as exc:
             raise ValueError(f"Mission {mission['id']}. {exc}") from exc
     return _submission({
-        "version": 1, "tower": tower.coordinator.id, "repository": tower.workspace,
+        "version": 2 if wave else 1, "tower": tower.coordinator.id, "repository": tower.workspace,
         "workspace": workspace, "at": state["through_seq"], "base": base, "head": head,
-        "budget": budget, "missions": missions, "worktrees": worktrees,
+        "budget": budget, "missions": missions, "worktrees": worktrees, **({"wave": wave} if wave else {}),
     })
 
 
@@ -112,10 +112,10 @@ def _arguments(plan):
 def validate_launch(opened, workspace, marker):
     """Validate the binding both at native swarm admission and on an offline read."""
     plan = marker.get("tower")
+    fields = {"version", "tower", "repository", "workspace", "at", "base", "head", "budget", "missions", "worktrees"}
     if (set(marker) != {"version", "sha256", "tower"} or type(marker["version"]) is not int
-            or not isinstance(plan, dict) or set(plan) != {
-                "version", "tower", "repository", "workspace", "at", "base", "head", "budget", "missions", "worktrees",
-            } or type(plan["version"]) is not int or plan["version"] != 1
+            or not isinstance(plan, dict) or type(plan.get("version")) is not int or plan["version"] not in (1, 2)
+            or set(plan) != (fields | {"wave"} if plan["version"] == 2 else fields)
             or plan["workspace"] != workspace or not Path(workspace).is_absolute()
             or not isinstance(plan["repository"], str) or not Path(plan["repository"]).is_absolute()
             or plan["tower"] != tower_identity(plan["repository"])
@@ -124,6 +124,12 @@ def validate_launch(opened, workspace, marker):
             or not isinstance(plan["head"], str) or not _OBJECT.fullmatch(plan["head"])
             or marker["sha256"] != contract_digest(plan)):
         raise ValueError("Invalid Tower launch record")
+    if plan["version"] == 2:
+        wave = plan["wave"]
+        if (not isinstance(wave, dict) or set(wave) != {"plan", "number"}
+                or not isinstance(wave["plan"], str) or not _ID.fullmatch(wave["plan"])
+                or type(wave["number"]) is not int or wave["number"] < 1):
+            raise ValueError("Invalid Tower wave address")
     _missions({key: plan[key] for key in ("budget", "missions")})
     if (opened.get("session_id") != operator_parent(workspace) or opened.get("budget_id") != plan["budget"]
             or not opened.get("worker_transport") or opened.get("member_control") != 1
@@ -154,6 +160,10 @@ def require_launch_admission(db, batch, marker):
     state, members = tower_configuration(db, plan["repository"], plan["tower"])
     if not state["enabled"] or (state["base"], state["through_seq"]) != (plan["base"], plan["at"]):
         raise ValueError("Tower changed after the review. Preview the launch again.")
+    if plan.get("wave"):
+        from wairu.sessions.tower_plans import require_wave_launch
+
+        require_wave_launch(db, batch, marker)
     for mission in plan["missions"]:
         assignment = mission["assignment"]
         if assignment not in members:
@@ -203,7 +213,18 @@ async def launch(tower, path, digest, config_path, notify=None):
     submission = await asyncio.to_thread(_preview_launch, tower, specification)
     if submission.sha256 != digest:
         raise ValueError("The Tower launch preview changed. Review /tower launch FILE again.")
+    return await launch_submission(tower, submission, config_path, notify)
+
+
+async def launch_submission(tower, submission, config_path, notify=None):
     plan = submission.tower_plan
+    batch = submission.batch
+    if await asyncio.to_thread(operator_manifest, tower.journal, plan["workspace"], batch, submission=submission):
+        return await asyncio.to_thread(batch_status, tower, batch)
+    if plan.get("wave"):
+        from wairu.sessions.tower_plans import check_wave_base
+
+        await asyncio.to_thread(check_wave_base, tower, plan)
     args = _arguments(plan)
     if notify is not None:
         notify(f"Starting Tower batch {batch}")
