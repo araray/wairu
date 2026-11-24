@@ -1562,15 +1562,19 @@ host with `--socket`. Tab to the composer.
 
 ```text
 /peer-group-create
+/link-peers
 /link-peers SENDER RECIPIENT
 /grant-peer-wake SENDER RECIPIENT COUNT TTL_SECONDS
 ```
 
-Use the stable worker IDs from the roster. Link and wake commands use the
-inspected batch's enrolled group. The review shows each worker's current
-position and generation. A wake review also shows the recipient budget,
-activation count and lifetime. Choose **Confirm** to record that exact
-permission. If either head moves, reopen the review with the new coordinates.
+Use `/link-peers` by itself to pick a live sender and a recipient in another
+batch. The picker follows the inspected batch's group and approved root. The
+review shows each worker's current position and generation. Choose **Confirm**
+to record that exact direction. If a selected worker moves or stops, reopen
+the picker and choose from the refreshed list.
+
+You can also pass the stable worker IDs from the roster. A wake review shows
+the recipient budget, activation count and lifetime.
 
 A new group's ID appears after confirmation. Use it when admitting future
 batches. If the socket disconnects after confirmation, submit the same retained

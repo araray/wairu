@@ -31,7 +31,7 @@ from wairu.sessions.swarm_broadcast import broadcast_message, read_broadcast
 from wairu.sessions.swarm_inbox import submit_message
 from wairu.sessions.swarm_nested import nested_parent_start
 from wairu.sessions.swarm_peer_authority import preview_peer_authority
-from wairu.sessions.swarm_peer_groups import link_peer_workers
+from wairu.sessions.swarm_peer_groups import link_peer_workers, read_peer_group
 from wairu.sessions.swarm_peer_wakes import grant_peer_wake
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_timeline import inspect_swarm_timeline
@@ -727,14 +727,14 @@ class CrossBranchScript:
         if query.endswith("Inspect sender"):
             def discover():
                 self.sender_ready.set()
-                assert self.linked.wait(25)
+                assert self.linked.wait(65)
                 return "discover", "list_peer_workers", {}
 
             return discover
         if query.endswith("Inspect receiver"):
             def read():
                 self.receiver_ready.set()
-                assert self.revoked.wait(25)
+                assert self.revoked.wait(65)
                 return "read", "read_file_lines", {"path": "sample.txt"}
 
             return read
@@ -771,6 +771,81 @@ class CrossBranchScript:
         return "Received the branch review. GOAL_COMPLETE"
 
 
+async def _link_live_reviewers(command, env, workspace, journal, root, foreign, sender, recipient):
+    from tests.unit.test_avui_app import run_terminal_case
+
+    lose_reply = """
+import os
+import signal
+
+from wairu.cli.main import main
+from wairu.host.service import HostService
+
+original = HostService.call
+def lose(self, method, params):
+    reply = original(self, method, params)
+    if method == 'swarm.peer_authority.apply' and 'heads' in params['request']:
+        os.kill(os.getpid(), signal.SIGKILL)
+    return reply
+
+HostService.call = lose
+main()
+"""
+    with TemporaryDirectory(prefix="wairu-peer-") as directory, ExitStack() as hosts:
+        endpoint = Path(directory) / "host.sock"
+        home = Path(env["HOME"])
+        first = hosts.enter_context(local_host(
+            workspace, home, endpoint, command=[command[0], "-c", lose_reply, *command[3:], "host"],
+        ))
+        async with ready_socket(first, endpoint, workspace) as client:
+            method = "swarm.peer_authority.candidates"
+            page = await client.call(method, batch_id=root)
+            assert page["root_batch"] == root
+            assert len(page["candidates"]) == 4 and page["next_after"] is None
+            cursor = page["candidates"][0]["target"]
+            next_page = await client.call(method, batch_id=root, after=cursor)
+            assert next_page["candidates"] == page["candidates"][1:]
+            other_tree = await client.call(method, batch_id=foreign)
+            assert not other_tree["candidates"]
+            targets = await client.call(method, batch_id=root, exclude=sender)
+            assert len(targets["candidates"]) == 3
+
+        def pick(page, worker):
+            ids = [row["worker_id"] for row in page["candidates"]]
+            return b"\x1b[B" * ids.index(worker) + b"\r"
+
+        def confirm():
+            assert read_peer_group(journal, str(workspace), "owner", page["group_id"])["links"] == []
+            return b"\t\r"
+
+        def reconnect():
+            assert first.wait(timeout=5) < 0
+            assert read_peer_group(journal, str(workspace), "owner", page["group_id"])["links"] == [
+                {"sender": sender, "recipient": recipient},
+            ]
+            hosts.enter_context(local_host(workspace, home, endpoint, command=[*command, "host"]))
+            return b""
+
+        observer = Path(directory) / "observer"
+        observer.mkdir()
+        await asyncio.to_thread(
+            run_terminal_case, [*command, "swarm", "attach", root, "--socket", str(endpoint)],
+            {**env, "HOME": str(observer), "XDG_DATA_HOME": str(observer)},
+            [
+                (b"roster verified", b"\t/link-peers\r"),
+                (b"Choose peer sender", pick(page, sender)),
+                (b"Choose peer recipient", pick(targets, recipient)),
+                (b"Review peer permission", confirm),
+                (b"action outcome unconfirmed", reconnect),
+                (b"roster verified", b"\r"),
+                (b"Recover confirmed peer permission", b"\t\r"),
+                (b"Peer direction linked", b"\x11"),
+            ],
+            cwd=workspace, dimensions=(26, 90), line_input=False,
+        )
+        assert not (observer / "wairu" / "journal").exists()
+
+
 def test_native_cross_branch_observations_stay_in_the_approved_tree(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
@@ -785,6 +860,7 @@ def test_native_cross_branch_observations_stay_in_the_approved_tree(tmp_path, mo
     with fixture.serve(script) as endpoint:
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
+        monkeypatch.setenv("XDG_DATA_HOME", env["XDG_DATA_HOME"])
         command = [sys.executable, "-c", "from wairu.cli.main import main; main()", "--config", str(tmp_path / "wairu.toml")]
 
         def cli(*args):
@@ -797,7 +873,7 @@ def test_native_cross_branch_observations_stay_in_the_approved_tree(tmp_path, mo
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         launch = [*command, "run", "--engine", "lite", "--tui-backend", "avui", "--provider", "deepseek",
                   "--model", fixture.MODEL, "--record-turns", "--session", "owner"]
-        with Peer(launch, env, workspace, 90, tmp_path / "review.log") as peer:
+        with Peer(launch, env, workspace, 120, tmp_path / "review.log") as peer:
             try:
                 peer.terminal(b"Enter sends")
                 peer.send((f"/swarm on --guarded-stream --budget {budget} --route deepseek/{fixture.MODEL} "
@@ -829,7 +905,8 @@ def test_native_cross_branch_observations_stay_in_the_approved_tree(tmp_path, mo
                     "action": "link", "sender": worker, "recipient": script.target,
                 })
                 assert plan["group_id"] == group and not plan["already_linked"]
-                cli("swarm", "link-peers", group, worker, script.target, "--parent", "owner")
+                asyncio.run(_link_live_reviewers(command, env, workspace, journal,
+                                                 root["batch_id"], control["batch_id"], worker, script.target))
                 with pytest.raises(ValueError, match="observations only"):
                     grant_peer_wake(journal, str(workspace), "owner", group, worker, script.target, 1, 60)
                 script.linked.set()

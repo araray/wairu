@@ -278,6 +278,8 @@ def project_swarm_view(batch, roster):
         "nodes": nodes, "eligible": eligible, "retryable": retryable,
         "steering": roster.get("steering"), "peer_messages": bool(roster.get("peer_messages")),
         "peer_group": roster.get("peer_group"),
+        **({"peer_group_revoked": True} if roster.get("peer_group_revoked") else {}),
+        **({"peer_tree_root": roster["peer_tree_root"]} if "peer_tree_root" in roster else {}),
         "composer": bool(roster.get("steering") or retryable or any(
             m.get("continued_as") or (m.get("result") or {}).get("transcript") for m in roster["members"]
         )),

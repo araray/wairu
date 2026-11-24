@@ -1,14 +1,17 @@
 """Review and commit exact peer permissions through the workspace host."""
 
 import json
+from itertools import islice
 
 from wairu.sessions.journal import JournalConflict, contract_digest
-from wairu.sessions.swarm_continuations import member_ref
+from wairu.sessions.swarm_continuations import continuation_records, member_ref
 from wairu.sessions.swarm_peer_groups import (
     _enrolled_head,
     _group,
     _insert_group,
     _insert_link,
+    _live,
+    peer_tree,
     require_link_scope,
 )
 from wairu.sessions.swarm_peer_wakes import (
@@ -20,6 +23,8 @@ from wairu.sessions.swarm_peer_wakes import (
 from wairu.sessions.swarm_wake import _member_admission
 
 PEER_AUTHORITY_PLAN = "wairu.swarm.peer.plan.v1"
+PEER_CANDIDATES = "wairu.swarm.peer.candidates.v1"
+PEER_CANDIDATE_PAGE = 32
 
 
 def validate_peer_request(request):
@@ -31,6 +36,16 @@ def validate_peer_request(request):
         fields.update(("sender", "recipient"))
     if action == "wake":
         fields.update(("activation_limit", "ttl_seconds"))
+    if action == "link" and "heads" in request:
+        fields.add("heads")
+        heads = request["heads"]
+        if not isinstance(heads, dict) or heads.keys() != {"sender", "recipient"}:
+            raise ValueError("Choose the two live peer head positions")
+        for head in heads.values():
+            if (not isinstance(head, dict) or head.keys() != {"target", "generation"}
+                    or type(head["generation"]) is not int or head["generation"] < 1):
+                raise ValueError("Invalid observed peer head")
+            member_ref(head["target"])
     if action not in ("create_group", "link", "wake") or request.keys() != fields:
         raise ValueError("Invalid peer permission request")
     if action in ("link", "wake"):
@@ -63,7 +78,74 @@ def _head(db, workspace, parent, group, worker):
     }
 
 
-def _plan(db, workspace, batch, anchor, request):
+def _live_candidates(db, journal, workspace, parent, group, root, after, exclude):
+    after_batch, after_member = member_ref(after) if after is not None else ("", 0)
+    exclude_batch = member_ref(exclude)[0] if exclude is not None else ""
+    rows = db.execute(
+        """SELECT s.id, o.body AS opening, a.body AS admission
+           FROM streams s JOIN events o ON o.stream=s.id AND o.seq=1 AND o.kind='batch.opened'
+           JOIN events a ON a.stream=s.id AND a.seq=(SELECT max(seq) FROM events
+               WHERE stream=s.id AND kind IN ('batch.opened','batch.resumed','batch.closed'))
+           WHERE s.workspace=? AND s.parent=? AND s.category='swarm' AND s.id>=? AND s.id<>?
+             AND a.kind<>'batch.closed' AND json_extract(a.body,'$.steering')=1
+             AND json_extract(o.body,'$.peer_group')=?
+             AND (CASE WHEN json_extract(o.body,'$.nested_peer_group')=?
+                   THEN coalesce(json_extract(o.body,'$.parent_effect.root_batch'), s.id) END) IS ?
+           ORDER BY s.id""",
+        (workspace, parent, after_batch, exclude_batch, group, group, root),
+    )
+    for row in rows:
+        batch = row["id"]
+        opened, admission = json.loads(row["opening"]), json.loads(row["admission"])
+        sources = continuation_records(opened)
+        generation = admission["generation"]
+        for member, item in enumerate(opened["items"], 1):
+            if batch == after_batch and member <= after_member:
+                continue
+            target = f"{batch}/{member}"
+            worker = sources[member - 1]["agent_id"] if member <= len(sources) else target
+            try:
+                head, ordinal, _ = _enrolled_head(db, workspace, parent, group, worker)
+                if (head, ordinal) != (batch, member):
+                    continue
+                _live(db, journal, batch, member, generation, admission)
+            except ValueError:
+                continue
+            yield {"worker_id": worker, "target": target, "generation": generation, "item": item[:96]}
+
+
+def peer_candidates(journal, workspace, batch, *, after=None, exclude=None):
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        anchor = _anchor(db, workspace, batch)
+        group = anchor["peer_group"]
+        if group is None:
+            raise ValueError("Choose a batch already enrolled in the peer group")
+        _group(db, workspace, anchor["parent"], group, active=True)
+        root = peer_tree(db, batch, group)
+        available = _live_candidates(db, journal, workspace, anchor["parent"], group, root, after, exclude)
+        candidates = list(islice(available, PEER_CANDIDATE_PAGE + 1))
+        more = len(candidates) > PEER_CANDIDATE_PAGE
+        if more:
+            candidates.pop()
+        return {
+            "schema": PEER_CANDIDATES, "batch_id": batch, "group_id": group, "root_batch": root,
+            "candidates": candidates, "next_after": candidates[-1]["target"] if more else None,
+        }
+
+
+def _require_observed_heads(db, journal, workspace, plan, heads):
+    if member_ref(heads["sender"]["target"])[0] == member_ref(heads["recipient"]["target"])[0]:
+        raise ValueError("Choose reviewers in different batches")
+    for side, expected in heads.items():
+        actual = plan[side]
+        if any(expected[key] != actual[key] for key in expected):
+            raise ValueError("The selected peer head changed")
+        batch, ordinal, admission = _enrolled_head(db, workspace, plan["parent"], plan["group_id"], actual["worker_id"])
+        _live(db, journal, batch, ordinal, actual["generation"], admission)
+
+
+def _plan(db, journal, workspace, batch, anchor, request):
     parent, action = anchor["parent"], request["action"]
     plan = {"schema": PEER_AUTHORITY_PLAN, "batch_id": batch, "parent": parent, "request": request}
     seal = None
@@ -85,6 +167,8 @@ def _plan(db, workspace, batch, anchor, request):
         if action == "wake":
             plan["budget_id"], seal = _wake_grant_basis(db, workspace, parent, group, sender, recipient)
         else:
+            if "heads" in request:
+                _require_observed_heads(db, journal, workspace, plan, request["heads"])
             plan["already_linked"] = db.execute(
                 "SELECT 1 FROM swarm_peer_links WHERE group_id=? AND sender=? AND recipient=?",
                 (group, sender, recipient),
@@ -96,7 +180,7 @@ def preview_peer_authority(journal, workspace, batch, request):
     validate_peer_request(request)
     with journal.transaction() as db:
         db.execute("BEGIN")
-        return _plan(db, workspace, batch, _anchor(db, workspace, batch), request)
+        return _plan(db, journal, workspace, batch, _anchor(db, workspace, batch), request)
 
 
 def apply_peer_authority(journal, workspace, batch, request, expected, command_id):
@@ -118,7 +202,7 @@ def apply_peer_authority(journal, workspace, batch, request, expected, command_i
             return json.loads(prior["receipt"])
 
         try:
-            plan = _plan(db, workspace, batch, anchor, request)
+            plan = _plan(db, journal, workspace, batch, anchor, request)
         except ValueError as exc:
             raise JournalConflict("Peer permission changed since review. Open a new review.") from exc
         if plan["digest"] != expected:

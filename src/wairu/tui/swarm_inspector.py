@@ -8,6 +8,7 @@ import json
 import sqlite3
 import uuid
 from dataclasses import replace
+from functools import partial
 
 from avui import Application
 from avui.commands import CommandResult
@@ -36,6 +37,7 @@ from wairu.sessions.swarm_addresses import worker_message_args
 from wairu.sessions.swarm_broadcast import format_broadcast
 from wairu.sessions.swarm_peer_authority import (
     PEER_AUTHORITY_PLAN,
+    PEER_CANDIDATES,
     format_peer_authority,
     validate_peer_request,
 )
@@ -43,6 +45,7 @@ from wairu.sessions.swarm_reads import READ_PAGE_SIZE, WORKER_READ_PAGE, WORKER_
 from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
 from wairu.sessions.swarm_wake_history import PAGE_SIZE, WAKE_HISTORY_SCHEMA, format_batch_wakes
 from wairu.tui.swarm_connection import SwarmConnection
+from wairu.tui.swarm_peer_picker import PeerPicker
 from wairu.tui.worker_read_view import WorkerReadDialog
 
 _STATES = {
@@ -55,6 +58,7 @@ _STATES = {
 }
 _PEER_PREVIEW = "swarm.peer_authority.preview"
 _PEER_APPLY = "swarm.peer_authority.apply"
+_PEER_CANDIDATES = "swarm.peer_authority.candidates"
 _WAKE_HISTORY = "swarm.wake.history"
 _READ_PAGE = "swarm.reads"
 _READ_EVIDENCE = "swarm.read.evidence"
@@ -89,6 +93,7 @@ class SwarmInspector(AgentTaskActionService):
         self._unconfirmed: dict[str, str] = {}
         self._unconfirmed_peer_plans: dict[str, dict] = {}
         self.peer_review = None
+        self.peer_picker = PeerPicker()
         self.graph = AgentGraph(WidgetConfig("roster", tab_index=1))
         self.status = Label("")
         self.wake_dialog = Dialog(WidgetConfig("wake-history"))
@@ -128,9 +133,10 @@ class SwarmInspector(AgentTaskActionService):
             if supports_actions
             else "↑↓ Select · Enter Details · Ctrl+Q Close · use wairu swarm stop to cancel"
         )
-        self.root = Stack(self.graph, self.status, Label(help_text), self.wake_dialog, self.peer_dialog, self.worker_reads)
+        self.root = Stack(self.graph, self.status, Label(help_text), self.wake_dialog, self.peer_dialog,
+                          self.worker_reads, self.peer_picker)
         self.composer = None
-        self.root.set_tracks([Length.fill(), Length.cells(1), Length.cells(1), *([Length.cells(0)] * 3)])
+        self.root.set_tracks([Length.fill(), Length.cells(1), Length.cells(1), *([Length.cells(0)] * 4)])
         self.app.set_root(self.root)
 
     def _show_composer(self):
@@ -148,10 +154,12 @@ class SwarmInspector(AgentTaskActionService):
             hint += " · /broadcast-status ID"
         if self.last_roster.get("peer_messages"):
             hint += " · /revoke-peers GENERATION"
+        if self.last_roster.get("peer_group") and self._permits(_PEER_CANDIDATES) and self._permits(_PEER_APPLY):
+            hint += " · /link-peers"
         self.root.add_child(Label(hint))
         self.root.add_child(self.composer)
         self.root.set_tracks([
-            Length.fill(), Length.cells(1), Length.cells(1), *([Length.cells(0)] * 3),
+            Length.fill(), Length.cells(1), Length.cells(1), *([Length.cells(0)] * 4),
             Length.cells(1), Length.cells(3),
         ])
 
@@ -305,7 +313,8 @@ class SwarmInspector(AgentTaskActionService):
             self.read_error = True
             if field:
                 self._unconfirmed[key] = command_id
-            message = "Shared host disconnected" if method in (_WAKE_HISTORY, _PEER_PREVIEW, _READ_PAGE, _READ_EVIDENCE) else (
+            message = "Shared host disconnected" if method in (_WAKE_HISTORY, _PEER_PREVIEW, _PEER_CANDIDATES,
+                                                               _READ_PAGE, _READ_EVIDENCE) else (
                 "Shared host disconnected · action outcome unconfirmed"
             )
             raise HostConnectionError(message) from exc
@@ -315,15 +324,28 @@ class SwarmInspector(AgentTaskActionService):
 
     def _queue_peer_review(self, tokens, done):
         action, fields = _PEER_COMMANDS[tokens[0]]
-        if len(tokens) != 1 + len(fields):
+        picker = tokens == ["/link-peers"] and self._permits(_PEER_CANDIDATES)
+        if not picker and len(tokens) != 1 + len(fields):
             usage = " ".join((tokens[0], *(field.upper() for field in fields)))
             self._reject(done, f"Enter {usage}")
             return
         if not self._permits(_PEER_APPLY) or not self._permits(_PEER_PREVIEW):
             self._reject(done, "This attachment cannot grant peer permissions")
             return
-        if self.peer_review or _PEER_PREVIEW in self.pending or _PEER_APPLY in self.pending:
+        if (self.peer_review or self.peer_picker.callback is not None
+                or any(method in self.pending for method in (_PEER_PREVIEW, _PEER_APPLY, _PEER_CANDIDATES))):
             self._reject(done, "A peer permission is already being reviewed")
+            return
+        if picker:
+            saved = next((plan for plan in self._unconfirmed_peer_plans.values() if "heads" in plan["request"]), None)
+            if saved is not None:
+                self._review_peer_request(saved["request"], done)
+            elif not self.last_roster.get("peer_group"):
+                self._reject(done, "Choose a batch enrolled in a peer group")
+            elif self.last_roster.get("peer_group_revoked"):
+                self._reject(done, "The peer group has been revoked")
+            else:
+                self._queue_peer_candidates(done)
             return
         request = {"action": action, **dict(zip(fields, tokens[1:], strict=True))}
         if action == "wake":
@@ -333,6 +355,47 @@ class SwarmInspector(AgentTaskActionService):
                     self._reject(done, "Use positive integer activation count and lifetime")
                     return
                 request[name] = int(value)
+        self._review_peer_request(request, done)
+
+    def _queue_peer_candidates(self, done, sender=None, after=None):
+        self.pending[_PEER_CANDIDATES] = asyncio.create_task(self._open_peer_candidates(done, sender, after))
+
+    async def _open_peer_candidates(self, done, sender, after):
+        params = {"batch_id": self.batch}
+        if sender is not None:
+            params["exclude"] = sender["target"]
+        if after is not None:
+            params["after"] = after
+        try:
+            page = await self._action(_PEER_CANDIDATES, params)
+            if (page.get("schema"), page.get("batch_id"), page.get("group_id")) != (
+                PEER_CANDIDATES, self.batch, self.last_roster.get("peer_group"),
+            ):
+                raise ValueError("The host returned a different peer group")
+            if not page["candidates"]:
+                raise ValueError("No active reviewers in another batch" if sender else "No active reviewers in this group")
+            if not self.peer_picker.show(page, sender, partial(self._choose_peer, done, sender)):
+                raise ValueError("Could not open the peer picker")
+        except (TypeError, KeyError, ValueError, OSError, sqlite3.Error) as exc:
+            self._reject(done, str(exc))
+        finally:
+            self.pending.pop(_PEER_CANDIDATES, None)
+
+    def _choose_peer(self, done, sender, chosen, after):
+        if after is not None:
+            self._queue_peer_candidates(done, sender, after)
+        elif chosen is None:
+            self._reject(done, "Peer picker closed")
+        elif sender is None:
+            self._queue_peer_candidates(done, chosen)
+        else:
+            roles = {"sender": sender, "recipient": chosen}
+            self._review_peer_request({
+                "action": "link", **{role: row["worker_id"] for role, row in roles.items()},
+                "heads": {role: {field: row[field] for field in ("target", "generation")} for role, row in roles.items()},
+            }, done)
+
+    def _review_peer_request(self, request, done):
         try:
             validate_peer_request(request)
         except ValueError as exc:
@@ -600,7 +663,8 @@ class SwarmInspector(AgentTaskActionService):
 
     def _show_view(self, view: dict) -> None:
         previous = self.last_roster
-        optional = {method for method in (_WAKE_HISTORY, _PEER_APPLY, _READ_PAGE, _READ_EVIDENCE) if self._permits(method)}
+        optional = {method for method in (_WAKE_HISTORY, _PEER_APPLY, _PEER_CANDIDATES, _READ_PAGE, _READ_EVIDENCE)
+                    if self._permits(method)}
         if previous == view and optional == self.optional_actions:
             return
         self.optional_actions = optional
@@ -612,7 +676,9 @@ class SwarmInspector(AgentTaskActionService):
             if is_root and _PEER_APPLY in optional:
                 commands = "/peer-group-create"
                 if view.get("peer_group"):
-                    commands += "\n/link-peers SENDER RECIPIENT\n/grant-peer-wake SENDER RECIPIENT COUNT TTL_SECONDS"
+                    commands += "\n/link-peers" if _PEER_CANDIDATES in optional else "\n/link-peers SENDER RECIPIENT"
+                    if not view.get("peer_tree_root"):
+                        commands += "\n/grant-peer-wake SENDER RECIPIENT COUNT TTL_SECONDS"
                 detail = detail + "\n\nPeer permissions in the composer\n" + commands
             log = "wake history" if is_root and _WAKE_HISTORY in optional else ""
             if self._member_ordinal(item["id"]) is not None and {_READ_PAGE, _READ_EVIDENCE} <= optional:
@@ -658,8 +724,11 @@ class SwarmInspector(AgentTaskActionService):
             self.read_error = True
             if self.connection is None and self.last_roster is None:
                 raise
-            label = "Shared host unavailable" if self.connection else "Could not refresh roster"
-            self.status.set_text(f"{label} · {exc}")
+            if self.connection and self._unconfirmed_peer_plans:
+                self.status.set_text("Shared host unavailable · action outcome unconfirmed")
+            else:
+                label = "Shared host unavailable" if self.connection else "Could not refresh roster"
+                self.status.set_text(f"{label} · {exc}")
         else:
             was_unavailable = self.read_error
             self.read_error = False

@@ -53,7 +53,7 @@ from wairu.sessions.swarm_broadcast import broadcast_message, read_broadcast
 from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_control import request_member_stop
 from wairu.sessions.swarm_inbox import submit_message, validate_message_id, validate_message_text
-from wairu.sessions.swarm_peer_authority import apply_peer_authority, preview_peer_authority
+from wairu.sessions.swarm_peer_authority import apply_peer_authority, peer_candidates, preview_peer_authority
 from wairu.sessions.swarm_reads import inspect_read_evidence, inspect_read_page
 from wairu.sessions.swarm_peer_groups import revoke_peer_group
 from wairu.sessions.swarm_peer_wakes import revoke_peer_wake
@@ -82,6 +82,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "question.background.list", "question.background.page", "question.background.read",
          "swarm.list", "swarm.tree", "swarm.read", "swarm.retry.status",
          "swarm.address", "swarm.steer.status", "swarm.broadcast.status", "swarm.wake.status", "swarm.wake.history", "swarm.peer_authority.preview",
+         "swarm.peer_authority.candidates",
          "swarm.view", "swarm.view.page", "swarm.reads", "swarm.read.evidence", "swarm.board.view", "swarm.board.history", "swarm.board.timeline", "swarm.board.page",
          "swarm.board.proposals", "swarm.board.proposal", "swarm.board.evidence")
 _CONTROL = ("turn.submit", "turn.cancel", "turn.steer", "interaction.decide", "question.answer", "question.form.answer",
@@ -575,6 +576,11 @@ class HostService:
                 require_fields(params, ("batch_id", "request"))
                 batch = _stream_id(params["batch_id"], "batch_id")
                 return preview_peer_authority(self.journal, self.workspace, batch, params["request"])
+            case "swarm.peer_authority.candidates":
+                require_fields(params, ("batch_id",), ("after", "exclude"))
+                batch = _stream_id(params["batch_id"], "batch_id")
+                return peer_candidates(self.journal, self.workspace, batch,
+                                       after=params.get("after"), exclude=params.get("exclude"))
             case "swarm.peer_authority.apply":
                 require_fields(params, ("batch_id", "request", "expected", "command_id"))
                 batch = _stream_id(params["batch_id"], "batch_id")
