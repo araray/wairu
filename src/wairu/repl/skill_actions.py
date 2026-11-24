@@ -9,6 +9,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from wairu.agent_skills import AgentSkills
+from wairu.sessions.skill_packs import (
+    MAX_PACK_ENTRIES,
+    SkillPacks,
+    pack_entry_number,
+    review_groups,
+)
 
 if TYPE_CHECKING:
     from grimoire.models import Ritual, RitualAssemblyPlan
@@ -29,6 +35,8 @@ async def select_skill(session, args: str):
     if len(targets) != 2:
         raise ValueError("Usage: /skills use <skill> <request>")
     name, request = targets
+    if name.startswith("pack/"):
+        return request, await asyncio.to_thread(lambda: SkillPacks(Path.cwd()).selected_skill(name))
     catalog = await skill_catalog(session)
     selection = catalog.select(name, model=False)
     if selection is None:
@@ -48,11 +56,124 @@ class RecipeError(ValueError):
     """A recipe could not be prepared or rendered."""
 
 
-def recipe_text(text: str) -> str:
+def skill_text(text: str) -> str:
     return "".join(
         char if char in "\n\t" or unicodedata.category(char)[0] != "C" else repr(char)[1:-1]
         for char in text
     )
+
+
+SKILL_PACK_ACTIONS = {"draft", "packs", "publish", "review"}
+
+
+async def skill_pack_command(session, action: str, args: str) -> str:
+    fields = args.split()
+    catalog = None
+    if (action == "draft" and len(fields) >= 2) or (action == "review" and not fields):
+        catalog = await skill_catalog(session)
+    return await asyncio.to_thread(_skill_pack_command, action, fields, catalog)
+
+
+def _entry_label(entry: dict) -> str:
+    source = entry["id"]
+    if entry["section"]:
+        source += "#" + entry["section"]
+    return f"{entry['number']}. {source}"
+
+
+def _format_entry(entry: dict) -> list[str]:
+    scope = "model eligible at source" if entry["model_invocable"] else "manual only at source"
+    lines = [
+        _entry_label(entry), f"  {entry['description']}",
+        f"  Origin · {entry['origin']} · {scope}", f"  Source SHA-256 · {entry['source_sha256']}",
+    ]
+    if entry.get("layer"):
+        lines.append(f"  Grimoire layer · {entry['layer']} · version {entry['version']}")
+    if entry.get("authority_fields"):
+        lines.append("  Source declarations excluded from pack · " + ", ".join(entry["authority_fields"]))
+    for other in entry["conflicts"]:
+        origin = other.get("layer") or other["origin"]
+        eligibility = "model eligible" if other["model_invocable"] else "manual only"
+        lines.append(f"  Same name · {other['id']} · {origin} · {eligibility}")
+    return lines
+
+
+def _draft_report(revision: str, draft: dict, *, entry_number: int | None = None) -> str:
+    lines = [f"Skill pack draft · {draft['name']}", revision]
+    if entry_number is not None:
+        if not 1 <= entry_number <= len(draft["entries"]):
+            raise ValueError("Choose an entry number from this draft.")
+        entry = draft["entries"][entry_number - 1]
+        lines.extend(["", *_format_entry(entry), "", entry["instructions"]])
+    else:
+        for entry in draft["entries"]:
+            lines.extend(["", *_format_entry(entry)])
+        lines.extend(["", "/skills review DRAFT ENTRY · Inspect the saved text", "/skills publish DRAFT ENTRY... · Publish selected entries"])
+    return "\n".join(lines)
+
+
+def _skill_pack_command(action: str, fields: list[str], catalog: AgentSkills | None) -> str:
+    if action == "review" and not fields:
+        assert catalog is not None
+        groups = review_groups(catalog)
+        if not groups:
+            return "No overlapping skill names, namespaces or tags found. /skills draft NAME SKILL... can group selected sources."
+        lines = ["Skill groups to review"]
+        for group in groups[:20]:
+            lines.append(" · ".join(group["reasons"]))
+            lines.extend(f"  {source}" for source in group["sources"][:MAX_PACK_ENTRIES])
+            if len(group["sources"]) > MAX_PACK_ENTRIES:
+                lines.append(f"  … {len(group['sources']) - MAX_PACK_ENTRIES} more sources")
+        if len(groups) > 20:
+            lines.append(f"… {len(groups) - 20} more groups")
+        lines.append("/skills draft NAME SKILL... · Save selected source text for review")
+        return "\n".join(lines)
+
+    packs = SkillPacks(Path.cwd())
+    if action == "draft" and len(fields) >= 2:
+        assert catalog is not None
+        revision, draft = packs.draft(catalog, fields[0], fields[1:])
+        return _draft_report(revision, draft)
+    if action == "review" and len(fields) in (1, 2):
+        revision = fields[0]
+        number = pack_entry_number(fields[1]) if len(fields) == 2 else None
+        return _draft_report(revision, packs.read_draft(revision), entry_number=number)
+    if action == "publish" and len(fields) >= 2:
+        revision, pack = packs.publish(fields[0], [pack_entry_number(value) for value in fields[1:]])
+        reference = f"pack/{pack['name']}@{revision}"
+        return "\n".join([
+            f"Published skill pack · {pack['name']}", reference,
+            "Entries · " + ", ".join(map(str, pack["entries"])),
+            f"/skills show pack/{pack['name']} · List selectable entries",
+            f"/skills use pack/{pack['name']}#ENTRY REQUEST · Apply one entry to a turn",
+        ])
+    if action == "packs" and not fields:
+        versions = packs.list_versions()
+        if not versions:
+            return "No skill packs or drafts in this workspace. Use /skills draft NAME SKILL... to create a draft."
+        lines = ["Recent workspace skill packs and drafts"]
+        for version in versions:
+            name, revision = version["name"], version["revision"]
+            if version["published"]:
+                lines.append(f"Published · pack/{name}@{revision}")
+            else:
+                lines.extend([f"Draft · {name}", revision])
+        return "\n".join(lines)
+    syntax = {"draft": "NAME SKILL...", "review": "[DRAFT [ENTRY]]", "publish": "DRAFT ENTRY...", "packs": ""}
+    raise ValueError(f"Usage: /skills {action} {syntax[action]}".rstrip())
+
+
+def show_published_skill(reference: str) -> str:
+    revision, pack, entries = SkillPacks(Path.cwd()).inspect(reference)
+    if "#" in reference:
+        [entry] = entries
+        pinned = f"pack/{pack['name']}@{revision}#{entry['number']}"
+        return "\n".join([pinned, *_format_entry(entry), "", entry["instructions"]])
+    return "\n".join([
+        f"Published skill pack · {pack['name']}", revision, f"Reviewed draft · {pack['draft']}",
+        *(_entry_label(entry) for entry in entries),
+        "/skills show PACK#ENTRY · Inspect one entry", "/skills use PACK#ENTRY REQUEST · Apply one entry",
+    ])
 
 
 @dataclass(frozen=True)
@@ -64,7 +185,7 @@ class PromptRecipe:
 
     @property
     def heading(self) -> str:
-        return recipe_text(f"Recipe plan · {self.ritual.name} ({len(self.plan.steps)} steps)")
+        return skill_text(f"Recipe plan · {self.ritual.name} ({len(self.plan.steps)} steps)")
 
     def describe(self) -> str:
         lines = ["Render prompt text locally. Review the steps before continuing.", ""]
@@ -77,7 +198,7 @@ class PromptRecipe:
                 lines.append(f"   When {step.condition}")
             if step.output_capture:
                 lines.append(f"   Capture to {step.output_capture}")
-        return recipe_text("\n".join(lines))
+        return skill_text("\n".join(lines))
 
     def render(self) -> str:
         if not self.plan.ok:
@@ -109,7 +230,7 @@ class PromptRecipe:
                     if len(output) > 8:
                         lines.append(f"  … {len(output) - 8} more lines")
         lines.append("Recipe rendered prompt text locally (no tools ran).")
-        return recipe_text("\n".join(lines))
+        return skill_text("\n".join(lines))
 
 
 def prepare_recipe(session, ritual_id: str) -> PromptRecipe:

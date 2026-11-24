@@ -43,7 +43,7 @@ from wairu.repl.command_input import (
     is_credential_command,
 )
 from wairu.repl.prompt_prediction import DEBOUNCE_SECONDS, VISIBLE_SECONDS, PromptPrediction
-from wairu.repl.skill_actions import RecipeError, prepare_recipe, recipe_text, select_skill
+from wairu.repl.skill_actions import RecipeError, prepare_recipe, select_skill, skill_text
 from wairu.repl.tower import is_tower_inspection, is_tower_runner, run_tower, tower_report
 from wairu.repl.usage_stats import (
     TerminalActivity,
@@ -1492,7 +1492,7 @@ class WairuAvui:
                 self._append(TranscriptRole.SYSTEM, "Recipe run cancelled", TranscriptStatus.CANCELLED)
             raise
         except RecipeError as exc:
-            self.error(recipe_text(str(exc)))
+            self.error(skill_text(str(exc)))
         finally:
             if self.status.text == status:
                 self.status.set_text(prior_status)

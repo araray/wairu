@@ -34,6 +34,10 @@ _MATCH_LIMIT = 12
 _NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*", re.ASCII)
 _WORDS = re.compile(r"[^\W_]+")
 _FRONTMATTER = re.compile(r"\A(?:\ufeff)?---[^\S\n]*\r?\n(.*?)^---[^\S\n]*(?:\r?\n|$)", re.MULTILINE | re.DOTALL)
+_AUTHORITY_FIELDS = {
+    "agent", "allowed-tools", "allowed_tools", "allowedTools", "context", "effects", "hooks",
+    "mcp", "model", "permissions", "role", "tool-allow", "tool_allow", "tools",
+}
 
 
 @dataclass(frozen=True)
@@ -48,6 +52,7 @@ class AgentSkill:
     model_invocable: bool
     user_invocable: bool
     metadata_hash: str
+    authority_fields: tuple[str, ...] = ()
 
     @property
     def id(self) -> str:
@@ -179,6 +184,7 @@ def _metadata(root: Path, folder: Path, origin: str, data: bytes) -> AgentSkill:
         root, folder, origin, name.lower(), " ".join(description.split())[:240], when_to_use, tags,
         model_invocable, fields.get("user-invocable", True) is True,
         hashlib.sha256(header.encode()).hexdigest(),
+        tuple(sorted(_AUTHORITY_FIELDS.intersection(fields))),
     )
 
 

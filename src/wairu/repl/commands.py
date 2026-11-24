@@ -32,12 +32,15 @@ from rich.table import Table
 from rich.text import Text
 
 from wairu.repl.skill_actions import (
+    SKILL_PACK_ACTIONS,
     RecipeError,
     grimoire_skill_source,
     prepare_recipe,
-    recipe_text,
     select_skill,
+    show_published_skill,
     skill_catalog,
+    skill_pack_command,
+    skill_text,
 )
 
 if TYPE_CHECKING:
@@ -2086,11 +2089,16 @@ class REPLCommandHandler:
 
     @command(
         "skills",
+        options=tuple(sorted((*SKILL_PACK_ACTIONS, "run", "show", "use"))),
         help=(
             "/skills               List available skills and recipes\n"
+            "/skills draft NAME SKILL...    Save selected skill text as a reviewable draft\n"
+            "/skills packs         List recent workspace skill packs and drafts\n"
+            "/skills publish DRAFT ENTRY...   Publish selected entries from an exact draft\n"
+            "/skills review [DRAFT [ENTRY]]   Find overlapping skills or inspect a draft\n"
+            "/skills run <ritual>  Review a recipe and render its prompt text\n"
             "/skills show <name>   Show a skill, knowledge document, or rune contract\n"
-            "/skills use <name> <request>   Apply a skill to this turn\n"
-            "/skills run <ritual>  Review a recipe and render its prompt text"
+            "/skills use <name> <request>   Apply a skill to this turn"
         ),
     )
     async def _cmd_skills(self, args: str) -> bool:
@@ -2100,11 +2108,22 @@ class REPLCommandHandler:
         rest = parts[1].strip() if len(parts) > 1 else ""
         if action == "run":
             return await self._skills_run(rest)
+        if action in SKILL_PACK_ACTIONS or (action == "show" and rest.startswith("pack/")):
+            try:
+                report = (
+                    await asyncio.to_thread(show_published_skill, rest)
+                    if action == "show" else await skill_pack_command(self.session, action, rest)
+                )
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                console.print(Text(skill_text(str(exc)), style="red"), soft_wrap=True)
+            else:
+                console.print(Text(skill_text(report)), soft_wrap=True)
+            return True
         if action == "use":
             try:
                 request, selected = await select_skill(self.session, rest)
-            except ValueError as exc:
-                console.print(Text(recipe_text(str(exc))))
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                console.print(Text(skill_text(str(exc))))
             else:
                 await self.session._chat(request, selected_skill=selected)
             return True
@@ -2166,9 +2185,7 @@ class REPLCommandHandler:
             return self._skills_list(source)
         if action == "show":
             return self._skills_show(source, rest)
-        console.print(
-            "[dim]Usage: /skills | /skills show <name> | /skills use <name> <request> | /skills run <ritual>[/dim]"
-        )
+        console.print("[dim]Use /help skills for the available actions.[/dim]")
         return True
 
     def _skills_list(self, source: Any) -> bool:
@@ -2311,7 +2328,7 @@ class REPLCommandHandler:
                 report = await asyncio.to_thread(recipe.render)
                 console.print(Text(report))
         except RecipeError as exc:
-            console.print(Text(recipe_text(str(exc)), style="red"))
+            console.print(Text(skill_text(str(exc)), style="red"))
         return True
 
     async def _confirm(self, question: str) -> bool:

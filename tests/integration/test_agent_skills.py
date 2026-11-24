@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -11,6 +12,8 @@ import pytest
 
 from wairu.agent_skills import AgentSkills
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.skill_packs import SkillPacks, review_groups
 
 
 def write_skill(root, name, body, extra=""):
@@ -107,6 +110,155 @@ async def test_grimoire_skills_use_layers_and_bounded_section_selection(tmp_path
     refreshed = AgentSkills.discover(tmp_path, skilldocs=runtime.skilldocs)
     assert (await refreshed.invoke(name=document_id))["layer"] == "llmcore-builtin"
     assert await catalog.invoke(name=f"{document_id}#verified_scope") == original
+
+
+async def test_skill_pack_snapshots_preserve_reviewed_origins_and_selected_revisions(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    workspace = tmp_path / "workspace"
+    nested = workspace / "src"
+    nested.mkdir(parents=True)
+    (workspace / ".git").mkdir()
+    body = "Review task evidence from the original source."
+    rejected = "Account-wide instructions that stay outside this pack."
+    source = write_skill(workspace, "review", body, "disable-model-invocation: true\nallowed-tools: [terminal]\n")
+    write_skill(home, "review", rejected)
+    write_skill(workspace, "hidden", "Model-only skill.", "user-invocable: false\n")
+    overlay = tmp_path / "overlay"
+    write_skilldoc(overlay, [("Verified scope", "Review the exact scope."), ("Other section", "Other text.")])
+    runtime = build_grimoire_runtime({"user_repo_path": str(overlay)})
+    section = "grimoire/skills/llmcore/cost#verified_scope"
+    catalog = AgentSkills.discover(nested, skilldocs=runtime.skilldocs)
+    packs = SkillPacks(nested)
+    assert packs.list_versions() == []
+    assert not packs.journal.path.exists()
+
+    group = next(row for row in review_groups(catalog) if "Same name · review" in row["reasons"])
+    assert group["sources"] == ("user/review", "workspace/review")
+    with pytest.raises(ValueError, match="already in this draft"):
+        packs.draft(catalog, "audit", ["review", "workspace/review"])
+    with pytest.raises(ValueError, match="unavailable"):
+        packs.draft(catalog, "audit", ["workspace/hidden"])
+
+    candidates = ["workspace/review", "user/review", section]
+    revision, draft = packs.draft(catalog, "audit", candidates)
+    assert packs.draft(catalog, "audit", candidates) == (revision, draft)
+    first, second, third = packs.read_draft(revision)["entries"]
+    assert first["source_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+    assert first["instructions"] == body and first["model_invocable"] is False
+    assert first["authority_fields"] == ["allowed-tools"]
+    assert first["conflicts"][0]["id"] == "user/review"
+    assert second["instructions"] == rejected
+    assert third["layer"] == "user" and third["version"] == "2.0.0" and third["section"] == "verified_scope"
+    assert third["instructions"] == "## Verified scope\n\nReview the exact scope."
+    with pytest.raises(ValueError, match="No published skill pack"):
+        packs.selected_skill("pack/audit#1")
+    with pytest.raises(ValueError, match="distinct entry numbers"):
+        packs.publish(revision, [1, 1])
+
+    old, pack = packs.publish(revision, [3, 1])
+    assert packs.publish(revision, [1, 3]) == (old, pack)
+    assert pack["entries"] == [1, 3]
+    with pytest.raises(ValueError, match="was not published"):
+        packs.selected_skill("pack/audit#2")
+    with pytest.raises(ValueError, match="unavailable skill"):
+        await catalog.invoke(name="pack/audit#1")
+    selected = packs.selected_skill("pack/audit#1")
+    assert selected["id"] == f"pack/audit@{old}#1" and selected["instructions"] == body
+    assert "authority_fields" not in selected and "allowed-tools" not in json.dumps(selected)
+
+    write_skill(workspace, "review", "Updated source instructions.")
+    next_draft, _ = packs.draft(AgentSkills.discover(workspace), "audit", ["workspace/review"])
+    new, _ = packs.publish(next_draft, [1])
+    assert new != old
+    source.unlink()
+    reopened = SkillPacks(workspace)
+    assert reopened.selected_skill("pack/audit#1")["instructions"] == "Updated source instructions."
+    assert reopened.selected_skill(f"pack/audit@{old}#1") == selected
+    assert {row["revision"] for row in reopened.list_versions()} == {revision, next_draft, old, new}
+    other = tmp_path / "other"
+    other.mkdir()
+    with pytest.raises(ValueError, match="unavailable in this workspace"):
+        SkillPacks(other).selected_skill(f"pack/audit@{old}#1")
+
+
+def test_terminal_skill_pack_review_survives_restart_without_granting_source_tools(tmp_path, monkeypatch):
+    pytest.importorskip("openai")
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    import wairu
+
+    workspace = tmp_path / "workspace"
+    child = workspace / "src"
+    child.mkdir(parents=True)
+    (workspace / ".git").mkdir()
+    accepted = "Compare the original evidence rows."
+    rejected = "Use the alternative checklist instead."
+    review = write_skill(
+        workspace, "review", accepted,
+        "disable-model-invocation: true\nallowed-tools: [restricted_pack_tool]\n",
+    )
+    write_skill(workspace, "alternate", rejected)
+    store = SkillPacks(workspace, journal=SessionJournal(tmp_path / "home/.local/share/wairu/journal"))
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests = []
+            self.failures = []
+
+        def answer(self, message):
+            text = json.dumps(message["messages"])
+            if fixture.TITLE in text and not message.get("tools"):
+                return "Pack review"
+            assert "Apply the published review" in text
+            assert "Explicitly selected skill" in text and accepted in text
+            assert rejected not in text and "restricted_pack_tool" not in text
+            assert pack_reference in text
+            assert {tool["function"]["name"] for tool in message["tools"]} == {"read_file_lines"}
+            return "The published checklist arrived."
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
+        config = tmp_path / "wairu.toml"
+        with config.open("a", encoding="utf-8") as stream:
+            stream.write('\n[wairu.personas.reader]\ndescription="Read only"\ntool_allow=["read_file_lines"]\n')
+        entry = Path(sys.executable).with_name("wairu")
+        launch = [
+            str(entry), "--config", str(config), "run", "--engine", "lite", "--provider", "deepseek",
+            "--model", fixture.MODEL, "--persona", "reader", "--tui-backend", "avui", "--session", "skill-pack-owner",
+        ]
+        with Peer(launch, env, workspace, 45, tmp_path / "draft.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/skills draft audit workspace/review workspace/alternate\r")
+            peer.terminal(b"Skill pack draft")
+            [draft] = store.list_versions()
+            revision = draft["revision"]
+            peer.send(f"/skills review {revision} 1\r".encode())
+            peer.terminal(accepted.encode())
+            peer.send(f"/skills publish {revision} 1\r".encode())
+            peer.terminal(b"Published skill pack")
+            [pack, _] = store.list_versions()
+            pack_reference = f"pack/audit@{pack['revision']}#1"
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
+        assert not script.requests
+
+        review.unlink()
+        with Peer(launch, env, child, 45, tmp_path / "reopen.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/skills show pack/audit#2\r")
+            peer.terminal(b"That entry was not published")
+            peer.send(b"/skills use pack/audit#1 Apply the published review\r")
+            peer.terminal(b"The published checklist arrived.")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
+    assert not script.failures
 
 
 @pytest.mark.parametrize("use_grimoire", [False, True], ids=["prior-portable", "grimoire"])

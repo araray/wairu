@@ -5902,6 +5902,27 @@ document and its section IDs. Select one section with
 `/skills use grimoire/skills/llmcore/routing#mental_model Help me choose a route`.
 The model can use the same IDs with `skill`.
 
+### Review and publish a workspace skill pack
+
+Run `/skills review` to find skills with overlapping names, tags, or Grimoire
+namespaces. To group selected procedures, run `/skills draft NAME SKILL...`
+with up to eight local skill IDs or Grimoire documents or sections. The draft
+records the exact text, each source digest, and same-name conflicts. Use
+`/skills review DRAFT 1` with the displayed draft digest to inspect one entry.
+
+Run `/skills publish DRAFT 1 3` to accept entries 1 and 3 for that pack
+revision. `/skills packs` lists recent publications and drafts. Inspect
+the current pack with `/skills show pack/NAME` or apply one entry to a turn
+with `/skills use pack/NAME#1 REQUEST`. Use `pack/NAME@REVISION#1` to select
+an older publication. The selected turn records the exact revision and source
+digest even when you use the short name.
+
+The workspace's private journal stores the snapshots. Packs preserve the
+reviewed instruction text. Supporting files and tool or role declarations
+stay with their original sources. To apply a pack entry, select it explicitly
+with `/skills use`. The turn uses its current tool and approval policy.
+[Skill pack design](docs/SKILL_PACK_REVIEW.md)
+
 ### Grimoire skills & recipes (F8, opt-in)
 
 Set `enabled = true` under `[wairu.grimoire.skills]`. Set
