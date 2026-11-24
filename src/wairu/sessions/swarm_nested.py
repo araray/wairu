@@ -12,6 +12,7 @@ from wairu.sessions.swarm_routes import read_member_route
 TOOL = "delegate_review"
 MAX_NESTED_REVIEWERS = 16
 MAX_NESTED_DEPTH = 3
+NESTED_COMPACTION_VERSION = 1
 
 
 def validate_nested_limit(value):
@@ -47,12 +48,19 @@ def nested_binding(opened):
         if not grant:
             raise ValueError("Nested depth requires a root reviewer allowance")
         grant["nested_depth"] = validate_nested_depth(opened["nested_depth"])
+    compaction = {}
+    if "nested_compaction" in opened:
+        version = opened["nested_compaction"]
+        if (type(version) is not int or version != NESTED_COMPACTION_VERSION
+                or not opened.get("worker_compaction") or (not grant and "root_batch" not in effect)):
+            raise ValueError("Invalid nested compaction policy")
+        compaction = {"nested_compaction": version, "worker_compaction": contract_digest(opened["worker_compaction"])}
     if "root_batch" in effect:
         inherited = "depth" in effect
         if inherited != ("parent_batch" in effect) or inherited != ("nested_depth" in grant) or (not inherited and grant):
             raise ValueError("Invalid nested review policy version")
-        return contract_digest({"effect": effect, "readers": readers, **grant})
-    return contract_digest({"readers": readers, **grant}) if grant else None
+        return contract_digest({"effect": effect, "readers": readers, **grant, **compaction})
+    return contract_digest({"readers": readers, **grant, **compaction}) if grant else None
 
 
 def _batch_manifest(db, receipt, batch):
@@ -83,6 +91,9 @@ def _worker(db, receipt, effect, *, current, retry_unknown=False):
     grant = root_manifest.get("nested_reviewers")
     if not grant or "root_batch" in (root_manifest.get("parent_effect") or {}):
         raise ValueError("Nested review has no matching root grant")
+    inherited_compaction = root_manifest.get("nested_compaction")
+    if "nested_compaction" in root_manifest and nested_binding(root_manifest) != root_manifest.get("nested_binding"):
+        raise ValueError("The root's nested compaction binding changed")
     depth_limit = root_manifest.get("nested_depth")
     if depth > (depth_limit or 1) or ("depth" in effect) != (depth_limit is not None):
         raise ValueError("Nested review exceeds its recorded depth grant")
@@ -100,6 +111,8 @@ def _worker(db, receipt, effect, *, current, retry_unknown=False):
             ancestry.get("root_batch") != root or ancestry.get("depth") != depth - 1
             or manifest.get("nested_depth") != depth_limit or manifest.get("nested_reviewers") != grant
             or manifest.get("budget_id") != root_manifest["budget_id"]
+            or manifest.get("nested_compaction") != inherited_compaction
+            or manifest.get("worker_compaction") != (root_manifest.get("worker_compaction") if inherited_compaction else None)
         ):
             raise ValueError("Nested review has no matching immediate parent")
         if not current:
@@ -128,6 +141,7 @@ def _worker(db, receipt, effect, *, current, retry_unknown=False):
         nested_reviewers=grant,
         nested_depth=depth_limit,
         nested_parent=ancestry,
+        nested_compaction=inherited_compaction,
         task_board=manifest.get("task_board"),
     )
     if source.turn_id(iteration) != effect["turn"]:
@@ -139,7 +153,10 @@ def _worker(db, receipt, effect, *, current, retry_unknown=False):
 
 def fence_nested_owner(db, worker):
     receipt = SimpleNamespace(workspace=worker.workspace, parent=worker.parent, id=worker.batch, journal=worker.journal)
-    _worker(db, receipt, worker.nested_parent, current=True, retry_unknown=worker.retry_unknown)
+    source, _ = _worker(db, receipt, worker.nested_parent, current=True, retry_unknown=worker.retry_unknown)
+    if (worker.nested_compaction != source.nested_compaction
+            or worker.compaction != (source.compaction if source.nested_compaction else None)):
+        raise ValueError("The nested worker's compaction policy differs from its parent")
     _require_pending(db, worker.nested_parent)
 
 
@@ -195,9 +212,11 @@ def nested_parent_start(db, receipt, effect, opened=None, *, current=False, retr
             or opened.get("nested_reader_catalog") != root["nested_reader_catalog"]
             or opened.get("nested_depth") != source.nested_depth
             or opened.get("nested_reviewers") != (source.nested_reviewers if source.nested_depth is not None else None)
+            or opened.get("nested_compaction") != source.nested_compaction
+            or opened.get("worker_compaction") != (source.compaction if source.nested_compaction else None)
             or any(name in opened for name in (
                 "peer_group", "peer_messages", "fork", "continuations", "member_worktrees", "task_board",
-                "wake_request", "worker_compaction",
+                "wake_request",
             ))
         ):
             raise ValueError("Nested review differs from the delegating worker's scope")

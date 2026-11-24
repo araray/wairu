@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_nested import (
+    NESTED_COMPACTION_VERSION,
     nested_parent_start,
     validate_nested_depth,
     validate_nested_limit,
@@ -25,7 +26,7 @@ def validate_swarm_scope(scope, session):
     flags = {"allow_fork", "allow_peers", "guarded_streams"}
     grants = {"routes", "roles"}
     selectors = {"peer_group", "budget_id"}
-    optional = {"worktree_grants", "worker_compaction", "nested_reviewers", "nested_depth", "task_board", "task_proposals",
+    optional = {"worktree_grants", "worker_compaction", "nested_reviewers", "nested_depth", "nested_compaction", "task_board", "task_proposals",
                 "worker_preset", "worker_preset_routes", "worker_default"}
     if not isinstance(scope, dict) or set(scope) - optional != flags | grants | selectors | {"history"}:
         raise ValueError("Invalid recorded swarm scope")
@@ -82,6 +83,11 @@ def validate_swarm_scope(scope, session):
         validate_nested_depth(scope["nested_depth"])
         if "nested_reviewers" not in scope:
             raise ValueError("Nested depth requires --nested-reviewers")
+    if "nested_compaction" in scope and (
+        type(scope["nested_compaction"]) is not int or scope["nested_compaction"] != NESTED_COMPACTION_VERSION
+        or not {"nested_reviewers", "worker_compaction"} <= scope.keys()
+    ):
+        raise ValueError("Nested compaction requires a recorded nested review and compaction grant")
     if (history := scope["history"]) is not None:
         if (not scope["allow_fork"] or not isinstance(history, dict)
             or set(history) != {"session", "message_ids", "digest", "provider", "model"}
@@ -193,6 +199,8 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
             raise ValueError("Worker compaction differs from the recorded parent grant")
         if any(opened.get(field) != scope.get(field) for field in ("nested_reviewers", "nested_depth")):
             raise ValueError("Nested capacity or depth differs from the recorded parent grant")
+        if opened.get("nested_compaction") != scope.get("nested_compaction"):
+            raise ValueError("Nested compaction differs from the recorded parent grant")
         if opened.get("task_board") != scope.get("task_board"):
             raise ValueError("Task board differs from the recorded parent grant")
         if any(opened.get(field) != scope.get(field) for field in ("worker_preset", "worker_preset_routes")):

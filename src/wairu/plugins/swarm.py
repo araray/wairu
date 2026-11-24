@@ -32,6 +32,7 @@ from wairu.sessions.swarm_nested import (
     TOOL as NESTED_REVIEW_TOOL,
 )
 from wairu.sessions.swarm_nested import (
+    NESTED_COMPACTION_VERSION,
     nested_binding,
     validate_nested_depth,
     validate_nested_limit,
@@ -170,6 +171,7 @@ class LocalSwarm:
         self.worker_compaction = None
         self.nested_reviewers: int | None = None
         self.nested_depth: int | None = None
+        self.nested_compaction: int | None = None
         self.role_grants: tuple[str, ...] = ()
         self.worker_preset: dict | None = None
         self._preset_routes: dict[str, WorkerRoute] = {}
@@ -341,6 +343,7 @@ class LocalSwarm:
         self.worker_compaction = compaction
         self.nested_reviewers = nested_reviewers if enabled else None
         self.nested_depth = nested_depth if enabled else None
+        self.nested_compaction = NESTED_COMPACTION_VERSION if self.nested_reviewers and compaction else None
         self.peer_group = peer_group if enabled else None
         self.task_board = task_board if enabled else None
         self.task_proposals = task_proposals if enabled else None
@@ -627,14 +630,17 @@ class LocalSwarm:
             **({"worker_compaction": self.worker_compaction} if self.worker_compaction else {}),
             **({"nested_reviewers": self.nested_reviewers} if self.nested_reviewers else {}),
             **({"nested_depth": self.nested_depth} if self.nested_depth is not None else {}),
+            **({"nested_compaction": self.nested_compaction} if self.nested_compaction is not None else {}),
             **({"task_board": self.task_board} if self.task_board else {}),
             **({"task_proposals": self.task_proposals} if self.task_proposals else {}),
         }
 
     def restore_recorded_scope(self, scope: dict) -> None:
         validate_swarm_scope(scope, self.dispatcher.session_id)
-        self.set_enabled(True, **{key: value for key, value in scope.items() if key not in {"history", "worker_compaction"}})
+        self.set_enabled(True, **{key: value for key, value in scope.items()
+                                 if key not in {"history", "worker_compaction", "nested_compaction"}})
         self.worker_compaction = scope.get("worker_compaction")
+        self.nested_compaction = scope.get("nested_compaction")
         if history := scope["history"]:
             self._history = ParentHistory(**{**history, "message_ids": tuple(history["message_ids"])})
         if self.recorded_scope() != scope:
@@ -1114,7 +1120,9 @@ class LocalSwarm:
                     }
                 schedule = self._can_schedule()
                 compaction = None
-                if _wake_request:
+                if nested_parent:
+                    compaction = _delegating_worker.compaction if _delegating_worker.nested_compaction else None
+                elif _wake_request:
                     compaction = await asyncio.to_thread(
                         wake_compaction, self.journal, receipt.workspace, receipt.parent, _wake_request,
                     )
@@ -1187,7 +1195,12 @@ class LocalSwarm:
                             nested["nested_depth"] = _delegating_worker.nested_depth
                     elif self.nested_depth is not None:
                         nested["nested_depth"] = self.nested_depth
-                    nested["nested_binding"] = nested_binding({**nested, "parent_effect": _parent_effect})
+                    compaction_version = _delegating_worker.nested_compaction if nested_parent else self.nested_compaction
+                    if compaction_version is not None:
+                        nested["nested_compaction"] = compaction_version
+                    nested["nested_binding"] = nested_binding({
+                        **nested, "parent_effect": _parent_effect, "worker_compaction": compaction,
+                    })
                 preset_admission = {
                     "worker_preset": self.worker_preset,
                     "member_profiles": [None] * len(sources) + worker_names,
@@ -1265,6 +1278,7 @@ class LocalSwarm:
                     nested_reviewers=nested.get("nested_reviewers"),
                     nested_depth=nested.get("nested_depth"),
                     nested_parent=nested_parent,
+                    nested_compaction=nested.get("nested_compaction"),
                     guarded_steering=guarded and steering,
                     guarded_peers=guarded_peers,
                     task_board=self.task_board,
@@ -1612,6 +1626,7 @@ class LocalSwarm:
                     nested_reviewers=manifest.get("nested_reviewers"),
                     nested_depth=manifest.get("nested_depth"),
                     nested_parent=nested_parent,
+                    nested_compaction=manifest.get("nested_compaction"),
                     checkouts=checkouts,
                     worktree_scope=worktree_scope,
                     worktree_system=manifest.get("worktree_system"),
@@ -1868,6 +1883,7 @@ class LocalSwarm:
         nested_reviewers: int | None = None,
         nested_depth: int | None = None,
         nested_parent: dict | None = None,
+        nested_compaction: int | None = None,
         retry_unknown: bool = False,
         attached_retry: bool = False,
         recover_existing: bool = False,
@@ -1971,6 +1987,7 @@ class LocalSwarm:
                     nested_reviewers=nested_reviewers,
                     nested_depth=nested_depth,
                     nested_parent=nested_parent,
+                    nested_compaction=nested_compaction,
                 )
                 for ordinal, route, prefix in zip(
                     ordinals, routes or [None] * len(items), histories or [history] * len(items), strict=True,

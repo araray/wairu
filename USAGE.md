@@ -970,6 +970,12 @@ is one. Nested reviewers inherit the delegating worker's reader grants, review
 system, route or pool, and workspace budget. Each admitted child uses one slot
 from the same 1–16 reviewer allowance across the whole tree.
 
+If `[wairu.swarm_compaction]` is enabled when the parent turn is recorded,
+the approved tree inherits that exact compaction policy. In model mode every
+descendant uses the same pinned summary destination and summary budget. A
+child starts with its own assignment and compacts the history it builds from
+that assignment. Recovery reuses any handoff the child already published.
+
 `wairu swarm tree BATCH --text` shows the whole review tree from any of its
 batches. In AVUI, `/swarm tree BATCH` opens the same view. The timeline for
 each batch shows the originating worker and exact tool receipt.
