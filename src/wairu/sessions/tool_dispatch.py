@@ -1924,6 +1924,8 @@ class ToolDispatcher:
         max_tool_rounds: int = 5,
         provider: Optional[str] = None,
         model: Optional[str] = None,
+        manual_route: bool = False,
+        effort: str | None = None,
         attachments: Optional[list[dict[str, Any]]] = None,
         attachment_references: bool = False,
         receipts: CodingReceipts | None = None,
@@ -1958,6 +1960,15 @@ class ToolDispatcher:
             A :class:`ToolTurnResult`.
         """
         worker_turn = receipts if isinstance(receipts, RecordedWorkerTurn) else None
+        route_options: dict[str, Any] = {}
+        if manual_route:
+            from wairu.repl.route_picker import route_request
+
+            if not provider or not model or self._coding_pool or self._member_route or self._spend_guard:
+                raise UnsettledTurn("contract_changed", "The manual model selection requires a direct route")
+            if not self._supports_chat_field("target") or (effort and not _accepts_kwarg(self._llmcore.chat, "effort")):
+                raise UnsettledTurn("contract_changed", "This llmcore client cannot pin the selected model and effort")
+            route_options = route_request(self._llmcore, provider, model, effort)
         if response_schema and not response_repair_instruction:
             raise ValueError("Structured output requires a correction instruction")
         if receipts and (
@@ -2244,6 +2255,8 @@ class ToolDispatcher:
                 "exclusive": sorted(exclusive),
                 "tools": _runtime_tool_contract(advertised),
             }
+            if route_options:
+                runtime["manual_route"] = route_options
             if deferred:
                 runtime["deferred_tools"] = {"version": 2 if schema_budget else 1, "names": sorted(deferred.definitions)}
             if schema_budget:
@@ -2454,6 +2467,7 @@ class ToolDispatcher:
                 try:
                     chat_options = {
                         "tools": llmcore_tools, "provider": provider, "model": model, **request_options,
+                        **({"route_options": route_options} if route_options else {}),
                         **({"single_attempt": True} if steered else {}),
                         **({"history_handoff": handoff} if handoff is not None else {}),
                         **({"request_guidance": guidance} if guidance is not None else {}),
@@ -4885,6 +4899,7 @@ class ToolDispatcher:
         tools: Optional[list[Any]],
         provider: Optional[str] = None,
         model: Optional[str] = None,
+        route_options: dict[str, Any] | None = None,
         extra_messages: Optional[list[Any]] = None,
         window_record_text: Optional[str] = None,
         single_attempt: bool = False,
@@ -4922,6 +4937,7 @@ class ToolDispatcher:
                 tools=tools,
                 provider=provider,
                 model=model,
+                **({"route_options": route_options} if route_options else {}),
                 extra_messages=extra_messages,
                 window_record_text=window_record_text,
                 **({"required_tool_result_ids": required_tool_result_ids} if required_tool_result_ids else {}),
@@ -4937,6 +4953,7 @@ class ToolDispatcher:
                 save_session=True,
                 provider=provider,
                 model=model,
+                **({"route_options": route_options} if route_options else {}),
                 extra_messages=extra_messages,
                 **({"required_tool_result_ids": required_tool_result_ids} if required_tool_result_ids else {}),
                 **({"require_inline_images": True} if require_inline_images else {}),
@@ -4971,6 +4988,7 @@ class ToolDispatcher:
         pass_staged: bool = False,
         provider: Optional[str] = None,
         model: Optional[str] = None,
+        route_options: dict[str, Any] | None = None,
         extra_messages: Optional[list[Any]] = None,
         required_tool_result_ids: tuple[str, ...] = (),
         require_inline_images: bool = False,
@@ -5021,6 +5039,7 @@ class ToolDispatcher:
             "enable_rag": False,
             "save_session": save_session,
             "tools": tools,
+            **(route_options or {}),
         }
         if pass_staged:
             kwargs["explicitly_staged_items"] = staged
@@ -5368,6 +5387,7 @@ class ToolDispatcher:
         tools: Optional[list[Any]],
         provider: Optional[str] = None,
         model: Optional[str] = None,
+        route_options: dict[str, Any] | None = None,
         extra_messages: Optional[list[Any]] = None,
         window_record_text: Optional[str] = None,
         required_tool_result_ids: tuple[str, ...] = (),
@@ -5429,6 +5449,7 @@ class ToolDispatcher:
                 pass_staged=True,
                 provider=provider,
                 model=model,
+                **({"route_options": route_options} if route_options else {}),
                 extra_messages=extra_messages,
                 **({"required_tool_result_ids": required_tool_result_ids} if required_tool_result_ids else {}),
             )

@@ -13,6 +13,7 @@ Covers:
 """
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -190,6 +191,14 @@ class TestModelCommand:
         mock_session = MagicMock()
         mock_session.session_id = "test-session"
         mock_session._goal_manager = None
+        mock_session._record_coding_turns = False
+        mock_session.recorded_pool_name = None
+        mock_session.reasoning_effort = None
+        mock_session._llmcore = SimpleNamespace(
+            get_available_providers=lambda: ["ollama"],
+            get_provider=lambda name: SimpleNamespace(default_model="qwen3:1.7b"),
+            get_chat_model_card=lambda provider, model: None,
+        )
         mock_session.get_session_info.return_value = {
             "session_id": "test-session",
             "turn_count": 5,
@@ -204,8 +213,8 @@ class TestModelCommand:
         return REPLCommandHandler(mock_session)
 
     async def test_model_show_uses_session_info(self, handler):
-        """/model with no args calls get_session_info() to display values."""
-        result = await handler.handle("/model")
+        """/model show calls get_session_info() to display values."""
+        result = await handler.handle("/model show")
         assert result is True
         # Verify get_session_info was called (not just self.model directly)
         handler.session.get_session_info.assert_called()

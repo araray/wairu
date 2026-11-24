@@ -1,0 +1,209 @@
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import pytest
+
+from wairu.repl.usage_stats import status_rows, usage_rows
+from wairu.sessions.usage import UsageTally
+
+
+class StoredUsage:
+    def __init__(self, chat=None, darwin=None, context=None):
+        self.sessions = {"attached": chat, "repl-darwin-owner": darwin}
+        self.context = context
+        self.session_reads = []
+        self.price_checks = []
+
+    async def get_session(self, session_id):
+        self.session_reads.append(session_id)
+        return self.sessions[session_id]
+
+    def get_last_interaction_context_info(self, session_id):
+        assert session_id == "attached"
+        return self.context
+
+    def estimate_cost(self, **counts):
+        self.price_checks.append(counts)
+        rates = {"alpha": 0.001, "beta": 0.002}
+        rate = rates.get(counts["provider_name"])
+        source = "model_card" if rate is not None else "unavailable"
+        price = (rate or 0) * (counts["prompt_tokens"] - counts["cached_tokens"] + counts["completion_tokens"])
+        return SimpleNamespace(pricing_source=source, total_cost=price, currency="USD")
+
+
+def assistant(timestamp=None, **metadata):
+    return SimpleNamespace(role="assistant", timestamp=timestamp, metadata=metadata, content="private body")
+
+
+def session(client=None, *, tally=None, intent=None, **state):
+    info = {"session_id": "owner", "engine": "lite", "turn_count": 3, "provider": "next", "model": "choice"}
+    info.update(intent or {})
+    return SimpleNamespace(
+        _llmcore=client, _tool_dispatcher=SimpleNamespace(session_id="attached", usage_tally=tally),
+        llmcore_session_id="older", get_session_info=lambda: info, **state,
+    )
+
+
+@pytest.mark.asyncio
+async def test_saved_usage_prices_each_serving_route_and_reports_cache_coverage_after_resume():
+    chat = SimpleNamespace(messages=[
+        assistant("2026-08-01T12:00:00Z", provider="alpha", configured_instance="office", model="same",
+                  prompt_tokens=120, completion_tokens=20, cached_tokens=80, cache_write_tokens=5,
+                  token_usage_source="provider"),
+        assistant("2026-08-01T12:01:05Z", provider="beta", model="same", prompt_tokens=110, completion_tokens=30),
+        assistant(provider="local", model="unpriced", prompt_tokens=5, completion_tokens=0),
+        assistant(provider="broken", model="partial", prompt_tokens=10, completion_tokens=True, cached_tokens=80),
+        assistant(),
+    ])
+    client = StoredUsage(chat)
+    rows = dict(await usage_rows(session(client), "session"))
+    assert rows["Saved conversation"] == "4 records · 2 locally estimated, 1 provider-reported, 1 incomplete"
+    assert rows["Recorded input / output"] == "245 / 50 tokens · 295 total"
+    assert rows["Provider-reported subtotal"] == "140 tokens"
+    assert rows["Recorded cache read"] == "80 tokens · 1/4 records · 66.7% of input where known"
+    assert rows["Recorded cache write"] == "5 tokens · 1/4 records"
+    assert rows["Model-card estimate"].startswith("$0.3400 USD · 2/4 priced")
+    assert rows["Recorded interaction span"] == "1m 5s · 2/4 timestamped"
+    assert rows["office/same"].startswith("1 record · 120 in / 20 out · $0.0600")
+    assert rows["beta/same"].startswith("1 record · 110 in / 30 out · $0.2800")
+    assert rows["Provider quota"] == "Unavailable in local usage"
+    assert "private body" not in str(rows)
+    assert client.price_checks[0]["cache_write_tokens"] == 5
+    assert client.session_reads == ["attached", "repl-darwin-owner"]
+
+
+@pytest.mark.asyncio
+async def test_provider_receipt_overrides_estimates_and_distinguishes_reported_fees():
+    chat = SimpleNamespace(messages=[
+        assistant(provider="alpha", model="cache", prompt_tokens=15, completion_tokens=2,
+                  llmcore_provider_usage={"version": 1, "prompt_tokens": 120, "completion_tokens": 20,
+                                          "cached_tokens": 80, "cache_write_tokens": 10,
+                                          "cache_write_in_prompt": True, "reported_cost_usd": 0.15,
+                                          "provider": "ignored"}),
+        assistant(provider="alpha", model="cache", prompt_tokens=7, completion_tokens=1,
+                  llmcore_provider_usage={"version": 1, "prompt_tokens": 80, "completion_tokens": 10,
+                                          "cache_write_tokens": 15}),
+        assistant(provider="alpha", model="cache", prompt_tokens=3, completion_tokens=1,
+                  llmcore_provider_usage={"version": 2, "prompt_tokens": 500, "completion_tokens": 500}),
+    ])
+    client = StoredUsage(chat)
+    rows = dict(await usage_rows(session(client), "session"))
+    assert rows["Saved conversation"] == "3 records · 1 locally estimated, 2 provider-reported"
+    assert rows["Recorded input / output"] == "203 / 31 tokens · 234 total"
+    assert rows["Provider-reported subtotal"] == "230 tokens"
+    assert rows["Provider-reported fees"] == "$0.150000 USD · 1/3 reported"
+    assert rows["Model-card estimate"].startswith("$0.0540 USD · 2/3 priced")
+    assert client.price_checks[0]["provider_name"] == "alpha"
+    assert client.price_checks[0]["prompt_tokens"] == 110
+    assert client.price_checks[0]["cache_write_tokens"] == 10
+
+
+@pytest.mark.asyncio
+async def test_usage_scopes_keep_live_worker_tally_out_of_saved_history():
+    chat = SimpleNamespace(messages=[assistant(provider="alpha", model="a", prompt_tokens=16, completion_tokens=4)])
+    client = StoredUsage(chat)
+    tally = UsageTally()
+    tally.begin_turn()
+    tally.record_call(16, 4, cost_usd=0.002)
+    tally.record_unmetered()
+    worker = UsageTally()
+    worker.record_call(7, 3)
+    tally.merge_session(worker)
+
+    current = session(client, tally=tally)
+    rows = dict(await usage_rows(current, "run"))
+    assert not client.session_reads
+    assert rows["This run · Lite calls"] == "2 (+1 unmetered)"
+    assert rows["This run · input / output"] == "23 / 7 tokens"
+    assert "1/3 priced" in rows["This run · estimate"]
+    assert "Last turn · Lite" not in rows
+
+    last = dict(await usage_rows(current, "last"))
+    assert not client.session_reads
+    assert last["Last turn · Lite"].startswith("in 16 / out 4")
+    assert "1/2 priced" in last["Last turn · estimate"]
+    assert "This run · Lite calls" not in last
+
+    default = dict(await usage_rows(current))
+    assert default["Recorded input / output"] == "16 / 4 tokens · 20 total"
+    assert default["This run · input / output"] == "23 / 7 tokens"
+    assert (await usage_rows(session(client), "last"))[0][1] == "No live usage in this process"
+
+
+@pytest.mark.asyncio
+async def test_status_shows_selected_and_saved_served_routes_and_recorded_runtime(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    chat = SimpleNamespace(messages=[assistant(provider="beta", configured_instance="fallback", model="known",
+                                              reported_model="known-2026\x1b[test]")])
+    details = SimpleNamespace(provider="beta", model="known", max_context_length=800, final_token_count=200,
+                              tool_schema_tokens=40)
+
+    async def pending():
+        return "turn-42"
+
+    async def plan():
+        return {"state": "active"}
+
+    current = session(StoredUsage(chat, context=details), intent={"effort": "high"}, _record_coding_turns=True,
+                      _pending_recorded_turn=pending, _session_plan=plan, _recorded_budget="budget-1",
+                      accepts_attached_prompts=True, active_persona=SimpleNamespace(name="review"),
+                      _swarm=SimpleNamespace(enabled=True))
+    rows = dict(await status_rows(current))
+    assert rows["Wairu"]
+    assert rows["Workspace"] == str(tmp_path)
+    assert rows["Model route"] == "next/choice"
+    assert rows["Last saved chat route"] == "fallback/known · reported as known-2026�[test]"
+    assert rows["Reasoning effort"] == "high"
+    assert rows["Recorded turns"] == "On"
+    assert rows["Attached conversation"] == "attached"
+    assert rows["Plan"] == "active"
+    assert rows["Swarm"] == "On"
+    assert rows["Spending budget"] == "budget-1"
+    assert rows["Pending recorded turn"] == "turn-42"
+    assert rows["Last context"] == "240/800 tokens (30%) · local estimate · beta/known"
+
+
+@pytest.mark.asyncio
+async def test_stats_are_safe_without_live_or_saved_usage():
+    current = session()
+    rows = dict(await usage_rows(current))
+    assert rows["Saved conversation"] == "No persisted call usage available"
+    assert rows["Last context"] == "Unavailable in this process"
+    assert not any("USD" in value for value in rows.values())
+    with pytest.raises(ValueError, match=r"/usage .*session\|run\|last"):
+        await usage_rows(current, "--world")
+    with pytest.raises(ValueError, match=r"/status"):
+        await status_rows(current, "extra")
+
+
+@pytest.mark.asyncio
+async def test_repl_darwin_turn_persists_phase_usage_for_session_view(monkeypatch):
+    from wairu.repl.session import REPLSession
+    from wairu.sessions import darwin_stream
+
+    class Agents(StoredUsage):
+        async def record_agent_usage(self, session_id, records):
+            self.recorded = records
+            self.sessions[session_id] = SimpleNamespace(metadata={
+                "interactions": [{**record, "source": "darwin"} for record in records],
+            })
+
+    async def drive(*args, agent_state, **kwargs):
+        phase = SimpleNamespace(provider="alpha", model="a", prompt_tokens=40, completion_tokens=5,
+                                cached_tokens=20, cache_write_tokens=8)
+        agent_state.iterations.append(SimpleNamespace(
+            think_output=SimpleNamespace(usage=phase), completed_at=datetime(2026, 8, 1, tzinfo=timezone.utc),
+        ))
+        agent_state.final_answer = "settled"
+        yield {"is_final": True}
+
+    monkeypatch.setattr(darwin_stream, "stream_cognitive_updates", drive)
+    monkeypatch.setattr("wairu.repl.session.format_darwin_stream_line", lambda update: "")
+    instance = REPLSession(session_id="owner", engine="darwin", enable_tui=False)
+    client = instance._llmcore = Agents()
+    assert await instance._run_darwin_turn("work", object()) == "settled"
+    assert client.recorded[0]["timestamp"] == "2026-08-01T00:00:00+00:00"
+    rows = dict(await usage_rows(session(client), "session"))
+    assert rows["Saved Darwin phases"] == "1 record · 1 Darwin phase"
+    assert rows["Recorded cache read"] == "20 tokens · 1/1 records · 50.0% of input where known"
+    assert rows["Recorded cache write"] == "8 tokens · 1/1 records"

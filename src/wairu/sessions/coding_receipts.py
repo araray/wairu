@@ -534,6 +534,18 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Missing authorized context recovery target")
             elif "context_retry_target" in body:
                 raise ValueError("Unsupported context recovery target receipt version")
+            options = body.get("options")
+            if isinstance(options, dict) and {"manual_route", "effort"} & options.keys():
+                from wairu.repl.route_picker import EFFORTS
+
+                if (
+                    self.stream_category != "coding" or version not in _INTERACTIVE_VERSIONS or "budget_id" in body
+                    or options.get("manual_route") is not True
+                    or any(not isinstance(body.get(key), str) or options.get(key) != body[key]
+                           for key in ("provider", "model"))
+                    or ("effort" in options and (options["effort"] not in EFFORTS or "context_retry_target" in body))
+                ):
+                    raise ValueError("Invalid recorded direct route and reasoning effort")
             if version == HANDOFF_RECEIPT_VERSION or (
                 (version in (*_INSTRUCTION_VERSIONS, *_COMPACTION_VERSIONS) or worker_context) and "history_handoff" in body
             ):

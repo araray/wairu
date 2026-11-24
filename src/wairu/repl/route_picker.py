@@ -1,0 +1,358 @@
+"""Local model selection shared by the terminal and AVUI."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any
+
+EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+_CHAT_TYPES = ("chat", "multimodal")
+_INSTANCE = re.compile(r"[\w.-]+")
+_MODEL = re.compile(r"[^\s?#\x00-\x1f\x7f]+")
+_PAGE = 24
+_NEEDS_KEY = {"missing", "locked"}
+
+
+@dataclass(frozen=True)
+class RouteChoice:
+    provider: str
+    model: str
+    effort: str | None = None
+
+    def __str__(self) -> str:
+        return f"{self.provider}:{self.model} · effort {self.effort or 'default'}"
+
+
+@dataclass(frozen=True)
+class ProviderChoice:
+    name: str
+    credential: str
+
+    @property
+    def needs_key(self) -> bool:
+        return self.credential in _NEEDS_KEY
+
+    def __str__(self) -> str:
+        return f"{self.name} · {self.credential}" + (" · add key" if self.needs_key else "")
+
+
+def current_route(session) -> RouteChoice:
+    info = session.get_session_info()
+    return RouteChoice(info["provider"], info["model"], getattr(session, "reasoning_effort", None))
+
+
+def _provider(llm, name):
+    if name not in llm.get_available_providers():
+        raise ValueError("Provider is unavailable. Check its credentials with /auth or its local configuration.")
+    return llm, llm.get_provider(name)
+
+
+def _card(llm, provider, model):
+    if lookup := getattr(llm, "get_chat_model_card", None):
+        return lookup(provider, model)
+    return llm.get_model_card(provider.get_name(), model)
+
+
+def route_candidates(session, provider: str | None = None, *, draft_client=None) -> list[str]:
+    """Read configured instance names or local text model IDs without network discovery."""
+    from wairu.credentials import configured_providers
+
+    llm = draft_client if draft_client is not None else getattr(session, "_llmcore", None)
+    current_instances = set(llm.get_available_providers()) if llm is not None else set()
+    if provider is None:
+        available = current_instances | configured_providers(session).keys()
+        current = current_route(session).provider
+        return sorted(available, key=lambda name: (name != current, name))
+    if provider not in current_instances:
+        from llmcore.model_cards import get_model_card_registry
+
+        configured = configured_providers(session)
+        if provider not in configured:
+            raise ValueError("Unknown provider instance. Configure it in llmcore or select one with /provider.")
+        entry = configured[provider]
+        registry = get_model_card_registry()
+        adapter = entry.get("type") or provider
+        cards_by_id = {card.model_id: card for name in dict.fromkeys((adapter, provider))
+                       for card in registry.list_cards(provider=name)}
+        cards = list(cards_by_id.values())
+        default = entry.get("default_model")
+    else:
+        _, instance = _provider(llm, provider)
+        if listing := getattr(llm, "list_chat_model_cards", None):
+            cards = listing(instance)
+        else:
+            cards = llm.list_model_cards(provider_name=instance.get_name())
+        default = instance.default_model
+    models = {
+        c.model_id for c in cards
+        if c.model_type in _CHAT_TYPES and getattr(c, "status", None) != "retired"
+    }
+    excluded = {c.model_id for c in cards if c.model_id not in models}
+    current = current_route(session)
+    preferred = [current.model] if current.provider == provider and current.model != "default" else []
+    preferred.append(default)
+    defaults = list(dict.fromkeys(model for model in preferred if model and model not in excluded))
+    return [*defaults, *sorted(models.difference(defaults), key=str.casefold)]
+
+
+async def provider_choices(session) -> list[ProviderChoice]:
+    from wairu.credentials import credential_states
+
+    states = await asyncio.to_thread(credential_states, session)
+    choices = [ProviderChoice(name, states.get(name, "configured")) for name in route_candidates(session)]
+    return sorted(choices, key=lambda row: row.needs_key or row.credential == "external setup")
+
+
+async def ensure_provider_credential(session, name: str) -> None:
+    """Only enter the hidden credential workflow when the user selects this provider."""
+    from wairu.credentials import credential_states, register_provider_credential
+
+    if (await asyncio.to_thread(credential_states, session)).get(name) in _NEEDS_KEY:
+        saved, message = await register_provider_credential(session, name)
+        if not saved:
+            entry = configured_credential_env(session, name) if message != "Credential setup cancelled." else None
+            raise ValueError(message + (f" You can export {entry} and reopen Wairu." if entry else ""))
+
+
+def configured_credential_env(session, name: str) -> str | None:
+    from wairu.credentials import provider_credential_env
+
+    return provider_credential_env(session, name)
+
+
+async def prepare_provider_selection(session, provider: str):
+    """Load a catalog for a selected provider while the current route stays active."""
+    await ensure_provider_credential(session, provider)
+    llm = getattr(session, "_llmcore", None)
+    if llm is None:
+        return await _new_client(session, provider, None)
+    if provider not in llm.get_available_providers():
+        await session._ensure_provider_ready(provider)
+    _provider(llm, provider)
+    return None
+
+
+async def _new_client(session, provider, model):
+    if provider not in route_candidates(session):
+        raise ValueError("Unknown provider instance. Configure it in llmcore or select one with /provider.")
+    try:
+        return await session._build_route_client(provider, model)
+    except Exception as exc:
+        raise ValueError("Could not start the selected provider. Check its credentials with /auth.") from exc
+
+
+async def close_provider_draft(session, client) -> None:
+    if client is not None and getattr(session, "_llmcore", None) is not client:
+        await client.close()
+
+
+def _effort_unavailable(session) -> str | None:
+    if getattr(session, "recorded_pool_name", None) or getattr(session, "_recorded_budget", None):
+        return "This run uses budget-admitted routes. Select their effort when configuring the route."
+    if getattr(session, "active_engine", "lite") != "lite":
+        return "Explicit reasoning effort requires /engine lite."
+    settings = getattr(session, "_wairu_config_section", None)
+    if getattr(session, "_record_coding_turns", False) and settings is not None:
+        compaction = settings("compaction")
+        if compaction.get("reactive") and compaction.get("retry_target"):
+            return "Explicit reasoning effort requires the original route throughout the turn."
+    return None
+
+
+def _adapter(instance) -> str:
+    # Named provider instances need the adapter namespace for capability metadata.
+    try:
+        from llmcore.providers.base import adapter_name
+    except ImportError:
+        return instance.get_name()
+    return adapter_name(instance)
+
+
+def effort_choices(session, provider: str, model: str, *, draft_client=None) -> tuple[str, ...]:
+    """Read canonical effort levels and narrow them with route-specific model metadata."""
+    llm = draft_client if draft_client is not None else getattr(session, "_llmcore", None)
+    if llm is None or provider not in llm.get_available_providers() or _effort_unavailable(session):
+        return ("default",)
+    return _effort_choices(llm, provider, model)
+
+
+def _effort_choices(llm, provider: str, model: str) -> tuple[str, ...]:
+    _, instance = _provider(llm, provider)
+    supported = instance.get_supported_parameters(model).get("effort")
+    if not isinstance(supported, dict):
+        return ("default",)
+    card = _card(llm, instance, model)
+    if card is None or not card.capabilities.reasoning:
+        return ("default",)
+    adapter = _adapter(instance)
+    levels = supported.get("enum", EFFORTS)
+    if adapter == "kimi":
+        if model.startswith("kimi-k3"):
+            metadata = getattr(card, "provider_extension", None) or {}
+            levels = ("none", *metadata.get("reasoning_efforts", ("low", "high", "max")))
+        elif model.startswith(("kimi-k2.5", "kimi-k2.6")):
+            levels = ("none", "high")
+        else:
+            return ("default",)
+    elif adapter == "deepseek":
+        deepseek = getattr(card, "provider_deepseek", None)
+        thinking = getattr(deepseek, "thinking_mode", None) or {}
+        if native := thinking.get("reasoning_efforts"):
+            levels = tuple("none" if value == "non-think" else value for value in native)
+    elif adapter == "anthropic":
+        anthropic = getattr(card, "provider_anthropic", None)
+        if native := getattr(anthropic, "effort_levels", None):
+            can_disable = "disabled" in (getattr(anthropic, "thinking_types", None) or ())
+            levels = (*native, *(["none"] if can_disable else []))
+    return ("default", *(value for value in EFFORTS if value in levels))
+
+
+def parse_model_reference(session, reference: str) -> tuple[str | None, str]:
+    """Unqualified registry IDs may contain slash or colon characters."""
+    providers = route_candidates(session)
+    for delimiter in (":", "/"):
+        before, sep, after = reference.partition(delimiter)
+        if sep and before in providers:
+            return before, after
+    return None, reference
+
+
+async def apply_route(session, *, provider: str | None = None, model: str | None = None,
+                      effort: str | None = None, default_model: bool = False, draft_client=None) -> RouteChoice:
+    """Validate all selection fields before mutating the session."""
+    if getattr(session, "recorded_pool_name", None):
+        raise ValueError("Start a new run to change the route of a guarded model pool.")
+    previous = current_route(session)
+    if provider is None and previous.provider == "default":
+        raise ValueError("Select a provider first with /provider or /model pick.")
+    provider = previous.provider if provider is None else provider
+    if not _INSTANCE.fullmatch(provider):
+        raise ValueError("Invalid provider instance name.")
+    llm = getattr(session, "_llmcore", None)
+    if model is None and not default_model:
+        if provider == previous.provider and previous.model != "default":
+            model = previous.model
+    if model is not None and not _MODEL.fullmatch(model):
+        raise ValueError("Enter a valid model ID without spaces, query options or a fragment.")
+    if effort not in (None, "default"):
+        if reason := _effort_unavailable(session):
+            raise ValueError(reason)
+    if getattr(session, "_record_coding_turns", False) and await session._pending_recorded_turn():
+        raise ValueError("Settle the pending recorded turn before selecting a new route.")
+    bootstrapping = llm is None
+    if bootstrapping:
+        if draft_client is None:
+            await ensure_provider_credential(session, provider)
+            llm = await _new_client(session, provider, model)
+        else:
+            llm = draft_client
+    elif provider not in llm.get_available_providers():
+        await prepare_provider_selection(session, provider)
+    try:
+        choice = _validate_route(session, llm, previous, provider, model, effort)
+    except BaseException:
+        if bootstrapping and draft_client is None:
+            await close_provider_draft(session, llm)
+        raise
+    session.provider, session.model, session.reasoning_effort = choice.provider, choice.model, choice.effort
+    session.manual_route = True
+    router = getattr(session, "_router", None)
+    if router is not None:
+        router.enabled = False
+    if bootstrapping:
+        await session._activate_route_client(llm)
+    return choice
+
+
+def _validate_route(session, llm, previous, provider, model, effort) -> RouteChoice:
+    _, instance = _provider(llm, provider)
+    model = model if model is not None else instance.default_model
+    if not isinstance(model, str) or not _MODEL.fullmatch(model):
+        raise ValueError("This provider has no default text model. Enter a model ID with /model.")
+    card = _card(llm, instance, model)
+    if card is not None and card.model_type not in _CHAT_TYPES:
+        raise ValueError("Choose a chat or multimodal model.")
+    if effort is None:
+        effort = previous.effort if (provider, model) == (previous.provider, previous.model) else None
+    elif effort == "default":
+        effort = None
+    if effort is not None:
+        if reason := _effort_unavailable(session):
+            raise ValueError(reason)
+        choices = _effort_choices(llm, provider, model)
+        if effort not in choices:
+            raise ValueError(f"Choose an effort offered for this model ({', '.join(choices)}).")
+    return RouteChoice(provider, model, effort)
+
+
+def route_request(llm, provider: str, model: str, effort: str | None = None) -> dict[str, Any]:
+    """Pin the configured instance even when llmcore has its own routing graph."""
+    from llmcore.routing import Target
+
+    if not _INSTANCE.fullmatch(provider) or not _MODEL.fullmatch(model):
+        raise ValueError("The selected route no longer has a valid provider and model ID.")
+    if provider not in llm.get_available_providers():
+        raise ValueError("The selected provider is unavailable. Choose another with /model.")
+    options: dict[str, Any] = {"target": Target(provider, model, instance=provider).spec()}
+    if effort is not None:
+        if effort not in EFFORTS:
+            raise ValueError("Invalid recorded reasoning effort.")
+        options["effort"] = effort
+        if effort != "none" and _adapter(llm.get_provider(provider)) == "deepseek":
+            options["thinking"] = {"type": "enabled"}
+    return options
+
+
+async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, provider_only: bool = False) -> RouteChoice | None:
+    """Select a route with a numbered picker on a prompt-toolkit terminal."""
+    if getattr(session, "recorded_pool_name", None):
+        raise ValueError("Start a new run to change the route of a guarded model pool.")
+    providers = {row.name: str(row) for row in await provider_choices(session)}
+    if not providers:
+        raise ValueError("No provider instances are configured. Check llmcore configuration and /auth.")
+
+    async def choose(title: str, choices: list[str], *, labels=None, manual: bool = False) -> str | None:
+        matches = choices
+        while True:
+            visible = matches[:_PAGE]
+            lines = [title, *(f"  {n}. {labels[row] if labels else row}" for n, row in enumerate(visible, 1))]
+            if len(matches) > _PAGE:
+                lines.append(f"Showing {_PAGE} of {len(matches)}. Type part of a name to filter.")
+            if manual:
+                lines.append("Enter = followed by a custom model ID.")
+            reply = (await prompt("\n".join([*lines, "Number or search, blank cancels > "]))).strip()
+            if not reply:
+                return None
+            if reply.isascii() and reply.isdecimal() and len(reply) < 10 and 1 <= int(reply) <= len(visible):
+                return visible[int(reply) - 1]
+            if manual and reply.startswith("="):
+                return reply[1:].strip()
+            if reply in choices:
+                return reply
+            matches = [row for row in choices if reply.casefold() in row.casefold()]
+
+    draft_client = None
+    try:
+        provider = await choose("Choose a provider", list(providers), labels=providers)
+        if provider is None:
+            return None
+        if provider_only:
+            return await apply_route(session, provider=provider, default_model=True, effort="default")
+        draft_client = await prepare_provider_selection(session, provider)
+        model = await choose(
+            f"Choose a model on {provider}", route_candidates(session, provider, draft_client=draft_client), manual=True,
+        )
+        if model is None:
+            return None
+        choices = effort_choices(session, provider, model, draft_client=draft_client)
+        effort = await choose("Choose reasoning effort", list(choices)) if len(choices) > 1 else "default"
+        if effort is None:
+            return None
+        return await apply_route(session, provider=provider, model=model, effort=effort, draft_client=draft_client)
+    except (EOFError, KeyboardInterrupt):
+        return None
+    finally:
+        await close_provider_draft(session, draft_client)

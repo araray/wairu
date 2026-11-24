@@ -745,6 +745,8 @@ class AutonomousSession:
         try:
             from llmcore.api import LLMCore
 
+            from wairu.credentials import llmcore_credential_options
+
             config_overrides = {}
             if self.provider:
                 config_overrides["llmcore.default_provider"] = self.provider
@@ -765,6 +767,7 @@ class AutonomousSession:
             create_kwargs: dict[str, Any] = {
                 "config_file_path": config_path,
                 "config_overrides": config_overrides if config_overrides else None,
+                **llmcore_credential_options(LLMCore.create),
             }
             # W0: hand llmcore the SHARED layered grimoire so its prompt
             # registry and wairu's renders (and runtime rune registrations)

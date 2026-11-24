@@ -28,11 +28,11 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
-from prompt_toolkit.history import FileHistory
 from rich.console import Console
 from rich.markup import escape
 
 from wairu.exceptions import SessionError
+from wairu.repl.command_input import OperatorHistory, SlashCompleter, is_credential_command
 from wairu.repl.commands import REPLCommandHandler
 
 # W1: token detectors come from the single source of truth in
@@ -200,6 +200,9 @@ class REPLSession:
         self.config_path = config_path
         self.provider = provider
         self.model = model
+        saved_route = (resume_turn.opened.get("options") or {}) if resume_turn is not None else {}
+        self.manual_route = saved_route.get("manual_route") is True
+        self.reasoning_effort: str | None = saved_route.get("effort")
         # F5 smart router: built in initialize() from [wairu.router] +
         # [wairu.model_tiers]; None until then (or on any build failure).
         self._router: Optional[Any] = None
@@ -431,8 +434,9 @@ class REPLSession:
 
         # Initialize prompt toolkit session
         self._prompt_session = PromptSession(
-            history=FileHistory(str(self._history_file)),
+            history=OperatorHistory(str(self._history_file)),
             auto_suggest=AutoSuggestFromHistory(),
+            completer=SlashCompleter(self._command_handler.registry),
         )
 
         self._initialized = True
@@ -587,8 +591,11 @@ class REPLSession:
             if not should_continue:
                 self._running = False
         except Exception as e:
-            display_error(f"Command error: {e}")
-            logger.exception(f"Error handling command: {command}")
+            if is_credential_command(command):
+                display_error("Credential command failed. Use /auth for key status.")
+            else:
+                display_error(f"Command error: {e}")
+                logger.exception("Error handling slash command")
 
     async def _chat(self, message: str, *, submission=None, selected_skill=None, swarm_task=False) -> None:
         """
@@ -1399,9 +1406,13 @@ class REPLSession:
                 # is added ONLY when images are queued, so the text-only path
                 # calls run_turn byte-identically to before.
                 run_kwargs: dict[str, Any] = {
-                    "provider": route.provider if route is not None else None,
-                    "model": route.model if route is not None else None,
+                    "provider": route.provider if route is not None else self.provider if self.manual_route else None,
+                    "model": route.model if route is not None else self.model if self.manual_route else None,
                 }
+                if route is None and self.manual_route and self._recorded_budget is None:
+                    run_kwargs["manual_route"] = True
+                    if self.reasoning_effort is not None:
+                        run_kwargs["effort"] = self.reasoning_effort
                 if submission is None and self._pending_attachments:
                     if any("saved_ref" in image for image in self._pending_attachments):
                         from wairu.sessions.handoff_images import require_vision_route
@@ -1439,12 +1450,18 @@ class REPLSession:
         # Fallback: plain LLMCore.chat() without tools.
         if self._llmcore is not None:
             try:
+                from wairu.repl.route_picker import route_request
+
+                manual_options = route_request(self._llmcore, self.provider, self.model, self.reasoning_effort) if (
+                    self.manual_route and route is None and self._recorded_budget is None
+                ) else {}
                 response = await self._llmcore.chat(
                     message=task,
                     session_id=self.llmcore_session_id,
                     provider_name=route.provider if route is not None else self.provider,
                     model_name=route.model if route is not None else self.model,
                     enable_rag=False,  # Disable RAG for simple chat
+                    **manual_options,
                 )
 
                 # Handle streaming vs non-streaming
@@ -1604,6 +1621,18 @@ class REPLSession:
             logger.warning(f"REPL plugin/dispatcher init skipped (plain chat): {e}")
             self._plugin_registry = None
             self._tool_dispatcher = None
+
+    async def _activate_route_client(self, client) -> None:
+        """Complete startup when a route explicitly selects a usable provider."""
+        self._llmcore = client
+        await self._init_plugins_and_dispatcher()
+        if self._plugin_registry is not None and self._command_handler is not None:
+            try:
+                await self._command_handler.register_plugin_commands(self._plugin_registry)
+            except Exception as exc:
+                logger.warning("Plugin command registration skipped: %s", exc)
+        if self._active_persona is not None and self._tool_dispatcher is not None:
+            self._tool_dispatcher.set_tool_allowlist(self._active_persona.tool_allow)
 
     def _build_rune_catalog(self, registry: Any) -> Optional[Any]:
         """Build the session RuneCatalog and register plugin tools (W3).
@@ -2028,6 +2057,8 @@ class REPLSession:
                 f"Unknown engine '{engine}'. Choose one of: "
                 f"{', '.join(VALID_ENGINES)}."
             )
+        if normalized != "lite" and self.reasoning_effort is not None:
+            return False, "Use /effort default before switching away from Lite."
         # darwin/auto both need a working Darwin manager; lite never does.
         if normalized in ("darwin", "auto") and not self.darwin_available:
             reason = (
@@ -2190,6 +2221,7 @@ class REPLSession:
             final answer (caller falls back to the normal chat path).
         """
         from wairu.sessions.darwin_stream import (
+            record_darwin_usage,
             stream_cognitive_updates,
             terminal_mode_from_termination_reason,
         )
@@ -2241,6 +2273,8 @@ class REPLSession:
             if update.get("is_final"):
                 final_error = update.get("error")
                 final_reason = update.get("termination_reason") or final_reason
+
+        await record_darwin_usage(self._llmcore, darwin_session_id, getattr(state, "iterations", None))
 
         # The cycle's synthesized answer lives on EnhancedAgentState.final_answer
         # — the SAME field llmcore's run() returns and the fly path reads.  The
@@ -2713,10 +2747,8 @@ class REPLSession:
         return (
             "⚠  No language model is configured, so Wairu can't answer.\n\n"
             f"(You said: '{message}'.)\n\n"
-            "Start a session with a provider and model whose API key is "
-            "exported — e.g. `wairu run --provider anthropic --model <id>` — "
-            "then try again. Re-run with `--debug` to see why llmcore did not "
-            "initialise."
+            "Use /provider to choose a provider or /model INSTANCE:MODEL to switch directly. "
+            "Use /auth to check available key sources."
         )
 
     async def cleanup(self) -> None:
@@ -2874,6 +2906,7 @@ class REPLSession:
             "tokens_used": self._tokens_used,
             "provider": "pool" if self.recorded_pool_name else effective_provider or "default",
             "model": self.recorded_pool_name or effective_model or "default",
+            "effort": self.reasoning_effort,
             "engine": self.active_engine,
         }
 
@@ -2906,33 +2939,45 @@ class REPLSession:
         )
 
         try:
-            from llmcore.api import LLMCore
-
-            # Build config overrides from CLI arguments
-            config_overrides = {}
-            if self.provider:
-                config_overrides["llmcore.default_provider"] = self.provider
-            if self.model:
-                config_overrides["llmcore.default_model"] = self.model
-
-            # Initialize LLMCore - this loads config via confy internally,
-            # sharing the W0 grimoire instance for its prompt registry.
-            self._llmcore = await LLMCore.create(
-                config_file_path=str(self.config_path) if self.config_path else None,
-                config_overrides=config_overrides if config_overrides else None,
-                **self._grimoire_runtime.llmcore_options(),
-            )
-
+            self._llmcore = await self._build_route_client(self.provider, self.model)
             logger.info("LLMCore initialized with configuration")
 
         except ImportError as e:
             logger.warning(f"llmcore not available: {e}")
             self._llmcore = None
-            self._config = {}
         except Exception as e:
             logger.warning(f"Failed to initialize LLMCore: {e}")
             self._llmcore = None
-            self._config = {}
+
+    async def _build_route_client(self, provider: str | None, model: str | None) -> Any:
+        """Build a candidate client with the same configuration as session startup."""
+        from llmcore.api import LLMCore
+
+        from wairu.config import llmcore_config_path
+        from wairu.credentials import llmcore_credential_options
+
+        overrides = {
+            f"llmcore.default_{key}": value
+            for key, value in (("provider", provider), ("model", model)) if value
+        }
+        return await LLMCore.create(
+            config_file_path=llmcore_config_path(self.config_path),
+            config_overrides=overrides or None,
+            **self._grimoire_runtime.llmcore_options(),
+            **llmcore_credential_options(LLMCore.create),
+        )
+
+    async def _ensure_provider_ready(self, provider: str) -> bool:
+        """Load a missing provider into the live client without replacing session state."""
+        from llmcore.api import LLMCore
+
+        from wairu.credentials import llmcore_credential_options
+
+        ensure = getattr(self._llmcore, "ensure_configured_provider", None)
+        if not callable(ensure):
+            return False
+        resolver = llmcore_credential_options(LLMCore.create).get("provider_api_key_resolver")
+        return ensure(provider, api_key_resolver=resolver)
 
     def _read_effective_config(self) -> dict[str, Any]:
         from wairu.config.resolver import resolve_config

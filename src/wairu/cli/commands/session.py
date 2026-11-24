@@ -60,9 +60,14 @@ def _run(ctx: typer.Context, operation: Callable[..., Awaitable[dict]], *args) -
     from llmcore.api import LLMCore
     from llmcore.exceptions import LLMCoreError
 
+    from wairu.credentials import llmcore_credential_options
+
     async def execute() -> dict:
         path = (ctx.obj or {}).get("config_path")
-        client = await LLMCore.create(config_file_path=str(path) if path else None)
+        client = await LLMCore.create(
+            config_file_path=str(path) if path else None,
+            **llmcore_credential_options(LLMCore.create),
+        )
         try:
             return await operation(client, *args)
         finally:

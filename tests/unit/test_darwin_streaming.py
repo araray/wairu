@@ -1361,6 +1361,7 @@ class TestUsageRecords:
                 "completion_tokens": 7,
                 "total_tokens": 18,
                 "cost": None,
+                "timestamp": iteration.started_at.isoformat(),
             }
         ]
 

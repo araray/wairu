@@ -1,0 +1,177 @@
+"""AVUI operator controls for selecting a provider, model and effort."""
+
+from __future__ import annotations
+
+import asyncio
+from functools import partial
+
+from avui.core import Visibility
+from avui.layout import Length
+from avui.widget import WidgetConfig
+from avui.widgets import AgentComposer, AgentComposerConfig, Label, ListView, Stack
+
+from wairu.repl.route_picker import (
+    apply_route,
+    close_provider_draft,
+    current_route,
+    effort_choices,
+    prepare_provider_selection,
+    provider_choices,
+    route_candidates,
+)
+
+
+class _RouteMenu(ListView):
+    def __init__(self):
+        super().__init__(WidgetConfig("route-options", tab_index=1))
+        self.actions = []
+
+    def activate_cursor(self):
+        index = self.cursor_key
+        if type(index) is not int or not 0 <= index < len(self.actions):
+            return False
+        super().activate_cursor()
+        self.actions[index]()
+        return True
+
+
+class RoutePicker:
+    def __init__(self, session, close, *, provider_only=False):
+        self.session = session
+        self.close = close
+        self.provider_only = provider_only
+        self.pending = None
+        self.draft_client = None
+        self.title = Label("")
+        self.hint = Label("")
+        self.list = _RouteMenu()
+        self.search = AgentComposer(
+            WidgetConfig("route-search", focusable=True, tab_index=2),
+            AgentComposerConfig(persist_history=False),
+        )
+        self.root = Stack(self.title, self.list, self.hint, self.search, id="route-picker")
+        self.providers()
+
+    def _focus(self, widget):
+        if widget.tree is not None:
+            widget.tree.focus_manager.request_focus(widget, "route-picker")
+
+    def _activate(self, callback):
+        if self.pending is not None:
+            return
+        try:
+            callback()
+        except ValueError as exc:
+            self.hint.set_text(str(exc))
+
+    def _menu(self, title, choices, *, search=None, back=None, subdued=()):
+        entries = [*choices]
+        if back:
+            entries.append(("Back", back))
+        entries.append(("Return to chat", partial(self.close, None)))
+        self.title.set_text(title)
+        self.list.clear_filter()
+        self.list.actions = [partial(self._activate, callback) for _, callback in entries]
+        self.list.model.replace_all([
+            {"id": i, "label": label, "subdued": i in subdued} for i, (label, _) in enumerate(entries)
+        ])
+        self.list.move_cursor_edge(False)
+        self.hint.set_text("↑↓ Choose · Enter selects · Esc cancels" + (
+            " · Tab opens search or =MODEL" if search else ""
+        ))
+        self.search.set_text("")
+        self.search.set_visibility(Visibility.VISIBLE if search else Visibility.HIDDEN)
+        self.search.set_submission_handler(search)
+        self.root.set_tracks([Length.cells(1), Length.fill(), Length.cells(1), Length.cells(3 if search else 0)])
+        self._focus(self.list)
+
+    def providers(self):
+        self._menu("Loading configured providers…", [])
+        self.pending = asyncio.create_task(self._show_providers())
+
+    async def _show_providers(self):
+        current = current_route(self.session)
+        try:
+            await self.close_draft()
+            rows = await provider_choices(self.session)
+            choices = [(str(row), partial(self.select_provider, row.name)) for row in rows]
+            subdued = {i for i, row in enumerate(rows) if row.needs_key or row.credential == "external setup"}
+            self._menu(f"Choose a provider · {current}" if choices else "No configured providers · Check /auth",
+                       choices, subdued=subdued)
+        except ValueError as exc:
+            self.hint.set_text(str(exc))
+        finally:
+            self.pending = None
+
+    def select_provider(self, provider):
+        if self.provider_only:
+            self.apply(provider, None, "default")
+            return
+        self.hint.set_text("Preparing provider…")
+        self.pending = asyncio.create_task(self._prepare_provider(provider))
+
+    async def _prepare_provider(self, provider):
+        try:
+            self.draft_client = await prepare_provider_selection(self.session, provider)
+            self.models(provider)
+        except ValueError as exc:
+            self.hint.set_text(str(exc))
+        finally:
+            self.pending = None
+
+    def models(self, provider):
+        models = route_candidates(self.session, provider, draft_client=self.draft_client)
+        self._show_models(provider, models, "")
+
+    def _show_models(self, provider, models, query):
+        def search(text, done):
+            value = text.strip()
+            asyncio.get_running_loop().call_soon(self._model_query, provider, models, value)
+            done(True, "")
+
+        choices = [(model, partial(self.efforts, provider, model)) for model in models if query.casefold() in model.casefold()]
+        suffix = f" · {len(choices)} matches for {query}" if query else f" · {len(choices)} local models"
+        self._menu(f"Choose a model on {provider}{suffix}", choices, search=search, back=self.providers)
+
+    def _model_query(self, provider, models, query):
+        if query.startswith("="):
+            self._activate(partial(self.efforts, provider, query[1:].strip()))
+        else:
+            self._show_models(provider, models, query)
+
+    def efforts(self, provider, model):
+        choices = effort_choices(self.session, provider, model, draft_client=self.draft_client)
+        self._menu(
+            f"{provider}:{model} · Choose effort",
+            [(effort, partial(self.apply, provider, model, effort)) for effort in choices],
+            back=partial(self.models, provider),
+        )
+        if choices == ("default",):
+            self.hint.set_text("Enter selects provider default · Esc cancels")
+
+    def apply(self, provider, model, effort):
+        self.hint.set_text("Selecting route…")
+        self.pending = asyncio.create_task(self._apply(provider, model, effort))
+
+    async def _apply(self, provider, model, effort):
+        try:
+            route = await apply_route(
+                self.session, provider=provider, model=model, effort=effort, default_model=self.provider_only,
+                draft_client=self.draft_client,
+            )
+        except ValueError as exc:
+            self.hint.set_text(str(exc))
+        else:
+            self.close(route)
+        finally:
+            self.pending = None
+
+    async def close_draft(self):
+        client, self.draft_client = self.draft_client, None
+        await close_provider_draft(self.session, client)
+
+    async def shutdown(self):
+        if self.pending is not None:
+            self.pending.cancel()
+            await asyncio.gather(self.pending, return_exceptions=True)
+        await self.close_draft()

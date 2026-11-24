@@ -286,10 +286,14 @@ class WairuTuiApp(App):
 
     async def _process_turn(self, text: str) -> None:
         """Drive one submitted line (chat or slash command) off the UI thread."""
+        from wairu.repl.command_input import is_credential_command
+
         inp = self.query_one("#prompt", Input)
         inp.disabled = True
         self._drain_capture()  # discard any residue from before this turn
-        self.push_user(text)
+        sensitive = is_credential_command(text)
+        if not sensitive:
+            self.push_user(text)
         try:
             if text.startswith("/"):
                 await self._run_command(text)
@@ -300,7 +304,7 @@ class WairuTuiApp(App):
             self.refresh_status()
             await self.refresh_plan()
         except Exception as e:  # never let a turn wedge the UI
-            self.system_error(f"Error: {e}")
+            self.system_error("Credential command failed." if sensitive else f"Error: {e}")
         finally:
             inp.disabled = False
             inp.focus()

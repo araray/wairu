@@ -1042,6 +1042,10 @@ class WairuAcp:
         if not prompt or any(item.type != "text" for item in prompt):
             raise _invalid("This ACP profile accepts text prompts")
         text = "\n".join(item.text for item in prompt)
+        from wairu.repl.command_input import is_credential_command
+
+        if is_credential_command(text):
+            raise _invalid("Manage provider keys in a local Wairu terminal with /auth.")
         try:
             validate_prompt(text)
         except ValueError as exc:

@@ -208,6 +208,7 @@ def prepare_session_index(
 async def _client(config: str | Path | None, effective: dict):
     from llmcore.api import LLMCore
 
+    from wairu.credentials import llmcore_credential_options
     from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 
     runtime = await asyncio.to_thread(
@@ -216,6 +217,7 @@ async def _client(config: str | Path | None, effective: dict):
     )
     return await LLMCore.create(
         config_file_path=str(config) if config else None,
+        **llmcore_credential_options(LLMCore.create),
         **runtime.llmcore_options(),
     )
 

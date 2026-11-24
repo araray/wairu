@@ -222,6 +222,8 @@ async def archive_turn(turn, cursor, config_path):
     from llmcore.api import LLMCore
     from llmcore.exceptions import LLMCoreError
 
+    from wairu.credentials import llmcore_credential_options
+
     with turn.claim():
         await asyncio.to_thread(turn.load)
         if not turn.interactive or turn.opened["parent_session"] != turn.parent:
@@ -237,6 +239,7 @@ async def archive_turn(turn, cursor, config_path):
         try:
             client = await LLMCore.create(
                 config_file_path=str(config_path) if config_path else None,
+                **llmcore_credential_options(LLMCore.create),
                 config_overrides={
                     f"llmcore.default_{key}": turn.opened[key]
                     for key in ("provider", "model") if turn.opened.get(key)

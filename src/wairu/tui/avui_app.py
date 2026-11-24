@@ -9,6 +9,7 @@ import shlex
 import sqlite3
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,7 @@ from avui.widgets import (
 from rich.text import Text
 
 from wairu.host.job_access import JobNotices, LocalJobAccess, job_notice, run_job_command
+from wairu.repl.command_input import credential_command_has_extra_input, is_credential_command
 from wairu.sessions.journal import default_journal
 from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.swarm_broadcast import format_broadcast
@@ -43,20 +45,23 @@ from wairu.sessions.user_questions import (
 
 
 class _WorkspaceSurface(Stack):
-    def __init__(self, root, shortcut):
+    def __init__(self, root, shortcut, changed):
         super().__init__(root, id="wairu-workspace")
         self._shortcut = shortcut
-        self._key_handler = None
+        self._changed = changed
+        self._handlers = []
 
     def on_mount(self):
         super().on_mount()
         if self.tree is not None and self.tree.router is not None:
-            self._key_handler = self.tree.router.add_handler(self, "input.key.pressed", self._shortcut, capture=True)
+            router = self.tree.router
+            self._handlers.append(router.add_handler(self, "input.key.pressed", self._shortcut, capture=True))
+            self._handlers.append(router.add_handler(self, "text.changed", self._changed, capture=True))
 
     def on_unmount(self):
-        if self._key_handler is not None:
-            self.tree.router.remove_handler(self._key_handler)
-            self._key_handler = None
+        for handler in self._handlers:
+            self.tree.router.remove_handler(handler)
+        self._handlers.clear()
         super().on_unmount()
 
 
@@ -83,10 +88,14 @@ class WairuAvui:
         self.question_view.set_visibility(Visibility.HIDDEN)
         self.root = Stack(self.transcript, self.question_view, self.status, self.composer)
         self.root.set_tracks([Length.fill(), Length.cells(0), Length.cells(1), Length.cells(3)])
-        self.surface = _WorkspaceSurface(self.root, self._question_shortcut)
+        self._slash_notice = ""
+        self._before_slash_notice = ""
+        self.surface = _WorkspaceSurface(self.root, self._terminal_shortcut, self._composer_changed)
         self.surface.set_tracks([Length.fill()])
         self.app.set_root(self.surface)
         self.picker = None
+        self.route_picker = None
+        self.route_picker_cleanup: asyncio.Task | None = None
         self.evidence = None
         self.trace_browser = None
         self.question_inbox = None
@@ -195,6 +204,12 @@ class WairuAvui:
                 ),
             )
 
+    async def prompt_provider_secret(self, prompt: str) -> str | None:
+        """Suspend AVUI input before reading a key in a separate terminal prompt."""
+        from wairu.credentials import read_provider_secret
+
+        return await self.app.suspend_for(lambda: read_provider_secret(prompt))
+
     async def approve(self, tool_def: Any, arguments: dict, context: Any = None) -> bool:
         if self.pending is not None:
             return False
@@ -258,15 +273,26 @@ class WairuAvui:
 
     def submit(self, draft: str, done: Callable[[bool, str], None]) -> None:
         command = draft.strip()
+        self._clear_slash_notice()
+        if credential_command_has_extra_input(command):
+            self.composer.set_text("")
+            self.error("Use /help auth for key setup. Only enter the key at the hidden prompt.")
+            done(False, "Use the hidden key prompt")
+            return
         if command == "/quit":
             self.app.stop(reason="operator quit")
         elif command == "/cancel":
             if self.picker is not None:
                 self._close_picker(None)
+            elif self.route_picker is not None:
+                self._close_route_picker(None)
             elif self.turn is not None:
                 self.turn.cancel()
         elif self.picker is not None:
             done(False, "Finish or close the council picker")
+            return
+        elif self.route_picker is not None:
+            done(False, "Finish or close the model picker")
             return
         elif command == "/questions":
             if problem := self._open_questions():
@@ -414,10 +440,15 @@ class WairuAvui:
         elif command == "/council" or command.split()[:2] == ["/council", "pick"]:
             read_args = command.split(maxsplit=2)[2:]
             self.turn = asyncio.create_task(self._open_picker(read_args=read_args[0] if read_args else ""))
+        elif command.casefold().split() in (["/model"], ["/model", "pick"], ["/models"], ["/models", "pick"]):
+            asyncio.get_running_loop().call_soon(self._open_route_picker)
+        elif command.casefold().split() in (["/provider"], ["/providers"], ["/provider", "pick"]):
+            asyncio.get_running_loop().call_soon(self._open_route_picker, True)
         elif command.split(maxsplit=1)[:1] == ["/context"]:
             self.turn = asyncio.create_task(self._process(draft))
         elif command:
-            self._append(TranscriptRole.USER, draft)
+            if not is_credential_command(draft):
+                self._append(TranscriptRole.USER, draft)
             self.turn = asyncio.create_task(self._process(draft))
         done(True, "")
 
@@ -439,7 +470,32 @@ class WairuAvui:
 
     def _inspection_open(self):
         return any(view is not None for view in (self.picker, self.evidence, self.trace_browser, self.question_inbox,
-                                                self.swarm_board, self.job_output, self.managed_jobs, self.session_browser))
+                                                self.swarm_board, self.job_output, self.managed_jobs, self.session_browser,
+                                                self.route_picker))
+
+    def _open_route_picker(self, provider_only=False):
+        from wairu.tui.route_picker import RoutePicker
+
+        if pool := getattr(self.session, "recorded_pool_name", None):
+            self.system(f"Guarded model pool · {pool}")
+            return
+        try:
+            picker = RoutePicker(self.session, self._close_route_picker, provider_only=provider_only)
+            self._mount_view(picker.root, picker.list)
+        except ValueError as exc:
+            self.error(str(exc))
+        else:
+            self.route_picker = picker
+
+    def _close_route_picker(self, route):
+        picker = self.route_picker
+        if picker is None or self.surface.tree is None:
+            return
+        self.route_picker = None
+        self._unmount_view(picker.root)
+        if route:
+            self._append(TranscriptRole.SYSTEM, f"Route selected · {route}")
+        self.route_picker_cleanup = asyncio.create_task(picker.shutdown())
 
     async def _open_session_browser(self, query):
         from wairu.sessions.session_history import browse_sessions
@@ -548,7 +604,57 @@ class WairuAvui:
     def _background_enabled(self):
         return getattr(self.session, "accepts_background_replies", False) is True
 
+    def _slash_candidates(self):
+        handler = getattr(self.session, "_command_handler", None)
+        return handler.registry.complete(self.composer.value) if handler is not None else []
+
+    def _composer_changed(self, _context=None):
+        if self.surface.tree.focused_widget() is not self.composer:
+            return
+        candidates = self._slash_candidates()
+        if candidates:
+            if self.status.text != self._slash_notice:
+                self._before_slash_notice = self.status.text
+            options = " · ".join(value.strip() for value, _ in candidates[:6])
+            if len(candidates) > 6:
+                options += f" · +{len(candidates) - 6}"
+            self._slash_notice = f"Tab completes · {options}"
+            self.status.set_text(self._slash_notice)
+        else:
+            self._clear_slash_notice()
+
+    def _clear_slash_notice(self):
+        if self._slash_notice:
+            if self.status.text == self._slash_notice:
+                self.status.set_text(self._before_slash_notice)
+            self._slash_notice = ""
+
+    def _terminal_shortcut(self, context):
+        key = context.event.payload.get("key")
+        if key == "Tab" and self.surface.tree.focused_widget() is self.composer:
+            candidates = self._slash_candidates()
+            draft = self.composer.value
+            if candidates:
+                prefix = os.path.commonprefix([value for value, _ in candidates])
+                if len(candidates) == 1 or candidates[0][0] == draft:
+                    prefix += " "
+                if prefix != draft and len(prefix) >= len(draft):
+                    self.composer.set_text(prefix)
+                    self.composer.set_cursor(replace(self.composer.cursor, grapheme=len(prefix)))
+                    self._composer_changed()
+                    context.mark_handled()
+                    context.prevent_default()
+                    context.stop_propagation()
+                    return
+        self._question_shortcut(context)
+
     def _question_shortcut(self, context):
+        if context.event.payload.get("key") in ("Esc", "Escape") and self.route_picker is not None:
+            context.mark_handled()
+            context.prevent_default()
+            context.stop_propagation()
+            asyncio.get_running_loop().call_soon(self._close_route_picker, None)
+            return
         if context.event.payload.get("key") != "F8" or not self._background_enabled():
             return
         context.mark_handled()
@@ -920,7 +1026,7 @@ class WairuAvui:
             self.status.set_text("Turn cancelled")
             raise
         except Exception as exc:
-            self.error(str(exc))
+            self.error("Credential command failed." if is_credential_command(draft) else str(exc))
         finally:
             self.foreground_job_id = None
             self._settle_stream(TranscriptStatus.COMPLETE)
@@ -933,6 +1039,7 @@ class WairuAvui:
             and swarm.enabled
             and self.session.active_engine == "lite"
             and self.picker is None
+            and self.route_picker is None
             and self.question_inbox is None
             and self.session_browser is None
             and (self.turn is None or self.turn.done())
@@ -1100,6 +1207,10 @@ class WairuAvui:
             await asyncio.gather(follow_retries, follow_prompts, follow_questions, follow_jobs, return_exceptions=True)
             if self.picker is not None:
                 self.picker.cancel()
+            if self.route_picker is not None:
+                await self.route_picker.shutdown()
+            if self.route_picker_cleanup is not None:
+                await self.route_picker_cleanup
             if self.question_inbox is not None:
                 await self.question_inbox.shutdown()
             if self.pending is not None and not self.pending.done():

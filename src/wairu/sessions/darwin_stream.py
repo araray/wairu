@@ -41,6 +41,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from contextlib import aclosing
+from datetime import datetime
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -210,9 +211,8 @@ def usage_records_from_iterations(iterations: Any) -> list[dict[str, Any]]:
 
     llmcore's enhanced cognitive cycle stamps per-phase token/cost usage
     (``PhaseUsage``, plan 2.7) onto the PLAN/THINK/VALIDATE/REFLECT outputs
-    of each ``CycleIteration``.  Agent runs bypass the chat path that
-    normally records ``session.metadata["interactions"]``, so wairu flushes
-    these records through ``LLMCore.record_agent_usage`` at run/segment end
+    of each ``CycleIteration``. Wairu flushes these phase records through
+    ``LLMCore.record_agent_usage`` at run/segment end
     — which makes ``get_session_token_stats`` (and headless ``tokens_used``)
     non-zero for Darwin turns.
 
@@ -222,10 +222,11 @@ def usage_records_from_iterations(iterations: Any) -> list[dict[str, Any]]:
     Returns:
         One record per phase usage with any non-zero token count:
         ``{provider, model, prompt_tokens, completion_tokens, total_tokens,
-        cost}``.
+        cost}``, with cache counts and iteration timestamp when available.
     """
     records: list[dict[str, Any]] = []
     for iteration in iterations or []:
+        timestamp = getattr(iteration, "completed_at", None) or getattr(iteration, "started_at", None)
         for attr in _USAGE_PHASE_OUTPUTS:
             usage = getattr(getattr(iteration, attr, None), "usage", None)
             if usage is None:
@@ -242,16 +243,20 @@ def usage_records_from_iterations(iterations: Any) -> list[dict[str, Any]]:
             total = _tokens(getattr(usage, "total_tokens", 0))
             if not (prompt or completion or total):
                 continue
-            records.append(
-                {
-                    "provider": getattr(usage, "provider", None) or "unknown",
-                    "model": getattr(usage, "model", None) or "unknown",
-                    "prompt_tokens": prompt,
-                    "completion_tokens": completion,
-                    "total_tokens": total,
-                    "cost": getattr(usage, "cost", None),
-                }
-            )
+            record = {
+                "provider": getattr(usage, "provider", None) or "unknown",
+                "model": getattr(usage, "model", None) or "unknown",
+                "prompt_tokens": prompt,
+                "completion_tokens": completion,
+                "total_tokens": total,
+                "cost": getattr(usage, "cost", None),
+            }
+            for key in ("cached_tokens", "cache_write_tokens"):
+                if count := _tokens(getattr(usage, key, None)):
+                    record[key] = count
+            if isinstance(timestamp, datetime):
+                record["timestamp"] = timestamp.isoformat()
+            records.append(record)
     return records
 
 

@@ -3054,6 +3054,43 @@ wairu run --persona reviewer                     # start under a persona (F7)
 
 `--model auto` enables the [smart router](#smart-model-router) for the session.
 
+#### Choose providers and models in the terminal
+
+Type `/provider` to choose a configured provider and switch to its default
+model. Ready entries appear first. Choose an entry marked as missing to
+enter a key in a hidden prompt. Type `/provider list` to inspect the same
+entries, or `/provider openai` to select one directly.
+
+Type `/model` to choose a provider, a chat model and its supported reasoning
+effort. A typed route uses `INSTANCE:MODEL`, so slashes in model IDs are
+preserved. The older `INSTANCE/MODEL` spelling also works for configured
+instances.
+
+```text
+/model openai:gpt-6-luna
+/model openrouter:thinkingmachines/inkling-2-mini
+/model show
+/effort
+/effort default
+```
+
+These switches apply to the current session. `/model ... --effort LEVEL`
+selects an explicit supported effort in Lite. A route can be selected
+locally before its availability is verified on the first provider request.
+
+`/auth` lists credential sources. `/login openai` or `/auth add openai`
+opens hidden key input. On Linux, Wairu saves it in the OS Secret Service
+vault. When the vault is unavailable, use the corresponding environment
+variable, such as `OPENAI_API_KEY`, and relaunch Wairu. `/logout openai`
+removes the vault entry. Reopen Wairu after changing a key for a provider
+that has already been initialized in the current session.
+
+`/usage [session|run|last]` separates saved conversation usage, process
+usage and the latest observed turn. It labels estimates and incomplete
+coverage. `/status` shows the selected and last observed routes, engine,
+workspace, context and session state. `/help` lists commands alphabetically
+and `/help model` shows the complete model command syntax.
+
 ### fly — autonomous mode
 
 ```bash

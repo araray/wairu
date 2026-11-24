@@ -279,15 +279,22 @@ class TestREPLCommandHandler:
     @pytest.mark.asyncio
     async def test_model_command_show(self, handler):
         """Test /model command without argument."""
-        result = await handler.handle("/model")
+        result = await handler.handle("/model show")
         assert result is True
 
     @pytest.mark.asyncio
-    async def test_model_command_set(self, handler):
-        """Test /model command with argument."""
-        result = await handler.handle("/model new-model")
+    async def test_model_command_set(self, handler, monkeypatch):
+        """Typed model selection goes through the same validated route API."""
+        from wairu.repl import route_picker
+
+        parse = MagicMock(return_value=("openrouter", "group/model"))
+        apply = AsyncMock(return_value=route_picker.RouteChoice("openrouter", "group/model", "high"))
+        monkeypatch.setattr(route_picker, "parse_model_reference", parse)
+        monkeypatch.setattr(route_picker, "apply_route", apply)
+        result = await handler.handle("/model openrouter:group/model --effort high")
         assert result is True
-        assert handler.session.model == "new-model"
+        parse.assert_called_once_with(handler.session, "openrouter:group/model")
+        apply.assert_awaited_once_with(handler.session, provider="openrouter", model="group/model", effort="high")
 
     @pytest.mark.asyncio
     async def test_unknown_command(self, handler, capsys):

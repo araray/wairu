@@ -18,6 +18,7 @@ from zipfile import BadZipFile, ZipFile
 
 SCHEMA = "wairu.preview.bundle.v1"
 PROFILE_SCHEMA = "wairu.preview.profile.v1"
+LOCAL_ENVIRONMENT = Path("/av/venvs/wairu")
 UNICODE_SOURCE = {
     "requirement": "unicodedataplus==15.1.0",
     "sha256": "df075018c0d901eac0153e54401ec4d72d44c2fec3543aae73ab203627307b04",
@@ -35,7 +36,8 @@ SOURCES = {
     "avui": Source("3fa7bcfd22bc9395f2cd7edfa221a3b5587a21d0", "python"),
     "confy": Source("0a58bd81b7a019e9a152cd01fe59bdd15c7e5333"),
     "grimoire": Source("f140f596e30f568f9b7987edfdd51d7a072e7bcd"),
-    "llmcore": Source("4e0f8f917828bc6fa75687d495e949165da24d0e", extras="chromadb,kimi,sandbox-docker"),
+    "llmcore": Source("b636d58614b7debef967cc07ea611b83daa31217",
+                      extras="chromadb,kimi,openai,openrouter,sandbox-docker"),
     "semantiscan": Source("749e694b86af02d4601b15eb3875769422edc5ad"),
     "wairu": Source("HEAD", extras="acp,index-evidence,mcp"),
 }
@@ -177,6 +179,31 @@ def install(bundle: Path, destination: Path, python: str) -> dict:
     return _install(bundle, destination, python, verify(bundle))
 
 
+def _check_interpreter(target: Path, manifest: dict) -> None:
+    selected = _interpreter(target)
+    pins = ("implementation", "minor", "platform", "abi")
+    if any(selected[key] != manifest["interpreter"][key] for key in pins):
+        raise ValueError("Selected Python is incompatible with the wheelhouse interpreter or platform")
+
+
+def install_existing(bundle: Path, destination: Path) -> dict:
+    """Install a verified preview into the selected Python environment."""
+    manifest = verify(bundle)
+    target = _python(destination)
+    if not (destination / "pyvenv.cfg").is_file() or not target.is_file():
+        raise ValueError(f"No existing Python virtual environment at {destination}")
+    _check_interpreter(target, manifest)
+    reinstall_sources = [flag for name in SOURCES for flag in ("--reinstall-package", name)]
+    with TemporaryDirectory(prefix=".wairu-install-", dir=destination) as directory:
+        clean = Path(directory)
+        _uv(
+            "pip", "install", "--python", target, "--offline", "--no-index", "--no-cache",
+            "--find-links", bundle / "wheels", "--require-hashes", "--only-binary", ":all:",
+            *reinstall_sources, "-r", bundle / "requirements.txt", cwd=clean,
+        )
+        return _qualify(destination, manifest, clean)
+
+
 def _install(bundle: Path, destination: Path, python: str, manifest: dict) -> dict:
     if destination.exists() or destination.is_symlink():
         raise ValueError("Choose a new environment path")
@@ -191,12 +218,7 @@ def _install(bundle: Path, destination: Path, python: str, manifest: dict) -> di
             clean / "interpreter",
             cwd=clean,
         )
-        selected = _interpreter(_python(clean / "interpreter"))
-        pins = ("implementation", "minor", "platform", "abi")
-        if any(selected[key] != manifest["interpreter"][key] for key in pins):
-            raise ValueError(
-                "Selected Python is incompatible with the wheelhouse interpreter or platform"
-            )
+        _check_interpreter(_python(clean / "interpreter"), manifest)
         # Create the venv at its final path so console script shebangs stay valid.
         destination.mkdir()
         try:
@@ -431,9 +453,12 @@ def main() -> int:
     installer.add_argument("bundle", type=Path)
     installer.add_argument("destination", type=Path)
     installer.add_argument("--python", default="3.12")
+    in_place = commands.add_parser("install-existing", help="Install in an existing virtual environment")
+    in_place.add_argument("bundle", type=Path)
+    in_place.add_argument("destination", type=Path, nargs="?", default=LOCAL_ENVIRONMENT)
     selector = commands.add_parser("use", help="Select an offline preview at a stable local launch path")
     selector.add_argument("bundle", type=Path)
-    selector.add_argument("profile", type=Path, nargs="?", default=Path.home() / ".local/opt/wairu-next")
+    selector.add_argument("profile", type=Path)
     selector.add_argument("--python", default="3.12")
     args = parser.parse_args()
     bundle = args.bundle.resolve()
@@ -442,6 +467,8 @@ def main() -> int:
             result = build(args.repos.resolve(), bundle, args.python, args.wairu_ref)
         elif args.action == "install":
             result = install(bundle, args.destination.absolute(), args.python)
+        elif args.action == "install-existing":
+            result = install_existing(bundle, args.destination.absolute())
         elif args.action == "use":
             result = use(bundle, args.profile.absolute(), args.python)
         else:

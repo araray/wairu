@@ -1,0 +1,465 @@
+"""Local provider key registration and destination-bound Secret Service lookup."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import inspect
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from collections.abc import Mapping
+from dataclasses import dataclass
+from ipaddress import ip_address
+from typing import Any
+from urllib.parse import urlsplit
+
+
+class CredentialError(Exception):
+    """A credential operation failed with a message safe to show the operator."""
+
+
+_USAGE = "Usage: /auth [list | add PROVIDER | remove PROVIDER]. Enter keys only in the hidden prompt."
+_UNAVAILABLE = "Linux Secret Service is unavailable. Use the provider's environment variable or unlock your system keyring."
+_INSTANCE = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
+_DBUS = "org.freedesktop.secrets"
+_SERVICE = "org.freedesktop.Secret.Service"
+_ROOT = "/org/freedesktop/secrets"
+_COLLECTION = re.compile(r"/org/freedesktop/secrets/collection/[A-Za-z0-9_]+")
+
+
+@dataclass(frozen=True)
+class _Provider:
+    url: str
+    env: tuple[str, ...]
+    url_env: str | None = None
+
+
+_PROVIDERS = {
+    "anthropic": _Provider("https://api.anthropic.com", ("ANTHROPIC_API_KEY",), "ANTHROPIC_BASE_URL"),
+    "deepinfra": _Provider("https://api.deepinfra.com/v1/openai", ("DEEPINFRA_TOKEN", "DEEPINFRA_API_KEY")),
+    "deepseek": _Provider("https://api.deepseek.com", ("DEEPSEEK_API_KEY",)),
+    "gemini": _Provider("https://generativelanguage.googleapis.com", ("GOOGLE_API_KEY",), "GOOGLE_GEMINI_BASE_URL"),
+    "groq": _Provider("https://api.groq.com/openai/v1", ("GROQ_API_KEY",)),
+    "kimi": _Provider("https://api.moonshot.ai/v1", ("MOONSHOT_API_KEY",)),
+    "mistral": _Provider("https://api.mistral.ai/v1", ("MISTRAL_API_KEY",)),
+    "openai": _Provider("https://api.openai.com/v1", ("OPENAI_API_KEY",), "OPENAI_BASE_URL"),
+    "openrouter": _Provider("https://openrouter.ai/api/v1", ("OPENROUTER_API_KEY",)),
+    "poe": _Provider("https://api.poe.com/v1", ("POE_API_KEY",)),
+    "together": _Provider("https://api.together.ai/v1", ("TOGETHER_API_KEY",)),
+    "xai": _Provider("https://api.x.ai/v1", ("XAI_API_KEY",)),
+    "zai": _Provider("https://api.z.ai/api/paas/v4", ("ZAI_API_KEY", "ZHIPUAI_API_KEY")),
+}
+_ALIASES = {
+    "bigmodel": "zai", "glm": "zai", "google": "gemini", "moonshot": "kimi",
+    "zhipu": "zai", "zhipuai": "zai",
+}
+_OPENAI_COMPATIBLE = {"groq", "together", "xai"}
+
+
+@dataclass(frozen=True)
+class _Binding:
+    instance: str
+    provider_type: str
+    fingerprint: str
+    origins: tuple[str, ...]
+    env_names: tuple[str, ...]
+
+    @property
+    def attributes(self) -> tuple[str, ...]:
+        return ("application", "wairu", "provider-api-key-v1", self.fingerprint)
+
+    @property
+    def destination(self) -> str:
+        return ", ".join(self.origins)
+
+
+def _origin(url: str) -> str:
+    try:
+        if not isinstance(url, str) or not url or any(not 32 < ord(char) < 127 for char in url):
+            raise ValueError
+        parsed = urlsplit(url)
+        host = parsed.hostname
+        if (not host or parsed.username is not None or parsed.query or parsed.fragment
+                or "?" in url or "#" in url or "\\" in url):
+            raise ValueError
+        port = parsed.port
+        try:
+            address = ip_address(host)
+        except ValueError:
+            if not re.fullmatch(r"[a-z0-9.-]+", host):
+                raise
+            display_host = host
+            loopback = host == "localhost"
+        else:
+            display_host = f"[{host}]" if address.version == 6 else host
+            loopback = address.is_loopback
+        if parsed.scheme != "https" and not (parsed.scheme == "http" and loopback):
+            raise ValueError
+        return f"{parsed.scheme}://{display_host}" + (f":{port}" if port else "")
+    except ValueError:
+        raise CredentialError("This provider needs an HTTPS address or an HTTP loopback address without URL credentials.") from None
+
+
+def _binding(instance: str, provider_type: str, settings: Mapping[str, Any]) -> _Binding:
+    kind = _ALIASES.get(provider_type, provider_type)
+    provider = _PROVIDERS.get(kind)
+    if not _INSTANCE.fullmatch(instance) or provider is None:
+        raise CredentialError("This provider uses its existing environment or SDK credential setup.")
+    if kind == "gemini" and (
+        settings.get("vertex_ai") or os.getenv("GOOGLE_GENAI_USE_VERTEXAI", "").lower() not in {"", "0", "false"}
+    ):
+        raise CredentialError("Vertex AI uses its existing Google Cloud authentication setup.")
+    url = settings.get("base_url")
+    # Gemini's SDK configures a Gemini API override via environment only.
+    if kind == "gemini":
+        url = None
+    if not url and kind == "openai" and instance in _OPENAI_COMPATIBLE:
+        url = _PROVIDERS[instance].url
+    if provider.url_env and not url:
+        override = os.getenv(provider.url_env)
+        if override and kind != "gemini":
+            raise CredentialError("Set an explicit HTTPS base URL when the provider's endpoint is overridden in the environment.")
+        url = override
+    if not url:
+        if kind in _OPENAI_COMPATIBLE and instance != kind:
+            raise CredentialError("Set an explicit HTTPS base URL for this compatible provider instance.")
+        if kind == "zai" and str(settings.get("region", "")).lower() == "china":
+            url = "https://open.bigmodel.cn/api/paas/v4"
+        else:
+            url = provider.url
+    urls = [url]
+    if kind == "deepseek":
+        urls.extend([
+            settings.get("beta_base_url", "https://api.deepseek.com/beta"),
+            settings.get("tools_base_url", "https://api.deepseek.com/v1/tools"),
+        ])
+    if kind == "poe":
+        urls.extend(["https://api.poe.com/v1/models", "https://api.poe.com/usage/current_balance"])
+    origins = tuple(dict.fromkeys(_origin(endpoint) for endpoint in urls))
+    env_names = provider.env
+    if kind == "kimi" and "api.kimi.com" in url:
+        env_names = ("KIMI_API_KEY",)
+    if kind == "openai" and instance in _OPENAI_COMPATIBLE:
+        env_names = _PROVIDERS[instance].env
+    fallback = settings.get("api_key_env_var")
+    if isinstance(fallback, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", fallback):
+        env_names = (fallback, *env_names)
+    elif instance != provider_type and "-" not in instance:
+        env_names = (instance.upper() + "_API_KEY", *env_names)
+    digest = hashlib.sha256(json.dumps([instance, provider_type, urls]).encode()).hexdigest()
+    return _Binding(instance, provider_type, digest, origins, tuple(dict.fromkeys(env_names)))
+
+
+class SecretServiceKeyring:
+    """Use libsecret for secret transport and D-Bus only for credential metadata."""
+
+    def __init__(self) -> None:
+        self._tool = shutil.which("secret-tool")
+        self._busctl = shutil.which("busctl")
+        self._collection: str | None = None
+
+    @staticmethod
+    def _run(args: list[str], *, secret: str | None = None, timeout: int = 4) -> str:
+        try:
+            result = subprocess.run(
+                args, input=secret if secret is not None else "", capture_output=True,
+                text=True, encoding="utf-8", check=False, timeout=timeout,
+            )
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            raise CredentialError(_UNAVAILABLE) from None
+        if result.returncode:
+            raise CredentialError(_UNAVAILABLE)
+        return result.stdout
+
+    def _metadata(self, method: str, signature: str, *args: str) -> Any:
+        if self._tool is None or self._busctl is None:
+            raise CredentialError(_UNAVAILABLE)
+        data = self._run([
+            self._busctl, "--user", "--json=short", "--timeout=3s", "call", _DBUS, _ROOT,
+            _SERVICE, method, signature, *args,
+        ])
+        try:
+            return json.loads(data)["data"]
+        except (ValueError, KeyError, TypeError):
+            raise CredentialError(_UNAVAILABLE) from None
+
+    def persistent_collection(self) -> str:
+        if self._collection is None:
+            data = self._metadata("ReadAlias", "s", "default")
+            if (not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], str)
+                    or not _COLLECTION.fullmatch(data[0]) or data[0].endswith("/session")):
+                raise CredentialError("Set up a persistent default collection in your system keyring first.")
+            self._collection = data[0]
+        return self._collection
+
+    def status(self, binding: _Binding) -> str:
+        collection = self.persistent_collection()
+        data = self._metadata("SearchItems", "a{ss}", "2", *binding.attributes)
+        if not isinstance(data, list) or len(data) != 2 or not all(isinstance(items, list) for items in data):
+            raise CredentialError(_UNAVAILABLE)
+        for items, state in zip(reversed(data), ("locked", "saved"), strict=True):
+            if any(isinstance(item, str) and item.startswith(collection + "/") for item in items):
+                return state
+        return "missing"
+
+    def lookup(self, binding: _Binding) -> str | None:
+        if self.status(binding) != "saved":
+            return None
+        return self._secret_tool("lookup", *binding.attributes).removesuffix("\n") or None
+
+    def put(self, binding: _Binding, key: str) -> None:
+        collection = self.persistent_collection()
+        self._secret_tool(
+            "store", f"--collection={collection}",
+            f"--label=Wairu - {binding.instance} - {binding.destination}",
+            *binding.attributes, secret=key, timeout=60,
+        )
+
+    def remove(self, binding: _Binding) -> bool:
+        state = self.status(binding)
+        if state == "missing":
+            return False
+        if state == "locked":
+            raise CredentialError("Unlock your system keyring before removing this credential.")
+        self._secret_tool("clear", *binding.attributes)
+        if self.status(binding) != "missing":
+            raise CredentialError("The system keyring did not remove this credential.")
+        return True
+
+    def _secret_tool(self, *args: str, secret: str | None = None, timeout: int = 4) -> str:
+        if self._tool is None:
+            raise CredentialError(_UNAVAILABLE)
+        return self._run([self._tool, *args], secret=secret, timeout=timeout)
+
+
+def _existing_source(binding: _Binding, settings: Mapping[str, Any]) -> str | None:
+    if settings.get("api_key"):
+        return "configured key"
+    if any(os.getenv(name) for name in binding.env_names):
+        return "environment"
+    return None
+
+
+def llmcore_credential_options(create: Any) -> dict[str, Any]:
+    """Pass the private-store resolver when the installed llmcore supports it."""
+    if "provider_api_key_resolver" not in inspect.signature(create).parameters:
+        return {}
+    vault = SecretServiceKeyring()
+    available = None
+
+    def resolve(instance: str, provider_type: str, settings: Mapping[str, Any]) -> str | None:
+        nonlocal available
+        if available is False:
+            return None
+        try:
+            binding = _binding(instance, provider_type, settings)
+        except CredentialError:
+            return None
+        if _existing_source(binding, settings):
+            return None
+        if available is None:
+            try:
+                vault.persistent_collection()
+            except CredentialError:
+                available = False
+                return None
+            available = True
+        try:
+            return vault.lookup(binding)
+        except CredentialError:
+            return None
+
+    return {"provider_api_key_resolver": resolve}
+
+
+def _provider_settings(session: Any) -> dict[str, dict[str, Any]]:
+    from llmcore.api import LLMCore
+    from llmcore.providers.manager import PROVIDER_MAP
+
+    from wairu.config import llmcore_config_path
+
+    path = llmcore_config_path(getattr(session, "config_path", None))
+    loader = getattr(LLMCore, "load_config", None)
+    if callable(loader):
+        try:
+            config = loader(path)
+        except Exception:
+            raise CredentialError("Unable to load the effective provider configuration.") from None
+    else:
+        client = getattr(session, "_llmcore", None)
+        config = getattr(client, "config", None) or getattr(session, "_config", None) or {}
+    providers = config.get("providers", {})
+    if not isinstance(providers, Mapping):
+        return {}
+    items = {}
+    for name, settings in providers.items():
+        if not isinstance(name, str) or not _INSTANCE.fullmatch(name.lower()) or not isinstance(settings, Mapping):
+            continue
+        provider_type = str(settings.get("type", name)).lower()
+        if provider_type in PROVIDER_MAP:
+            items[name.lower()] = {**settings, "type": provider_type}
+    return items
+
+
+def configured_providers(session: Any) -> dict[str, dict[str, str]]:
+    """Names and default models from the effective config, even before a client starts."""
+    try:
+        providers = _provider_settings(session)
+    except CredentialError:
+        return {}
+    return {
+        name: {key: settings[key] for key in ("type", "default_model") if isinstance(settings.get(key), str)}
+        for name, settings in providers.items()
+    }
+
+
+async def read_provider_secret(prompt: str) -> str | None:
+    """Read a key from a private terminal prompt with no input history."""
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.history import DummyHistory
+
+    if not sys.stdin.isatty():
+        raise CredentialError("Adding a key requires an interactive terminal with hidden input.")
+    try:
+        return await PromptSession(history=DummyHistory(), is_password=True).prompt_async(prompt)
+    except (EOFError, KeyboardInterrupt):
+        return None
+    except (OSError, RuntimeError):
+        raise CredentialError("The hidden terminal prompt is unavailable.") from None
+
+
+def _credential_rows(providers: dict[str, dict], vault: SecretServiceKeyring):
+    keyring_message = ""
+    try:
+        vault.persistent_collection()
+    except CredentialError as exc:
+        keyring_message = str(exc)
+    states = {}
+    for name, settings in sorted(providers.items()):
+        try:
+            binding = _binding(name, settings["type"], settings)
+        except CredentialError:
+            env = settings.get("api_key_env_var")
+            if settings.get("api_key"):
+                mode = "configured key"
+            elif isinstance(env, str) and os.getenv(env):
+                mode = "environment"
+            else:
+                mode = "local" if settings["type"] in {"ollama", "vllm"} else "external setup"
+            states[name] = (mode, None)
+            continue
+        source = _existing_source(binding, settings)
+        if not source:
+            try:
+                source = "missing" if keyring_message else vault.status(binding)
+            except CredentialError:
+                source = "missing"
+        states[name] = (source, binding)
+    return states, keyring_message
+
+
+def credential_states(session: Any) -> dict[str, str]:
+    """Credential source per configured provider instance, without reading any key."""
+    try:
+        providers = _provider_settings(session)
+    except CredentialError:
+        return {}
+    rows, _ = _credential_rows(providers, SecretServiceKeyring())
+    return {name: source for name, (source, _) in rows.items()}
+
+
+def _list_credentials(providers: dict[str, dict], vault: SecretServiceKeyring) -> str:
+    rows, keyring_message = _credential_rows(providers, vault)
+    lines = ["Provider credentials"]
+    for name, (source, binding) in rows.items():
+        destination = f" · {binding.destination}" if binding else ""
+        lines.append(f"  {name} · {source}{destination}")
+    if len(lines) == 1:
+        lines.append("  No provider instances configured.")
+    if keyring_message:
+        lines.append(keyring_message)
+    lines.append("/auth add PROVIDER opens hidden input. /auth remove PROVIDER removes the current destination's saved key.")
+    return "\n".join(lines)
+
+
+def _require_binding(providers: dict[str, dict], instance: str) -> tuple[_Binding, dict]:
+    settings = providers.get(instance.lower())
+    if settings is None:
+        raise CredentialError("Unknown provider instance. Use /auth to list configured providers.")
+    return _binding(instance.lower(), settings["type"], settings), settings
+
+
+def provider_credential_env(session: Any, instance: str) -> str | None:
+    """Return a supported environment variable name suitable for setup instructions."""
+    try:
+        binding, _ = _require_binding(_provider_settings(session), instance)
+    except CredentialError:
+        return None
+    return binding.env_names[0]
+
+
+async def register_provider_credential(session: Any, instance: str) -> tuple[bool, str]:
+    """Register a key through the host's private reader and return an operator-safe result."""
+    try:
+        providers = await asyncio.to_thread(_provider_settings, session)
+        binding, settings = _require_binding(providers, instance)
+        vault = SecretServiceKeyring()
+        await asyncio.to_thread(vault.persistent_collection)
+        ui = getattr(session, "_ui", None)
+        reader = getattr(ui, "prompt_provider_secret", None) if ui is not None else read_provider_secret
+        if not callable(reader):
+            return False, "Use /auth add in the local terminal REPL or AVUI to enter a key securely."
+        mode = await asyncio.to_thread(vault.status, binding)
+        verb = "Replace" if mode in {"saved", "locked"} else "Enter"
+        key = await reader(f"{verb} key for {binding.instance} ({binding.destination}): ")
+        if not key:
+            return False, "Credential setup cancelled."
+        if len(key) > 4096 or any(not 32 < ord(char) < 127 for char in key):
+            return False, "The key must contain only visible ASCII characters without spaces."
+        await asyncio.to_thread(vault.put, binding, key)
+        suffix = " The configured credential source still takes precedence." if _existing_source(binding, settings) else ""
+        return True, f"Saved the credential for {binding.instance} in the system keyring.{suffix}"
+    except CredentialError as exc:
+        return False, str(exc)
+
+
+async def handle_credentials(session: Any, args: str) -> str:
+    """Implement `/auth` using only safe operator-visible messages."""
+    fields = args.strip().split()
+    listing = fields in ([], ["list"])
+    if not listing and (len(fields) != 2 or fields[0] not in {"add", "remove"}):
+        return _USAGE
+    if not listing and fields[0] == "add":
+        instance = fields[1].lower()
+        saved, message = await register_provider_credential(session, instance)
+        if not saved:
+            return message
+        client = getattr(session, "_llmcore", None)
+        if client is None:
+            from wairu.repl.route_picker import apply_route
+
+            try:
+                route = await apply_route(session, provider=instance, default_model=True)
+            except ValueError:
+                return message + " Use /provider to select it when ready."
+            return message + f" Using {route.provider}/{route.model}."
+        if instance in client.get_available_providers():
+            return message + " Reopen Wairu to refresh the existing provider client."
+        if await session._ensure_provider_ready(instance):
+            return message + " You can select this provider with /provider now."
+        return message + " The provider could not be loaded in this session."
+    try:
+        providers = await asyncio.to_thread(_provider_settings, session)
+        vault = SecretServiceKeyring()
+        if listing:
+            return await asyncio.to_thread(_list_credentials, providers, vault)
+        binding, _ = _require_binding(providers, fields[1])
+        if await asyncio.to_thread(vault.remove, binding):
+            return f"Removed the saved credential for {binding.instance}. Reopen Wairu to stop using the current client."
+        return f"No saved credential for {binding.instance} at the current destination."
+    except CredentialError as exc:
+        return str(exc)

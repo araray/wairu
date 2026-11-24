@@ -40,6 +40,14 @@ def get_user_config_path() -> Path:
     return Path.home() / ".config" / "wairu" / "config.toml"
 
 
+def llmcore_config_path(explicit: str | Path | None) -> str | None:
+    """Select the Wairu layer above llmcore's own user configuration."""
+    if explicit is not None:
+        return str(explicit)
+    user = get_user_config_path()
+    return str(user) if user.is_file() else None
+
+
 def load_default_config() -> dict[str, Any]:
     """
     Load the default configuration as a dictionary.

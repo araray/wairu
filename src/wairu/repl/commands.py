@@ -70,6 +70,7 @@ class CommandSpec:
     aliases: tuple[str, ...] = ()
     help: str = ""
     source: str = "builtin"
+    options: tuple[str, ...] = ()
 
 
 def command(
@@ -77,6 +78,7 @@ def command(
     *,
     aliases: Sequence[str] = (),
     help: str = "",  # noqa: A002 — mirrors CommandSpec.help; argparse-style API
+    options: Sequence[str] = (),
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorator marking a :class:`REPLCommandHandler` method as a command.
 
@@ -95,6 +97,7 @@ def command(
             handler=func,
             aliases=tuple(aliases),
             help=help,
+            options=tuple(options),
         )
         return func
 
@@ -142,6 +145,31 @@ class CommandRegistry:
     def specs(self) -> list[CommandSpec]:
         """All registered specs in registration order."""
         return list(self._specs)
+
+    def complete(self, draft: str) -> list[tuple[str, str]]:
+        """Return full-draft replacements using only public command metadata."""
+        prefix = draft.lstrip()
+        if not prefix.startswith("/") or "\n" in prefix or "\r" in prefix:
+            return []
+        token, space, suffix = prefix[1:].partition(" ")
+        lead = draft[:len(draft) - len(prefix)]
+        if space:
+            spec = self.resolve(token)
+            if spec is None or " " in suffix:
+                return []
+            options = tuple(self._lookup) if spec.name == "help" else spec.options
+            return [
+                (f"{lead}/{token} {name}", "")
+                for name in options if name.startswith(suffix.lower())
+            ]
+        rows = []
+        for name, spec in self._lookup.items():
+            if name.startswith(token.lower()) and (token or name == spec.name):
+                summary = spec.help.split("\n", 1)[0]
+                if name != spec.name:
+                    summary = f"Alias for /{spec.name} · {summary}"
+                rows.append((f"{lead}/{name}", summary))
+        return sorted(rows, key=lambda row: (row[0].strip() != prefix.lower(), row[0]))
 
 
 # ---------------------------------------------------------------------------
@@ -259,11 +287,10 @@ class REPLCommandHandler:
             True to continue REPL, False to exit
         """
         # Remove leading /
-        command_line = command_line.lstrip("/").strip()
+        command_line = command_line.lstrip().lstrip("/").strip()
 
         if not command_line:
-            console.print("[yellow]Empty command. Type /help for available commands.[/yellow]")
-            return True
+            return await self._cmd_help("")
 
         # Split into command and arguments
         parts = command_line.split(maxsplit=1)
@@ -274,10 +301,18 @@ class REPLCommandHandler:
         spec = self.registry.resolve(cmd)
 
         if spec is not None:
+            from wairu.repl.command_input import credential_command_has_extra_input
+
+            if credential_command_has_extra_input(f"/{command_line}"):
+                console.print("Use /help auth for key setup. Only enter the key at the hidden prompt.", style="yellow")
+                return True
             return await self._invoke(spec, args)
         else:
-            console.print(f"[red]Unknown command: /{cmd}[/red]")
-            console.print("[dim]Type /help to see available commands[/dim]")
+            console.print("Unknown slash command.", style="red")
+            matches = self.registry.complete(f"/{cmd}")
+            if matches:
+                console.print("Matches " + ", ".join(item for item, _ in matches[:5]), markup=False)
+            console.print("Use /help for available commands.", style="dim")
             return True
 
     async def _invoke(self, spec: CommandSpec, args: str) -> bool:
@@ -311,15 +346,25 @@ class REPLCommandHandler:
     # Builtin commands
     # ------------------------------------------------------------------
 
-    @command("help", aliases=("h", "?"), help="Show this help message")
+    @command("help", aliases=("h", "?"), help="List commands or use /help COMMAND for syntax")
     async def _cmd_help(self, args: str) -> bool:
         """Show help information."""
+        if args:
+            spec = self.registry.resolve(args.strip().lstrip("/"))
+            if spec is None:
+                console.print("Unknown command. Use /help to list commands.", style="yellow")
+                return True
+            names = ", ".join(f"/{name}" for name in (spec.name, *spec.aliases))
+            console.print(Panel(Text(spec.help or "No help available."), title=Text(names), border_style="blue"))
+            return True
         console.print(Panel(self._format_help(), title="Help", border_style="blue"))
         return True
 
     def _format_help(self) -> str:
         """Render the command list (from the registry) plus usage tips."""
-        specs = self.registry.specs()
+        from rich.markup import escape
+
+        specs = sorted(self.registry.specs(), key=lambda spec: spec.name.casefold())
         labels = [
             ", ".join(f"/{n}" for n in (spec.name, *spec.aliases)) for spec in specs
         ]
@@ -327,18 +372,19 @@ class REPLCommandHandler:
 
         lines = ["[bold]REPL Commands[/bold]", ""]
         for spec, label in zip(specs, labels, strict=True):
-            summary, *details = (spec.help or "").splitlines() or [""]
+            summary = spec.help.split("\n", 1)[0]
+            if spec.name == "swarm":
+                summary = "Run and inspect review workers and their recorded batches"
+            summary = escape(summary)
             if spec.source != "builtin":
-                summary = f"{summary} [dim](plugin: {spec.source})[/dim]"
-            lines.append(f"[cyan]{label}[/cyan]{' ' * (width - len(label))}{summary}")
-            for detail in details:
-                lines.append(f"  [dim]{detail}[/dim]")
+                summary = f"{summary} [dim](plugin: {escape(spec.source)})[/dim]"
+            lines.append(f"[cyan]{escape(label)}[/cyan]{' ' * (width - len(label))}{summary}")
 
         lines += [
             "",
             "[bold]Tips[/bold]",
             "• Just type normally to chat with the assistant",
-            "• Use Tab for auto-completion",
+            "• Use Tab for completion and /help COMMAND for syntax",
             "• Use ↑/↓ arrows to navigate history",
             "• Press Ctrl+D to exit",
         ]
@@ -444,27 +490,11 @@ class REPLCommandHandler:
         else:
             console.print("[yellow]Goal manager not available[/yellow]")
 
-    @command("status", aliases=("s",), help="Show session status")
+    @command("status", aliases=("s",), help="Show route, runtime, context and usage coverage")
     async def _cmd_status(self, args: str) -> bool:
-        """Show session status."""
-        info = self.session.get_session_info()
+        from wairu.repl.usage_stats import status_rows
 
-        table = Table(title="Session Status", box=None)
-        table.add_column("Property", style="cyan")
-        table.add_column("Value", style="green")
-
-        table.add_row("Session ID", info["session_id"])
-        table.add_row("Turn count", str(info["turn_count"]))
-        table.add_row("Tokens used", f"{info['tokens_used']:,}")
-        table.add_row("Provider", info["provider"])
-        table.add_row("Model", info["model"])
-        engine = info.get("engine")
-        if engine:
-            table.add_row("Engine", str(engine))
-
-        console.print()
-        console.print(table)
-        console.print()
+        await self._show_statistics("Session Status", status_rows, args)
         return True
 
     @command("clear", aliases=("cls",), help="Clear the screen")
@@ -565,55 +595,164 @@ class REPLCommandHandler:
 
     @command(
         "model",
+        aliases=("models",),
+        options=("pick", "show", "auto"),
         help=(
-            "Show or change model\n"
-            "/model           Show current model\n"
-            "/model <name>    Change to specified model\n"
-            "/model auto      Toggle smart routing (F5, needs [wairu.model_tiers])"
+            "Choose a provider, model and reasoning effort\n"
+            "/model [pick]                               Open the picker\n"
+            "/model show                                 Show the active route\n"
+            "/model MODEL or /model INSTANCE:MODEL        Set the exact route\n"
+            "Add --effort LEVEL to set a supported reasoning level.\n"
+            "/model auto                                 Toggle configured tier routing"
         ),
     )
     async def _cmd_model(self, args: str) -> bool:
-        """Show or change model, or toggle F5 smart routing with ``auto``."""
+        from wairu.repl.route_picker import apply_route, choose_route, current_route, parse_model_reference
+
         args = args.strip()
         pool = getattr(self.session, "recorded_pool_name", None)
         if isinstance(pool, str) and pool:
             console.print("Guarded model pool: ", pool, sep="", markup=False)
-            if args:
+            if args not in ("", "show"):
                 console.print("Start a new run to select a different route.")
             return True
         router = getattr(self.session, "_router", None)
-        if not args:
-            # Show current model using session info (which resolves from config)
-            info = self.session.get_session_info()
-            console.print(f"\n[bold]Current model:[/bold] {info['model']}")
-            console.print(f"[bold]Provider:[/bold] {info['provider']}")
-            if router is not None and router.available:
-                state = "enabled" if router.enabled else "disabled"
-                console.print(f"[bold]Smart routing:[/bold] {state}")
-            console.print()
-        elif args.lower() == "auto":
-            # F5: toggle per-turn smart routing at runtime.
+        if args.lower() == "auto":
             if router is None or not router.available:
-                console.print(
-                    "[yellow]Smart routing unavailable — configure "
-                    "[wairu.model_tiers] first[/yellow]"
-                )
+                console.print("Smart routing unavailable. Configure [wairu.model_tiers] first.", markup=False)
                 return True
             router.enabled = not router.enabled
             if router.enabled:
-                console.print(
-                    "[green]✓ Smart routing enabled[/green] "
-                    "[dim](per-turn tier selection; /model auto to disable)[/dim]"
-                )
+                self.session.manual_route = False
+                self.session.reasoning_effort = None
+            console.print(f"Smart routing {'enabled' if router.enabled else 'disabled'}.")
+            return True
+        if args.lower() == "show":
+            console.print(f"Current route · {current_route(self.session)}", markup=False)
+            return True
+        try:
+            if args.lower() in {"", "pick"}:
+                prompt = getattr(self.session, "_prompt_session", None)
+                if getattr(self.session, "_ui", None) is not None or not prompt:
+                    console.print(f"Current route · {current_route(self.session)}", markup=False)
+                    console.print("Use /model INSTANCE:MODEL or open the AVUI picker.")
+                    return True
+                from prompt_toolkit import PromptSession
+
+                route = await choose_route(self.session, PromptSession().prompt_async)
             else:
-                console.print("[green]✓ Smart routing disabled[/green]")
-        else:
-            # Change model. An explicit model pins the session — routing off.
-            self.session.model = args
-            console.print(f"[green]✓ Model changed to:[/green] {args}")
-            if router is not None and getattr(router, "enabled", False):
-                router.enabled = False
-                console.print("[dim]Smart routing disabled (explicit model set)[/dim]")
+                parts = shlex.split(args)
+                if len(parts) == 1:
+                    model, effort = parts[0], None
+                elif len(parts) == 3 and parts[1] == "--effort":
+                    model, effort = parts[0], parts[2]
+                else:
+                    raise ValueError("Use /model INSTANCE:MODEL [--effort LEVEL].")
+                provider, model_id = parse_model_reference(self.session, model)
+                route = await apply_route(self.session, provider=provider, model=model_id, effort=effort)
+            if route is not None:
+                console.print(f"Route selected · {route}", markup=False)
+        except ValueError as exc:
+            console.print(Text(str(exc), style="yellow"))
+        return True
+
+    @command(
+        "provider",
+        aliases=("providers",),
+        options=("list",),
+        help=(
+            "Choose a provider, with key setup for missing credentials\n"
+            "/provider             Open the provider picker\n"
+            "/provider INSTANCE    Select that provider's default model\n"
+            "/provider list        List configured providers"
+        ),
+    )
+    async def _cmd_provider(self, args: str) -> bool:
+        from wairu.repl.route_picker import apply_route, choose_route, current_route, provider_choices
+
+        try:
+            parts = shlex.split(args)
+            if not parts and getattr(self.session, "_ui", None) is None:
+                from prompt_toolkit import PromptSession
+
+                route = await choose_route(self.session, PromptSession().prompt_async, provider_only=True)
+                if route is not None:
+                    console.print(f"Route selected · {route}", markup=False)
+            elif not parts or parts == ["list"]:
+                console.print(f"Current route · {current_route(self.session)}", markup=False)
+                providers = await provider_choices(self.session)
+                if providers:
+                    for provider in providers:
+                        console.print(Text(str(provider), style="dim" if provider.needs_key else None))
+                else:
+                    console.print("No configured providers.")
+                console.print("Use /model to choose a route or /auth to inspect key sources.")
+            elif len(parts) == 1:
+                route = await apply_route(self.session, provider=parts[0], default_model=True, effort="default")
+                console.print(f"Route selected · {route}", markup=False)
+            else:
+                raise ValueError("Use /provider [INSTANCE].")
+        except ValueError as exc:
+            console.print(Text(str(exc), style="yellow"))
+        return True
+
+    @command("effort", options=("default",), help="Show reasoning levels or use /effort LEVEL (default clears)")
+    async def _cmd_effort(self, args: str) -> bool:
+        from wairu.repl.route_picker import apply_route, current_route, effort_choices
+
+        try:
+            parts = shlex.split(args)
+            if not parts:
+                route = current_route(self.session)
+                levels = effort_choices(self.session, route.provider, route.model)
+                console.print(f"Current route · {route}", markup=False)
+                console.print("Available effort · " + (", ".join(levels) or "provider default"), markup=False)
+            elif len(parts) == 1:
+                route = await apply_route(self.session, effort=parts[0])
+                console.print(f"Route selected · {route}", markup=False)
+            else:
+                raise ValueError("Use /effort [LEVEL].")
+        except ValueError as exc:
+            console.print(Text(str(exc), style="yellow"))
+        return True
+
+    @command(
+        "auth",
+        options=("list", "add", "remove"),
+        help=(
+            "Manage provider keys in the operating system keyring\n"
+            "/auth [list]\n/auth add INSTANCE\n/auth remove INSTANCE\n"
+            "Enter the key only at the hidden prompt."
+        ),
+    )
+    async def _cmd_auth(self, args: str) -> bool:
+        from wairu.credentials import handle_credentials
+
+        console.print(Text(await handle_credentials(self.session, args)))
+        return True
+
+    @command("login", help="Register a key with a hidden prompt. /login [INSTANCE]")
+    async def _cmd_login(self, args: str) -> bool:
+        return await self._key_command("add", args)
+
+    @command("logout", help="Remove a key from the OS keyring. /logout [INSTANCE]")
+    async def _cmd_logout(self, args: str) -> bool:
+        return await self._key_command("remove", args)
+
+    async def _key_command(self, action: str, instance: str) -> bool:
+        if not instance:
+            value = self.session.get_session_info()["provider"]
+            if value in {"default", "pool"}:
+                console.print("Specify a configured provider instance.")
+                return True
+            instance = value
+        return await self._cmd_auth(f"{action} {instance}")
+
+    @command("version", help="Show the installed Wairu version")
+    async def _cmd_version(self, args: str) -> bool:
+        from wairu import __version__
+
+        console.print(f"Wairu {__version__}")
         return True
 
     @command(
@@ -1335,7 +1474,7 @@ class REPLCommandHandler:
             console.print(f"Local swarm {'on' if swarm.enabled else 'off'}.")
         return True
 
-    @command("config", help="Apply MCP profile edits with /config reload")
+    @command("config", options=("reload",), help="Apply MCP profile edits with /config reload")
     async def _cmd_config(self, args: str) -> bool:
         from rich.text import Text
 
@@ -1444,6 +1583,33 @@ class REPLCommandHandler:
         if result.diff:
             console.print(Text(_escape_undo_output(result.diff)))
         return True
+
+    @command(
+        "usage",
+        options=("session", "run", "last"),
+        help=(
+            "Show token, caching, context and cost coverage\n"
+            "/usage [session|run|last]    Saved conversation, process, or latest turn"
+        ),
+    )
+    async def _cmd_usage(self, args: str) -> bool:
+        from wairu.repl.usage_stats import usage_rows
+
+        await self._show_statistics("Usage", usage_rows, args)
+        return True
+
+    async def _show_statistics(self, title, read_rows, args) -> None:
+        try:
+            rows = await read_rows(self.session, args)
+        except ValueError as exc:
+            console.print(Text(str(exc), style="yellow"))
+            return
+        table = Table(title=title, box=None)
+        table.add_column("Metric", style="cyan")
+        table.add_column("Value")
+        for label, value in rows:
+            table.add_row(Text(label), Text(value))
+        console.print(table)
 
     @command("cost", help="Show token usage and estimated cost")
     async def _cmd_cost(self, args: str) -> bool:

@@ -1,0 +1,442 @@
+"""Read-only, locally sourced usage and runtime state for interactive clients."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+from wairu import __version__
+from wairu.sessions.usage import UsageTally
+
+logger = logging.getLogger(__name__)
+Rows = list[tuple[str, str]]
+_PROVIDER_USAGE_METADATA = "llmcore_provider_usage"
+
+
+async def usage_rows(session, args: str = "") -> Rows:
+    """Load independent saved-history and live dispatch counters."""
+    scope = args.strip().lower()
+    if scope not in {"", "session", "run", "last"}:
+        raise ValueError("Usage: /usage [session|run|last]")
+
+    rows: Rows = []
+    if scope in {"", "session"}:
+        client = getattr(session, "_llmcore", None)
+        parent = session.get_session_info().get("session_id")
+        saved_id = _saved_session_id(session)
+        darwin_id = f"repl-darwin-{parent}" if isinstance(parent, str) and parent else None
+        lite, darwin = await asyncio.gather(
+            _read_session(client, saved_id),
+            _read_session(client, darwin_id if darwin_id != saved_id else None),
+        )
+        if lite_calls := _conversation_calls(lite):
+            rows.extend(_saved_usage_rows("Saved conversation", lite_calls, client))
+            rows.append(("Saved history scope", "Current conversation, including copied history if present"))
+        else:
+            rows.append(("Saved conversation", "No persisted call usage available"))
+        darwin_calls = _darwin_calls(darwin)
+        if darwin_calls:
+            rows.extend(_saved_usage_rows("Saved Darwin phases", darwin_calls, client))
+    if scope in {"", "run", "last"}:
+        rows.extend(_live_usage_rows(session, scope))
+    if scope in {"", "session"}:
+        rows.append(("Last context", await _last_context(session)))
+        rows.append(("Provider quota", "Unavailable in local usage"))
+    return rows
+
+
+async def status_rows(session, args: str = "") -> Rows:
+    """Show effective runtime state without preparing context or sending a request."""
+    if args.strip():
+        raise ValueError("Usage: /status")
+    info = session.get_session_info()
+    saved_id = _saved_session_id(session)
+    dispatcher = getattr(session, "_tool_dispatcher", None)
+    recorded = getattr(session, "_record_coding_turns", False) is True
+    pool = info.get("provider") == "pool"
+    rows = [
+        ("Wairu", __version__),
+        ("Workspace", _display(str(Path.cwd()))),
+        ("Session ID", _display(info.get("session_id"))),
+        ("Engine", _display(info.get("engine"))),
+        ("Model route", _route(info.get("provider"), info.get("model"), pool=pool)),
+        ("Recorded turns", "On" if recorded else "Off"),
+        ("Turn count", _tokens(info.get("turn_count"))),
+    ]
+    if saved_id and saved_id != info.get("session_id"):
+        rows.append(("Attached conversation", _display(saved_id)))
+    if effort := _text(info.get("effort")) or _text(getattr(session, "reasoning_effort", None)):
+        rows.append(("Reasoning effort", _display(effort)))
+    saved = await _read_session(getattr(session, "_llmcore", None), saved_id)
+    last_service = next(
+        (meta for message in reversed(_assistant_messages(saved))
+         if (meta := _metadata(message)).get("provider") and meta.get("model")),
+        {},
+    )
+    last_route_title = "Last saved chat route"
+    if not last_service:
+        service = getattr(dispatcher, "last_service", None)
+        last_service = service if isinstance(service, Mapping) else {}
+        last_route_title = "Last chat route in this process"
+    if last_service.get("provider") and last_service.get("model"):
+        served = _route(last_service.get("configured_instance") or last_service["provider"], last_service["model"])
+        reported = _text(last_service.get("reported_model"))
+        if reported and reported != last_service["model"]:
+            served += f" · reported as {_display(reported)}"
+        rows.append((last_route_title, served))
+    if started := _timestamp(getattr(session, "_started_at", None)):
+        rows.append(("Session age", _duration((datetime.now(timezone.utc) - started).total_seconds())))
+    if dispatcher is not None:
+        rows.append(("Tool approval", "Prompt for tools requiring approval"))
+    if persona := _text(getattr(getattr(session, "active_persona", None), "name", None)):
+        rows.append(("Persona", _display(persona)))
+    swarm = getattr(session, "_swarm", None)
+    if swarm is not None:
+        rows.append(("Swarm", "On" if getattr(swarm, "enabled", False) is True else "Off"))
+    if budget := _text(getattr(session, "_recorded_budget", None)):
+        rows.append(("Spending budget", _display(budget)))
+    if recorded:
+        plan, pending = await asyncio.gather(
+            _read(session, "_session_plan"), _read(session, "_pending_recorded_turn"),
+        )
+        if isinstance(plan, Mapping) and _text(plan.get("state")):
+            rows.append(("Plan", _display(plan["state"])))
+        if _text(pending):
+            rows.append(("Pending recorded turn", _display(pending)))
+        if getattr(session, "accepts_attached_prompts", False) is True:
+            rows.append(("Attached steering", "Enabled"))
+        if getattr(session, "accepts_background_replies", False) is True:
+            rows.append(("Background replies", "Enabled"))
+    rows.append(("Last context", await _last_context(session)))
+    tally = _tally(session)
+    if tally is not None and (tally.calls or tally.unmetered_calls):
+        rows.append(("This run · Lite", f"{tally.total_tokens:,} tokens · {_calls(tally.calls, tally.unmetered_calls)} calls"))
+    rows.append(("Usage details", "/usage"))
+    return rows
+
+
+async def _read_session(client, session_id):
+    return await _read(client, "get_session", session_id) if session_id else None
+
+
+async def _read(owner, method: str, *args):
+    getter = getattr(owner, method, None)
+    if callable(getter):
+        try:
+            result = getter(*args)
+            return await result if inspect.isawaitable(result) else result
+        except Exception as exc:
+            logger.debug("Local statistics reader %s unavailable (%s)", method, type(exc).__name__)
+    return None
+
+
+def _saved_session_id(session) -> str | None:
+    dispatcher = getattr(session, "_tool_dispatcher", None)
+    return _text(getattr(dispatcher, "session_id", None)) or _text(getattr(session, "llmcore_session_id", None))
+
+
+def _text(value) -> str | None:
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _display(value, default="Unavailable") -> str:
+    text = _text(value)
+    return "".join(ch if ch.isprintable() else "�" for ch in text) if text else default
+
+
+def _route(provider, model, *, pool=False) -> str:
+    return f"pool:{_display(model)}" if pool else f"{_display(provider)}/{_display(model)}"
+
+
+def _nonnegative_int(value) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _tokens(value) -> str:
+    count = _nonnegative_int(value)
+    return f"{count:,}" if count is not None else "Unavailable"
+
+
+def _timestamp(value) -> datetime | None:
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    return None
+
+
+def _duration(seconds: float) -> str:
+    minutes, seconds = divmod(max(0, int(seconds)), 60)
+    hours, minutes = divmod(minutes, 60)
+    days, hours = divmod(hours, 24)
+    units = [(days, "d"), (hours, "h"), (minutes, "m"), (seconds, "s")]
+    return " ".join(f"{value}{unit}" for value, unit in units if value) or "0s"
+
+
+def _metadata(obj) -> Mapping:
+    metadata = getattr(obj, "metadata", None)
+    return metadata if isinstance(metadata, Mapping) else {}
+
+
+def _assistant_messages(saved) -> list:
+    messages = getattr(saved, "messages", None)
+    return [message for message in messages if getattr(message, "role", None) == "assistant"] if isinstance(messages, list) else []
+
+
+@dataclass(frozen=True)
+class _Call:
+    provider: str | None
+    model: str | None
+    instance: str | None
+    prompt: int | None
+    completion: int | None
+    cache_read: int | None
+    cache_write: int | None
+    cache_write_in_prompt: bool | None
+    reported_usd: float | None
+    timestamp: datetime | None
+    source: str
+
+    @classmethod
+    def from_record(cls, data: Mapping, timestamp, *, source: str, observed: Mapping | None = None) -> _Call:
+        usage = observed if observed is not None else data
+        prompt = _nonnegative_int(usage.get("prompt_tokens"))
+        cached = _nonnegative_int(usage.get("cached_tokens"))
+        if cached is not None and (prompt is None or cached > prompt):
+            cached = None
+        write_included = usage.get("cache_write_in_prompt") if observed is not None else False
+        return cls(
+            _text(data.get("provider")), _text(data.get("model")), _text(data.get("configured_instance")),
+            prompt, _nonnegative_int(usage.get("completion_tokens")), cached,
+            _nonnegative_int(usage.get("cache_write_tokens")), write_included if type(write_included) is bool else None,
+            _nonnegative_usd(usage.get("reported_cost_usd")) if observed is not None else None,
+            _timestamp(timestamp), source,
+        )
+
+    @property
+    def counted(self) -> bool:
+        return self.prompt is not None and self.completion is not None
+
+
+def _conversation_calls(saved) -> list[_Call]:
+    calls = []
+    for message in _assistant_messages(saved):
+        metadata = _metadata(message)
+        timestamp = getattr(message, "timestamp", None)
+        observed = metadata.get(_PROVIDER_USAGE_METADATA)
+        if (isinstance(observed, Mapping) and type(observed.get("version")) is int and observed["version"] == 1
+                and all(_nonnegative_int(observed.get(key)) is not None for key in ("prompt_tokens", "completion_tokens"))):
+            calls.append(_Call.from_record(metadata, timestamp, source="provider-reported", observed=observed))
+            continue
+        # A textual reply or generated tool-request message is insufficient
+        # to establish a recorded model call without llmcore usage metadata.
+        if "prompt_tokens" not in metadata and "completion_tokens" not in metadata:
+            continue
+        source = "provider-reported" if metadata.get("token_usage_source") == "provider" else "locally estimated"
+        calls.append(_Call.from_record(metadata, timestamp, source=source))
+    return calls
+
+
+def _darwin_calls(saved) -> list[_Call]:
+    interactions = _metadata(saved).get("interactions")
+    if not isinstance(interactions, list):
+        return []
+    return [_Call.from_record(row, row.get("timestamp"), source="Darwin phase")
+            for row in interactions if isinstance(row, Mapping) and row.get("source") == "darwin"]
+
+
+@dataclass
+class _SavedUsage:
+    calls: int = 0
+    prompt: int = 0
+    completion: int = 0
+    sources: dict[str, int] = field(default_factory=dict)
+    reported_tokens: int = 0
+    cache_read: int = 0
+    cache_read_prompt: int = 0
+    cache_read_coverage: int = 0
+    cache_write: int = 0
+    cache_write_coverage: int = 0
+    prices: list[float] = field(default_factory=list)
+    reported_fees: list[float] = field(default_factory=list)
+
+    def add(self, call: _Call, cost: float | None) -> None:
+        self.calls += 1
+        if call.counted:
+            self.sources[call.source] = self.sources.get(call.source, 0) + 1
+        self.prompt += call.prompt or 0
+        self.completion += call.completion or 0
+        if call.source == "provider-reported":
+            self.reported_tokens += (call.prompt or 0) + (call.completion or 0)
+        if call.cache_read is not None:
+            self.cache_read += call.cache_read
+            self.cache_read_prompt += call.prompt or 0
+            self.cache_read_coverage += 1
+        if call.cache_write is not None:
+            self.cache_write += call.cache_write
+            self.cache_write_coverage += 1
+        if cost is not None:
+            self.prices.append(cost)
+        if call.reported_usd is not None:
+            self.reported_fees.append(call.reported_usd)
+
+
+def _estimate(client, call: _Call) -> float | None:
+    if not call.counted or not call.provider or not call.model:
+        return None
+    estimator = getattr(client, "estimate_cost", None)
+    if not callable(estimator):
+        return None
+    inputs = call.prompt
+    if call.cache_write:
+        if call.cache_write_in_prompt is None:
+            return None
+        if call.cache_write_in_prompt is True:
+            inputs -= call.cache_write
+            if inputs < (call.cache_read or 0):
+                return None
+    try:
+        estimate = estimator(
+            provider_name=call.provider, model_name=call.model,
+            prompt_tokens=inputs, completion_tokens=call.completion,
+            cached_tokens=call.cache_read or 0, cache_write_tokens=call.cache_write or 0,
+        )
+        if (getattr(estimate, "pricing_source", None) == "model_card"
+                and getattr(estimate, "currency", None) == "USD"):
+            return _nonnegative_usd(getattr(estimate, "total_cost", None))
+    except Exception as exc:
+        logger.debug("Local pricing unavailable (%s)", type(exc).__name__)
+    return None
+
+
+def _cost(prices: list[float], calls: int) -> str:
+    return f"${_money(math.fsum(prices))} USD · {len(prices):,}/{calls:,} priced" if prices else "Unavailable"
+
+
+def _money(value: float) -> str:
+    return f"{value:.8f}" if 0 < value < 0.0001 else f"{value:.4f}"
+
+
+def _records(count: int) -> str:
+    return f"{count:,} {'record' if count == 1 else 'records'}"
+
+
+def _nonnegative_usd(value) -> float | None:
+    if type(value) in (float, int) and value >= 0:
+        try:
+            return float(value) if math.isfinite(value) else None
+        except OverflowError:
+            pass
+    return None
+
+
+def _saved_usage_rows(label: str, calls: list[_Call], client) -> Rows:
+    total = _SavedUsage()
+    by_route: dict[str, _SavedUsage] = {}
+    for call in calls:
+        price = _estimate(client, call)
+        total.add(call, price)
+        route = _route(call.instance or call.provider, call.model)
+        by_route.setdefault(route, _SavedUsage()).add(call, price)
+    incomplete = total.calls - sum(total.sources.values())
+    coverage = [f"{count:,} {source}" for source, count in sorted(total.sources.items())]
+    if incomplete:
+        coverage.append(f"{incomplete:,} incomplete")
+    rows = [(label, f"{_records(total.calls)} · " + ", ".join(coverage))]
+    if total.sources or total.prompt or total.completion:
+        counted = total.prompt + total.completion
+        rows.append(("Recorded input / output", f"{total.prompt:,} / {total.completion:,} tokens · {counted:,} total"))
+        if "provider-reported" in total.sources and len(total.sources) > 1:
+            rows.append(("Provider-reported subtotal", f"{total.reported_tokens:,} tokens"))
+    for kind, count, coverage in (
+        ("read", total.cache_read, total.cache_read_coverage), ("write", total.cache_write, total.cache_write_coverage),
+    ):
+        detail = f"{count:,} tokens · {coverage:,}/{total.calls:,} records" if coverage else "Unavailable"
+        if kind == "read" and total.cache_read_prompt:
+            detail += f" · {count / total.cache_read_prompt:.1%} of input where known"
+        rows.append((f"Recorded cache {kind}", detail))
+    price_note = " · cache adjustment where recorded" if total.prices else ""
+    rows.append(("Model-card estimate", _cost(total.prices, total.calls) + price_note))
+    if total.reported_fees:
+        rows.append(("Provider-reported fees", f"${math.fsum(total.reported_fees):.6f} USD · {len(total.reported_fees):,}/{total.calls:,} reported"))
+    timestamped = [call.timestamp for call in calls if call.timestamp is not None]
+    if timestamped:
+        elapsed = _duration((max(timestamped) - min(timestamped)).total_seconds())
+        rows.append(("Recorded interaction span", f"{elapsed} · {len(timestamped):,}/{total.calls:,} timestamped"))
+    if len(by_route) > 1:
+        for route, totals in sorted(by_route.items()):
+            rows.append((route, f"{_records(totals.calls)} · {totals.prompt:,} in / {totals.completion:,} out · {_cost(totals.prices, totals.calls)}"))
+    return rows
+
+
+def _tally(session) -> UsageTally | None:
+    tally = getattr(getattr(session, "_tool_dispatcher", None), "usage_tally", None)
+    return tally if isinstance(tally, UsageTally) else None
+
+
+def _calls(counted: int, unmetered: int) -> str:
+    return f"{counted:,} (+{unmetered:,} unmetered)" if unmetered else f"{counted:,}"
+
+
+def _live_usage_rows(session, scope: str) -> Rows:
+    tally = _tally(session)
+    if tally is None or not (tally.calls or tally.unmetered_calls):
+        attribution = _attribution(session) if scope != "run" else []
+        return attribution or ([("Lite dispatcher", "No live usage in this process")] if scope else [])
+    rows = []
+    if scope != "last":
+        rows.extend([
+            ("This run · Lite calls", _calls(tally.calls, tally.unmetered_calls)),
+            ("This run · input / output", f"{tally.input_tokens:,} / {tally.output_tokens:,} tokens"),
+            ("This run · estimate", _live_cost(tally.cost_usd, tally.priced_calls, tally.calls + tally.unmetered_calls)),
+            ("Live accounting scope", "Lite dispatcher counts, including local estimates, merged workers and resumed conversations"),
+        ])
+    if scope != "run" and (tally.turn_calls or tally.turn_unmetered_calls):
+        last = f"in {tally.turn_input_tokens:,} / out {tally.turn_output_tokens:,}"
+        last += f" · {_calls(tally.turn_calls, tally.turn_unmetered_calls)} calls"
+        rows.append(("Last turn · Lite", last))
+        rows.append(("Last turn · estimate", _live_cost(
+            tally.turn_cost_usd, tally.turn_priced_calls, tally.turn_calls + tally.turn_unmetered_calls,
+        )))
+    if scope != "run":
+        rows.extend(_attribution(session))
+    return rows or [("Lite dispatcher", "No usage recorded for the latest turn")]
+
+
+def _live_cost(cost: float, priced: int, calls: int) -> str:
+    if not priced or not math.isfinite(cost) or cost < 0:
+        return "Unavailable"
+    return f"${_money(cost)} USD · {priced:,}/{calls:,} priced · before cache adjustments"
+
+
+def _attribution(session) -> Rows:
+    from wairu.sessions.correlation import cost_summary_by_correlation
+
+    identifiers = getattr(session, "_turn_correlation_ids", None)
+    if isinstance(identifiers, dict) and identifiers:
+        turn = max(identifiers)
+        if stats := cost_summary_by_correlation().get(identifiers[turn]):
+            return [(f"Turn {turn} — attributed", f"{_tokens(stats.get('call_count'))} calls · {_tokens(stats.get('total_tokens'))} tokens")]
+    return []
+
+
+async def _last_context(session) -> str:
+    saved_id = _saved_session_id(session)
+    details = await _read(getattr(session, "_llmcore", None), "get_last_interaction_context_info", saved_id) if saved_id else None
+    window = _nonnegative_int(getattr(details, "max_context_length", None))
+    messages = _nonnegative_int(getattr(details, "final_token_count", None))
+    schema = _nonnegative_int(getattr(details, "tool_schema_tokens", None))
+    if not window or messages is None:
+        return "Unavailable in this process"
+    used = messages + (schema or 0)
+    route = _route(getattr(details, "provider", None), getattr(details, "model", None))
+    return f"{used:,}/{window:,} tokens ({used / window:.0%}) · local estimate · {route}"

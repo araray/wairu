@@ -566,6 +566,8 @@ async def review_handoff(turn, keep_recent, commit, config_path, *, summary_rout
     from llmcore.api import LLMCore
     from llmcore.exceptions import LLMCoreError
 
+    from wairu.credentials import llmcore_credential_options
+
     await asyncio.to_thread(turn.load)
     if (
         not turn.interactive or turn.parent != turn.opened["parent_session"]
@@ -576,6 +578,7 @@ async def review_handoff(turn, keep_recent, commit, config_path, *, summary_rout
     try:
         client = await LLMCore.create(
             config_file_path=str(config_path) if config_path else None,
+            **llmcore_credential_options(LLMCore.create),
             config_overrides={
                 f"llmcore.default_{key}": turn.opened[key]
                 for key in ("provider", "model") if turn.opened.get(key)
