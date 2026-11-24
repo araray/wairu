@@ -137,6 +137,7 @@ def summary_request(target, cap, evidence, budget, *, system=SYSTEM):
 
 async def ask_for_summary(
     client, target, cap, guard, evidence, excerpts, *, destinations=None, check_dispatch=None, system=SYSTEM,
+    schedule=None,
 ):
     from llmcore.exceptions import LLMCoreError, RequiredContextOverflow
 
@@ -145,7 +146,7 @@ async def ask_for_summary(
             client.chat_with_usage(
                 QUERY, system_message=system, request_guidance=evidence, target=target.spec(),
                 save_session=False, tools=None, enable_rag=False, max_tokens=cap,
-                request_schedule=SingleModelAttempt(target, check_dispatch),
+                request_schedule=SingleModelAttempt(target, check_dispatch, schedule=schedule),
                 **({"spend_guard": guard} if guard else {}),
                 **({"expected_destinations": destinations} if destinations else {}),
             ),

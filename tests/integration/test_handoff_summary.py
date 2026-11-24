@@ -14,6 +14,8 @@ from tests.integration.test_shared_spending import create
 from tests.integration.test_shared_spending import routes as sdk_routes
 from wairu.sessions.coding_handoff import CATEGORY, REVIEW_CATEGORY
 from wairu.sessions.handoff_summary import QUERY
+from wairu.sessions.journal import JournalWriter
+from wairu.sessions.swarm_scheduling import RouteScheduler
 
 routes = sdk_routes
 
@@ -66,8 +68,14 @@ def test_model_handoff_keeps_exact_user_text_and_commits_without_the_summarizer(
     config.write_text(base_config + f'\n[wairu.compaction]\nsummary_route="{provider}:{model}"\n')
     budgeted = outcome in {"invalid_citations_or_response"} or (provider, outcome) == ("kimi", "validated")
     budget = create("0.01") if budgeted else None
+    scheduler = RouteScheduler(turn.journal, turn.workspace)
+    shares_capacity = (provider, outcome) == ("kimi", "validated")
+    if shares_capacity:
+        scheduler.set_capacity("team", 1, ["kimi", "kimi-secondary"])
 
     async def reply(payload, message):
+        if shares_capacity:
+            assert scheduler.capacities()[0]["active"] == 1
         assert not payload.get("tools") and not payload.get("stream")
         query = payload["messages"][-1]["content"]
         assert query == f"{baseline['text']}\n\n{QUERY}"
@@ -94,6 +102,10 @@ def test_model_handoff_keeps_exact_user_text_and_commits_without_the_summarizer(
     stream, = turn.journal.streams(turn.workspace, REVIEW_CATEGORY)
     started, proposed = list(turn.journal.replay(turn.workspace, REVIEW_CATEGORY, stream["id"]))
     assert started["kind"] == "summary.started" and proposed["kind"] == "context.proposed"
+    if shares_capacity:
+        [slot] = scheduler.snapshot(stream["id"], 1)
+        assert slot["provider"] == provider and slot["requests"] == 1
+        assert scheduler.capacities()[0]["active"] == 0
     assert "Keep the verified behavior." not in json.dumps(started)
     if budget:
         recorded = _command(["budget", "show", budget, "--attempts"])
@@ -152,7 +164,8 @@ def test_model_handoff_keeps_exact_user_text_and_commits_without_the_summarizer(
 
 
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX process kill")
-def test_killed_summary_leaves_guarded_hold_and_never_sends_again(routes, monkeypatch):
+@pytest.mark.parametrize("cut", ["queued", "transport"])
+def test_killed_summary_retires_slot_and_never_sends_again(routes, monkeypatch, cut):
     from llmcore.api import LLMCore
     from llmcore.memory.manager import MemoryManager
 
@@ -176,27 +189,53 @@ def test_killed_summary_leaves_guarded_hold_and_never_sends_again(routes, monkey
 
     context = multiprocessing.get_context("fork")
     reached = context.Event()
+    scheduler = RouteScheduler(turn.journal, turn.workspace)
+    scheduler.set_capacity("team", 1, ["deepseek", "review-alias"])
+    peer = JournalWriter(turn.journal, turn.workspace, "peer", "swarm")
 
     async def stop_inside_transport(payload, message):
+        assert cut == "transport"
         query = payload["messages"][-1]["content"]
         assert output["artifact_id"] not in query and "Recheck the saved calibration output." not in query
         reached.set()
         await asyncio.Event().wait()
 
     calls.scripted_reply = stop_inside_transport
+    if cut == "queued":
+        poll = RouteScheduler.poll
+
+        def observe_queue(self, token, owner, provider, model):
+            delay = poll(self, token, owner, provider, model)
+            if delay and delay > 0:
+                reached.set()
+            return delay
+
+        monkeypatch.setattr(RouteScheduler, "poll", observe_queue)
+
     process = context.Process(target=_command, args=(command,))
-    process.start()
-    try:
-        assert reached.wait(15), f"summary process never reached the SDK, exit code {process.exitcode}"
-        _command(command, error="Another coordinator owns this stream")
-        stream, = turn.journal.streams(turn.workspace, REVIEW_CATEGORY)
-        [started] = turn.journal.events(turn.workspace, REVIEW_CATEGORY, stream["id"])
-        assert started["kind"] == "summary.started"
-        assert turn.journal.streams(turn.workspace, CATEGORY) == []
-    finally:
-        if process.is_alive():
-            process.kill()
-        process.join(10)
+    with peer.claim():
+        if cut == "queued":
+            scheduler.start_generation(peer.id, 1)
+            holder = scheduler.bind(peer.id, 1, 1, float("inf"))
+            assert scheduler.poll("occupied", holder, "review-alias", "other-model") == 0
+        process.start()
+        try:
+            assert reached.wait(15), f"summary process never reached {cut}, exit code {process.exitcode}"
+            _command(command, error="Another coordinator owns this stream")
+            stream, = turn.journal.streams(turn.workspace, REVIEW_CATEGORY)
+            [started] = turn.journal.events(turn.workspace, REVIEW_CATEGORY, stream["id"])
+            assert started["kind"] == "summary.started"
+            assert turn.journal.streams(turn.workspace, CATEGORY) == []
+            with turn.journal.transaction() as db:
+                [slot] = db.execute("SELECT state FROM swarm_slots WHERE batch=?", (stream["id"],))
+                assert slot["state"] == ("queued" if cut == "queued" else "active")
+        finally:
+            if process.is_alive():
+                process.kill()
+            process.join(10)
+        if cut == "queued":
+            scheduler.finish("occupied", "completed")
+            assert scheduler.remove_capacity("team")
     assert process.exitcode == -9
     (turn.output_directory / f"{output['artifact_id']}.bin").unlink()
 
@@ -206,13 +245,19 @@ def test_killed_summary_leaves_guarded_hold_and_never_sends_again(routes, monkey
     calls.scripted_reply = no_second_send
     recovered = _command(command)
     assert recovered["summary"]["outcome"] == "interrupted"
+    with turn.journal.transaction() as db:
+        [slot] = db.execute("SELECT state FROM swarm_slots WHERE batch=?", (stream["id"],))
+        assert slot["state"] == "abandoned"
     assert recovered["recovery_footer"]["task_revision"] == 1 and recovered["recovery_footer"]["output"] == []
     assert recovered["text"] == _command(base)["text"]
     assert recovered == _command(command) and calls == []
     assert _command([*base, "--commit", recovered["proposal"]])["sequence"] == 1
     budget_status = _command(["budget", "show", budget, "--attempts"])
-    [attempt] = budget_status["attempts"]
-    assert attempt["state"] == "started" and budget_status["held"] == attempt["ceiling"] > 0
+    if cut == "queued":
+        assert budget_status["attempts"] == [] and budget_status["held"] == 0
+    else:
+        [attempt] = budget_status["attempts"]
+        assert attempt["state"] == "started" and budget_status["held"] == attempt["ceiling"] > 0
 
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)

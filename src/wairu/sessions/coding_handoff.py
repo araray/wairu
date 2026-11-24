@@ -24,6 +24,7 @@ from wairu.sessions.handoff_recovery import capture_footer, render_footer, requi
 from wairu.sessions.handoff_summary import (
     INPUT_BYTES,
     SYSTEM,
+    TIMEOUT_SECONDS,
     WORKER_EVIDENCE,
     WORKER_SYSTEM,
     ask_for_summary,
@@ -38,6 +39,7 @@ from wairu.sessions.journal import (
     UninitializedJournal,
     contract_digest,
 )
+from wairu.sessions.swarm_scheduling import shared_model_schedule
 
 CATEGORY = "coding-context"
 KIND = "context.compacted"
@@ -460,6 +462,7 @@ async def _model_proposal(
             if existing["kind"] != "summary.started" or existing["seq"] != 1:
                 raise ValueError("Invalid saved summary review")
             writer.tail = existing["seq"]
+            await shared_model_schedule(writer, target.instance, TIMEOUT_SECONDS, recovering=True)
             result = {"outcome": "interrupted"}
         elif request["input_bytes"] > INPUT_BYTES:
             result = {"outcome": "input_limit_exceeded"}
@@ -467,10 +470,11 @@ async def _model_proposal(
             await writer.record("start", "summary.started", {
                 "source_turn": turn.id, "source_digest": baseline["source_digest"], "request": request,
             }, before_insert=check)
+            schedule = await shared_model_schedule(writer, target.instance, TIMEOUT_SECONDS)
             result = await ask_for_summary(
                 client, target, cap, guard, evidence, excerpts, destinations=destinations,
-                check_dispatch=check_dispatch if binding is not None else None,
-                system=system,
+                check_dispatch=check_dispatch if binding is not None or schedule is not None else None,
+                system=system, schedule=schedule,
             )
 
         candidate = baseline

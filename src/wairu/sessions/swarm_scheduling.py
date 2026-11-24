@@ -271,14 +271,28 @@ class RouteScheduler:
             return result
 
 
-async def _write(operation, *args):
+async def _write(operation, *args, **kwargs):
     # A cancelled enqueue must finish before its cleanup can retire the ticket.
-    task = asyncio.create_task(asyncio.to_thread(operation, *args))
+    task = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
         await task
         raise
+
+
+async def shared_model_schedule(
+    writer: JournalWriter, instance: str, wait_seconds: float, *, recovering: bool = False,
+) -> MemberSchedule | None:
+    """Bind a single model request under its existing coordinator lease."""
+    scheduler = RouteScheduler(writer.journal, writer.workspace)
+    groups = await asyncio.to_thread(scheduler.capacities)
+    grouped = any(instance in group["instances"] for group in groups)
+    if recovering or grouped:
+        await _write(scheduler.start_generation, writer.id, writer.tail, recover_existing=True)
+    if grouped:
+        return scheduler.bind(writer.id, writer.tail, 1, scheduler.clock() + wait_seconds, shared_only=True)
+    return None
 
 
 @dataclass
