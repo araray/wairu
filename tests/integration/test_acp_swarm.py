@@ -141,6 +141,13 @@ async def test_editor_recovers_only_unconfirmed_swarm_members(tmp_path, monkeypa
             assert snapshot["generation"] == 1 and [row["dispatch_unconfirmed"] for row in snapshot["members"]] == [
                 False, True, True,
             ]
+            with pytest.raises(acp.RequestError) as foreign_usage:
+                await _prompt(connection, other, f"/swarm usage {batch} --attempts")
+            assert foreign_usage.value.code == -32602
+            observed = await _prompt(connection, session, f"/swarm usage {batch} --member 1 --attempts")
+            usage = observed.field_meta["wairu.dev/swarmUsage"]
+            assert usage["batch_id"] == batch and usage["usage_samples"] > 0
+            assert {row["member"] for row in usage["attempts"]} == {1}
             paused = await _prompt(connection, session, "/resume")
             assert paused.field_meta["wairu.dev/swarm"]["batches"] == [snapshot]
             with pytest.raises(acp.RequestError) as stale:

@@ -347,6 +347,10 @@ async def run_swarm(config, budget, items):
 
 
 def test_same_budget_survives_swarm_retry_and_denies_council(routes):
+    from llmcore.routing.reservations import SpendQuote
+
+    from wairu.sessions.spending import BudgetLedger
+
     config, calls = routes
     budget = create("0.000016434")
     batch, retry = asyncio.run(run_swarm(config, budget, ["known", "unknown"]))
@@ -363,6 +367,16 @@ def test_same_budget_survives_swarm_retry_and_denies_council(routes):
     assert {a["owner"] for a in saved["attempts"]} == {
         f"swarm/{batch['batch_id']}/generation/1/member/{n}" for n in (1, 2)
     }
+    ledger = BudgetLedger(default_journal(), str(config.parent))
+    ledger.reserve(budget, "council/elsewhere", "other", SpendQuote("fixture", "model", "rev", 20, 10, 1, 1), dispatch=True)
+    ledger.finish(budget, "council/elsewhere", "other", {"prompt_tokens": 2, "completion_tokens": 3}, "model")
+    usage = cli(["swarm", "usage", batch["batch_id"], "--attempts"])
+    assert usage["current_generation"] == 2
+    assert usage["settled"] == 11 and usage["held"] == usage["unconfirmed_hold"] == 8217
+    assert [(row["member"], row["generation"], row["usage_samples"]) for row in usage["members"]] == [
+        (1, 1, 1), (2, 1, 0),
+    ]
+    assert {row["id"] for row in usage["attempts"]} == {row["id"] for row in saved["attempts"]}
     assert len(calls) == 2, calls
 
 

@@ -104,7 +104,8 @@ def _batch_timeline(rows, size, batch):
     return entries, starts
 
 
-def _worker_events(journal, db, receipt, manifest, starts, member, captures):
+def swarm_worker_turns(journal, db, receipt, manifest, starts, member, captures):
+    """Resolve worker streams against their original admitted batch positions."""
     from wairu.sessions.tower_surveys import worker_context
 
     size = len(manifest["items"])
@@ -148,9 +149,14 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
             manifest, opening, roles[ordinal - 1], sources[ordinal - 1] if ordinal <= len(sources) else None,
         ) if row["id"] in captures else None
         turns.append((ordinal, origin, iteration, row["id"], trace_inputs, worker))
+    return sorted(turns, key=lambda turn: turn[:4])
 
+
+def _worker_events(journal, db, receipt, manifest, starts, member, captures):
     events, summaries = [], []
-    for ordinal, origin, iteration, stream, trace_inputs, worker in sorted(turns, key=lambda turn: turn[:4]):
+    for ordinal, origin, iteration, stream, trace_inputs, worker in swarm_worker_turns(
+        journal, db, receipt, manifest, starts, member, captures,
+    ):
         selected = captures.pop(stream, ())
         needed = set().union(*(timeline_sequences(marks) for _, _, marks in selected))
         rows = journal.replay_in(db, receipt.workspace, "swarm-turn", stream)
@@ -224,8 +230,8 @@ def swarm_reader(journal, db, workspace, batch):
     return JournalWriter(journal, workspace, row["parent"], "swarm", batch)
 
 
-def swarm_timeline_in(db, receipt, member, selected):
-    """Project an admitted roster and worker turns in the caller's read transaction."""
+def swarm_batch_events(db, receipt, member):
+    """Read validated roster events once for this journal snapshot."""
     batch, workspace, journal = receipt.id, receipt.workspace, receipt.journal
     rows = list(journal.replay_in(db, workspace, "swarm", batch))
     if not rows or rows[0]["kind"] != "batch.opened":
@@ -237,6 +243,13 @@ def swarm_timeline_in(db, receipt, member, selected):
     if member is not None and (type(member) is not int or not 1 <= member <= size):
         raise ValueError("Unknown member in this swarm")
     roster, starts = _batch_timeline(rows, size, batch)
+    return rows, manifest, roster, starts
+
+
+def swarm_timeline_in(db, receipt, member, selected):
+    """Project an admitted roster and worker turns in the caller's read transaction."""
+    batch, journal = receipt.id, receipt.journal
+    rows, manifest, roster, starts = swarm_batch_events(db, receipt, member)
     workers, summaries = _worker_events(journal, db, receipt, manifest, starts, member, selected)
     tower_events = None
     if (manifest.get("operator_submission") or {}).get("version") == 2:

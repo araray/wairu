@@ -1,0 +1,251 @@
+"""Attribute local spending and observed tokens to admitted swarm members."""
+
+from __future__ import annotations
+
+import re
+import shlex
+from collections import Counter, defaultdict
+from pathlib import Path
+from uuid import UUID
+
+from wairu.sessions.journal import default_journal
+from wairu.sessions.spending import BudgetLedger, format_usd
+from wairu.sessions.swarm_timeline import swarm_batch_events, swarm_reader, swarm_worker_turns
+
+_OWNER = re.compile(r"generation/([1-9][0-9]*)/member/([1-9][0-9]*)")
+_HELD = {"reserved", "started", "unknown"}
+_UNCONFIRMED = {"started", "unknown"}
+_BUFFERED_END = {
+    "attempt.settled": "observed",
+    "attempt.reconciled": "reconciled",
+    "attempt.not_sent": "not_sent",
+    "attempt.undispatched_retry": "not_sent",
+    "attempt.input_changed": "not_sent",
+    "attempt.feedback_input_changed": "not_sent",
+    "attempt.context_rejected": "context_rejected",
+    "attempt.owner_retry": "unconfirmed",
+}
+
+
+def _token_pair(usage, input_field, output_field):
+    if not isinstance(usage, dict):
+        return None
+    prompt, completion = usage.get(input_field), usage.get(output_field)
+    if type(prompt) is int and type(completion) is int and min(prompt, completion) >= 0:
+        return {"input_tokens": prompt, "output_tokens": completion}
+    return None
+
+
+def _label(value) -> str | None:
+    return value if isinstance(value, str) and len(value) <= 240 and value.isprintable() else None
+
+
+def _route(fields: dict) -> dict:
+    return {key: value for key in ("provider", "configured_instance", "model", "reported_model")
+            if (value := _label(fields.get(key)))}
+
+
+def _ledger_rows(db, receipt, budget, starts):
+    prefix = f"swarm/{receipt.id}/"
+    ledger = BudgetLedger(receipt.journal, receipt.workspace)
+    for row in ledger.status_in(db, budget, attempts=True, owner_prefix=prefix)["attempts"]:
+        match = _OWNER.fullmatch(row["owner"].removeprefix(prefix))
+        if not match:
+            raise ValueError("Invalid swarm spending owner")
+        generation, member = (int(value) for value in match.groups())
+        if (member, generation) not in starts:
+            raise ValueError("Swarm spending owner has no corresponding member start")
+        state = row["state"]
+        yield {
+            "member": member, "generation": generation, "source": "ledger",
+            "id": row["id"], "batch_start_sequence": starts[member, generation]["sequence"], "state": state,
+            **_route(row["quote"]), "ceiling": row["ceiling"], "settled": row["settled"],
+            "held": row["ceiling"] if state in _HELD else 0,
+            "unconfirmed_hold": row["ceiling"] if state in _UNCONFIRMED else 0,
+            "usage": _token_pair((row["receipt"] or {}).get("usage"), "prompt_tokens", "completion_tokens"),
+        }
+
+
+def _buffered_rows(db, receipt, manifest, starts, member):
+    journal, workspace = receipt.journal, receipt.workspace
+    for ordinal, origin, iteration, stream, _, _ in swarm_worker_turns(
+        journal, db, receipt, manifest, starts, member, {},
+    ):
+        pending = None
+        for event in journal.replay_in(db, workspace, "swarm-turn", stream):
+            seq, kind, body = event["seq"], event["kind"], event["body"]
+            if kind == "attempt.started":
+                generation, step = body.get("worker_generation"), body.get("step")
+                start = starts.get((ordinal, generation), {}) if type(generation) is int else {}
+                if (pending is not None or start.get("origin") != origin
+                        or type(step) is not int or step < 0):
+                    raise ValueError("Buffered model usage has no matching worker admission")
+                pending = {
+                    "member": ordinal, "generation": generation, "source": "buffered_step",
+                    "origin": origin, "iteration": iteration, "turn_id": stream, "step": step,
+                    "start_sequence": seq, "batch_start_sequence": start["sequence"],
+                    "state": "unconfirmed", "usage": None,
+                }
+            elif kind in _BUFFERED_END:
+                if not pending or pending["step"] != body.get("step") or (
+                    "attempt_sequence" in body and body["attempt_sequence"] != pending["start_sequence"]
+                ):
+                    raise ValueError("Buffered model usage does not match its recorded attempt")
+                state = _BUFFERED_END[kind]
+                if kind == "attempt.context_rejected" and body.get("request_not_sent") is True:
+                    state = "not_sent"
+                pending.update(state=state, end_sequence=seq)
+                if kind in ("attempt.settled", "attempt.reconciled"):
+                    usage = body.get("worker_usage")
+                    if not isinstance(usage, dict):
+                        raise ValueError("Buffered worker settlement has no usage receipt")
+                    pending.update(_route(usage), usage=_token_pair(usage, "prompt_tokens", "completion_tokens"))
+                yield pending
+                pending = None
+        if pending is not None:
+            yield pending
+
+
+def _legacy_rows(events, roster, starts):
+    for event, entry in zip(events, roster, strict=True):
+        if entry["kind"] != "member.result":
+            continue
+        member, generation = entry["member"], entry["generation"]
+        if "origin" in starts.get((member, generation), {}):
+            # The result in a recovered generation can include replayed usage.
+            # Native steps already account for those calls at their dispatch.
+            continue
+        result = event["body"]["result"]
+        usage = result.get("usage")
+        usage = usage if isinstance(usage, dict) else {}
+        tokens = _token_pair(usage, "input_tokens", "output_tokens")
+        if tokens and not any(tokens.values()) and not usage.get("metered_calls"):
+            tokens = None  # Legacy workers also used zero as an unavailable tally.
+        yield {
+            "member": member, "generation": generation, "source": "member_result",
+            "result_sequence": entry["sequence"], "state": entry["outcome"], "usage": tokens,
+            **({"partial": True} if usage.get("partial") or usage.get("unmetered_calls") else {}),
+        }
+
+
+def _totals(rows: list[dict], metered: bool) -> dict:
+    samples = [row["usage"] for row in rows if row["usage"] is not None]
+    return {
+        "states": dict(Counter(row["state"] for row in rows)),
+        "usage_entries": len(rows), "usage_samples": len(samples),
+        "partial_entries": sum(row.get("partial", False) for row in rows),
+        **{key: sum(sample[key] for sample in samples) if samples else None
+           for key in ("input_tokens", "output_tokens")},
+        **{key: sum(row[key] or 0 for row in rows) if metered else None
+           for key in ("settled", "held", "unconfirmed_hold")},
+    }
+
+
+def read_swarm_usage(journal, workspace: str, batch: str, *, member=None, generation=None, details=False) -> dict:
+    batch = UUID(batch).hex
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        receipt = swarm_reader(journal, db, workspace, batch)
+        events, manifest, roster, starts = swarm_batch_events(db, receipt, member)
+        latest = roster[-1]["generation"]
+        if generation is not None and (type(generation) is not int or not 1 <= generation <= latest):
+            raise ValueError("Unknown generation in this swarm")
+        budget = manifest.get("budget_id")
+        metered = budget is not None
+        rows = (
+            list(_ledger_rows(db, receipt, budget, starts)) if metered else
+            [*_buffered_rows(db, receipt, manifest, starts, member), *_legacy_rows(events, roster, starts)]
+        )
+    groups = defaultdict(list)
+    selected = []
+    for row in rows:
+        if (member is None or row["member"] == member) and (generation is None or row["generation"] == generation):
+            groups[row["member"], row["generation"]].append(row)
+            selected.append(row)
+    return {
+        "schema": "wairu.swarm.usage.v1", "batch_id": batch, "through_seq": roster[-1]["sequence"],
+        "current_generation": latest, "member": member, "generation": generation,
+        "budget_id": budget, "metered": metered, "unit": "nanoUSD" if metered else None,
+        **_totals(selected, metered),
+        "members": [
+            {"member": ordinal, "generation": version, **_totals(entries, metered)}
+            for (ordinal, version), entries in sorted(groups.items())
+        ],
+        **({"attempts": selected} if details else {}),
+    }
+
+
+def local_swarm_usage(batch: str, **options) -> dict:
+    return read_swarm_usage(default_journal(), str(Path.cwd().resolve()), batch, **options)
+
+
+def parse_swarm_usage_args(args: str) -> tuple[str, dict]:
+    usage = "Usage: /swarm usage BATCH [--member N] [--generation G] [--attempts]"
+    parts = shlex.split(args)
+    if not parts:
+        raise ValueError(usage)
+    try:
+        batch = UUID(parts[0]).hex
+    except ValueError:
+        raise ValueError(usage) from None
+    options = {}
+    values = iter(parts[1:])
+    for option in values:
+        if option == "--attempts" and "details" not in options:
+            options["details"] = True
+        elif option in ("--member", "--generation") and option[2:] not in options:
+            value = next(values, "")
+            if not value.isascii() or not value.isdecimal() or len(value) > 16 or int(value) < 1:
+                raise ValueError(usage)
+            options[option[2:]] = int(value)
+        else:
+            raise ValueError(usage)
+    return batch, options
+
+
+def swarm_usage_command(args: str) -> dict:
+    batch, options = parse_swarm_usage_args(args)
+    return local_swarm_usage(batch, **options)
+
+
+def _summary(row: dict) -> str:
+    parts = []
+    if row["settled"] is not None:
+        parts.append(
+            f"{format_usd(row['settled'])} settled · {format_usd(row['held'])} held "
+            f"({format_usd(row['unconfirmed_hold'])} unconfirmed)"
+        )
+    if row["usage_samples"]:
+        parts.append(
+            f"{row['input_tokens']:,} in / {row['output_tokens']:,} out "
+            f"· tokens from {row['usage_samples']}/{row['usage_entries']} entries"
+        )
+    else:
+        parts.append("tokens unavailable")
+    if row["partial_entries"]:
+        parts.append(f"{row['partial_entries']} partial worker results")
+    return " · ".join(parts)
+
+
+def format_swarm_usage(report: dict) -> str:
+    lines = [
+        f"Swarm usage · {report['batch_id']}",
+        f"Generation {report['current_generation']} · batch journal #{report['through_seq']}",
+    ]
+    if report["generation"] or report["member"]:
+        lines.append(f"Selection · generation {report['generation'] or 'all'} · member {report['member'] or 'all'}")
+    lines.append(f"Workspace budget {report['budget_id']}" if report["metered"] else "Cost unavailable · no metered budget")
+    lines.append(_summary(report) if report["usage_entries"] else "No recorded usage for this selection.")
+    lines.extend(f"Member {row['member']} · g{row['generation']} · {_summary(row)}" for row in report["members"])
+    for row in report.get("attempts", ()):
+        label = f"  Member {row['member']} · g{row['generation']} · {row['state'].replace('_', ' ')}"
+        if route := row.get("configured_instance") or row.get("provider"):
+            label += f" · {route}:{row.get('model', 'default')}"
+        if row["source"] == "ledger":
+            label += f" · {row['id']}"
+        elif row["source"] == "buffered_step":
+            label += f" · turn {row['turn_id']} #{row['start_sequence']}"
+        else:
+            label += f" · worker result #{row['result_sequence']}"
+        lines.append(label)
+    return "\n".join(lines)

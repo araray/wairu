@@ -488,6 +488,12 @@ class WairuAvui:
                 return
             _, action, *args = command.split(maxsplit=2)
             self.inspection = asyncio.create_task(self._open_swarm_timeline(action, args[0] if args else ""))
+        elif token == "swarm" and command.lower().split()[1:2] == ["usage"]:
+            if self.inspection is not None and not self.inspection.done():
+                done(False, "Inspection in progress")
+                return
+            parts = command.split(maxsplit=2)
+            self.inspection = asyncio.create_task(self._inspect_swarm_usage(parts[2] if len(parts) == 3 else ""))
         elif command.split() == ["/swarm", "status"]:
             if self.inspection is None or self.inspection.done():
                 self.inspection = asyncio.create_task(self._inspect_swarm())
@@ -1260,6 +1266,16 @@ class WairuAvui:
             self._show_report(text)
         except Exception as exc:
             self._show_report(f"Could not inspect swarm: {exc}", TranscriptStatus.FAILED)
+
+    async def _inspect_swarm_usage(self, args: str) -> None:
+        from wairu.sessions.swarm_usage import format_swarm_usage, swarm_usage_command
+
+        try:
+            report = await asyncio.to_thread(swarm_usage_command, args)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self._show_report(str(exc), TranscriptStatus.FAILED)
+        else:
+            self._show_report(format_swarm_usage(report))
 
     def _terminal_activity(self) -> TerminalActivity:
         chat = self._foreground_chat

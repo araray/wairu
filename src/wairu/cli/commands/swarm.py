@@ -265,6 +265,24 @@ def reads(batch_id: str, member: int = typer.Option(..., "--member", min=1, max=
     typer.echo(json.dumps(page, indent=2))
 
 
+@app.command("usage")
+def usage(
+    batch_id: str,
+    member: int | None = typer.Option(None, "--member", min=1, max=128),
+    generation: int | None = typer.Option(None, "--generation", min=1),
+    details: bool = typer.Option(False, "--attempts", help="Show individual ledger or worker usage receipts."),
+    text: bool = typer.Option(False, "--text", help="Print a terminal report."),
+) -> None:
+    """Inspect recorded tokens, settled charges and open holds for one swarm."""
+    from wairu.sessions.swarm_usage import format_swarm_usage, local_swarm_usage
+
+    try:
+        report = local_swarm_usage(batch_id, member=member, generation=generation, details=details)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(format_swarm_usage(report) if text else json.dumps(report, indent=2))
+
+
 @app.command("read")
 def read(batch_id: str, read_id: str, member: int | None = typer.Option(None, "--member", min=1, max=128)) -> None:
     """Inspect verified historical display rows from a worker's native file read."""

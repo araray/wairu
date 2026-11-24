@@ -256,10 +256,27 @@ async def test_side_question_cancel_restores_the_same_main_approval(monkeypatch)
         await run
 
 
-async def test_live_statistics_leave_the_active_stream_and_task_intact():
+async def test_live_statistics_leave_the_active_stream_and_task_intact(tmp_path, monkeypatch):
     from avui.runtime import EventEmitter, VirtualClock
 
+    from wairu.sessions import swarm_usage
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.swarm_receipts import SwarmReceipts
     from wairu.sessions.usage import UsageTally
+    from wairu.subagents import SubagentResult
+
+    monkeypatch.chdir(tmp_path)
+    journal = SessionJournal(tmp_path / "journal")
+    monkeypatch.setattr(swarm_usage, "default_journal", lambda: journal)
+    batch = SwarmReceipts(journal, str(tmp_path), "owner")
+    await batch.record("admit", "batch.opened", {
+        "version": 1, "description": "Legacy review", "items": ["one", "two"], "session_id": "owner",
+    })
+    await batch.member_event(1, None)
+    await batch.member_event(1, SubagentResult(ok=True, input_tokens=14, output_tokens=7))
+    await batch.member_event(2, None)
+    await batch.member_event(2, SubagentResult(ok=False, cancelled=True, unmetered_calls=1))
+    await batch.record("close", "batch.closed", {"state": "partial"})
 
     tally = UsageTally()
     tally.begin_turn()
@@ -334,6 +351,7 @@ async def test_live_statistics_leave_the_active_stream_and_task_intact():
         await inspect("/compact --preview", "Compaction queued for the end of this turn.")
         await inspect("/compact cancel", "Queued compaction cancelled.")
         await inspect("/swarm status", "Local swarm unavailable.")
+        await inspect(f"/swarm usage {batch.id} --attempts", "tokens from 1/2 entries")
         await inspect("/usage invalid-scope", "Usage: /usage [session|run|last]")
         assert host.turn is turn and not turn.done()
         assert host.streaming_block == block and host.model.block(block).content == "Alpha "

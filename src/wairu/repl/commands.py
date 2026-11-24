@@ -1492,11 +1492,32 @@ class REPLCommandHandler:
         console.print(message, markup=False, highlight=False)
         return True
 
-    @command("swarm", help="Use /swarm TASK for one turn. Control local review workers: /swarm on [--preset NAME] [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] [--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--route INSTANCE/MODEL|pool:NAME] [--role ROLE]|off|presets [NAME]|roles [ID]|status|timeline BATCH [--member N] [--capture FILE ...]|lineage WORKER [--capture FILE ...]|tree BATCH|stop MEMBER|steer MEMBER TEXT|broadcast TEXT|address WORKER|steer-worker WORKER TARGET GENERATION TEXT|wake-worker WORKER TARGET GENERATION TEXT|revoke-peers GENERATION|revoke-peer-group ID|revoke-peer-wake GROUP GRANT|accept REQUEST|activate REQUEST or /swarm resume BATCH_ID [--member N] [--generation G] [--retry-unknown]\nRecover a paused recorded parent: /swarm recover BATCH_ID --generation G [--member N] [--retry-unknown] [--restart]")
+    @command(
+        "swarm",
+        help=(
+            "Review with parallel workers in one turn. /swarm TASK\n"
+            "/swarm status\n"
+            "/swarm usage BATCH [--member N] [--generation G] [--attempts]\n"
+            "/swarm timeline BATCH [--member N] [--capture FILE ...]\n"
+            "/swarm lineage WORKER [--capture FILE ...] | tree BATCH\n"
+            "/swarm on [--preset NAME] [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] "
+            "[--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] "
+            "[--route INSTANCE/MODEL|pool:NAME] [--role ROLE] | off\n"
+            "/swarm presets [NAME] | roles [ID]\n"
+            "/swarm stop MEMBER | steer MEMBER TEXT | broadcast TEXT | address WORKER\n"
+            "/swarm steer-worker WORKER TARGET GENERATION TEXT | wake-worker WORKER TARGET GENERATION TEXT\n"
+            "/swarm revoke-peers GENERATION | revoke-peer-group ID | revoke-peer-wake GROUP GRANT\n"
+            "/swarm accept REQUEST | activate REQUEST\n"
+            "/swarm resume BATCH [--member N] [--generation G] [--retry-unknown]\n"
+            "/swarm recover BATCH --generation G [--member N] [--retry-unknown] [--restart]"
+        ),
+        options=("address", "broadcast", "lineage", "off", "on", "presets", "recover", "resume",
+                 "roles", "status", "steer", "stop", "task", "timeline", "tree", "usage"),
+    )
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
         choice = args.strip().lower()
-        if choice.split()[:1] in (["timeline"], ["lineage"], ["tree"]):
+        if choice.split()[:1] in (["timeline"], ["lineage"], ["tree"], ["usage"]):
             from wairu.sessions.swarm_lineage import (
                 format_swarm_lineage,
                 inspect_swarm_lineage_command,
@@ -1506,6 +1527,7 @@ class REPLCommandHandler:
                 inspect_swarm_timeline_command,
             )
             from wairu.sessions.swarm_tree import format_swarm_tree, inspect_swarm_tree_command
+            from wairu.sessions.swarm_usage import format_swarm_usage, swarm_usage_command
 
             try:
                 action = choice.split()[0]
@@ -1513,10 +1535,11 @@ class REPLCommandHandler:
                     "lineage": (inspect_swarm_lineage_command, format_swarm_lineage),
                     "timeline": (inspect_swarm_timeline_command, format_swarm_timeline),
                     "tree": (inspect_swarm_tree_command, format_swarm_tree),
+                    "usage": (swarm_usage_command, format_swarm_usage),
                 }[action]
                 report = await asyncio.to_thread(inspect, args.strip()[len(action):])
                 console.print(render(report), markup=False, highlight=False)
-            except (ValueError, OSError) as exc:
+            except (ValueError, OSError, sqlite3.Error) as exc:
                 console.print(str(exc), markup=False)
         elif swarm is None:
             console.print("Swarm unavailable. Initialize the lite session and its plugins.")

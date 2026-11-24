@@ -54,6 +54,7 @@ from wairu.host.acp_swarm import (
     control_member,
     format_swarm_recovery,
     format_swarm_status,
+    inspect_session_swarm_usage,
     inspect_session_swarms,
     inspect_turn_swarms,
     parse_member_control,
@@ -1194,6 +1195,8 @@ class WairuAcp:
                 if len(parts) == 1 or parts[1].lower() == "status":
                     return await self._swarm_status(bridge, parts[2:])
                 action = parts[1].lower()
+                if action == "usage":
+                    return await self._swarm_usage(bridge, parts[2] if len(parts) == 3 else "")
                 if action in {"stop", "steer"}:
                     try:
                         target = parse_member_control(action, parts[2] if len(parts) > 2 else "")
@@ -1403,6 +1406,19 @@ class WairuAcp:
             raise _invalid("No verifiable matching swarm in this editor session") from exc
         await bridge.send_text(format_swarm_status(view))
         return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/swarm": view})
+
+    async def _swarm_usage(self, bridge, args):
+        from wairu.sessions.swarm_usage import format_swarm_usage, parse_swarm_usage_args
+
+        try:
+            batch, options = parse_swarm_usage_args(args)
+            report = await asyncio.to_thread(
+                inspect_session_swarm_usage, self.journal, self.workspace, bridge.session_id, batch, **options,
+            )
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            raise _invalid("Could not read swarm usage for this editor session. Use /swarm usage BATCH [--attempts].") from exc
+        await bridge.send_text(format_swarm_usage(report))
+        return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/swarmUsage": report})
 
     @staticmethod
     def _swarm_retry(args):

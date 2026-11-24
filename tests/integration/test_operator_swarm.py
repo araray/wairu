@@ -197,6 +197,17 @@ def test_operator_swarm_reuses_submission_and_recovers_only_the_selected_worker(
         if named:
             assert after["worker_preset"] == preset and after["members"][1]["worker_profile"] == "plain"
         assert len(script.requests) == before + 1 and len(set(script.beta_deliveries)) == 1
+        usage = cli("usage", batch, "--attempts")
+        assert usage["current_generation"] == 2 and usage["metered"] is guarded
+        assert usage["usage_samples"] == 4
+        assert {(row["member"], row["generation"]) for row in usage["attempts"]} == {(1, 1), (2, 1), (2, 2)}
+        generations = cli("usage", batch, "--member", "2", "--generation", "2", "--attempts")
+        assert generations["usage_samples"] == 1
+        assert [(row["member"], row["generation"]) for row in generations["attempts"]] == [(2, 2)]
+        if not guarded:
+            assert usage["settled"] is None
+            assert usage["states"]["unconfirmed"] == 1
+        assert len(script.requests) == before + 1
 
         alpha = after["members"][0]["agent_id"]
         manifest.write_text(json.dumps({

@@ -874,6 +874,18 @@ Each member keeps its batch ID and ordinal. A `started` member has no committed 
 yet. A batch can remain `open` after a host crash. Inspection reads its receipts
 without launching any work or contacting a model.
 
+```bash
+wairu swarm usage BATCH_ID --member 2 --generation 1 --attempts
+wairu swarm usage BATCH_ID --text
+```
+
+Use `/swarm usage BATCH_ID` in AVUI, the classic REPL, or the ACP editor
+session that authorized the batch. The report shows recorded tokens,
+settled local charges, and holds by member and generation. Started and
+unknown charges remain visible in the held amount after recovery. The
+default includes all generations, and `--attempts` shows the receipts that
+support the totals. Unbudgeted swarms show observed tokens where available.
+
 With `wairu run --engine lite --record-turns`, an approved `agent_swarm` call
 also reserves a batch ID in the coding turn. `wairu turn show TURN_ID` displays
 it as `swarm_batch`. `wairu run --resume-turn TURN_ID` restores a pending

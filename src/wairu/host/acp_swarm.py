@@ -86,6 +86,13 @@ def inspect_session_swarms(journal, workspace, session, turn_id, batch):
     return inspect_turn_swarms(receipts, batch=batch)
 
 
+def inspect_session_swarm_usage(journal, workspace, session, batch, **options):
+    from wairu.sessions.swarm_usage import read_swarm_usage
+
+    inspect_session_swarms(journal, workspace, session, None, batch)
+    return read_swarm_usage(journal, workspace, batch, **options)
+
+
 def control_member(journal, workspace, session, action, target):
     batch, ordinal, generation = target["batchId"], target["ordinal"], target["generation"]
     if not isinstance(batch, str) or not _BATCH_ID.fullmatch(batch):
