@@ -70,6 +70,7 @@ class RecordedWorker:
     task_board: dict | None = None
     tower_context: dict | None = None
     nested_compaction: int | None = None
+    nested_peers: int | None = None
 
     @property
     def review_depth(self) -> int:
@@ -164,6 +165,7 @@ class RecordedWorker:
             or manifest.get("nested_reviewers") != self.nested_reviewers
             or manifest.get("nested_depth") != self.nested_depth
             or manifest.get("nested_compaction") != self.nested_compaction
+            or manifest.get("nested_peers") != self.nested_peers
             or manifest.get("task_board") != self.task_board
             or ((manifest.get("parent_effect") or {}).get("root_batch") is not None
                 and manifest["parent_effect"] != self.nested_parent)

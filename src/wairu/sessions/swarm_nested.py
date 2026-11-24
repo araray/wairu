@@ -13,6 +13,7 @@ TOOL = "delegate_review"
 MAX_NESTED_REVIEWERS = 16
 MAX_NESTED_DEPTH = 3
 NESTED_COMPACTION_VERSION = 1
+NESTED_PEER_VERSION = 1
 
 
 def validate_nested_limit(value):
@@ -48,19 +49,25 @@ def nested_binding(opened):
         if not grant:
             raise ValueError("Nested depth requires a root reviewer allowance")
         grant["nested_depth"] = validate_nested_depth(opened["nested_depth"])
-    compaction = {}
+    inherited = {}
     if "nested_compaction" in opened:
         version = opened["nested_compaction"]
         if (type(version) is not int or version != NESTED_COMPACTION_VERSION
                 or not opened.get("worker_compaction") or (not grant and "root_batch" not in effect)):
             raise ValueError("Invalid nested compaction policy")
-        compaction = {"nested_compaction": version, "worker_compaction": contract_digest(opened["worker_compaction"])}
+        inherited.update(nested_compaction=version, worker_compaction=contract_digest(opened["worker_compaction"]))
+    if "nested_peers" in opened:
+        version = opened["nested_peers"]
+        if type(version) is not int or version != NESTED_PEER_VERSION or (not grant and "root_batch" not in effect):
+            raise ValueError("Invalid nested peer policy")
+        inherited["nested_peers"] = version
     if "root_batch" in effect:
-        inherited = "depth" in effect
-        if inherited != ("parent_batch" in effect) or inherited != ("nested_depth" in grant) or (not inherited and grant):
+        explicit_depth = "depth" in effect
+        if (explicit_depth != ("parent_batch" in effect) or explicit_depth != ("nested_depth" in grant)
+                or (not explicit_depth and grant)):
             raise ValueError("Invalid nested review policy version")
-        return contract_digest({"effect": effect, "readers": readers, **grant, **compaction})
-    return contract_digest({"readers": readers, **grant, **compaction}) if grant else None
+        return contract_digest({"effect": effect, "readers": readers, **grant, **inherited})
+    return contract_digest({"readers": readers, **grant, **inherited}) if grant else None
 
 
 def _batch_manifest(db, receipt, batch):
@@ -92,8 +99,10 @@ def _worker(db, receipt, effect, *, current, retry_unknown=False):
     if not grant or "root_batch" in (root_manifest.get("parent_effect") or {}):
         raise ValueError("Nested review has no matching root grant")
     inherited_compaction = root_manifest.get("nested_compaction")
-    if "nested_compaction" in root_manifest and nested_binding(root_manifest) != root_manifest.get("nested_binding"):
-        raise ValueError("The root's nested compaction binding changed")
+    inherited_peers = root_manifest.get("nested_peers")
+    if ({"nested_compaction", "nested_peers"} & root_manifest.keys()
+            and nested_binding(root_manifest) != root_manifest.get("nested_binding")):
+        raise ValueError("The root's nested review binding changed")
     depth_limit = root_manifest.get("nested_depth")
     if depth > (depth_limit or 1) or ("depth" in effect) != (depth_limit is not None):
         raise ValueError("Nested review exceeds its recorded depth grant")
@@ -112,6 +121,7 @@ def _worker(db, receipt, effect, *, current, retry_unknown=False):
             or manifest.get("nested_depth") != depth_limit or manifest.get("nested_reviewers") != grant
             or manifest.get("budget_id") != root_manifest["budget_id"]
             or manifest.get("nested_compaction") != inherited_compaction
+            or manifest.get("nested_peers") != inherited_peers
             or manifest.get("worker_compaction") != (root_manifest.get("worker_compaction") if inherited_compaction else None)
         ):
             raise ValueError("Nested review has no matching immediate parent")
@@ -142,6 +152,7 @@ def _worker(db, receipt, effect, *, current, retry_unknown=False):
         nested_depth=depth_limit,
         nested_parent=ancestry,
         nested_compaction=inherited_compaction,
+        nested_peers=inherited_peers,
         task_board=manifest.get("task_board"),
     )
     if source.turn_id(iteration) != effect["turn"]:
@@ -157,6 +168,8 @@ def fence_nested_owner(db, worker):
     if (worker.nested_compaction != source.nested_compaction
             or worker.compaction != (source.compaction if source.nested_compaction else None)):
         raise ValueError("The nested worker's compaction policy differs from its parent")
+    if worker.nested_peers != source.nested_peers:
+        raise ValueError("The nested worker's peer policy differs from its parent")
     _require_pending(db, worker.nested_parent)
 
 
@@ -217,12 +230,14 @@ def nested_parent_start(db, receipt, effect, opened=None, *, current=False, retr
         _require_pending(db, effect)
     if opened is not None:
         from wairu.sessions.spending import BudgetLedger
+        from wairu.sessions.swarm_peers import peer_grant
 
         for event in receipt.journal.replay_in(db, source.workspace, "swarm-turn", turn.id):
             turn._apply(event["kind"], event["body"], event["seq"])
         turn.check_spend(BudgetLedger(receipt.journal, source.workspace), reply["spend"], db=db)
         args = calls[0]["arguments"]
         items = args["items"]
+        peers = peer_grant(range(1, len(items) + 1)) if source.nested_peers and len(items) > 1 else None
         if (
             any(opened.get(key) != args[key] for key in ("description", "prompt_template", "items"))
             or opened.get("budget_id") != source.budget or opened.get("policy") != root["policy"]
@@ -233,8 +248,10 @@ def nested_parent_start(db, receipt, effect, opened=None, *, current=False, retr
             or opened.get("nested_reviewers") != (source.nested_reviewers if source.nested_depth is not None else None)
             or opened.get("nested_compaction") != source.nested_compaction
             or opened.get("worker_compaction") != (source.compaction if source.nested_compaction else None)
+            or opened.get("nested_peers") != source.nested_peers
+            or opened.get("peer_messages") != peers
             or any(name in opened for name in (
-                "peer_group", "peer_messages", "fork", "continuations", "member_worktrees", "task_board",
+                "peer_group", "fork", "continuations", "member_worktrees", "task_board",
                 "wake_request",
             ))
         ):

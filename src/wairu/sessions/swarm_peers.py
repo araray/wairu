@@ -11,6 +11,7 @@ from wairu.plugins.base import ToolDefinition
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_inbox import _active, _scope, validate_message_text
+from wairu.sessions.swarm_nested import NESTED_PEER_VERSION
 from wairu.sessions.swarm_peer_groups import (
     SENDER_LIMIT,
     admit_cross_peer,
@@ -51,13 +52,31 @@ def enable_peers(db):
         BEGIN SELECT RAISE(ABORT,'This batch requires the original peer messaging contract'); END""")
 
 
+def _nested_peer_policy(db, batch):
+    return db.execute(
+        """SELECT json_extract(body,'$.parent_effect.root_batch') AS root FROM events
+           WHERE stream=? AND seq=1 AND kind='batch.opened' AND json_extract(body,'$.nested_peers')=?""",
+        (batch, NESTED_PEER_VERSION),
+    ).fetchone()
+
+
+def _has_peer_grant(db, batch, admission):
+    if admission.get("peer_messages"):
+        return True
+    nested = _nested_peer_policy(db, batch)
+    return nested is not None and nested["root"] is None
+
+
 def _revoked(db, batch, generation, *, inherit=False):
+    if db.execute(
+        "SELECT 1 FROM swarm_peer_revocations WHERE batch=? AND generation<=? AND (generation=? OR ?)",
+        (batch, generation, generation, inherit),
+    ).fetchone():
+        return True
+    nested = _nested_peer_policy(db, batch)
     return (
-        db.execute(
-            "SELECT 1 FROM swarm_peer_revocations WHERE batch=? AND generation<=? AND (generation=? OR ?)",
-            (batch, generation, generation, inherit),
-        ).fetchone()
-        is not None
+        nested is not None and nested["root"] is not None
+        and db.execute("SELECT 1 FROM swarm_peer_revocations WHERE batch=?", (nested["root"],)).fetchone() is not None
     )
 
 
@@ -68,7 +87,7 @@ def revoke_peers(journal, workspace, parent, batch, generation):
             raise ValueError(
                 f"Stale generation. This swarm is on generation {admission['generation']}"
             )
-        if not admission.get("peer_messages"):
+        if not _has_peer_grant(db, batch, admission):
             raise ValueError("This batch has no peer messaging grant")
         db.execute("INSERT OR IGNORE INTO swarm_peer_revocations VALUES(?,?)", (batch, generation))
     return {"batch_id": batch, "generation": generation, "peer_messages": "revoked"}
@@ -76,11 +95,14 @@ def revoke_peers(journal, workspace, parent, batch, generation):
 
 def peer_revoked(journal, workspace, parent, batch, generation):
     with journal.transaction() as db:
+        db.execute("BEGIN")
         admission = _scope(db, workspace, parent, batch)
         return (
             admission["generation"] != generation
-            or not admission.get("peer_messages")
-            or _revoked(db, batch, generation, inherit=bool(admission.get("guarded_peer_effects")))
+            or not _has_peer_grant(db, batch, admission)
+            or _revoked(db, batch, generation, inherit=bool(
+                admission.get("guarded_peer_effects") or admission.get("worker_transport")
+            ))
         )
 
 

@@ -33,6 +33,7 @@ from wairu.sessions.swarm_nested import (
 )
 from wairu.sessions.swarm_nested import (
     NESTED_COMPACTION_VERSION,
+    NESTED_PEER_VERSION,
     nested_binding,
     validate_nested_depth,
     validate_nested_limit,
@@ -172,6 +173,7 @@ class LocalSwarm:
         self.nested_reviewers: int | None = None
         self.nested_depth: int | None = None
         self.nested_compaction: int | None = None
+        self.nested_peers: int | None = None
         self.role_grants: tuple[str, ...] = ()
         self.worker_preset: dict | None = None
         self._preset_routes: dict[str, WorkerRoute] = {}
@@ -344,6 +346,7 @@ class LocalSwarm:
         self.nested_reviewers = nested_reviewers if enabled else None
         self.nested_depth = nested_depth if enabled else None
         self.nested_compaction = NESTED_COMPACTION_VERSION if self.nested_reviewers and compaction else None
+        self.nested_peers = NESTED_PEER_VERSION if self.nested_reviewers and self.allow_peers else None
         self.peer_group = peer_group if enabled else None
         self.task_board = task_board if enabled else None
         self.task_proposals = task_proposals if enabled else None
@@ -631,6 +634,7 @@ class LocalSwarm:
             **({"nested_reviewers": self.nested_reviewers} if self.nested_reviewers else {}),
             **({"nested_depth": self.nested_depth} if self.nested_depth is not None else {}),
             **({"nested_compaction": self.nested_compaction} if self.nested_compaction is not None else {}),
+            **({"nested_peers": self.nested_peers} if self.nested_peers is not None else {}),
             **({"task_board": self.task_board} if self.task_board else {}),
             **({"task_proposals": self.task_proposals} if self.task_proposals else {}),
         }
@@ -638,9 +642,10 @@ class LocalSwarm:
     def restore_recorded_scope(self, scope: dict) -> None:
         validate_swarm_scope(scope, self.dispatcher.session_id)
         self.set_enabled(True, **{key: value for key, value in scope.items()
-                                 if key not in {"history", "worker_compaction", "nested_compaction"}})
+                                 if key not in {"history", "worker_compaction", "nested_compaction", "nested_peers"}})
         self.worker_compaction = scope.get("worker_compaction")
         self.nested_compaction = scope.get("nested_compaction")
+        self.nested_peers = scope.get("nested_peers")
         if history := scope["history"]:
             self._history = ParentHistory(**{**history, "message_ids": tuple(history["message_ids"])})
         if self.recorded_scope() != scope:
@@ -1198,6 +1203,9 @@ class LocalSwarm:
                     compaction_version = _delegating_worker.nested_compaction if nested_parent else self.nested_compaction
                     if compaction_version is not None:
                         nested["nested_compaction"] = compaction_version
+                    peer_version = _delegating_worker.nested_peers if nested_parent else self.nested_peers
+                    if peer_version is not None:
+                        nested["nested_peers"] = peer_version
                     nested["nested_binding"] = nested_binding({
                         **nested, "parent_effect": _parent_effect, "worker_compaction": compaction,
                     })
@@ -1279,6 +1287,7 @@ class LocalSwarm:
                     nested_depth=nested.get("nested_depth"),
                     nested_parent=nested_parent,
                     nested_compaction=nested.get("nested_compaction"),
+                    nested_peers=nested.get("nested_peers"),
                     guarded_steering=guarded and steering,
                     guarded_peers=guarded_peers,
                     task_board=self.task_board,
@@ -1627,6 +1636,7 @@ class LocalSwarm:
                     nested_depth=manifest.get("nested_depth"),
                     nested_parent=nested_parent,
                     nested_compaction=manifest.get("nested_compaction"),
+                    nested_peers=manifest.get("nested_peers"),
                     checkouts=checkouts,
                     worktree_scope=worktree_scope,
                     worktree_system=manifest.get("worktree_system"),
@@ -1884,6 +1894,7 @@ class LocalSwarm:
         nested_depth: int | None = None,
         nested_parent: dict | None = None,
         nested_compaction: int | None = None,
+        nested_peers: int | None = None,
         retry_unknown: bool = False,
         attached_retry: bool = False,
         recover_existing: bool = False,
@@ -1902,7 +1913,9 @@ class LocalSwarm:
         state = "failed"
         parent_result = None
         self._active_batch = (receipt, budget_id)
-        self._active_peers = bool(inboxes and inboxes[0].peers and inboxes[0].peers.grant)
+        self._active_peers = bool(
+            (nested_peers and not nested_parent) or (inboxes and inboxes[0].peers and inboxes[0].peers.grant)
+        )
         commit_lock = asyncio.Lock() if tower_plan and any(m.get("auto_commit") for m in tower_plan["missions"]) else None
         if self._wake_parent is None:
             self.start_peer_wakes()
@@ -1988,6 +2001,7 @@ class LocalSwarm:
                     nested_depth=nested_depth,
                     nested_parent=nested_parent,
                     nested_compaction=nested_compaction,
+                    nested_peers=nested_peers,
                 )
                 for ordinal, route, prefix in zip(
                     ordinals, routes or [None] * len(items), histories or [history] * len(items), strict=True,
@@ -2208,7 +2222,10 @@ class NestedReviewSource:
         if sealed is not None:
             return sealed
         swarm = LocalSwarm(self.plugin._parent_dispatcher, self.plugin, journal=worker.journal, worker_capture=worker.capture)
-        swarm.set_enabled(True, budget_id=worker.budget, routes=[worker.route.grant], guarded_streams=True)
+        swarm.set_enabled(
+            True, budget_id=worker.budget, routes=[worker.route.grant], guarded_streams=True,
+            allow_peers=worker.nested_peers is not None,
+        )
         if admitted:
             if result := await swarm.reconcile_recorded_parent(effect):
                 return result

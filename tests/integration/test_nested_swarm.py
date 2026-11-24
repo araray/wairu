@@ -70,7 +70,7 @@ async def pause(self, command, kind, body, **kwargs):
 
 async def pause_request(self, kind, key, **body):
     await add(self, kind, key, **body)
-    if (cut == 'compacted' and self.worker.review_depth == 2 and self.iteration == 1
+    if (cut in {'compacted', 'peer_compacted'} and self.worker.review_depth == 2 and self.iteration == 1
             and kind == 'context.pressure' and body.get('outcome') == 'compacted'):
         await stop_after_receipt()
     if ((cut == 'undispatched' or (cut == 'ancestor_stopped' and not self.worker.can_delegate))
@@ -89,6 +89,7 @@ START = "Cross-check the fixture with a lead and an independent reviewer."
 FINAL = "Q06_NESTED_REVIEW_END"
 ORIGINAL = "Original sample content."
 CORRECTION = "Keep the original calibration terms in scope."
+PEER_NOTE = "The sample baseline belongs to the earlier revision."
 
 
 async def _stop_via_host(command, env, workspace, root, leaf):
@@ -159,6 +160,10 @@ class NestedScript:
         self.child_sends = 0
         self.cap_refusals = 0
         self.cut = cut
+        self.compacts = cut in {"compacted", "peer_compacted"}
+        self.peer_compaction = cut == "peer_compacted"
+        self.inbox_text = PEER_NOTE if self.peer_compaction else CORRECTION
+        self.inbox_header = "evidence):\n" if self.peer_compaction else "Operator instruction:\n"
         self.depth = depth
         self.retry_cut = retry_cut
         self.leaf_entered = threading.Event()
@@ -169,18 +174,21 @@ class NestedScript:
         self.summary_sources = []
         self.continued_handoff = None
         self.correction = None
+        self.peer_sequence = None
+        self.peer_queued = threading.Event()
+        self.release_observer = threading.Event()
 
     def answer(self, body):
         messages = body["messages"]
         query = messages[-1]["content"]
         tools = {tool["function"]["name"] for tool in body.get("tools") or ()}
         if query.endswith(SUMMARY_QUERY):
-            assert self.cut == "compacted" and not tools and not body.get("stream")
+            assert self.compacts and not tools and not body.get("stream")
             assert messages[0]["content"] == WORKER_SYSTEM and WORKER_EVIDENCE in query
             records = [json.loads(line) for line in query.splitlines() if line.startswith('{"source":')]
             [read] = [row for row in records if row["role"] == "tool" and ORIGINAL in row.get("head", row.get("text", ""))]
-            [correction] = [row for row in records if row["role"] == "user" and CORRECTION in row.get("text", "")]
-            assert json.loads(correction["text"].split("Operator instruction:\n", 1)[1]) == self.correction
+            [correction] = [row for row in records if row["role"] == "user" and self.inbox_text in row.get("text", "")]
+            assert json.loads(correction["text"].split(self.inbox_header, 1)[1]) == self.correction
             self.summary_sources.append(read["source"])
             return json.dumps({"entries": [{
                 "kind": "verification", "text": "The leaf read the original sample.",
@@ -214,16 +222,31 @@ class NestedScript:
             layer = int(query[-1])
             assert "delegate_review" in tools and messages[0]["content"] == self.lead_system
             assert "Review lead" not in json.dumps(messages)
+            items = ["leaf", "observer"] if self.peer_compaction else ["leaf"]
+            if layer + 1 < self.depth:
+                items = [f"branch {layer + 1}"]
             return f"branch-{layer}", "delegate_review", {
                 "description": "Review only the sample", "prompt_template": "Inspect {{item}}",
-                "items": [f"branch {layer + 1}" if layer + 1 < self.depth else "leaf"],
+                "items": items,
             }
+        if self.peer_compaction and query.endswith("Inspect observer"):
+            assert {"send_peer_message", "read_file_lines"} <= tools
+            assert not {"send_worker_observation", "delegate_review", "run_command"} & tools
+
+            def send_observation():
+                assert self.leaf_entered.wait(20)
+                return "nested-peer", "send_peer_message", {"member": 1, "generation": 1, "text": PEER_NOTE}
+
+            return send_observation
         if query.endswith("Inspect leaf"):
             self.child_sends += 1
             assert "read_file_lines" in tools and not {"delegate_review", "agent_swarm", "run_command"} & tools
             assert messages[0]["content"] == self.lead_system
             assert "Review lead" not in json.dumps(messages)
-            if self.cut == "compacted":
+            if self.compacts:
+                if self.peer_compaction:
+                    assert "send_peer_message" in tools
+
                 def read_after_correction():
                     self.leaf_entered.set()
                     assert self.release_leaf.wait(25)
@@ -249,7 +272,7 @@ class NestedScript:
 
                     return pause_retry
             return "read-leaf", "read_file_lines", {"path": "sample.txt"}
-        if self.cut == "compacted" and "delegate_review" not in tools:
+        if self.compacts and "delegate_review" not in tools:
             handoffs = [row["content"] for row in messages
                         if row["role"] == "assistant" and str(row["content"]).startswith("Automatic handoff")]
             if handoffs:
@@ -257,15 +280,34 @@ class NestedScript:
                 assert messages[0]["content"] == self.lead_system and WORKER_EVIDENCE in self.continued_handoff
                 assert ORIGINAL in self.continued_handoff and "Changed sample content." not in json.dumps(messages)
                 assert not feedback and "Review lead" not in json.dumps(messages)
-                assert CORRECTION not in query and self.continued_handoff.count(CORRECTION) == 1
+                assert self.inbox_text not in query and self.continued_handoff.count(self.inbox_text) == 1
+                if self.peer_compaction:
+                    assert "send_peer_message" not in tools
                 self.child_sends += 1
                 return "Leaf confirmed original sample. GOAL_COMPLETE"
         last = feedback[-1]
+        if self.peer_compaction and last["tool_call_id"] == "nested-peer":
+            result = json.loads(last["content"])
+            assert result["sender"] == 2 and result["member"] == 1
+            assert "send_peer_message" in tools
+            self.peer_sequence = result["sequence"]
+
+            def late_observation():
+                self.peer_queued.set()
+                assert self.release_observer.wait(25)
+                return "late-peer", "send_peer_message", {"member": 1, "generation": 1, "text": "A late observation."}
+
+            return late_observation
+        if self.peer_compaction and last["tool_call_id"] == "late-peer":
+            assert "Peer messaging grant is inactive" in last["content"]
+            assert "send_peer_message" not in tools
+            self.release_leaf.set()
+            return "Shared the baseline with the leaf. GOAL_COMPLETE"
         if last["tool_call_id"] == "read-leaf":
             self.child_sends += 1
             assert ORIGINAL in last["content"]
-            if self.cut == "compacted":
-                self.correction = json.loads(query.split("Operator instruction:\n", 1)[1])
+            if self.compacts:
+                self.correction = json.loads(query.split(self.inbox_header, 1)[1])
                 return "Retain this evidence and check the assignment again."
             return "Leaf confirmed original sample. GOAL_COMPLETE"
         if last["tool_call_id"].startswith("branch-"):
@@ -299,7 +341,7 @@ class NestedScript:
     [("sealed", None, None), ("undispatched", None, None), ("sent", None, None), ("stop", None, None),
      ("sent", 3, None), ("stop", 3, None), ("race", 1, None),
      ("sent", 3, "admitted"), ("sent", 3, "prepared"), ("sent", 3, "sent"), ("compacted", 2, None),
-     ("ancestor_stopped", 2, None)],
+     ("ancestor_stopped", 2, None), ("peer_compacted", 2, None)],
 )
 def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut, depth, retry_cut):
     if retry_cut and not hasattr(socket, "SO_PEERCRED"):
@@ -313,8 +355,9 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     sample = workspace / "sample.txt"
-    sample.write_text(ORIGINAL + "\n" + ("Archived leaf evidence. " * 120 if cut == "compacted" else ""))
     script = NestedScript(cut, depth or 1, retry_cut)
+    sample.write_text(ORIGINAL + "\n" + ("Archived leaf evidence. " * 120 if script.compacts else ""))
+    limit = (depth or 1) + int(script.peer_compaction)
     with fixture.serve(script) as endpoint:
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
@@ -327,14 +370,14 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
 
         budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "320")["budget_id"]
         summary_budget = None
-        if cut == "compacted":
+        if script.compacts:
             summary_budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "320")["budget_id"]
             with (tmp_path / "wairu.toml").open("a") as config:
                 config.write(
                     '\n[wairu.swarm_compaction]\nauto="model"\nkeep_recent=1\nthreshold=0.0001\n'
                     f'summary_route="deepseek:{fixture.MODEL}"\nsummary_budget="{summary_budget}"\n'
                 )
-            cli("swarm", "capacity", "set", "reviewers", "--limit", "1", "deepseek")
+            cli("swarm", "capacity", "set", "reviewers", "--limit", "2" if script.peer_compaction else "1", "deepseek")
         launch = [*command[3:], "run", "--engine", "lite", "--tui-backend", "avui",
                   "--provider", "deepseek", "--model", fixture.MODEL]
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
@@ -347,8 +390,9 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
                 peer.send(b"/swarm on --nested-depth 2\r")
                 peer.terminal(b"Nested depth requires --nested-reviewers")
             depth_flag = f" --nested-depth {depth}" if depth is not None else ""
+            peer_flag = " --peer-messages" if script.peer_compaction else ""
             peer.send((f"/swarm on --guarded-stream --budget {budget} --route deepseek/{fixture.MODEL} "
-                       f"--nested-reviewers {depth or 1}{depth_flag}\r").encode())
+                       f"--nested-reviewers {limit}{depth_flag}{peer_flag}\r").encode())
             peer.terminal(b"Local swarm on.")
             peer.send(START.encode() + b"\r")
             peer.terminal(b"/allow 1")
@@ -362,6 +406,13 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
                     )
                 finally:
                     script.release_leaf.set()
+            if script.peer_compaction:
+                try:
+                    assert script.peer_queued.wait(20), script.failures
+                    root = journal.streams(str(workspace), "swarm")[-1]
+                    cli("swarm", "revoke-peers", root["id"], "--parent", "owner", "--generation", "1")
+                finally:
+                    script.release_observer.set()
             if cut == "race":
                 peer.terminal(FINAL.encode())
                 peer.send(b"/quit\r")
@@ -406,7 +457,7 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
         original = cli("swarm", "status", nested["id"])
         assert original["budget_id"] == budget and report["parent"]["root_batch"] == root["id"]
         chain = [root, *reversed(intermediate), nested]
-        if cut == "compacted":
+        if script.compacts:
             openings = [
                 journal.events(str(workspace), "swarm", entry["id"], limit=1)[0]["body"]
                 for entry in chain
@@ -416,6 +467,10 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
             assert grant["nested_compaction"] == 1
             assert all(body["nested_compaction"] == 1 for body in openings)
             assert all(body["worker_compaction"] == openings[0]["worker_compaction"] for body in openings)
+            if script.peer_compaction:
+                assert grant["nested_peers"] == 1
+                assert all(body["nested_peers"] == 1 for body in openings)
+                assert "peer_messages" not in openings[1] and openings[-1]["peer_messages"]["members"] == [1, 2]
             leaf = openings[-1]
             receipt = SimpleNamespace(journal=journal, workspace=str(workspace), parent=leaf["session_id"], id=nested["id"])
             with journal.transaction() as db:
@@ -434,7 +489,7 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
                 assert child_parent["depth"] == layer and child_parent["parent_batch"] == source["id"]
         tree = cli("swarm", "tree", nested["id"])
         assert tree["root_batch"] == root["id"] and tree["selected_batch"] == nested["id"]
-        assert tree["nested_depth"] == tree["nested_limit"] == tree["nested_used"] == (depth or 1)
+        assert tree["nested_depth"] == (depth or 1) and tree["nested_limit"] == tree["nested_used"] == limit
         assert [(node["depth"], node["batch_id"]) for node in tree["nodes"]] == [
             (level, row["id"]) for level, row in enumerate(chain)
         ]
@@ -481,12 +536,23 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
             assert original["members"][0]["result"]["summary"] == "Leaf confirmed original sample."
             assert script.child_sends == 2
             sample.write_text("Changed sample content.\n")
-        elif cut == "compacted":
+        elif script.compacts:
             assert script.child_sends == 2 and len(script.summary_sources) == 1
             assert script.continued_handoff is None
-            assert script.correction == {"sequence": correction["sequence"], "generation": 1, "text": CORRECTION}
             [delivered] = original["members"][0]["messages"]
-            assert delivered["state"] == "delivered" and delivered["sequence"] == correction["sequence"]
+            assert delivered["state"] == "delivered"
+            if script.peer_compaction:
+                assert script.correction == {
+                    "sequence": script.peer_sequence, "generation": 1, "member": 2, "kind": "peer",
+                    "observation": PEER_NOTE,
+                }
+                assert delivered["sequence"] == script.peer_sequence
+                assert delivered["source"] == {"kind": "peer", "member": 2, "generation": 1}
+                assert original["peer_messages_revoked"]
+                assert len(original["members"][1]["sent_messages"]) == 1
+            else:
+                assert delivered["sequence"] == correction["sequence"]
+                assert script.correction == {"sequence": correction["sequence"], "generation": 1, "text": CORRECTION}
             [cut_history] = [
                 event["body"] for stream in journal.streams(str(workspace), "coding-context")
                 for event in journal.replay(str(workspace), "coding-context", stream["id"])
@@ -564,7 +630,7 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
                 asyncio.run(_attached_retry_status(endpoint, workspace, args, "admitted"))
 
         additional_send = int(retry_cut == "sent")
-        assert script.child_sends == 2 + int(cut in {"sent", "compacted"}) + additional_send
+        assert script.child_sends == 2 + int(cut == "sent" or script.compacts) + additional_send
         assert script.cap_refusals == 1 and not script.failures
         child = cli("swarm", "status", nested["id"])
         settled = inspect_swarm_timeline(journal, str(workspace), nested["id"])
@@ -575,7 +641,7 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
         elif cut == "undispatched":
             assert child["generation"] == 2
             assert sum(row["kind"] == "attempt.undispatched_retry" for row in settled["worker_events"]) == 1
-        elif cut == "compacted":
+        elif script.compacts:
             assert child["generation"] == 2 and child["worker_compaction"] == "model"
             assert script.continued_handoff == cut_history["text"] and len(script.summary_sources) == 1
             assert cli("budget", "show", summary_budget, "--attempts")["attempts"] == [summary_charge]
@@ -586,7 +652,9 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
             assert pressure["summary_outcome"] == "validated" and pressure["after_tokens"] < pressure["before_tokens"]
             assert attempt["generation"] == 2 and attempt["pressure_sequence"] == pressure["sequence"]
             assert child["members"][0]["messages"] == [delivered]
-            assert ORIGINAL not in json.dumps(settled) and CORRECTION not in json.dumps(settled)
+            assert ORIGINAL not in json.dumps(settled) and script.inbox_text not in json.dumps(settled)
+            if script.peer_compaction:
+                assert child["peer_messages_revoked"] and child["members"][1] == original["members"][1]
         else:
             assert child["generation"] == 3 + int(retry_cut in {"prepared", "sent"}) + additional_send
             assert sum(row["kind"] == "attempt.owner_retry" for row in settled["worker_events"]) == 1 + additional_send
@@ -605,7 +673,7 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
             assert root_result["members"][1] == root_admission["members"][1]
         status = cli("budget", "show", budget, "--attempts")
         states = sorted(row["state"] for row in status["attempts"])
-        assert states == (["settled"] * (6 + 2 * len(intermediate) + int(cut == "compacted"))
+        assert states == (["settled"] * (6 + 2 * len(intermediate) + int(script.compacts) + 3 * int(script.peer_compaction))
                           + ["started"] * (int(cut == "sent") + additional_send))
         assert (status["held"] > 0) == (cut == "sent")
         assert len(journal.streams(str(workspace), "swarm")) == len(chain)

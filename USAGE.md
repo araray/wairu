@@ -976,6 +976,12 @@ descendant uses the same pinned summary destination and summary budget. A
 child starts with its own assignment and compacts the history it builds from
 that assignment. Recovery reuses any handoff the child already published.
 
+Add `--peer-messages` before recording the root turn to let siblings in
+each delegated batch share observations through `send_peer_message`. They
+address members and generations of their own batch. Revoke new sends across
+the tree with `wairu swarm revoke-peers ROOT --parent SESSION --generation G`.
+Earlier observations keep their original sender and delivery receipt.
+
 `wairu swarm tree BATCH --text` shows the whole review tree from any of its
 batches. In AVUI, `/swarm tree BATCH` opens the same view. The timeline for
 each batch shows the originating worker and exact tool receipt.

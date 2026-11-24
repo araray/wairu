@@ -216,8 +216,10 @@ class SwarmReceipts(JournalWriter):
                           AND kind='batch.opened' AND json_extract(body,'$.guarded_wake_inputs') IS NOT NULL
                           AND json_extract(body,'$.guarded_wake_inputs') IS NOT json_extract(NEW.body,'$.guarded_wake_inputs'))
                         BEGIN SELECT RAISE(ABORT,'This batch requires the original guarded wake inputs'); END""")
-                if "peer_messages" in body:
-                    if body["peer_messages"] != peer_grant(range(1, len(body["items"]) + 1)):
+                if "peer_messages" in body or (
+                    body.get("nested_peers") and "root_batch" not in (body.get("parent_effect") or {})
+                ):
+                    if "peer_messages" in body and body["peer_messages"] != peer_grant(range(1, len(body["items"]) + 1)):
                         raise ValueError("Invalid peer messaging grant")
                     enable_peers(db)
             if kind == "batch.opened" and "wake_request" in body:
@@ -608,9 +610,10 @@ def read_swarm(
         **({"workflow": {"run": workflow, "step": opened["parent_effect"]["step"]}} if workflow else {}),
         **({"goal": {"id": effect["goal"], "round": effect["ordinal"], "at": effect["at"]}} if "goal" in effect else {}),
         **({"coding_result_sealed": True} if coding_result_sealed else {}),
-        **({"peer_messages": opened["peer_messages"], "peer_messages_revoked": peer_revoked(
+        **({"peer_messages": opened["peer_messages"]} if "peer_messages" in opened else {}),
+        **({"peer_messages_revoked": peer_revoked(
             journal, workspace, opened["session_id"], batch, generation
-        )} if "peer_messages" in opened else {}),
+        )} if "peer_messages" in opened or (opened.get("nested_peers") and "root_batch" not in effect) else {}),
         **({"steering": 1} if opened.get("steering") == 1 else {}),
         **({"worker_transport": transport} if transport else {}),
         **({"worker_checkpoint": checkpoint["version"]} if checkpoint else {}),
