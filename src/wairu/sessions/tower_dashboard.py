@@ -9,6 +9,7 @@ from pathlib import Path
 from wairu.sessions.journal import JournalWriter, UninitializedJournal
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_retry import retry_candidate
+from wairu.sessions.tower_auto_commit import describe_commit
 from wairu.sessions.tower_missions import batch_status
 
 BATCH_PAGE_SIZE = 8
@@ -59,13 +60,14 @@ def _batch(tower, record, budgets):
         ordinal = worker["ordinal"]
         state = worker["state"]
         kind = mission.get("kind", "build")
+        commit = worker.get("auto_commit")
         address = f"{identifier} {ordinal}"
         if successor := worker.get("continued_as"):
             state = "continued"
             action = f"wairu swarm status {successor.partition('/')[0]}"
         elif open_batch and running and state in {"queued", "started"}:
             action = f"/tower stop {address} {roster['generation']}"
-        elif not running and retry_candidate(worker):
+        elif (not running and retry_candidate(worker)) or (commit and commit["state"] != "committed"):
             action = f"/tower resume {identifier} --generation {roster['generation']} --member {ordinal}"
         elif state == "completed":
             operation = {"survey": "survey", "artifact": "artifact", "build": "review"}[kind]
@@ -74,7 +76,7 @@ def _batch(tower, record, budgets):
             action = None
         inbox.update(message["state"] for message in worker.get("messages", ()))
         members.append({"id": mission["id"], "kind": kind, "ordinal": ordinal, "state": state, "route": mission["route"],
-                        "action": action})
+                        "action": action, **({"commit": commit} if commit else {})})
     key = workspace, budget
     if key not in budgets:
         try:
@@ -104,6 +106,8 @@ def batch_detail(batch):
     lines.extend((*batch_totals(batch), f"/tower batch {identifier}", f"/tower timeline {identifier}", ""))
     for member in batch["members"]:
         lines.append(f"{member['ordinal']}. {member['id']} · {member['kind']} · {member['state']} · {member['route']}")
+        if commit := member.get("commit"):
+            lines.append(f"   {describe_commit(commit)}")
         if member["action"]:
             lines.append(f"   {member['action']}")
     return "\n".join(lines)

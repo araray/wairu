@@ -1859,6 +1859,7 @@ class LocalSwarm:
         parent_result = None
         self._active_batch = (receipt, budget_id)
         self._active_peers = bool(inboxes and inboxes[0].peers and inboxes[0].peers.grant)
+        commit_lock = asyncio.Lock() if tower_plan and any(m.get("auto_commit") for m in tower_plan["missions"]) else None
         if self._wake_parent is None:
             self.start_peer_wakes()
 
@@ -1883,6 +1884,13 @@ class LocalSwarm:
             await receipt.member_event(
                 ordinal, result, **({"stream_origin": stream_origins[ordinal]} if stream_origins else {}),
             )
+            if (commit_lock is not None and result and result.ok and not result.cancelled
+                    and not result.recovery_state and tower_plan["missions"][ordinal - 1].get("auto_commit")):
+                from wairu.sessions.tower import Tower
+                from wairu.sessions.tower_auto_commit import publish_automatically
+
+                async with commit_lock:
+                    await publish_automatically(Tower(checkouts[ordinal].worktrees), receipt.id, ordinal)
 
         async def requested_stops() -> set[int]:
             requests = await asyncio.to_thread(

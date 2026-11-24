@@ -551,7 +551,7 @@ class REPLCommandHandler:
             "/tower launch FILE [--apply DIGEST]     Review or launch parallel missions\n"
             "/tower plan FILE [--apply DIGEST]       Review a mission dependency graph\n"
             "/tower draft --route INSTANCE:MODEL --budget ID [--owns PATH] [--reads PATH]\n"
-            "  [--kind build|survey|artifact] [--survey-route INSTANCE:MODEL] [--finding ID] [--peer-messages] -- OBJECTIVE\n"
+            "  [--kind build|survey|artifact] [--survey-route INSTANCE:MODEL] [--finding ID] [--peer-messages] [--auto-commit] -- OBJECTIVE\n"
             "/tower draft list | show DRAFT | resume DRAFT | apply DRAFT DIGEST\n"
             "/tower findings [list [--state STATE] [--assignment ID] [--batch BATCH] [--before ID]]\n"
             "/tower findings show ID                 Inspect the finding and its Git evidence\n"

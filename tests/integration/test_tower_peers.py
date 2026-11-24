@@ -8,7 +8,7 @@ from threading import Event, Lock
 
 import pytest
 
-from tests.integration.test_managed_worktrees import repo
+from tests.integration.test_managed_worktrees import git, repo
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_submissions import operator_manifest
@@ -103,11 +103,13 @@ def test_installed_tower_revokes_new_peer_sends_and_recovers_the_queued_observat
         with Peer([str(executable), *options], env, root, 110, tmp_path / "tower-peer.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send((f"/tower draft --route deepseek:{fixture.MODEL} --budget {budget} --peer-messages "
-                       "--owns right.txt --reads left.txt -- Compare two paths and follow up.\r").encode())
+                       "--auto-commit --owns right.txt --reads left.txt -- Compare two paths and follow up.\r").encode())
             peer.terminal(b"Peer observations enabled between running missions in each wave")
             [draft] = list_drafts(tower)
             proposal = draft_status(tower, draft["id"])
             assert proposal["selection"]["peer_messages"] is True and proposal["plan"]["peer_messages"] is True
+            assert proposal["selection"]["auto_commit"] is True
+            assert [mission.get("auto_commit") for mission in proposal["plan"]["missions"]] == [True, None, None]
             peer.send(f"/tower draft apply {draft['id']} {proposal['sha256']}\r".encode())
             peer.terminal("verify · waiting".encode())
             plan = proposal["plan_id"]
@@ -117,13 +119,15 @@ def test_installed_tower_revokes_new_peer_sends_and_recovers_the_queued_observat
                 deadline = time.monotonic() + 15
                 while True:
                     sender = plan_status(tower, plan)["missions"][0]
-                    if sender["state"] == "awaiting review":
+                    if sender.get("commit", {}).get("state") == "committed":
                         break
                     assert time.monotonic() < deadline, model.failures
                     time.sleep(0.04)
                 batch = sender["batch"]
                 opening, roster = batch_status(tower, batch)
                 assert opening["peer_messages"] is True and roster["peer_messages"]["members"] == [1, 2]
+                assert sender["state"] == "awaiting review" and roster["members"][1]["state"] == "started"
+                assert git(Path(sender["path"]), "rev-parse", "HEAD") == sender["commit"]["head"]
                 [queued] = roster["members"][1]["messages"]
                 assert queued["state"] == "queued" and queued["source"]["member"] == 1
                 peer.send(f"/tower messages {batch} receiver\r".encode())

@@ -7,7 +7,7 @@ import json
 import re
 from pathlib import Path
 
-from wairu.sessions.journal import contract_digest
+from wairu.sessions.journal import CoordinatorBusy, contract_digest
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_peers import peer_grant
 from wairu.sessions.swarm_routes import MemberRoute, manifest_routes, split_route
@@ -70,9 +70,11 @@ def _missions(specification):
         else:
             required = fields | {"assignment"}
             optional = {"kind", "deliverables"} if mission.get("kind") == "artifact" else set()
-            if (not required <= mission.keys() or mission.keys() - required - optional
+            if (not required <= mission.keys() or mission.keys() - required - optional - {"auto_commit"}
                     or not isinstance(mission["assignment"], str) or not _ID.fullmatch(mission["assignment"])):
                 raise ValueError("A writable mission needs a managed worktree assignment ID")
+            if type(mission.get("auto_commit", False)) is not bool:
+                raise ValueError("Set auto_commit to a JSON boolean on a writable mission")
             if mission.get("kind") == "artifact":
                 deliverables(mission.get("deliverables", []))
         _grant(mission["route"])
@@ -300,9 +302,56 @@ def launch_record(tower, batch):
 
 def batch_status(tower, batch):
     from wairu.sessions.swarm_receipts import read_swarm
+    from wairu.sessions.tower_auto_commit import attach_commit_states
 
     plan = launch_record(tower, batch)
-    return plan, read_swarm(tower.journal, plan["workspace"], batch)
+    roster = read_swarm(tower.journal, plan["workspace"], batch)
+    attach_commit_states(tower, plan, roster)
+    return plan, roster
+
+
+async def _finish_commits(tower, batch, report=None, *, members=None, retry_blocked=False):
+    from wairu.sessions.tower_auto_commit import publish_automatically
+
+    if report is None:
+        report = await asyncio.to_thread(batch_status, tower, batch)
+    states = {"pending", "blocked"} if retry_blocked else {"pending"}
+    selected = [row for row in report[1]["members"] if row.get("auto_commit")
+                and (members is None or row["ordinal"] in members)]
+    pending = [row["ordinal"] for row in selected if row["auto_commit"]["state"] in states]
+    for member in pending:
+        await publish_automatically(tower, batch, member)
+    if pending:
+        report = await asyncio.to_thread(batch_status, tower, batch)
+    if selected and await _seal_settled_batch(tower, report[0], report[1]):
+        return await asyncio.to_thread(batch_status, tower, batch)
+    return report
+
+
+def _unclosed_success(roster):
+    return roster["state"] == "open" and all(
+        row["state"] == "completed" and "stop_requested_at" not in row and not row["result"].get("recovery_state")
+        for row in roster["members"]
+    )
+
+
+async def _seal_settled_batch(tower, plan, roster):
+    """Close a fully settled native generation left open by a coordinator exit."""
+    from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
+
+    if not _unclosed_success(roster):
+        return False
+    receipt = SwarmReceipts(tower.journal, plan["workspace"], roster["session_id"], roster["batch_id"])
+    try:
+        with receipt.claim():
+            current = await asyncio.to_thread(read_swarm, tower.journal, receipt.workspace, receipt.id)
+            if current["generation"] != roster["generation"] or not _unclosed_success(current):
+                return False
+            receipt.generation, receipt.tail = current["generation"], current["through_seq"]
+            await receipt.record("close", "batch.closed", {"state": "completed"})
+    except CoordinatorBusy:
+        return False
+    return True
 
 
 async def launch(tower, path, digest, config_path, notify=None):
@@ -319,7 +368,7 @@ async def launch(tower, path, digest, config_path, notify=None):
             tower.workspace, missions, specification["budget"], _peer_messages(specification),
         ):
             raise ValueError("The manifest differs from the original Tower launch")
-        return await asyncio.to_thread(batch_status, tower, batch)
+        return await _finish_commits(tower, batch, retry_blocked=True)
     submission = await asyncio.to_thread(_preview_launch, tower, specification)
     if submission.sha256 != digest:
         raise ValueError("The Tower launch preview changed. Review /tower launch FILE again.")
@@ -330,7 +379,7 @@ async def launch_submission(tower, submission, config_path, notify=None):
     plan = submission.tower_plan
     batch = submission.batch
     if await asyncio.to_thread(operator_manifest, tower.journal, plan["workspace"], batch, submission=submission):
-        return await asyncio.to_thread(batch_status, tower, batch)
+        return await _finish_commits(tower, batch, retry_blocked=True)
     if plan.get("wave"):
         from wairu.sessions.tower_plans import check_wave_base
 
@@ -350,15 +399,30 @@ async def launch_submission(tower, submission, config_path, notify=None):
     result = await _coordinate(tower, plan, config_path, dispatch)
     if "batch_id" not in result:
         raise ValueError(result.get("error", "Tower mission admission was refused"))
-    return await asyncio.to_thread(batch_status, tower, batch)
+    return await _finish_commits(tower, batch)
 
 
 async def resume(tower, batch, generation, members, retry_unknown, config_path, notify=None):
+    from wairu.sessions.swarm_retry import retry_candidate, select_retry_members
+
     plan, roster = await asyncio.to_thread(batch_status, tower, batch)
     if plan["workspace"] != str(Path.cwd().resolve()):
         raise ValueError(f"Resume this Tower launch from {plan['workspace']}")
     if roster["generation"] != generation:
         raise ValueError(f"Stale generation {generation}. This Tower batch is on generation {roster['generation']}")
+    commits = {row["ordinal"] for row in roster["members"] if row.get("auto_commit")
+               and (members is None or row["ordinal"] in members)}
+    if commits:
+        remaining = None if members is None else [member for member in members if member not in commits]
+        if members is not None and (len(set(members)) != len(members)
+                                    or any(type(member) is not int or member < 1 for member in members)):
+            raise ValueError("Select each positive member ordinal at most once")
+        if remaining:
+            select_retry_members(roster, remaining, retry_unknown)
+        recovered = await _finish_commits(tower, batch, (plan, roster), members=commits, retry_blocked=True)
+        if remaining == [] or (remaining is None and not any(retry_candidate(row) for row in roster["members"])):
+            return recovered
+        members = remaining
     if notify is not None:
         notify(f"Resuming Tower batch {batch}")
 
@@ -368,7 +432,7 @@ async def resume(tower, batch, generation, members, retry_unknown, config_path, 
     result = await _coordinate(tower, plan, config_path, recover)
     if "batch_id" not in result:
         raise ValueError(result.get("error", "Tower mission recovery was refused"))
-    return await asyncio.to_thread(batch_status, tower, batch)
+    return await _finish_commits(tower, batch, members=members)
 
 
 async def _coordinate(tower, plan, config_path, action):

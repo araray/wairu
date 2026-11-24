@@ -38,7 +38,7 @@ def _events(tower, stream):
     return []
 
 
-def _publication(tower, batch, member):
+def _publication(tower, batch, member, *, automatic=False):
     plan, roster = batch_status(tower, batch)
     if not 1 <= member <= len(roster["members"]):
         raise ValueError("Choose a member ordinal from /tower batch BATCH")
@@ -48,13 +48,16 @@ def _publication(tower, batch, member):
     row = roster["members"][member - 1]
     if row["state"] != "completed" or row.get("continued_as"):
         raise ValueError("Choose a settled Tower writer that still owns its assignment")
+    mission = plan["missions"][member - 1]
+    if automatic and (not mission.get("auto_commit") or "stop_requested_at" in row):
+        raise ValueError("The current Tower writer has no automatic commit grant")
     checkpoint = worker_settlement(binding, row["result"])
     source = {"batch": batch, "member": member, "generation": row.get("generation", 1),
               "workspace": plan["workspace"], "checkpoint": checkpoint}
     with tower.journal.transaction() as db:
         db.execute("BEGIN")
         _check_source(db, binding["assignment"], source)
-    return plan["missions"][member - 1]["id"], binding, source
+    return mission["id"], binding, source
 
 
 def _require_parent(tower, binding, parent):
@@ -134,12 +137,13 @@ def _publish(tower, stream, binding, source, operation, stop):
         _record(tower, db, stream, operation)
 
 
-def commit_member(tower, batch, member, *, stop=None):
+def commit_member(tower, batch, member, *, stop=None, automatic=False):
     """Create or reopen one commit bound to the selected writer's successful result."""
     if not _ID.fullmatch(batch) or type(member) is not int or member < 1:
         raise ValueError("Use /tower commit BATCH MEMBER")
     stream = commit_stream_id(tower.coordinator.id, batch, member)
-    with tower.coordinator.claim(), tower.worktrees.coordinator.claim():
+    wait = 3 if automatic else 0
+    with tower.coordinator.claim(wait_seconds=wait), tower.worktrees.coordinator.claim(wait_seconds=wait):
         if stop is not None and stop.is_set():
             raise ValueError("Tower commit cancelled before publication")
         events = _events(tower, stream)
@@ -158,7 +162,7 @@ def commit_member(tower, batch, member, *, stop=None):
                 return operation
             if events[-1]["kind"] == COMMIT_SETTLED:
                 raise ValueError("The settled Tower commit proof ref is missing")
-        mission, binding, source = _publication(tower, batch, member)
+        mission, binding, source = _publication(tower, batch, member, automatic=automatic)
         if operation is None:
             operation = _prepare(tower, stream, mission, binding, source, stop)
         elif (operation["source"], operation["assignment"], operation["checkout"], operation["branch"]) != (

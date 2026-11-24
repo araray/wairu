@@ -170,7 +170,7 @@ async def _context(origin, head, objective, scopes, reads, kinds, evidence):
 
 
 async def _selection(tower, objective, route, worker_route, budget, root, owns, evidence, profile,
-                     reads=(), kinds=(), survey_route=None, findings=(), peer_messages=False):
+                     reads=(), kinds=(), survey_route=None, findings=(), peer_messages=False, auto_commit=False):
     if not objective.strip() or len(objective.encode("utf-8")) > 4096:
         raise ValueError("Supply a development objective of up to 4096 UTF-8 bytes")
     if not _ID.fullmatch(budget):
@@ -194,6 +194,8 @@ async def _selection(tower, objective, route, worker_route, budget, root, owns, 
     kinds = [kind for kind in _KINDS if kind in kinds]
     read_scope = sorted({survey_path(_owned_path(path)) for path in reads}) if reads else scopes
     writable = any(kind != "survey" for kind in kinds)
+    if auto_commit and not writable:
+        raise ValueError("Select a writable mission kind for --auto-commit")
     pinned = await asyncio.to_thread(_profile, tower, profile, workspace) if writable else {}
     parent = await asyncio.to_thread(_location, tower, root) if writable else None
     context = await _context(tower.worktrees.origin, head, objective, scopes if writable else [],
@@ -206,6 +208,7 @@ async def _selection(tower, objective, route, worker_route, budget, root, owns, 
             "head": head, "at": state["through_seq"], "route": route, "worker_route": worker_route, "survey_route": survey_route,
             "budget": budget, "checkout_root": parent, "profile": pinned, "context": context,
             **({"peer_messages": True} if peer_messages else {}),
+            **({"auto_commit": True} if auto_commit else {}),
             "schema": schema.digest, "instruction": instruction}
 
 
@@ -277,7 +280,8 @@ def _draft_mission(row, identifier, selection):
     if any(not _in_scope(_owned_path(path), context["allowed_paths"]) for path in row["owns"]):
         raise ValueError("The proposed mission owns paths outside the selected scope")
     path = Path(selection["checkout_root"]) / f"wairu-{identifier[:12]}-{row['id']}"
-    return {**row, "route": selection["worker_route"], "path": str(path)}
+    return {**row, "route": selection["worker_route"], "path": str(path),
+            **({"auto_commit": True} if selection.get("auto_commit") else {})}
 
 
 def _candidate(tower, identifier, selection, text):
@@ -320,9 +324,9 @@ def accept_draft(tower, identifier, digest):
 
 
 async def generate_draft(tower, config_path, notify, *, objective, route, worker_route, budget, root, owns, evidence, profile,
-                         reads=(), kinds=(), survey_route=None, findings=(), peer_messages=False):
+                         reads=(), kinds=(), survey_route=None, findings=(), peer_messages=False, auto_commit=False):
     selection = await _selection(tower, objective, route, worker_route, budget, root, owns, evidence, profile,
-                                 reads, kinds, survey_route, findings, peer_messages)
+                                 reads, kinds, survey_route, findings, peer_messages, auto_commit)
     return await _drive(tower, _identifier(tower, selection), config_path, notify, selection=selection)
 
 

@@ -4415,6 +4415,20 @@ If a commit is interrupted, repeat the same command to finish publishing it.
 Its timeline shows admission and publication against the original worker result.
 Review, verification and artifact acceptance use the resulting commit as usual.
 
+Add `"auto_commit": true` to a writable mission in a `/tower launch` or
+`/tower plan` JSON file to make that step part of the reviewed launch. Use
+`/tower draft --auto-commit` to select it for writable missions in a draft.
+The preview shows the choice. Tower commits each worker's sealed files as
+soon as its result is recorded, even while siblings are running. Artifact
+revisions inherit the approved setting. The resulting commit goes through the
+same review, verification and acceptance as a manual commit.
+
+`/tower batch` and `/tower graph` show the commit or the reason it is blocked.
+After a restart, repeating the original launch or plan run, or using
+`/tower resume BATCH --generation G --member N`, can finish publication from
+the saved result. Recovering a commit for a finished member uses no new model
+requests. Correct an index or checkout conflict before retrying.
+
 #### Follow a Tower mission timeline
 
 Open `/tower timeline BATCH` for the roster or `/tower timeline BATCH MEMBER`

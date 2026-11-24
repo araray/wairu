@@ -55,6 +55,8 @@ def _launch_item(mission, assignment):
     item = {key: mission[key] for key in ("id", "objective", "route")}
     if mission.get("kind") == "survey":
         return {**item, "kind": "survey", "scope": mission["scope"]}
+    if "auto_commit" in mission:
+        item["auto_commit"] = mission["auto_commit"]
     if mission.get("kind") == "artifact":
         return {**item, "kind": "artifact", "assignment": assignment, "deliverables": mission["deliverables"]}
     return {**item, "assignment": assignment}
@@ -94,7 +96,7 @@ def prepare_plan(tower, raw, *, pinned_profile=None, selected_findings=None):
     workspace = str(Path.cwd().resolve())
     common = {"id", "objective", "route"}
     required = common | {"path", "owns"}
-    optional = {"depends", "verifier_profile", "review_profile_from", "kind", "findings"}
+    optional = {"depends", "verifier_profile", "review_profile_from", "kind", "findings", "auto_commit"}
     missions, paths = [], []
     for mission in raw["missions"]:
         if (not isinstance(mission, dict) or not common <= mission.keys()
@@ -140,6 +142,7 @@ def prepare_plan(tower, raw, *, pinned_profile=None, selected_findings=None):
         missions.append({
             **{key: mission[key] for key in ("id", "objective", "route")}, "path": str(checkout),
             "owns": owns, "depends": mission.get("depends", []), **profile, **artifact, **links,
+            **({"auto_commit": mission["auto_commit"]} if "auto_commit" in mission else {}),
         })
     if selected_findings and {key for mission in missions for key in mission.get("findings", [])} != selected_findings.keys():
         raise ValueError("Every selected finding needs at least one follow-up mission")
@@ -279,6 +282,8 @@ def _view(tower, identifier, events, *, historical_landings=False):
                 worker = revision["members"][current_member - 1]
                 row.update(batch=current_batch, member=current_member, revised_from=batch)
             row["state"] = worker["state"]
+            if commit := worker.get("auto_commit"):
+                row["commit"] = commit
             if row["state"] != "completed":
                 continue
             if row.get("kind") == "survey":
@@ -458,6 +463,10 @@ def require_wave_launch(db, batch, marker):
     source_plan = json.loads(published["body"])
     if plan.get("peer_messages") != source_plan.get("peer_messages"):
         raise ValueError("The guarded batch's peer grant differs from the reviewed Tower plan")
+    grants = {mission["id"]: mission.get("auto_commit", False) for mission in source_plan["missions"]
+              if mission["id"] in wave["missions"]}
+    if grants != {mission["id"]: mission.get("auto_commit", False) for mission in plan["missions"]}:
+        raise ValueError("The automatic commit grants differ from the reviewed Tower plan")
     if _finding_inputs(source_plan, wave["missions"]) != plan.get("finding_inputs", {}):
         raise ValueError("The finding evidence differs from the reviewed Tower plan")
     if plan.get("survey_inputs") or any(pin.get("kind") == "survey" for pin in wave["prerequisites"].values()):
@@ -523,11 +532,23 @@ async def run_plan(tower, identifier, config_path, notify, *, watch=False):
 
 
 async def _run_plan(tower, identifier, config_path, notify, watch):
+    from wairu.sessions.tower_missions import _finish_commits
+
     last = None
+    retry_blocked = True
     while True:
         view = await asyncio.to_thread(plan_status, tower, identifier)
         if view["complete"] or not view["active"]:
             return view
+        states = {"pending", "blocked", "committed"} if retry_blocked else {"pending"}
+        commits = [row for row in view["missions"] if row.get("commit", {}).get("state") in states and "proof" not in row]
+        if commits:
+            for row in commits:
+                await _finish_commits(tower, row["batch"], members=(row["member"],), retry_blocked=retry_blocked)
+            view = await asyncio.to_thread(plan_status, tower, identifier)
+            if view["complete"] or not view["active"]:
+                return view
+        retry_blocked = False
         if view["unfinished_wave"] or any(row["state"] == "ready" for row in view["missions"]):
             try:
                 submission = await asyncio.to_thread(next_wave, tower, identifier)

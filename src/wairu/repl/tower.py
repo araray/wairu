@@ -227,6 +227,8 @@ def _launch_preview(path, submission):
         if binding:
             lines.extend((f"Assignment {binding['assignment']} · {binding['path']}",
                           f"Owns {', '.join(binding['owned_paths'])}"))
+            if mission.get("auto_commit"):
+                lines.append("Automatically commit the settled worker files")
         else:
             lines.append(f"Survey scope {', '.join(mission['scope'])}")
         lines.append(mission["objective"])
@@ -239,6 +241,8 @@ def _launch_preview(path, submission):
 
 
 def _batch(plan, roster):
+    from wairu.sessions.tower_auto_commit import describe_commit
+
     lines = [f"Tower batch {roster['batch_id']} · {roster['state']} · generation {roster['generation']}"]
     if revision := plan.get("artifact_revision"):
         source, ordinal = revision["source"]
@@ -251,10 +255,15 @@ def _batch(plan, roster):
     for mission, worker in zip(plan["missions"], roster["members"], strict=True):
         lines.append(f"{worker['ordinal']}. {mission['id']} · {worker['state']} · {mission['route']}")
         result = worker.get("result", {})
+        commit = worker.get("auto_commit")
         if result.get("worktree_checkpoint"):
             lines.append(f"  Checkout ready for inspection · {worker['worktree']['path']}")
-            if not worker.get("continued_as"):
+            if not commit and not worker.get("continued_as"):
                 lines.append(f"  Commit settled files · /tower commit {roster['batch_id']} {worker['ordinal']}")
+        if commit:
+            lines.append(f"  {describe_commit(commit)}")
+            if commit["state"] != "committed":
+                lines.append(f"  /tower resume {roster['batch_id']} --generation {roster['generation']} --member {worker['ordinal']}")
         if detail := result.get("error") or result.get("summary"):
             lines.append(f"  {detail}")
         if mission.get("kind") == "survey" and worker["state"] == "completed":
@@ -661,6 +670,8 @@ def _render_plan(plan, identifier, apply):
             lines.append(f"Survey scope {', '.join(mission['scope'])}")
         else:
             lines.append(f"Checkout {mission['path']} · owns {', '.join(mission['owns'])}")
+            if mission.get("auto_commit"):
+                lines.append("Automatically commit the settled worker files")
         if mission.get("kind") == "artifact":
             lines.append("Owner artifact acceptance")
             if keys := mission.get("deliverables"):
@@ -720,6 +731,7 @@ async def _run_draft(tower, payload, config_path, notify):
     parser.add_argument("--evidence", action="append", default=[])
     parser.add_argument("--finding", action="append", default=[])
     parser.add_argument("--peer-messages", action="store_true")
+    parser.add_argument("--auto-commit", action="store_true")
     try:
         options, extras = parser.parse_known_args(options_text)
     except argparse.ArgumentError as exc:
@@ -732,7 +744,7 @@ async def _run_draft(tower, payload, config_path, notify):
                                  worker_route=options.worker_route, budget=options.budget, root=options.root,
                                  owns=options.owns, reads=options.reads, kinds=options.kind,
                                  survey_route=options.survey_route, evidence=options.evidence, profile=profile,
-                                 findings=options.finding, peer_messages=options.peer_messages)
+                                 findings=options.finding, peer_messages=options.peer_messages, auto_commit=options.auto_commit)
     return _render_draft(draft)
 
 
@@ -754,6 +766,8 @@ def _render_draft(view):
 
 
 def _plan_status(view):
+    from wairu.sessions.tower_auto_commit import describe_commit
+
     state = "complete" if view["complete"] else "open" if view["active"] else "paused"
     lines = [f"Tower plan {view['id']} · {state} · {_display_ref(view['target'])}"]
     if view.get("peer_messages"):
@@ -770,6 +784,8 @@ def _plan_status(view):
         lines.append(entry)
         if attached := row.get("findings"):
             lines.append(f"  Findings {', '.join(attached)}")
+        if commit := row.get("commit"):
+            lines.append(f"  {describe_commit(commit)}")
         if row["state"] in {"awaiting acceptance", "changes requested"}:
             lines.append(f"  /tower artifact {row['batch']} {row['member']}")
         if row["state"] == "revision awaiting commit":
