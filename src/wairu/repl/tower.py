@@ -231,8 +231,6 @@ def _launch_preview(tower, path, submission):
                 lines.append("Automatically commit the settled worker files")
             if mission.get("auto_review"):
                 lines.append("Automatically run pinned checks and council review for this build")
-            if mission.get("auto_rebase"):
-                lines.append("Automatically rebase committed work when the plan target advances")
                 reservation = tower.worktrees._events(binding["assignment"])[0]["body"]
                 lines.extend(_profile_lines(reservation["verification_profile"], reservation["reviewer_profile"]))
         else:
@@ -687,6 +685,8 @@ def _render_plan(plan, identifier, apply):
                 lines.append("Automatically commit the settled worker files")
             if mission.get("auto_review"):
                 lines.append("Automatically run pinned checks and council review for this build")
+            if mission.get("auto_rebase"):
+                lines.append("Automatically rebase committed work when the plan target advances")
         if mission.get("kind") == "artifact":
             lines.append("Owner artifact acceptance")
             if keys := mission.get("deliverables"):
