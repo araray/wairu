@@ -95,3 +95,18 @@ async def test_markdown_export_skips_internal_rows_and_will_not_overwrite(tmp_pa
     assert await handler.handle(f'/export "{export_path}"')
     assert export_path.read_text() == saved
     assert "already exists" in capsys.readouterr().out
+
+
+async def test_compact_keeps_preview_and_commit_options_distinct(capsys):
+    compact = AsyncMock(return_value={
+        "proposal": "a" * 64, "estimate": {"source_tokens": 300, "handoff_tokens": 40},
+        "source_ids": ["one", "two"], "retained_messages": 9, "text": "An extract.",
+    })
+    handler = REPLCommandHandler(SimpleNamespace(compact_history=compact))
+    assert await handler.handle('/compact --commit ""')
+    assert await handler.handle("/compact --keep-recent 0")
+    assert await handler.handle("/compact --preview --commit " + "a" * 64)
+    compact.assert_not_awaited()
+    assert await handler.handle("/compact --preview --keep-recent 9")
+    compact.assert_awaited_once_with(keep_recent=9, preview=True, commit=None, summarize=False, offload_images=False)
+    assert "300 → 40" in capsys.readouterr().out

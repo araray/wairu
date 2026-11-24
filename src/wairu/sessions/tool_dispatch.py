@@ -1929,6 +1929,7 @@ class ToolDispatcher:
         attachments: Optional[list[dict[str, Any]]] = None,
         attachment_references: bool = False,
         receipts: CodingReceipts | None = None,
+        history_handoff: Any = None,
         worker_inbox: WorkerInbox | None = None,
         iteration: int = 0,
         swarm_retry: tuple[str, dict[str, Any]] | None = None,
@@ -1999,7 +2000,12 @@ class ToolDispatcher:
             or getattr(self._llmcore, "supports_saved_guarded_streams", False) is not True
         ):
             raise UnsettledTurn("contract_changed", "Budgeted coding requires an admitted native saved-stream route")
-        handoff = None
+        handoff = history_handoff
+        if handoff is not None:
+            from wairu.sessions.coding_handoff import supports_handoff
+
+            if receipts is not None or self._context_window is not None or not supports_handoff(self._llmcore):
+                raise ValueError("The local handoff requires compatible Lite session preparation")
         if receipts and (receipts.active_handoff or receipts.opened.get("compaction")):
             from wairu.sessions.coding_handoff import attached_handoff
 

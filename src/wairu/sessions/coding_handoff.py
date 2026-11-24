@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import json
 import sqlite3
+from contextlib import suppress
 from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.coding_archive import storage_binding, verified_prefix
@@ -185,8 +186,6 @@ def _select_sources(messages, keep_recent, *, offload_images=False, through_imag
 
 
 async def _review_source(client, turn, keep_recent, head, previous, store, *, session=None, offload_images=False):
-    from llmcore.context import history_handoff_digest
-    from llmcore.context.history_handoff import resolve_history_handoff
     from llmcore.context.messages import sanitize_tool_message_pairs
     from llmcore.models import Role
 
@@ -210,6 +209,20 @@ async def _review_source(client, turn, keep_recent, head, previous, store, *, se
             raise ValueError("The saved worker prefix does not end at a settled response")
     else:
         verified_prefix(messages, turn.opened)
+    covered, interval = await _history_cut(session, keep_recent, previous, offload_images=offload_images)
+    return session, covered, {
+        "policy": POLICY, "source_turn": turn.id,
+        "through_seq": 1 if turn.stream_category == "swarm-turn" else turn.tail, "source_session": source,
+        "storage": store, "previous": contract_digest(previous) if previous else None,
+        "previous_sequence": head, **interval,
+    }
+
+
+async def _history_cut(session, keep_recent, previous, *, offload_images=False):
+    from llmcore.context import history_handoff_digest
+    from llmcore.context.history_handoff import resolve_history_handoff
+
+    messages = session.messages
     covered, retained, images = await asyncio.to_thread(
         _select_sources, messages, keep_recent, offload_images=offload_images,
     )
@@ -221,17 +234,14 @@ async def _review_source(client, turn, keep_recent, head, previous, store, *, se
         if len(ids) <= len(old) or list(ids[:len(old)]) != old:
             raise ValueError("A new handoff must extend the previously reviewed cut")
         resolve_history_handoff(session, _handoff(previous))
-    review = {
-        "policy": POLICY, "source_turn": turn.id,
-        "through_seq": 1 if turn.stream_category == "swarm-turn" else turn.tail, "source_session": source,
-        "storage": store, "previous": contract_digest(previous) if previous else None,
-        "previous_sequence": head, "reviewed_history": history_handoff_digest(messages),
+    interval = {
+        "reviewed_history": history_handoff_digest(messages),
         "source_ids": list(ids), "source_digest": history_handoff_digest(covered),
         "keep_recent": keep_recent, "retained_messages": retained,
     }
     if images:
-        review["offloaded_images"] = images
-    return session, covered, review
+        interval["offloaded_images"] = images
+    return covered, interval
 
 
 def verify_worker_source(turn, session, store):
@@ -562,6 +572,115 @@ async def _review(client, turn, keep_recent, commit, summary_route, budget, *, o
     return {"sequence": writer.tail, "proposal": proposal, **body}
 
 
+def _validate_closed(turn):
+    if (
+        not turn.interactive or turn.parent != turn.opened["parent_session"]
+        or not turn.closed or turn.archived or turn.inflight is not None
+        or turn.closed.get("session_id") != turn.opened["llmcore_session_id"]
+    ):
+        raise ValueError("Select a closed recorded interactive turn in the named parent session")
+
+
+def _local_review_state(db, workspace, parent, session_id):
+    if pending := pending_interactive_in(db, workspace, parent):
+        raise JournalConflict(f"Settle or archive the pending turn {pending} before preparing a handoff")
+    archive = _archive_binding(db, workspace, parent, session_id)
+    if archive and archive["destination_session"] != session_id:
+        raise JournalConflict("Reopen the archived continuation before preparing a handoff")
+    return _event(db, workspace, parent, session_id)
+
+
+async def _review_local(client, journal, workspace, parent, session_id, keep_recent, commit, *, offload_images):
+    from llmcore.context.messages import sanitize_tool_message_pairs
+    from llmcore.exceptions import SessionNotFoundError
+
+    store = storage_binding(client)
+    head, previous = 0, None
+    with suppress(FileNotFoundError, UninitializedJournal), journal.transaction() as db:
+        db.execute("BEGIN")
+        head, previous = _local_review_state(db, workspace, parent, session_id)
+        if commit:
+            seq, existing = _event(db, workspace, parent, session_id, proposal=commit)
+            if (existing is not None and existing.get("source_turn") is None
+                    and existing["keep_recent"] == keep_recent):
+                if store != existing["storage"]:
+                    raise JournalConflict("The reviewed llmcore session store changed")
+                return {"sequence": seq, "proposal": commit, **existing}
+    if previous and previous["storage"] != store:
+        raise JournalConflict("The previous handoff belongs to a different llmcore session store")
+    try:
+        session = await client.get_session(session_id)
+    except SessionNotFoundError:
+        raise ValueError("There is no saved conversation to compact") from None
+    messages = session.messages
+    if not messages or messages[-1].role != "assistant" or messages[-1].tool_calls:
+        raise ValueError("The saved conversation must end at a settled assistant reply")
+    if sanitize_tool_message_pairs(messages) != messages:
+        raise ValueError("The saved conversation contains an incomplete native tool exchange")
+    covered, interval = await _history_cut(session, keep_recent, previous, offload_images=offload_images)
+    body, _ = await _literal_proposal(session, covered, {
+        "policy": POLICY, "source_turn": None, "source_session": session_id, "storage": store,
+        "previous": contract_digest(previous) if previous else None, "previous_sequence": head, **interval,
+    })
+    if previous:
+        extension = await _local_estimate(covered[len(previous["source_ids"]):], previous["text"])
+        body["estimate"]["source_tokens"] = extension["source_tokens"] + extension["handoff_tokens"]
+    if body["estimate"]["handoff_tokens"] >= body["estimate"]["source_tokens"]:
+        raise ValueError("This handoff would not reduce the local token estimate")
+    proposal = contract_digest(body)
+    if not commit:
+        return {"proposal": proposal, **body}
+    if commit != proposal or storage_binding(client) != store:
+        raise JournalConflict("Stale handoff preview. Review the current conversation again.")
+
+    def check(db):
+        current, _ = _local_review_state(db, workspace, parent, session_id)
+        if current != head:
+            raise JournalConflict("Stale handoff preview. Review the current conversation again.")
+
+    writer = JournalWriter(journal, workspace, parent, CATEGORY, handoff_stream(workspace, parent, session_id))
+    writer.tail = head
+    await writer.record(f"handoff/{proposal}", KIND, body, before_insert=check)
+    return {"sequence": writer.tail, "proposal": proposal, **body}
+
+
+async def review_live_handoff(client, journal, workspace, parent, session_id, keep_recent, commit, *,
+                             recorded, summary_route=None, budget=None, offload_images=False):
+    """Review or publish from the existing Lite client and exact active conversation."""
+    from llmcore.exceptions import LLMCoreError
+
+    from wairu.sessions.coding_receipts import CodingReceipts
+
+    def latest():
+        with suppress(FileNotFoundError, UninitializedJournal), journal.transaction() as db:
+            db.execute("BEGIN")
+            _local_review_state(db, workspace, parent, session_id)
+            if row := _latest_closed(db, workspace, parent):
+                return row["id"]
+        return None
+
+    if not supports_handoff(client):
+        raise ValueError("Update llmcore to a build that accepts a verified history handoff")
+    try:
+        if recorded:
+            ident = await asyncio.to_thread(latest)
+            if not ident:
+                raise ValueError("Complete a recorded turn before compacting this conversation")
+            turn = CodingReceipts(journal, workspace, ident, parent=parent)
+            await asyncio.to_thread(turn.load)
+            _validate_closed(turn)
+            if turn.opened["llmcore_session_id"] != session_id:
+                raise ValueError("Complete a recorded turn in the current conversation before compacting it")
+            return await _review(client, turn, keep_recent, commit, summary_route, budget, offload_images=offload_images)
+        if summary_route is not None:
+            raise ValueError("Model summaries require recorded Lite turns. Use /compact for a local extract.")
+        return await _review_local(
+            client, journal, workspace, parent, session_id, keep_recent, commit, offload_images=offload_images,
+        )
+    except LLMCoreError as exc:
+        raise ValueError("Could not verify the handoff in the configured llmcore store") from exc
+
+
 async def review_handoff(turn, keep_recent, commit, config_path, *, summary_route=None, budget=None, offload_images=False):
     from llmcore.api import LLMCore
     from llmcore.exceptions import LLMCoreError
@@ -569,12 +688,7 @@ async def review_handoff(turn, keep_recent, commit, config_path, *, summary_rout
     from wairu.credentials import llmcore_credential_options
 
     await asyncio.to_thread(turn.load)
-    if (
-        not turn.interactive or turn.parent != turn.opened["parent_session"]
-        or not turn.closed or turn.archived or turn.inflight is not None
-        or turn.closed.get("session_id") != turn.opened["llmcore_session_id"]
-    ):
-        raise ValueError("Select a closed recorded interactive turn in the named parent session")
+    _validate_closed(turn)
     try:
         client = await LLMCore.create(
             config_file_path=str(config_path) if config_path else None,

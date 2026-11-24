@@ -3108,6 +3108,23 @@ and `/help model` shows the complete model command syntax.
   `wairu-SESSION.md` in the workspace. `/export` is an alias, and
   `/session export PATH` writes a portable conversation archive.
 
+#### Compact a long Lite conversation
+
+Run `/compact` when the terminal is idle. It replaces older messages with
+a verified extract on future model requests. The transcript and saved
+tool exchanges stay available, including after closing and reopening Wairu.
+The extract keeps covered user messages verbatim.
+
+- `/compact --keep-recent N` keeps at least `N` recent messages. The default
+  is eight, and the cut preserves complete native tool exchanges.
+- `/compact --preview --keep-recent N` shows the extract and the local
+  token estimate without applying it. Run the printed commit command
+  to apply that exact proposal. Changed history requires a new preview.
+- `/compact --summarize` offers a reviewed model draft for a recorded Lite
+  conversation using `wairu.compaction.summary_route`. A recorded session
+  can also use `--offload-images` to retain recoverable references to older
+  inline images.
+
 ### fly — autonomous mode
 
 ```bash

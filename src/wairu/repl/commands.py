@@ -13,6 +13,7 @@ at REPL init through :meth:`REPLCommandHandler.register_plugin_commands`.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import inspect
 import json
@@ -35,11 +36,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 console = Console()
-_UNDO_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 
-def _escape_undo_output(text: str) -> str:
-    return _UNDO_CONTROL.sub(lambda match: repr(match[0])[1:-1], text)
+def _escape_terminal_controls(text: str) -> str:
+    return _CONTROL.sub(lambda match: repr(match[0])[1:-1], text)
 
 
 # ---------------------------------------------------------------------------
@@ -517,6 +518,53 @@ class REPLCommandHandler:
             console.print(f"Pending turn {pending} remains with the saved conversation.", markup=False)
         console.print(f"Saved conversation {self.session.session_id}. Starting a fresh one.", markup=False)
         return False
+
+    @command(
+        "compact", options=("--preview", "--keep-recent", "--summarize", "--offload-images", "--commit"),
+        help=(
+            "Compact older Lite context and keep the full transcript\n"
+            "/compact [--keep-recent N]\n"
+            "/compact --preview [--keep-recent N]\n"
+            "/compact --commit PROPOSAL [--keep-recent N]\n"
+            "Add --summarize to request a reviewed model draft for a recorded session.\n"
+            "Use --offload-images to include saved image references in a recorded session."
+        ),
+    )
+    async def _cmd_compact(self, args: str) -> bool:
+        from wairu.sessions.coding_handoff import DEFAULT_KEEP_RECENT
+
+        parser = argparse.ArgumentParser(prog="/compact", add_help=False, allow_abbrev=False, exit_on_error=False)
+        parser.add_argument("--keep-recent", type=int, default=DEFAULT_KEEP_RECENT)
+        parser.add_argument("--preview", action="store_true")
+        parser.add_argument("--commit")
+        parser.add_argument("--summarize", action="store_true")
+        parser.add_argument("--offload-images", action="store_true")
+        try:
+            flags, unknown = parser.parse_known_args(shlex.split(args))
+            if unknown or flags.keep_recent < 1:
+                raise ValueError("Use /help compact for options. --keep-recent needs a positive message count.")
+            if flags.commit is not None and (
+                flags.preview or flags.summarize or not re.fullmatch("[0-9a-f]{64}", flags.commit)
+            ):
+                raise ValueError("Use /compact --commit PROPOSAL and the same --keep-recent and media options.")
+            review = await self.session.compact_history(**vars(flags))
+        except (argparse.ArgumentError, OSError, ValueError, sqlite3.Error) as exc:
+            console.print(Text(str(exc), style="yellow"))
+            return True
+        amount = review["estimate"]
+        action = "Compacted" if "sequence" in review else "Proposed handoff for"
+        console.print(Text(
+            f"{action} {len(review['source_ids'])} older messages. "
+            f"{review['retained_messages']} recent messages kept. "
+            f"Local estimate for covered context {amount['source_tokens']:,} → {amount['handoff_tokens']:,} tokens."
+        ))
+        if "sequence" not in review:
+            console.print(Text(_escape_terminal_controls(review["text"])))
+            commit_line = f"/compact --commit {review['proposal']} --keep-recent {flags.keep_recent}"
+            if flags.offload_images:
+                commit_line += " --offload-images"
+            console.print(Text(commit_line))
+        return True
 
     @command("title", aliases=("rename",), help="Show or change the conversation title. /title [TEXT]")
     async def _cmd_title(self, args: str) -> bool:
@@ -1632,9 +1680,9 @@ class REPLCommandHandler:
         dispatcher = getattr(self.session, "_tool_dispatcher", None)
         result = await dispatcher.undo_last() if dispatcher else await asyncio.to_thread(undo.undo_last)
         message = ("✓ " if result.ok else "") + result.message
-        console.print(Text(_escape_undo_output(message), style="green" if result.ok else "yellow"))
+        console.print(Text(_escape_terminal_controls(message), style="green" if result.ok else "yellow"))
         if result.diff:
-            console.print(Text(_escape_undo_output(result.diff)))
+            console.print(Text(_escape_terminal_controls(result.diff)))
         return True
 
     @command(

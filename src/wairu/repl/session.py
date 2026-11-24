@@ -748,6 +748,43 @@ class REPLSession:
             read_plan, default_journal(), str(Path.cwd().resolve()), self.session_id, execution=execution,
         )
 
+    def _read_history_handoff(self):
+        from wairu.sessions.coding_handoff import preview_handoff
+
+        return preview_handoff(
+            self._llmcore, default_journal(), str(Path.cwd().resolve()), self.session_id, self.llmcore_session_id,
+        )
+
+    async def compact_history(self, keep_recent, *, preview=False, commit=None, summarize=False, offload_images=False):
+        from wairu.sessions.coding_handoff import review_live_handoff
+
+        if self.active_engine != "lite" or self._llmcore is None:
+            raise ValueError("Compaction requires an open Lite conversation with a session store")
+        if offload_images and not self._record_coding_turns:
+            raise ValueError("Saved image references require recorded Lite turns")
+        route, budget = None, None
+        if summarize:
+            if not self._record_coding_turns:
+                raise ValueError("Model summaries require recorded Lite turns. Use /compact for a local extract.")
+            settings = self._wairu_config_section("compaction")
+            route = settings.get("summary_route")
+            if not isinstance(route, str) or not route.strip():
+                raise ValueError("Set wairu.compaction.summary_route to select the summary model.")
+            budget = self._recorded_budget or settings.get("summary_budget")
+        scope = (
+            self._llmcore, default_journal(), str(Path.cwd().resolve()), self.session_id, self.llmcore_session_id,
+        )
+        reviewed = await review_live_handoff(
+            *scope, keep_recent, commit, recorded=self._record_coding_turns, summary_route=route,
+            budget=budget, offload_images=offload_images,
+        )
+        if preview or summarize or commit:
+            return reviewed
+        return await review_live_handoff(
+            *scope, keep_recent, reviewed["proposal"], recorded=self._record_coding_turns,
+            offload_images=offload_images,
+        )
+
     async def review_session_plan(self, arguments):
         if not self._record_coding_turns or self.active_engine != "lite":
             raise ValueError("Planning requires --engine lite --record-turns")
@@ -943,13 +980,13 @@ class REPLSession:
 
         workspace = Path.cwd().resolve()
         omissions = []
-        guidance = handoff = planning = swarm_scope = None
+        guidance = planning = swarm_scope = None
+        handoff = await asyncio.to_thread(self._read_history_handoff)
         automatic_handoff = False
         questions = ()
         message = self._with_pending_persona(draft)
         if self._record_coding_turns:
             from wairu.sessions.automatic_compaction import compaction_policy
-            from wairu.sessions.coding_handoff import preview_handoff
             from wairu.sessions.user_questions import (
                 BACKGROUND_QUESTION_TOOL, BACKGROUND_QUESTION_VERSION, QUESTION_FORM_TOOL, QUESTION_TOOL,
             )
@@ -957,9 +994,6 @@ class REPLSession:
             plan = await self._session_plan(execution=True)
             planning = plan_pin(plan)
             message = self._with_plan(message, plan, planning)
-            handoff = await asyncio.to_thread(
-                preview_handoff, self._llmcore, default_journal(), str(workspace), self.session_id, self.llmcore_session_id,
-            )
             if self._scoped_recorded_instructions():
                 from wairu.workspace_instructions import capture_workspace_instructions
 
@@ -1405,6 +1439,10 @@ class REPLSession:
         darwin_response = None if self._record_coding_turns else await self._maybe_run_darwin_turn(task)
         if darwin_response is not None:
             return clean_assistant_text(darwin_response)
+        handoff_options = {}
+        if not self._record_coding_turns and self._llmcore is not None:
+            if handoff := await asyncio.to_thread(self._read_history_handoff):
+                handoff_options["history_handoff"] = handoff
 
         # Track the last real provider/chat error so a genuine failure
         # (bad/missing API key, unknown model, network) is surfaced to the
@@ -1481,10 +1519,10 @@ class REPLSession:
 
                     self._last_memory_recall = bind_recall(*recall, prompt=message, system_prompt=system_prompt)
                 with self._one_turn_swarm() if swarm_task else nullcontext():
-                    turn = await self._tool_dispatcher.run_turn(message, system_prompt, **run_kwargs)
+                    turn = await self._tool_dispatcher.run_turn(message, system_prompt, **run_kwargs, **handoff_options)
                 return clean_assistant_text(turn.response_text)
             except Exception as e:
-                if self._record_coding_turns or swarm_task:
+                if self._record_coding_turns or swarm_task or handoff_options:
                     raise
                 last_error = e
                 logger.warning(f"Tool dispatcher chat failed, trying plain chat: {e}")
@@ -1504,6 +1542,7 @@ class REPLSession:
                     model_name=route.model if route is not None else self.model,
                     enable_rag=False,  # Disable RAG for simple chat
                     **manual_options,
+                    **handoff_options,
                 )
 
                 # Handle streaming vs non-streaming
