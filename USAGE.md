@@ -3383,8 +3383,17 @@ fail admission. The evidence preserves original spelling and whitespace
 inside the selected value. The 64 KiB packet limit still applies. Comparisons
 re-resolve the pointer in the granted revision. Identical bytes at a new offset
 are reanchored. A changed or missing value requires review even if its old
-text appears under another key. To explicitly replace a value with a line
-range, use `--replace ENTRY_ID=FIRST-LAST` during comparison and refresh.
+text appears under another key. Claims from a JSON citation are checked within
+the value at the original pointer, so a quote can still match after other
+parts of that value change.
+
+To approve an updated value at the same pointer or select a different field
+in the same granted file, add `--replace 'ENTRY_ID=#/database/timeout'` to
+`council sources` or `council inspect`. The AVUI refresh draft includes the
+same selector, or you can pass it to `council review ID refresh` with the
+comparison digest. Use `--replace 'ENTRY_ID=#'` for the root value or
+`--replace ENTRY_ID=FIRST-LAST` for a line range. The comparison must resolve
+the replacement before Wairu can approve it.
 
 ```sh
 first=$(wairu council run --preset migration --question "Which migration should we ship?" \
@@ -3440,7 +3449,7 @@ wairu council inspect "$id" --round "$round" --recorded --json \
 Omit `--json` to open the selected pair directly in AVUI. `--recorded` reads
 the sealed passages after a source store is retired.
 
-A unique moved passage gets new coordinates. A changed, missing or ambiguous passage drops out of the proposed packet. To select replacement text, add `--replace ENTRY_ID=FIRST-LAST` to **both** the preview and the approval. An unreadable file type must be resolved or its grant withdrawn before the refresh. Review the preview, then approve the exact comparison at the owner boundary.
+A unique moved passage gets new coordinates. A changed, missing or ambiguous passage drops out of the proposed packet unless you select a replacement. Add `--replace ENTRY_ID=FIRST-LAST` or `--replace 'ENTRY_ID=#POINTER'` to **both** the preview and the approval. An unreadable file type must be resolved or its grant withdrawn before the refresh. Review the preview, then approve the exact comparison at the owner boundary.
 
 ```sh
 seal=$(printf '%s\n' "$changes" | jq -r '.seal_seq')

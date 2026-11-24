@@ -24,8 +24,13 @@ _UNAVAILABLE = {
     "withdrawn": "This path was outside the comparison grants.",
     "missing": "The granted path is missing at the compared commit.",
     "unverifiable": "The compared source could not be verified as bounded UTF-8 text.",
-    "changed": "The original passage changed. Select replacement lines with --replace to compare them.",
-    "ambiguous": "The original occurs at multiple positions. Select replacement lines with --replace.",
+    "changed": "The original passage changed. Use --replace to compare a replacement.",
+    "ambiguous": "The original occurs at multiple positions. Use --replace to compare a replacement.",
+}
+_UNAVAILABLE_JSON = {
+    "missing": "The granted file or JSON value is missing at the compared revision.",
+    "unverifiable": "The compared source could not be verified as bounded UTF-8 JSON.",
+    "changed": "The JSON value changed. Use --replace ENTRY_ID=#POINTER to compare a replacement value.",
 }
 
 
@@ -242,7 +247,7 @@ class CouncilEvidence:
 
     def _provenance(self, row):
         details = []
-        if "json_pointer" in row:
+        if "json_pointer" in row and "original" not in row:
             details.append("JSON Pointer " + json.dumps(row["json_pointer"], ensure_ascii=True))
         if role := row.get("role"):
             details.append(
@@ -305,12 +310,13 @@ class CouncilEvidence:
         passage = row.get(title.lower())
         status = row["entry_status"]
         if not passage:
-            return (
-                f"{title} · {status}\n{_UNAVAILABLE.get(status, 'No passage in this comparison.')}"
-            )
+            hint = _UNAVAILABLE_JSON.get(status) if "json_pointer" in row else None
+            return f"{title} · {status}\n{hint or _UNAVAILABLE.get(status, 'No passage in this comparison.')}"
         coordinates = "chunk bytes" if passage.get("chunk_id") is not None else "bytes"
         location = f"{passage['source']} · {coordinates} [{passage['start']}, {passage['end']})"
         header = f"{title} · {status}\n{location}"
+        if "json_pointer" in passage:
+            header += "\nJSON Pointer " + json.dumps(passage["json_pointer"], ensure_ascii=True)
         if revision:
             header += f"\nRevision {passage['revision']}"
         content = passage["text"]

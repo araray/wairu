@@ -330,6 +330,117 @@ def test_json_pointer_evidence_keeps_the_field_and_its_byte_offsets(tmp_path, mo
     assert json.loads(poll.stdout)["poll"] == plan["poll"]
 
 
+@pytest.mark.parametrize("workspace", [False, True], ids=["git", "workspace"])
+def test_json_pointer_replacement_rechecks_and_seals_the_selected_value(tmp_path, monkeypatch, workspace):
+    pytest.importorskip("semantiscan.indexing.passage_stream")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    def git(*args):
+        subprocess.run(
+            ["git", "-c", "core.hooksPath=/dev/null", "-c", "user.name=Fixture", "-c", "user.email=test@invalid", *args],
+            check=True, capture_output=True,
+        )
+
+    git("init", "-q")
+    source = tmp_path / "config.json"
+    original_value = '{"name":"São","limit":4}'
+    updated_value = '{"enabled":true,"name":"São","limit":5}'
+    source.write_text(f'{{"policy":{original_value},"private":"unrelated"}}', encoding="utf-8")
+    git("add", "config.json")
+    git("commit", "-qm", "original")
+    flags = ["--cite-json", "one=config.json#/policy", "--review-between-rounds", "--max-rounds", "2"]
+    if workspace:
+        flags.append("--source-workspace")
+
+    delivered = []
+
+    def vote(brief, _):
+        [passage] = brief["source_passages"]
+        delivered.append(passage)
+        return json.dumps({"choice": "A", "rationale": "Scoped value", "strongest_objection": "Cost",
+                           "verification": "Check it", "citations": [
+                               {"field": "rationale", "entry_id": passage["entry_id"], "quote": "São"},
+                           ]}), SimpleNamespace(provider="p", configured_instance="p", model="a", prompt_tokens=5,
+                                                completion_tokens=5, total_tokens=10)
+
+    result, provider = run_council(tmp_path, monkeypatch, ["one=p/a", "two=q/b"],
+                                   {"p:a#p": vote, "q:b#q": ("A", "b")}, *flags)
+    assert result.exit_code == 0, (result.output, result.exception)
+    identifier = json.loads(result.stdout)["council_id"]
+    [original] = delivered
+    assert original["text"] == original_value
+    key = original["entry_id"]
+    updated = f'{{"private":"São decoy","policy":{updated_value},"spare":{{"name":"São"}}}}'.encode()
+    source.write_bytes(updated)
+    if not workspace:
+        git("commit", "-qam", "update the policy")
+
+    def sources(*args, grant=True):
+        scope = ["--allow-source", "config.json"] if grant else []
+        return CliRunner().invoke(app, ["council", "sources", identifier, *scope, *args])
+
+    comparison = sources()
+    assert comparison.exit_code == 0, (comparison.output, comparison.exception)
+    changed = json.loads(comparison.stdout)
+    assert changed["entries"][0]["status"] == "changed"
+    [claim] = changed["seats"][0]["cited_claims"]
+    assert claim["status"] == "reanchored" and not claim["in_successor"]
+    assert updated[claim["start"]:claim["end"]] == "São".encode()
+    assert claim["start"] == updated.index("São".encode(), updated.index(b'"policy"'))
+
+    alternative = sources("--replace", f"{key}=#/spare", "--show-passages")
+    assert alternative.exit_code == 0, (alternative.output, alternative.exception)
+    other = json.loads(alternative.stdout)
+    [proposal] = other["entries"]
+    assert proposal["successor_json_pointer"] == "/spare"
+    assert other["passages"][proposal["successor_id"]]["text"] == '{"name":"São"}'
+    assert not other["seats"][0]["cited_claims"][0]["in_successor"]
+
+    root = sources("--replace", f"{key}=#", "--show-passages")
+    assert root.exit_code == 0, (root.output, root.exception)
+    root_report = json.loads(root.stdout)
+    [proposal] = root_report["entries"]
+    assert proposal["successor_json_pointer"] == ""
+    assert root_report["passages"][proposal["successor_id"]]["text"] == updated.decode()
+
+    replacement = ["--replace", f"{key}=#/policy"]
+    unauthorized = sources(*replacement, grant=False)
+    assert unauthorized.exit_code == 2 and "Replacement requires a unique entry" in unauthorized.output, unauthorized.output
+    missing = sources("--replace", f"{key}=#/missing")
+    assert missing.exit_code == 2 and "JSON replacement could not be resolved" in missing.output, missing.output
+    duplicate = sources(*replacement, *replacement)
+    assert duplicate.exit_code == 2 and "unique entry" in duplicate.output
+
+    snapshot = CliRunner().invoke(app, ["council", "inspect", identifier, "--allow-source", "config.json",
+                                       "--json", *replacement])
+    assert snapshot.exit_code == 0, (snapshot.output, snapshot.exception)
+    inspected = json.loads(snapshot.stdout)
+    [row] = inspected["rows"]
+    assert row["original"]["text"] == original_value and row["proposed"]["text"] == updated_value
+    assert row["in_successor"] and row["proposed_quote"] == {k: claim[k] for k in ("start", "end")}
+    refresh = ["council", *inspected["refresh_arguments"]]
+    assert refresh[-2:] == replacement and len(provider.calls) == 2
+
+    source.write_bytes(updated.replace(b'"limit":5', b'"limit":6'))
+    if workspace:
+        stale = CliRunner().invoke(app, refresh)
+        assert stale.exit_code == 2 and "Source comparison changed" in stale.output and len(provider.calls) == 2
+        source.write_bytes(updated)
+    else:
+        git("commit", "-qam", "move HEAD after the preview")
+    result = CliRunner().invoke(app, refresh)
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert len(provider.calls) == 3 and provider.calls[-1][1] == "p:a#p"
+    assert delivered[-1]["json_pointer"] == "/policy" and delivered[-1]["text"] == updated_value
+
+    archive = CliRunner().invoke(app, ["council", "inspect", identifier, "--round", "2", "--recorded",
+                                      "--allow-source", "config.json", "--json"])
+    assert archive.exit_code == 0, (archive.output, archive.exception)
+    [archived] = json.loads(archive.stdout)["rows"]
+    assert archived["original"]["json_pointer"] == "/policy" and archived["original"]["text"] == updated_value
+
+
 def test_latest_ballots_keep_transitive_source_grants(tmp_path, monkeypatch):
     import subprocess
 

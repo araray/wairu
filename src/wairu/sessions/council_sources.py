@@ -875,17 +875,21 @@ def _comparison_grants(packet, selectors):
 def _replacements(selectors, packet, grants):
     replacements = {}
     for selector in selectors:
-        match = re.fullmatch(r"([0-9a-f]{64})=([0-9]+)-([0-9]+)", selector)
-        if not match:
-            raise ValueError("Use --replace ENTRY_ID=FIRST-LAST")
-        key, first, last = match.groups()
+        key, _, address = selector.partition("=")
+        lines = re.fullmatch(r"([0-9]+)-([0-9]+)", address)
+        if not re.fullmatch(r"[0-9a-f]{64}", key) or not (lines or address.startswith("#")):
+            raise ValueError("Use --replace ENTRY_ID=FIRST-LAST or ENTRY_ID=#POINTER")
+        row = packet["entries"].get(key)
         if (
-            key in replacements
-            or key not in packet["entries"]
-            or (source_origin(packet["entries"][key]), packet["entries"][key]["source"]) not in grants
+            key in replacements or row is None or (source_origin(row), row["source"]) not in grants
         ):
             raise ValueError("Replacement requires a unique entry and a current source grant")
-        replacements[key] = (int(first), int(last))
+        if lines is not None:
+            replacements[key] = (int(lines[1]), int(lines[2]))
+        else:
+            if source_origin(row) == "index":
+                raise ValueError("JSON Pointer replacements require a Git or workspace file")
+            replacements[key] = JsonPointer.parse(address[1:])
     return replacements
 
 
@@ -922,6 +926,17 @@ def _json_comparison(original, current, revision):
         "status": "unchanged" if original.start == current.start else "reanchored",
         "revision": revision, "start": current.start, "end": current.end,
     }
+
+
+def _compare_json_claim(excerpt, original, current, revision):
+    if isinstance(current, JsonSelectionError):
+        return {"status": current.status, "revision": revision}
+    relative = replace(excerpt, start=excerpt.start - original.start, end=excerpt.end - original.start)
+    observed = relative.compare(granted=True, current=current.text.encode(), revision=revision)
+    if "start" in observed:
+        start, end = current.start + observed["start"], current.start + observed["end"]
+        observed.update(start=start, end=end, status="unchanged" if start == excerpt.start else "reanchored")
+    return observed
 
 
 def _sealed_ballots(events, number, seal_seq):
@@ -1089,7 +1104,6 @@ def prepare_comparison(
             else:
                 comparisons[key] = observe(span)
             item = comparisons[key]
-            structured_basis = item.copy() if key in pointers else None
             item["entry_id"] = key
             if mixed or workspace:
                 item["origin"] = origin
@@ -1098,21 +1112,28 @@ def prepare_comparison(
                 if key in pointers:
                     item["json_pointer"] = pointers[key].text
             successor = None
+            successor_pointer = pointers.get(key)
             if key in replacements:
+                replacement = replacements[key]
+                successor_pointer = replacement if isinstance(replacement, JsonPointer) else None
                 if key in selected:
                     successor = selected[key]
+                    if isinstance(successor, JsonSelectionError):
+                        raise ValueError(f"JSON replacement could not be resolved: {successor}") from successor
                 elif content is not None:
-                    successor = span_type.from_lines(source, revision, content, *replacements[key])
+                    successor = span_type.from_lines(source, revision, content, *replacement)
                 else:
                     raise ValueError(
                         "Replacement needs readable text at the compared revision"
                     )
                 item.update(status="replaced", start=successor.start, end=successor.end)
+                if successor_pointer is not None:
+                    item["successor_json_pointer"] = successor_pointer.text
             elif item["status"] in {"unchanged", "reanchored"}:
                 successor = span_type(source, revision, item["start"], item["end"], span.text)
             if successor:
                 entry = (_indexed_entry(successor, chunk, selection_id) if chunk is not None else
-                         _file_entry(successor, None if key in replacements else pointers.get(key)))
+                         _file_entry(successor, successor_pointer))
                 if mixed or workspace:
                     entry["origin"] = origin
                 next_id = entry["entry_id"]
@@ -1132,13 +1153,10 @@ def prepare_comparison(
                     claim_checks[seat].append(check)
             else:
                 for seat, claim, excerpt in claim_spans[key]:
-                    if structured_basis is None:
-                        observed = observe(excerpt)
-                    elif "start" in structured_basis:
-                        delta = structured_basis["start"] - span.start
-                        observed = {**structured_basis, "start": excerpt.start + delta, "end": excerpt.end + delta}
+                    if key in resolved:
+                        observed = _compare_json_claim(excerpt, span, resolved[key], revision)
                     else:
-                        observed = structured_basis
+                        observed = observe(excerpt)
                     claim_checks[seat].append(_inspect_claim(claim, observed, successor))
     seats = []
     for member in events[0]["body"]["roster"]:

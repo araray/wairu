@@ -1239,7 +1239,7 @@ def review(
         [], "--allow-source", help="Allow this recorded source in the refreshed round."
     ),
     replace: list[str] = typer.Option(
-        [], "--replace", help="Use ENTRY_ID=FIRST-LAST from the compared source."
+        [], "--replace", help="Use ENTRY_ID=FIRST-LAST or ENTRY_ID=#POINTER from the compared source."
     ),
     trace_file: Path | None = typer.Option(None, "--trace-file"),
     trace_context: bool = typer.Option(False, "--trace-context", help="Capture context comparison evidence."),
@@ -1287,7 +1287,7 @@ def sources(
         [], "--allow-source", help="Grant a recorded path. Use git:PATH or index:PATH in a mixed council."
     ),
     replace: list[str] = typer.Option(
-        [], "--replace", help="Preview ENTRY_ID=FIRST-LAST as a replacement from that source."
+        [], "--replace", help="Preview ENTRY_ID=FIRST-LAST or ENTRY_ID=#POINTER from that source."
     ),
     number: int | None = typer.Option(
         None, "--round", min=1, help="Defaults to the latest sealed round."
@@ -1318,7 +1318,9 @@ def inspect_evidence(
         None, "--against-index", help="Workspace registration for the compared index generation."
     ),
     allow_source: list[str] = typer.Option([], "--allow-source", help="Grant a recorded path. Use git:PATH or index:PATH in a mixed council."),
-    replace: list[str] = typer.Option([], "--replace", help="Set proposed lines with ENTRY_ID=FIRST-LAST."),
+    replace: list[str] = typer.Option(
+        [], "--replace", help="Set a proposal with ENTRY_ID=FIRST-LAST or ENTRY_ID=#POINTER."
+    ),
     number: int | None = typer.Option(None, "--round", min=1),
     json_output: bool = typer.Option(False, "--json", help="Print the same read-only evidence as JSON."),
     recorded_only: bool = typer.Option(False, "--recorded", help="Show the archived passages without opening the source store."),
@@ -1956,6 +1958,8 @@ async def council_command(
                     label = f"{origin}:{label}"
                 lines.append(f"{label} · {entry['status']}{location}")
                 lines.append(f"  Entry · {entry['entry_id']}")
+                if "successor_json_pointer" in entry:
+                    lines.append("  Proposed JSON Pointer " + json.dumps(entry["successor_json_pointer"], ensure_ascii=True))
                 if "passages" in report and entry["entry_id"] in report["passages"]:
                     versions = (
                         ("Original", entry["entry_id"]),
