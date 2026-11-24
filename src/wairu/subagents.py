@@ -689,12 +689,14 @@ class SubagentRunner:
         self._fold_usage(dispatcher, result)
 
     async def _open_recorded_worker_session(self, history, instruction):
-        from wairu.sessions.swarm_history import content_digest, conversation, fork_worker, verify_review_prefix
+        from wairu.sessions.swarm_history import content_digest, conversation, fork_worker, read_review_prefix
+        from wairu.sessions.swarm_history_inputs import inherit_input_occurrences
 
         session_id = self._recorded_worker.session
         client = self._llmcore
+        source_prefix = None
         if history and "source_id" in history:
-            instruction = await verify_review_prefix(client, history)
+            instruction, source_prefix = await read_review_prefix(client, history)
             if self._admitted_review_system is not None and instruction != self._admitted_review_system:
                 raise ValueError("Saved worker instruction differs from its admitted system message")
         pin = await client.get_session_input_pin(session_id)
@@ -711,6 +713,8 @@ class SubagentRunner:
             prefix = conversation(saved)[:history["messages"]]
             if content_digest(prefix) != history["digest"]:
                 raise ValueError("The recorded worker's admitted conversation prefix changed")
+            if source_prefix is not None:
+                await asyncio.to_thread(inherit_input_occurrences, self._recorded_worker, history, source_prefix, prefix)
         return session_id, instruction, prefix
 
     async def _run_recorded_worker_turn(self, dispatcher, iteration, prompt, system, previous_output, *, prefix):

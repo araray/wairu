@@ -172,7 +172,7 @@ async def review_transcript(client: Any, result: dict) -> dict:
     }
 
 
-async def verify_review_prefix(client: Any, history: dict) -> str:
+async def read_review_prefix(client: Any, history: dict) -> tuple[str, list[Any]]:
     saved = await _review_session(client, history["session_id"])
     instruction = _worker_instruction(saved)
     if "instruction_digest" in history and history["instruction_digest"] != contract_digest(
@@ -186,4 +186,9 @@ async def verify_review_prefix(client: Any, history: dict) -> str:
         or content_digest(prefix) != history["digest"]
     ):
         raise ValueError("Saved worker conversation differs from the admitted prefix")
+    return instruction, prefix
+
+
+async def verify_review_prefix(client: Any, history: dict) -> str:
+    instruction, _ = await read_review_prefix(client, history)
     return instruction

@@ -386,4 +386,11 @@ def test_compacted_worker_recovers_native_peer_sender_and_read(tmp_path, monkeyp
             capture["input_basis"]["inbox_delivery"]["entries"][0] == observed["input_basis"]["inbox_delivery"]["entries"][0]
             for capture in original_observations
         )
+        [archived] = [row["archived_inputs"] for row in continuation["worker_events"] if "archived_inputs" in row]
+        [input_receipt] = archived["entries"]
+        assert not archived["unavailable"] and not archived["truncated"]
+        assert input_receipt["batch_id"] == batch and input_receipt["member"] == 1
+        assert {key: input_receipt[key] for key in observed["input_basis"]["inbox_delivery"]["entries"][0]} == (
+            observed["input_basis"]["inbox_delivery"]["entries"][0]
+        )
         assert OBSERVATION not in json.dumps(lineage)

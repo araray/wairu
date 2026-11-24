@@ -34,7 +34,7 @@ from wairu.sessions.swarm_peer_authority import preview_peer_authority
 from wairu.sessions.swarm_peer_groups import link_peer_workers, read_peer_group
 from wairu.sessions.swarm_peer_wakes import grant_peer_wake
 from wairu.sessions.swarm_receipts import read_swarm
-from wairu.sessions.swarm_timeline import inspect_swarm_timeline
+from wairu.sessions.swarm_timeline import format_swarm_timeline, inspect_swarm_timeline
 
 PAUSE_CHILD = """
 import asyncio
@@ -74,6 +74,9 @@ async def pause(self, command, kind, body, **kwargs):
 async def pause_request(self, kind, key, **body):
     await add(self, kind, key, **body)
     if (cut in {'compacted', 'peer_compacted'} and self.worker.review_depth == 2 and self.iteration == 1
+            and kind == 'context.pressure' and body.get('outcome') == 'compacted'):
+        await stop_after_receipt()
+    if (cut == 'cross_branch_compacted' and self.worker.review_depth == 1 and self.iteration == 1
             and kind == 'context.pressure' and body.get('outcome') == 'compacted'):
         await stop_after_receipt()
     if ((cut == 'undispatched' or (cut == 'ancestor_stopped' and not self.worker.can_delegate))
@@ -656,6 +659,11 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
                          if event["kind"] == "attempt.started" and event["iteration"] == pressure["iteration"]]
             assert pressure["summary_outcome"] == "validated" and pressure["after_tokens"] < pressure["before_tokens"]
             assert attempt["generation"] == 2 and attempt["pressure_sequence"] == pressure["sequence"]
+            [archived] = pressure["archived_inputs"]["entries"]
+            assert archived["sequence"] == delivered["sequence"] and archived["state"] == "delivered"
+            assert archived["attempt_generation"] == delivered["generation"] == 1
+            assert archived["batch_id"] == child["batch_id"] and archived["member"] == 1
+            assert archived.get("source") == delivered.get("source")
             assert child["members"][0]["messages"] == [delivered]
             assert ORIGINAL not in json.dumps(settled) and script.inbox_text not in json.dumps(settled)
             if script.peer_compaction:
@@ -685,7 +693,8 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
 
 
 class CrossBranchScript:
-    def __init__(self):
+    def __init__(self, compacts):
+        self.compacts = compacts
         self.lock = threading.Lock()
         self.requests = []
         self.failures = []
@@ -697,11 +706,22 @@ class CrossBranchScript:
         self.delivered = threading.Event()
         self.target = None
         self.acceptance = None
+        self.archived_query = None
+        self.continued_handoff = None
 
     def answer(self, body):
         messages = body["messages"]
         query = messages[-1]["content"]
         tools = {tool["function"]["name"] for tool in body.get("tools") or ()}
+        if query.endswith(SUMMARY_QUERY):
+            assert self.compacts and not tools and messages[0]["content"] == WORKER_SYSTEM
+            records = [json.loads(line) for line in query.splitlines() if line.startswith('{"source":')]
+            [peer] = [row for row in records if row["role"] == "user" and PEER_NOTE in row.get("text", "")]
+            assert self.archived_query.endswith(peer["text"])
+            return json.dumps({"entries": [{
+                "kind": "verification", "text": "The other branch reported an earlier sample baseline.",
+                "citations": [{"source": peer["source"], "quote": PEER_NOTE}],
+            }]})
         if query == CONTROL:
             return "control", "agent_swarm", {
                 "description": "Control review", "prompt_template": "Check control {{item}}", "items": ["A", "B"],
@@ -738,6 +758,16 @@ class CrossBranchScript:
                 return "read", "read_file_lines", {"path": "sample.txt"}
 
             return read
+        if self.compacts:
+            handoffs = [row["content"] for row in messages if row["role"] == "assistant"
+                        and str(row["content"]).startswith("Automatic handoff") and WORKER_EVIDENCE in row["content"]]
+            if handoffs:
+                [self.continued_handoff] = handoffs
+                [quoted] = [json.loads(line) for line in self.continued_handoff.splitlines()
+                            if line.startswith('{"source":') and PEER_NOTE in line]
+                assert self.archived_query.endswith(quoted["text"]) and PEER_NOTE not in query
+                assert "send_worker_observation" not in tools
+                return "Checked the finding in retained history. GOAL_COMPLETE"
         last = next(row for row in reversed(messages) if row["role"] == "tool")
         call = last["tool_call_id"]
         if call == "discover":
@@ -766,6 +796,9 @@ class CrossBranchScript:
             assert ORIGINAL in last["content"] and PEER_NOTE in query
             assert "send_worker_observation" not in tools
             self.delivered.set()
+            if self.compacts:
+                self.archived_query = query
+                return "Review the retained evidence again."
             return "Checked the finding. GOAL_COMPLETE"
         assert call == "child" and json.loads(last["content"])["ok"]
         return "Received the branch review. GOAL_COMPLETE"
@@ -846,7 +879,8 @@ main()
         assert not (observer / "wairu" / "journal").exists()
 
 
-def test_native_cross_branch_observations_stay_in_the_approved_tree(tmp_path, monkeypatch):
+@pytest.mark.parametrize("compact", [False, True], ids=["attached", "compacted"])
+def test_native_cross_branch_observations_stay_in_the_approved_tree(tmp_path, monkeypatch, compact):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -855,8 +889,8 @@ def test_native_cross_branch_observations_stay_in_the_approved_tree(tmp_path, mo
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    (workspace / "sample.txt").write_text(ORIGINAL + "\n")
-    script = CrossBranchScript()
+    (workspace / "sample.txt").write_text(ORIGINAL + "\n" + ("Earlier sample rows. " * 180 if compact else ""))
+    script = CrossBranchScript(compact)
     with fixture.serve(script) as endpoint:
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
@@ -870,10 +904,21 @@ def test_native_cross_branch_observations_stay_in_the_approved_tree(tmp_path, mo
 
         group = cli("swarm", "peer-group-create", "--parent", "owner")["group_id"]
         budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "320")["budget_id"]
+        if compact:
+            summary_budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "320")["budget_id"]
+            with (tmp_path / "wairu.toml").open("a") as config:
+                config.write(
+                    '\n[wairu.swarm_compaction]\nauto="model"\nkeep_recent=1\nthreshold=0.0001\n'
+                    f'summary_route="deepseek:{fixture.MODEL}"\nsummary_budget="{summary_budget}"\n'
+                )
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         launch = [*command, "run", "--engine", "lite", "--tui-backend", "avui", "--provider", "deepseek",
-                  "--model", fixture.MODEL, "--record-turns", "--session", "owner"]
-        with Peer(launch, env, workspace, 120, tmp_path / "review.log") as peer:
+                  "--model", fixture.MODEL]
+        original = [*launch, "--record-turns", "--session", "owner"]
+        if compact:
+            original[2] = PAUSE_CHILD
+        with Peer(original, {**env, "WAIRU_FIXTURE_NESTED_CUT": "cross_branch_compacted"},
+                  workspace, 120, tmp_path / "review.log") as peer:
             try:
                 peer.terminal(b"Enter sends")
                 peer.send((f"/swarm on --guarded-stream --budget {budget} --route deepseek/{fixture.MODEL} "
@@ -905,8 +950,11 @@ def test_native_cross_branch_observations_stay_in_the_approved_tree(tmp_path, mo
                     "action": "link", "sender": worker, "recipient": script.target,
                 })
                 assert plan["group_id"] == group and not plan["already_linked"]
-                asyncio.run(_link_live_reviewers(command, env, workspace, journal,
-                                                 root["batch_id"], control["batch_id"], worker, script.target))
+                if compact:
+                    cli("swarm", "link-peers", group, worker, script.target, "--parent", "owner")
+                else:
+                    asyncio.run(_link_live_reviewers(command, env, workspace, journal,
+                                                     root["batch_id"], control["batch_id"], worker, script.target))
                 with pytest.raises(ValueError, match="observations only"):
                     grant_peer_wake(journal, str(workspace), "owner", group, worker, script.target, 1, 60)
                 script.linked.set()
@@ -914,12 +962,33 @@ def test_native_cross_branch_observations_stay_in_the_approved_tree(tmp_path, mo
                 revoke = cli("swarm", "revoke-peer-group", group, "--parent", "owner")
                 assert revoke["revoked"]
                 script.revoked.set()
-                peer.terminal(FINAL.encode())
-                peer.send(b"/quit\r")
-                assert peer.process.wait(timeout=10) == 0
+                if compact:
+                    deadline = time.monotonic() + 30
+                    while not ((workspace / "nested-cut-recorded").exists()
+                               and read_swarm(journal, str(workspace), root["batch_id"])["members"][0]["state"] == "completed"):
+                        assert peer.process.poll() is None and time.monotonic() < deadline, script.failures
+                        time.sleep(.025)
+                    peer.kill()
+                else:
+                    peer.terminal(FINAL.encode())
+                    peer.send(b"/quit\r")
+                    assert peer.process.wait(timeout=10) == 0
             finally:
                 script.linked.set()
                 script.revoked.set()
+        if compact:
+            assert script.continued_handoff is None
+            summary_at_cut = cli("budget", "show", summary_budget, "--attempts")["attempts"]
+            assert len(summary_at_cut) == 1 and summary_at_cut[0]["state"] == "settled"
+            [turn] = journal.streams(str(workspace), "coding", limit=1)
+            with Peer([*launch, "--resume-turn", turn["id"]], env, workspace, 45, tmp_path / "cross-recovered.log") as peer:
+                peer.terminal(b"swarm_pending")
+                peer.send(f"/swarm recover {root['batch_id']} --generation 1 --member 2\r".encode())
+                peer.terminal(FINAL.encode())
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+            assert cli("budget", "show", summary_budget, "--attempts")["attempts"] == summary_at_cut
+            assert script.continued_handoff
         assert script.delivered.is_set() and not script.failures
         sent = cli("swarm", "status", sender["batch_id"])
         received = cli("swarm", "status", recipient["batch_id"])
@@ -931,3 +1000,24 @@ def test_native_cross_branch_observations_stay_in_the_approved_tree(tmp_path, mo
         message = cli("swarm", "message", recipient["batch_id"], incoming["message_id"], "--parent", "owner")
         assert message["text"] == PEER_NOTE
         assert PEER_NOTE not in json.dumps([sent, received])
+        if compact:
+            timeline = inspect_swarm_timeline(journal, str(workspace), recipient["batch_id"])
+            [cut] = [row for row in timeline["worker_events"] if "archived_inputs" in row]
+            [archived] = cut["archived_inputs"]["entries"]
+            assert received["generation"] == 2 and archived["attempt_generation"] == 1
+            assert archived["sequence"] == incoming["sequence"]
+            assert archived["source"] == {key: incoming["source"][key]
+                                          for key in ("kind", "batch_id", "worker_id", "member", "generation")}
+            assert PEER_NOTE not in json.dumps(timeline)
+            assert f"Archived peer {worker} g1 receipt #{incoming['sequence']}" in format_swarm_timeline(timeline)
+            with journal.transaction(write=True) as db:
+                db.execute("UPDATE swarm_cross_peer_messages SET sender_worker=? WHERE message=?",
+                           (foreign, incoming["sequence"]))
+            try:
+                changed = inspect_swarm_timeline(journal, str(workspace), recipient["batch_id"])
+                [archived_cut] = [row["archived_inputs"] for row in changed["worker_events"] if "archived_inputs" in row]
+                assert archived_cut["unavailable"] and archived_cut["entries"] == []
+            finally:
+                with journal.transaction(write=True) as db:
+                    db.execute("UPDATE swarm_cross_peer_messages SET sender_worker=? WHERE message=?",
+                               (worker, incoming["sequence"]))

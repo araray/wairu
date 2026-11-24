@@ -1702,11 +1702,13 @@ generation. The worker timeline shows the decision and the original request
 boundary. Add `--trace-context` to a private worker capture to inspect the
 prepared replacement positions.
 
-When a continued worker's cut covers a previously delivered peer observation,
-both handoff modes keep its original quoted text and sender. The new
-assignment carries it as historical evidence. To inspect the original delivery
-generation, open the earlier batch in `/swarm lineage WORKER` with that
-batch's private context capture.
+Both handoff modes keep previously delivered peer observations as attributed
+historical evidence. For newly recorded guarded deliveries, `wairu swarm
+timeline BATCH` and `/swarm lineage WORKER` list original inbox receipt numbers,
+sender coordinates and delivery generations on the handoff event. This includes
+operator instructions and observations from other branches. Continued workers
+retain the link through the verified copy of their earlier messages. The view
+keeps message text private and works without a context capture.
 
 Waking a parked worker inherits the compaction admission from its settled
 batch, including the summary destination and budget in model mode. The

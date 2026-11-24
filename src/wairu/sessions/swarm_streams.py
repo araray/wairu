@@ -525,7 +525,7 @@ class RecordedWorkerTurn(CodingReceipts):
                 (sequence, self.worker.generation, json.dumps(checkpoint)),
             )
 
-    def _confirm_input(self, db, attempt):
+    def _confirm_input(self, db, attempt, query):
         binding = attempt.get("guarded_input")
         if not binding:
             return
@@ -542,6 +542,10 @@ class RecordedWorkerTurn(CodingReceipts):
             if row is None or json.loads(row["checkpoint"]) != checkpoint:
                 raise UnsettledTurn("worker_input_changed", "The guarded reply lost its instruction receipt")
             db.execute("UPDATE swarm_deliveries SET delivered=1 WHERE message=? AND generation=?", target)
+        if query is not None:
+            from wairu.sessions.swarm_history_inputs import record_input_occurrences
+
+            record_input_occurrences(db, self.worker.session, self.id, attempt, instructions, query)
 
     def note_budget_denied(self):
         attempt = self.provider_attempt
@@ -640,8 +644,14 @@ class RecordedWorkerTurn(CodingReceipts):
     def usage_record(cls, usage):
         return {field: getattr(usage, field) for field in cls._USAGE_FIELDS}
 
-    def delivery(self, completion, spend, observations, *, recovered):
+    def delivery(self, completion, spend, observations, *, recovered, session=None):
         attempt = self.provider_attempt
+        query = None
+        if (attempt.get("guarded_input") and completion and session and len(session.messages) >= 2
+                and session.messages[-1].id == completion.assistant.id):
+            preceding = session.messages[-2]
+            if preceding.role == "user" and isinstance(preceding.content, str):
+                query = preceding
 
         def confirm(db):
             if self.worker.guarded:
@@ -651,7 +661,7 @@ class RecordedWorkerTurn(CodingReceipts):
                 db, self.worker, attempt["observe_results"], completion, spend["attempt"] if spend else None, observations,
                 request_generation=attempt["worker_generation"], recovered=recovered,
             )
-            self._confirm_input(db, attempt)
+            self._confirm_input(db, attempt, query)
 
         return confirm
 

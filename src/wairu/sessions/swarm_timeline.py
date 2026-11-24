@@ -11,6 +11,7 @@ from pathlib import Path
 
 from wairu.sessions.journal import JournalWriter, SessionJournal, default_journal
 from wairu.sessions.swarm_continuations import continuation_records
+from wairu.sessions.swarm_history_inputs import inspect_handoff_inputs
 from wairu.sessions.swarm_nested import nested_child_in, nested_parent_start
 from wairu.sessions.swarm_parent import coding_parent_start, workflow_parent_start
 from wairu.sessions.swarm_roles import manifest_roles
@@ -160,7 +161,7 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
         selected = captures.pop(stream, ())
         needed = set().union(*(timeline_sequences(marks) for _, _, marks in selected))
         rows = journal.replay_in(db, receipt.workspace, "swarm-turn", stream)
-        entries, receipts, tail = _project_worker(rows, starts, ordinal, origin, needed, db, receipt, stream)
+        entries, receipts, tail = _project_worker(rows, starts, ordinal, origin, needed, db, receipt, stream, worker, manifest)
         delivery = partial(worker.turn(iteration).trace_input_delivery, db, limit=MAX_FEEDBACK) if selected else None
         for number, report, marks in selected:
             scope = report["worker"]
@@ -181,9 +182,10 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
     return events, sorted(summaries, key=lambda summary: summary["number"])
 
 
-def _project_worker(rows, starts, ordinal, origin, needed, db, owner, turn):
+def _project_worker(rows, starts, ordinal, origin, needed, db, owner, turn, worker, manifest):
     observed = {}
     children = {}
+    archived = {}
 
     def bound_rows():
         for row in rows:
@@ -196,6 +198,16 @@ def _project_worker(rows, starts, ordinal, origin, needed, db, owner, turn):
                 child = nested_child_in(db, owner, effect, member=ordinal, origin=origin, turn=turn, start=row["seq"])
                 if child:
                     children[row["seq"]] = child
+            if row["kind"] in {"context.pressure", "turn.opened"}:
+                pressure = row["kind"] == "context.pressure"
+                pin = row["body"].get("handoff" if pressure else "history_handoff")
+                if pin:
+                    try:
+                        evidence = inspect_handoff_inputs(db, worker, manifest, pin, publishing_turn=turn if pressure else None)
+                    except (KeyError, TypeError, ValueError, sqlite3.Error):
+                        evidence = {"entries": [], "unavailable": True}
+                    if evidence is not None:
+                        archived[row["seq"]] = evidence
             yield row
 
     entries, receipts, tail = project_coding_timeline(bound_rows(), needed)
@@ -203,6 +215,8 @@ def _project_worker(rows, starts, ordinal, origin, needed, db, owner, turn):
         entries[sequence].update(generation=start["generation"], batch_start_sequence=start["sequence"])
     for sequence, child in children.items():
         entries[sequence]["nested_batch"] = child
+    for sequence, evidence in archived.items():
+        entries[sequence]["archived_inputs"] = evidence
     return entries, receipts, tail
 
 
@@ -375,6 +389,21 @@ def format_swarm_worker_entry(entry):
         details += ("\n" if details else "") + f"  Generation {entry['generation']} · batch start #{entry['batch_start_sequence']}"
     if "nested_batch" in entry:
         details += ("\n" if details else "") + f"  Nested review batch {entry['nested_batch']}"
+    if evidence := entry.get("archived_inputs"):
+        lines = []
+        for item in evidence["entries"]:
+            if source := item.get("source"):
+                sender = source.get("worker_id") or f"{item['batch_id']}/{source['member']}"
+                actor = f"peer {sender} g{source['generation']}"
+            else:
+                actor = "operator"
+            lines.append(f"  Archived {actor} receipt #{item['sequence']} · received in {item['turn_id']} "
+                         f"at request #{item['attempt_sequence']} · generation {item['attempt_generation']}")
+        if evidence["unavailable"]:
+            lines.append("  Some archived inbox receipts could not be verified")
+        if evidence.get("truncated"):
+            lines.append("  More archived inbox receipts are outside this view")
+        details += ("\n" if details else "") + "\n".join(lines)
     return f"{prefix} · {heading}" + ((sep or "\n") + details if details else "")
 
 
