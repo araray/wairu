@@ -43,7 +43,7 @@ from wairu.repl.commands import REPLCommandHandler
 # as conjure variables), so prompts and parsers cannot drift.
 from wairu.sessions import signals as _signals
 from wairu.sessions.coding_archive import storage_binding, verify_archive_binding
-from wairu.sessions.coding_pool import bind_coding_pool, prepare_coding_pool
+from wairu.sessions.coding_pool import CodingPool, bind_coding_pool, prepare_coding_pool
 from wairu.sessions.coding_receipts import (
     GRIMOIRE_SKILLDOC_PROFILE,
     RECORDED_PROJECT_BINDING,
@@ -57,7 +57,7 @@ from wairu.sessions.correlation import correlation_scope
 from wairu.sessions.deferred_tools import tool_schema_budget_from_config
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.session_plans import format_plan, plan_command, plan_document, plan_pin, planning_instruction, read_plan
-from wairu.sessions.spending import bind_coding_spend, guarded_turn_schedule
+from wairu.sessions.spending import BudgetLedger, bind_coding_spend, guarded_turn_schedule, require_guarded_chat
 from wairu.sessions.tool_dispatch import (
     ToolDispatcher,
     coding_loop_from_config,
@@ -1061,7 +1061,7 @@ class REPLSession:
         return prompt
 
     async def inspect_context(self, arguments: str) -> str:
-        from wairu.repl.context_view import format_context
+        from wairu.repl.context_view import format_context, format_pool_context
 
         draft = arguments.strip()
         if not draft:
@@ -1077,14 +1077,26 @@ class REPLSession:
                 raise ValueError("Use /context --text DRAFT")
         if self.active_engine != "lite" or self._tool_dispatcher is None:
             raise ValueError("Draft context preview requires the Lite dispatcher")
-        if self.recorded_pool_name:
-            raise ValueError("Draft preview requires a single route. The recorded pool chooses a member at send time.")
         if pending := await self._pending_recorded_turn():
             raise ValueError(f"Resume the pending turn with wairu run --resume-turn {pending}")
         if (archive := await self._find_archive_binding()) and archive["destination_session"] != self.llmcore_session_id:
             raise ValueError("Reopen this session to inspect context on its archived continuation")
 
         workspace = Path.cwd().resolve()
+        pool = balance = None
+        if self.recorded_pool_name:
+            if self._pending_attachments:
+                raise ValueError("Guarded pool turns require text-only input. Remove staged images to preview this draft.")
+            if getattr(self._llmcore, "supports_guarded_chat_pools", False) is not True:
+                raise ValueError("This llmcore build lacks saved guarded pools")
+            require_guarded_chat(self._llmcore, stream=True)
+            ledger = BudgetLedger(default_journal(), str(workspace))
+            balance = await asyncio.to_thread(ledger.status, self._recorded_budget)
+            if self._recorded_pool is not None:
+                pool = self._recorded_pool
+                pool.require_current(self._llmcore, balance["output_token_limit"])
+            else:
+                pool = CodingPool.preview(self._llmcore, self.recorded_pool_name, balance["output_token_limit"])
         omissions = []
         guidance = planning = swarm_scope = None
         handoff = await asyncio.to_thread(self._read_history_handoff)
@@ -1113,7 +1125,7 @@ class REPLSession:
             automatic_handoff = bool(compaction_policy(self._wairu_config_section("compaction")))
             if automatic_handoff:
                 omissions.append("Automatic compaction runs at send time. Published handoffs are included here.")
-            if self._recorded_budget is not None:
+            if self._recorded_budget is not None and pool is None:
                 omissions.append("The recorded spend cap can reduce the context window at send time.")
         if any("saved_ref" in image for image in self._pending_attachments):
             omissions.append("Saved image references are resolved against the committed handoff at send time.")
@@ -1127,8 +1139,10 @@ class REPLSession:
             recorded=self._record_coding_turns, planning=planning, questions=questions,
             swarm_scope=swarm_scope, attachments=self._pending_attachments, handoff=handoff,
             guidance=guidance, omissions=omissions, automatic_handoff=automatic_handoff,
-            provider=route.provider if route else None, model=route.model if route else None,
+            provider=route.provider if route else None, model=route.model if route else None, pool=pool,
         )
+        if pool is not None:
+            return format_pool_context(pool.name, balance, details, tools=tools, omissions=omissions, show_text=show_text)
         return format_context(details, tools=tools, omissions=omissions, show_text=show_text)
 
     @contextmanager

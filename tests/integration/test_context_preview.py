@@ -2,11 +2,91 @@
 
 import json
 import re
+import sqlite3
 import sys
 from pathlib import Path
 from threading import Lock
 
 import pytest
+
+
+def test_pool_context_preview_assembles_every_named_route_without_spending(tmp_path, monkeypatch):
+    for package in ("avui", "openai"):
+        pytest.importorskip(package)
+    from llmcore.api import LLMCore
+
+    if getattr(LLMCore, "supports_guarded_chat_pools", False) is not True:
+        pytest.skip("requires llmcore guarded pools")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    import wairu
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    draft = "Scoped preview input for two routes."
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, request):
+            raise AssertionError("A local draft context preview sent a provider request")
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
+        profile = tmp_path / "wairu.toml"
+        with profile.open("a") as config:
+            config.write(f'\n[providers.preview-kimi]\ntype="kimi"\nbase_url="{endpoint}/v1"\n'
+                         f'api_key="{fixture.KEY}"\ndefault_model="moonshot-v1-8k"\n')
+            config.write('\n[routing]\nenabled=true\n[routing.pools.review]\nstrategy="priority"\n'
+                         f'targets=["deepseek:{fixture.MODEL}","kimi:moonshot-v1-8k#preview-kimi"]\n')
+        entry = Path(sys.executable).with_name("wairu")
+        common = ["--config", str(profile)]
+
+        def cli(*args):
+            status, timed_out, stdout, stderr = fixture.invoke(entry, [*common, *args], env, workspace, 35)
+            assert status == 0 and not timed_out, stderr.decode()
+            return json.loads(stdout)
+
+        budget = cli("budget", "create", "--usd", "0.000000001", "--max-output-tokens", "25")["budget_id"]
+        quote = cli("budget", "quote", budget, "pool:review")
+        members = quote["members"]
+        assert [row["instance"] for row in members] == ["deepseek", "preview-kimi"]
+        assert not any(row["fits_available_funds"] for row in members)
+        before = cli("budget", "show", budget, "--attempts")
+        command = [str(entry), *common, "run", "--engine", "lite", "--record-turns", "--tui-backend", "avui",
+                   "--budget", budget, "--pool", "review", "--session", "pool-preview"]
+        with Peer(command, env, workspace, 60, tmp_path / "pool-terminal.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(f"/context {draft}\r".encode())
+            peer.terminal(b"Draft context", b"guarded pool review")
+            peer.terminal(f"deepseek/{fixture.MODEL}".encode())
+            first_window = members[0]["quote"]["input_limit"]
+            peer.terminal(f"Guarded window {first_window:,} tokens".encode())
+            peer.terminal(b"insufficient available funds")
+            peer.terminal(b"preview-kimi/moonshot-v1-8k (kimi adapter)")
+            second_window = members[1]["quote"]["input_limit"]
+            peer.terminal(f"Guarded window {second_window:,} tokens".encode())
+            peer.terminal(b"insufficient available funds")
+            peer.terminal(b"The local window differs")
+            peer.terminal(b"read_file_lines")
+            peer.send(f"/context --text {draft}\r".encode())
+            peer.terminal(b"Prepared message excerpts")
+            peer.terminal(draft.encode())
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
+
+        journal = tmp_path / "home/.local/share/wairu/journal/sessions.sqlite3"
+        with sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True) as db:
+            assert db.execute("SELECT count(*) FROM streams").fetchone() == (0,)
+        assert cli("budget", "show", budget, "--attempts") == before
+        assert not (tmp_path / "sessions/pool-preview.json").exists()
+        assert not script.requests and not script.failures
 
 
 @pytest.mark.parametrize("schema_budget", [0, 2304], ids=["regular", "bounded"])

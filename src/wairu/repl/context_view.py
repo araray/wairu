@@ -3,19 +3,77 @@
 from collections import Counter
 
 
-def format_context(details: dict, *, tools=None, omissions=(), show_text=False) -> str:
-    preview = tools is not None
-    provider = details["provider"] or "unknown provider"
-    instance = details.get("configured_instance")
-    route = f"{instance}/{details['model']}" if instance else f"{provider}/{details['model']}"
+def _route_label(provider, instance, model):
+    provider = provider or "unknown provider"
+    route = f"{instance or provider}/{model}"
     if instance and instance != provider:
         route += f" ({provider} adapter)"
+    return route
+
+
+def format_context(details: dict, *, tools=None, omissions=(), show_text=False) -> str:
+    preview = tools is not None
+    route = _route_label(details["provider"], details.get("configured_instance"), details["model"])
     rows = [f"{'Draft context · local estimate' if preview else 'Last context'} · {route}"]
-    rows.append(
+    rows.extend(_context_rows(details, preview=preview))
+    if preview:
+        rows.append(_tool_row(tools))
+        rows.append("Initial Lite request. Send-time routing and provider limits or tokenization can differ.")
+    rows.extend(omissions)
+    if preview and show_text:
+        rows.extend(_context_excerpt(details))
+    if not preview:
+        rows.append("Use /context DRAFT to preview the next prompt or /context --text DRAFT for excerpts.")
+    return "\n".join(rows)
+
+
+def format_pool_context(name, balance, candidates, *, tools, omissions=(), show_text=False) -> str:
+    from llmcore.context.budgeting import build_context_budget
+    from llmcore.routing.reservations import SpendQuote
+
+    from wairu.sessions.spending import format_usd
+
+    rows = [f"Draft context · guarded pool {name} · local estimates",
+            f"Budget snapshot · {format_usd(balance['available'])} available · {format_usd(balance['held'])} held",
+            "Configured candidates · route selection happens at send time"]
+    for candidate in candidates:
+        offer = candidate["offer"]
+        quote = SpendQuote(**offer["quote"])
+        route = _route_label(offer["provider"], offer["instance"], offer["model"])
+        if balance["quote_breached"]:
+            funds = "budget blocked by overrun"
+        else:
+            funds = "fits available funds" if quote.ceiling_nusd <= balance["available"] else "insufficient available funds"
+        rows.extend(("", route,
+                     f"Guarded window {quote.input_limit:,} tokens · output cap {quote.output_limit:,} tokens"
+                     f" · ceiling {format_usd(quote.ceiling_nusd)} · {funds}"))
+        details = candidate.get("context")
+        if details is None:
+            rows.append(candidate["unavailable"])
+            continue
+        rows.extend(_context_rows(details, preview=True))
+        if quote.input_limit != details["max_context_length"]:
+            guarded = build_context_budget(
+                context_window_tokens=quote.input_limit, reserved_output_tokens=details["reserved_response_tokens"],
+                tool_schema_tokens=details["tool_schema_tokens"], safety_margin_tokens=details["safety_margin_tokens"],
+            )
+            rows.append(f"Guarded message budget {guarded.prompt_tokens_available:,} tokens. "
+                        "The local window differs, so guarded preparation can select different messages.")
+            over = details["final_token_count"] - guarded.prompt_tokens_available
+            if over > 0:
+                rows.append(f"This local projection exceeds the guarded message budget by {over:,} tokens.")
+        if show_text:
+            rows.extend(_context_excerpt(details))
+    rows.extend(("", _tool_row(tools), *omissions))
+    return "\n".join(rows)
+
+
+def _context_rows(details, *, preview):
+    rows = [
         f"Window {details['max_context_length']:,} tokens · {details['final_token_count']:,} in messages"
         f" · {details['tool_schema_tokens']:,} in schemas · {details['reserved_response_tokens']:,} for output"
         f" · {details['safety_margin_tokens']:,} safety margin"
-    )
+    ]
     if preview:
         remaining = details["available_context_tokens"] - details["final_token_count"]
         rows.append(f"Estimated message budget left {max(0, remaining):,} tokens")
@@ -23,26 +81,27 @@ def format_context(details: dict, *, tools=None, omissions=(), show_text=False) 
         rows.append(f"Interaction usage {details['prompt_tokens']:,} input · {details['completion_tokens']:,} output")
     messages = details["prepared_messages"]
     evidence = details.get("preparation_evidence") or {}
-    sources = evidence.get("sources") or ("",) * len(messages)
     if messages:
         roles = Counter(message["role"] for message in messages)
         rows.append("Messages · " + ", ".join(f"{count} {role}" for role, count in roles.items()))
     if evidence.get("sources"):
-        rows.append("Sources · " + ", ".join(f"{count} {source}" for source, count in Counter(sources).items()))
+        sources = Counter(evidence["sources"])
+        rows.append("Sources · " + ", ".join(f"{count} {source}" for source, count in sources.items()))
     for action, source, count in evidence.get("changes", ()):
         rows.append(f"{action.replace('_', ' ').capitalize()} · {count} {source}")
     if details.get("context_truncation_applied"):
         rows.append("Context was shortened to fit the message budget")
-    if preview:
-        rows.append(f"Tools ({len(tools)}) · " + (", ".join(tools) or "none"))
-        rows.append("Initial Lite request. Send-time routing and provider limits or tokenization can differ.")
-    for omission in omissions:
-        rows.append(omission)
-    if preview and show_text:
-        rows.extend(_text_excerpt(messages, sources))
-    if not preview:
-        rows.append("Use /context DRAFT to preview the next prompt or /context --text DRAFT for excerpts.")
-    return "\n".join(rows)
+    return rows
+
+
+def _tool_row(tools):
+    return f"Tools ({len(tools)}) · " + (", ".join(tools) or "none")
+
+
+def _context_excerpt(details):
+    messages = details["prepared_messages"]
+    evidence = details.get("preparation_evidence") or {}
+    return _text_excerpt(messages, evidence.get("sources") or ("",) * len(messages))
 
 
 def _text_excerpt(messages, sources):

@@ -1930,7 +1930,7 @@ class ToolDispatcher:
 
     async def preview_context(
         self, message, system_prompt, *, workspace, recorded, planning, questions, swarm_scope,
-        provider, model, attachments, handoff, guidance, omissions, automatic_handoff=False,
+        provider, model, attachments, handoff, guidance, omissions, automatic_handoff=False, pool=None,
     ):
         """Build the opening Lite request with a local, inspection-only catalog."""
         from wairu.sessions.session_plans import CRITERIA_PLAN_TURN_VERSION, plan_proposal_tool, trusted_plan_read
@@ -1974,15 +1974,38 @@ class ToolDispatcher:
         if deferred:
             definitions = [td for td in definitions if td.name not in deferred.definitions]
             definitions.append(deferred.definition())
-        details = await preview(
-            current_user_query=message, session_id=self._session_id,
-            system_message=None if self.system_message_sent else system_prompt,
-            provider_name=provider or self._provider, model_name=model or self._model,
-            local_only=True, tools=convert_tools_to_llmcore(definitions),
-            extra_messages=self._build_attachment_messages(attachments),
-            history_handoff=handoff, request_guidance=guidance,
-        )
-        return details, [td.name for td in definitions]
+        request = {
+            "current_user_query": message, "session_id": self._session_id,
+            "system_message": None if self.system_message_sent else system_prompt,
+            "local_only": True, "tools": convert_tools_to_llmcore(definitions),
+            "extra_messages": self._build_attachment_messages(attachments),
+            "history_handoff": handoff, "request_guidance": guidance,
+        }
+        tool_names = [td.name for td in definitions]
+        if pool is None:
+            return await preview(provider_name=provider or self._provider, model_name=model or self._model, **request), tool_names
+
+        from llmcore.exceptions import ConfigError, RequiredContextOverflow
+
+        candidates = []
+        for offer in pool.offers:
+            candidate = {"offer": offer}
+            try:
+                details = await preview(provider_name=offer["instance"], model_name=offer["model"], **request)
+            except RequiredContextOverflow as exc:
+                candidate["unavailable"] = (
+                    f"Required input needs {exc.required_input:,} tokens with {exc.available_input:,} available locally."
+                )
+            except ConfigError:
+                candidate["unavailable"] = "Local context preparation is unavailable for this route."
+            else:
+                if any(details.get(actual) != offer[expected] for actual, expected in (
+                    ("configured_instance", "instance"), ("provider", "provider"), ("model", "model"),
+                )):
+                    raise ValueError("Draft preparation resolved a different configured pool member")
+                candidate["context"] = details
+            candidates.append(candidate)
+        return candidates, tool_names
 
     async def _program_host(self, workspace, entries):
         mode = getattr(self.program_editor, "program_editor_mode", None)

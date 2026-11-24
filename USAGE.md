@@ -2414,6 +2414,14 @@ in AVUI to inspect the same entries while a turn waits for approval.
 
 In the Lite REPL or AVUI, use `/context DRAFT` to see the opening request's selected route, context budget, message sources and active tools. `/context --text DRAFT` adds bounded excerpts. The preview uses local estimates and leaves the session and staged attachments in place. It reports cold MCP catalogs and any enabled features that need send-time work, such as memory recall or automatic compaction. Use `/context` on its own for the last interaction in the current process.
 
+For a recorded session with `--pool`, the preview assembles the draft for each
+configured candidate. It shows the configured instance, local context estimate,
+guarded input window, output cap and reservation ceiling. The budget comparison
+uses the current shared balance and places no hold. If an adapter's local window
+differs from the guarded window, the two are shown separately. `--text` shows
+each candidate's prepared excerpts. The pool chooses the serving route at send
+time.
+
 ### Compare prepared context
 
 To compare the prepared inputs of two provider attempts, opt in when recording.
