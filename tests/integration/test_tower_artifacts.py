@@ -16,6 +16,7 @@ from wairu.sessions.tower import Tower
 from wairu.sessions.tower_landing import landing_progress, preview_artifact
 from wairu.sessions.tower_plans import plan_status, preview_plan
 from wairu.sessions.tower_rebase import apply_rebase, preview_rebase
+from wairu.sessions.tower_timeline import inspect_tower_timeline
 from wairu.sessions.worktrees import Worktrees
 
 _CUT = """
@@ -172,6 +173,12 @@ def test_installed_avui_accepts_exact_artifacts_and_recovers_the_original_integr
 
     writer, dependent = plan_status(tower, identifier)["missions"]
     assert writer["state"] == "landed" and writer["proof"]["head"] == final and dependent["state"] == "ready"
+    timeline = inspect_tower_timeline(tower, batch, 1)
+    rows = {row["kind"]: row for row in timeline["tower_events"]}
+    assert rows["artifact.changes_requested"]["head"] == first_head
+    assert rows["tower.land_settled"]["head"] == final and rows["tower.land_settled"]["review"] == "artifact"
+    assert rows["tower.land_settled"]["worker_result"] == rows["tower.rebase_settled"]["worker_result"]
+    assert "Sharpen the heading" not in json.dumps(timeline)
     assert (origin / "notes").read_text() == "keep untracked work\n"
     assert (origin / "right.txt").read_text() == "release totals\n"
     assert len(ledger.status(budget, attempts=True)["attempts"]) == 3 and not model.failures

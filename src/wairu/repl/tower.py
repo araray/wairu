@@ -23,7 +23,7 @@ def is_tower_inspection(command: str) -> bool:
         return True
     if len(parts) >= 3 and parts[0].casefold() == "artifact":
         return len(parts) == 3 or parts[3] in {"--manifest", "--show"}
-    if parts and parts[0].casefold() == "messages":
+    if parts and parts[0].casefold() in {"messages", "timeline"}:
         return True
     draft = [part.casefold() for part in parts[:2]]
     if (len(parts) == 3 and draft == ["draft", "show"]) or (len(parts) == 2 and draft == ["draft", "list"]):
@@ -57,6 +57,11 @@ def tower_report(args: str, *, stop=None) -> str:
     if leading and (action := leading[0].casefold()) in {"send", "broadcast"}:
         return _send_instruction(Tower(Worktrees(default_journal(), Path.cwd())), action,
                                  leading[1] if len(leading) == 2 else "", stop)
+    if leading and leading[0].casefold() == "timeline":
+        from wairu.sessions.swarm_timeline import format_swarm_timeline
+        from wairu.sessions.tower_timeline import inspect_tower_timeline_command
+
+        return format_swarm_timeline(inspect_tower_timeline_command(leading[1] if len(leading) == 2 else ""))
     parts = shlex.split(args)
     action, *rest = parts or ["status"]
     tower = Tower(Worktrees(default_journal(), Path.cwd()))
@@ -211,6 +216,7 @@ def _batch(plan, roster):
             lines.append(f"  {len(messages)} inbox receipt(s) · /tower messages {roster['batch_id']} {mission['id']}")
     if plan.get("findings"):
         lines.extend(("", f"/tower findings list --batch {roster['batch_id']}"))
+    lines.append(f"/tower timeline {roster['batch_id']}")
     return "\n".join(lines)
 
 

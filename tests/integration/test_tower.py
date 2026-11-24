@@ -1,6 +1,7 @@
 """Exercise the repository Tower against real managed Git worktrees."""
 
 import json
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -240,6 +241,7 @@ def test_installed_tower_reviews_a_completed_writer_and_recovers_its_running_sib
     from wairu.sessions.tower_missions import batch_status, preview_launch
     from wairu.sessions.tower_rebase import preview_rebase
     from wairu.sessions.tower_reviews import admit_review, preview_review
+    from wairu.sessions.tower_timeline import inspect_tower_timeline
     from wairu.sessions.worktree_handoffs import WorktreeHandoffs
 
     workspace = repo(tmp_path / "checkout")
@@ -442,6 +444,9 @@ def test_installed_tower_reviews_a_completed_writer_and_recovers_its_running_sib
                 peer.terminal(b"Integrated")
                 assert git(workspace, "rev-parse", "HEAD") == after
                 assert batch_status(tower, submission.batch)[1]["members"][1]["state"] == "started"
+                peer.send(f"/tower timeline {submission.batch} 1\r".encode())
+                peer.terminal("timeline · member 1".encode())
+                peer.terminal(b"Mission admitted")
                 peer.kill()
             finally:
                 model.release.set()
@@ -460,6 +465,25 @@ def test_installed_tower_reviews_a_completed_writer_and_recovers_its_running_sib
     assert plan == submission.tower_plan and [row["state"] for row in state["members"]] == ["completed", "completed"]
     attached = Tower(Worktrees(journal, Path(assignments["right"]["path"])))
     assert batch_status(attached, submission.batch)[1] == state
+    timeline = inspect_tower_timeline(attached, submission.batch, 1)
+    rows = timeline["tower_events"]
+    assert {row["member"] for row in rows} == {1}
+    assert [row["at"] for row in rows] == sorted(row["at"] for row in rows)
+    last = {row["kind"]: row for row in rows}
+    assert last["tower.rebase_settled"]["head"] == after
+    assert last["tower.reviewed_candidate"]["rebased_from"] == before
+    assert last["tower.reviewed_candidate"]["worker_result"] == last["tower.rebase_settled"]["worker_result"]
+    assert last["handoff.verified"]["checks"][0]["state"] == "passed"
+    assert last["handoff.reviewed"]["recommendation"] == "approve"
+    assert last["worktree.prepared"]["review_seq"] == last["tower.land_settled"]["review"] == verdict["seq"]
+    assert last["tower.land_settled"]["head"] == after
+    assert timeline["worker_events"] and "Mission left updated this file." not in json.dumps(timeline)
+    result = subprocess.run([str(entry), "swarm", "timeline", submission.batch, "--member", "1"],
+                            env=env, cwd=workspace, check=True, capture_output=True, timeout=30)
+    assert json.loads(result.stdout) == timeline
+    foreign = Tower(Worktrees(journal, repo(tmp_path / "foreign")))
+    with pytest.raises(ValueError, match="Unknown Tower batch in this repository"):
+        inspect_tower_timeline(foreign, submission.batch, 1)
     handoffs = WorktreeHandoffs(tower.worktrees).list()
     assert len(handoffs) == 2 and handoff in handoffs
     assert checked.read_text() == "checked\nchecked\n"

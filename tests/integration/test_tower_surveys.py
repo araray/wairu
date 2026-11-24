@@ -15,6 +15,7 @@ from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.tower import Tower
 from wairu.sessions.tower_missions import launch_record
 from wairu.sessions.tower_plans import plan_status, preview_plan
+from wairu.sessions.tower_timeline import inspect_tower_timeline
 from wairu.sessions.worktrees import Worktrees
 
 _CUT = """
@@ -152,6 +153,11 @@ def test_installed_avui_survey_recovers_a_sealed_report_and_unblocks_a_mixed_wav
             assert peer.process.wait(timeout=10) == 0
 
     assert model.survey_calls == 4 and not model.failures
+    timeline = inspect_tower_timeline(tower, first_batch)
+    launch, sealed = timeline["tower_events"]
+    assert launch["plan"] == identifier and launch["number"] == 1
+    assert sealed["kind"] == "tower.survey_report" and sealed["sha256"] == first["proof"]["sha256"]
+    assert report not in json.dumps(timeline)
     assert model.routed.keys() == {"write", "crosscheck"}
     assert all(row["sha256"] == first["proof"]["sha256"] and row["summary"] == report for row in model.routed.values())
     _, writer, crosscheck = plan_status(tower, identifier)["missions"]

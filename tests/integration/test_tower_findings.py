@@ -14,8 +14,14 @@ from tests.integration.test_managed_worktrees import git, repo
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.tower import Tower
-from wairu.sessions.tower_findings import FINDING_CATEGORY, list_findings, show_finding, triage_finding
+from wairu.sessions.tower_findings import (
+    FINDING_CATEGORY,
+    list_findings,
+    show_finding,
+    triage_finding,
+)
 from wairu.sessions.tower_missions import batch_status, preview_launch
+from wairu.sessions.tower_timeline import inspect_tower_timeline
 from wairu.sessions.worktrees import Worktrees
 
 _CUT = """
@@ -182,4 +188,8 @@ def test_installed_tower_finding_keeps_its_native_receipt_git_evidence_and_owner
     assert [event["kind"] for event in journal.events(tower.workspace, FINDING_CATEGORY, identifier)] == [
         "finding.filed", "finding.triaged", "finding.triaged",
     ]
+    timeline = inspect_tower_timeline(tower, preview.batch, 1)
+    resolved = next(row for row in timeline["tower_events"] if row.get("state") == "resolved")
+    assert resolved["finding"] == identifier and resolved["commit"] == head
+    assert "Order fix integrated" not in json.dumps(timeline)
     assert not model.failures and len(ledger.status(budget, attempts=True)["attempts"]) == 6

@@ -564,6 +564,7 @@ class REPLCommandHandler:
             "/tower run PLAN [--watch]               Launch ready missions and optionally watch for landings\n"
             "/tower pause PLAN                       Disarm new waves for a plan\n"
             "/tower batch BATCH                      Inspect mission results\n"
+            "/tower timeline BATCH [MEMBER]          Follow mission, worker and review receipts\n"
             "/tower send BATCH MISSION GENERATION [--id ID] -- INSTRUCTION\n"
             "/tower broadcast BATCH GENERATION [--id ID] -- INSTRUCTION\n"
             "/tower messages BATCH [MISSION] [--id ID] | BATCH --broadcast ID\n"

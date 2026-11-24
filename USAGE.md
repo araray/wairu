@@ -4386,6 +4386,23 @@ the original directory after interruption. Add `--retry-unknown` if you accept
 another provider request for an unconfirmed attempt. `wairu swarm status BATCH`
 and `wairu swarm resume BATCH --generation G` also work from that directory.
 
+#### Follow a Tower mission timeline
+
+Open `/tower timeline BATCH` for the roster or `/tower timeline BATCH MEMBER`
+for one member. AVUI opens the keyboard-navigable timeline. The classic
+terminal prints the timeline as text. The command works from another
+checkout in the same repository, even while a sibling mission is running.
+
+The timeline puts mission receipts alongside the worker's model and tool
+activity. It links survey reports, findings, rebases, verifier outcomes,
+council reviews, owner decisions, and landings to their recorded commits and
+journal positions. It leaves prompts, file contents, ballots, and approval
+notes in their original private records.
+
+From the launch directory, `wairu swarm timeline BATCH --member MEMBER` emits
+the same data as JSON. Add `--tree` for text or `--capture FILE` to attach a
+private worker capture.
+
 #### Send an instruction to running Tower missions
 
 Use the batch, mission name and generation shown by `/tower batch`. In AVUI,

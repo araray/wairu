@@ -250,17 +250,21 @@ def require_launch_admission(db, batch, marker):
             deliverables(mission.get("deliverables", []), reserved["owned_paths"])
 
 
-def launch_record(tower, batch):
+def launch_workspace_in(db, tower, batch):
     if not _ID.fullmatch(batch):
         raise ValueError("Supply a Tower batch ID")
-    with tower.journal.transaction() as db:
-        row = db.execute("""SELECT s.workspace FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
-            WHERE s.id=? AND s.category='swarm' AND e.kind='batch.opened'
-            AND json_extract(e.body,'$.operator_submission.tower.repository')=?""",
-            (batch, tower.workspace)).fetchone()
+    row = db.execute("""SELECT s.workspace FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
+        WHERE s.id=? AND s.category='swarm' AND e.kind='batch.opened'
+        AND json_extract(e.body,'$.operator_submission.tower.repository')=?""", (batch, tower.workspace)).fetchone()
     if not row:
         raise ValueError("Unknown Tower batch in this repository")
-    return operator_manifest(tower.journal, row["workspace"], batch)["operator_submission"]["tower"]
+    return row["workspace"]
+
+
+def launch_record(tower, batch):
+    with tower.journal.transaction() as db:
+        workspace = launch_workspace_in(db, tower, batch)
+    return operator_manifest(tower.journal, workspace, batch)["operator_submission"]["tower"]
 
 
 def batch_status(tower, batch):

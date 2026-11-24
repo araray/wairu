@@ -238,6 +238,11 @@ def swarm_timeline_in(db, receipt, member, selected):
         raise ValueError("Unknown member in this swarm")
     roster, starts = _batch_timeline(rows, size, batch)
     workers, summaries = _worker_events(journal, db, receipt, manifest, starts, member, selected)
+    tower_events = None
+    if (manifest.get("operator_submission") or {}).get("version") == 2:
+        from wairu.sessions.tower_timeline import tower_timeline_in
+
+        tower_events = tower_timeline_in(db, receipt, manifest, rows, member)
     parent = None
     if effect := manifest.get("parent_effect"):
         if "goal" in effect:
@@ -257,6 +262,7 @@ def swarm_timeline_in(db, receipt, member, selected):
         "member": member, "parent": parent, "captures": summaries,
         "batch_events": [entry for entry in roster if member is None or entry.get("member", member) == member],
         "worker_events": workers,
+        **({"tower_events": tower_events} if tower_events is not None else {}),
     }
 
 
@@ -302,7 +308,8 @@ def inspect_swarm_timeline_command(args: str) -> dict:
 def swarm_timeline_title(report):
     selected = f" · member {report['member']}" if report["member"] is not None else ""
     captures = f" · {len(report['captures'])} captures" if report["captures"] else ""
-    return f"Swarm timeline{selected}{captures} · batch through #{report['journal_tail']}"
+    label = "Tower" if "tower_events" in report else "Swarm"
+    return f"{label} timeline{selected}{captures} · batch through #{report['journal_tail']}"
 
 
 def format_swarm_batch_entry(entry, parent):
@@ -359,15 +366,21 @@ def format_swarm_worker_entry(entry):
 
 
 def swarm_event_count(report):
-    return len(report["batch_events"]) + max(1, len(report["worker_events"]))
+    return len(report["batch_events"]) + len(report.get("tower_events", ())) + max(1, len(report["worker_events"]))
 
 
 def format_swarm_event(report, index):
     batch, workers = report["batch_events"], report["worker_events"]
     if index < len(batch):
         return format_swarm_batch_entry(batch[index], report["parent"])
+    index -= len(batch)
+    tower = report.get("tower_events", ())
+    if index < len(tower):
+        from wairu.sessions.tower_timeline import format_tower_event
+
+        return format_tower_event(tower[index])
     if workers:
-        return format_swarm_worker_entry(workers[index - len(batch)])
+        return format_swarm_worker_entry(workers[index - len(tower)])
     return "No recorded worker turn receipts for this selection."
 
 

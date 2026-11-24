@@ -349,6 +349,12 @@ class WairuAvui:
             task = asyncio.create_task(self._run_tower(command.split(maxsplit=1)[1]))
             self.tower_runs[command] = task
             task.add_done_callback(lambda _: self.tower_runs.pop(command, None))
+        elif token == "tower" and command.casefold().split(maxsplit=2)[1:2] == ["timeline"]:
+            if self.inspection is not None and not self.inspection.done():
+                done(False, "Inspection in progress")
+                return
+            _, _, *args = command.split(maxsplit=2)
+            self.inspection = asyncio.create_task(self._open_swarm_timeline("tower", args[0] if args else ""))
         elif token == "tower" and (
             is_tower_inspection(command)
             or command.casefold().split(maxsplit=2)[1:2] in (["pause"], ["stop"], ["send"], ["broadcast"])
@@ -1045,23 +1051,26 @@ class WairuAvui:
         from wairu.sessions.swarm_lineage import inspect_swarm_lineage_command
         from wairu.sessions.swarm_timeline import inspect_swarm_timeline_command
         from wairu.sessions.swarm_tree import inspect_swarm_tree_command
+        from wairu.sessions.tower_timeline import inspect_tower_timeline_command
 
         try:
             inspect = {
                 "lineage": inspect_swarm_lineage_command,
                 "timeline": inspect_swarm_timeline_command,
                 "tree": inspect_swarm_tree_command,
+                "tower": inspect_tower_timeline_command,
             }[action]
             report = await asyncio.to_thread(inspect, args)
         except (OSError, ValueError) as exc:
             self._append(TranscriptRole.SYSTEM, str(exc), TranscriptStatus.FAILED)
         else:
-            self._mount_timeline(report)
+            selected = len(report["batch_events"]) if action == "tower" else None
+            self._mount_timeline(report, selected=selected)
 
-    def _mount_timeline(self, report) -> None:
+    def _mount_timeline(self, report, *, selected=None) -> None:
         from wairu.tui.trace_timeline_view import TraceTimelineView
 
-        view = TraceTimelineView(report, self._close_trace_browser)
+        view = TraceTimelineView(report, self._close_trace_browser, selected=selected)
         self._mount_view(view, view.selection)
         self.trace_browser = view
 
