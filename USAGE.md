@@ -3109,6 +3109,14 @@ These switches apply to the current session. `/model ... --effort LEVEL`
 selects an explicit supported effort in Lite. A route can be selected
 locally before its availability is verified on the first provider request.
 
+Use `/model default save` to use the selected provider, model and effort in
+future interactive launches of this config profile. `/model default` shows
+the saved choice. `/model default clear` restores configuration-based startup.
+Wairu stores the preference in its local journal. Explicit provider or model
+flags, `--model auto`, and resumed conversations take precedence. If the
+saved provider's adapter or address changes, or the selected engine cannot use the
+saved effort, startup uses the configured route and explains why.
+
 `/auth` lists credential sources. `/login openai` or `/auth add openai`
 opens hidden key input. On Linux, Wairu saves it in the OS Secret Service
 vault. When the vault is unavailable, use the corresponding environment

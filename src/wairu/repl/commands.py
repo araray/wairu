@@ -195,7 +195,7 @@ class CommandRegistry:
         lead = draft[:len(draft) - len(prefix)]
         if space:
             spec = self.resolve(token)
-            if spec is None or " " in suffix:
+            if spec is None:
                 return []
             options = tuple(self._lookup) if spec.name == "help" else spec.options
             return [
@@ -819,20 +819,30 @@ class REPLCommandHandler:
     @command(
         "model",
         aliases=("models",),
-        options=("pick", "show", "auto"),
+        options=("pick", "show", "auto", "default", "default show", "default save", "default clear"),
         help=(
             "Choose a provider, model and reasoning effort\n"
             "/model [pick]                               Open the picker\n"
             "/model show                                 Show the active route\n"
             "/model MODEL or /model INSTANCE:MODEL        Set the exact route\n"
             "Add --effort LEVEL to set a supported reasoning level.\n"
-            "/model auto                                 Toggle configured tier routing"
+            "/model auto                                 Toggle configured tier routing\n"
+            "/model default [show|save|clear]              Manage the startup route for this config profile"
         ),
     )
     async def _cmd_model(self, args: str) -> bool:
         from wairu.repl.route_picker import apply_route, choose_route, current_route, parse_model_reference
 
         args = args.strip()
+        words = args.lower().split()
+        if words[:1] == ["default"]:
+            from wairu.repl.startup_route import startup_route_command
+
+            try:
+                console.print(Text(await startup_route_command(self.session, words[1:])))
+            except ValueError as exc:
+                console.print(Text(str(exc), style="yellow"))
+            return True
         pool = getattr(self.session, "recorded_pool_name", None)
         if isinstance(pool, str) and pool:
             console.print("Guarded model pool: ", pool, sep="", markup=False)

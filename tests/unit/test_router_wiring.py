@@ -8,6 +8,7 @@ override tests.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -203,15 +204,15 @@ class TestREPLRouting:
 
 class TestModelAutoCommand:
     @pytest.fixture
-    def mock_session(self) -> MagicMock:
-        session = MagicMock()
-        session.get_session_info.return_value = {
-            "session_id": "s",
-            "turn_count": 0,
-            "tokens_used": 0,
-            "provider": "ollama",
-            "model": "qwen2.5:14b",
-        }
+    def mock_session(self, monkeypatch) -> REPLSession:
+        monkeypatch.setattr("wairu.credentials.configured_providers", lambda session: {})
+        session = REPLSession(provider="ollama", model="qwen2.5:14b", enable_tui=False)
+        provider = SimpleNamespace(default_model="qwen2.5:14b")
+        session._llmcore = SimpleNamespace(
+            get_available_providers=lambda: ["ollama"],
+            get_provider=lambda name: provider,
+            get_chat_model_card=lambda provider, model: None,
+        )
         return session
 
     @pytest.mark.asyncio
@@ -245,6 +246,7 @@ class TestModelAutoCommand:
 
         assert await handler.handle("/model pinned-model") is True
         assert mock_session.model == "pinned-model"
+        assert mock_session.manual_route is True
         assert mock_session._router.enabled is False
 
 
@@ -304,6 +306,8 @@ class TestRunProviderPinning:
         captured: dict[str, Any] = {}
 
         class _FakeREPL:
+            fresh_conversation = None
+
             def __init__(self, **kwargs: Any) -> None:
                 captured.update(kwargs)
 
@@ -318,6 +322,7 @@ class TestRunProviderPinning:
 
         monkeypatch.setattr(run_module, "REPLSession", _FakeREPL)
         monkeypatch.setattr(run_module, "display_welcome", lambda **kwargs: None)
+        monkeypatch.setattr("wairu.repl.startup_route.read_startup_route", lambda config: None)
         await run_module._run_interactive(
             config=None,
             provider=provider,

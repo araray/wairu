@@ -1,0 +1,138 @@
+"""A profile-scoped startup route in the local operator journal."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+from contextlib import suppress
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from uuid import NAMESPACE_URL, uuid5
+
+from wairu.config import get_user_config_path
+from wairu.repl.model_catalog import MODEL_ID, provider_config_scope
+from wairu.repl.route_picker import (
+    _INSTANCE,
+    EFFORTS,
+    RouteChoice,
+    _effort_unavailable,
+    _validate_route,
+    current_route,
+)
+from wairu.sessions.journal import UninitializedJournal, default_journal
+
+_CATEGORY = "startup-route"
+_OWNER = "@wairu-operator"
+_PARENT = "interactive-preferences"
+
+
+@dataclass(frozen=True)
+class StartupRoute:
+    choice: RouteChoice
+    scope: str
+
+
+def _stream(config_path):
+    path = Path(config_path) if config_path is not None else get_user_config_path()
+    return uuid5(NAMESPACE_URL, f"wairu:startup-route:{path.resolve()}").hex
+
+
+def _latest(db, stream):
+    return db.execute("""SELECT s.tail,e.body FROM streams s
+        JOIN events e ON e.stream=s.id AND e.seq=s.tail
+        WHERE s.id=? AND s.workspace=? AND s.category=? AND s.parent=?""",
+        (stream, _OWNER, _CATEGORY, _PARENT)).fetchone()
+
+
+def read_startup_route(config_path: str | Path | None) -> StartupRoute | None:
+    """Read the route selected for this profile without creating local state."""
+    try:
+        with default_journal().transaction() as db:
+            row = _latest(db, _stream(config_path))
+    except (FileNotFoundError, UninitializedJournal):
+        return None
+    if row is None or (body := json.loads(row["body"])) == {}:
+        return None
+    choice = RouteChoice(**body["choice"])
+    scope = body["scope"]
+    if (not isinstance(choice.provider, str) or not _INSTANCE.fullmatch(choice.provider)
+            or not isinstance(choice.model, str) or not MODEL_ID.fullmatch(choice.model)
+            or (choice.effort is not None and choice.effort not in EFFORTS)
+            or not isinstance(scope, str) or len(scope) != 64):
+        raise ValueError("Invalid saved startup route")
+    return StartupRoute(choice, scope)
+
+
+def _write(config_path, selection):
+    journal = default_journal()
+    if selection is None and not journal.path.is_file():
+        return
+    stream = _stream(config_path)
+    body = asdict(selection) if selection is not None else {}
+    with journal.transaction(write=True) as db:
+        row = _latest(db, stream)
+        if (json.loads(row["body"]) if row is not None else {}) == body:
+            return
+        at = row["tail"] if row is not None else 0
+        journal.append_in_transaction(
+            db, stream=stream, workspace=_OWNER, parent=_PARENT, category=_CATEGORY,
+            expected_tail=at, command=f"startup:{at + 1}",
+            kind="startup.route_saved" if selection else "startup.route_cleared", body=body,
+        )
+
+
+async def startup_route_command(session, tokens) -> str:
+    action = tokens[0] if len(tokens) == 1 else "show" if not tokens else None
+    try:
+        if action == "show":
+            selected = await asyncio.to_thread(read_startup_route, session.config_path)
+            if selected is None:
+                return "Startup route uses configuration. Use /model default save to save the current route."
+            return f"Saved startup route · {selected.choice}"
+        if action == "save":
+            client = getattr(session, "_llmcore", None)
+            router = getattr(session, "_router", None)
+            if client is None or session.recorded_pool_name or (router is not None and router.enabled):
+                raise ValueError("Select a direct route with /model before saving a startup default.")
+            route = current_route(session)
+            model = session.model or (route.model if route.model != "default" else None)
+            choice = _validate_route(session, client, route, route.provider, model, route.effort)
+            if (scope := provider_config_scope(client, choice.provider)) is None:
+                raise ValueError("Choose a configured provider instance for the startup route.")
+            await asyncio.to_thread(_write, session.config_path, StartupRoute(choice, scope))
+            return f"Saved startup route · {choice}"
+        if action == "clear":
+            await asyncio.to_thread(_write, session.config_path, None)
+            return "Cleared the saved startup route. Future launches use configuration."
+    except (OSError, sqlite3.Error, TypeError, KeyError):
+        raise ValueError("Could not access the saved startup route for this config profile.") from None
+    raise ValueError("Use /model default [show|save|clear].")
+
+
+async def apply_startup_route(session, saved: StartupRoute) -> str | None:
+    """Use a validated exact route, or return a diagnostic before the configured fallback."""
+    route = saved.choice
+    if route.effort is not None and (reason := _effort_unavailable(session)):
+        return reason
+    try:
+        client = await session._build_route_client(route.provider, route.model)
+    except Exception:
+        return "The saved provider could not initialize. Check /auth or choose another route."
+    try:
+        if provider_config_scope(client, route.provider) != saved.scope:
+            return "The saved provider configuration changed. Select the route and save it again."
+        _validate_route(session, client, route, route.provider, route.model, route.effort)
+        session.provider, session.model, session.reasoning_effort = route.provider, route.model, route.effort
+        session.manual_route = True
+        session._explicit_model = True
+        session._llmcore = client
+    except ValueError as exc:
+        return str(exc)
+    except Exception:
+        return "The saved route could not be validated with the configured provider."
+    finally:
+        if session._llmcore is not client:
+            with suppress(Exception):
+                await client.close()
+    return None

@@ -74,6 +74,7 @@ from wairu.tui.components import (
 )
 
 if TYPE_CHECKING:
+    from wairu.repl.startup_route import StartupRoute
     from wairu.sessions.trace import TraceRecorder
 
 logger = logging.getLogger(__name__)
@@ -222,6 +223,7 @@ class REPLSession:
         trace_http: bool = False,
         trace_http_bodies: int | None = None,
         trace_worker_http_bodies: int | None = None,
+        startup_route: Optional["StartupRoute"] = None,
     ):
         self.config_path = config_path
         self.provider = provider
@@ -229,6 +231,8 @@ class REPLSession:
         saved_route = (resume_turn.opened.get("options") or {}) if resume_turn is not None else {}
         self.manual_route = saved_route.get("manual_route") is True
         self.reasoning_effort: str | None = saved_route.get("effort")
+        self._startup_route = startup_route
+        self.startup_route_notice = ""
         # F5 smart router: built in initialize() from [wairu.router] +
         # [wairu.model_tiers]; None until then (or on any build failure).
         self._router: Optional[Any] = None
@@ -3070,6 +3074,14 @@ class REPLSession:
         self._grimoire_runtime = await asyncio.to_thread(
             build_grimoire_runtime, self._wairu_config_section("grimoire")
         )
+
+        if self._startup_route is not None:
+            from wairu.repl.startup_route import apply_startup_route
+
+            reason = await apply_startup_route(self, self._startup_route)
+            if reason is None:
+                return
+            self.startup_route_notice = f"Using the configured startup route. {reason}"
 
         try:
             self._llmcore = await self._build_route_client(self.provider, self.model)

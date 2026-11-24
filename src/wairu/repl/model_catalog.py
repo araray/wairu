@@ -16,8 +16,17 @@ CHAT_TYPES = frozenset({"chat", "multimodal"})
 # These adapter listings reach the configured API and surface failures.
 _LIVE_ADAPTERS = frozenset({"openai", "openrouter", "deepseek", "kimi", "moonshot", "vllm",
                             "xai", "together", "groq", "mistral"})
-_SCOPE_FIELDS = ("base_url", "backend", "transport", "api_key_env_var", "organization", "project",
-                 "openrouter_backend")
+_SCOPE_FIELDS = ("base_url", "host", "backend", "transport", "responses_api", "api_key_env_var",
+                 "organization", "project", "location", "region", "vertex_ai", "openrouter_backend")
+_OPENAI_SCOPE_ENV = (("base_url", "OPENAI_BASE_URL"), ("organization", "OPENAI_ORG_ID"),
+                     ("project", "OPENAI_PROJECT_ID"))
+_SCOPE_ENV = {
+    "anthropic": (("base_url", "ANTHROPIC_BASE_URL"),),
+    "commandcode": (("base_url", "CMD_BASE_URL"),),
+    "ollama": (("host", "OLLAMA_HOST"),),
+    "typesafe": (("base_url", "TYPESAFE_BASE_URL"),),
+    **dict.fromkeys(("openai", "openrouter", "xai", "together", "groq"), _OPENAI_SCOPE_ENV),
+}
 _DISCOVERY_TIMEOUT = 20
 _PARALLEL_DISCOVERIES = 4
 
@@ -58,19 +67,21 @@ def _adapter(name, settings):
 def _catalog_scope(name, settings):
     adapter = _adapter(name, settings)
     scope = [name, adapter, *(settings.get(key) for key in _SCOPE_FIELDS)]
-    if adapter in {"openai", "openrouter", "xai", "together", "groq"}:
-        scope.extend(settings.get(field) or os.getenv(env) for field, env in (
-            ("base_url", "OPENAI_BASE_URL"), ("organization", "OPENAI_ORG_ID"), ("project", "OPENAI_PROJECT_ID"),
-        ))
+    scope.extend(settings.get(field) or os.getenv(env) for field, env in _SCOPE_ENV.get(adapter, ()))
     return hashlib.sha256(json.dumps(scope, default=str).encode()).hexdigest()
+
+
+def provider_config_scope(client, name) -> str | None:
+    """Identify the configured adapter and destination without resolving credentials."""
+    settings = _configured(getattr(client, "config", {})).get(name)
+    return _catalog_scope(name, settings) if settings is not None else None
 
 
 def discovered_models(session, name, client=None) -> frozenset[str]:
     snapshot = getattr(session, "_model_catalogs", {}).get(name)
     if snapshot is not None:
         client = client if client is not None else getattr(session, "_llmcore", None)
-        settings = _configured(getattr(client, "config", {})).get(name)
-        if settings is not None and snapshot.scope == _catalog_scope(name, settings):
+        if snapshot.scope == provider_config_scope(client, name):
             return snapshot.models
     return frozenset()
 

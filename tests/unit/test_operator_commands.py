@@ -19,6 +19,10 @@ async def test_registry_drives_help_and_alias_completion(capsys):
     ]
     assert [entry.text for entry in completer.get_completions(Document("/usage l", 8), None)] == ["/usage last"]
     assert not list(completer.get_completions(Document("/usage l", 4), None))
+    assert [entry.text for entry in completer.get_completions(Document("/model default sa"), None)] == [
+        "/model default save",
+    ]
+    assert not list(completer.get_completions(Document("/auth add fixture-key"), None))
     names = [line.split("[cyan]/", 1)[1].split(",", 1)[0].split("[/cyan]", 1)[0]
              for line in handler._format_help().splitlines() if line.startswith("[cyan]/")]
     assert names == sorted(names)

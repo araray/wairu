@@ -18,11 +18,13 @@ Features:
 import asyncio
 import importlib.util
 import logging
+import sqlite3
 from pathlib import Path
 from typing import Any, Optional
 
 from rich.console import Console
 from rich.markup import escape
+from rich.text import Text
 
 from wairu.exceptions import ConfigurationError, SessionError
 from wairu.repl.session import FreshConversation, REPLSession
@@ -285,6 +287,16 @@ async def _run_interactive(
     if pool:
         router_enabled = False
 
+    startup_route, startup_notice = None, ""
+    if (fresh is None and session_id is None and receipts is None and budget is None and not pool
+            and not explicit_model and router_enabled is not True):
+        from wairu.repl.startup_route import read_startup_route
+
+        try:
+            startup_route = await asyncio.to_thread(read_startup_route, config)
+        except (OSError, sqlite3.Error, TypeError, KeyError, ValueError):
+            startup_notice = "Could not read the saved startup route. Using configuration."
+
     # Determine provider and model from config (CLI args take precedence)
     wairu_config = early_config.get("wairu", {})
     llmcore_config = early_config.get("llmcore", {})
@@ -305,7 +317,7 @@ async def _run_interactive(
     # Display welcome banner with actual values. Skipped for the full-screen
     # app — it renders its own header, and a rich banner would flash then be
     # cleared when the alternate screen takes over.
-    if not (launch_textual or launch_avui):
+    if startup_route is None and not (launch_textual or launch_avui):
         display_welcome(
             version=__version__,
             provider="pool" if pool else effective_provider,
@@ -326,6 +338,7 @@ async def _run_interactive(
         router_enabled=router_enabled,
         persona=persona,
         engine=engine,
+        **({"startup_route": startup_route} if startup_route else {}),
         **({"record_turns": True} if record_turns else {}),
         **({"resume_turn": receipts} if receipts else {}),
         **({"budget": budget} if budget is not None else {}),
@@ -340,6 +353,15 @@ async def _run_interactive(
     try:
         # Initialize session (loads config, creates agent)
         await repl_session.initialize()
+        if startup_route is not None:
+            startup_notice = repl_session.startup_route_notice
+            if not (launch_textual or launch_avui):
+                info = repl_session.get_session_info()
+                display_welcome(
+                    version=__version__, provider=info["provider"], model=info["model"], session_id=session_id,
+                )
+        if startup_notice and not launch_avui:
+            console.print(Text(startup_notice, style="yellow"))
         if fresh is not None:
             repl_session.manual_route = fresh.manual_route
             repl_session.reasoning_effort = fresh.effort
@@ -352,6 +374,8 @@ async def _run_interactive(
             from wairu.tui.avui_app import WairuAvui
 
             av = WairuAvui(repl_session)
+            if startup_notice:
+                av.system(escape(startup_notice))
             if fresh is not None:
                 report = f"Started a fresh conversation. Previous session {fresh.previous_session} is saved."
                 if fresh.pending_turn is not None:
