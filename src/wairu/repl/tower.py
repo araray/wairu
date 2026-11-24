@@ -545,7 +545,7 @@ def _artifact_preview(plan, digest, command, state, decision):
 
 
 def _artifact_manifest(plan, digest, command, offset):
-    entries = list(plan["entries"].items())
+    entries = sorted(plan["entries"].items())
     if offset >= len(entries):
         raise ValueError("Manifest offset is outside the committed result")
     lines = [f"Changed files · {len(entries)} paths · {plan['head']}"]

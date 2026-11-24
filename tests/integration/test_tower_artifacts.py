@@ -138,8 +138,13 @@ def test_installed_avui_accepts_exact_artifacts_and_recovers_the_original_integr
         (candidate / "left.txt").write_text("revised release\n")
         git(candidate, "add", "left.txt")
         git(candidate, "commit", "-qm", "sharpen heading")
+        git(origin, "commit", "--allow-empty", "-qm", "advance target")
+        current_base = git(origin, "rev-parse", "HEAD")
+        with pytest.raises(ValueError, match="descend from the current target"):
+            preview_artifact(tower, assignment)
+        git(candidate, "rebase", "main")
         final = git(candidate, "rev-parse", "HEAD")
-        assert tower.worktrees.verify_profile(assignment, base, final)["state"] == "passed"
+        assert tower.worktrees.verify_profile(assignment, current_base, final)["state"] == "passed"
         _, digest = preview_artifact(tower, assignment)
         assert digest != first_digest
         accepted = f"{view} --accept {digest}\r".encode()
