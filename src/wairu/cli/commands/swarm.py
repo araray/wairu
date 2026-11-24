@@ -16,7 +16,7 @@ from wairu.sessions.swarm_addresses import (
     submit_worker_message,
 )
 from wairu.sessions.swarm_broadcast import broadcast_message, read_broadcast
-from wairu.sessions.swarm_control import request_member_stop
+from wairu.sessions.swarm_control import WorkerStopTarget, request_member_stop, request_worker_stop
 from wairu.sessions.swarm_inbox import read_message, submit_message
 from wairu.sessions.swarm_peer_groups import (
     create_peer_group,
@@ -386,6 +386,23 @@ def stop(
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(receipt))
+
+
+@app.command("stop-worker")
+def stop_worker(
+    worker: str,
+    parent: str = typer.Option(..., help="Parent session ID from swarm address."),
+    target: str = typer.Option(..., help="Batch/member position displayed by swarm address."),
+    generation: int = typer.Option(..., min=1, help="Generation displayed by swarm address."),
+) -> None:
+    """Stop a stable worker at the exact address you inspected."""
+    try:
+        receipt = request_worker_stop(
+            default_journal(), str(Path.cwd().resolve()), parent, WorkerStopTarget(worker, target, generation),
+        )
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(receipt, ensure_ascii=False))
 
 
 @app.command("steer")

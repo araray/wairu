@@ -9,6 +9,7 @@ from pathlib import Path
 
 from wairu.sessions.journal import JournalWriter, default_journal
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, ProcessJobs
+from wairu.sessions.swarm_control import WorkerStopTarget, request_worker_stop
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
 
@@ -85,7 +86,16 @@ class ConversationTasks:
     def swarm(self, batch: str) -> dict:
         if not self._swarms(batch):
             raise ValueError("No matching swarm in this conversation")
-        return project_swarm_view(batch, read_swarm_roster(self.journal, self.workspace, batch))
+        roster = read_swarm_roster(self.journal, self.workspace, batch)
+        view = project_swarm_view(batch, roster)
+        view["stop_targets"] = {
+            member["id"]: WorkerStopTarget(member["agent_id"], member["id"], view["generation"])
+            for member in roster["members"] if member["id"] in view["eligible"] and not member.get("continued_as")
+        }
+        return view
+
+    def stop_worker(self, target: WorkerStopTarget) -> dict:
+        return request_worker_stop(self.journal, self.workspace, self.parent, target)
 
 
 def task_label(row: dict) -> str:

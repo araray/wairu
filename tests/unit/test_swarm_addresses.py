@@ -8,6 +8,7 @@ import pytest
 
 from wairu.sessions.journal import JournalConflict, SessionJournal
 from wairu.sessions.swarm_addresses import inspect_worker_address, submit_worker_message
+from wairu.sessions.swarm_control import WorkerStopTarget, member_stops, request_worker_stop
 from wairu.sessions.swarm_inbox import read_message
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 
@@ -117,3 +118,29 @@ async def test_transfer_wins_journal_race_and_invalid_lineage_never_admits_a_mes
                               "bad-chain", "must not be delivered")
     with journal.transaction() as db:
         assert db.execute("SELECT COUNT(*) FROM swarm_messages").fetchone()[0] == 0
+
+
+async def test_stop_requires_current_stable_worker_address_and_never_retargets(tmp_path):
+    journal = SessionJournal(tmp_path)
+    origin = await open_batch(journal)
+    worker = f"{origin.id}/1"
+    successor = SwarmReceipts(journal, origin.workspace, origin.parent)
+    await successor.record("open", "batch.opened", continuation(origin, worker))
+    target = f"{successor.id}/1"
+
+    with pytest.raises(JournalConflict, match="Worker moved"):
+        request_worker_stop(journal, origin.workspace, origin.parent, WorkerStopTarget(worker, worker, 1))
+    with pytest.raises(ValueError, match="Unknown worker"):
+        request_worker_stop(journal, origin.workspace, "other-parent", WorkerStopTarget(worker, target, 1))
+    with pytest.raises(JournalConflict, match="Stale generation"):
+        request_worker_stop(journal, origin.workspace, origin.parent, WorkerStopTarget(worker, target, 2))
+    assert member_stops(journal, origin.workspace, origin.id) == {}
+    assert member_stops(journal, origin.workspace, successor.id) == {}
+
+    address = WorkerStopTarget(worker, target, 1)
+    receipt = request_worker_stop(journal, origin.workspace, origin.parent, address)
+    assert request_worker_stop(journal, origin.workspace, origin.parent, address) == receipt
+    assert receipt["batch_id"] == successor.id and receipt["member"] == 1
+    assert receipt["worker_id"] == worker and receipt["target"] == target
+    assert member_stops(journal, origin.workspace, origin.id) == {}
+    assert [m["state"] for m in read_swarm(journal, origin.workspace, successor.id)["members"]] == ["stop_requested"]

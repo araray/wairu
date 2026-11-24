@@ -223,7 +223,8 @@ async def test_second_process_stops_active_and_queued_members_while_siblings_fin
     journal = default_journal()
     try:
         assert await asyncio.to_thread(started.wait, 30)
-        batch = journal.streams(str(tmp_path), "swarm")[0]["id"]
+        stream = journal.streams(str(tmp_path), "swarm")[0]
+        batch = stream["id"]
         cli = CliRunner()
 
         def stop(member, generation=1):
@@ -238,7 +239,13 @@ async def test_second_process_stops_active_and_queued_members_while_siblings_fin
         first = stop(3)
         assert first.exit_code == 0, first.output
         assert json.loads(first.stdout) == json.loads(stop(3).stdout)
-        assert stop(2).exit_code == 0
+        active = f"{batch}/2"
+        stopped = cli.invoke(app, [
+            "swarm", "stop-worker", active, "--parent", stream["parent"],
+            "--target", active, "--generation", "1",
+        ])
+        assert stopped.exit_code == 0, stopped.output
+        assert json.loads(stopped.stdout)["worker_id"] == active
         await asyncio.to_thread(host.join, 10)
         assert host.exitcode == 0
         status = cli.invoke(app, ["swarm", "status", batch])

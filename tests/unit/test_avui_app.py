@@ -77,13 +77,14 @@ async def test_tasks_opens_worker_and_live_job_output_during_an_approval(tmp_pat
 
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.process_jobs import ProcessJobs
-    from wairu.sessions.swarm_receipts import SwarmReceipts
+    from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 
     monkeypatch.chdir(tmp_path)
     journal = SessionJournal(tmp_path / "journal")
     swarm = SwarmReceipts(journal, str(tmp_path), "provider-session")
     await swarm.record("open", "batch.opened", {
         "version": 1, "session_id": swarm.parent, "items": ["Parser", "Emitter"], "description": "Concurrent review",
+        "member_control": 1,
     })
     jobs = ProcessJobs(journal, tmp_path, "conversation")
     job = await asyncio.to_thread(
@@ -121,6 +122,11 @@ async def test_tasks_opens_worker_and_live_job_output_during_an_approval(tmp_pat
             "ordinal": 1, "result": {"ok": True, "summary": "Worker found a missing return."},
         })
         await wait_for(lambda: "Worker found a missing return." in backend.plain_text())
+        choose(view, f"{swarm.id}/2", view.nodes)
+        key("c")
+        await wait_for(lambda: "Stop requested for worker 2" in backend.plain_text())
+        roster = await asyncio.to_thread(read_swarm, journal, str(tmp_path), swarm.id)
+        assert [member["state"] for member in roster["members"]] == ["completed", "stop_requested"]
         key("Esc")
         await wait_for(lambda: "Build fixtures" in backend.plain_text() and view.batch is None)
         choose(view, f"job:{job['job_id']}", view.rows)
