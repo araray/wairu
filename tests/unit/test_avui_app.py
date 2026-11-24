@@ -70,6 +70,139 @@ async def test_composer_can_submit_review_and_decide_exact_pending_request():
     assert list(b.content for b in host.model.blocks).count("Checking.") == 2
 
 
+async def test_background_notices_preserve_stream_and_pending_approval(monkeypatch):
+    from avui.runtime import Event
+
+    async def run_tower(args, config, notify):
+        for index in range(50):
+            notify(f"Tower member update {index}")
+        return "Final Tower report"
+
+    monkeypatch.setattr("wairu.tui.avui_app.run_tower", run_tower)
+    backend = HeadlessBackend(HeadlessConfig(Size(95, 24)))
+    session = ReviewSession()
+    session.config_path = None
+    host = WairuAvui(session, backend)
+    run = asyncio.create_task(host.run())
+    approval = None
+    try:
+        await wait_for(lambda: "Earlier message" in backend.plain_text())
+        host.composer.set_text("A draft")
+        host.token("Part one. ")
+        block = host.streaming_block
+        assert await host.notices.job_completed({
+            "state": "exited", "returncode": 0, "id": "c" * 32, "label": "private command arguments",
+        })
+        host._tower_report("Tower progress while streaming")
+        host.token("Part two.")
+        assert host.model.block(block).content == "Part one. Part two."
+        assert host.composer.value == "A draft"
+        assert host.surface.tree.focused_widget is host.composer
+        await wait_for(lambda: "Job exited" in backend.plain_text())
+
+        approval = asyncio.create_task(host.approve(SimpleNamespace(name="patch_file"), {"path": "private.py"}))
+        await wait_for(lambda: host.pending is not None)
+        future = host.pending
+        status = host.status.text
+        await host._run_tower("run test")
+        assert host.status.text == status
+        assert host.pending is future and not future.done()
+        assert host.surface.tree.focused_widget is host.composer
+        assert host.composer.value == "A draft"
+        assert "Tower member update" not in host.model.blocks[-1].content
+        history = host.notices.history_text()
+        assert "/jobs read " + "c" * 32 in history
+        assert "Approval waiting" in history
+        assert "Tower report ready" in history and history.count("Tower progress ·") == 1
+        assert "private" not in history
+
+        host.composer.set_text("/notices")
+        assert host.composer.submit()
+        await wait_for(lambda: "Notification history" in backend.plain_text())
+        host.surface.tree.router.dispatch_input(Event("input.key.pressed", source="test", payload={"key": "Esc"}))
+        await wait_for(lambda: host.surface.tree.focused_widget is host.composer)
+        assert not future.done()
+        host.composer.set_text("/deny 1")
+        assert host.composer.submit()
+        assert await approval is False
+        assert host.model.blocks[-2].content == "Tower member update 49"
+        assert host.model.blocks[-1].content == "Final Tower report"
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+        if approval is not None:
+            await approval
+
+
+async def test_attached_history_notifies_only_outstanding_approvals():
+    from wairu.tui.turn_observer import TurnObserver
+
+    backend = HeadlessBackend(HeadlessConfig(Size(95, 24)))
+    observer = TurnObserver("unused", "workspace", "turn", conversation=True, backend=backend)
+    run = asyncio.create_task(observer.app.run_until_stopped())
+    base = {"at": "2025-01-01T00:00:00Z", "turn_id": "turn"}
+    try:
+        await wait_for(lambda: observer.notices.mounted)
+        observer._record({**base, "kind": "approval.requested", "seq": 1, "position": 7,
+                          "request_id": "old", "tool": "private_old_tool"})
+        observer._record({**base, "kind": "approval.decided", "seq": 2, "position": 8,
+                          "request_id": "old", "approved": False})
+        observer._record({**base, "kind": "approval.requested", "seq": 3, "position": 9,
+                          "request_id": "open", "tool": "private_current_tool"})
+        observer._sync_approval_notices()
+        observer._sync_approval_notices()
+        await wait_for(lambda: "Approval waiting" in backend.plain_text())
+        history = observer.notices.history_text()
+        assert history.count("/review 9") == 1
+        assert "/review 7" not in history and "private" not in history
+        assert observer.surface.tree.focused_widget is observer.composer
+        observer._record({**base, "kind": "approval.decided", "seq": 4, "position": 10,
+                          "request_id": "open", "approved": True})
+        observer._sync_approval_notices()
+        assert "[acknowledged]" in observer.notices.history_text()
+    finally:
+        observer.app.stop(reason="test complete")
+        await run
+
+
+async def test_background_question_notices_follow_new_offers_while_a_view_is_open():
+    from avui.widget import WidgetConfig
+    from avui.widgets import TextView
+
+    class QuestionSession(ReviewSession):
+        accepts_background_replies = True
+        boundary = 1
+
+        def background_question_store(self):
+            return self
+
+        def page(self, *, after=0, through=None, limit):
+            boundary = self.boundary if through is None else through
+            return {"through": boundary, "questions": [{"question_id": str(after + 1)}] if boundary > after else []}
+
+    session = QuestionSession()
+    backend = HeadlessBackend(HeadlessConfig(Size(95, 24)))
+    host = WairuAvui(session, backend)
+    run = asyncio.create_task(host.run())
+    message = "Background question available"
+    try:
+        await wait_for(lambda: "Earlier message" in backend.plain_text())
+        await wait_for(lambda: host.notices.history_text().count(message) == 1)
+        host.composer.set_text("Draft before opening a view")
+        view = TextView(WidgetConfig("test-view", focusable=True))
+        host._mount_view(view, view)
+        session.boundary = 2  # A second question opens behind the same first offer.
+        await wait_for(lambda: host.notices.history_text().count(message) == 2)
+        await wait_for(lambda: message in backend.plain_text())
+        assert host.surface.tree.focused_widget is view
+        assert host.composer.value == "Draft before opening a view"
+        host._unmount_view(view)
+        assert host.surface.tree.focused_widget is host.composer
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_side_question_cancel_restores_the_same_main_approval(monkeypatch):
     from avui.runtime import EventEmitter, VirtualClock
 

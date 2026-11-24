@@ -92,6 +92,7 @@ def test_avui_follows_exact_job_bytes_and_notices_across_listener_loss(tmp_path)
                     (b"first stdout", kill_listener),
                     (b"Waiting for job output", replace_listener),
                     ("😀 second stdout".encode(), b"\x1b"),
+                    (b"Run the build.", b"/notices\r"),
                     (b"Job exited", b"\x11"),
                 ],
                 cwd=workspace, dimensions=(26, 100), line_input=False,

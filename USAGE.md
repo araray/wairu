@@ -4974,6 +4974,7 @@ message to the agent.
 | `/status` | `/s` | Session status (turns, tokens, provider/model) |
 | `/clear` | `/cls` | Clear the screen |
 | `/history` | | Show conversation history |
+| `/notices` | | Open recent activity notifications in the AVUI terminal |
 | `/session` | | Show session info |
 | `/save` | | Save the current session |
 | `/model [name\|auto]` | | Show / change model; `auto` toggles the [router](#smart-model-router) |
@@ -4985,6 +4986,12 @@ message to the agent.
 | `/cost` | | Token usage and estimated cost for the session |
 | `/memory [...]` | | Inspect [long-term memory](#long-term-memory) (F6) |
 | `/skills [...]` | | List/inspect/run [Grimoire skills & recipes](#personas--skills) (F8) |
+
+In AVUI, including attached turns, job completions and requests for attention
+appear as brief alerts while you work. `/notices` opens their recent history
+for the current terminal. Use `/jobs read ID` for job output, and use the
+conversation's approval or question commands to respond to a waiting request.
+Tower activity in the main terminal also appears in this history.
 
 Sub-forms:
 

@@ -1869,6 +1869,11 @@ class REPLCommandHandler:
             console.print(Text(_escape_terminal_controls(result.diff)))
         return True
 
+    @command("notices", help="Open recent activity notifications in AVUI")
+    async def _cmd_notices(self, args: str) -> bool:
+        console.print("Notification history is available in the AVUI terminal.")
+        return True
+
     @command(
         "usage",
         options=("session", "run", "last"),

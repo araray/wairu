@@ -23,7 +23,7 @@ from avui.widgets import (
 )
 
 from wairu.host.client import attach_host
-from wairu.host.job_access import HostJobAccess, JobNotices, job_notice, run_job_command
+from wairu.host.job_access import HostJobAccess, JobNotices, run_job_command
 from wairu.host.protocol import HostError
 from wairu.sessions.coding_archive import describe_archive
 from wairu.sessions.user_questions import (
@@ -32,6 +32,7 @@ from wairu.sessions.user_questions import (
     describe_question,
     parse_question_command,
 )
+from wairu.tui.notices import ActivityNotices
 
 _SYSTEM_ROWS = {
     "turn.cancelled": "Turn cancelled. Recorded effects remain available.",
@@ -57,6 +58,7 @@ class TurnObserver:
         self.conversation = conversation
         self.cursor = 0
         self.pending = {}
+        self.approval_notices = {}
         self.review = None
         self.unconfirmed = None
         self.approval_message = None
@@ -74,6 +76,7 @@ class TurnObserver:
         self.provider_retry_review = None
         self.archive_review = None
         self.question = None
+        self.question_notice = None
         self.question_block = None
         self.question_form = None
         self.unconfirmed_answer = None
@@ -103,13 +106,15 @@ class TurnObserver:
         self.question_view = TextView(WidgetConfig("question-form", focusable=True, tab_index=3))
         self.question_view.set_visibility(Visibility.HIDDEN)
         number = "position" if conversation else "sequence"
-        self.approval_hint = f"/review [{number}] · /allow {number} · /deny {number} · Ctrl+Q"
+        self.approval_hint = f"/review [{number}] · /allow {number} · /deny {number} · /notices · Ctrl+Q"
         self.help = Label(self.approval_hint)
         self.root = Stack(
             self.transcript, self.live_heading, self.live_body, self.question_view, self.status, self.help, self.composer,
         )
         self._layout_live(False)
-        self.surface = Stack(self.root)
+        self.notices = ActivityNotices()
+        self.surface = Stack(self.root, self.notices)
+        self.surface.set_tracks([Length.fill(), Length.cells(0)])
         title = "Wairu conversation" if conversation else "Wairu recorded turn"
         self.app = Application(id="wairu-turn", title=title, backend=backend)
         self.app.set_root(self.surface)
@@ -197,6 +202,14 @@ class TurnObserver:
         timestamp = int(datetime.fromisoformat(row["at"]).timestamp() * 1000)
         self.model.append_block(role, text, timestamp, status)
 
+    def _sync_approval_notices(self):
+        for position in self.approval_notices.keys() - self.pending.keys():
+            self.notices.resolved(self.approval_notices.pop(position))
+        for position in self.pending.keys() - self.approval_notices.keys():
+            notice = self.notices.waiting(f"Approval waiting · /review {position}")
+            if notice is not None:
+                self.approval_notices[position] = notice
+
     def _pages(self, client):
         if self.conversation:
             return client.conversation_pages(self.turn_id, after_position=self.cursor, follow=True)
@@ -211,7 +224,7 @@ class TurnObserver:
                         self.status.set_text("Shared host does not offer the requested transcript")
                         return
                     methods = client.hello["capabilities"]
-                    hint = "Enter sends · /review · /allow · /deny · Ctrl+Q" if (
+                    hint = "Enter sends · /review · /allow · /deny · /notices · Ctrl+Q" if (
                         self.conversation and "turn.submit" in methods
                     ) else self.approval_hint
                     if "turn.cancel" in methods:
@@ -232,6 +245,7 @@ class TurnObserver:
                             self.cursor = page["next_after"]
                             if page["has_more"]:
                                 continue
+                            self._sync_approval_notices()
                             self.ready_position = self.cursor
                             state = page.get("turn_state")
                             changed = self.client is None or self.latest_state != state
@@ -255,7 +269,7 @@ class TurnObserver:
                             if "question.pending" in methods and not self.action:
                                 await self._refresh_question(client, reconnect=changed)
                             if "job.completions" in methods and not self.action:
-                                await self.job_notices.poll(self.jobs, self._job_notice)
+                                await self.job_notices.poll(self.jobs, self.notices.job_completed)
                             if self.submission and self.submission["state"] == "queued" and not self.action:
                                 current = await client.turn_submission(self.turn_id, self.submission["command_id"])
                                 if current != self.submission:
@@ -306,6 +320,11 @@ class TurnObserver:
             command, *rest = words
             if command == "/quit" and not rest:
                 self.app.stop(reason="operator quit")
+            elif command == "/notices":
+                if rest:
+                    raise ValueError("Use /notices")
+                if not self.notices.open_history():
+                    raise ValueError("Notification history unavailable")
             elif command == "/cancel" and not rest:
                 await self._cancel_turn()
             elif command == "/steer":
@@ -386,9 +405,6 @@ class TurnObserver:
             raise ValueError("Review unavailable")
         return self.client
 
-    async def _job_notice(self, row):
-        self.model.append_block(TranscriptRole.SYSTEM, job_notice(row), 0, TranscriptStatus.COMPLETE)
-
     async def _job_command(self, args):
         if args[:1] != ["follow"]:
             self.model.append_block(TranscriptRole.SYSTEM, await run_job_command(self.jobs, args), 0, TranscriptStatus.COMPLETE)
@@ -400,7 +416,7 @@ class TurnObserver:
         view = await open_job_output(self.jobs, args[1:], self._close_job_output)
         tree = self.surface.tree
         tree.mount(self.surface, view)
-        self.surface.set_tracks([Length.cells(0), Length.fill()])
+        self.surface.set_tracks([Length.cells(0), Length.cells(0), Length.fill()])
         tree.focus_manager.request_focus(view.body, "follow-job")
         self.root.set_visibility(Visibility.HIDDEN)
         self.job_output = view
@@ -410,7 +426,7 @@ class TurnObserver:
             self.root.set_visibility(Visibility.VISIBLE)
             tree.focus_manager.request_focus(self.composer, "close-job")
             tree.unmount(self.job_output.identifier)
-            self.surface.set_tracks([Length.fill()])
+            self.surface.set_tracks([Length.fill(), Length.cells(0)])
             self.job_output = None
 
     async def _open_artifacts(self, turn):
@@ -425,7 +441,7 @@ class TurnObserver:
         browser = ArtifactBrowser(access, catalog, self._close_artifacts)
         tree = self.surface.tree
         tree.mount(self.surface, browser)
-        self.surface.set_tracks([Length.cells(0), Length.fill()])
+        self.surface.set_tracks([Length.cells(0), Length.cells(0), Length.fill()])
         tree.focus_manager.request_focus(browser.selection, "open-artifacts")
         self.root.set_visibility(Visibility.HIDDEN)
         self.artifact_browser = browser
@@ -438,7 +454,7 @@ class TurnObserver:
             self.root.set_visibility(Visibility.VISIBLE)
             tree.focus_manager.request_focus(self.composer, "close-artifacts")
             tree.unmount(self.artifact_browser.identifier)
-            self.surface.set_tracks([Length.fill()])
+            self.surface.set_tracks([Length.fill(), Length.cells(0)])
             self.artifact_browser = None
 
     def _show_cancellation(self, receipt):
@@ -582,6 +598,8 @@ class TurnObserver:
                 receipt = await client.read_question(previous["turn_id"], previous["question_id"], form="questions" in previous)
             else:
                 receipt = {"state": "interrupted"}
+            self.notices.resolved(self.question_notice)
+            self.question_notice = None
             if self.question_form is not None:
                 self.question_form = None
                 self.question_view.set_text("")
@@ -598,6 +616,7 @@ class TurnObserver:
                     TranscriptRole.SYSTEM, labels[state], int(datetime.now().timestamp() * 1000),
                 )
         if current and (not previous or previous["question_id"] != current["question_id"]):
+            self.question_notice = self.notices.waiting("Question waiting · see the current question to answer")
             if "questions" in current:
                 self.question_form = QuestionFormDraft(current)
                 self.question_view.set_visibility(Visibility.VISIBLE)
@@ -646,7 +665,7 @@ class TurnObserver:
         page = await self._background_page(client, limit=1)
         available = any(item["stage"] == "background" for item in page["questions"])
         if available and not self.background_available:
-            self.status.set_text("Background question available · /questions")
+            self.notices.announce("Background question available · /questions")
         self.background_available = available
         if offered := next((item for item in page["questions"] if item["stage"] == "foreground"), None):
             address = (offered["turn_id"], offered["question_id"])

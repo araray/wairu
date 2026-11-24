@@ -9,6 +9,7 @@ import shlex
 import sqlite3
 import time
 from argparse import Namespace
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -25,6 +26,7 @@ from avui.widgets import (
     AgentTranscript,
     AgentTranscriptModel,
     Label,
+    NotificationSeverity,
     Stack,
     TextView,
     TranscriptRole,
@@ -32,7 +34,7 @@ from avui.widgets import (
 )
 from rich.text import Text
 
-from wairu.host.job_access import JobNotices, LocalJobAccess, job_notice, run_job_command
+from wairu.host.job_access import JobNotices, LocalJobAccess, run_job_command
 from wairu.repl.command_input import (
     command_token,
     credential_command_has_extra_input,
@@ -49,11 +51,12 @@ from wairu.sessions.user_questions import (
     describe_question,
     parse_question_command,
 )
+from wairu.tui.notices import ActivityNotices
 
 
 class _WorkspaceSurface(Stack):
-    def __init__(self, root, shortcut):
-        super().__init__(root, id="wairu-workspace")
+    def __init__(self, root, notices, shortcut):
+        super().__init__(root, notices, id="wairu-workspace")
         self._shortcut = shortcut
         self._key_handler = None
 
@@ -101,9 +104,10 @@ class WairuAvui:
         self.root.set_tracks([Length.fill(), Length.cells(0), Length.cells(1), Length.cells(3)])
         self._slash_notice = ""
         self._before_slash_notice = ""
-        self.surface = _WorkspaceSurface(self.root, self._terminal_shortcut)
+        self.notices = ActivityNotices()
+        self.surface = _WorkspaceSurface(self.root, self.notices, self._terminal_shortcut)
         self._composer_observer = self.composer.buffer.add_observer(self._composer_changed)
-        self.surface.set_tracks([Length.fill()])
+        self.surface.set_tracks([Length.fill(), Length.cells(0)])
         self.app.set_root(self.surface)
         self.picker = None
         self.route_picker = None
@@ -130,6 +134,8 @@ class WairuAvui:
         self.decision_id = 0
         self.streaming_block: int | None = None
         self._stream_report: tuple[str, TranscriptStatus] | None = None
+        self._tower_reports: deque[tuple[str, TranscriptStatus]] = deque(maxlen=64)
+        self._tower_reports_omitted = 0
 
     def _append(
         self, role: TranscriptRole, text: str, status: TranscriptStatus = TranscriptStatus.COMPLETE
@@ -151,6 +157,7 @@ class WairuAvui:
             report, report_status = self._stream_report
             self._close_stream_report()
             self._append(TranscriptRole.SYSTEM, report, report_status)
+        self._flush_tower_reports()
 
     def assistant_message(self, text: str) -> None:
         streamed = (
@@ -239,6 +246,7 @@ class WairuAvui:
         future = self.pending = asyncio.get_running_loop().create_future()
         prompt = f"{tool_def.name} · /allow {self.decision_id} or /deny {self.decision_id}"
         self.status.set_text(prompt)
+        notice = self.notices.waiting(f"Approval waiting · /allow {self.decision_id} or /deny {self.decision_id}")
         if self.question_inbox:
             self.question_inbox.attention.set_text("Current turn needs approval · F8 returns to chat")
         if self.swarm_board:
@@ -253,6 +261,8 @@ class WairuAvui:
             return await future
         finally:
             self.pending = None
+            self.notices.resolved(notice)
+            self._flush_tower_reports()
             self.status.set_text("Decision closed")
             if self.question_inbox:
                 self.question_inbox.attention.set_text("")
@@ -272,6 +282,7 @@ class WairuAvui:
         else:
             block = self._append(TranscriptRole.SYSTEM, describe_question(question), TranscriptStatus.PENDING)
         self.status.set_text("Waiting for a question answer")
+        notice = self.notices.waiting("Question waiting · return to chat to answer")
         if self.question_inbox:
             self.question_inbox.attention.set_text("Current turn is waiting for an answer · F8 returns to chat")
         if self.swarm_board:
@@ -282,12 +293,14 @@ class WairuAvui:
             return await future
         finally:
             self.pending_question = None
+            self.notices.resolved(notice)
             if self.question_form is not None:
                 self.question_form = None
                 self._hide_inline()
             elif block is not None:
                 self.model.set_status(block, TranscriptStatus.COMPLETE)
             self.status.set_text("Question closed")
+            self._flush_tower_reports()
             if self.question_inbox:
                 self.question_inbox.attention.set_text("")
             if self.swarm_board:
@@ -343,6 +356,13 @@ class WairuAvui:
             parts = command.split(maxsplit=1)
             args = parts[1] if len(parts) == 2 else ""
             self.inspection = asyncio.create_task(self._inspect_statistics(token, args))
+        elif token == "notices":
+            if len(command.split()) != 1:
+                done(False, "Use /notices")
+                return
+            if not self.notices.open_history():
+                done(False, "Notification history unavailable")
+                return
         elif token == "tower" and is_tower_runner(command):
             if command in self.tower_runs:
                 done(False, "This Tower command is already running")
@@ -597,7 +617,7 @@ class WairuAvui:
             raise ValueError("Close the current inspection view first")
         tree = self.surface.tree
         tree.mount(self.surface, view)
-        self.surface.set_tracks([Length.cells(0), Length.fill()])
+        self.surface.set_tracks([Length.cells(0), Length.cells(0), Length.fill()])
         tree.focus_manager.request_focus(focus, "open-view")
         self.root.set_visibility(Visibility.HIDDEN)
 
@@ -606,7 +626,7 @@ class WairuAvui:
         self.root.set_visibility(Visibility.VISIBLE)
         tree.focus_manager.request_focus(self.composer, "close-view")
         tree.unmount(view.identifier)
-        self.surface.set_tracks([Length.fill()])
+        self.surface.set_tracks([Length.fill(), Length.cells(0)])
 
     def _inspection_open(self):
         return any(view is not None for view in (self.picker, self.evidence, self.trace_browser, self.question_inbox,
@@ -760,12 +780,9 @@ class WairuAvui:
             return
         notices = JobNotices()
 
-        async def display(row):
-            self._append(TranscriptRole.SYSTEM, job_notice(row))
-
         while True:
             try:
-                await notices.poll(access, display)
+                await notices.poll(access, self.notices.job_completed)
             except (OSError, ValueError, sqlite3.Error):
                 pass
             await asyncio.sleep(0.4)
@@ -1185,23 +1202,46 @@ class WairuAvui:
         else:
             self._show_report(_escape_terminal_controls(report))
 
-    def _tower_notice(self, text: str, status=TranscriptStatus.COMPLETE) -> None:
+    def _tower_report(self, text: str, status=TranscriptStatus.COMPLETE) -> None:
         from wairu.repl.commands import _escape_terminal_controls
 
-        if not self._closing:
-            text = _escape_terminal_controls(text)
-            if self.streaming_block is not None:
-                self.status.set_text(text.splitlines()[0])
-            else:
-                self._append(TranscriptRole.SYSTEM, text, status)
+        if self._closing:
+            return
+        if len(self._tower_reports) == self._tower_reports.maxlen:
+            self._tower_reports_omitted += 1
+        self._tower_reports.append((_escape_terminal_controls(text), status))
+        self._flush_tower_reports()
+
+    def _flush_tower_reports(self) -> None:
+        if self._closing or self.streaming_block is not None or self.pending is not None or self.pending_question:
+            return
+        if self._tower_reports_omitted:
+            message = f"{self._tower_reports_omitted} earlier Tower updates · /tower batches"
+            self._append(TranscriptRole.SYSTEM, message)
+            self._tower_reports_omitted = 0
+        while self._tower_reports:
+            text, status = self._tower_reports.popleft()
+            self._append(TranscriptRole.SYSTEM, text, status)
 
     async def _run_tower(self, args: str) -> None:
+        progress_notice = None
+
+        def progress(text: str) -> None:
+            nonlocal progress_notice
+            if not self._closing and progress_notice is None:
+                progress_notice = self.notices.announce("Tower progress · /tower batches")
+            self._tower_report(text)
+
         try:
-            report = await run_tower(args, self.session.config_path, self._tower_notice)
+            report = await run_tower(args, self.session.config_path, progress)
         except (ValueError, OSError, sqlite3.Error) as exc:
-            self._tower_notice(str(exc), TranscriptStatus.FAILED)
+            self.notices.resolved(progress_notice)
+            self.notices.announce("Tower operation failed · /tower batches", NotificationSeverity.ERROR)
+            self._tower_report(str(exc), TranscriptStatus.FAILED)
         else:
-            self._tower_notice(report)
+            self.notices.resolved(progress_notice)
+            self.notices.announce("Tower report ready · /tower batches")
+            self._tower_report(report)
 
     def _show_report(self, report: str, status: TranscriptStatus = TranscriptStatus.COMPLETE) -> None:
         if self.streaming_block is None:
@@ -1424,26 +1464,24 @@ class WairuAvui:
                         self._start_foreground_chat(self._accept_attached_prompt, request)
             await asyncio.sleep(0.25)
 
-    def _can_announce_question(self):
-        return (self._background_enabled() and not self._inspection_open()
-                and (self.turn is None or self.turn.done())
-                and self.pending is None and self.pending_question is None)
-
     async def _follow_question_offers(self):
-        announced = None
+        if not self._background_enabled():
+            return
+        through = 0
         while True:
             await asyncio.sleep(1)
-            if not self._can_announce_question():
-                continue
             try:
-                page = await asyncio.to_thread(self.session.background_question_store().page, limit=1)
+                read = self.session.background_question_store().page
+                page = await asyncio.to_thread(read, limit=1)
+                boundary = page["through"]
+                if boundary == through:
+                    continue
+                if 0 < through < boundary and page["questions"]:
+                    page = await asyncio.to_thread(read, after=through, through=boundary, limit=1)
             except (OSError, ValueError, sqlite3.Error):
                 continue
-            if self._can_announce_question() and page["questions"]:
-                question = page["questions"][0]["question_id"]
-                if announced != question:
-                    self.status.set_text("Background question available · F8 questions")
-                    announced = question
+            if not page["questions"] or self.notices.announce("Background question available · F8 questions"):
+                through = boundary
 
     async def _accept_attached_prompt(self, request):
         try:
