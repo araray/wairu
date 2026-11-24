@@ -539,7 +539,7 @@ class REPLCommandHandler:
 
     @command(
         "tower",
-        options=("assign", "base", "batch", "enroll", "launch", "off", "on", "resume", "review", "status", "stop", "teardown"),
+        options=("assign", "base", "batch", "enroll", "land", "launch", "off", "on", "resume", "review", "status", "stop", "teardown"),
         help=(
             "Coordinate managed worktrees in this Git repository\n"
             "/tower [status]                         Show base and assignments\n"
@@ -553,6 +553,7 @@ class REPLCommandHandler:
             "/tower stop BATCH MEMBER GENERATION     Stop a selected mission\n"
             "/tower resume BATCH --generation G [--member N] [--retry-unknown]\n"
             "/tower review BATCH MEMBER [--apply DIGEST]  Verify and review a committed mission\n"
+            "/tower land ASSIGNMENT REVIEW [--apply DIGEST | --abort DIGEST]\n"
             "/tower teardown [--apply DIGEST]        Preview or retire reviewed checkouts"
         ),
     )

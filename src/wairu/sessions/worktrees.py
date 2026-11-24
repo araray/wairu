@@ -68,6 +68,7 @@ def _git(
     *args: str,
     input_data: bytes | None = None,
     allowed: tuple[int, ...] = (0,),
+    independent: bool = False,
 ) -> subprocess.CompletedProcess:
     try:
         result = subprocess.run(
@@ -76,6 +77,7 @@ def _git(
             capture_output=True,
             timeout=90,
             env=repository_environment(),
+            start_new_session=independent and os.name == "posix",
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ValueError(f"Git {args[0]} did not complete in the selected worktree") from exc
@@ -1118,3 +1120,30 @@ class Worktrees:
                 manifest, events[-1]["seq"], f"prepare:{review_seq}", "worktree.prepared", result,
             )
             return {"seq": seq, **result}
+
+    def prepared_landing(self, assignment: str, review_seq: int) -> dict[str, Any]:
+        """Read a published review and revalidate its exact candidate, policy and Git pins."""
+        events = self._events(assignment)
+        manifest = events[0]["body"]
+        reviews = [event for event in events if event["kind"] == "worktree.reviewed"]
+        if not reviews or reviews[-1]["seq"] != review_seq or reviews[-1]["body"]["decision"] != "approve":
+            raise ValueError("Select the latest approved worktree review")
+        publication = next((event["body"] for event in events if event["kind"] == "worktree.prepared"
+                            and event["body"]["review_seq"] == review_seq), None)
+        if publication is None:
+            raise ValueError(f"Prepare the approved review with wairu worktree prepare {assignment} --review {review_seq}")
+        reviewed = reviews[-1]["body"]
+        base, head = reviewed["base"], reviewed["head"]
+        if (publication["target"], publication["base"], publication["head"]) != (manifest["target"], base, head):
+            raise ValueError("The publication differs from the latest review")
+        self._check_revisions(manifest, base, head)
+        self._check_ancestry(manifest, base, head)
+        paths, _ = self._changed_paths(manifest, base, head)
+        _check_verifiers(events, base, head, reviewed.get("verifications", ()),
+                         required=bool(manifest.get("require_verification")))
+        pins = [manifest["branch"], publication["branch"], f"refs/wairu/worktrees/{assignment}/reviews/{head}",
+                f"refs/wairu/worktrees/{assignment}/prepared/{review_seq}"]
+        if any(self._ref(ref) != head for ref in pins):
+            raise ValueError("A Git reference for the reviewed candidate changed")
+        return {"assignment": assignment, "review": review_seq, "target": manifest["target"],
+                "base": base, "head": head, "pins": pins, "paths": paths}

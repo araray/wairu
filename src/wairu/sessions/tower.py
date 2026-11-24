@@ -74,10 +74,18 @@ class Tower:
         return rows
 
     def status(self):
+        from wairu.sessions.tower_landing import landing_progress
+
         state, owners = self._snapshot()
         base = state["base"]
         head = self.worktrees._ref(base) if base else None
-        return {**state, "head": head, "assignments": self._assignments(owners)}
+        assignments = self._assignments(owners)
+        if assignments:
+            progress = landing_progress(self)
+            for row in assignments:
+                if row["assignment"] in progress:
+                    row["landing"] = progress[row["assignment"]]
+        return {**state, "head": head, "assignments": assignments}
 
     def set_mode(self, enabled: bool, branch: str | None = None):
         with self.coordinator.claim():

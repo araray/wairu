@@ -17,7 +17,7 @@ def is_tower_inspection(command: str) -> bool:
         return False
     if len(parts) == 2 and parts[0].casefold() in {"batch", "launch"}:
         return True
-    if len(parts) == 3 and parts[0].casefold() == "review":
+    if len(parts) == 3 and parts[0].casefold() in {"land", "review"}:
         return True
     return not parts or (len(parts) == 1 and parts[0].casefold() in {"status", "teardown"})
 
@@ -62,6 +62,8 @@ def tower_report(args: str, *, stop=None) -> str:
 
         batch, member = rest
         return _review_preview(*preview_review(tower, batch, _review_member(member)))
+    if action.lower() == "land":
+        return _land_command(tower, rest, stop)
     if action.lower() == "stop" and len(rest) == 3:
         from wairu.sessions.swarm_control import request_member_stop
         from wairu.sessions.tower_missions import launch_record
@@ -172,6 +174,31 @@ def _review_result(job):
     return "\n".join(lines)
 
 
+def _land_command(tower, args, stop):
+    from wairu.sessions.tower_landing import apply_landing, preview_landing
+
+    if len(args) in (2, 4):
+        assignment, review, *action = args
+        if review.isascii() and review.isdecimal() and int(review) > 0:
+            if not action:
+                plan, digest = preview_landing(tower, assignment, int(review))
+                return "\n".join([
+                    f"Tower integration · {_display_ref(plan['target'])}", f"Checkout {plan['checkout']}",
+                    f"Base {plan['base']}", f"Reviewed commit {plan['head']}",
+                    f"Changes {', '.join(plan['paths'])}", "", f"/tower land {assignment} {review} --apply {digest}",
+                ])
+            flag, digest = action
+            if flag in {"--apply", "--abort"}:
+                result = apply_landing(tower, assignment, int(review), digest, abort=flag == "--abort", stop=stop)
+                if result["state"] == "aborted":
+                    if reason := result.get("reason"):
+                        return f"Tower integration released. Inspect the current target checkout.\n{reason}"
+                    return "Tower integration aborted."
+                return (f"Integrated {result['head']} into {_display_ref(result['target'])}\n"
+                        f"Review {review} · assignment {assignment}")
+    raise ValueError("Use /tower land ASSIGNMENT REVIEW [--apply DIGEST | --abort DIGEST]")
+
+
 def _assignment_request(args):
 
     parser = argparse.ArgumentParser(prog="/tower assign", add_help=False, allow_abbrev=False, exit_on_error=False)
@@ -245,11 +272,14 @@ def _status(state):
         if row["state"] == "unavailable":
             lines.append(f"Assignment {row['assignment']} · {row['reason']}")
             continue
-        revision = row["target_head"], row["head"]
+        landing = row.get("landing", {})
+        applied = landing.get("state") == "integrated" and landing["head"] == row["head"]
+        revision = landing["base"] if applied else row["target_head"], row["head"]
         details = ["dirty"] if row["dirty"] else []
         if reviews := row.get("reviews"):
             last = reviews[-1]
-            details.append(f"review {last['decision']}" if (last["base"], last["head"]) == revision else "review stale")
+            if not applied or last["seq"] != landing["review"]:
+                details.append(f"review {last['decision']}" if (last["base"], last["head"]) == revision else "review stale")
         if row.get("require_verification"):
             rounds = [run for run in row.get("verification_rounds", [])
                       if (run["base"], run["head"]) == revision and run["state"] != "superseded"]
@@ -260,13 +290,20 @@ def _status(state):
                 details.append(f"latest check {checks[-1]['state']}")
             else:
                 details.append("verification required")
-        if row.get("reviews") and any(
+        if not applied and row.get("reviews") and any(
             published["review_seq"] == row["reviews"][-1]["seq"]
             and (published["base"], published["head"]) == revision for published in row["prepared"]
         ):
             details.append("handoff prepared")
         if owner := row["owner"]:
             details.append(f"swarm {owner['batch']} member {owner['member']}")
+        if landing:
+            if landing["state"] == "pending":
+                details.append(f"integration pending · /tower land {row['assignment']} {landing['review']} --apply {landing['digest']}")
+            else:
+                details.append(f"integrated {landing['head']}")
+                if row["head"] != landing["head"]:
+                    details.append("new assignment tip outstanding")
         lines.extend(("", _assignment(row)))
         if details:
             lines.append(" · ".join(details))

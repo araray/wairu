@@ -72,6 +72,11 @@ def require_idle(db, workspace, assignment, expected_owner):
     if expected_owner:
         _require_settled_owner(db, *expected_owner)
     if db.execute("""SELECT 1 FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
+        WHERE s.workspace=? AND s.category='tower-landing' AND s.parent=?
+          AND e.kind IN ('tower.land_admitted', 'tower.land_checkout_started') LIMIT 1""",
+        (workspace, assignment)).fetchone():
+        raise ValueError("Finish or abort the pending Tower integration before retirement")
+    if db.execute("""SELECT 1 FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
         WHERE s.workspace=? AND s.category='worktree-handoff-schedule'
           AND json_extract(e.body, '$.target.assignment')=? AND json_extract(e.body, '$.state')='active'
         LIMIT 1""", (workspace, assignment)).fetchone():

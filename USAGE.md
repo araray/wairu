@@ -4412,6 +4412,31 @@ checks and council results are reused. `/tower batch BATCH` displays the
 handoff state. A reviewed handoff retains the verifier receipts and council
 recommendation for `wairu worktree review` and `wairu worktree prepare`.
 
+#### Integrate a reviewed Tower mission
+
+From the checkout on the selected Tower base branch, use the sequence of its
+latest approved and prepared worktree review.
+
+```text
+/tower land ASSIGNMENT REVIEW
+/tower land ASSIGNMENT REVIEW --apply DIGEST
+```
+
+The preview shows the exact target checkout, base, commit, and affected paths.
+Applying it fast-forwards the target to that commit. Unrelated staged,
+unstaged, and untracked work stays in place. A local edit or file that would
+get overwritten blocks integration, including an ignored file at a reviewed
+destination. When the base advances, rebase the assignment and obtain a fresh
+review against the new base. Conflicts stay in the assignment checkout.
+
+If interrupted, `/tower status` shows the pending operation. Reuse its apply
+command to finish the exact update, or use `--abort DIGEST` to restore the
+original reviewed paths if the branch has yet to advance and those files
+still match the recorded checkout state. If the branch or affected files
+have changed, abort releases the pending operation and reports the checkout
+for inspection. Tower keeps the applied commit in its receipts and reports a
+later assignment tip separately.
+
 #### Clean up Tower checkouts
 
 `/tower teardown` previews the eligible enrolled checkouts for the selected

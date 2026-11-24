@@ -1,0 +1,247 @@
+"""Exercise reviewed fast-forwards and their interrupted Git checkout update."""
+
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from threading import Lock
+
+import pytest
+
+from tests.integration.test_managed_worktrees import git, repo
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.tower import Tower
+from wairu.sessions.tower_landing import apply_landing, preview_landing
+from wairu.sessions.worktrees import Worktrees
+
+_CUT = """
+import os
+import signal
+import sys
+from pathlib import Path
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.tower import Tower
+from wairu.sessions import tower_landing as land
+from wairu.sessions.worktrees import Worktrees
+
+directory, origin, assignment, review, digest, cut = sys.argv[1:]
+journal = SessionJournal(Path(directory))
+tower = Tower(Worktrees(journal, Path(origin)))
+git, append = land._git, journal.append
+
+def process_cut():
+    os.killpg(os.getpid(), signal.SIGKILL)
+
+def after_checkout(cwd, *args, **options):
+    result = git(cwd, *args, **options)
+    if cut == 'checkout' and args[:3] == ('read-tree', '-m', '-u'):
+        process_cut()
+    return result
+
+def before_settlement(**event):
+    if cut == 'published' and event['kind'] == land._SETTLED:
+        process_cut()
+    return append(**event)
+
+land._git = after_checkout
+journal.append = before_settlement
+land.apply_landing(tower, assignment, int(review), digest)
+"""
+
+
+def prepared(tower, path, contents, *, new_file=False):
+    assignment = tower.assign(path, ["left.txt", "new.txt"])
+    (path / "left.txt").write_text(contents)
+    git(path, "add", "left.txt")
+    if new_file:
+        (path / "new.txt").write_text("approved addition\n")
+        git(path, "add", "-f", "new.txt")
+    git(path, "commit", "-qm", "candidate")
+    head = git(path, "rev-parse", "HEAD")
+    review = tower.worktrees.review(assignment["assignment"], assignment["base"], head,
+                                    "reviewer", "approve", [])
+    tower.worktrees.prepare(assignment["assignment"], review["seq"])
+    return assignment["assignment"], review["seq"], head
+
+
+@pytest.mark.skipif(os.name != "posix", reason="kill the coordinating process while Git keeps its command pipe")
+@pytest.mark.parametrize("recovery", ["resume-checkout", "abort-checkout", "resume-published", "abandon-edited"])
+def test_tower_landing_preserves_local_edits_and_recovers_the_reviewed_update(tmp_path, recovery):
+    origin = repo(tmp_path / "source")
+    (origin / ".gitignore").write_text("new.txt\n")
+    git(origin, "add", ".gitignore")
+    git(origin, "commit", "-qm", "ignore a local file")
+    primary = origin
+    branch = "main"
+    if recovery == "resume-published":
+        origin = tmp_path / "linked target"
+        branch = "release"
+        git(primary, "worktree", "add", "-qb", branch, str(origin))
+    journal = SessionJournal(tmp_path / "journal")
+    tower = Tower(Worktrees(journal, origin))
+    base = tower.set_mode(True)["head"]
+    mission = tmp_path / "mission"
+    assignment, review, head = prepared(tower, mission, "reviewed change\n", new_file=True)
+    sibling, sibling_review, _ = prepared(tower, tmp_path / "sibling", "conflicting milestone\n")
+    right = origin / "right.txt"
+    right.write_text("owner staged content\n")
+    git(origin, "add", "right.txt")
+    right.write_text("owner unstaged content\n")
+    (origin / "notes").write_text("owner untracked file\n")
+
+    ignored = origin / "new.txt"
+    ignored.write_text("owner ignored file\n")
+    with pytest.raises(ValueError, match=r"reviewed path: 'new\.txt'"):
+        preview_landing(tower, assignment, review)
+    assert ignored.read_text() == "owner ignored file\n"
+    ignored.unlink()
+    git(origin, "update-index", "--assume-unchanged", "left.txt")
+    (origin / "left.txt").write_text("owner hidden change\n")
+    with pytest.raises(ValueError, match="assume-unchanged"):
+        preview_landing(tower, assignment, review)
+    assert (origin / "left.txt").read_text() == "owner hidden change\n"
+    git(origin, "update-index", "--no-assume-unchanged", "left.txt")
+    (origin / "left.txt").write_text("base\n")
+    _, digest = preview_landing(tower, assignment, review)
+    assert journal.streams(tower.workspace, "tower-landing") == []
+    assert git(origin, "rev-parse", "HEAD") == base
+
+    cut = "published" if recovery == "resume-published" else "checkout"
+    process = subprocess.run([sys.executable, "-B", "-c", _CUT, str(journal.path.parent), str(origin),
+                              assignment, str(review), digest, cut], start_new_session=True, timeout=30,
+                             capture_output=True)
+    assert process.returncode == -signal.SIGKILL, process.stderr.decode()
+    deadline = time.monotonic() + 5
+    head_lock = Path(git(origin, "rev-parse", "--absolute-git-dir")) / "HEAD.lock"
+    while head_lock.exists():
+        assert time.monotonic() < deadline, "Git did not roll back its abandoned transaction"
+        time.sleep(0.02)
+    assert (origin / "left.txt").read_text() == "reviewed change\n"
+    assert git(origin, "rev-parse", "HEAD") == (head if cut == "published" else base)
+    if cut == "checkout":
+        with pytest.raises(ValueError, match="integration is pending"):
+            preview_landing(tower, sibling, sibling_review)
+        with pytest.raises(ValueError, match="pending Tower integration"):
+            tower.worktrees.retirement_candidate(assignment)
+
+    restarted = Tower(Worktrees(journal, origin))
+    if recovery == "abandon-edited":
+        (origin / "left.txt").write_text("owner's work after interruption\n")
+        result = apply_landing(restarted, assignment, review, digest, abort=True)
+        assert result["state"] == "aborted" and "reviewed path" in result["reason"]
+        assert (origin / "left.txt").read_text() == "owner's work after interruption\n"
+        assert git(origin, "show", ":left.txt") == "reviewed change"
+        assert git(origin, "rev-parse", "HEAD") == base
+        assert not any(row.get("landing") for row in restarted.status()["assignments"])
+        return
+    if recovery == "abort-checkout":
+        assert apply_landing(restarted, assignment, review, digest, abort=True)["state"] == "aborted"
+        assert git(origin, "rev-parse", "HEAD") == base
+        assert (origin / "left.txt").read_text() == "base\n" and not ignored.exists()
+        assert apply_landing(restarted, assignment, review, digest)["state"] == "aborted"
+        _, next_digest = preview_landing(restarted, assignment, review)
+        assert next_digest != digest
+        digest = next_digest
+    if recovery == "resume-published":
+        (mission / "left.txt").write_text("new assignment tip after publication\n")
+        git(mission, "add", "left.txt")
+        git(mission, "commit", "-qm", "assignment tip moves")
+    result = apply_landing(restarted, assignment, review, digest)
+    assert result["state"] == "integrated" and result["head"] == head
+    assert apply_landing(restarted, assignment, review, digest) == result
+    assert git(origin, "rev-parse", "HEAD") == git(origin, "rev-parse", result["ref"]) == head
+    assert git(origin, "symbolic-ref", "HEAD") == f"refs/heads/{branch}"
+    if primary != origin:
+        assert git(primary, "rev-parse", "HEAD") == base
+    assert git(origin, "show", ":right.txt") == "owner staged content"
+    assert right.read_text() == "owner unstaged content\n"
+    assert (origin / "notes").read_text() == "owner untracked file\n"
+    assert ignored.read_text() == "approved addition\n"
+    with pytest.raises(ValueError, match="Target advanced"):
+        preview_landing(restarted, sibling, sibling_review)
+    row = next(row for row in restarted.status()["assignments"] if row["assignment"] == assignment)
+    assert row["landing"]["state"] == "integrated" and row["landing"]["head"] == head
+    assert (row["head"] != head) == (recovery == "resume-published")
+
+
+def test_parallel_missions_require_current_reviews_after_the_base_advances(tmp_path):
+    origin = repo(tmp_path / "source")
+    journal = SessionJournal(tmp_path / "journal")
+    tower = Tower(Worktrees(journal, origin))
+    base = tower.set_mode(True)["head"]
+    first, approved, first_commit = prepared(tower, tmp_path / "left", "first mission\n")
+    conflicting_path = tmp_path / "conflict"
+    conflict, conflict_review, _ = prepared(tower, conflicting_path, "overlapping mission\n")
+    second_path = tmp_path / "right"
+    second = tower.assign(second_path, ["right.txt"])["assignment"]
+    (second_path / "right.txt").write_text("second mission\n")
+    git(second_path, "add", "right.txt")
+    git(second_path, "commit", "-qm", "second mission")
+    initial_head = git(second_path, "rev-parse", "HEAD")
+    old = tower.worktrees.review(second, base, initial_head, "reviewer", "approve", [])
+    tower.worktrees.prepare(second, old["seq"])
+    _, accepted = preview_landing(tower, first, approved)
+    _, stale = preview_landing(tower, second, old["seq"])
+    apply_landing(tower, first, approved, accepted)
+    with pytest.raises(ValueError, match="Target advanced"):
+        apply_landing(tower, second, old["seq"], stale)
+    with pytest.raises(ValueError, match="Target advanced"):
+        preview_landing(tower, conflict, conflict_review)
+    stopped = subprocess.run(["git", "-C", str(conflicting_path), "rebase", "main"], capture_output=True)
+    assert stopped.returncode != 0 and tower.worktrees.show(conflict)["state"] == "rebasing"
+
+    git(second_path, "rebase", "main")
+    new = tower.worktrees.review(second, first_commit, git(second_path, "rev-parse", "HEAD"),
+                                 "reviewer", "approve", [])
+    tower.worktrees.prepare(second, new["seq"])
+    _, accepted = preview_landing(tower, second, new["seq"])
+    assert apply_landing(tower, second, new["seq"], accepted)["state"] == "integrated"
+    assert (origin / "left.txt").read_text() == "first mission\n"
+    assert (origin / "right.txt").read_text() == "second mission\n"
+    assert tower.worktrees.show(conflict)["state"] == "rebasing"
+
+
+def test_installed_avui_lands_the_prepared_commit_without_a_model_call(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    pytest.importorskip("openai")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    class Model:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            raise ValueError("Tower integration must use its prepared review receipt")
+
+    model = Model()
+    origin = repo(tmp_path / "target")
+    with fixture.serve(model) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        tower = Tower(Worktrees(journal, origin))
+        base = tower.set_mode(True)["head"]
+        assignment, review, head = prepared(tower, tmp_path / "candidate", "landed through AVUI\n")
+        _, digest = preview_landing(tower, assignment, review)
+        command = [str(entry), "--config", str(tmp_path / "wairu.toml"), "run", "--engine", "lite",
+                   "--provider", "deepseek", "--model", fixture.MODEL, "--tui-backend", "avui"]
+        with Peer(command, env, origin, 55, tmp_path / "land.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(f"/tower land {assignment} {review}\r".encode())
+            peer.terminal(digest.encode())
+            assert git(origin, "rev-parse", "HEAD") == base
+            peer.send(f"/tower land {assignment} {review} --apply {digest}\r".encode())
+            peer.terminal(f"Integrated {head}".encode())
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+    assert not model.requests and not model.failures
+    assert git(origin, "rev-parse", "HEAD") == head
+    assert (origin / "left.txt").read_text() == "landed through AVUI\n"
