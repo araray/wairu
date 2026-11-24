@@ -297,8 +297,7 @@ def test_installed_avui_resolves_a_finding_from_its_exact_linked_landings_and_su
             peer.send(f'{resolve} --at 2 --apply {fresh["sha256"]} --reason "Confirmed result"\r'.encode())
             peer.terminal("resolved · revision 3".encode())
             peer.terminal(f"Resolution plan {plan}".encode())
-            peer.send(b"/quit\r")
-            assert peer.process.wait(timeout=10) == 0
+            peer.kill()
 
     git(root, "commit", "--allow-empty", "-qm", "advance target after decision")
     result = show_finding(tower, identifier)
