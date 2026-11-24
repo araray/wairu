@@ -988,10 +988,12 @@ class REPLCommandHandler:
 
     @command(
         "auth",
-        options=("list", "add", "remove"),
+        options=("list", "add", "session", "remove"),
         help=(
-            "Manage provider keys in the operating system keyring\n"
-            "/auth [list]\n/auth add INSTANCE\n/auth remove INSTANCE\n"
+            "Manage provider keys\n"
+            "/auth [list]\n/auth add INSTANCE       Save in the system keyring\n"
+            "/auth session INSTANCE   Use a key in this interactive session\n"
+            "/auth remove INSTANCE    Remove a stored key\n"
             "Enter the key only at the hidden prompt."
         ),
     )

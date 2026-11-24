@@ -22,8 +22,11 @@ class CredentialError(Exception):
     """A credential operation failed with a message safe to show the operator."""
 
 
-_USAGE = "Usage: /auth [list | add PROVIDER | remove PROVIDER]. Enter keys only in the hidden prompt."
-_UNAVAILABLE = "Linux Secret Service is unavailable. Use the provider's environment variable or unlock your system keyring."
+_AUTH_OPERATIONS = frozenset({"add", "session", "remove"})
+_USAGE = "Usage: /auth [list | add PROVIDER | session PROVIDER | remove PROVIDER]. Enter keys only in the hidden prompt."
+_UNAVAILABLE = (
+    "Linux Secret Service is unavailable. Use /auth session, export the provider's key, or unlock the system keyring."
+)
 _INSTANCE = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
 _DBUS = "org.freedesktop.secrets"
 _SERVICE = "org.freedesktop.Secret.Service"
@@ -75,6 +78,27 @@ class _Binding:
     @property
     def destination(self) -> str:
         return ", ".join(self.origins)
+
+
+class SessionProviderKeys:
+    """Process-local credentials bound to the same destination as vault entries."""
+
+    def __init__(self) -> None:
+        self._keys: dict[str, tuple[str, str]] = {}
+
+    def put(self, binding: _Binding, key: str) -> None:
+        self._keys[binding.instance] = (binding.fingerprint, key)
+
+    def lookup(self, binding: _Binding) -> str | None:
+        entry = self._keys.get(binding.instance)
+        return entry[1] if entry is not None and entry[0] == binding.fingerprint else None
+
+    def has(self, binding: _Binding) -> bool:
+        entry = self._keys.get(binding.instance)
+        return entry is not None and entry[0] == binding.fingerprint
+
+    def clear(self) -> None:
+        self._keys.clear()
 
 
 def _origin(url: str) -> str:
@@ -245,7 +269,7 @@ def _existing_source(binding: _Binding, settings: Mapping[str, Any]) -> str | No
     return None
 
 
-def llmcore_credential_options(create: Any) -> dict[str, Any]:
+def llmcore_credential_options(create: Any, *, session_keys: SessionProviderKeys | None = None) -> dict[str, Any]:
     """Pass the private-store resolver when the installed llmcore supports it."""
     if "provider_api_key_resolver" not in inspect.signature(create).parameters:
         return {}
@@ -254,13 +278,15 @@ def llmcore_credential_options(create: Any) -> dict[str, Any]:
 
     def resolve(instance: str, provider_type: str, settings: Mapping[str, Any]) -> str | None:
         nonlocal available
-        if available is False:
-            return None
         try:
             binding = _binding(instance, provider_type, settings)
         except CredentialError:
             return None
         if _existing_source(binding, settings):
+            return None
+        if session_keys is not None and (key := session_keys.lookup(binding)):
+            return key
+        if available is False:
             return None
         if available is None:
             try:
@@ -325,7 +351,7 @@ def provider_inventory(session: Any, *, instance: str | None = None) -> dict[str
     entries = _provider_entries(_load_provider_config(session))
     known = {name: settings for name, settings in entries.items()
              if settings["type"] in PROVIDER_MAP and (instance is None or instance == name)}
-    sources, _ = _credential_rows(known, SecretServiceKeyring())
+    sources, _ = _credential_rows(known, SecretServiceKeyring(), getattr(session, "_session_provider_keys", None))
     return {
         name: {
             "adapter": settings["type"],
@@ -363,7 +389,9 @@ async def read_provider_secret(prompt: str) -> str | None:
         raise CredentialError("The hidden terminal prompt is unavailable.") from None
 
 
-def _credential_rows(providers: dict[str, dict], vault: SecretServiceKeyring):
+def _credential_rows(
+    providers: dict[str, dict], vault: SecretServiceKeyring, session_keys: SessionProviderKeys | None = None,
+):
     keyring_message = None
     states = {}
     for name, settings in sorted(providers.items()):
@@ -382,6 +410,8 @@ def _credential_rows(providers: dict[str, dict], vault: SecretServiceKeyring):
             states[name] = (mode, None)
             continue
         source = _existing_source(binding, settings)
+        if not source and session_keys is not None and session_keys.has(binding):
+            source = "session key"
         if not source:
             if keyring_message is None:
                 try:
@@ -404,12 +434,12 @@ def credential_states(session: Any) -> dict[str, str]:
         providers = _provider_settings(session)
     except CredentialError:
         return {}
-    rows, _ = _credential_rows(providers, SecretServiceKeyring())
+    rows, _ = _credential_rows(providers, SecretServiceKeyring(), getattr(session, "_session_provider_keys", None))
     return {name: source for name, (source, _) in rows.items()}
 
 
-def _list_credentials(providers: dict[str, dict], vault: SecretServiceKeyring) -> str:
-    rows, keyring_message = _credential_rows(providers, vault)
+def _list_credentials(providers: dict[str, dict], vault: SecretServiceKeyring, session_keys=None) -> str:
+    rows, keyring_message = _credential_rows(providers, vault, session_keys)
     lines = ["Provider credentials"]
     for name, (source, binding) in rows.items():
         destination = f" · {binding.destination}" if binding else ""
@@ -418,7 +448,8 @@ def _list_credentials(providers: dict[str, dict], vault: SecretServiceKeyring) -
         lines.append("  No provider instances configured.")
     if keyring_message:
         lines.append(keyring_message)
-    lines.append("/auth add PROVIDER opens hidden input. /auth remove PROVIDER removes the current destination's saved key.")
+    lines.append("/auth add PROVIDER saves to the keyring. /auth session PROVIDER keeps the key for this run.")
+    lines.append("/auth remove PROVIDER removes the current destination's saved key.")
     return "\n".join(lines)
 
 
@@ -450,6 +481,14 @@ def require_compatible_provider_key(instance) -> None:
         raise ValueError("This endpoint needs its own API key. Check /auth and reopen Wairu if the key was just saved.")
 
 
+def _has_authenticated_client(session, name: str) -> bool:
+    client = getattr(session, "_llmcore", None)
+    return (
+        client is not None and name in client.get_available_providers()
+        and not compatible_provider_needs_key(client.get_provider(name))
+    )
+
+
 async def check_selected_provider_key(client, provider):
     """Validate an explicitly selected endpoint before the host can send a prompt."""
     if provider is not None and provider in client.get_available_providers():
@@ -461,24 +500,88 @@ async def check_selected_provider_key(client, provider):
     return client
 
 
-async def register_provider_credential(session: Any, instance: str) -> tuple[bool, str]:
+async def load_compatible_provider_key(client, name: str, resolver) -> bool:
+    """Replace an unauthenticated placeholder at its configured destination."""
+    previous = client.get_provider(name)
+    settings = _provider_entries(client.config).get(name)
+    register = getattr(getattr(client, "_provider_manager", None), "register_instance", None)
+    if settings is None or settings.get("type") != "vllm" or not callable(register) or resolver is None:
+        return False
+    try:
+        if _binding(name, "vllm", settings) != _binding(name, "vllm", previous.config):
+            return False
+        key = await asyncio.to_thread(resolver, name, "vllm", settings)
+        if not key or key == "EMPTY" or client.get_provider(name) is not previous:
+            return False
+        register(name, "vllm", {**settings, "api_key": key}, replace=True)
+    except Exception:
+        return False
+    try:
+        await previous.close()
+    except Exception:
+        pass
+    return True
+
+
+async def _read_key(session: Any, prompt: str) -> str:
+    ui = getattr(session, "_ui", None)
+    reader = getattr(ui, "prompt_provider_secret", None) if ui is not None else read_provider_secret
+    if not callable(reader):
+        raise CredentialError("Use the local terminal REPL or AVUI to enter a key securely.")
+    key = await reader(prompt)
+    if not key:
+        raise CredentialError("Credential setup cancelled.")
+    if len(key) > 4096 or any(not 32 < ord(char) < 127 for char in key):
+        raise CredentialError("The key must contain only visible ASCII characters without spaces.")
+    return key
+
+
+async def _register_session_key(session, binding: _Binding, settings) -> tuple[bool, str]:
+    keys = getattr(session, "_session_provider_keys", None)
+    if keys is None:
+        raise CredentialError("Session keys require the local terminal REPL or AVUI.")
+    if source := _existing_source(binding, settings):
+        raise CredentialError(f"The {source} credential for {binding.instance} takes precedence.")
+    if _has_authenticated_client(session, binding.instance):
+        raise CredentialError("This provider already has an active client. Reopen Wairu to enter a different key.")
+    key = await _read_key(
+        session, f"Enter session-only key for {binding.instance} ({binding.destination}): ",
+    )
+    if binding.provider_type == "vllm" and key == "EMPTY":
+        raise CredentialError("Enter the API key required by this endpoint.")
+    current, current_settings = _require_binding(await asyncio.to_thread(_provider_settings, session), binding.instance)
+    if (current.fingerprint != binding.fingerprint or _existing_source(current, current_settings)
+            or _has_authenticated_client(session, binding.instance)):
+        raise CredentialError("Provider settings changed while entering the key. Select the provider again.")
+    keys.put(binding, key)
+    from wairu.repl.model_catalog import invalidate_catalog
+
+    invalidate_catalog(session, binding.instance)
+    return True, f"Key available for {binding.instance} in this interactive session."
+
+
+async def register_provider_credential(
+    session: Any, instance: str, *, allow_session: bool = False, session_only: bool = False,
+) -> tuple[bool, str]:
     """Register a key through the host's private reader and return an operator-safe result."""
     try:
         providers = await asyncio.to_thread(_provider_settings, session)
         binding, settings = _require_binding(providers, instance)
+        if session_only:
+            return await _register_session_key(session, binding, settings)
         vault = SecretServiceKeyring()
-        await asyncio.to_thread(vault.persistent_collection)
-        ui = getattr(session, "_ui", None)
-        reader = getattr(ui, "prompt_provider_secret", None) if ui is not None else read_provider_secret
-        if not callable(reader):
-            return False, "Use /auth add in the local terminal REPL or AVUI to enter a key securely."
-        mode = await asyncio.to_thread(vault.status, binding)
+        temporary = allow_session and getattr(session, "_session_provider_keys", None) is not None
+        try:
+            await asyncio.to_thread(vault.persistent_collection)
+            mode = await asyncio.to_thread(vault.status, binding)
+        except CredentialError:
+            if temporary:
+                return await _register_session_key(session, binding, settings)
+            raise
+        if temporary and mode == "locked":
+            return await _register_session_key(session, binding, settings)
         verb = "Replace" if mode in {"saved", "locked"} else "Enter"
-        key = await reader(f"{verb} key for {binding.instance} ({binding.destination}): ")
-        if not key:
-            return False, "Credential setup cancelled."
-        if len(key) > 4096 or any(not 32 < ord(char) < 127 for char in key):
-            return False, "The key must contain only visible ASCII characters without spaces."
+        key = await _read_key(session, f"{verb} key for {binding.instance} ({binding.destination}): ")
         await asyncio.to_thread(vault.put, binding, key)
         from wairu.repl.model_catalog import invalidate_catalog
 
@@ -493,11 +596,11 @@ async def handle_credentials(session: Any, args: str) -> str:
     """Implement `/auth` using only safe operator-visible messages."""
     fields = args.strip().split()
     listing = fields in ([], ["list"])
-    if not listing and (len(fields) != 2 or fields[0] not in {"add", "remove"}):
+    if not listing and (len(fields) != 2 or fields[0] not in _AUTH_OPERATIONS):
         return _USAGE
-    if not listing and fields[0] == "add":
+    if not listing and fields[0] in {"add", "session"}:
         instance = fields[1].lower()
-        saved, message = await register_provider_credential(session, instance)
+        saved, message = await register_provider_credential(session, instance, session_only=fields[0] == "session")
         if not saved:
             return message
         client = getattr(session, "_llmcore", None)
@@ -509,7 +612,7 @@ async def handle_credentials(session: Any, args: str) -> str:
             except ValueError:
                 return message + " Use /provider to select it when ready."
             return message + f" Using {route.provider}/{route.model}."
-        if instance in client.get_available_providers():
+        if _has_authenticated_client(session, instance):
             return message + " Reopen Wairu to refresh the existing provider client."
         if await session._ensure_provider_ready(instance):
             return message + " You can select this provider with /provider now."
@@ -518,7 +621,7 @@ async def handle_credentials(session: Any, args: str) -> str:
         providers = await asyncio.to_thread(_provider_settings, session)
         vault = SecretServiceKeyring()
         if listing:
-            return await asyncio.to_thread(_list_credentials, providers, vault)
+            return await asyncio.to_thread(_list_credentials, providers, vault, getattr(session, "_session_provider_keys", None))
         binding, _ = _require_binding(providers, fields[1])
         if await asyncio.to_thread(vault.remove, binding):
             from wairu.repl.model_catalog import invalidate_catalog

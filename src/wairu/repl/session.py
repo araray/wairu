@@ -33,6 +33,7 @@ from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
 from rich.console import Console
 from rich.markup import escape
 
+from wairu.credentials import SessionProviderKeys
 from wairu.exceptions import SessionError
 from wairu.repl.command_input import OperatorHistory, SlashCompleter, is_credential_command
 from wairu.repl.commands import REPLCommandHandler
@@ -226,6 +227,7 @@ class REPLSession:
         startup_route: Optional["StartupRoute"] = None,
     ):
         self.config_path = config_path
+        self._session_provider_keys = SessionProviderKeys()
         self.provider = provider
         self.model = model
         saved_route = (resume_turn.opened.get("options") or {}) if resume_turn is not None else {}
@@ -2897,6 +2899,7 @@ class REPLSession:
                 logger.debug(f"Error closing LLMCore (safe to ignore): {e}")
             self._llmcore = None
 
+        self._session_provider_keys.clear()
         self._running = False
         self._initialized = False
 
@@ -3080,20 +3083,29 @@ class REPLSession:
             config_file_path=llmcore_config_path(self.config_path),
             config_overrides=overrides or None,
             **self._grimoire_runtime.llmcore_options(),
-            **llmcore_credential_options(LLMCore.create),
+            **llmcore_credential_options(LLMCore.create, session_keys=self._session_provider_keys),
         )
         return await check_selected_provider_key(client, provider)
 
     async def _ensure_provider_ready(self, provider: str) -> bool:
-        """Load a missing provider into the live client without replacing session state."""
+        """Open one missing client or upgrade its unauthenticated placeholder."""
         from llmcore.api import LLMCore
 
-        from wairu.credentials import llmcore_credential_options
+        from wairu.credentials import (
+            compatible_provider_needs_key,
+            llmcore_credential_options,
+            load_compatible_provider_key,
+        )
 
         ensure = getattr(self._llmcore, "ensure_configured_provider", None)
         if not callable(ensure):
             return False
-        resolver = llmcore_credential_options(LLMCore.create).get("provider_api_key_resolver")
+        resolver = llmcore_credential_options(
+            LLMCore.create, session_keys=self._session_provider_keys,
+        ).get("provider_api_key_resolver")
+        if (provider in self._llmcore.get_available_providers()
+                and compatible_provider_needs_key(self._llmcore.get_provider(provider))):
+            return await load_compatible_provider_key(self._llmcore, provider, resolver)
         return ensure(provider, api_key_resolver=resolver)
 
     def _read_effective_config(self) -> dict[str, Any]:

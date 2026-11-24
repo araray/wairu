@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import threading
 from pathlib import Path
@@ -86,6 +87,82 @@ async def test_selecting_explicit_openai_model_recovers_from_unavailable_startup
     [request] = fake.requests
     assert request["body"]["model"] == "gpt-6-luna"
     assert fake.failures == []
+
+
+@pytest.mark.parametrize("selection", ["model", "auth", "placeholder"])
+async def test_session_key_reaches_the_installed_http_adapter(tmp_path, monkeypatch, capsys, selection):
+    from wairu import credentials
+
+    class UnavailableVault:
+        def persistent_collection(self):
+            raise credentials.CredentialError("Fixture has no system keyring")
+
+    monkeypatch.setattr(credentials, "SecretServiceKeyring", UnavailableVault)
+    key = "fixture-interactive-only-key"
+    reader = AsyncMock(return_value=key)
+    monkeypatch.setattr(credentials, "read_provider_secret", reader)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    authorization = {"GET": [], "POST": []}
+
+    class Handler(replacement.BaseHTTPRequestHandler):
+        def parse_request(self):
+            parsed = super().parse_request()
+            if parsed and self.command in authorization:
+                authorization[self.command].append(self.headers.get("Authorization"))
+            return parsed
+
+    monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
+    gateway = selection == "placeholder"
+    name, adapter = ("gateway", "vllm") if gateway else ("openai", "openai")
+    startup = "public-endpoint" if gateway else "offline-startup"
+    model = "gpt-4.1-mini"
+    fake = Script()
+    with replacement.serve(fake) as base:
+        config = setup_workspace(tmp_path, monkeypatch, base, startup=startup, name=name, adapter=adapter, model=model)
+        monkeypatch.delenv("WAIRU_PICKER_FIXTURE_KEY")
+        if gateway:
+            config.write_text(
+                config.read_text().replace('thinking="disabled"', 'wairu_auth="key"\nfallback_context_length=8192')
+                + f'\n[providers.public-endpoint]\ntype="vllm"\nbase_url="{base}/v1"\n'
+                + f'default_model="{model}"\nwairu_auth="none"\nfallback_context_length=8192\n',
+            )
+        original = config.read_bytes()
+        session = REPLSession(config_path=config, provider=startup, enable_tui=False)
+        await session.initialize()
+        try:
+            client = session._llmcore
+            if gateway:
+                assert credentials.compatible_provider_needs_key(client.get_provider(name))
+                command = f"/provider {name}"
+            elif selection == "auth":
+                assert client is None
+                command = f"/auth session {name}"
+            else:
+                assert client is None
+                command = f"/model {name}:{model}"
+            await session.process_input(command)
+            assert session.provider == name and session.model == model
+            if gateway:
+                assert session._llmcore is client
+            assert not fake.requests
+            assert credentials.credential_states(session)[name] == "session key"
+            assert "api_key" not in session._llmcore.config.get("providers")[name]
+            assert "WAIRU_PICKER_FIXTURE_KEY" not in os.environ and "OPENAI_API_KEY" not in os.environ
+            reader.assert_awaited_once_with(f"Enter session-only key for {name} ({base}): ")
+
+            await session.process_input(f"/provider refresh {name}")
+            assert any(value == f"Bearer {key}" for value in authorization["GET"])
+            assert "listed by provider" in capsys.readouterr().out
+            assert await session._run_cognitive_cycle("Reply with the fixture answer.") == "Wairu route verified."
+            assert authorization["POST"] == [f"Bearer {key}"]
+        finally:
+            await session.cleanup()
+
+        assert credentials.credential_states(session)[name] == "missing"
+        assert config.read_bytes() == original
+        assert key not in capsys.readouterr().out
+        assert not fake.failures
 
 
 @pytest.mark.parametrize("source", ["environment", "vault", "public"])
@@ -363,7 +440,7 @@ async def test_selecting_a_missing_provider_registers_it_and_uses_its_default(mo
     monkeypatch.setattr(session, "_ensure_provider_ready", initialize)
     registered = await choose_route(session, AsyncMock(return_value="missing"), provider_only=True)
 
-    register.assert_awaited_once_with(session, "missing")
+    register.assert_awaited_once_with(session, "missing", allow_session=True)
     assert registered.provider == session.provider == "missing"
     assert registered.model == "fixture-default"
 
@@ -384,7 +461,7 @@ async def test_bulk_refresh_and_classic_picker_limit_requests_to_eligible_provid
     monkeypatch.setattr(model_catalog, "_fetch", fetch)
     result, = await model_catalog.refresh_catalogs(session)
     assert result.provider == "openrouter" and result.count == 1
-    fetch.assert_awaited_once_with("openrouter", {"type": "openrouter"})
+    fetch.assert_awaited_once_with("openrouter", {"type": "openrouter"}, session_keys=session._session_provider_keys)
     assert (await model_catalog.refresh_catalogs(session, "missing"))[0].problem.startswith("Credentials required")
     assert (await model_catalog.refresh_catalogs(session, "unsupported"))[0].problem.startswith("Live catalog is unavailable")
     assert fetch.await_count == 1

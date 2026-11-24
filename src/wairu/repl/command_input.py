@@ -37,7 +37,7 @@ def credential_command_has_extra_input(line: str) -> bool:
     if token == "auth":
         args = parts[1:]
         return not (not args or args == ["list"] or (
-            len(args) == 2 and args[0] in {"add", "remove"}
+            len(args) == 2 and args[0] in {"add", "session", "remove"}
         ))
     return token in CREDENTIAL_COMMANDS and len(parts) > 2
 

@@ -132,7 +132,7 @@ def _text_models(details, namespaces):
     return frozenset(models)
 
 
-async def _fetch(name, settings):
+async def _fetch(name, settings, *, session_keys=None):
     from llmcore.api import LLMCore
     from llmcore.providers.base import adapter_name
     from llmcore.providers.manager import ProviderManager
@@ -140,7 +140,7 @@ async def _fetch(name, settings):
     from wairu.credentials import llmcore_credential_options, require_compatible_provider_key
 
     adapter = _adapter(name, settings)
-    resolver = llmcore_credential_options(LLMCore.create).get("provider_api_key_resolver")
+    resolver = llmcore_credential_options(LLMCore.create, session_keys=session_keys).get("provider_api_key_resolver")
     manager = ProviderManager(
         {"providers": {name: settings}, "llmcore.default_provider": name},
         **({"api_key_resolver": resolver} if resolver else {}),
@@ -191,10 +191,10 @@ async def refresh_catalogs(session, name: str | None = None, *, client=None) -> 
         if _adapter(provider, settings) not in _LIVE_ADAPTERS:
             return CatalogRefresh(provider, problem="Live catalog is unavailable for this adapter. Bundled models are still available.")
         if states.get(provider) in {"missing", "locked"}:
-            return CatalogRefresh(provider, problem=f"Credentials required. Use /auth add {provider}.")
+            return CatalogRefresh(provider, problem=f"Credentials required. Use /auth add {provider} or /auth session {provider}.")
         async with batches:
             try:
-                models = await _fetch(provider, settings)
+                models = await _fetch(provider, settings, session_keys=getattr(session, "_session_provider_keys", None))
             except TimeoutError:
                 return CatalogRefresh(provider, problem="Model listing timed out.")
             except Exception as exc:
@@ -208,7 +208,7 @@ async def refresh_catalogs(session, name: str | None = None, *, client=None) -> 
     names = [name] if name is not None else [
         provider for provider, settings in sorted(config.items())
         if _adapter(provider, settings) in _LIVE_ADAPTERS
-        and states.get(provider) in {"configured key", "environment", "saved", "local", "no key required"}
+        and states.get(provider) in {"configured key", "environment", "saved", "session key", "local", "no key required"}
         and (_adapter(provider, settings) != "vllm" or settings.get("base_url"))
     ]
     if not names:

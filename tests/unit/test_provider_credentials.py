@@ -49,7 +49,10 @@ def session(monkeypatch):
     monkeypatch.setattr(credentials, "_provider_settings", lambda _session: settings)
     return SimpleNamespace(
         _ui=SimpleNamespace(prompt_provider_secret=AsyncMock(return_value="sample-keyring-value")),
-        _llmcore=SimpleNamespace(get_available_providers=lambda: ["openai"]),
+        _llmcore=SimpleNamespace(
+            get_available_providers=lambda: ["openai"],
+            get_provider=lambda _instance: SimpleNamespace(config={}, api_key="fixture-key"),
+        ),
         _ensure_provider_ready=AsyncMock(return_value=True),
     )
 
@@ -90,7 +93,10 @@ async def test_initial_key_remedies_unavailable_startup_client(vault, session, m
 @pytest.mark.asyncio
 async def test_keys_in_command_arguments_are_never_echoed_or_used(vault, session):
     prompt = session._ui.prompt_provider_secret
-    for args in ("add openai sample-leaked-token", "add SAMPLE_LEAKED_TOKEN", "remove sample-leaked-token"):
+    for args in (
+        "add openai sample-leaked-token", "add SAMPLE_LEAKED_TOKEN",
+        "session kimi sample-leaked-token", "remove sample-leaked-token",
+    ):
         assert "leaked" not in (await credentials.handle_credentials(session, args)).lower()
     prompt.assert_not_awaited()
     assert not vault.keys
@@ -124,6 +130,36 @@ def test_resolver_preserves_environment_and_rejects_changed_destination(vault, m
     reads = len(vault.reads)
     assert resolve("openai", "openai", {}) is None
     assert len(vault.reads) == reads
+
+
+@pytest.mark.asyncio
+async def test_session_key_is_destination_bound_and_visible_without_vault_access(vault, session, monkeypatch):
+    session._session_provider_keys = credentials.SessionProviderKeys()
+    vault.unavailable = True
+    result = await credentials.handle_credentials(session, "session kimi")
+    assert "interactive session" in result
+    session._ui.prompt_provider_secret.assert_awaited_once_with(
+        "Enter session-only key for kimi (https://api.moonshot.ai): ",
+    )
+    assert credentials.credential_states(session)["kimi"] == "session key"
+    assert "sample-keyring-value" not in (await credentials.handle_credentials(session, "list"))
+    assert not vault.keys and not vault.reads
+
+    def create(*, provider_api_key_resolver=None):
+        raise AssertionError("Only the resolver is needed")
+
+    resolve = credentials.llmcore_credential_options(
+        create, session_keys=session._session_provider_keys,
+    )["provider_api_key_resolver"]
+    assert resolve("openai", "openai", {}) is None
+    assert resolve("kimi", "kimi", {}) == "sample-keyring-value"
+    assert resolve("kimi", "kimi", {"base_url": "https://different.example/v1"}) is None
+    monkeypatch.setenv("MOONSHOT_API_KEY", "environment-fixture")
+    assert resolve("kimi", "kimi", {}) is None
+    assert credentials.credential_states(session)["kimi"] == "environment"
+    monkeypatch.delenv("MOONSHOT_API_KEY")
+    session._session_provider_keys.clear()
+    assert resolve("kimi", "kimi", {}) is None
 
 
 def test_secret_tool_uses_only_stdin_for_key(monkeypatch):

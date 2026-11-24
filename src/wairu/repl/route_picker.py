@@ -113,7 +113,7 @@ async def ensure_provider_credential(session, name: str) -> None:
     from wairu.credentials import credential_states, register_provider_credential
 
     if (await asyncio.to_thread(credential_states, session)).get(name) in _NEEDS_KEY:
-        saved, message = await register_provider_credential(session, name)
+        saved, message = await register_provider_credential(session, name, allow_session=True)
         if not saved:
             entry = configured_credential_env(session, name) if message != "Credential setup cancelled." else None
             raise ValueError(message + (f" You can export {entry} and reopen Wairu." if entry else ""))
@@ -127,13 +127,13 @@ def configured_credential_env(session, name: str) -> str | None:
 
 async def prepare_provider_selection(session, provider: str):
     """Load a catalog for a selected provider while the current route stays active."""
-    from wairu.credentials import require_compatible_provider_key
+    from wairu.credentials import compatible_provider_needs_key, require_compatible_provider_key
 
     await ensure_provider_credential(session, provider)
     llm = getattr(session, "_llmcore", None)
     if llm is None:
         return await _new_client(session, provider, None)
-    if provider not in llm.get_available_providers():
+    if provider not in llm.get_available_providers() or compatible_provider_needs_key(llm.get_provider(provider)):
         await session._ensure_provider_ready(provider)
     _, instance = _provider(llm, provider)
     require_compatible_provider_key(instance)

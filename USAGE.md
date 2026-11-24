@@ -3414,10 +3414,14 @@ saved effort, startup uses the configured route and explains why.
 
 `/auth` lists credential sources. `/login openai` or `/auth add openai`
 opens hidden key input. On Linux, Wairu saves it in the OS Secret Service
-vault. When the vault is unavailable, use the corresponding environment
-variable, such as `OPENAI_API_KEY`, and relaunch Wairu. `/logout openai`
-removes the vault entry. Reopen Wairu after changing a key for a provider
-that has already been initialized in the current session.
+vault. When the picker needs a key and the vault is unavailable or the saved
+key is locked, it offers hidden input for this interactive session. Use
+`/auth session openai` to choose that option directly. Wairu keeps that key
+in memory, bound to the configured provider and destination. Exported or
+configured keys retain precedence.
+
+`/logout openai` removes the vault entry. Reopen Wairu to replace a key
+already held by an authenticated client.
 
 `/usage [session|run|last]` separates saved conversation usage, process
 usage and the latest observed turn. It labels estimates and incomplete
