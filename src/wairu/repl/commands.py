@@ -539,7 +539,7 @@ class REPLCommandHandler:
 
     @command(
         "tower",
-        options=("assign", "base", "batch", "enroll", "graph", "land", "launch", "off", "on", "pause", "plan", "resume", "review", "run", "status", "stop", "teardown"),
+        options=("assign", "base", "batch", "draft", "enroll", "graph", "land", "launch", "off", "on", "pause", "plan", "resume", "review", "run", "status", "stop", "teardown"),
         help=(
             "Coordinate managed worktrees in this Git repository\n"
             "/tower [status]                         Show base and assignments\n"
@@ -550,6 +550,8 @@ class REPLCommandHandler:
             "/tower enroll ASSIGNMENT                Include an existing managed worktree\n"
             "/tower launch FILE [--apply DIGEST]     Review or launch parallel missions\n"
             "/tower plan FILE [--apply DIGEST]       Review a mission dependency graph\n"
+            "/tower draft --route INSTANCE:MODEL --budget ID [--owns PATH] -- OBJECTIVE\n"
+            "/tower draft list | show DRAFT | resume DRAFT | apply DRAFT DIGEST\n"
             "/tower graph [PLAN]                     Inspect planned missions and dependencies\n"
             "/tower run PLAN [--watch]               Launch ready missions and optionally watch for landings\n"
             "/tower pause PLAN                       Disarm new waves for a plan\n"

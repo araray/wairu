@@ -70,7 +70,10 @@ def _profile(tower, mission, workspace):
 
 
 def preview_plan(tower, path):
-    raw = read_manifest(path, "Tower plan")
+    return prepare_plan(tower, read_manifest(path, "Tower plan"))
+
+
+def prepare_plan(tower, raw, *, pinned_profile=None):
     if (not isinstance(raw, dict) or set(raw) != {"missions", "budget"}
             or not isinstance(raw["missions"], list) or not 1 <= len(raw["missions"]) <= MAX_TASKS):
         raise ValueError(f"Supply a workspace budget and one to {MAX_TASKS} missions")
@@ -97,7 +100,7 @@ def preview_plan(tower, path):
         missions.append({
             **{key: mission[key] for key in ("id", "objective", "route")}, "path": str(checkout),
             "owns": sorted({_owned_path(item) for item in mission["owns"]}), "depends": mission.get("depends", []),
-            **_profile(tower, mission, workspace),
+            **(_profile(tower, mission, workspace) if pinned_profile is None else pinned_profile),
         })
     _missions({"budget": raw["budget"], "missions": [_launch_item(mission, f"{i:032x}")
                                                    for i, mission in enumerate(missions, 1)]})
@@ -135,12 +138,16 @@ def _events(tower, identifier, *, allow_missing=False):
 
 
 def admit_plan(tower, path, digest):
+    return admit_prepared_plan(tower, digest, lambda: preview_plan(tower, path))
+
+
+def admit_prepared_plan(tower, digest, prepare):
     if not _DIGEST.fullmatch(digest):
         raise ValueError("Use the exact digest from /tower plan FILE")
     identifier = _plan_id(tower, digest)
     with tower.coordinator.claim():
         if not _events(tower, identifier, allow_missing=True):
-            _, proposal, observed = preview_plan(tower, path)
+            _, proposal, observed = prepare()
             if observed != digest:
                 raise ValueError("The Tower plan preview changed. Review /tower plan FILE again.")
             _append(tower, identifier, 0, "publish", _PUBLISHED, proposal)

@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import re
 import shlex
 from pathlib import Path
 
@@ -19,6 +20,9 @@ def is_tower_inspection(command: str) -> bool:
         return True
     if len(parts) == 3 and parts[0].casefold() in {"land", "review"}:
         return True
+    draft = [part.casefold() for part in parts[:2]]
+    if (len(parts) == 3 and draft == ["draft", "show"]) or (len(parts) == 2 and draft == ["draft", "list"]):
+        return True
     return not parts or (len(parts) == 1 and parts[0].casefold() in {"graph", "status", "teardown"})
 
 
@@ -26,6 +30,9 @@ def is_tower_runner(command: str) -> bool:
     parts = command.casefold().split(maxsplit=2)
     if len(parts) < 2:
         return False
+    if parts[1] == "draft":
+        subcommand = parts[2].split(maxsplit=1)[0] if len(parts) == 3 else ""
+        return subcommand not in {"show", "list", "apply"}
     if parts[1] == "assign" and len(parts) == 3:
         try:
             return any(word.partition("=")[0] in {"--reviewer-preset", "--review-budget"}
@@ -66,6 +73,8 @@ def tower_report(args: str, *, stop=None) -> str:
         return _land_command(tower, rest, stop)
     if action.lower() in {"graph", "plan"}:
         return _plan_command(tower, action.lower(), rest, stop)
+    if action.lower() == "draft":
+        return _draft_command(tower, rest, stop)
     if action.lower() == "pause":
         from wairu.sessions.tower_plans import set_paused
 
@@ -97,8 +106,11 @@ def tower_report(args: str, *, stop=None) -> str:
 async def run_tower(args: str, config_path, notify) -> str:
     from wairu.sessions.tower_missions import launch, resume
 
-    action, *rest = shlex.split(args)
     tower = Tower(await asyncio.to_thread(Worktrees, default_journal(), Path.cwd()))
+    leading, *payload = args.split(maxsplit=1)
+    if leading.casefold() == "draft":
+        return await _run_draft(tower, payload[0] if payload else "", config_path, notify)
+    action, *rest = shlex.split(args)
     if action.casefold() == "run":
         from wairu.sessions.tower_plans import run_plan
 
@@ -201,24 +213,98 @@ def _plan_command(tower, action, args, stop):
         raise ValueError("Use /tower graph [PLAN]")
     if len(args) == 1:
         identifier, plan, digest = preview_plan(tower, Path(args[0]))
-        lines = [f"Tower plan · {_display_ref(plan['target'])} · {plan['anchor']}",
-                 f"Plan {identifier} · budget {plan['budget']}"]
-        for mission in plan["missions"]:
-            lines.extend(("", f"{mission['id']} · {mission['route']}", mission["objective"],
-                          f"Checkout {mission['path']} · owns {', '.join(mission['owns'])}"))
-            if mission["depends"]:
-                lines.append(f"After {', '.join(mission['depends'])}")
-            if policy := mission.get("verification"):
-                lines.append(f"Checks {', '.join(check['name'] for check in policy['checks'])}")
-            if policy := mission.get("reviewers"):
-                lines.append(f"Council {policy['preset']['name']} · budget {policy['budget']}")
-        lines.extend(("", f"/tower plan {shlex.quote(args[0])} --apply {digest}"))
-        return "\n".join(lines)
+        return _render_plan(plan, identifier, f"/tower plan {shlex.quote(args[0])} --apply {digest}")
     if len(args) == 3 and args[1] == "--apply":
         if stop is not None and stop.is_set():
             raise ValueError("Tower plan admission cancelled")
         return _plan_status(admit_plan(tower, Path(args[0]), args[2]))
     raise ValueError("Use /tower plan FILE [--apply DIGEST]")
+
+
+def _render_plan(plan, identifier, apply):
+    lines = [f"Tower plan · {_display_ref(plan['target'])} · {plan['anchor']}",
+             f"Plan {identifier} · budget {plan['budget']}"]
+    for mission in plan["missions"]:
+        lines.extend(("", f"{mission['id']} · {mission['route']}", mission["objective"],
+                      f"Checkout {mission['path']} · owns {', '.join(mission['owns'])}"))
+        if mission["depends"]:
+            lines.append(f"After {', '.join(mission['depends'])}")
+        if policy := mission.get("verification"):
+            lines.append(f"Checks {', '.join(check['name'] for check in policy['checks'])}")
+        if policy := mission.get("reviewers"):
+            lines.append(f"Council {policy['preset']['name']} · budget {policy['budget']}")
+    lines.extend(("", apply))
+    return "\n".join(lines)
+
+
+def _draft_command(tower, args, stop):
+    from wairu.sessions.tower_drafts import accept_draft, draft_status, list_drafts
+
+    subcommand = args[0].casefold() if args else ""
+    if len(args) == 1 and subcommand == "list":
+        return "\n".join(f"{row['id']} · {row['state']} · {_display_ref(row['target'])}"
+                         for row in list_drafts(tower)) or "No Tower drafts."
+    if len(args) == 2 and subcommand == "show":
+        return _render_draft(draft_status(tower, args[1]))
+    if len(args) == 3 and subcommand == "apply":
+        if stop is not None and stop.is_set():
+            raise ValueError("Tower draft approval cancelled")
+        return _plan_status(accept_draft(tower, args[1], args[2]))
+    raise ValueError("Use /tower draft list, show DRAFT, or apply DRAFT DIGEST")
+
+
+async def _run_draft(tower, payload, config_path, notify):
+    from wairu.sessions.tower_drafts import generate_draft, resume_draft
+
+    if payload.casefold().split(maxsplit=1)[:1] == ["resume"]:
+        parts = payload.split()
+        if len(parts) != 2:
+            raise ValueError("Use /tower draft resume DRAFT")
+        return _render_draft(await resume_draft(tower, parts[1], config_path, notify))
+
+    for separator in re.finditer(r"(?<!\S)--\s+", payload):
+        try:
+            options_text = shlex.split(payload[:separator.start()])
+        except ValueError:
+            continue
+        objective = payload[separator.end():].strip()
+        break
+    else:
+        raise ValueError("Use /tower draft --route INSTANCE:MODEL --budget ID -- OBJECTIVE")
+    parser = argparse.ArgumentParser(prog="/tower draft", add_help=False, allow_abbrev=False, exit_on_error=False)
+    for flag in ("route", "worker-route", "budget", "root", "verifier-profile", "review-profile-from"):
+        parser.add_argument(f"--{flag}")
+    parser.add_argument("--owns", action="append", default=[])
+    parser.add_argument("--evidence", action="append", default=[])
+    try:
+        options, extras = parser.parse_known_args(options_text)
+    except argparse.ArgumentError as exc:
+        raise ValueError(str(exc)) from exc
+    if extras or not objective or not options.route or not options.budget:
+        raise ValueError("Use /tower draft --route INSTANCE:MODEL --budget ID -- OBJECTIVE")
+    profile = {key: value for key, value in {"verifier_profile": options.verifier_profile,
+                                             "review_profile_from": options.review_profile_from}.items() if value is not None}
+    draft = await generate_draft(tower, config_path, notify, objective=objective.strip(), route=options.route,
+                                 worker_route=options.worker_route, budget=options.budget, root=options.root,
+                                 owns=options.owns, evidence=options.evidence, profile=profile)
+    return _render_draft(draft)
+
+
+def _render_draft(view):
+    identifier, state = view["id"], view["state"]
+    lines = [f"Tower draft {identifier} · {state}"]
+    if service := view.get("service"):
+        lines.append(f"{service['instance']}:{service['model']} · {service['prompt_tokens']} input tokens · "
+                     f"{service['completion_tokens']} output tokens")
+    if view.get("recovery") == "saved_completion":
+        lines.append("Recovered the saved provider response.")
+    if state == "drafted":
+        lines.append(_render_plan(view["plan"], view["plan_id"], f"/tower draft apply {identifier} {view['sha256']}"))
+    if reason := view.get("reason"):
+        lines.append(reason)
+    if state in {"pending", "unconfirmed", "failed"}:
+        lines.append(f"/tower draft resume {identifier}")
+    return "\n".join(lines)
 
 
 def _plan_status(view):

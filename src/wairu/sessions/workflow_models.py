@@ -221,12 +221,13 @@ async def run_model(
     *,
     recovering: bool,
     schedule=None,
+    owner_scope: str = "workflow",
 ) -> dict:
     from llmcore.exceptions import LLMCoreError
     from llmcore.sessions import SessionInputPin
 
     model, key = request["model"], request["completion_key"]
-    owner = f"workflow/{run_id}/{key}"
+    owner = f"{owner_scope}/{run_id}/{key}"
     if item := request.get("item"):
         ledger = BudgetLedger(ledger.journal, ledger.workspace, owner_limit=(owner, item["max_spend_nusd"]))
     guard = await asyncio.to_thread(ledger.bind, model["budget"], owner, attempt_limit=1)

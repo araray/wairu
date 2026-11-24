@@ -4439,6 +4439,36 @@ new batches for that plan while its admitted workers can finish. Run the plan
 again to resume scheduling. `/tower off` disarms watchers at the next
 scheduling boundary. Plan receipts stay accessible through `/tower graph`.
 
+#### Draft a Tower plan from an objective
+
+Give Tower an objective and a budgeted planner route. The text after `--` is
+the objective, including any apostrophes or punctuation.
+
+```text
+/tower draft --route deepseek:deepseek-flash --budget ID --owns src/parser --owns docs -- Fix quoted tokens and document the behavior
+/tower draft show DRAFT
+/tower draft apply DRAFT DIGEST
+/tower run PLAN --watch
+```
+
+The planner gets a bounded inventory of paths at the selected Git commit.
+Use `--evidence PATH` to include committed reference files. `--owns` limits
+the proposed writes. Drafting uses one metered request with tools disabled.
+It creates a journaled proposal with missions, scoped paths, and dependencies.
+The apply command publishes the exact proposal after you review it. Running
+the plan is a separate action.
+
+Use `--worker-route INSTANCE:MODEL` to give the workers a different route.
+`--root DIR` selects the parent directory for planned checkouts. The default
+is the parent of the current checkout. `--verifier-profile FILE` pins checks
+for all missions. `--review-profile-from ASSIGNMENT` copies existing pinned
+checks and reviewers instead.
+
+Use `/tower draft list` to find recorded drafts. After an interruption,
+`/tower draft resume DRAFT` can adopt a saved provider response without
+sending it again. A change to the target commit calls for a new draft before
+approval.
+
 #### Review a finished Tower mission
 
 To enroll a mission for verification and independent council review, pin
