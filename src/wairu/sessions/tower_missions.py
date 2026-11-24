@@ -70,11 +70,13 @@ def _missions(specification):
         else:
             required = fields | {"assignment"}
             optional = {"kind", "deliverables"} if mission.get("kind") == "artifact" else set()
-            if (not required <= mission.keys() or mission.keys() - required - optional - {"auto_commit"}
+            if (not required <= mission.keys() or mission.keys() - required - optional - {"auto_commit", "auto_review"}
                     or not isinstance(mission["assignment"], str) or not _ID.fullmatch(mission["assignment"])):
                 raise ValueError("A writable mission needs a managed worktree assignment ID")
             if type(mission.get("auto_commit", False)) is not bool:
                 raise ValueError("Set auto_commit to a JSON boolean on a writable mission")
+            if type(mission.get("auto_review", False)) is not bool or (mission.get("auto_review") and mission.get("kind") == "artifact"):
+                raise ValueError("Set auto_review to a JSON boolean on a build mission")
             if mission.get("kind") == "artifact":
                 deliverables(mission.get("deliverables", []))
         _grant(mission["route"])
@@ -104,6 +106,8 @@ def preview_launch(tower: Tower, path: Path) -> OperatorSubmission:
 
 def _preview_launch(tower, specification, *, wave=None, findings=FINDINGS_PROTOCOL, survey_inputs=None,
                     finding_inputs=None):
+    from wairu.sessions.tower_reviews import review_profile_pins
+
     missions = _missions(specification)
     state, members = tower._snapshot()
     if not state["enabled"]:
@@ -112,7 +116,7 @@ def _preview_launch(tower, specification, *, wave=None, findings=FINDINGS_PROTOC
     workspace = str(Path.cwd().resolve())
     budget = specification["budget"]
     BudgetLedger(tower.journal, workspace).status(budget)
-    worktrees = []
+    worktrees, review_grants = [], {}
     for mission in missions:
         if mission.get("kind") == "survey":
             worktrees.append(None)
@@ -128,6 +132,11 @@ def _preview_launch(tower, specification, *, wave=None, findings=FINDINGS_PROTOC
                 if tower.worktrees.reviewer_profile(assignment):
                     raise ValueError("Use an artifact assignment without a pinned council policy")
                 deliverables(mission.get("deliverables", []), binding["owned_paths"])
+            if mission.get("auto_review"):
+                reserved = tower.worktrees._events(assignment)[0]["body"]
+                review_grants[mission["id"]] = review_profile_pins(
+                    reserved.get("verification_profile"), reserved.get("reviewer_profile"), workspace,
+                )
             worktrees.append(binding)
         except ValueError as exc:
             raise ValueError(f"Mission {mission['id']}. {exc}") from exc
@@ -140,6 +149,7 @@ def _preview_launch(tower, specification, *, wave=None, findings=FINDINGS_PROTOC
         **({"wave": wave} if wave else {}),
         **({"survey_inputs": survey_inputs} if survey_inputs else {}),
         **({"finding_inputs": finding_inputs} if finding_inputs else {}),
+        **({"review_grants": review_grants} if review_grants else {}),
     })
 
 
@@ -182,7 +192,7 @@ def validate_launch(opened, workspace, marker):
     fields = {"version", "tower", "repository", "workspace", "at", "base", "head", "budget", "missions", "worktrees"}
     if (set(marker) != {"version", "sha256", "tower"} or type(marker["version"]) is not int
             or not isinstance(plan, dict) or type(plan.get("version")) is not int or plan["version"] not in (1, 2)
-            or set(plan) - {"findings", "survey_inputs", "finding_inputs", "peer_messages", "artifact_revision"} != (
+            or set(plan) - {"findings", "survey_inputs", "finding_inputs", "peer_messages", "artifact_revision", "review_grants"} != (
                 fields | {"wave"} if plan["version"] == 2 else fields
             )
             or ("findings" in plan and (type(plan["findings"]) is not int or plan["findings"] != FINDINGS_PROTOCOL))
@@ -202,6 +212,12 @@ def validate_launch(opened, workspace, marker):
                 or type(wave["number"]) is not int or wave["number"] < 1):
             raise ValueError("Invalid Tower wave address")
     missions = _missions({key: plan[key] for key in ("budget", "missions")})
+    grants = plan.get("review_grants", {})
+    if (not isinstance(grants, dict) or grants.keys() != {mission["id"] for mission in missions if mission.get("auto_review")}
+            or any(not isinstance(pins, dict) or pins.keys() != {"verifier_profile_sha256", "reviewer_profile_sha256"}
+                   or any(not isinstance(value, str) or not _HASH.fullmatch(value) for value in pins.values())
+                   for pins in grants.values())):
+        raise ValueError("Invalid automatic Tower review grants")
     revision = "artifact_revision" in plan
     if "finding_inputs" in plan:
         selected = plan["finding_inputs"]
@@ -251,6 +267,8 @@ def validate_launch(opened, workspace, marker):
 
 
 def require_launch_admission(db, batch, marker):
+    from wairu.sessions.tower_reviews import review_profile_pins
+
     plan = marker["tower"]
     if batch != launch_id(plan["workspace"], marker["sha256"]):
         raise ValueError("The Tower launch does not match its reviewed batch ID")
@@ -277,6 +295,10 @@ def require_launch_admission(db, batch, marker):
         reserved = json.loads(row["body"]) if row else {}
         if reserved.get("target") != plan["base"]:
             raise ValueError("A reviewed Tower assignment targets a different branch")
+        if mission.get("auto_review") and plan["review_grants"][mission["id"]] != review_profile_pins(
+            reserved.get("verification_profile"), reserved.get("reviewer_profile"), plan["workspace"],
+        ):
+            raise ValueError("The assignment profiles differ from the reviewed Tower grant")
         if mission.get("kind") == "artifact":
             if reserved.get("reviewer_profile"):
                 raise ValueError("The artifact assignment has a pinned council policy")
@@ -303,10 +325,12 @@ def launch_record(tower, batch):
 def batch_status(tower, batch):
     from wairu.sessions.swarm_receipts import read_swarm
     from wairu.sessions.tower_auto_commit import attach_commit_states
+    from wairu.sessions.tower_auto_review import attach_review_states
 
     plan = launch_record(tower, batch)
     roster = read_swarm(tower.journal, plan["workspace"], batch)
     attach_commit_states(tower, plan, roster)
+    attach_review_states(tower, plan, roster)
     return plan, roster
 
 
@@ -323,9 +347,25 @@ async def _finish_commits(tower, batch, report=None, *, members=None, retry_bloc
         await publish_automatically(tower, batch, member)
     if pending:
         report = await asyncio.to_thread(batch_status, tower, batch)
-    if selected and await _seal_settled_batch(tower, report[0], report[1]):
-        return await asyncio.to_thread(batch_status, tower, batch)
     return report
+
+
+async def _finish_missions(tower, batch, config_path, notify, report=None, *, members=None, retry_blocked=False):
+    from wairu.sessions.tower_auto_review import ACTIVE_REVIEW_STATES, run_automatic_review
+
+    plan, roster = await _finish_commits(tower, batch, report, members=members, retry_blocked=retry_blocked)
+    selected = [row for row in roster["members"] if (row.get("auto_commit") or row.get("auto_review"))
+                and (members is None or row["ordinal"] in members)]
+    if selected and await _seal_settled_batch(tower, plan, roster):
+        plan, roster = await asyncio.to_thread(batch_status, tower, batch)
+    active = ACTIVE_REVIEW_STATES | {"blocked"} if retry_blocked else ACTIVE_REVIEW_STATES
+    reviews = [row["ordinal"] for row in selected if row.get("auto_review", {}).get("state") in active]
+    if reviews:
+        async with asyncio.TaskGroup() as jobs:
+            for member in reviews:
+                jobs.create_task(run_automatic_review(tower, batch, member, config_path, notify, retry_blocked=retry_blocked))
+        return await asyncio.to_thread(batch_status, tower, batch)
+    return plan, roster
 
 
 def _unclosed_success(roster):
@@ -368,7 +408,7 @@ async def launch(tower, path, digest, config_path, notify=None):
             tower.workspace, missions, specification["budget"], _peer_messages(specification),
         ):
             raise ValueError("The manifest differs from the original Tower launch")
-        return await _finish_commits(tower, batch, retry_blocked=True)
+        return await _finish_missions(tower, batch, config_path, notify, retry_blocked=True)
     submission = await asyncio.to_thread(_preview_launch, tower, specification)
     if submission.sha256 != digest:
         raise ValueError("The Tower launch preview changed. Review /tower launch FILE again.")
@@ -379,7 +419,7 @@ async def launch_submission(tower, submission, config_path, notify=None):
     plan = submission.tower_plan
     batch = submission.batch
     if await asyncio.to_thread(operator_manifest, tower.journal, plan["workspace"], batch, submission=submission):
-        return await _finish_commits(tower, batch, retry_blocked=True)
+        return await _finish_missions(tower, batch, config_path, notify, retry_blocked=True)
     if plan.get("wave"):
         from wairu.sessions.tower_plans import check_wave_base
 
@@ -393,13 +433,13 @@ async def launch_submission(tower, submission, config_path, notify=None):
     if notify is not None:
         notify(f"Starting Tower batch {batch}")
 
-    async def dispatch(swarm):
-        return await swarm.run(**args, _operator_submission=submission)
+    async def dispatch(swarm, completed):
+        return await swarm.run(**args, _operator_submission=submission, _tower_completed=completed)
 
-    result = await _coordinate(tower, plan, config_path, dispatch)
+    result = await _coordinate(tower, plan, config_path, dispatch, notify)
     if "batch_id" not in result:
         raise ValueError(result.get("error", "Tower mission admission was refused"))
-    return await _finish_commits(tower, batch)
+    return await _finish_missions(tower, batch, config_path, notify)
 
 
 async def resume(tower, batch, generation, members, retry_unknown, config_path, notify=None):
@@ -410,36 +450,38 @@ async def resume(tower, batch, generation, members, retry_unknown, config_path, 
         raise ValueError(f"Resume this Tower launch from {plan['workspace']}")
     if roster["generation"] != generation:
         raise ValueError(f"Stale generation {generation}. This Tower batch is on generation {roster['generation']}")
-    commits = {row["ordinal"] for row in roster["members"] if row.get("auto_commit")
+    settled = {row["ordinal"] for row in roster["members"] if (row.get("auto_commit") or row.get("auto_review"))
                and (members is None or row["ordinal"] in members)}
-    if commits:
-        remaining = None if members is None else [member for member in members if member not in commits]
+    if settled:
+        remaining = None if members is None else [member for member in members if member not in settled]
         if members is not None and (len(set(members)) != len(members)
                                     or any(type(member) is not int or member < 1 for member in members)):
             raise ValueError("Select each positive member ordinal at most once")
         if remaining:
             select_retry_members(roster, remaining, retry_unknown)
-        recovered = await _finish_commits(tower, batch, (plan, roster), members=commits, retry_blocked=True)
+        recovered = await _finish_missions(tower, batch, config_path, notify, (plan, roster), members=settled, retry_blocked=True)
         if remaining == [] or (remaining is None and not any(retry_candidate(row) for row in roster["members"])):
             return recovered
         members = remaining
     if notify is not None:
         notify(f"Resuming Tower batch {batch}")
 
-    async def recover(swarm):
-        return await swarm.resume(batch, generation=generation, members=members, retry_unknown=retry_unknown)
+    async def recover(swarm, completed):
+        return await swarm.resume(batch, generation=generation, members=members, retry_unknown=retry_unknown,
+                                  _tower_completed=completed)
 
-    result = await _coordinate(tower, plan, config_path, recover)
+    result = await _coordinate(tower, plan, config_path, recover, notify)
     if "batch_id" not in result:
         raise ValueError(result.get("error", "Tower mission recovery was refused"))
-    return await _finish_commits(tower, batch, members=members)
+    return await _finish_missions(tower, batch, config_path, notify, members=members)
 
 
-async def _coordinate(tower, plan, config_path, action):
+async def _coordinate(tower, plan, config_path, action, notify):
     from llmcore.exceptions import LLMCoreError
 
     from wairu.cli.main import _load_toml_config
     from wairu.sessions.goal_runner import goal_model_client
+    from wairu.sessions.tower_auto_review import run_automatic_review
 
     args = _arguments(plan)
     instance, model = split_route(args["member_models"][0])
@@ -453,6 +495,12 @@ async def _coordinate(tower, plan, config_path, action):
                 tower_survey_only="member_worktrees" not in args,
                 allow_peers=plan.get("peer_messages", False),
             )
-            return await action(swarm)
+            if not plan.get("review_grants"):
+                return await action(swarm, None)
+            async with asyncio.TaskGroup() as jobs:
+                def completed(batch, member):
+                    jobs.create_task(run_automatic_review(tower, batch, member, config_path, notify))
+
+                return await action(swarm, completed)
     except LLMCoreError as exc:
         raise ValueError("The Tower worker model client could not be initialized or recovered") from exc

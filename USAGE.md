@@ -4796,6 +4796,25 @@ checks and council results are reused. `/tower batch BATCH` displays the
 handoff state. A reviewed handoff retains the verifier receipts and council
 recommendation for `wairu worktree review` and `wairu worktree prepare`.
 
+Add `"auto_review": true` to a build mission to enroll its first committed
+candidate in the pinned checks and council. For a plan, use
+`"review_profile_from": "ASSIGNMENT"` to copy both profiles. Drafts accept
+`/tower draft --auto-review --review-profile-from ASSIGNMENT` with the usual
+route, budget and objective. The launch preview records the opt-in and pins
+both profiles.
+
+With `"auto_commit": true`, verification begins as soon as the worker's
+assignment commit is published, even while siblings are running. With a
+manual commit of the exact submitted files, `--watch` picks it up, or you can
+repeat the plan run or resume that member. The grant covers one candidate
+on the reviewed base. A rebase uses the ordinary fresh review preview.
+
+If Wairu exits during an automatic review, repeat the launch or plan run, or
+use `/tower resume BATCH --generation G --member N` for the finished writer.
+Recovery reopens the same handoff and reuses settled checks and ballots. The
+batch, graph and timeline link the outcome to its exact commit. Owner approval
+and landing follow the existing commands.
+
 #### Integrate a reviewed Tower mission
 
 From the checkout on the selected Tower base branch, use the sequence of its

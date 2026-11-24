@@ -10,6 +10,7 @@ from wairu.sessions.journal import JournalWriter, UninitializedJournal
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_retry import retry_candidate
 from wairu.sessions.tower_auto_commit import describe_commit
+from wairu.sessions.tower_auto_review import ACTIVE_REVIEW_STATES, describe_review
 from wairu.sessions.tower_missions import batch_status
 
 BATCH_PAGE_SIZE = 8
@@ -61,14 +62,18 @@ def _batch(tower, record, budgets):
         state = worker["state"]
         kind = mission.get("kind", "build")
         commit = worker.get("auto_commit")
+        review = worker.get("auto_review")
         address = f"{identifier} {ordinal}"
         if successor := worker.get("continued_as"):
             state = "continued"
             action = f"wairu swarm status {successor.partition('/')[0]}"
         elif open_batch and running and state in {"queued", "started"}:
             action = f"/tower stop {address} {roster['generation']}"
-        elif (not running and retry_candidate(worker)) or (commit and commit["state"] != "committed"):
+        elif ((not running and retry_candidate(worker)) or (commit and commit["state"] != "committed")
+              or (review and review["state"] in ACTIVE_REVIEW_STATES | {"blocked"})):
             action = f"/tower resume {identifier} --generation {roster['generation']} --member {ordinal}"
+        elif review and review["state"] == "awaiting_commit":
+            action = f"/tower commit {address}"
         elif state == "completed":
             operation = {"survey": "survey", "artifact": "artifact", "build": "review"}[kind]
             action = f"/tower {operation} {address}"
@@ -76,7 +81,7 @@ def _batch(tower, record, budgets):
             action = None
         inbox.update(message["state"] for message in worker.get("messages", ()))
         members.append({"id": mission["id"], "kind": kind, "ordinal": ordinal, "state": state, "route": mission["route"],
-                        "action": action, **({"commit": commit} if commit else {})})
+                        "action": action, **({"commit": commit} if commit else {}), **({"review": review} if review else {})})
     key = workspace, budget
     if key not in budgets:
         try:
@@ -108,6 +113,8 @@ def batch_detail(batch):
         lines.append(f"{member['ordinal']}. {member['id']} · {member['kind']} · {member['state']} · {member['route']}")
         if commit := member.get("commit"):
             lines.append(f"   {describe_commit(commit)}")
+        if review := member.get("review"):
+            lines.append(f"   {describe_review(review)}")
         if member["action"]:
             lines.append(f"   {member['action']}")
     return "\n".join(lines)

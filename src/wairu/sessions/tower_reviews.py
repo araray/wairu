@@ -16,8 +16,13 @@ from wairu.sessions.worktree_retirement import require_active_assignment, worktr
 _CATEGORY = "tower-review"
 
 
-def _source(tower, batch, member):
-    plan, roster = batch_status(tower, batch)
+def review_profile_pins(verifier, reviewers, workspace):
+    if not verifier or not reviewers or reviewers.get("version") != 2 or reviewers.get("workspace") != workspace:
+        raise ValueError("Automatic Tower review requires pinned checks and a destination-bound council in this workspace")
+    return {"verifier_profile_sha256": verifier["sha256"], "reviewer_profile_sha256": reviewers["sha256"]}
+
+
+def _review_subject(plan, roster, member):
     if not 1 <= member <= len(roster["members"]):
         raise ValueError("Choose a member ordinal from /tower batch BATCH")
     if plan["missions"][member - 1].get("kind") == "artifact":
@@ -30,7 +35,7 @@ def _source(tower, batch, member):
         raise ValueError("Inspect a survey result with /tower survey BATCH MEMBER")
     checkpoint = worker_settlement(binding, row["result"])
     return binding["assignment"], {
-        "batch": batch, "member": member, "generation": row.get("generation", 1),
+        "batch": roster["batch_id"], "member": member, "generation": row.get("generation", 1),
         "workspace": plan["workspace"], "checkpoint": checkpoint,
     }
 
@@ -65,7 +70,7 @@ def _proposal(tower, source, pins, details, evidence):
 
 
 def preview_review(tower, batch, member):
-    assignment, source = _source(tower, batch, member)
+    assignment, source = _review_subject(*batch_status(tower, batch), member)
     checkpoint, evidence = _submission(tower, assignment, source)
     with tower.worktrees.handoff_submission(assignment, checkpoint) as (pins, details):
         with tower.journal.transaction() as db:
@@ -93,28 +98,41 @@ def admit_review(tower, batch, member, digest):
             raise ValueError("The reviewed handoff belongs to a different Tower member")
         return queue.show(receipt["handoff"])
 
-    assignment, source = _source(tower, batch, member)
+    assignment, source = _review_subject(*batch_status(tower, batch), member)
     checkpoint, evidence = _submission(tower, assignment, source)
     with tower.worktrees.handoff_submission(assignment, checkpoint) as (pins, details):
         proposal = _proposal(tower, source, pins, details, evidence)
         if contract_digest(proposal) != digest:
             raise ValueError("The Tower review preview changed. Run /tower review BATCH MEMBER again.")
         with tower.journal.transaction(write=True) as db:
-            _check_source(db, assignment, source)
-            job = queue.enqueue_pinned(db, pins)
-            tower.journal.append_in_transaction(
-                db, stream=stream, workspace=tower.workspace, parent=batch, category=_CATEGORY,
-                expected_tail=0, command="handoff", kind="tower.reviewed_candidate",
-                body={"proposal": proposal, "handoff": job},
-            )
+            job = _enqueue_review(tower, db, queue, proposal)
     return queue.show(job)
 
 
+def _enqueue_review(tower, db, queue, proposal):
+    source, pins = proposal["source"], proposal["pins"]
+    _check_source(db, pins["assignment"], source)
+    job = queue.enqueue_pinned(db, pins)
+    digest = contract_digest(proposal)
+    stream = uuid5(NAMESPACE_URL, f"wairu:tower-review:{tower.coordinator.id}:{digest}").hex
+    tower.journal.append_in_transaction(
+        db, stream=stream, workspace=tower.workspace, parent=source["batch"], category=_CATEGORY,
+        expected_tail=0, command="handoff", kind="tower.reviewed_candidate",
+        body={"proposal": proposal, "handoff": job},
+    )
+    return job
+
+
 async def run_review(tower, batch, member, digest, config_path, notify):
+    job = await asyncio.to_thread(admit_review, tower, batch, member, digest)
+    return await run_handoff(tower, job, config_path, notify)
+
+
+async def run_handoff(tower, job, config_path, notify=None):
     from wairu.cli.commands.worktree_handoff import review_handoff
 
-    job = await asyncio.to_thread(admit_review, tower, batch, member, digest)
-    notify(f"Tower handoff {job['id']} · {job['state']}")
+    if notify is not None:
+        notify(f"Tower handoff {job['id']} · {job['state']}")
 
     async def review(state, receipts):
         return await review_handoff(state, receipts, config_path)

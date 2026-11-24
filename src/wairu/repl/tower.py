@@ -86,7 +86,7 @@ def tower_report(args: str, *, stop=None) -> str:
     if action.lower() == "launch" and len(rest) == 1:
         from wairu.sessions.tower_missions import preview_launch
 
-        return _launch_preview(rest[0], preview_launch(tower, Path(rest[0])))
+        return _launch_preview(tower, rest[0], preview_launch(tower, Path(rest[0])))
     if action.lower() == "batch" and len(rest) == 1:
         from wairu.sessions.tower_missions import batch_status
 
@@ -216,7 +216,7 @@ async def run_tower(args: str, config_path, notify) -> str:
     return _batch(*await resume(tower, opts.batch, opts.generation, opts.member, opts.retry_unknown, config_path, notify))
 
 
-def _launch_preview(path, submission):
+def _launch_preview(tower, path, submission):
     plan = submission.tower_plan
     lines = [f"Tower launch · {_display_ref(plan['base'])} · {plan['head']}",
              f"Batch {submission.batch} · budget {plan['budget']}"]
@@ -229,6 +229,10 @@ def _launch_preview(path, submission):
                           f"Owns {', '.join(binding['owned_paths'])}"))
             if mission.get("auto_commit"):
                 lines.append("Automatically commit the settled worker files")
+            if mission.get("auto_review"):
+                lines.append("Automatically run pinned checks and council review for this build")
+                reservation = tower.worktrees._events(binding["assignment"])[0]["body"]
+                lines.extend(_profile_lines(reservation["verification_profile"], reservation["reviewer_profile"]))
         else:
             lines.append(f"Survey scope {', '.join(mission['scope'])}")
         lines.append(mission["objective"])
@@ -242,6 +246,7 @@ def _launch_preview(path, submission):
 
 def _batch(plan, roster):
     from wairu.sessions.tower_auto_commit import describe_commit
+    from wairu.sessions.tower_auto_review import ACTIVE_REVIEW_STATES, describe_review
 
     lines = [f"Tower batch {roster['batch_id']} · {roster['state']} · generation {roster['generation']}"]
     if revision := plan.get("artifact_revision"):
@@ -256,14 +261,18 @@ def _batch(plan, roster):
         lines.append(f"{worker['ordinal']}. {mission['id']} · {worker['state']} · {mission['route']}")
         result = worker.get("result", {})
         commit = worker.get("auto_commit")
+        review = worker.get("auto_review")
         if result.get("worktree_checkpoint"):
             lines.append(f"  Checkout ready for inspection · {worker['worktree']['path']}")
             if not commit and not worker.get("continued_as"):
                 lines.append(f"  Commit settled files · /tower commit {roster['batch_id']} {worker['ordinal']}")
         if commit:
             lines.append(f"  {describe_commit(commit)}")
-            if commit["state"] != "committed":
-                lines.append(f"  /tower resume {roster['batch_id']} --generation {roster['generation']} --member {worker['ordinal']}")
+        if review:
+            lines.append(f"  {describe_review(review)}")
+        if ((commit and commit["state"] != "committed")
+                or (review and review["state"] in ACTIVE_REVIEW_STATES | {"blocked"})):
+            lines.append(f"  /tower resume {roster['batch_id']} --generation {roster['generation']} --member {worker['ordinal']}")
         if detail := result.get("error") or result.get("summary"):
             lines.append(f"  {detail}")
         if mission.get("kind") == "survey" and worker["state"] == "completed":
@@ -672,6 +681,8 @@ def _render_plan(plan, identifier, apply):
             lines.append(f"Checkout {mission['path']} · owns {', '.join(mission['owns'])}")
             if mission.get("auto_commit"):
                 lines.append("Automatically commit the settled worker files")
+            if mission.get("auto_review"):
+                lines.append("Automatically run pinned checks and council review for this build")
         if mission.get("kind") == "artifact":
             lines.append("Owner artifact acceptance")
             if keys := mission.get("deliverables"):
@@ -680,12 +691,16 @@ def _render_plan(plan, identifier, apply):
             lines.append(f"After {', '.join(mission['depends'])}")
         if attached := mission.get("findings"):
             lines.append(f"Findings {', '.join(attached)}")
-        if policy := mission.get("verification"):
-            lines.append(f"Checks {', '.join(check['name'] for check in policy['checks'])}")
-        if policy := mission.get("reviewers"):
-            lines.append(f"Council {policy['preset']['name']} · budget {policy['budget']}")
+        lines.extend(_profile_lines(mission.get("verification"), mission.get("reviewers")))
     lines.extend(("", apply))
     return "\n".join(lines)
+
+
+def _profile_lines(verifier, council):
+    if verifier:
+        yield f"Checks {', '.join(check['name'] for check in verifier['checks'])}"
+    if council:
+        yield f"Council {council['preset']['name']} · budget {council['budget']}"
 
 
 def _draft_command(tower, args, stop):
@@ -732,6 +747,7 @@ async def _run_draft(tower, payload, config_path, notify):
     parser.add_argument("--finding", action="append", default=[])
     parser.add_argument("--peer-messages", action="store_true")
     parser.add_argument("--auto-commit", action="store_true")
+    parser.add_argument("--auto-review", action="store_true")
     try:
         options, extras = parser.parse_known_args(options_text)
     except argparse.ArgumentError as exc:
@@ -744,7 +760,8 @@ async def _run_draft(tower, payload, config_path, notify):
                                  worker_route=options.worker_route, budget=options.budget, root=options.root,
                                  owns=options.owns, reads=options.reads, kinds=options.kind,
                                  survey_route=options.survey_route, evidence=options.evidence, profile=profile,
-                                 findings=options.finding, peer_messages=options.peer_messages, auto_commit=options.auto_commit)
+                                 findings=options.finding, peer_messages=options.peer_messages,
+                                 auto_commit=options.auto_commit, auto_review=options.auto_review)
     return _render_draft(draft)
 
 
@@ -767,6 +784,7 @@ def _render_draft(view):
 
 def _plan_status(view):
     from wairu.sessions.tower_auto_commit import describe_commit
+    from wairu.sessions.tower_auto_review import describe_review
 
     state = "complete" if view["complete"] else "open" if view["active"] else "paused"
     lines = [f"Tower plan {view['id']} · {state} · {_display_ref(view['target'])}"]
@@ -786,6 +804,8 @@ def _plan_status(view):
             lines.append(f"  Findings {', '.join(attached)}")
         if commit := row.get("commit"):
             lines.append(f"  {describe_commit(commit)}")
+        if review := row.get("review"):
+            lines.append(f"  {describe_review(review)}")
         if row["state"] in {"awaiting acceptance", "changes requested"}:
             lines.append(f"  /tower artifact {row['batch']} {row['member']}")
         if row["state"] == "revision awaiting commit":

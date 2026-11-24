@@ -235,6 +235,8 @@ def tower_timeline_in(db, receipt, manifest, rows, member):
                  "base": plan["head"], "target": plan["base"], **plan.get("wave", {})}
         if manifest.get("peer_messages"):
             facts["peer_messages"] = "enabled"
+        if mission.get("auto_review"):
+            facts["automatic_review"] = "enabled"
         if revision := plan.get("artifact_revision"):
             facts["revision_source"] = "/".join(map(str, revision["source"]))
             facts["before"] = revision["head"]
@@ -259,6 +261,7 @@ def format_tower_event(entry):
     for key, label in (("generation", "Generation"), ("worker_result", "Worker result #"), ("assignment", "Assignment"),
                        ("mission_kind", "Kind"), ("route", "Route"), ("plan", "Plan"), ("number", "Wave"),
                        ("peer_messages", "Peer observations"),
+                       ("automatic_review", "Automatic review"),
                        ("revision_source", "Artifact revision source"),
                        ("target", "Target"), ("base", "Base"), ("head", "Head"), ("before", "Before"), ("onto", "Onto"),
                        ("rebased_from", "Rebased from"), ("conflicts", "Conflicts"), ("handoff", "Handoff"),

@@ -898,6 +898,7 @@ class LocalSwarm:
         _delegating_worker: RecordedWorker | None = None,
         _delegated_system: str | None = None,
         _operator_submission: OperatorSubmission | None = None,
+        _tower_completed=None,
     ) -> dict[str, Any]:
         if reason := self._unavailable():
             return {"ok": False, "error": reason}
@@ -1253,6 +1254,7 @@ class LocalSwarm:
                     worktree_scope=worktree_scope,
                     worktree_system=worktree_manifest.get("worktree_system"),
                     tower_plan=_operator_submission.tower_plan if tower_launch else None,
+                    tower_completed=_tower_completed if tower_launch else None,
                 )
         except (GoalConversationBusy, GoalRevisionChanged):
             raise
@@ -1303,6 +1305,7 @@ class LocalSwarm:
         recover_effect: dict | None = None,
         goal_effect: dict | None = None,
         goal_at: int | None = None,
+        _tower_completed=None,
     ) -> dict[str, Any]:
         """Operator-only recovery. Finished members retain their original receipts."""
         if reason := self._unavailable():
@@ -1599,6 +1602,7 @@ class LocalSwarm:
                     recorded_parent=parent_effect is not None,
                     workflow_review=workflow_review,
                     tower_plan=manifest.get("operator_submission", {}).get("tower"),
+                    tower_completed=_tower_completed,
                 )
         except CoordinatorBusy as exc:
             return {"ok": False, "error": str(exc), **({"retry_pending": True} if retry_request else {})}
@@ -1854,6 +1858,7 @@ class LocalSwarm:
         worktree_system: str | None = None,
         workflow_review: dict | None = None,
         tower_plan: dict | None = None,
+        tower_completed=None,
     ) -> dict[str, Any]:
         state = "failed"
         parent_result = None
@@ -1884,13 +1889,16 @@ class LocalSwarm:
             await receipt.member_event(
                 ordinal, result, **({"stream_origin": stream_origins[ordinal]} if stream_origins else {}),
             )
-            if (commit_lock is not None and result and result.ok and not result.cancelled
-                    and not result.recovery_state and tower_plan["missions"][ordinal - 1].get("auto_commit")):
-                from wairu.sessions.tower import Tower
-                from wairu.sessions.tower_auto_commit import publish_automatically
+            if tower_plan and result and result.ok and not result.cancelled and not result.recovery_state:
+                mission = tower_plan["missions"][ordinal - 1]
+                if commit_lock is not None and mission.get("auto_commit"):
+                    from wairu.sessions.tower import Tower
+                    from wairu.sessions.tower_auto_commit import publish_automatically
 
-                async with commit_lock:
-                    await publish_automatically(Tower(checkouts[ordinal].worktrees), receipt.id, ordinal)
+                    async with commit_lock:
+                        await publish_automatically(Tower(checkouts[ordinal].worktrees), receipt.id, ordinal)
+                if tower_completed is not None and mission.get("auto_review"):
+                    tower_completed(receipt.id, ordinal)
 
         async def requested_stops() -> set[int]:
             requests = await asyncio.to_thread(

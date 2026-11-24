@@ -55,8 +55,7 @@ def _launch_item(mission, assignment):
     item = {key: mission[key] for key in ("id", "objective", "route")}
     if mission.get("kind") == "survey":
         return {**item, "kind": "survey", "scope": mission["scope"]}
-    if "auto_commit" in mission:
-        item["auto_commit"] = mission["auto_commit"]
+    item.update({policy: mission[policy] for policy in ("auto_commit", "auto_review") if policy in mission})
     if mission.get("kind") == "artifact":
         return {**item, "kind": "artifact", "assignment": assignment, "deliverables": mission["deliverables"]}
     return {**item, "assignment": assignment}
@@ -96,7 +95,7 @@ def prepare_plan(tower, raw, *, pinned_profile=None, selected_findings=None):
     workspace = str(Path.cwd().resolve())
     common = {"id", "objective", "route"}
     required = common | {"path", "owns"}
-    optional = {"depends", "verifier_profile", "review_profile_from", "kind", "findings", "auto_commit"}
+    optional = {"depends", "verifier_profile", "review_profile_from", "kind", "findings", "auto_commit", "auto_review"}
     missions, paths = [], []
     for mission in raw["missions"]:
         if (not isinstance(mission, dict) or not common <= mission.keys()
@@ -132,6 +131,10 @@ def prepare_plan(tower, raw, *, pinned_profile=None, selected_findings=None):
         paths.append(checkout)
         owns = sorted({_owned_path(item) for item in mission["owns"]})
         profile = _profile(tower, mission, workspace) if pinned_profile is None else pinned_profile
+        if mission.get("auto_review"):
+            from wairu.sessions.tower_reviews import review_profile_pins
+
+            review_profile_pins(profile.get("verification"), profile.get("reviewers"), workspace)
         artifact = {}
         if kind == "artifact":
             if pinned_profile is not None:
@@ -142,7 +145,7 @@ def prepare_plan(tower, raw, *, pinned_profile=None, selected_findings=None):
         missions.append({
             **{key: mission[key] for key in ("id", "objective", "route")}, "path": str(checkout),
             "owns": owns, "depends": mission.get("depends", []), **profile, **artifact, **links,
-            **({"auto_commit": mission["auto_commit"]} if "auto_commit" in mission else {}),
+            **{policy: mission[policy] for policy in ("auto_commit", "auto_review") if policy in mission},
         })
     if selected_findings and {key for mission in missions for key in mission.get("findings", [])} != selected_findings.keys():
         raise ValueError("Every selected finding needs at least one follow-up mission")
@@ -284,6 +287,8 @@ def _view(tower, identifier, events, *, historical_landings=False):
             row["state"] = worker["state"]
             if commit := worker.get("auto_commit"):
                 row["commit"] = commit
+            if review := worker.get("auto_review"):
+                row["review"] = review
             if row["state"] != "completed":
                 continue
             if row.get("kind") == "survey":
@@ -467,6 +472,11 @@ def require_wave_launch(db, batch, marker):
               if mission["id"] in wave["missions"]}
     if grants != {mission["id"]: mission.get("auto_commit", False) for mission in plan["missions"]}:
         raise ValueError("The automatic commit grants differ from the reviewed Tower plan")
+    review_grants = {mission["id"]: {"verifier_profile_sha256": mission["verification"]["sha256"],
+                                     "reviewer_profile_sha256": mission["reviewers"]["sha256"]}
+                     for mission in source_plan["missions"] if mission["id"] in wave["missions"] and mission.get("auto_review")}
+    if review_grants != plan.get("review_grants", {}):
+        raise ValueError("The automatic review grants differ from the reviewed Tower plan")
     if _finding_inputs(source_plan, wave["missions"]) != plan.get("finding_inputs", {}):
         raise ValueError("The finding evidence differs from the reviewed Tower plan")
     if plan.get("survey_inputs") or any(pin.get("kind") == "survey" for pin in wave["prerequisites"].values()):
@@ -532,7 +542,8 @@ async def run_plan(tower, identifier, config_path, notify, *, watch=False):
 
 
 async def _run_plan(tower, identifier, config_path, notify, watch):
-    from wairu.sessions.tower_missions import _finish_commits
+    from wairu.sessions.tower_auto_review import ACTIVE_REVIEW_STATES
+    from wairu.sessions.tower_missions import _finish_missions
 
     last = None
     retry_blocked = True
@@ -540,11 +551,16 @@ async def _run_plan(tower, identifier, config_path, notify, watch):
         view = await asyncio.to_thread(plan_status, tower, identifier)
         if view["complete"] or not view["active"]:
             return view
-        states = {"pending", "blocked", "committed"} if retry_blocked else {"pending"}
-        commits = [row for row in view["missions"] if row.get("commit", {}).get("state") in states and "proof" not in row]
-        if commits:
-            for row in commits:
-                await _finish_commits(tower, row["batch"], members=(row["member"],), retry_blocked=retry_blocked)
+        commit_states = {"pending", "blocked", "committed"} if retry_blocked else {"pending"}
+        review_states = ACTIVE_REVIEW_STATES | {"blocked"} if retry_blocked else ACTIVE_REVIEW_STATES
+        pending = {}
+        for row in view["missions"]:
+            if "proof" not in row and (row.get("commit", {}).get("state") in commit_states
+                                       or row.get("review", {}).get("state") in review_states):
+                pending.setdefault(row["batch"], set()).add(row["member"])
+        if pending:
+            for batch, members in pending.items():
+                await _finish_missions(tower, batch, config_path, notify, members=members, retry_blocked=retry_blocked)
             view = await asyncio.to_thread(plan_status, tower, identifier)
             if view["complete"] or not view["active"]:
                 return view
