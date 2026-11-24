@@ -2,7 +2,8 @@
 
 import asyncio
 import hashlib
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
+from io import BytesIO
 from pathlib import Path
 from uuid import UUID
 
@@ -63,6 +64,15 @@ class ArtifactAccess:
 
     async def export(self, artifact_id, destination: Path, *, expected=None) -> dict:
         """Publish a fresh file after checking the full retained digest."""
+        return await self._receive(artifact_id, stage_new_private_file(destination), expected=expected)
+
+    async def read_full(self, artifact_id, *, expected: str, max_bytes: int) -> tuple[dict, bytes]:
+        """Return a complete verified payload under the caller's memory limit."""
+        with BytesIO() as buffer:
+            record = await self._receive(artifact_id, nullcontext(buffer), expected=expected, max_bytes=max_bytes)
+            return record, buffer.getvalue()
+
+    async def _receive(self, artifact_id, sink_context, *, expected, max_bytes=None):
         identifier = UUID(artifact_id).hex
         params = {"expected": expected} if expected is not None else {}
         async with self._connection() as call:
@@ -70,14 +80,16 @@ class ArtifactAccess:
                                artifact_id=identifier, **params)
             transfer, record = validate_artifact_transfer(reply, self.kind, self.stream_id, identifier, expected)
             size = record["retained_bytes"]
+            if max_bytes is not None and size > max_bytes:
+                raise ValueError("The retained artifact exceeds the read byte limit")
             digest = hashlib.sha256()
-            with stage_new_private_file(destination) as sink:
+            with sink_context as sink:
                 for offset in range(0, size, TRANSFER_CHUNK):
                     page = await call("artifact.transfer.page", transfer_id=transfer, offset=offset)
                     data = decode_artifact_transfer_page(page, transfer, offset, size)
                     digest.update(data)
                     if sink.write(data) != len(data):
-                        raise OSError("Short write to artifact export")
+                        raise OSError("Short write to artifact destination")
                 if digest.hexdigest() != record["sha256"]:
-                    raise HostConnectionError("Exported artifact digest differs from its receipt")
+                    raise HostConnectionError("Transferred artifact digest differs from its receipt")
         return record

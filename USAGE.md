@@ -3755,6 +3755,12 @@ digest from your reviewed catalog row to pin that revision. The list, open,
 and export commands accept `--socket PATH` for a companion host in the same
 workspace. Whole-file export requires a host that supports artifact transfers.
 
+In the AVUI browser, open a retained PNG, JPEG, GIF, or WebP to see a verified
+still image. Previews use the first frame of an animation and fit the terminal.
+The preview accepts up to 20 MiB, with at most 24 million pixels and 8,192 pixels
+per side. **View verified bytes** opens the digest and byte ranges for the same
+artifact. Image previews use Pillow from the `tui` extra.
+
 ### goal
 
 ```bash

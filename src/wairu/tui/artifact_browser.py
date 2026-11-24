@@ -5,10 +5,27 @@ import codecs
 import unicodedata
 
 from avui import Application
+from avui.backend import ColorLevel
+from avui.core import Visibility
 from avui.layout import Length
 from avui.widget import WidgetConfig
-from avui.widgets import Label, Stack, TextBuffer, TextBufferConfig, TextView, TextWrap
+from avui.widgets import (
+    CanvasRendererMetadata,
+    CanvasWidget,
+    Label,
+    Stack,
+    TextBuffer,
+    TextBufferConfig,
+    TextView,
+    TextWrap,
+)
 
+from wairu.tui.artifact_images import (
+    IMAGE_FORMATS,
+    IMAGE_PREVIEW_BYTES,
+    decode_artifact_image,
+    paint_artifact_image,
+)
 from wairu.tui.trace_browser import TraceEntryList
 
 
@@ -53,7 +70,9 @@ class ArtifactBrowser(Stack):
         )
         self.detail.set_selectable(True)
         self.detail.set_wrap(TextWrap.CHAR)
-        super().__init__(self.title, self.selection, self.status, self.detail, id="artifact-browser")
+        self.image = CanvasWidget(WidgetConfig("artifact-image"))
+        self.body = Stack(self.detail, self.image)
+        super().__init__(self.title, self.selection, self.status, self.body, id="artifact-browser")
         self._catalog_view()
 
     def on_mount(self):
@@ -81,8 +100,28 @@ class ArtifactBrowser(Stack):
         self.set_tracks([Length.cells(1), Length.cells(min(6, len(rows))), Length.cells(1), Length.fill()])
 
     def _text(self, text):
+        self.image.set_paint_callback(None)
+        self.image.set_visibility(Visibility.HIDDEN)
+        self.detail.set_visibility(Visibility.VISIBLE)
+        self.body.set_tracks([Length.fill(), Length.cells(0)])
         self.detail.set_text(text)
         self.detail.scroll_to_line(0)
+
+    def _image(self, thumbnail):
+        def draw(painter, context):
+            tree = self.image.tree
+            profile = tree.style_engine.capabilities if tree is not None and tree.style_engine is not None else None
+            color = (profile is not None and profile.unicode.utf8 and not profile.color.no_color
+                     and profile.color.level is not ColorLevel.MONO)
+            paint_artifact_image(painter, context, thumbnail, color=color)
+
+        self.image.set_paint_callback(draw, metadata=CanvasRendererMetadata(
+            accessible_name="Retained artifact image",
+            accessible_value=f"{thumbnail.width} by {thumbnail.height} pixels",
+        ))
+        self.detail.set_visibility(Visibility.HIDDEN)
+        self.image.set_visibility(Visibility.VISIBLE)
+        self.body.set_tracks([Length.cells(0), Length.fill()])
 
     def _catalog_view(self):
         self.selected = None
@@ -115,9 +154,14 @@ class ArtifactBrowser(Stack):
             elif key in ("previous-page", "next-page"):
                 offsets = self.offsets[:-1] if key == "previous-page" else [*self.offsets, self.next_offset]
                 self.lookup = asyncio.create_task(self._load_bytes(self.selected, offsets))
+            elif key == "preview-image":
+                self.lookup = asyncio.create_task(self._load_image(self.selected))
+            elif key == "view-bytes":
+                self.lookup = asyncio.create_task(self._load_bytes(self.selected, [0]))
             else:
                 record = next(item for item in self.catalog["artifacts"] if item["artifact_id"] == key)
-                self.lookup = asyncio.create_task(self._load_bytes(record, [0]))
+                operation = self._load_image(record) if record.get("media_type") in IMAGE_FORMATS else self._load_bytes(record, [0])
+                self.lookup = asyncio.create_task(operation)
 
     async def _load_catalog(self, starts):
         try:
@@ -127,6 +171,34 @@ class ArtifactBrowser(Stack):
         except (OSError, ValueError) as exc:
             self._text(str(exc))
         finally:
+            self.lookup = None
+
+    async def _load_image(self, record):
+        self.selected, self.offsets, self.next_offset = record, [], None
+        self._rows([
+            {"id": "view-bytes", "label": "View verified bytes"},
+            {"id": "catalog", "label": "Return to artifact list"},
+        ])
+        self.title.set_text(f"{_label(record)} · image preview")
+        self.status.set_text("Verifying retained image…")
+        self._text("")
+        try:
+            if record["retained_bytes"] > IMAGE_PREVIEW_BYTES:
+                raise ValueError("Image preview supports retained images up to 20 MiB")
+            metadata, data = await self.access.read_full(
+                record["artifact_id"], expected=record["sha256"], max_bytes=IMAGE_PREVIEW_BYTES,
+            )
+            media_type = record["media_type"]
+            if metadata.get("media_type") != media_type:
+                raise ValueError("The retained media type differs from the reviewed catalog row")
+            thumbnail = await asyncio.to_thread(decode_artifact_image, data, media_type)
+        except (OSError, ValueError) as exc:
+            self._text(_visible(str(exc)))
+        else:
+            self.title.set_text(f"{_label(metadata)} · {thumbnail.width}x{thumbnail.height} · verified image")
+            self._image(thumbnail)
+        finally:
+            self.status.set_text("↑↓ Select · Enter Open · Esc Close")
             self.lookup = None
 
     async def _load_bytes(self, record, offsets):
@@ -145,6 +217,8 @@ class ArtifactBrowser(Stack):
                 rows.append({"id": "next-page", "label": "Next bytes"})
             if len(offsets) > 1:
                 rows.append({"id": "previous-page", "label": "Previous bytes"})
+            if metadata.get("media_type") in IMAGE_FORMATS:
+                rows.append({"id": "preview-image", "label": "Preview image"})
             rows.append({"id": "catalog", "label": "Return to artifact list"})
             self._rows(rows)
             self.title.set_text(f"{_label(metadata)} · verified bytes [{page['start']}, {display_end})")

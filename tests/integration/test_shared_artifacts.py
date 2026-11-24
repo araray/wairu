@@ -282,6 +282,30 @@ async def test_artifact_export_recovers_multichunk_binary_from_companion(tmp_pat
             assert not list(root.glob(".wairu-*"))
 
 
+async def test_avui_opens_a_verified_image_on_a_companion_socket(tmp_path):
+    from tests.unit.test_artifact_images import picture_bytes
+
+    workspace, home, viewer = (tmp_path / name for name in ("workspace", "owner", "viewer"))
+    for directory in (workspace, home, viewer):
+        directory.mkdir()
+    catalog, _ = publish_artifact_batch(
+        SessionJournal(home / ".local/share/wairu/journal"), str(workspace), "image-fixture", kind="media",
+        outputs=(ProducedArtifact("Preview fixture", "image/png", picture_bytes()),),
+    )
+    env = {**os.environ, "HOME": str(viewer), "TERM": "xterm-256color", "COLORTERM": "truecolor"}
+    with TemporaryDirectory(prefix="wairu-sock-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with local_host(workspace, home, endpoint, "--read-only") as process:
+            async with ready_socket(process, endpoint, workspace):
+                pass
+            await asyncio.to_thread(
+                run_terminal_case,
+                [*CLI, "artifact", "list", "media", catalog, "--socket", str(endpoint), "--tui"],
+                env, [(b"Preview fixture", b"\r"), (b"verified image", b"\r"), (b"SHA-256", b"\x1b")],
+                cwd=workspace, dimensions=(24, 90), line_input=False,
+            )
+
+
 async def test_approved_media_tools_publish_exact_inline_bytes(tmp_path, monkeypatch):
     image = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0yYAAAAASUVORK5CYII=")
     audio = b"ID3\x04\x00\x00\x00\x00\x00\x00" + b"fixture audio"

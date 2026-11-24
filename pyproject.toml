@@ -75,6 +75,7 @@ acp = [
 ]
 tui = [
     "textual>=0.60",
+    "Pillow>=10.4",
 ]
 dev = [
     "pytest>=7.0.0",
