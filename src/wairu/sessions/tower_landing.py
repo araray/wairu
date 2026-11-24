@@ -1,4 +1,4 @@
-"""Fast-forward a checked-out Tower base to an exact prepared review."""
+"""Fast-forward a checked-out Tower base to an exact reviewed candidate."""
 
 from __future__ import annotations
 
@@ -16,6 +16,13 @@ from uuid import NAMESPACE_URL, uuid5
 
 from wairu.git_environment import repository_environment
 from wairu.sessions.journal import UninitializedJournal, contract_digest
+from wairu.sessions.tower_artifacts import (
+    ARTIFACT_REVIEW,
+    artifact_candidate,
+    artifact_origin,
+    bind_manifest,
+    changes_requested,
+)
 from wairu.sessions.worktrees import _PATH_DIFF, _git, _git_path, _hash_file, _physical_entries
 
 _CATEGORY = "tower-landing"
@@ -143,13 +150,23 @@ def _plan(tower, assignment, review):
     state, members = tower._snapshot()
     if assignment not in members:
         raise ValueError("Select an enrolled Tower worktree assignment")
-    candidate = tower.worktrees.prepared_landing(assignment, review)
+    artifact = artifact_origin(tower, assignment)
+    if artifact:
+        if review != ARTIFACT_REVIEW:
+            raise ValueError(f"Use /tower artifact {artifact[0]} {artifact[1]} to accept this deliverable")
+        candidate = artifact_candidate(tower, assignment, artifact)
+    elif review == ARTIFACT_REVIEW:
+        raise ValueError("Choose a settled Tower artifact assignment")
+    else:
+        candidate = tower.worktrees.prepared_landing(assignment, review)
     if candidate["target"] != state["base"]:
         raise ValueError("Select the assignment's branch as the Tower base before integration")
     path = tower.worktrees.origin
     entries = _entries(path, candidate["base"], candidate["head"])
     if set(entries) != set(candidate["paths"]):
         raise ValueError("The publication's changed paths could not be verified")
+    if artifact:
+        bind_manifest(candidate, entries)
     with tower.journal.transaction() as db:
         aborted, = db.execute("""SELECT count(*) FROM streams s
             JOIN events first ON first.stream=s.id AND first.seq=1
@@ -172,8 +189,14 @@ def _require_idle_target(tower, target):
     if row:
         plan = json.loads(row["body"])
         digest = contract_digest(plan)
-        raise ValueError(f"A Tower integration is pending. Use /tower land {plan['assignment']} {plan['review']} "
-                         f"--apply {digest} or use --abort with that digest.")
+        raise ValueError(f"A Tower integration is pending. Use {integration_command(plan, digest)} "
+                         "or use --abort with that digest.")
+
+
+def integration_command(plan, digest):
+    if artifact := plan.get("artifact"):
+        return f"/tower artifact {artifact['batch']} {artifact['member']} --accept {digest}"
+    return f"/tower land {plan['assignment']} {plan['review']} --apply {digest}"
 
 
 def preview_landing(tower, assignment, review):
@@ -183,6 +206,22 @@ def preview_landing(tower, assignment, review):
         checkout = Path(plan["checkout"])
         _checkout_phase(checkout, plan, started=False)
         return plan, contract_digest(plan)
+
+
+def _stream_id(tower, digest):
+    return uuid5(NAMESPACE_URL, f"wairu:tower-land:{tower.coordinator.id}:{digest}").hex
+
+
+def preview_artifact(tower, assignment, digest=None):
+    if digest is not None and not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("Use the digest from an artifact preview")
+    with tower.coordinator.claim(), tower.worktrees.coordinator.claim():
+        events = _stream_events(tower, _stream_id(tower, digest)) if digest else []
+        plan = events[0]["body"] if events else _plan(tower, assignment, ARTIFACT_REVIEW)
+        observed = contract_digest(plan)
+        if (plan["assignment"], plan["review"]) != (assignment, ARTIFACT_REVIEW) or (digest and digest != observed):
+            raise ValueError("The artifact preview changed")
+        return plan, observed
 
 
 @contextmanager
@@ -265,7 +304,7 @@ def _abort_checkout(checkout, plan, *, started, current):
 def apply_landing(tower, assignment, review, digest, *, abort=False, stop=None):
     if not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise ValueError("Use the exact digest from /tower land ASSIGNMENT REVIEW")
-    stream = uuid5(NAMESPACE_URL, f"wairu:tower-land:{tower.coordinator.id}:{digest}").hex
+    stream = _stream_id(tower, digest)
     marker = f"refs/wairu/worktrees/{assignment}/landed/{digest}"
     worktrees = tower.worktrees
 
@@ -290,6 +329,8 @@ def apply_landing(tower, assignment, review, digest, *, abort=False, stop=None):
             plan = _plan(tower, assignment, review)
             if contract_digest(plan) != digest:
                 raise ValueError("The Tower integration preview changed")
+            if "artifact" in plan and changes_requested(tower, assignment, plan["head"]):
+                raise ValueError("Changes were requested for this artifact commit. Review a revised commit.")
             _require_idle_target(tower, plan["target"])
             _checkout_phase(worktrees.origin, plan, started=False)
             tail = record(0, _ADMITTED, plan)
@@ -336,6 +377,8 @@ def landing_progress(tower):
             plan = json.loads(row["plan"])
             if plan["tower"] == tower.coordinator.id and row["kind"] != _ABORTED:
                 progress[row["parent"]] = {"state": "integrated" if row["kind"] == _SETTLED else "pending",
-                                            "base": plan["base"], "head": plan["head"], "review": plan["review"],
-                                            "digest": contract_digest(plan)}
+                                           "assignment": row["parent"], "base": plan["base"], "head": plan["head"],
+                                           "review": plan["review"], "digest": contract_digest(plan)}
+                if artifact := plan.get("artifact"):
+                    progress[row["parent"]]["artifact"] = {key: artifact[key] for key in ("batch", "member")}
     return progress

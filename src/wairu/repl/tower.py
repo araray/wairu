@@ -20,6 +20,8 @@ def is_tower_inspection(command: str) -> bool:
         return True
     if len(parts) == 3 and parts[0].casefold() in {"land", "review", "survey"}:
         return True
+    if len(parts) >= 3 and parts[0].casefold() == "artifact":
+        return len(parts) == 3 or parts[3] in {"--manifest", "--show"}
     draft = [part.casefold() for part in parts[:2]]
     if (len(parts) == 3 and draft == ["draft", "show"]) or (len(parts) == 2 and draft == ["draft", "list"]):
         return True
@@ -77,6 +79,8 @@ def tower_report(args: str, *, stop=None) -> str:
         return _survey_report(tower, rest[0], _review_member(rest[1]))
     if action.lower() == "land":
         return _land_command(tower, rest, stop)
+    if action.lower() == "artifact":
+        return _artifact_command(tower, rest, stop)
     if action.lower() in {"graph", "plan"}:
         return _plan_command(tower, action.lower(), rest, stop)
     if action.lower() == "draft":
@@ -164,6 +168,10 @@ def _launch_preview(path, submission):
         else:
             lines.append(f"Survey scope {', '.join(mission['scope'])}")
         lines.append(mission["objective"])
+        if mission.get("kind") == "artifact":
+            lines.append("Owner artifact acceptance")
+            if keys := mission.get("deliverables"):
+                lines.append(f"Key deliverables {', '.join(keys)}")
     lines.extend(("", f"/tower launch {shlex.quote(path)} --apply {submission.sha256}"))
     return "\n".join(lines)
 
@@ -179,6 +187,8 @@ def _batch(plan, roster):
             lines.append(f"  {detail}")
         if mission.get("kind") == "survey" and worker["state"] == "completed":
             lines.append(f"  /tower survey {roster['batch_id']} {worker['ordinal']}")
+        if mission.get("kind") == "artifact" and worker["state"] == "completed":
+            lines.append(f"  /tower artifact {roster['batch_id']} {worker['ordinal']}")
         if handoff := worker.get("worktree", {}).get("handoff"):
             lines.append(f"  Handoff {handoff['id']} · {handoff['state']}")
     if plan.get("findings"):
@@ -337,6 +347,10 @@ def _render_plan(plan, identifier, apply):
             lines.append(f"Survey scope {', '.join(mission['scope'])}")
         else:
             lines.append(f"Checkout {mission['path']} · owns {', '.join(mission['owns'])}")
+        if mission.get("kind") == "artifact":
+            lines.append("Owner artifact acceptance")
+            if keys := mission.get("deliverables"):
+                lines.append(f"Key deliverables {', '.join(keys)}")
         if mission["depends"]:
             lines.append(f"After {', '.join(mission['depends'])}")
         if policy := mission.get("verification"):
@@ -427,6 +441,8 @@ def _plan_status(view):
         if row.get("batch"):
             entry += f" · batch {row['batch']} member {row['member']}"
         lines.append(entry)
+        if row["state"] in {"awaiting acceptance", "changes requested"}:
+            lines.append(f"  /tower artifact {row['batch']} {row['member']}")
     return "\n".join(lines)
 
 
@@ -453,6 +469,96 @@ def _land_command(tower, args, stop):
                 return (f"Integrated {result['head']} into {_display_ref(result['target'])}\n"
                         f"Review {review} · assignment {assignment}")
     raise ValueError("Use /tower land ASSIGNMENT REVIEW [--apply DIGEST | --abort DIGEST]")
+
+
+def _artifact_command(tower, args, stop):
+    from wairu.sessions.tower_artifacts import (
+        ARTIFACT_REVIEW,
+        artifact_member,
+        changes_requested,
+        preview_file,
+        request_changes,
+    )
+    from wairu.sessions.tower_landing import apply_landing, landing_progress, preview_artifact
+
+    if len(args) < 2:
+        raise ValueError("Use /help tower for artifact commands")
+    batch, member, *operation = args
+    member = _review_member(member)
+    assignment = artifact_member(tower, batch, member)
+    command = f"/tower artifact {batch} {member}"
+    if not operation:
+        landing = landing_progress(tower).get(assignment, {})
+        state, selected = None, None
+        if landing and (landing["state"] == "pending" or landing["head"] == tower.worktrees._ref(
+            f"refs/heads/wairu/assignments/{assignment}",
+        )):
+            state, selected = landing["state"], landing["digest"]
+        plan, digest = preview_artifact(tower, assignment, selected)
+        decision = changes_requested(tower, assignment, plan["head"])
+        return _artifact_preview(plan, digest, command, state, decision)
+    flag, *params = operation
+    if flag == "--manifest" and (len(params) == 1 or (
+        len(params) == 3 and params[1] == "--offset" and params[2].isascii() and params[2].isdecimal()
+    )):
+        plan, digest = preview_artifact(tower, assignment, params[0])
+        return _artifact_manifest(plan, digest, command, int(params[2]) if len(params) == 3 else 0)
+    if flag == "--show" and len(params) == 2:
+        plan, _ = preview_artifact(tower, assignment, params[0])
+        file = preview_file(tower, plan, params[1])
+        return (f"{file['path']} · {file['size']} bytes · blob {file['oid']}\nGit {file['head']}\n\n"
+                + (file["text"] or "Inline preview is available for text files up to 16 KiB."))
+    if flag in {"--accept", "--abort"} and len(params) == 1:
+        result = apply_landing(tower, assignment, ARTIFACT_REVIEW, params[0], abort=flag == "--abort", stop=stop)
+        if result["state"] == "aborted":
+            return "\n".join(filter(None, ("Tower artifact integration aborted.", result.get("reason"))))
+        return f"Accepted and integrated {result['head']} into {_display_ref(result['target'])}"
+    if flag == "--changes-requested" and len(params) == 3 and params[1] == "--reason":
+        decision = request_changes(tower, assignment, params[0], params[2], stop=stop)
+        return f"Changes requested for {decision['head']}\n{decision['reason']}"
+    raise ValueError("Use /help tower for artifact commands")
+
+
+def _artifact_preview(plan, digest, command, state, decision):
+    artifact = plan["artifact"]
+    keys = artifact["key_paths"]
+    lines = [
+        f"Tower artifact {artifact['mission']} · {_display_ref(plan['target'])}",
+        f"Base {plan['base']}", f"Deliverable commit {plan['head']}", f"Digest {digest}",
+        f"Key deliverables · {len(keys)} of {len(plan['entries'])} changed paths",
+        *(f"  {path} · blob {plan['entries'][path]['head'][1]}" for path in keys),
+    ]
+    if artifact["verifications"]:
+        lines.append("Verification receipts " + ", ".join(map(str, artifact["verifications"])))
+    lines.extend(("", f"{command} --manifest {digest}", f"{command} --show {digest} {shlex.quote(keys[0])}"))
+    if state == "integrated":
+        lines.append("Accepted and integrated.")
+    elif decision:
+        lines.extend(("", "Changes requested", decision["reason"]))
+    else:
+        lines.append(f"{command} --accept {digest}")
+        if state == "pending":
+            lines.append(f"{command} --abort {digest}")
+        else:
+            lines.append(f'{command} --changes-requested {digest} --reason "Requested revisions"')
+    return "\n".join(lines)
+
+
+def _artifact_manifest(plan, digest, command, offset):
+    entries = list(plan["entries"].items())
+    if offset >= len(entries):
+        raise ValueError("Manifest offset is outside the committed result")
+    lines = [f"Changed files · {len(entries)} paths · {plan['head']}"]
+    for name, entry in entries[offset:offset + 40]:
+        before, after = entry["base"][0], entry["head"][0]
+        action = "added" if before == "000000" else "deleted" if after == "000000" else "modified"
+        lines.append(f"{action} · {name} · {entry['base'][1]} → {entry['head'][1]}")
+    if offset + 40 < len(entries):
+        lines.extend(("", f"{command} --manifest {digest} --offset {offset + 40}"))
+    outside_diff = sorted(set(plan["artifact"]["touched_paths"]) - plan["entries"].keys())
+    if outside_diff:
+        lines.append(f"Touched in commit history with no net change · {len(outside_diff)} paths")
+    return "\n".join(lines)
 
 
 def _assignment_request(args):
@@ -555,7 +661,9 @@ def _status(state):
             details.append(f"swarm {owner['batch']} member {owner['member']}")
         if landing:
             if landing["state"] == "pending":
-                details.append(f"integration pending · /tower land {row['assignment']} {landing['review']} --apply {landing['digest']}")
+                from wairu.sessions.tower_landing import integration_command
+
+                details.append(f"integration pending · {integration_command(landing, landing['digest'])}")
             else:
                 details.append(f"integrated {landing['head']}")
                 if row["head"] != landing["head"]:

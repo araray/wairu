@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from wairu.sessions.swarm_submissions import (
     read_manifest,
 )
 from wairu.sessions.tower import Tower, tower_configuration, tower_identity
+from wairu.sessions.tower_artifacts import deliverables
 from wairu.sessions.tower_findings import FINDINGS_PROTOCOL
 from wairu.sessions.tower_surveys import survey_scope, valid_report_pin
 
@@ -55,9 +57,14 @@ def _missions(specification):
             if mission.keys() != fields | {"kind", "scope"}:
                 raise ValueError("A survey needs explicit read scopes")
             survey_scope(mission["scope"])
-        elif (mission.keys() != fields | {"assignment"}
-                or not isinstance(mission["assignment"], str) or not _ID.fullmatch(mission["assignment"])):
-            raise ValueError("A build mission needs a managed worktree assignment ID")
+        else:
+            required = fields | {"assignment"}
+            optional = {"kind", "deliverables"} if mission.get("kind") == "artifact" else set()
+            if (not required <= mission.keys() or mission.keys() - required - optional
+                    or not isinstance(mission["assignment"], str) or not _ID.fullmatch(mission["assignment"])):
+                raise ValueError("A writable mission needs a managed worktree assignment ID")
+            if mission.get("kind") == "artifact":
+                deliverables(mission.get("deliverables", []))
         _grant(mission["route"])
         try:
             mission["objective"].encode("utf-8")
@@ -103,7 +110,12 @@ def _preview_launch(tower, specification, *, wave=None, findings=FINDINGS_PROTOC
         if members[assignment] is not None:
             raise ValueError(f"Mission {mission['id']} already has a swarm writer")
         try:
-            worktrees.append(tower.worktrees.bind_worker(assignment, target=(base, head)))
+            binding = tower.worktrees.bind_worker(assignment, target=(base, head))
+            if mission.get("kind") == "artifact":
+                if tower.worktrees.reviewer_profile(assignment):
+                    raise ValueError("Use an artifact assignment without a pinned council policy")
+                deliverables(mission.get("deliverables", []), binding["owned_paths"])
+            worktrees.append(binding)
         except ValueError as exc:
             raise ValueError(f"Mission {mission['id']}. {exc}") from exc
     return _submission({
@@ -125,6 +137,11 @@ def _arguments(plan):
             prompt += ("\n\nThis is a read-only survey of a pinned Git commit. Use tower_survey_list and "
                        "tower_survey_read to examine the approved scope. Deliver a concise report with paths and "
                        "line numbers, and label any remaining uncertainties. Finish with GOAL_COMPLETE.")
+        elif mission.get("kind") == "artifact":
+            prompt += ("\n\nProduce the finished deliverables within the assignment's writable scope. "
+                       "List the changed files in the final report. The operator will inspect the committed result.")
+            if key_files := mission.get("deliverables"):
+                prompt += "\nKey deliverables: " + ", ".join(key_files)
         if mission["id"] in plan.get("survey_inputs", {}):
             prompt += "\n\nUse tower_survey_reports to inspect the completed survey prerequisites."
         items.append(prompt)
@@ -209,11 +226,16 @@ def require_launch_admission(db, batch, marker):
         assignment = mission["assignment"]
         if assignment not in members:
             raise ValueError("The reviewed roster includes an unenrolled Tower assignment")
-        row = db.execute("""SELECT json_extract(e.body,'$.target') AS target FROM events e
+        row = db.execute("""SELECT e.body FROM events e
             JOIN streams s ON s.id=e.stream WHERE s.workspace=? AND e.stream=? AND e.seq=1
             AND e.kind='worktree.reserved'""", (plan["repository"], assignment)).fetchone()
-        if not row or row["target"] != plan["base"]:
+        reserved = json.loads(row["body"]) if row else {}
+        if reserved.get("target") != plan["base"]:
             raise ValueError("A reviewed Tower assignment targets a different branch")
+        if mission.get("kind") == "artifact":
+            if reserved.get("reviewer_profile"):
+                raise ValueError("The artifact assignment has a pinned council policy")
+            deliverables(mission.get("deliverables", []), reserved["owned_paths"])
 
 
 def launch_record(tower, batch):

@@ -4481,6 +4481,49 @@ Use `/tower batch BATCH` to find a survey's member number, then
 survey in a standalone `/tower launch` manifest with `id`, `kind`, `scope`,
 `objective`, and `route`.
 
+#### Accept a Tower artifact mission
+
+Use `kind: "artifact"` for deliverables you want to inspect and accept
+yourself. The mission uses a managed worktree, the same writable `owns` scopes
+as a build mission, and an optional list of key files in `deliverables`.
+For example, add this mission to a Tower plan:
+
+```json
+{
+  "id": "release-report",
+  "kind": "artifact",
+  "objective": "Write the release summary and update the accompanying metrics.",
+  "route": "deepseek:deepseek-flash",
+  "path": "../release-report",
+  "owns": ["reports/"],
+  "deliverables": ["reports/release.md"]
+}
+```
+
+When the worker finishes, commit the deliverables in its assignment. Tower
+previews the selected files, the number of changed paths, and the exact base,
+commit and digest. Use the digest to inspect the complete manifest and preview
+individual small text files from Git.
+
+```text
+/tower artifact BATCH MEMBER
+/tower artifact BATCH MEMBER --manifest DIGEST
+/tower artifact BATCH MEMBER --show DIGEST reports/release.md
+/tower artifact BATCH MEMBER --changes-requested DIGEST --reason "Clarify the metrics"
+/tower artifact BATCH MEMBER --accept DIGEST
+```
+
+Acceptance covers the entire commit and fast-forwards the selected Tower
+target. A new commit or rebase requires a new preview. After requesting changes,
+update the assignment and commit the revision before accepting it. The previous
+decision stays attached to its original commit. If the assignment pins
+verifiers, run them against the exact base and candidate before acceptance.
+
+The accepted report is available through its digest after integration. Repeat
+the same accept command after an interruption to finish that exact operation.
+Use `--abort DIGEST` to release a pending integration. The mission unlocks its
+dependents once integration settles.
+
 #### Draft a Tower plan from an objective
 
 Give Tower an objective and a budgeted planner route. The text after `--` is

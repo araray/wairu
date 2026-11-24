@@ -20,6 +20,8 @@ def _source(tower, batch, member):
     plan, roster = batch_status(tower, batch)
     if not 1 <= member <= len(roster["members"]):
         raise ValueError("Choose a member ordinal from /tower batch BATCH")
+    if plan["missions"][member - 1].get("kind") == "artifact":
+        raise ValueError("Use /tower artifact BATCH MEMBER to inspect and accept the deliverables")
     row = roster["members"][member - 1]
     if row["state"] != "completed" or row.get("continued_as"):
         raise ValueError("Choose a completed Tower writer with its original assignment")

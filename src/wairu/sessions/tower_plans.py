@@ -19,6 +19,7 @@ from wairu.sessions.journal import (
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_submissions import operator_manifest, read_manifest
 from wairu.sessions.swarm_tasks import MAX_TASKS, _validate_dependencies
+from wairu.sessions.tower_artifacts import changes_requested, deliverables
 from wairu.sessions.tower_findings import FINDINGS_PROTOCOL
 from wairu.sessions.tower_landing import landing_progress
 from wairu.sessions.tower_missions import (
@@ -53,6 +54,8 @@ def _launch_item(mission, assignment):
     item = {key: mission[key] for key in ("id", "objective", "route")}
     if mission.get("kind") == "survey":
         return {**item, "kind": "survey", "scope": mission["scope"]}
+    if mission.get("kind") == "artifact":
+        return {**item, "kind": "artifact", "assignment": assignment, "deliverables": mission["deliverables"]}
     return {**item, "assignment": assignment}
 
 
@@ -100,8 +103,10 @@ def prepare_plan(tower, raw, *, pinned_profile=None):
             missions.append({**{key: mission[key] for key in common}, "kind": "survey",
                              "scope": survey_scope(mission.get("scope")), "depends": mission.get("depends", [])})
             continue
-        if (not required <= mission.keys() or mission.keys() - required - optional
-                or mission.get("kind", "build") != "build"
+        kind = mission.get("kind", "build")
+        extension = {"deliverables"} if kind == "artifact" else set()
+        if (not required <= mission.keys() or mission.keys() - required - optional - extension
+                or kind not in ("build", "artifact")
                 or not isinstance(mission["owns"], list) or not mission["owns"]
                 or any(not isinstance(item, str) for item in mission["owns"])
                 or not isinstance(mission["path"], str) or not mission["path"]):
@@ -112,10 +117,16 @@ def prepare_plan(tower, raw, *, pinned_profile=None):
         checkout = checkout.resolve()
         tower.worktrees._check_destination(checkout)
         paths.append(checkout)
+        owns = sorted({_owned_path(item) for item in mission["owns"]})
+        profile = _profile(tower, mission, workspace) if pinned_profile is None else pinned_profile
+        artifact = {}
+        if kind == "artifact":
+            if profile.get("reviewers"):
+                raise ValueError("Artifact missions use owner acceptance and may pin a verifier profile")
+            artifact = {"kind": kind, "deliverables": deliverables(mission.get("deliverables", []), owns)}
         missions.append({
             **{key: mission[key] for key in ("id", "objective", "route")}, "path": str(checkout),
-            "owns": sorted({_owned_path(item) for item in mission["owns"]}), "depends": mission.get("depends", []),
-            **(_profile(tower, mission, workspace) if pinned_profile is None else pinned_profile),
+            "owns": owns, "depends": mission.get("depends", []), **profile, **artifact,
         })
     _missions({"budget": raw["budget"], "missions": [_launch_item(mission, f"{i:032x}")
                                                    for i, mission in enumerate(missions, 1)]})
@@ -250,14 +261,19 @@ def _view(tower, identifier, events):
                 else:
                     row["state"] = "report stale" if receipt else "report missing"
             else:
-                row["state"] = "awaiting review"
+                row["state"] = "awaiting acceptance" if row.get("kind") == "artifact" else "awaiting review"
     progress = landing_progress(tower)
     for row in rows.values():
         assignment = row.get("assignment")
-        if row["state"] == "awaiting review" and (proof := _landed(tower, assignment, progress, head)):
-            row.update(state="landed", proof=proof)
-        elif row["state"] == "awaiting review" and progress.get(assignment, {}).get("state") == "integrated":
-            row["state"] = "landing changed"
+        if row["state"] in {"awaiting review", "awaiting acceptance"}:
+            if proof := _landed(tower, assignment, progress, head):
+                row.update(state="landed", proof=proof)
+            elif progress.get(assignment, {}).get("state") == "integrated":
+                row["state"] = "landing changed"
+            elif row["state"] == "awaiting acceptance":
+                tip = tower.worktrees._ref(f"refs/heads/wairu/assignments/{assignment}")
+                if tip and changes_requested(tower, assignment, tip):
+                    row["state"] = "changes requested"
     for row in rows.values():
         if row["state"] == "waiting":
             row["blocked_by"] = [key for key in row["depends"] if "proof" not in rows[key]]
