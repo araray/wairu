@@ -64,6 +64,7 @@ from wairu.sessions.user_questions import (
     parse_question_command,
 )
 from wairu.tui.draft_editor import DraftComposer
+from wairu.tui.file_picker import DraftFiles, FilePicker, format_mention, mention_at_cursor
 from wairu.tui.followups import TerminalFollowups
 from wairu.tui.interrupt import InterruptSurface
 from wairu.tui.notices import ActivityNotices
@@ -123,9 +124,9 @@ class WairuAvui:
         )
         self.composer.set_submission_handler(self.submit)
         self.status = Label(
-            "Enter sends · Ctrl+G edits · Ctrl+C stops · /sessions · /council · F8 questions"
+            "Enter sends · @ Tab files · Ctrl+G edits · Ctrl+C stops · /sessions · F8 questions"
             if self._background_enabled() else
-            "Enter sends · Ctrl+G edits · Ctrl+C stops · /sessions · /council"
+            "Enter sends · @ Tab files · Ctrl+G edits · Ctrl+C stops · /sessions · /council"
         )
         self.inline_view = TextView(WidgetConfig("inline-details", focusable=True, tab_index=2))
         self.inline_view.set_visibility(Visibility.HIDDEN)
@@ -154,6 +155,7 @@ class WairuAvui:
             quit_terminal=lambda: self.app.stop(reason="quit confirmed"),
         ))
         self.picker = None
+        self.file_picker = None
         self.route_picker = None
         self.route_picker_cleanup: asyncio.Task | None = None
         self.evidence = None
@@ -444,6 +446,13 @@ class WairuAvui:
                 self.notices.waiting(str(exc))
                 done(False, str(exc))
                 return
+        elif token == "quote":
+            if (self.inspection is not None and not self.inspection.done()) or self._inspection_open():
+                done(False, "Finish the current inspection before quoting a file")
+                return
+            parts = command.split(maxsplit=1)
+            self.inspection = asyncio.create_task(self._quote_file(draft, parts[1] if len(parts) == 2 else "", done))
+            return
         elif token == "btw":
             parts = command.split(maxsplit=1)
             try:
@@ -740,6 +749,9 @@ class WairuAvui:
         done(False, message)
 
     def _interrupt_foreground(self):
+        if self.file_picker is not None:
+            asyncio.get_running_loop().call_soon(self.file_picker.close, self.file_picker, None)
+            return True
         if self.side_chat is not None:
             task = self.side_chat.task
             if task is None or task.done():
@@ -986,9 +998,57 @@ class WairuAvui:
         self.surface.set_tracks([Length.fill(), Length.cells(0), Length.cells(0)])
 
     def _inspection_open(self):
-        return any(view is not None for view in (self.picker, self.evidence, self.trace_browser, self.question_inbox,
+        return any(view is not None for view in (self.picker, self.file_picker, self.evidence,
+                                                self.trace_browser, self.question_inbox,
                                                 self.swarm_board, self.job_output, self.managed_jobs, self.session_browser,
                                                 self.route_picker, self.side_chat, self.tower_batches, self.task_browser))
+
+    def _draft_files(self):
+        from wairu.workspace_instructions import instruction_scope
+
+        allowed = getattr(self.session, "draft_file_roots", None)
+        directory = Path.cwd().resolve()
+        root, _ = instruction_scope(directory)
+        return DraftFiles(root, allowed() if callable(allowed) else (), directory=directory)
+
+    def _open_file_picker(self, prefix, start, add_space, draft, cursor):
+        if self._closing or self._inspection_open() or self.composer.value != draft or self.composer.cursor != cursor:
+            return
+
+        def close(picker, path):
+            if self.file_picker is not picker or self.surface.tree is None:
+                return
+            self.file_picker = None
+            self._unmount_view(picker)
+            if path is not None and self.composer.value == draft and self.composer.cursor == cursor:
+                self.composer.set_cursor(replace(cursor, grapheme=start), extend_selection=True)
+                if not self.composer.insert(format_mention(path) + (" " if add_space else "")):
+                    self.composer.set_cursor(cursor)
+
+        try:
+            source = self._draft_files()
+        except (OSError, ValueError) as exc:
+            self.notices.waiting(str(exc))
+            return
+        picker = FilePicker(source, prefix, close)
+        self._mount_view(picker, picker.list)
+        self.file_picker = picker
+
+    async def _quote_file(self, draft, args, done):
+        try:
+            quote = await asyncio.to_thread(self._draft_files().quote, args)
+            if self.composer.value != draft or not self.composer.submission_pending:
+                raise ValueError("The draft changed during the quote. Run /quote again")
+            self.composer.select_all()
+            if not self.composer.paste(quote):
+                self.composer.clear_selection()
+                raise ValueError("The quote could not be inserted")
+        except (OSError, ValueError) as exc:
+            self.notices.waiting(str(exc))
+            done(False, str(exc))
+        else:
+            done(True, "")
+            self.notices.announce("Quote added to draft · Enter sends")
 
     def _open_side_chat(self, question):
         from wairu.repl.side_chat import SideConversation, validate_question
@@ -1273,6 +1333,14 @@ class WairuAvui:
             context.stop_propagation()
             return
         if key == "Tab" and self.surface.tree.focused_widget is self.composer:
+            if not self._inspection_open() and (match := mention_at_cursor(self.composer)) is not None:
+                context.mark_handled()
+                context.prevent_default()
+                context.stop_propagation()
+                asyncio.get_running_loop().call_soon(
+                    self._open_file_picker, *match, self.composer.value, self.composer.cursor,
+                )
+                return
             candidates = self._slash_candidates()
             draft = self.composer.value
             if candidates:
@@ -1925,6 +1993,7 @@ class WairuAvui:
             and swarm.enabled
             and self.session.active_engine == "lite"
             and self.picker is None
+            and self.file_picker is None
             and self.route_picker is None
             and self.question_inbox is None
             and self.session_browser is None

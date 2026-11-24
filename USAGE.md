@@ -5329,11 +5329,26 @@ message to the agent.
 | `/queue [list\|pause\|resume\|remove ID]` | | Manage next-turn prompts in the AVUI terminal |
 | `/cancel` | | Stop the active AVUI turn and pause waiting follow-ups |
 | `/editor [COMMAND\|auto]` | | Show or choose the external editor for this AVUI terminal |
+| `/quote PATH FIRST [LAST]` | | Stage a numbered file excerpt in the owning AVUI terminal |
 | `/steer TEXT` | | Guide the next model step of an active recorded Lite turn |
 | `/undo` | | Revert the most recent file mutation |
 | `/cost` | | Token usage and estimated cost for the session |
 | `/memory [...]` | | Inspect [long-term memory](#long-term-memory) (F6) |
 | `/skills [...]` | | List/inspect/run [Grimoire skills & recipes](#personas--skills) (F8) |
+
+### Reference workspace files in AVUI
+
+In the owning terminal, type `@` or `@partial-path` in your prompt and press
+Tab. Use the arrow keys to select a file and Enter to insert its path. Esc
+returns to the draft. Results respect the configured file roots and project
+ignore rules. Paths are relative to the launch directory. The agent can
+read the selected path through its usual file tools after you send the prompt.
+
+For an exact excerpt, run `/quote "notes v2.md" 4 12`. Wairu replaces the
+command with numbered lines and the file's SHA-256 revision, ready for review
+and editing. Omit the last line number to quote one line. The quote supports
+UTF-8 files up to 2 MiB and excerpts up to 200 lines and 12 KiB. It stays in
+the draft until you send it and keeps the staged text if the file changes.
 
 ### Edit a draft in an external editor
 

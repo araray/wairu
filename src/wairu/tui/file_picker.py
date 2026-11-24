@@ -1,0 +1,208 @@
+"""Browse scoped paths and stage revision-bearing excerpts in an AVUI draft."""
+
+import asyncio
+import hashlib
+import heapq
+import json
+import os
+import re
+import shlex
+from collections import Counter
+from pathlib import Path
+from threading import Event
+
+from avui.layout import Length
+from avui.text import ControlPolicy, SanitizeOptions, graphemes, sanitize
+from avui.widget import WidgetConfig
+from avui.widgets import Label, ListSelectionMode, ListView, Stack
+
+from wairu.plugins.lexical_search import (
+    SearchBudget,
+    SearchPageError,
+    SearchSkip,
+    discover_files,
+    inherited_ignore_rules,
+    snapshot_text,
+)
+from wairu.plugins.workspace import resolve_workspace_path
+
+_MENTION = re.compile(r"""(?<!\S)@(?:"([^"]*)|([^\s@"']*))$""")
+_RESULTS = 32
+_SOURCE_BYTES = 2 * 1024 * 1024
+_QUOTE_BYTES = 12 * 1024
+_QUOTE_LINES = 200
+_VCS_NAMES = frozenset({".git", ".hg", ".svn"})
+
+
+def mention_at_cursor(composer):
+    if composer.has_selection or composer.submission_pending or composer.value.lstrip().startswith("/"):
+        return None
+    cursor = composer.cursor
+    number = composer.buffer.find_line(cursor.line_id)
+    if number is None:
+        return None
+    line = graphemes(composer.buffer.plain_line(number))
+    if cursor.grapheme < len(line) and not line[cursor.grapheme].isspace():
+        return None
+    before = "".join(line[:cursor.grapheme])
+    match = _MENTION.search(before)
+    if match is None:
+        return None
+    prefix = match[1] if match[1] is not None else match[2]
+    return prefix, len(graphemes(before[:match.start()])), cursor.grapheme == len(line)
+
+
+def format_mention(path):
+    if any(char.isspace() or char in "@\"'\\" for char in path):
+        path = json.dumps(path, ensure_ascii=False)
+    return f"@{path}"
+
+
+class DraftFiles:
+    def __init__(self, workspace, allowed_dirs, *, directory=None):
+        self.workspace = workspace
+        self.directory = directory or workspace
+        try:
+            self.allowed_dirs = tuple(self.directory / Path(root).expanduser() for root in allowed_dirs)
+        except RuntimeError as exc:
+            raise ValueError("Could not expand a configured file root") from exc
+
+    def _resolve(self, path):
+        try:
+            request = self.directory / path.expanduser()
+            resolved = resolve_workspace_path(str(request), self.allowed_dirs)
+        except RuntimeError as exc:
+            raise ValueError("Could not resolve the requested file path") from exc
+        if not resolved.is_relative_to(self.workspace):
+            raise ValueError("Choose a file inside the current workspace")
+        relative = resolved.relative_to(self.workspace)
+        if any(part.casefold() in _VCS_NAMES for part in relative.parts) or not relative.as_posix().isprintable():
+            raise ValueError("Choose a workspace file with a displayable path")
+        return resolved, os.path.relpath(resolved, self.directory)
+
+    def suggestions(self, query, budget):
+        scope = self.workspace
+        try:
+            allowed = [path.resolve() for path in self.allowed_dirs]
+        except RuntimeError as exc:
+            raise ValueError("Could not resolve a configured file root") from exc
+        roots = {scope} if not allowed else {
+            scope if scope.is_relative_to(root) else root
+            for root in allowed if root.is_relative_to(scope) or scope.is_relative_to(root)
+        }
+        roots = sorted(root for root in roots if not any(parent in roots for parent in root.parents))
+        query = query.removeprefix("./").casefold()
+        limited = False
+
+        def matches():
+            nonlocal limited
+            try:
+                for root in roots:
+                    rules = inherited_ignore_rules(scope, root, directory=True, budget=budget)
+                    if rules is None:
+                        continue
+                    for path in discover_files(root, Path("*"), recursive=True, budget=budget,
+                                               skipped=Counter(), rules=rules):
+                        filename = os.path.relpath(path, self.directory)
+                        if filename.isprintable() and query in filename.casefold():
+                            yield filename
+            except SearchPageError as exc:
+                if exc.code != "search_timeout":
+                    raise
+                limited = True
+
+        rows = heapq.nsmallest(_RESULTS + 1, matches(), key=lambda path: (
+            path.casefold() != query, path.casefold().find(query), path.count("/"), path.casefold(), path,
+        ))
+        return rows[:_RESULTS], limited or len(rows) > _RESULTS
+
+    def quote(self, args):
+        try:
+            parts = shlex.split(args)
+        except ValueError as exc:
+            raise ValueError("Quote paths with spaces, for example /quote \"notes v2.md\" 4 12") from exc
+        if len(parts) not in (2, 3) or any(not re.fullmatch(r"[0-9]{1,9}", value) for value in parts[1:]):
+            raise ValueError("Use /quote PATH FIRST [LAST]")
+        first, last = int(parts[1]), int(parts[-1])
+        if not 0 < first <= last or last - first >= _QUOTE_LINES:
+            raise ValueError(f"Choose up to {_QUOTE_LINES} consecutive lines, numbered from 1")
+        path, relative = self._resolve(Path(parts[0]))
+        try:
+            data = snapshot_text(path, _SOURCE_BYTES, Event())
+            lines = data.decode("utf-8").splitlines()
+        except SearchSkip as exc:
+            raise ValueError("Choose a regular UTF-8 file up to 2 MiB that is stable while being read") from exc
+        except UnicodeDecodeError as exc:
+            raise ValueError("Quotes require UTF-8 text") from exc
+        if last > len(lines):
+            raise ValueError(f"Choose a range inside the file (line count {len(lines)})")
+        excerpt = "\n".join(f"{row}|{lines[row - 1]}" for row in range(first, last + 1))
+        revision = hashlib.sha256(data).hexdigest()
+        label = json.dumps(relative, ensure_ascii=False)
+        quote = f"Quoted {label} lines {first}-{last} (sha256:{revision})\n```\n{excerpt}\n```\n"
+        if len(quote.encode("utf-8")) > _QUOTE_BYTES:
+            raise ValueError("The quote exceeds 12 KiB. Choose a shorter range")
+        if sanitize(quote, SanitizeOptions(control=ControlPolicy.DROP, preserve_tabs=True)) != quote:
+            raise ValueError("The selected lines contain terminal control characters")
+        return quote
+
+
+class FilePicker(Stack):
+    def __init__(self, source, prefix, close):
+        self.source, self.prefix, self.close = source, prefix, close
+        self.budget = SearchBudget(1)
+        self.task = self.router = self.key_handler = None
+        self.rows = ()
+        self.list = ListView(WidgetConfig("workspace-paths", tab_index=1))
+        self.list.set_selection_mode(ListSelectionMode.NONE)
+        heading = Label(f"Workspace files · @{prefix}")
+        self.hint = Label("Searching… · Esc back")
+        super().__init__(heading, self.list, self.hint, id="file-picker")
+        self.set_tracks([Length.cells(1), Length.fill(), Length.cells(1)])
+
+    def on_mount(self):
+        super().on_mount()
+        self.router = self.tree.router
+        self.key_handler = self.router.add_handler(self, "input.key.pressed", self._key, capture=True)
+        self.task = asyncio.create_task(self._search())
+
+    def on_unmount(self):
+        if self.key_handler is not None:
+            self.router.remove_handler(self.key_handler)
+            self.key_handler = None
+        if self.task is not None:
+            self.task.cancel()
+        self.budget.stop.set()
+        super().on_unmount()
+
+    async def _search(self):
+        try:
+            rows, limited = await asyncio.to_thread(self.source.suggestions, self.prefix, self.budget)
+        except (OSError, ValueError) as exc:
+            self.hint.set_text(f"Could not list files. {exc} · Esc back")
+            return
+        self.rows = tuple(rows)
+        self.list.model.replace_all([{"id": str(index), "label": path} for index, path in enumerate(rows)])
+        if rows:
+            self.list.move_cursor_edge(False)
+        if limited and rows:
+            self.hint.set_text("Partial results · Enter inserts · Esc back to narrow")
+        elif rows:
+            self.hint.set_text("Enter inserts path · Esc back")
+        elif limited:
+            self.hint.set_text("Search timed out · Esc back to narrow")
+        else:
+            self.hint.set_text("No matching files · Esc back")
+
+    def _key(self, context):
+        key = context.event.payload.get("key")
+        if key in ("Esc", "Escape"):
+            path = None
+        elif key == "Enter" and self.list.cursor_key is not None:
+            path = self.rows[int(self.list.cursor_key)]
+        else:
+            return
+        context.mark_handled()
+        context.prevent_default()
+        context.stop_propagation()
+        asyncio.get_running_loop().call_soon(self.close, self, path)

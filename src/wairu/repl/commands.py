@@ -1532,6 +1532,11 @@ class REPLCommandHandler:
         console.print("Use /editor in AVUI to choose the editor for that terminal.")
         return True
 
+    @command("quote", help="Stage numbered workspace lines in an unsent AVUI draft. /quote PATH FIRST [LAST]")
+    def _cmd_quote(self, args: str) -> bool:
+        console.print("Use /quote PATH FIRST [LAST] in the owning AVUI terminal.")
+        return True
+
     @command("steer", help="Guide the next model step of the active recorded Lite turn in AVUI. /steer TEXT")
     def _cmd_steer(self, args: str) -> bool:
         console.print("Use /steer TEXT in the owning or attached AVUI terminal while a recorded Lite turn runs.")

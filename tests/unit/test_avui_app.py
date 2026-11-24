@@ -225,6 +225,64 @@ async def test_owner_cancel_during_recorded_admission_stops_before_dispatch(tmp_
         await run
 
 
+async def test_file_picker_and_quote_preserve_caret_and_foreground_approval(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from avui.runtime import EventEmitter, VirtualClock
+
+    monkeypatch.chdir(tmp_path)
+    source = tmp_path / "spec v2.md"
+    source.write_text("A file the agent can read")
+    backend = HeadlessBackend(HeadlessConfig(Size(95, 24)))
+    host = WairuAvui(ReviewSession(), backend)
+    run = asyncio.create_task(host.run())
+    emitter = EventEmitter(lambda: 1, VirtualClock(), "file-picker-test")
+
+    def key(chord):
+        backend.push_event(emitter.emit("input.key.pressed", {"key": chord, "repeat": False}))
+
+    try:
+        await wait_for(lambda: host.composer.mounted)
+        host.submit("Review the change", lambda *_: None)
+        await wait_for(lambda: host.pending is not None)
+        pending = host.pending
+        draft = "First line\nCafe\u0301 @spec after"
+        host.composer.set_text(draft)
+        host.composer.move_document_edge(True)
+        cursor = replace(host.composer.cursor, grapheme=10)
+        host.composer.set_cursor(cursor)
+
+        key("Tab")
+        await wait_for(lambda: host.file_picker is not None and host.file_picker.rows)
+        key("Ctrl+C")
+        await wait_for(lambda: host.file_picker is None)
+        assert host.composer.value == draft and host.composer.cursor == cursor
+        assert host.pending is pending and not pending.done()
+
+        key("Tab")
+        await wait_for(lambda: host.file_picker is not None and host.file_picker.rows)
+        key("Enter")
+        await wait_for(lambda: host.file_picker is None)
+        assert host.composer.value == 'First line\nCafe\u0301 @"spec v2.md" after'
+        assert host.pending is pending and not host.turn.done()
+
+        host.composer.set_text('/quote "spec v2.md" 1')
+        assert host.composer.submit()
+        await wait_for(lambda: not host.composer.submission_pending and host.composer.value.startswith("Quoted"))
+        staged = host.composer.value
+        assert "1|A file the agent can read" in staged and not host.followups.entries
+        assert host.pending is pending and not pending.done()
+        source.write_text("Changed after the quote")
+        assert host.composer.submit()
+        await wait_for(lambda: bool(host.followups.entries))
+        [followup] = host.followups.entries
+        assert followup.text == staged
+        assert host.pending is pending and not pending.done()
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_composer_queues_only_submitted_prompts_and_can_remove_and_resume_them():
     active = asyncio.Event()
     sent = []
@@ -1748,6 +1806,58 @@ def test_ctrl_c_in_the_external_editor_returns_to_the_original_draft(tmp_path, m
         peer.terminal(b"Original draft")
         peer.send(b"\x01/quit\r")
         assert peer.process.wait(timeout=5) == 0
+
+
+def test_file_picker_and_quote_keep_a_previewed_draft_until_enter(tmp_path):
+    import hashlib
+    import os
+    import sys
+
+    source = tmp_path / "spec v2.md"
+    original = "header\n  original\nlast\n".encode()
+    source.write_bytes(original)
+    revision = hashlib.sha256(original).hexdigest()
+    program = (
+        "import asyncio, sys\n"
+        "from pathlib import Path\n"
+        "from tests.unit.test_avui_app import ReviewSession\n"
+        "from wairu.tui.avui_app import WairuAvui\n"
+        "class Session(ReviewSession):\n"
+        "    async def _chat(self, prompt):\n"
+        "        if prompt.startswith('Review @'):\n"
+        "            assert Path('send-mention').exists()\n"
+        "            assert prompt.strip() == 'Review @\"spec v2.md\"'\n"
+        "            self.ui.assistant_message('Received the selected path.')\n"
+        "        else:\n"
+        "            assert Path('send-quote').exists()\n"
+        "            assert f'sha256:{sys.argv[1]}' in prompt\n"
+        "            assert '2|  original\\n3|last' in prompt\n"
+        "            self.ui.assistant_message('Received the exact staged quote.')\n"
+        "asyncio.run(WairuAvui(Session()).run())"
+    )
+
+    def send_mention():
+        (tmp_path / "send-mention").touch()
+        return b"\r"
+
+    def send_quote():
+        source.write_text("changed after preview\n")
+        (tmp_path / "send-quote").touch()
+        return b"\r"
+
+    run_terminal_case(
+        [sys.executable, "-B", "-c", program, revision],
+        {**os.environ, "TERM": "xterm-256color"},
+        [
+            (b"Enter sends", b"Review @spec\t"),
+            (b"Enter inserts path", b"\r"),
+            (b'@"spec v2.md"', send_mention),
+            (b"Received the selected path.", b'/quote "spec v2.md" 2 3\r'),
+            (b"Quote added to draft", send_quote),
+            (b"Received the exact staged quote.", b"/quit\r"),
+        ],
+        cwd=tmp_path, line_input=False,
+    )
 
 
 def test_run_cli_avui_approves_edit_and_cancels_a_live_verifier(tmp_path):

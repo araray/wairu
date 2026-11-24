@@ -2567,6 +2567,15 @@ class REPLSession:
     def draft_editor_command(self):
         return self._wairu_config_section("editor").get("command")
 
+    def draft_file_roots(self):
+        from wairu.plugins.registry import workspace_plugin_config
+
+        files = workspace_plugin_config(self._wairu_config_section("plugins")).get("files", {})
+        roots = files.get("allowed_dirs", ())
+        if not isinstance(roots, (list, tuple)) or not all(isinstance(root, str) and root for root in roots):
+            raise ValueError("File roots must be a list of directories in the Wairu configuration")
+        return tuple(roots)
+
     def _build_budget_watcher(self) -> Optional[Any]:
         """Build the ``[wairu.budget]`` watcher (F12); ``None`` = disabled.
 
