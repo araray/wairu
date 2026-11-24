@@ -4560,6 +4560,26 @@ Use `/tower draft list` to find recorded drafts. After an interruption,
 sending it again. A change to the target commit calls for a new draft before
 approval.
 
+##### Draft a follow-up for a finding
+
+Select an open or routed finding on the active Tower target with `--finding`.
+Repeat the flag for up to three distinct findings. The planner receives the
+original report, its Git evidence and the file's status at the draft base.
+Use `--reads` and `--owns` to set the follow-up's permissions explicitly.
+
+```text
+/tower findings show FINDING
+/tower draft --route deepseek:deepseek-flash --budget ID --finding FINDING --reads src/parser --owns src/parser -- Verify the reported ordering issue and fix it if it still occurs
+/tower draft apply DRAFT DIGEST
+/tower graph PLAN
+```
+
+The preview identifies the finding revisions and their linked missions. A
+triage change before approval calls for a fresh draft. Once approved, linked
+workers can read the pinned revision with `tower_plan_findings`. Open the
+finding to see which published plans refer to it and which revision they use.
+Resolution is an explicit triage decision after you verify the outcome.
+
 #### Track findings across Tower missions
 
 A Tower worker can file a finding with `tower_finding` while working in its

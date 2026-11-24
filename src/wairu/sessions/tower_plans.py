@@ -20,7 +20,7 @@ from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_submissions import operator_manifest, read_manifest
 from wairu.sessions.swarm_tasks import MAX_TASKS, _validate_dependencies
 from wairu.sessions.tower_artifacts import changes_requested, deliverables
-from wairu.sessions.tower_findings import FINDINGS_PROTOCOL
+from wairu.sessions.tower_findings import FINDINGS_PROTOCOL, valid_finding_selection
 from wairu.sessions.tower_landing import landing_progress
 from wairu.sessions.tower_missions import (
     _missions,
@@ -81,27 +81,36 @@ def preview_plan(tower, path):
     return prepare_plan(tower, read_manifest(path, "Tower plan"))
 
 
-def prepare_plan(tower, raw, *, pinned_profile=None):
+def prepare_plan(tower, raw, *, pinned_profile=None, selected_findings=None):
     if (not isinstance(raw, dict) or set(raw) != {"missions", "budget"}
             or not isinstance(raw["missions"], list) or not 1 <= len(raw["missions"]) <= MAX_TASKS):
         raise ValueError(f"Supply a workspace budget and one to {MAX_TASKS} missions")
     state, _ = tower._snapshot()
     target, head = tower.worktrees.target_branch(tower._active_base(state))
+    if selected_findings and not valid_finding_selection(selected_findings, tower.workspace, target):
+        raise ValueError("The selected findings differ from the Tower plan's repository or target")
     workspace = str(Path.cwd().resolve())
     common = {"id", "objective", "route"}
     required = common | {"path", "owns"}
-    optional = {"depends", "verifier_profile", "review_profile_from", "kind"}
+    optional = {"depends", "verifier_profile", "review_profile_from", "kind", "findings"}
     missions, paths = [], []
     for mission in raw["missions"]:
         if (not isinstance(mission, dict) or not common <= mission.keys()
                 or not isinstance(mission.get("depends", []), list)
                 or any(not isinstance(item, str) for item in mission.get("depends", []))):
             raise ValueError("Supply the mission ID, objective, route and any prerequisites")
+        refs = mission.get("findings", [])
+        if "findings" in mission and (
+            not isinstance(refs, list) or not refs or any(not isinstance(key, str) for key in refs)
+            or len(set(refs)) != len(refs) or set(refs) - (selected_findings or {}).keys()
+        ):
+            raise ValueError("Link missions only to findings selected for this draft")
+        links = {"findings": refs} if refs else {}
         if mission.get("kind") == "survey":
-            if mission.keys() - common - {"kind", "scope", "depends"}:
+            if mission.keys() - common - {"kind", "scope", "depends", "findings"}:
                 raise ValueError("A survey accepts read scopes and prerequisites")
             missions.append({**{key: mission[key] for key in common}, "kind": "survey",
-                             "scope": survey_scope(mission.get("scope")), "depends": mission.get("depends", [])})
+                             "scope": survey_scope(mission.get("scope")), "depends": mission.get("depends", []), **links})
             continue
         kind = mission.get("kind", "build")
         extension = {"deliverables"} if kind == "artifact" else set()
@@ -128,8 +137,10 @@ def prepare_plan(tower, raw, *, pinned_profile=None):
             artifact = {"kind": kind, "deliverables": deliverables(mission.get("deliverables", []), owns)}
         missions.append({
             **{key: mission[key] for key in ("id", "objective", "route")}, "path": str(checkout),
-            "owns": owns, "depends": mission.get("depends", []), **profile, **artifact,
+            "owns": owns, "depends": mission.get("depends", []), **profile, **artifact, **links,
         })
+    if selected_findings and {key for mission in missions for key in mission.get("findings", [])} != selected_findings.keys():
+        raise ValueError("Every selected finding needs at least one follow-up mission")
     _missions({"budget": raw["budget"], "missions": [_launch_item(mission, f"{i:032x}")
                                                    for i, mission in enumerate(missions, 1)]})
     if any(left.is_relative_to(right) or right.is_relative_to(left) for left, right in combinations(paths, 2)):
@@ -142,7 +153,8 @@ def prepare_plan(tower, raw, *, pinned_profile=None):
     BudgetLedger(tower.journal, workspace).status(raw["budget"])
     proposal = {"version": 1, "tower": tower.coordinator.id, "workspace": workspace,
                 "target": target, "anchor": head, "at": state["through_seq"],
-                "budget": raw["budget"], "missions": missions}
+                "budget": raw["budget"], "missions": missions,
+                **({"findings": selected_findings} if selected_findings else {})}
     digest = contract_digest(proposal)
     return _plan_id(tower, digest), proposal, digest
 
@@ -169,7 +181,7 @@ def admit_plan(tower, path, digest):
     return admit_prepared_plan(tower, digest, lambda: preview_plan(tower, path))
 
 
-def admit_prepared_plan(tower, digest, prepare):
+def admit_prepared_plan(tower, digest, prepare, *, before_publish=None):
     if not _DIGEST.fullmatch(digest):
         raise ValueError("Use the exact digest from /tower plan FILE")
     identifier = _plan_id(tower, digest)
@@ -178,13 +190,14 @@ def admit_prepared_plan(tower, digest, prepare):
             _, proposal, observed = prepare()
             if observed != digest:
                 raise ValueError("The Tower plan preview changed. Review /tower plan FILE again.")
-            _append(tower, identifier, 0, "publish", _PUBLISHED, proposal)
+            _append(tower, identifier, 0, "publish", _PUBLISHED, proposal, before_insert=before_publish)
     return plan_status(tower, identifier)
 
 
-def _append(tower, identifier, at, command, kind, body):
+def _append(tower, identifier, at, command, kind, body, *, before_insert=None):
     return tower.journal.append(stream=identifier, workspace=tower.workspace, parent=tower.coordinator.id,
-                                category=_CATEGORY, expected_tail=at, command=command, kind=kind, body=body)
+                                category=_CATEGORY, expected_tail=at, command=command, kind=kind, body=body,
+                                before_insert=before_insert)
 
 
 def _waves(events):
@@ -283,7 +296,8 @@ def _view(tower, identifier, events):
                 row["state"] = "ready"
     return {"id": identifier, "target": plan["target"], "workspace": plan["workspace"],
             "head": head, "active": active and not paused, "paused": paused, "missions": list(rows.values()),
-            "waves": waves, "unfinished_wave": pending, "complete": all("proof" in row for row in rows.values())}
+            "waves": waves, "unfinished_wave": pending, "complete": all("proof" in row for row in rows.values()),
+            **({"findings": plan["findings"]} if "findings" in plan else {})}
 
 
 def plan_status(tower, identifier):
@@ -298,6 +312,21 @@ def list_plans(tower):
             ORDER BY s.created DESC, s.id""", (tower.workspace, tower.coordinator.id, _CATEGORY, _PUBLISHED))
         return [dict(row) for row in rows]
     return []
+
+
+def plans_for_finding(tower, identifier):
+    with tower.journal.transaction() as db:
+        rows = db.execute("""SELECT s.id,e.body FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
+            JOIN json_each(e.body,'$.findings') f ON f.key=?
+            WHERE s.workspace=? AND s.parent=? AND s.category=? AND e.kind=?
+            ORDER BY s.created DESC,s.id DESC LIMIT 20""",
+                          (identifier, tower.workspace, tower.coordinator.id, _CATEGORY, _PUBLISHED)).fetchall()
+    plans = []
+    for row in rows:
+        plan = json.loads(row["body"])
+        plans.append({"id": row["id"], "revision": plan["findings"][identifier]["report"]["revision"],
+                      "missions": [mission["id"] for mission in plan["missions"] if identifier in mission.get("findings", [])]})
+    return plans
 
 
 def _provision(tower, mission, identifier, target, head):
@@ -355,7 +384,8 @@ def next_wave(tower, identifier):
                     for key in wave["missions"]]
         address = {"plan": identifier, "number": wave["number"]}
         submission = _preview_launch(tower, {"budget": plan["budget"], "missions": missions}, wave=address,
-                                     findings=wave.get("findings"), survey_inputs=_survey_inputs(rows, wave))
+                                     findings=wave.get("findings"), survey_inputs=_survey_inputs(rows, wave),
+                                     finding_inputs=_finding_inputs(plan, wave["missions"]))
         if submission.tower_plan["head"] != wave["head"]:
             raise ValueError("The target advanced before binding the Tower wave")
         if wave.get("batch") != submission.batch:
@@ -378,10 +408,13 @@ def require_wave_launch(db, batch, marker):
     wave = json.loads(opened["body"]) if opened else None
     if not wave or wave.get("findings") != plan.get("findings"):
         raise ValueError("The guarded batch's finding grant differs from the reserved Tower wave")
+    published = db.execute("SELECT body FROM events WHERE stream=? AND kind=? AND seq=1",
+                           (identifier, _PUBLISHED)).fetchone()
+    source_plan = json.loads(published["body"])
+    if _finding_inputs(source_plan, wave["missions"]) != plan.get("finding_inputs", {}):
+        raise ValueError("The finding evidence differs from the reviewed Tower plan")
     if plan.get("survey_inputs") or any(pin.get("kind") == "survey" for pin in wave["prerequisites"].values()):
-        published = db.execute("SELECT body FROM events WHERE stream=? AND kind=? AND seq=1",
-                               (identifier, _PUBLISHED)).fetchone()
-        source = {mission["id"]: mission for mission in json.loads(published["body"])["missions"]}
+        source = {mission["id"]: mission for mission in source_plan["missions"]}
         if _survey_inputs(source, wave) != plan.get("survey_inputs", {}):
             raise ValueError("The survey reports differ from the reserved Tower wave")
         for pins in plan["survey_inputs"].values():
@@ -423,6 +456,11 @@ def _survey_inputs(rows, wave):
         if reports:
             inputs[key] = reports
     return inputs
+
+
+def _finding_inputs(plan, missions):
+    return {mission["id"]: {key: plan["findings"][key] for key in mission["findings"]}
+            for mission in plan["missions"] if mission["id"] in missions and mission.get("findings")}
 
 
 async def run_plan(tower, identifier, config_path, notify, *, watch=False):

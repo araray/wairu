@@ -155,7 +155,15 @@ from wairu.sessions.tool_outcomes import (
     tool_effect_ok,
     tool_outcome_ok,
 )
-from wairu.sessions.tower_findings import FINDING_INBOX, FINDING_TOOL, allows_findings, file_finding, read_inbox
+from wairu.sessions.tower_findings import (
+    FINDING_INBOX,
+    FINDING_TOOL,
+    PLAN_FINDINGS,
+    allows_findings,
+    file_finding,
+    read_inbox,
+    read_plan_findings,
+)
 from wairu.sessions.tower_surveys import record_survey_call, survey_tools
 from wairu.sessions.turn_steering import (
     CONTINUE_STEERED_TURN,
@@ -2121,6 +2129,11 @@ class ToolDispatcher:
                     or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))):
                 raise UnsettledTurn("contract_changed", "Tower surveys require the recorded native tools")
             tool_entries.extend((tool, None) for tool in definitions)
+        if worker_turn and (worker_turn.worker.tower_context or {}).get("findings"):
+            if (any(td.name == PLAN_FINDINGS.name for td, _ in tool_entries)
+                or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))):
+                raise UnsettledTurn("contract_changed", "Tower plan findings require the recorded native tool")
+            tool_entries.append((PLAN_FINDINGS, None))
         if receipts and receipts.interactive and (lead_version := receipts.opened.get("swarm_scope", {}).get("task_proposals")):
             definitions = lead_tools(lead_version)
             names = {tool.name for tool in definitions}
@@ -3687,7 +3700,7 @@ class ToolDispatcher:
             executed.append(result)
         elif (
             isinstance(receipts, RecordedWorkerTurn) and source is None and (
-                definition is FINDING_TOOL or definition is FINDING_INBOX
+                definition is FINDING_TOOL or definition is FINDING_INBOX or definition is PLAN_FINDINGS
                 or any(definition is tool for tool in survey_tools(receipts.worker))
             )
             and self._is_tool_allowed(call["name"]) and call["name"] in (advertised_names or ())
@@ -3703,6 +3716,8 @@ class ToolDispatcher:
                         result = await file_finding(receipts, step, call)
                     elif definition is FINDING_INBOX:
                         result = await read_inbox(receipts, step, call)
+                    elif definition is PLAN_FINDINGS:
+                        result = await read_plan_findings(receipts, step, call)
                     else:
                         result = await record_survey_call(receipts, step, call, definition)
                 except StopBeforeDispatch:

@@ -19,7 +19,7 @@ from wairu.sessions.swarm_submissions import (
 )
 from wairu.sessions.tower import Tower, tower_configuration, tower_identity
 from wairu.sessions.tower_artifacts import deliverables
-from wairu.sessions.tower_findings import FINDINGS_PROTOCOL
+from wairu.sessions.tower_findings import FINDINGS_PROTOCOL, valid_finding_selection
 from wairu.sessions.tower_surveys import survey_scope, valid_report_pin
 
 _ID = re.compile(r"[0-9a-f]{32}")
@@ -90,7 +90,8 @@ def preview_launch(tower: Tower, path: Path) -> OperatorSubmission:
     return _preview_launch(tower, specification)
 
 
-def _preview_launch(tower, specification, *, wave=None, findings=FINDINGS_PROTOCOL, survey_inputs=None):
+def _preview_launch(tower, specification, *, wave=None, findings=FINDINGS_PROTOCOL, survey_inputs=None,
+                    finding_inputs=None):
     missions = _missions(specification)
     state, members = tower._snapshot()
     if not state["enabled"]:
@@ -125,6 +126,7 @@ def _preview_launch(tower, specification, *, wave=None, findings=FINDINGS_PROTOC
         **({"findings": findings} if findings is not None else {}),
         **({"wave": wave} if wave else {}),
         **({"survey_inputs": survey_inputs} if survey_inputs else {}),
+        **({"finding_inputs": finding_inputs} if finding_inputs else {}),
     })
 
 
@@ -144,6 +146,8 @@ def _arguments(plan):
                 prompt += "\nKey deliverables: " + ", ".join(key_files)
         if mission["id"] in plan.get("survey_inputs", {}):
             prompt += "\n\nUse tower_survey_reports to inspect the completed survey prerequisites."
+        if mission["id"] in plan.get("finding_inputs", {}):
+            prompt += "\n\nUse tower_plan_findings to inspect the findings linked to this mission."
         items.append(prompt)
     worktrees = [mission.get("assignment") for mission in missions]
     return {
@@ -161,7 +165,9 @@ def validate_launch(opened, workspace, marker):
     fields = {"version", "tower", "repository", "workspace", "at", "base", "head", "budget", "missions", "worktrees"}
     if (set(marker) != {"version", "sha256", "tower"} or type(marker["version"]) is not int
             or not isinstance(plan, dict) or type(plan.get("version")) is not int or plan["version"] not in (1, 2)
-            or set(plan) - {"findings", "survey_inputs"} != (fields | {"wave"} if plan["version"] == 2 else fields)
+            or set(plan) - {"findings", "survey_inputs", "finding_inputs"} != (
+                fields | {"wave"} if plan["version"] == 2 else fields
+            )
             or ("findings" in plan and (type(plan["findings"]) is not int or plan["findings"] != FINDINGS_PROTOCOL))
             or plan["workspace"] != workspace or not Path(workspace).is_absolute()
             or not isinstance(plan["repository"], str) or not Path(plan["repository"]).is_absolute()
@@ -178,6 +184,12 @@ def validate_launch(opened, workspace, marker):
                 or type(wave["number"]) is not int or wave["number"] < 1):
             raise ValueError("Invalid Tower wave address")
     missions = _missions({key: plan[key] for key in ("budget", "missions")})
+    if "finding_inputs" in plan:
+        selected = plan["finding_inputs"]
+        if (not plan.get("wave") or not isinstance(selected, dict) or not selected
+                or selected.keys() - {mission["id"] for mission in missions}
+                or any(not valid_finding_selection(items, plan["repository"], plan["base"]) for items in selected.values())):
+            raise ValueError("Invalid Tower plan findings")
     if "survey_inputs" in plan:
         inputs = plan["survey_inputs"]
         if (not plan.get("wave") or not isinstance(inputs, dict) or not inputs

@@ -37,8 +37,10 @@ def worker_context(plan, ordinal):
     mission = plan["missions"][ordinal - 1]
     scope = mission.get("scope") if mission.get("kind") == "survey" else None
     reports = plan.get("survey_inputs", {}).get(mission["id"])
-    if scope or reports:
-        return {"repository": plan["repository"], "head": plan["head"], "scope": scope, "reports": reports}
+    findings = plan.get("finding_inputs", {}).get(mission["id"])
+    if scope or reports or findings:
+        return {"repository": plan["repository"], "head": plan["head"], "scope": scope, "reports": reports,
+                **({"findings": findings} if findings else {})}
     return None
 
 

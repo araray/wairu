@@ -286,7 +286,12 @@ def _findings_command(tower, args, stop):
         return "\n".join(lines) or "No matching Tower findings."
     identifier = options.pop("id")
     if action == "show":
-        return _finding(show_finding(tower, identifier))
+        from wairu.sessions.tower_plans import plans_for_finding
+
+        display = [_finding(show_finding(tower, identifier))]
+        for plan in plans_for_finding(tower, identifier):
+            display.append(f"Plan {plan['id']} · finding revision {plan['revision']} · {', '.join(plan['missions'])}")
+        return "\n".join(display)
     revision = options.pop("at")
     return _finding(triage_finding(tower, identifier, revision, action, stop=stop, **options))
 
@@ -341,6 +346,7 @@ def _plan_command(tower, action, args, stop):
 def _render_plan(plan, identifier, apply):
     lines = [f"Tower plan · {_display_ref(plan['target'])} · {plan['anchor']}",
              f"Plan {identifier} · budget {plan['budget']}"]
+    lines.extend(_plan_findings(plan))
     for mission in plan["missions"]:
         lines.extend(("", f"{mission['id']} · {mission['route']}", mission["objective"]))
         if mission.get("kind") == "survey":
@@ -353,6 +359,8 @@ def _render_plan(plan, identifier, apply):
                 lines.append(f"Key deliverables {', '.join(keys)}")
         if mission["depends"]:
             lines.append(f"After {', '.join(mission['depends'])}")
+        if attached := mission.get("findings"):
+            lines.append(f"Findings {', '.join(attached)}")
         if policy := mission.get("verification"):
             lines.append(f"Checks {', '.join(check['name'] for check in policy['checks'])}")
         if policy := mission.get("reviewers"):
@@ -402,6 +410,7 @@ async def _run_draft(tower, payload, config_path, notify):
     parser.add_argument("--reads", action="append", default=[])
     parser.add_argument("--kind", action="append", choices=("build", "survey", "artifact"), default=[])
     parser.add_argument("--evidence", action="append", default=[])
+    parser.add_argument("--finding", action="append", default=[])
     try:
         options, extras = parser.parse_known_args(options_text)
     except argparse.ArgumentError as exc:
@@ -413,7 +422,8 @@ async def _run_draft(tower, payload, config_path, notify):
     draft = await generate_draft(tower, config_path, notify, objective=objective.strip(), route=options.route,
                                  worker_route=options.worker_route, budget=options.budget, root=options.root,
                                  owns=options.owns, reads=options.reads, kinds=options.kind,
-                                 survey_route=options.survey_route, evidence=options.evidence, profile=profile)
+                                 survey_route=options.survey_route, evidence=options.evidence, profile=profile,
+                                 findings=options.finding)
     return _render_draft(draft)
 
 
@@ -437,6 +447,7 @@ def _render_draft(view):
 def _plan_status(view):
     state = "complete" if view["complete"] else "open" if view["active"] else "paused"
     lines = [f"Tower plan {view['id']} · {state} · {_display_ref(view['target'])}"]
+    lines.extend(_plan_findings(view))
     for row in view["missions"]:
         entry = f"{row['id']} · {row['state']}"
         if row.get("blocked_by"):
@@ -444,9 +455,23 @@ def _plan_status(view):
         if row.get("batch"):
             entry += f" · batch {row['batch']} member {row['member']}"
         lines.append(entry)
+        if attached := row.get("findings"):
+            lines.append(f"  Findings {', '.join(attached)}")
         if row["state"] in {"awaiting acceptance", "changes requested"}:
             lines.append(f"  /tower artifact {row['batch']} {row['member']}")
     return "\n".join(lines)
+
+
+def _plan_findings(plan):
+    lines = []
+    for identifier, snapshot in plan.get("findings", {}).items():
+        report = snapshot["report"]
+        source = f"  Source {report['source']['head']}"
+        if evidence := report["evidence"]:
+            source += f" · {evidence['path']}" + (f":{evidence['line']}" if "line" in evidence else "")
+        lines.extend((f"Finding {identifier} · revision {report['revision']} · {report['title']}",
+                      f"{source} · {snapshot['file_status']}"))
+    return lines
 
 
 def _land_command(tower, args, stop):

@@ -18,6 +18,7 @@ from wairu.sessions.response_schema import ResponseSchema
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_routes import MemberRoute, split_route
 from wairu.sessions.swarm_tasks import MAX_TASKS
+from wairu.sessions.tower_findings import MAX_PLAN_FINDINGS, draft_evidence, require_draft_evidence
 from wairu.sessions.tower_missions import _grant
 from wairu.sessions.tower_plans import _profile, admit_prepared_plan, prepare_plan
 from wairu.sessions.tower_surveys import survey_path
@@ -65,15 +66,24 @@ _MISSION_INSTRUCTION = (
     "For a survey, specify scope, a nonempty list of literal paths inside allowed_reads, without owns or deliverables. "
     "Leave checkout destinations, routes, budgets, commands and review policies to the operator."
 )
+_FINDING_INSTRUCTION = _MISSION_INSTRUCTION + (
+    " The findings evidence contains operator-selected reports. Each mission may include findings, a list of IDs "
+    "from that evidence. Link every selected finding to at least one relevant mission. Do not invent finding IDs. "
+    "A finding's original file and suggested follow-up are historical evidence. Check the draft base file status, "
+    "and stay within the operator's read and write scopes."
+)
 
 
-def _mission_contract():
+def _mission_contract(*, findings=False):
     common = {
         "id": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$"},
         "objective": {"type": "string", "minLength": 1},
         "depends": {"type": "array", "items": {"type": "string"}},
     }
     paths = {"type": "array", "minItems": 1, "maxItems": 32, "items": {"type": "string", "minLength": 1}}
+    if findings:
+        common["findings"] = {"type": "array", "minItems": 1, "maxItems": MAX_PLAN_FINDINGS, "uniqueItems": True,
+                              "items": {"type": "string", "pattern": "^[a-f0-9]{32}$"}}
     variants = []
     for kind in _KINDS:
         scope = "scope" if kind == "survey" else "owns"
@@ -90,7 +100,12 @@ def _mission_contract():
 
 
 _MISSION_SCHEMA = _mission_contract()
-_DRAFT_CONTRACTS = {1: (_BUILD_SCHEMA, _BUILD_INSTRUCTION), 2: (_MISSION_SCHEMA, _MISSION_INSTRUCTION)}
+_FINDING_SCHEMA = _mission_contract(findings=True)
+_DRAFT_CONTRACTS = {
+    1: (_BUILD_SCHEMA, _BUILD_INSTRUCTION),
+    2: (_MISSION_SCHEMA, _MISSION_INSTRUCTION),
+    3: (_FINDING_SCHEMA, _FINDING_INSTRUCTION),
+}
 
 
 def _in_scope(path, scopes):
@@ -155,7 +170,7 @@ async def _context(origin, head, objective, scopes, reads, kinds, evidence):
 
 
 async def _selection(tower, objective, route, worker_route, budget, root, owns, evidence, profile,
-                     reads=(), kinds=(), survey_route=None):
+                     reads=(), kinds=(), survey_route=None, findings=()):
     if not objective.strip() or len(objective.encode("utf-8")) > 4096:
         raise ValueError("Supply a development objective of up to 4096 UTF-8 bytes")
     if not _ID.fullmatch(budget):
@@ -171,6 +186,7 @@ async def _selection(tower, objective, route, worker_route, budget, root, owns, 
     scopes = sorted({survey_path(_owned_path(path)) for path in owns or ["."]})
     state, _ = await asyncio.to_thread(tower._snapshot)
     target, head = await asyncio.to_thread(tower.worktrees.target_branch, tower._active_base(state))
+    selected = await asyncio.to_thread(draft_evidence, tower, findings, target, head) if findings else {}
     if any(kind not in _KINDS for kind in kinds):
         raise ValueError("Choose build, survey, or artifact for --kind")
     if not kinds:
@@ -182,10 +198,14 @@ async def _selection(tower, objective, route, worker_route, budget, root, owns, 
     parent = await asyncio.to_thread(_location, tower, root) if writable else None
     context = await _context(tower.worktrees.origin, head, objective, scopes if writable else [],
                              read_scope if "survey" in kinds else [], kinds, evidence)
-    return {"version": 2, "tower": tower.coordinator.id, "workspace": workspace, "target": target,
+    version = 3 if selected else 2
+    if selected:
+        context["findings"] = selected
+    schema, instruction = _DRAFT_CONTRACTS[version]
+    return {"version": version, "tower": tower.coordinator.id, "workspace": workspace, "target": target,
             "head": head, "at": state["through_seq"], "route": route, "worker_route": worker_route, "survey_route": survey_route,
             "budget": budget, "checkout_root": parent, "profile": pinned, "context": context,
-            "schema": _MISSION_SCHEMA.digest, "instruction": _MISSION_INSTRUCTION}
+            "schema": schema.digest, "instruction": instruction}
 
 
 def _identifier(tower, selection):
@@ -238,6 +258,10 @@ def _require_current(tower, selection):
     if (not state["enabled"] or state["base"] != selection["target"] or state["through_seq"] != selection["at"]
             or tower.worktrees._ref(selection["target"]) != selection["head"]):
         raise ValueError("Tower or the target commit changed. Draft against the current base.")
+    if selected := selection["context"].get("findings"):
+        with tower.journal.transaction() as db:
+            db.execute("BEGIN")
+            require_draft_evidence(db, tower, selected)
 
 
 def _draft_mission(row, identifier, selection):
@@ -267,7 +291,8 @@ def _candidate(tower, identifier, selection, text):
         _draft_mission(row, identifier, selection) for row in checked.value["missions"]
     ]}
     _require_current(tower, selection)
-    plan_id, plan, digest = prepare_plan(tower, spec, pinned_profile=selection["profile"])
+    plan_id, plan, digest = prepare_plan(tower, spec, pinned_profile=selection["profile"],
+                                        selected_findings=selection["context"].get("findings"))
     if (plan["target"], plan["anchor"], plan["at"]) != (selection["target"], selection["head"], selection["at"]):
         raise ValueError("Tower or the target commit changed. Draft against the current base.")
     return {"state": "drafted", "plan_id": plan_id, "plan": plan, "sha256": digest, "specification": spec}
@@ -278,20 +303,23 @@ def accept_draft(tower, identifier, digest):
     if view["state"] != "drafted" or view["sha256"] != digest:
         raise ValueError("Use the reviewed digest from /tower draft show DRAFT")
     selection = view["selection"]
+    selected = selection["context"].get("findings")
     if selection["workspace"] != str(Path.cwd().resolve()):
         raise ValueError(f"Apply this draft from {selection['workspace']}")
 
     def prepare():
         _require_current(tower, selection)
-        return prepare_plan(tower, view["specification"], pinned_profile=selection["profile"])
+        return prepare_plan(tower, view["specification"], pinned_profile=selection["profile"], selected_findings=selected)
 
-    return admit_prepared_plan(tower, digest, prepare)
+    return admit_prepared_plan(tower, digest, prepare,
+                               before_publish=partial(require_draft_evidence, tower=tower, selected=selected)
+                               if selected else None)
 
 
 async def generate_draft(tower, config_path, notify, *, objective, route, worker_route, budget, root, owns, evidence, profile,
-                         reads=(), kinds=(), survey_route=None):
+                         reads=(), kinds=(), survey_route=None, findings=()):
     selection = await _selection(tower, objective, route, worker_route, budget, root, owns, evidence, profile,
-                                 reads, kinds, survey_route)
+                                 reads, kinds, survey_route, findings)
     return await _drive(tower, _identifier(tower, selection), config_path, notify, selection=selection)
 
 
