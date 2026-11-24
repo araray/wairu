@@ -95,6 +95,15 @@ def tower_report(args: str, *, stop=None) -> str:
         from wairu.sessions.tower_dashboard import batch_history_args, batch_page
 
         return _batch_overview(batch_page(tower, before=batch_history_args(rest)))
+    if action.lower() == "commit":
+        from wairu.sessions.tower_commits import commit_member
+
+        if len(rest) != 2:
+            raise ValueError("Use /tower commit BATCH MEMBER")
+        batch, member = rest
+        result = commit_member(tower, batch, _review_member(member), stop=stop)
+        return (f"Tower committed {result['head']} · {len(result['paths'])} path(s)\n"
+                f"Assignment {result['assignment']} · checkout {result['checkout']}")
     if action.lower() == "messages":
         return _message_report(tower, rest)
     if action.lower() == "review" and len(rest) == 2:
@@ -244,6 +253,8 @@ def _batch(plan, roster):
         result = worker.get("result", {})
         if result.get("worktree_checkpoint"):
             lines.append(f"  Checkout ready for inspection · {worker['worktree']['path']}")
+            if not worker.get("continued_as"):
+                lines.append(f"  Commit settled files · /tower commit {roster['batch_id']} {worker['ordinal']}")
         if detail := result.get("error") or result.get("summary"):
             lines.append(f"  {detail}")
         if mission.get("kind") == "survey" and worker["state"] == "completed":

@@ -539,7 +539,7 @@ class REPLCommandHandler:
 
     @command(
         "tower",
-        options=("assign", "base", "batch", "batches", "draft", "enroll", "graph", "land", "launch", "off", "on", "pause", "plan", "resume", "review", "run", "status", "stop", "teardown"),
+        options=("assign", "base", "batch", "batches", "commit", "draft", "enroll", "graph", "land", "launch", "off", "on", "pause", "plan", "resume", "review", "run", "status", "stop", "teardown"),
         help=(
             "Coordinate managed worktrees in this Git repository\n"
             "/tower [status]                         Show base, assignments and batch activity\n"
@@ -565,6 +565,7 @@ class REPLCommandHandler:
             "/tower pause PLAN                       Disarm new waves for a plan\n"
             "/tower batch BATCH                      Inspect mission results\n"
             "/tower batches [--before BATCH]          Browse repository batch history and recovery actions\n"
+            "/tower commit BATCH MEMBER              Commit a finished writer's recorded files in its assignment\n"
             "/tower timeline BATCH [MEMBER]          Follow mission, worker and review receipts\n"
             "/tower send BATCH MISSION GENERATION [--id ID] -- INSTRUCTION\n"
             "/tower broadcast BATCH GENERATION [--id ID] -- INSTRUCTION\n"

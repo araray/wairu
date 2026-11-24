@@ -13,7 +13,7 @@ import tempfile
 import uuid
 from contextlib import ExitStack, contextmanager
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, BinaryIO
 
 from wairu.git_environment import repository_environment
 from wairu.sessions.journal import (
@@ -67,6 +67,7 @@ def _git(
     cwd: Path,
     *args: str,
     input_data: bytes | None = None,
+    input_file: BinaryIO | None = None,
     allowed: tuple[int, ...] = (0,),
     independent: bool = False,
     isolated_config: bool = False,
@@ -79,6 +80,7 @@ def _git(
         result = subprocess.run(
             ["git", "--no-replace-objects", "--literal-pathspecs", "-C", str(cwd), *args],
             input=input_data,
+            stdin=input_file,
             capture_output=True,
             timeout=90,
             env=env,
@@ -161,17 +163,19 @@ def _checkout_entry(file, before):
     return before.st_mode, content
 
 
+def _checkout_line(name, entry):
+    return json.dumps([name, *entry], separators=(",", ":")).encode("ascii") + b"\n"
+
+
 def _checkout_content(path: Path) -> str:
     """Hash the physical checkout without reading through a symbolic link."""
     digest = hashlib.sha256()
     for file, before in _physical_entries(path, skip_nested_git=True):
-        row = [file.relative_to(path).as_posix(), *_checkout_entry(file, before)]
-        digest.update(json.dumps(row, separators=(",", ":")).encode("ascii") + b"\n")
+        digest.update(_checkout_line(file.relative_to(path).as_posix(), _checkout_entry(file, before)))
     return digest.hexdigest()
 
 
-def _check_committed_content(path: Path, head: str) -> None:
-    # A clean Git status can hide ignored files, index flags and checkout filters.
+def _check_checkout_pointer(path: Path) -> None:
     pointer = (path / ".git").lstat()
     if not stat.S_ISREG(pointer.st_mode) or pointer.st_nlink != 1:
         raise ValueError("The linked checkout's Git pointer changed")
@@ -179,16 +183,23 @@ def _check_committed_content(path: Path, head: str) -> None:
                       "rebase-apply", "rebase-merge", "sequencer", "index.lock"):
         if _git_path(path, "--git-path", operation).exists():
             raise ValueError("Finish the outstanding Git operation before inspecting the committed checkout")
-    if _git(path, "diff", "--cached", *_PATH_DIFF, head, "--").stdout:
-        raise ValueError("The checkout contains staged changes")
+
+
+def _tree_entries(path: Path, revision: str) -> dict[str, tuple[str, str]]:
     entries = {}
-    for row in _git(path, "ls-tree", "-r", "-t", "-z", head).stdout.split(b"\0"):
+    for row in _git(path, "ls-tree", "-r", "-t", "-z", revision).stdout.split(b"\0"):
         if row:
             entry, name = row.split(b"\t", 1)
             mode, _, oid = entry.decode("ascii").split()
             if mode == "160000":
                 raise ValueError("Cannot verify physical contents of a checkout containing submodules")
             entries[os.fsdecode(name)] = mode, oid
+    return entries
+
+
+def _check_tree_content(path: Path, revision: str) -> None:
+    # Git status can hide ignored files, index flags and checkout filters.
+    entries = _tree_entries(path, revision)
     root = path.lstat()
     for file, info in _physical_entries(path, skip_nested_git=False):
         relative = file.relative_to(path).as_posix()
@@ -213,6 +224,20 @@ def _check_committed_content(path: Path, head: str) -> None:
             raise ValueError(f"Worktree entry differs from the retained commit: {relative!r}")
     if entries or _file_identity(path.lstat()) != _file_identity(root):
         raise ValueError("The worktree is incomplete or changed during inspection")
+
+
+def _check_committed_content(path: Path, head: str) -> None:
+    _check_checkout_pointer(path)
+    if _git(path, "diff", "--cached", *_PATH_DIFF, head, "--").stdout:
+        raise ValueError("The checkout contains staged changes")
+    _check_tree_content(path, head)
+
+
+def _check_owned_paths(scopes, paths) -> None:
+    owned = [PurePosixPath(scope) for scope in scopes]
+    for path in paths:
+        if not any(PurePosixPath(path).is_relative_to(scope) for scope in owned):
+            raise ValueError(f"Path outside the assignment: {path!r}")
 
 
 def _owned_path(raw: str) -> str:
@@ -958,10 +983,7 @@ class Worktrees:
             "--diff-merges=first-parent", f"{base}..{head}", "--",
         ).stdout
         touched = sorted({os.fsdecode(path) for path in history.split(b"\0") if path} | set(paths))
-        owned = [PurePosixPath(path) for path in manifest["owned_paths"]]
-        for path in touched:
-            if not any(PurePosixPath(path).is_relative_to(scope) for scope in owned):
-                raise ValueError(f"Path outside the assignment: {path!r}")
+        _check_owned_paths(manifest["owned_paths"], touched)
         return paths, touched
 
     def reviewer_profile(self, assignment: str) -> dict | None:

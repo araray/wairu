@@ -1,7 +1,10 @@
 """Qualify rework from a rejected artifact through resume and fresh acceptance."""
 
 import json
+import shlex
+import subprocess
 import sys
+import time
 from pathlib import Path
 from threading import Event, Lock
 
@@ -11,11 +14,38 @@ from tests.integration.test_managed_worktrees import git, repo
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.tower import Tower
+from wairu.sessions.tower_commits import COMMIT_SETTLED, commit_stream_id
 from wairu.sessions.tower_landing import preview_artifact
 from wairu.sessions.tower_missions import batch_status
 from wairu.sessions.tower_plans import plan_status, preview_plan
 from wairu.sessions.tower_timeline import inspect_tower_timeline
 from wairu.sessions.worktrees import Worktrees
+
+
+def _interrupt_commit(env, origin, batch, phase):
+    script = """
+import os
+import sys
+from wairu.repl.tower import tower_report
+from wairu.sessions import tower_commits
+
+if sys.argv[2] == 'index':
+    original = tower_commits._git
+
+    def interrupt_after_index(cwd, *args, **options):
+        result = original(cwd, *args, **options)
+        if 'read-tree' in args:
+            os._exit(73)
+        return result
+
+    tower_commits._git = interrupt_after_index
+else:
+    tower_commits._record = lambda *args: os._exit(73)
+tower_report(f'commit {sys.argv[1]} 1')
+"""
+    result = subprocess.run([sys.executable, "-B", "-c", script, batch, phase], cwd=origin, env=env,
+                            capture_output=True, text=True, timeout=20)
+    assert result.returncode == 73, result.stderr
 
 
 def test_installed_artifact_worker_continues_from_exact_rejected_delivery(tmp_path, monkeypatch):
@@ -104,9 +134,35 @@ def test_installed_artifact_worker_continues_from_exact_rejected_delivery(tmp_pa
             baseline, first, _ = plan_status(tower, plan)["missions"]
             assert baseline["state"] == "survey complete"
             root_batch, assignment = first["batch"], first["assignment"]
+            commit = f"/tower commit {root_batch} 1\r".encode()
+            (checkout / "left.txt").write_text("an unrelated edit\n")
+            peer.send(commit)
+            peer.terminal(b"checkout differs from the settled worker's files")
+            (checkout / "left.txt").write_text("release draft\n")
             git(checkout, "add", "left.txt")
-            git(checkout, "commit", "-qm", "initial report")
+            peer.send(commit)
+            peer.terminal(b"assignment index contains staged changes")
+            git(checkout, "restore", "--staged", "--", "left.txt")
+            hook_marker = tmp_path / "index-hook-ran"
+            hook = origin / ".git" / "hooks" / "post-index-change"
+            hook.parent.mkdir(exist_ok=True)
+            hook.write_text(f"#!/bin/sh\ntouch -- {shlex.quote(str(hook_marker))}\n")
+            hook.chmod(0o755)
+            _interrupt_commit(env, origin, root_batch, "index")
+            assert git(checkout, "rev-parse", "HEAD") == base
+            assert git(checkout, "diff", "--cached", "--name-only") == "left.txt"
+            ref_lock = Path(git(origin, "rev-parse", "--path-format=absolute", "--git-path",
+                                f"refs/heads/wairu/assignments/{assignment}.lock"))
+            deadline = time.monotonic() + 5
+            while ref_lock.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert not ref_lock.exists()
+            peer.send(commit)
+            peer.terminal(b"committed")
             before = git(checkout, "rev-parse", "HEAD")
+            assert not hook_marker.exists()
+            hook.unlink()
+            assert git(checkout, "status", "--porcelain") == ""
             _, rejected = preview_artifact(tower, assignment)
             control = f"/tower artifact {root_batch} 1"
             revise = f"{control} --revise {rejected}\r".encode()
@@ -131,9 +187,16 @@ def test_installed_artifact_worker_continues_from_exact_rejected_delivery(tmp_pa
             peer.terminal(b"Revised release report is ready")
             _, active, dependent = plan_status(tower, plan)["missions"]
             assert active["state"] == "revision awaiting commit" and dependent["state"] == "waiting"
-            git(checkout, "add", "left.txt")
-            git(checkout, "commit", "-qm", "include baseline comparison")
+            _interrupt_commit(env, origin, successor, "ref")
             after = git(checkout, "rev-parse", "HEAD")
+            assert after != before
+            peer.send(f"/tower commit {successor} 1\r".encode())
+            peer.terminal(f"committed {after}".encode())
+            assert git(checkout, "rev-parse", "HEAD") == after
+            assert git(checkout, "status", "--porcelain") == ""
+            stream = commit_stream_id(tower.coordinator.id, successor, 1)
+            receipts = list(journal.replay(tower.workspace, "tower-commit", stream))
+            assert [row["kind"] for row in receipts].count(COMMIT_SETTLED) == 1
             current, digest = preview_artifact(tower, assignment)
             assert current["head"] == after and current["artifact"]["batch"] == successor and digest != rejected
             assert plan_status(tower, plan)["missions"][1]["state"] == "awaiting acceptance"
@@ -155,4 +218,6 @@ def test_installed_artifact_worker_continues_from_exact_rejected_delivery(tmp_pa
     assert git(origin, "rev-parse", "HEAD") == after and git(origin, "rev-parse", f"{after}^") == before
     timeline = inspect_tower_timeline(tower, successor, 1)
     assert timeline["tower_events"][0]["revision_source"] == f"{root_batch}/1"
+    published = [row for row in timeline["tower_events"] if row["kind"] == COMMIT_SETTLED]
+    assert len(published) == 1 and published[0]["head"] == after and published[0]["worker_result"]
     assert reason not in json.dumps(timeline)

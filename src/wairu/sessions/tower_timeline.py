@@ -8,6 +8,12 @@ from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.swarm_submissions import operator_admission
+from wairu.sessions.tower_commits import (
+    COMMIT_ADMITTED,
+    COMMIT_CATEGORY,
+    COMMIT_SETTLED,
+    commit_stream_id,
+)
 from wairu.sessions.tower_missions import launch_id, launch_workspace_in
 from wairu.sessions.tower_surveys import survey_report
 from wairu.sessions.worktrees import WORKTREE_CATEGORIES
@@ -15,6 +21,8 @@ from wairu.sessions.worktrees import WORKTREE_CATEGORIES
 _LABELS = {
     "tower.mission_admitted": "Mission admitted",
     "tower.survey_report": "Survey report sealed",
+    COMMIT_ADMITTED: "Worker commit admitted",
+    COMMIT_SETTLED: "Worker commit published",
     "finding.filed": "Finding filed",
     "finding.triaged": "Finding decision recorded",
     "tower.rebase_admitted": "Rebase admitted",
@@ -118,8 +126,8 @@ def _assignment_entries(db, receipt, plan, mission, ordinal, results, opened_at)
             AND e.seq=1 WHERE c.source=? AND c.member=?""", (receipt.id, ordinal)).fetchone()
     end = transferred["at"] if transferred else None
     streams = db.execute("""SELECT s.id,s.category FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
-        WHERE s.workspace=? AND s.parent=? AND s.category IN ('tower-rebase','tower-landing','tower-artifact-disposition')
-          AND e.at>=? AND (?4 IS NULL OR e.at<?4)""", (plan["repository"], assignment, opened_at, end))
+        WHERE s.workspace=? AND s.parent=? AND s.category IN ('tower-rebase','tower-landing','tower-artifact-disposition',?)
+          AND e.at>=? AND (?5 IS NULL OR e.at<?5)""", (plan["repository"], assignment, COMMIT_CATEGORY, opened_at, end))
     for stream in streams:
         key, category = stream["id"], stream["category"]
         events = list(receipt.journal.replay_in(db, plan["repository"], category, key))
@@ -146,6 +154,12 @@ def _assignment_entries(db, receipt, plan, mission, ordinal, results, opened_at)
                 continue
             source = opening.get("artifact")
             facts = _subset(opening, "base", "head", "review")
+        elif category == COMMIT_CATEGORY:
+            if (opening.get("assignment") != assignment
+                    or key != commit_stream_id(plan["tower"], receipt.id, ordinal)):
+                continue
+            source = opening["source"]
+            facts = _subset(opening, "before", "head")
         else:
             if (opening.get("batch"), opening.get("member")) != (receipt.id, ordinal):
                 continue
@@ -155,10 +169,12 @@ def _assignment_entries(db, receipt, plan, mission, ordinal, results, opened_at)
                 continue
             facts.update(generation=source["generation"], worker_result=result)
         for event in events:
-            if event["kind"] not in _LABELS or (end and event["at"] >= end):
+            if event["kind"] not in _LABELS or (end and event["at"] >= end and category != COMMIT_CATEGORY):
                 continue
             body = event["body"]
             detail = _subset(body, "head", "ref", "state")
+            if event["kind"] == COMMIT_ADMITTED:
+                detail.pop("ref", None)
             if event["kind"] == "tower.rebase_conflict":
                 detail["conflicts"] = len(body["paths"])
             yield _entry(event, key, ordinal, mission, **(facts | detail))

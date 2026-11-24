@@ -4380,6 +4380,7 @@ fresh Tower assignment at the current base. Save the roster as JSON.
 /tower launch missions.json
 /tower launch missions.json --apply DIGEST
 /tower batch BATCH
+/tower commit BATCH MEMBER
 /tower stop BATCH MEMBER GENERATION
 /tower resume BATCH --generation G --member N
 ```
@@ -4398,6 +4399,21 @@ one member against the displayed generation, or resume unfinished work from
 the original directory after interruption. Add `--retry-unknown` if you accept
 another provider request for an unconfirmed attempt. `wairu swarm status BATCH`
 and `wairu swarm resume BATCH --generation G` also work from that directory.
+
+#### Commit a Tower worker's settled files
+
+Use `/tower commit BATCH MEMBER` for a finished build or artifact writer. Tower
+checks the writer's recorded file seal and literal owned paths before committing
+to its assignment branch. The commit uses your Git identity and has the subject
+`Tower: MISSION`. It is unsigned and runs no commit hooks. The main checkout
+keeps its current files and branch. You can continue to commit manually when
+you need signing, hooks, a custom message, or additional edits.
+
+The assignment must still have the writer's recorded files and an unstaged
+index. Tower surfaces out-of-scope changes and newly ignored files for inspection.
+If a commit is interrupted, repeat the same command to finish publishing it.
+Its timeline shows admission and publication against the original worker result.
+Review, verification and artifact acceptance use the resulting commit as usual.
 
 #### Follow a Tower mission timeline
 
@@ -4574,7 +4590,8 @@ For example, add this mission to a Tower plan:
 }
 ```
 
-When the worker finishes, commit the deliverables in its assignment. Tower
+When the worker finishes, use `/tower commit BATCH MEMBER` or commit the
+deliverables in its assignment yourself. Tower
 previews the selected files, the number of changed paths, and the exact base,
 commit and digest. Use the digest to inspect the complete manifest and preview
 individual small text files from Git.
@@ -4596,7 +4613,8 @@ file scope, and budget. Any linked survey reports and findings remain available
 to the worker. Repeating `--revise` opens the same continuation batch.
 If interrupted, use `/tower resume` with the revision batch ID and generation.
 
-Commit the revised files and preview them with the original artifact address.
+Use `/tower commit` with the revision batch and member to commit the revised
+files. Preview them with the original artifact address.
 If the assignment pins verifiers, run them against the exact base and new
 candidate before acceptance. The previous decision stays attached to its
 original commit. You can also update and commit the revision yourself.
