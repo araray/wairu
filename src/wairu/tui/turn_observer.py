@@ -59,6 +59,7 @@ class TurnObserver:
         self.pending = {}
         self.review = None
         self.unconfirmed = None
+        self.approval_message = None
         self.latest_state = "open"
         self.client = None
         self.action = None
@@ -238,7 +239,7 @@ class TurnObserver:
                             self.latest_state = state
                             if changed and not self.action:
                                 scope = f"turn {state}" if state else "watching conversation"
-                                self.status.set_text(f"Shared host connected · {scope}")
+                                self.status.set_text(self.approval_message or f"Shared host connected · {scope}")
                             if "turn.cancel" in methods and state in (None, "open"):
                                 self.cancel_target = await client.cancellation_target(
                                     self.turn_id, conversation=self.conversation,
@@ -294,6 +295,7 @@ class TurnObserver:
         if self.action is not None:
             done(False, "A review or decision is in progress")
             return
+        self.approval_message = None
         self.action = asyncio.create_task(self._command(draft, done))
 
     async def _command(self, draft, done):
@@ -854,7 +856,8 @@ class TurnObserver:
         else:
             label = "Decision recorded"
         self.review = self.unconfirmed = None
-        self.status.set_text(f"{label} · sequence {receipt['sequence']}")
+        self.approval_message = f"{label} · sequence {receipt['sequence']}"
+        self.status.set_text(self.approval_message)
 
     async def _recover_decision(self, intent):
         """Check the receipt first and retry only the original pending review."""
