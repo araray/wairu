@@ -105,6 +105,7 @@ _BUDGETED_INTERACTIVE_PROFILES = (
     COMPACTION_RECEIPT_VERSION,
 )
 OUTPUT_READER_VERSION = 1
+HANDOFF_OUTPUT_READER_VERSION = 2
 OUTPUT_READER_TOOL = "read_tool_output"
 GRIMOIRE_SKILLDOC_PROFILE = 2
 
@@ -485,8 +486,15 @@ class CodingReceipts(JournalWriter):
                 version = profile
             elif any(key in body for key in ("profile_version", "budget_route", "budget_pool")):
                 raise ValueError("Unsupported budgeted interactive receipt")
-            if "output_reader" in body and body["output_reader"] != OUTPUT_READER_VERSION:
-                raise ValueError("Unsupported recorded tool output reader")
+            if "output_reader" in body:
+                reader = body["output_reader"]
+                if type(reader) is not int or reader not in (OUTPUT_READER_VERSION, HANDOFF_OUTPUT_READER_VERSION):
+                    raise ValueError("Unsupported recorded tool output reader")
+                if reader == HANDOFF_OUTPUT_READER_VERSION and (
+                    self.stream_category != "coding" or version not in _INTERACTIVE_VERSIONS
+                    or not (body.get("history_handoff") or body.get("compaction"))
+                ):
+                    raise ValueError("Historical tool output requires an interactive handoff profile")
             if "headless_mcp" in body and (
                 body["headless_mcp"] is not True
                 or self.stream_category != "coding" or self.parent or body.get("parent_session")
@@ -1558,7 +1566,9 @@ class CodingReceipts(JournalWriter):
         await self.add(
             "turn.opened", "", version=version,
             repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
-            parent_session=self.parent, output_reader=OUTPUT_READER_VERSION, before_insert=require_idle,
+            parent_session=self.parent, before_insert=require_idle,
+            output_reader=(HANDOFF_OUTPUT_READER_VERSION if (pin or body.get("compaction")) and "plan_policy" not in body
+                           else OUTPUT_READER_VERSION),
             **({"history_handoff": pin} if pin else {}),
             **({"submission_id": submission.command_id} if submission is not None else {}), **body,
         )
@@ -1857,7 +1867,7 @@ class CodingReceipts(JournalWriter):
 
     @property
     def output_reader_enabled(self) -> bool:
-        return self.step_scoped and self.opened.get("output_reader") == OUTPUT_READER_VERSION
+        return self.step_scoped and self.opened.get("output_reader") in (OUTPUT_READER_VERSION, HANDOFF_OUTPUT_READER_VERSION)
 
     def output_records(self) -> Iterator[dict[str, Any]]:
         for _, record in self.output_receipts():
@@ -1877,7 +1887,7 @@ class CodingReceipts(JournalWriter):
         for record in self.output_records():
             if record.get("artifact_id") == artifact_id:
                 return public_output_record(record), read_artifact(self.output_directory, record, offset, limit)
-        raise ValueError("Tool output is not linked to a settled result in this turn")
+        raise OutputNotLinked("Tool output is not linked to a settled result in this turn")
 
     def status(self) -> dict[str, Any]:
         calls = []
@@ -2015,6 +2025,10 @@ def public_output_record(record: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in record.items() if k not in {"head", "tail"}}
 
 
+class OutputNotLinked(ValueError):
+    """No settled result in this turn names the requested artifact."""
+
+
 class RecordedOutputReader:
     """A read-only native tool bound to one live dispatcher and its turn receipts."""
 
@@ -2023,13 +2037,17 @@ class RecordedOutputReader:
         self.allowed = allowed
 
     def definition(self) -> ToolDefinition:
-        return self.tool_definition(self.read)
+        handoff = self.turn.opened.get("output_reader") == HANDOFF_OUTPUT_READER_VERSION
+        return self.tool_definition(self.read, handoff=handoff)
 
     @staticmethod
-    def tool_definition(handler: Callable[..., Any]) -> ToolDefinition:
+    def tool_definition(handler: Callable[..., Any], *, handoff=False) -> ToolDefinition:
+        description = "Read verified bytes from a settled shell output artifact in the current turn."
+        if handoff:
+            description += " You can also read artifacts explicitly authorized in the admitted conversation handoff."
         return ToolDefinition(
             name=OUTPUT_READER_TOOL,
-            description="Read verified bytes from a settled shell output artifact in the current turn.",
+            description=description,
             parameters={
                 "type": "object",
                 "properties": {
@@ -2044,13 +2062,23 @@ class RecordedOutputReader:
             idempotent=True,
         )
 
+    def _read_output(self, artifact_id, offset, limit):
+        try:
+            return self.turn.read_output(artifact_id, offset, limit)
+        except OutputNotLinked:
+            if self.turn.opened.get("output_reader") != HANDOFF_OUTPUT_READER_VERSION:
+                raise
+        from wairu.sessions.handoff_recovery import read_handoff_output
+
+        return read_handoff_output(self.turn, artifact_id, offset, limit)
+
     async def read(self, artifact_id: str, offset: int = 0, limit: int = 1024) -> dict[str, Any]:
         if not self.allowed():
             raise ValueError("Shell output access was withdrawn")
         if type(offset) is not int or type(limit) is not int or not 1 <= limit <= MODEL_RANGE_LIMIT:
             raise ValueError("Invalid tool output page size or offset")
         try:
-            record, data = await asyncio.to_thread(self.turn.read_output, artifact_id, offset, limit)
+            record, data = await asyncio.to_thread(self._read_output, artifact_id, offset, limit)
         except OSError:
             raise ValueError("Stored tool output is unavailable") from None
         if not self.allowed():
@@ -2068,6 +2096,8 @@ class RecordedOutputReader:
             "next_offset": end if end < record["retained_bytes"] else None,
             "retained_bytes": record["retained_bytes"], "observed_bytes": record["observed_bytes"],
             **({"gap": record["gap"]} if "gap" in record else {}),
+            **({"source_turn": record["source_turn"], "source_sequence": record["source_sequence"]}
+               if "source_turn" in record else {}),
         }
 
 

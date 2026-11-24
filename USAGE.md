@@ -511,8 +511,11 @@ New handoffs include the saved task revision and recent verified command-output
 references when available. `recovery_footer` in the private preview shows the
 snapshot. Use `/todos` for the current list. Each retained output reference has
 its original turn and artifact ID for `wairu turn output TURN_ID ARTIFACT_ID`.
-References can outlive the retained bytes. The same snapshot is reused after a
-restart and stays outside the request to a separate summary model.
+With a handoff that grants output access, the recorded Lite model can request
+the same artifact ID with `read_tool_output`. Each fresh page verifies the
+original result and retained bytes. References can outlive the retained bytes.
+The same snapshot is reused after a restart and stays outside the request to
+a separate summary model.
 
 Add `--offload-images` to the preview and commit commands to replace older
 local inline images with references. Inspect `offloaded_images` in the preview
@@ -738,8 +741,10 @@ original workspace without starting a turn, run `wairu turn clean-output`.
 
 New recorded turns can also advertise `read_tool_output` to the model when its
 current persona allows both that reader and `run_command`. The reader accepts
-an artifact ID and a byte range of up to 4 KiB. It uses the current turn and
-returns a continuation offset plus UTF-8 text or base64 for a binary range.
+an artifact ID and a byte range of up to 4 KiB. It can read artifacts from the
+current turn and from that turn's admitted handoff when the footer grants them.
+It returns a continuation offset plus UTF-8 text or base64 for a binary range.
+Historical results identify the original turn and result sequence.
 New recordings retain streams of at least 4 KiB even when they fit the shell's
 display cap, so a smaller model window can still use a compact result.
 

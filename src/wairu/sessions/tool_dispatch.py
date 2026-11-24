@@ -1812,7 +1812,7 @@ class ToolDispatcher:
 
     async def preview_context(
         self, message, system_prompt, *, workspace, recorded, planning, questions, swarm_scope,
-        provider, model, attachments, handoff, guidance, omissions,
+        provider, model, attachments, handoff, guidance, omissions, automatic_handoff=False,
     ):
         """Build the opening Lite request with a local, inspection-only catalog."""
         from wairu.sessions.session_plans import CRITERIA_PLAN_TURN_VERSION, plan_proposal_tool, trusted_plan_read
@@ -1843,7 +1843,9 @@ class ToolDispatcher:
         entries.extend((td, None) for td in questions)
         if recorded and not planning:
             if self._output_reader_guard(entries):
-                entries.append((RecordedOutputReader.tool_definition(RecordedOutputReader.read), None))
+                entries.append((RecordedOutputReader.tool_definition(
+                    RecordedOutputReader.read, handoff=bool(handoff or automatic_handoff),
+                ), None))
             if self._program_config is not None:
                 omissions.append("The program tool requires sandbox admission at send time")
             if (patch := self._patch_tool(entries, workspace, editor_mode=self._editor_patch_mode())) is not None:

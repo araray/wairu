@@ -122,6 +122,82 @@ def test_pressure_seals_a_cut_before_native_tool_loop_then_measures_the_shorter_
 
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
+@pytest.mark.parametrize(("mode", "condition"), [
+    ("manual", "intact"), ("manual", "unlisted"), ("manual", "legacy"),
+    ("automatic", "intact"), ("automatic", "tampered"), ("automatic", "missing"),
+])
+def test_read_output_from_the_admitted_handoff_only(routes, monkeypatch, mode, condition):
+    from wairu.sessions import coding_handoff
+
+    config, _ = routes
+    _, start, calls, previous, initial, capture = prepare(
+        routes, monkeypatch, 'auto="literal"' if mode == "automatic" else "auto=false", recovery=True,
+    )
+    sequence, artifact = next(previous.output_receipts())
+    expected_id = artifact["artifact_id"]
+    requested = expected_id
+    if condition == "unlisted":
+        other = _closed_turn(config.parent, initial.messages, parent="other", recovery=True)
+        requested = next(other.output_receipts())[1]["artifact_id"]
+    if condition == "legacy":
+        capture_footer = coding_handoff.capture_footer
+
+        def old_footer(turn):
+            return {key: value for key, value in capture_footer(turn).items() if key != "output_access"}
+
+        monkeypatch.setattr(coding_handoff, "capture_footer", old_footer)
+    if mode == "manual":
+        command = ["--config", str(config), "turn", "handoff", previous.id, "--session", "owner", "--keep-recent", "2"]
+        reviewed = _command(command)
+        _command([*command, "--commit", reviewed["proposal"]])
+    assert not calls
+    expected_error = {
+        "legacy": "not linked to this turn or its admitted handoff",
+        "unlisted": "not linked to this turn or its admitted handoff",
+        "tampered": "Tool output bytes differ from their receipt",
+        "missing": "Stored tool output is unavailable",
+    }.get(condition)
+    observed = []
+
+    async def reply(payload, default):
+        messages = payload["messages"]
+        if messages[-1]["content"].endswith("Please request a file."):
+            wire = json.dumps(messages)
+            assert expected_id in wire and "private calibration" not in wire
+            if condition == "unlisted":
+                assert requested not in wire
+            reader = next(tool["function"] for tool in payload["tools"] if tool["function"]["name"] == "read_tool_output")
+            assert "explicitly authorized" in reader["description"]
+            blob = previous.output_directory / f"{expected_id}.bin"
+            if condition == "tampered":
+                blob.write_bytes(b"!" * artifact["retained_bytes"])
+            elif condition == "missing":
+                blob.unlink()
+            return {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "previous-output", "type": "function", "function": {"name": "read_tool_output",
+                    "arguments": json.dumps({"artifact_id": requested, "offset": 8, "limit": 11})},
+            }]}
+        latest = messages[-2] if len(messages) > 1 else {}
+        if latest.get("tool_call_id") == "previous-output" and latest["content"] not in observed:
+            observed.append(latest["content"])
+        return default
+
+    calls.scripted_reply = reply
+    assert "Checked." in run(start)
+    [content] = observed
+    if expected_error:
+        assert expected_error in content and "calibration" not in content
+    else:
+        page = json.loads(content)
+        assert page["source_turn"] == previous.id and page["source_sequence"] == sequence
+        assert page["data"] == "calibration" and (page["start"], page["end"], page["next_offset"]) == (8, 19, 19)
+    for private in [*capture.glob("*.jsonl")]:
+        share = private.with_suffix(".share")
+        _command(["trace", "export", str(private), "--output", str(share)])
+        assert expected_id not in share.read_text() and "private calibration" not in share.read_text()
+
+
+@pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
 def test_a_second_cut_must_reduce_the_current_projection(routes, monkeypatch):
     from llmcore.models import Message
 

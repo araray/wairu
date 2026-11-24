@@ -276,11 +276,24 @@ def preview_handoff(client, journal, workspace, parent, session_id):
     return _handoff(body)
 
 
+def admitted_handoff_body(db, turn, session_id):
+    pin = turn.active_handoff
+    if pin is None or session_id != turn.opened["llmcore_session_id"]:
+        raise ValueError("No admitted handoff for this conversation")
+    archive = _archive_binding(db, turn.workspace, turn.parent, session_id)
+    if archive and archive["destination_session"] != session_id:
+        raise ValueError("The source conversation was archived")
+    _, body = _event(db, turn.workspace, turn.parent, session_id, sequence=pin["sequence"])
+    if (body is None or body.get("source_session") != session_id or body.get("policy") != POLICY
+        or contract_digest(body) != pin["proposal"]):
+        raise ValueError("The saved handoff changed")
+    return body
+
+
 async def attached_handoff(client, turn, session_id):
     """Load the exact event admitted for this turn and verify against the current store."""
     from llmcore.exceptions import LLMCoreError
 
-    pin = turn.active_handoff
     if not supports_handoff(client):
         raise UnsettledTurn("handoff_unavailable", "The recorded handoff requires a compatible llmcore")
     from llmcore.context.history_handoff import resolve_history_handoff
@@ -288,21 +301,13 @@ async def attached_handoff(client, turn, session_id):
     def read():
         with turn.journal.transaction() as db:
             db.execute("BEGIN")
-            archive = _archive_binding(db, turn.workspace, turn.parent, session_id)
-            if archive and archive["destination_session"] != session_id:
-                raise ValueError("The source conversation was archived")
-            _, body = _event(db, turn.workspace, turn.parent, session_id, sequence=pin["sequence"])
-            return body
+            return admitted_handoff_body(db, turn, session_id)
 
     if session_id != turn.opened["llmcore_session_id"]:
         raise UnsettledTurn("handoff_changed", "The admitted handoff belongs to a different conversation")
     try:
         body = await asyncio.to_thread(read)
-        if (
-            body is None or body.get("source_session") != session_id
-            or body.get("policy") != POLICY or contract_digest(body) != pin["proposal"]
-            or body.get("storage") != storage_binding(client)
-        ):
+        if body.get("storage") != storage_binding(client):
             raise ValueError("The saved handoff or session store changed")
         prepared = _handoff(body)
         resolve_history_handoff(await client.get_session(session_id), prepared)

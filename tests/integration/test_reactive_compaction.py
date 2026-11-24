@@ -114,6 +114,36 @@ def test_authorized_larger_retry_preserves_history_and_pins_followup_steps(route
 
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
+def test_reactive_retry_allows_the_output_it_admitted_before_publication(routes, monkeypatch):
+    _, start, calls, source, _, _ = prepare_reactive(routes, monkeypatch, recovery=True)
+    sequence, artifact = next(source.output_receipts())
+    identifier = artifact["artifact_id"]
+    pages = []
+
+    async def reply(payload, default):
+        messages = payload["messages"]
+        if messages[-1]["content"].endswith("Confirm the evidence again."):
+            return default
+        latest = messages[-2] if len(messages) > 1 else {}
+        if latest.get("tool_call_id") == "read":
+            assert identifier in json.dumps(messages) and not source.journal.streams(source.workspace, CATEGORY)
+            return {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "reactive-output", "type": "function", "function": {"name": "read_tool_output",
+                    "arguments": json.dumps({"artifact_id": identifier, "offset": 8, "limit": 11})},
+            }]}
+        if latest.get("tool_call_id") == "reactive-output":
+            assert not source.journal.streams(source.workspace, CATEGORY)
+            pages.append(json.loads(latest["content"]))
+        return default
+
+    calls.scripted_reply = reply
+    assert "Checked." in run(start)
+    [page] = pages
+    assert page["source_turn"] == source.id and page["source_sequence"] == sequence and page["data"] == "calibration"
+    assert len(calls) == 5 and len(source.journal.streams(source.workspace, CATEGORY)) == 1
+
+
+@pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
 def test_same_window_retry_never_reaches_the_authorized_route(routes, monkeypatch):
     _, start, calls, source, _, _ = prepare_reactive(
         routes, monkeypatch, retry_target="deepseek:deepseek-fixture", retry_window=32000,

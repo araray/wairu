@@ -894,6 +894,7 @@ class REPLSession:
         workspace = Path.cwd().resolve()
         omissions = []
         guidance = handoff = planning = swarm_scope = None
+        automatic_handoff = False
         questions = ()
         message = self._with_pending_persona(draft)
         if self._record_coding_turns:
@@ -919,7 +920,8 @@ class REPLSession:
                     questions += (BACKGROUND_QUESTION_TOOL,)
             if self._swarm is not None and not planning:
                 swarm_scope = self._swarm.recorded_scope()
-            if compaction_policy(self._wairu_config_section("compaction")):
+            automatic_handoff = bool(compaction_policy(self._wairu_config_section("compaction")))
+            if automatic_handoff:
                 omissions.append("Automatic compaction runs at send time. Published handoffs are included here.")
             if self._recorded_budget is not None:
                 omissions.append("The recorded spend cap can reduce the context window at send time.")
@@ -934,7 +936,7 @@ class REPLSession:
             message, self._build_repl_system_prompt(), workspace=workspace,
             recorded=self._record_coding_turns, planning=planning, questions=questions,
             swarm_scope=swarm_scope, attachments=self._pending_attachments, handoff=handoff,
-            guidance=guidance, omissions=omissions,
+            guidance=guidance, omissions=omissions, automatic_handoff=automatic_handoff,
             provider=route.provider if route else None, model=route.model if route else None,
         )
         return format_context(details, tools=tools, omissions=omissions, show_text=show_text)

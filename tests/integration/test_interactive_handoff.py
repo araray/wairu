@@ -212,6 +212,7 @@ def _install_handoff_provider(root, cut=None, reached=None):
         )
     original = ToolDispatcher.run_turn
     scoped_output = (root / "handoff-artifact").exists()
+    previous_output = root / "historical-output"
     summary_configured = "[wairu.compaction]" in (root / "fixture.toml").read_text()
     if summary_configured:
         provider.get_supported_parameters.return_value = {"max_tokens": int}
@@ -245,6 +246,17 @@ def _install_handoff_provider(root, cut=None, reached=None):
 
         ToolDispatcher._chat_recorded = chat_recorded
 
+    if cut == "historical-result":
+        add = CodingReceipts.add
+
+        async def record_output(self, kind, *args, **kwargs):
+            await add(self, kind, *args, **kwargs)
+            if kind == "tool.result" and kwargs["result"]["tool_name"] == "read_tool_output":
+                reached.set()
+                await asyncio.Event().wait()
+
+        CodingReceipts.add = record_output
+
     async def response(*, context, **kwargs):
         if context[-1].content.endswith(QUERY):
             assert summary_configured
@@ -264,6 +276,13 @@ def _install_handoff_provider(root, cut=None, reached=None):
             reached.set()
             await asyncio.Event().wait()
         feedback = [message for message in context if message.role == "tool"]
+        if previous_output.exists():
+            if feedback and feedback[-1].tool_call_id == "previous-output":
+                assert json.loads(feedback[-1].content)["data"] == "calibration"
+                return {"message": {"role": "assistant", "content": "Verified the earlier output page."}}
+            artifact_id = previous_output.read_text()
+            assert any(artifact_id in (message.content or "") for message in context)
+            return propose("previous-output", "read_tool_output", {"artifact_id": artifact_id, "offset": 8, "limit": 11})
         if scoped_output:
             if not feedback:
                 return propose("shell", "run_command", {"command": shlex.join([sys.executable, "verifier.py"])})
@@ -818,6 +837,44 @@ def test_history_handoff_and_scoped_output_replay_together(workspace, monkeypatc
     persisted = ChatSession.model_validate_json(store.read_text())
     assert persisted.messages[:len(source.messages)] == source.messages
     assert all("Client refinement:" not in message.content for message in persisted.messages)
+
+
+def test_historical_output_page_survives_a_kill_after_its_read_receipt(workspace, monkeypatch):
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(workspace))
+    session = conversation()
+    (workspace / "sessions").mkdir()
+    (workspace / "sessions/owner.json").write_text(session.model_dump_json())
+    source = _closed_turn(workspace, session.messages, recovery=True)
+    sequence, artifact = next(source.output_receipts())
+    identifier = artifact["artifact_id"]
+    (workspace / "historical-output").write_text(identifier)
+    review = ["turn", "handoff", source.id, "--session", "owner", "--keep-recent", "2"]
+    preview = json.loads(_complete(workspace, review))
+    _complete(workspace, [*review, "--commit", preview["proposal"]])
+    profile = ["run", "--engine", "lite", "--no-tui"]
+    process, reached, output = _start(
+        workspace, [*profile, "--record-turns", "--session", "owner"],
+        prompt="Verify the earlier output.", cut="historical-result",
+    )
+    try:
+        _eventually(process, output, reached.is_set)
+    finally:
+        _stop(process, output)
+    [current, earlier] = source.journal.streams(source.workspace, "coding")
+    assert earlier["id"] == source.id
+    timeline = _command(["turn", "show", current["id"], "--events"])
+    assert timeline[0]["body"]["output_reader"] == 2
+    [receipt] = [row["body"]["result"] for row in timeline if row["kind"] == "tool.result"]
+    assert receipt["result"]["source_turn"] == source.id and receipt["result"]["source_sequence"] == sequence
+    (source.output_directory / f"{identifier}.bin").unlink()
+    resume = [*profile, "--resume-turn", current["id"]]
+    assert "Verified the earlier output page." in _complete(workspace, resume)
+    assert (workspace / "handlers").read_text().splitlines() == ["read_tool_output"]
+    [opening, continued] = [json.loads(line) for line in (workspace / "normalized.jsonl").read_text().splitlines()]
+    assert "private calibration" not in json.dumps(opening)
+    tool = next(row for row in continued if row.get("tool_call_id") == "previous-output")
+    assert json.loads(tool["content"]) == receipt["result"]
 
 
 @pytest.mark.parametrize("automatic", [False, True], ids=["owner-reviewed", "automatic-model"])
