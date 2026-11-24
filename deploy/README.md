@@ -31,11 +31,10 @@ The launcher path stays stable. Existing commands on PATH and your Wairu
 configuration stay in place. `install BUNDLE ENV` remains available for an
 individual environment at a path you choose.
 
-The preview check
-can bind the bundled council verifier role, check guarded llmcore APIs and
-native tool-call validation, and construct the AVUI workflow client. It also
-checks the indexed evidence and MCP dependencies. Configure a provider for
-interactive use and launch the profile from your workspace.
+The preview checks the bundled council verifier role, the guarded llmcore APIs,
+native tool-call validation, the AVUI workflow client, indexed evidence and
+MCP. It also negotiates an ACP v1 handshake with editor file-read support.
+Use `current/bin/wairu acp` as the editor’s stdio command.
 
 ## Quick Start
 

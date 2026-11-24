@@ -4413,11 +4413,11 @@ ordinal and observed `generation`. Follow the settlement with
 
 ### Run Wairu in an ACP editor
 
-Install Wairu with its `acp` extra, then register `wairu acp` as a local stdio
-agent. `wairu --config /path/to/wairu.toml acp --workspace /path/to/project`
-binds the agent process to one workspace. The same process can open several
-sessions for that workspace. Wairu selects the model, tool catalog and hooks
-from its own config.
+The pinned `wairu-next` preview includes ACP. For other installs, use Wairu’s
+`acp` extra. Register `wairu acp` as a local stdio agent, using the path to
+`wairu-next` if you want the preview. Pass `--workspace /path/to/project` to
+bind the process to that workspace. Wairu selects the model, tool catalog and
+hooks from its own config, which you can select with `--config` before `acp`.
 
 For example, add this entry to Zed's `agent_servers` settings and select
 **Wairu** in the new-thread menu.
@@ -4444,10 +4444,10 @@ file tools for writes. For `patch_files`, one permission shows every affected
 path. A conflict in any buffer stops the whole patch before installation.
 
 Reopening an existing recorded session replays its committed history. If the
-old process left a turn pending, send `resume` in that session. Cancel uses
-the same durable stop and archive as the attached terminal. A pending editor
-edit that still needs a buffer check can resume from an ACP client that can
-read it. [Zed external agent configuration](https://zed.dev/docs/ai/external-agents#custom-agents)
+old process left a turn pending, send `resume` in that session. An unanswered
+approval reopens the same request and diff. A recorded approval carries over,
+and a compatible editor still checks its active buffer before writing. Cancel
+uses the same durable stop and archive as the attached terminal. [Zed external agent configuration](https://zed.dev/docs/ai/external-agents#custom-agents)
 
 #### Recover an unanswered model request
 

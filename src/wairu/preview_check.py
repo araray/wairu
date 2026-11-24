@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable
 from importlib.metadata import PackageNotFoundError, version
@@ -136,6 +137,18 @@ def _mcp() -> bool:
     )
 
 
+def _acp_editor() -> bool:
+    from acp.schema import ClientCapabilities, FileSystemCapabilities
+
+    from wairu.host.acp import WairuAcp
+
+    with TemporaryDirectory() as directory:
+        editor = WairuAcp(directory)
+        capabilities = ClientCapabilities(fs=FileSystemCapabilities(read_text_file=True))
+        response = asyncio.run(editor.initialize(1, capabilities))
+        return response.protocol_version == 1 and response.agent_capabilities.load_session and editor.read_buffer
+
+
 def _probe(check: Callable[[], bool]) -> dict[str, str]:
     try:
         if check():
@@ -165,6 +178,7 @@ def preview_report() -> dict:
             ("avui_workflow", _terminal),
             ("exact_index_apis", _indexed_evidence),
             ("mcp_sdk", _mcp),
+            ("acp_editor", _acp_editor),
             ("managed_docker", _managed_docker),
         )
     }
