@@ -1407,11 +1407,10 @@ class REPLSession:
                     )
                     return False
                 if swarm_retry:
+                    from wairu.sessions.swarm_parent import coding_swarm_effects
+
                     batch, options = swarm_retry
-                    matches = [
-                        key for key, effect in receipts.effects.items()
-                        if key not in receipts.results and (effect.get("proof") or {}).get("swarm", {}).get("batch") == batch
-                    ]
+                    matches = [effect for effect in coding_swarm_effects(receipts, pending=True) if effect["batch"] == batch]
                     if (not receipts.blocked or receipts.blocked["state"] != "swarm_pending" or len(matches) != 1
                         or not (type(options.get("generation")) is int and options["generation"] > 0)):
                         raise ValueError("Choose the batch and generation from the inspected pending swarm")

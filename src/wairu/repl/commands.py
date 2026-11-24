@@ -229,30 +229,6 @@ class CommandRegistry:
 # ---------------------------------------------------------------------------
 
 
-def _swarm_retry_options(tokens: list[str]) -> dict[str, Any]:
-    options: dict[str, Any] = {}
-    members = []
-    it = iter(tokens)
-    for flag in it:
-        if flag == "--retry-unknown" and "retry_unknown" not in options:
-            options["retry_unknown"] = True
-        elif flag == "--restart" and "restart" not in options:
-            options["restart"] = True
-        elif flag == "--member" or (flag == "--generation" and "generation" not in options):
-            value = next(it, "")
-            if not value.isascii() or not value.isdecimal() or int(value) < 1:
-                raise ValueError(f"{flag} requires a positive integer")
-            if flag == "--member":
-                members.append(int(value))
-            else:
-                options["generation"] = int(value)
-        else:
-            raise ValueError(f"Unexpected swarm resume option {flag}")
-    if members:
-        options["members"] = members
-    return options
-
-
 class REPLCommandHandler:
     """
     Handler for REPL commands.
@@ -1664,6 +1640,8 @@ class REPLCommandHandler:
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     console.print(str(exc), markup=False)
         elif choice.split()[:1] in (["resume"], ["recover"]):
+            from wairu.sessions.swarm_retry import parse_retry_options
+
             tokens = args.split()
             recovering = tokens[0].lower() == "recover"
             if len(tokens) < 2:
@@ -1673,7 +1651,7 @@ class REPLCommandHandler:
                 console.print("Local review workers require /engine lite.")
             else:
                 try:
-                    options = _swarm_retry_options(tokens[2:])
+                    options = parse_retry_options(tokens[2:])
                     if recovering:
                         if "generation" not in options:
                             raise ValueError("/swarm recover requires the inspected --generation G")

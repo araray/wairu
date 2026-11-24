@@ -819,6 +819,19 @@ Use `/swarm on` for a grant that stays active across turns. A one-turn task
 reuses an existing grant, including its roles and routes. Use `/swarm task TEXT`
 when the task starts with a swarm subcommand such as `status`.
 
+In an ACP editor, send `/swarm task TEXT` or `/swarm TEXT` and review the batch
+through the editor's permission prompt. The grant lasts one recorded turn.
+`/swarm status` shows the latest turn's swarm. Add a batch ID to inspect one
+admitted by an older turn in the same session. The response includes the
+recorded turn ID, batch generation, and worker states under `wairu.dev/swarm`.
+
+After a process interruption, reload the editor session and send `/resume`.
+If workers remain unsettled, use the displayed batch ID and generation with
+`/swarm recover BATCH --generation G`. Use `--member N` for each selected
+worker, and `--retry-unknown` to authorize resending an unconfirmed request.
+The original permission, settled worker results, and batch ID carry through
+recovery. The resulting report returns to the original conversation.
+
 Each worker receives its own expanded prompt, session and permitted local file readers. A batch
 of entirely new reviewers takes 2–128 distinct items. The default concurrency is three, configurable
 with `[wairu.subagents] max_parallel`. Results preserve input order and include

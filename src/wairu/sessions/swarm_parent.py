@@ -102,6 +102,14 @@ def swarm_effect(turn, step, call, batch=None):
     }
 
 
+def coding_swarm_effects(turn, *, pending=False):
+    """Original swarm calls bound to this recorded coding turn."""
+    return [
+        swarm for key, effect in turn.effects.items()
+        if (not pending or key not in turn.results) and (swarm := (effect.get("proof") or {}).get("swarm"))
+    ]
+
+
 def workflow_swarm_effect(run, step, call_id, request):
     return {**workflow_effect(run, step, call_id, request), "batch": call_id, "review": request["review"]}
 

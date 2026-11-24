@@ -14,6 +14,30 @@ from wairu.sessions.journal import (
 )
 
 
+def parse_retry_options(tokens: list[str]) -> dict:
+    options = {}
+    members = []
+    it = iter(tokens)
+    for flag in it:
+        if flag == "--retry-unknown" and "retry_unknown" not in options:
+            options["retry_unknown"] = True
+        elif flag == "--restart" and "restart" not in options:
+            options["restart"] = True
+        elif flag == "--member" or (flag == "--generation" and "generation" not in options):
+            value = next(it, "")
+            if not value.isascii() or not value.isdecimal() or int(value) < 1:
+                raise ValueError(f"{flag} requires a positive integer")
+            if flag == "--member":
+                members.append(int(value))
+            else:
+                options["generation"] = int(value)
+        else:
+            raise ValueError(f"Unexpected swarm resume option {flag}")
+    if members:
+        options["members"] = members
+    return options
+
+
 def needs_replay_authority(member):
     if (member["state"] == "started" and member.get("dispatch_state") != "before_first_request") or member.get("sent_messages"):
         return True

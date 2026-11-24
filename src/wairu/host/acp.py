@@ -48,16 +48,23 @@ from wairu.host.acp_questions import (
     question_address,
     question_notice,
 )
+from wairu.host.acp_swarm import (
+    TERMINAL_SWARM_ACTIONS,
+    format_swarm_recovery,
+    format_swarm_status,
+    inspect_session_swarms,
+    inspect_turn_swarms,
+)
 from wairu.host.protocol import HostError
 from wairu.host.service import HostService
 from wairu.plugins.patch_files import MAX_BYTES, PATCH_FILES
 from wairu.plugins.text_edits import byte_revision, file_revision
 from wairu.repl.session import REPLSession
 from wairu.sessions.background_questions import background_answer_text, next_background_followup
-from wairu.sessions.foreground_goals import ForegroundGoalDriver, format_goal_driver
 from wairu.sessions.coding_archive import describe_archive, inspect_archive
 from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn, pending_interactive
 from wairu.sessions.conversation_index import conversation_parent
+from wairu.sessions.foreground_goals import ForegroundGoalDriver, format_goal_driver
 from wairu.sessions.journal import JournalConflict, contract_digest, default_journal
 from wairu.sessions.live_response import VisibleResponse
 from wairu.sessions.managed_jobs import START_MANAGED_JOB
@@ -601,6 +608,7 @@ class WairuAcp:
         await self.connection.session_update(session_id, AvailableCommandsUpdate(available_commands=[
             AvailableCommand(name="resume", description="Resume a pending turn or run a queued answer or prompt"),
             AvailableCommand(name="status", description="Show offline provider diagnostics (/status providers [INSTANCE])"),
+            AvailableCommand(name="swarm", description="Run one review swarm or inspect and recover a recorded swarm"),
             AvailableCommand(name="recovery", description="Inspect an unsettled model request"),
             AvailableCommand(name="retry-provider", description="Authorize a resend at the reviewed turn and cursor"),
             AvailableCommand(name="archive-review", description="Inspect the verified-prefix archive and uncertain effects"),
@@ -651,6 +659,15 @@ class WairuAcp:
                         key not in turn.approvals for key in turn.requests
                     ):
                         meta["wairu.dev/editorApproval"] = _EDITOR_APPROVAL_PENDING
+                    if turn.opened.get("swarm_scope"):
+                        view = await self._swarm_view(turn, pending=True)
+                        blocked = turn.blocked or {}
+                        if blocked.get("state") == "swarm_pending":
+                            await bridge.send_text(format_swarm_recovery(view, blocked["detail"]))
+                            meta["wairu.dev/swarm"] = view
+                        elif view["batches"]:
+                            await bridge.send_text(format_swarm_status(view) + "\nSend `/resume` to reconcile the recorded swarm.")
+                            meta["wairu.dev/swarm"] = view
                     snapshot = turn.provider_recovery_status()
                     if snapshot["recovery"]:
                         await bridge.send_text("\n\n" + _provider_recovery_hint(snapshot))
@@ -1059,6 +1076,20 @@ class WairuAcp:
             parts = text.split(maxsplit=2)
             command = parts[0]
             name = command.removeprefix("/")
+            swarm_task = False
+            swarm_retry = None
+            if command == "/swarm":
+                if len(parts) == 1 or parts[1].lower() == "status":
+                    return await self._swarm_status(bridge, parts[2:])
+                action = parts[1].lower()
+                if action == "recover":
+                    swarm_retry = self._swarm_retry(parts[2:])
+                else:
+                    if (action in TERMINAL_SWARM_ACTIONS or action.startswith("-")
+                            or (action == "task" and len(parts) < 3)):
+                        raise _invalid("Use /swarm task TEXT, /swarm status [BATCH], or /swarm recover BATCH --generation G")
+                    swarm_task = True
+                    text = parts[2] if action == "task" else text.split(maxsplit=1)[1]
             if command == "/status":
                 from wairu.provider_status import (
                     provider_status,
@@ -1129,6 +1160,8 @@ class WairuAcp:
                 return await self._list_question_pages(bridge, parts)
 
             pending = await asyncio.to_thread(pending_interactive, self.journal, self.workspace, session_id)
+            if swarm_retry and not pending:
+                raise _invalid("This editor session has no pending recorded swarm")
             if name == "recovery" and len(parts) == 1:
                 return await self._recovery_command(bridge, pending)
             if name == "retry-provider" and (pending or command.startswith("/") or len(parts) > 1):
@@ -1167,19 +1200,31 @@ class WairuAcp:
                         selected = parts[1]
                     elif command == "/resume":
                         raise _invalid("Use /resume or /resume TURN_ID")
-                resume = question_command or selected or text.strip() in ("resume", "/resume")
+                resume = (question_command or selected or swarm_retry
+                          or (not swarm_task and text.strip() in ("resume", "/resume")))
                 if pending and not resume:
                     raise _invalid("Enter resume for the pending recorded turn")
                 if pending and selected and selected != pending:
                     raise _invalid("Resume the pending turn before starting another turn in this session")
                 if resume and not pending:
                     bridge.followup = await self._select_followup(session_id, selected)
-            bridge.tools = self.replayed_tools.pop(session_id, {})
             receipt = None
             if pending:
                 receipt = CodingReceipts(self.journal, self.workspace, pending, parent=session_id)
                 await asyncio.to_thread(receipt.load)
                 bridge.receipts = receipt
+            if swarm_retry:
+                batch, options = swarm_retry
+                if (receipt.blocked or {}).get("state") != "swarm_pending":
+                    raise _invalid("Enter /resume to settle the recorded turn up to its swarm")
+                try:
+                    view = await asyncio.to_thread(inspect_turn_swarms, receipt, batch=batch, pending=True)
+                except (ValueError, OSError, sqlite3.Error) as exc:
+                    raise _invalid(str(exc)) from exc
+                generation = view["batches"][0]["generation"]
+                if options["generation"] != generation:
+                    raise _invalid(f"The swarm is on generation {generation}. Inspect it with /swarm status {batch}.")
+            bridge.tools = self.replayed_tools.pop(session_id, {})
             opening = receipt.opened if receipt else {}
             if receipt and (editor_mode := opening.get("editor_patch") or receipt.program_editor_mode):
                 bridge.requires_editor_edit_handoff = editor_mode == "handoff"
@@ -1189,7 +1234,9 @@ class WairuAcp:
                                   **self.trace_options)
             await session.initialize()
             session.attach_ui(bridge)
-            if pending:
+            if swarm_retry:
+                await session.recover_recorded_swarm(batch, expected_turn=pending, **options)
+            elif pending:
                 await session.resume_recorded_turn()
             elif bridge.followup:
                 if isinstance(bridge.followup, TurnSubmission):
@@ -1199,7 +1246,7 @@ class WairuAcp:
                     raise _invalid("Enable background_questions in the original Wairu profile to resume this answer")
                 await session.accept_attached_prompt(bridge.followup)
             else:
-                await session._chat(text)
+                await session._chat(text, **({"swarm_task": True} if swarm_task else {}))
             return await self._finish_prompt(bridge)
         finally:
             try:
@@ -1208,6 +1255,42 @@ class WairuAcp:
                     await session.cleanup()
             finally:
                 self.active.pop(session_id, None)
+
+    async def _swarm_status(self, bridge, args):
+        tokens = args[0].split() if args else []
+        if len(tokens) > 1 or (tokens and not _TURN_ID.fullmatch(tokens[0])):
+            raise _invalid("Use /swarm status [BATCH]")
+        batch = tokens[0] if tokens else None
+        turn_id = await asyncio.to_thread(self._anchor, bridge.session_id) if batch is None else None
+        try:
+            view = await asyncio.to_thread(inspect_session_swarms, self.journal, self.workspace,
+                                           bridge.session_id, turn_id, batch)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            raise _invalid("No verifiable matching swarm in this editor session") from exc
+        await bridge.send_text(format_swarm_status(view))
+        return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/swarm": view})
+
+    @staticmethod
+    def _swarm_retry(args):
+        from wairu.sessions.swarm_retry import parse_retry_options
+
+        tokens = args[0].split() if args else []
+        if not tokens or not _TURN_ID.fullmatch(tokens[0]):
+            raise _invalid("Use /swarm recover BATCH --generation G [--member N] [--retry-unknown] [--restart]")
+        try:
+            options = parse_retry_options(tokens[1:])
+        except ValueError as exc:
+            raise _invalid(str(exc)) from exc
+        if "generation" not in options:
+            raise _invalid("/swarm recover requires the inspected --generation G")
+        return tokens[0], options
+
+    @staticmethod
+    async def _swarm_view(receipts, *, pending=False):
+        try:
+            return await asyncio.to_thread(inspect_turn_swarms, receipts, pending=pending)
+        except (ValueError, OSError, sqlite3.Error):
+            return {"turn_id": receipts.id, "batches": [], "unavailable": True}
 
     async def _finish_prompt(self, bridge):
         receipts = bridge.receipts
@@ -1218,6 +1301,12 @@ class WairuAcp:
         await asyncio.to_thread(receipts.load)
         await bridge.sync_tools()
         meta = {"wairu.dev/turnId": receipts.id}
+        blocked = receipts.blocked or {}
+        swarm_pending = not receipts.closed and blocked.get("state") == "swarm_pending"
+        if swarm_pending or receipts.opened.get("swarm_scope"):
+            view = await self._swarm_view(receipts, pending=swarm_pending)
+            if view["batches"] or swarm_pending:
+                meta["wairu.dev/swarm"] = view
         if receipts.opened.get("task_policy"):
             from wairu.sessions.session_tasks import read_tasks
 
@@ -1238,12 +1327,15 @@ class WairuAcp:
         if receipts.cancelled:
             return PromptResponse(stop_reason="cancelled", field_meta=meta)
         if not receipts.closed:
-            blocked = receipts.blocked or {}
             review = inspect_archive(receipts)
             if review and (review["state"] == "reserved" or blocked.get("state") == "outcome_unknown"):
                 self.replayed_tools[bridge.session_id] = bridge.tools
                 await bridge.send_text("\n\n" + _archive_hint(review))
                 meta["wairu.dev/turnArchive"] = review
+                return PromptResponse(stop_reason="end_turn", field_meta=meta)
+            if swarm_pending:
+                self.replayed_tools[bridge.session_id] = bridge.tools
+                await bridge.send_text(format_swarm_recovery(view, blocked["detail"]))
                 return PromptResponse(stop_reason="end_turn", field_meta=meta)
             snapshot = receipts.provider_recovery_status()
             if snapshot["recovery"] and blocked.get("state") in {
