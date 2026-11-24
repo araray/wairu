@@ -502,7 +502,7 @@ class TestReplWiring:
         session._config = {"wairu": {}}
         assert session._build_grimoire_sources() == []
 
-    async def test_init_procedural_builds_selector(self, repo_path: Path):
+    def test_init_procedural_builds_selector(self, repo_path: Path):
         from wairu.repl.session import REPLSession
 
         session = REPLSession(enable_tui=False)
@@ -515,16 +515,16 @@ class TestReplWiring:
                 }
             }
         }
-        await session._init_grimoire_procedural()
+        session._init_grimoire_procedural()
         assert session._grimoire is not None
         assert session._grimoire_procedural_selector is not None
 
-    async def test_init_procedural_disabled_is_noop(self):
+    def test_init_procedural_disabled_is_noop(self):
         from wairu.repl.session import REPLSession
 
         session = REPLSession(enable_tui=False)
         session._config = {"wairu": {"grimoire": {"enabled": False}}}
-        await session._init_grimoire_procedural()
+        session._init_grimoire_procedural()
         assert session._grimoire is None
         assert session._grimoire_procedural_selector is None
 

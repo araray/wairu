@@ -21,7 +21,7 @@ import re
 import shlex
 import sqlite3
 import uuid
-from contextlib import AsyncExitStack, aclosing, asynccontextmanager, contextmanager, nullcontext
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -75,6 +75,7 @@ from wairu.tui.components import (
 )
 
 if TYPE_CHECKING:
+    from wairu.repl.route_picker import RouteChoice
     from wairu.repl.startup_route import StartupRoute
     from wairu.sessions.trace import TraceRecorder
 
@@ -1718,7 +1719,7 @@ class REPLSession:
         # dev/test stub, clearly labelled as such.
         return _UnavailableReply(await self._simple_response(user_message))
 
-    async def _init_plugins_and_dispatcher(self) -> None:
+    async def _init_plugins_and_dispatcher(self, client=None, *, route: "RouteChoice | None" = None) -> None:
         """Load plugins and build the ToolDispatcher for interactive tool use.
 
         Without this, ``wairu run`` chats with no tools.  With it, the REPL
@@ -1726,8 +1727,11 @@ class REPLSession:
         with interactive HITL approval for ``requires_approval`` tools.
         Non-fatal: on any failure the REPL falls back to plain chat.
         """
-        if self._llmcore is None:
+        client = self._llmcore if client is None else client
+        if client is None:
             return
+        provider = route.provider if route is not None else self.provider
+        model = route.model if route is not None else self.model
         # SF-1: build the [wairu.moderation] guard BEFORE the broad try below
         # (None = disabled, the default no-op path).  Kept outside the
         # try/except on purpose: were an enabled-but-broken moderation config
@@ -1735,7 +1739,7 @@ class REPLSession:
         # a silent fail-open.  Failing loudly is the fail-safe choice.
         from wairu.sessions.moderation import build_moderation_guard
 
-        self._moderation_guard = build_moderation_guard(self._wairu_config_section("moderation"))
+        moderation = build_moderation_guard(self._wairu_config_section("moderation"))
         try:
             from wairu.plugins.registry import PluginRegistry, inject_llmcore_into_plugins
 
@@ -1774,11 +1778,25 @@ class REPLSession:
                 plugin_config["subagents"] = dict(subagents_section)
 
             registry = PluginRegistry(auto_enable_builtin=True, plugin_config=plugin_config)
-            await registry.discover_and_load()
-            await registry.notify_session_start(self.session_id)
-            inject_llmcore_into_plugins(registry, self._llmcore)
+            command_handler = self._command_handler
+            plugin_commands = []
+            try:
+                await registry.discover_and_load()
+                await registry.notify_session_start(self.session_id)
+                inject_llmcore_into_plugins(registry, client)
+                if command_handler is not None:
+                    try:
+                        plugin_commands = await command_handler.collect_plugin_commands(registry)
+                    except Exception as exc:
+                        logger.warning("Plugin command registration skipped: %s", exc)
+            except asyncio.CancelledError:
+                with suppress(Exception):
+                    await registry.notify_session_end(self.session_id)
+                with suppress(Exception):
+                    await registry.shutdown()
+                raise
+
             self._plugin_registry = registry
-            self.attach_ui(self._ui)
 
             # W3: register plugin tools ONCE as runtime runes through the
             # session RuneCatalog ([wairu.grimoire.tool_policy] applied
@@ -1789,7 +1807,7 @@ class REPLSession:
             # F8: optional Grimoire facade + procedural selector for /skills and
             # the one-line skill suggestion hint (needs the plugin registry for
             # tool-inventory filtering). Best-effort; default OFF.
-            await self._init_grimoire_procedural()
+            self._init_grimoire_procedural()
 
             tools = registry.get_all_tools()
             # F3: pre-image snapshots under <cwd>/.wairu/undo so /undo can
@@ -1802,10 +1820,10 @@ class REPLSession:
                 logger.debug(f"Undo manager unavailable: {e}")
                 self._undo_manager = None
             self._tool_dispatcher = ToolDispatcher(
-                self._llmcore,
+                client,
                 self.llmcore_session_id,
-                provider=self.provider,
-                model=self.model,
+                provider=provider,
+                model=model,
                 tools=tools,
                 # F1 + F8: MCP-backed tools and Grimoire rune skills join the
                 # bus as PR-1 sources.
@@ -1832,7 +1850,8 @@ class REPLSession:
                 stream_tools=self._wairu_config_section("protocol").get("stream_tools") is True,
                 program_config=self._config if self._wairu_config_section("protocol").get("program_tools") is True else None,
                 # SF-1: [wairu.moderation] guard (None = disabled, the default).
-                moderation=self._moderation_guard,
+                moderation=moderation,
+                tool_allow=self._active_persona.tool_allow if self._active_persona is not None else None,
                 # Interactive chat: answer the user directly with the tool
                 # results — no GOAL_COMPLETE / NEEDS_ESCALATION scaffolding
                 # (that is for the fly loop's completion detection and leaks
@@ -1843,27 +1862,34 @@ class REPLSession:
                 # W3: catalog policy stamping + lazy MCP sync.
                 rune_catalog=self._rune_catalog,
             )
+            self.attach_ui(self._ui)
             # F10: wire the subagents plugin to this session's live parent
             # context (tool inventory + persona allowlist + usage tally) now
             # that the dispatcher exists. No-op unless [wairu.subagents] is on.
-            self._configure_subagents_plugin(registry)
+            self._configure_subagents_plugin(registry, provider=provider, model=model)
             logger.info("REPL tool calling enabled: %d tool(s) available", len(tools))
         except Exception as e:
             logger.warning(f"REPL plugin/dispatcher init skipped (plain chat): {e}")
             self._plugin_registry = None
             self._tool_dispatcher = None
+        else:
+            if command_handler is not None:
+                try:
+                    for spec in plugin_commands:
+                        command_handler.registry.register(spec)
+                except Exception as exc:
+                    logger.warning("Plugin command registration skipped: %s", exc)
+        self._moderation_guard = moderation
 
-    async def _activate_route_client(self, client) -> None:
+    async def _activate_route_client(self, client, route: "RouteChoice") -> None:
         """Complete startup when a route explicitly selects a usable provider."""
+        try:
+            await self._init_plugins_and_dispatcher(client, route=route)
+        except Exception:
+            raise ValueError(
+                "Could not activate the selected route. Check the session configuration, including [wairu.moderation]."
+            ) from None
         self._llmcore = client
-        await self._init_plugins_and_dispatcher()
-        if self._plugin_registry is not None and self._command_handler is not None:
-            try:
-                await self._command_handler.register_plugin_commands(self._plugin_registry)
-            except Exception as exc:
-                logger.warning("Plugin command registration skipped: %s", exc)
-        if self._active_persona is not None and self._tool_dispatcher is not None:
-            self._tool_dispatcher.set_tool_allowlist(self._active_persona.tool_allow)
 
     def _build_rune_catalog(self, registry: Any) -> Optional[Any]:
         """Build the session RuneCatalog and register plugin tools (W3).
@@ -1900,7 +1926,7 @@ class REPLSession:
             logger.warning("Rune catalog skipped (pass-through policy): %s", e)
             return None
 
-    def _configure_subagents_plugin(self, registry: Any) -> None:
+    def _configure_subagents_plugin(self, registry: Any, *, provider: str | None, model: str | None) -> None:
         """Wire the F10 subagents plugin to this session's parent context.
 
         Hands the plugin the live parent :class:`ToolDispatcher` (source of the
@@ -1915,8 +1941,8 @@ class REPLSession:
                 return
             plugin.configure_parent(
                 dispatcher=self._tool_dispatcher,
-                provider=self.provider,
-                model=self.model,
+                provider=provider,
+                model=model,
                 on_child_activity=self._on_child_activity,
             )
             from wairu.plugins.swarm import LocalSwarm
@@ -2016,7 +2042,7 @@ class REPLSession:
             self._grimoire_sources = []
         return list(self._grimoire_sources)
 
-    async def _init_grimoire_procedural(self) -> None:
+    def _init_grimoire_procedural(self) -> None:
         """Wire the optional Grimoire facade + procedural selector (F8).
 
         Gated by ``[wairu.grimoire.skills] enabled`` (which itself requires

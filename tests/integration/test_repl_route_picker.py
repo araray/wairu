@@ -18,6 +18,8 @@ from wairu.repl.model_catalog import discovered_models
 from wairu.repl.route_picker import (
     apply_route,
     choose_route,
+    close_provider_draft,
+    current_route,
     effort_choices,
     parse_model_reference,
     prepare_provider_selection,
@@ -87,6 +89,98 @@ async def test_selecting_explicit_openai_model_recovers_from_unavailable_startup
     [request] = fake.requests
     assert request["body"]["model"] == "gpt-6-luna"
     assert fake.failures == []
+
+
+@pytest.mark.parametrize("use_draft", [False, True])
+async def test_failed_route_activation_preserves_startup_state(tmp_path, monkeypatch, use_draft):
+    from wairu.sessions import moderation
+
+    with replacement.serve(Script()) as base:
+        config = setup_workspace(tmp_path, monkeypatch, base, startup="unavailable-startup", name="openai",
+                                 adapter="openai", model="gpt-4.1-mini")
+        session = REPLSession(config_path=config, provider="unavailable-startup", enable_tui=False)
+        await session.initialize()
+        assert session._llmcore is None
+        previous = current_route(session)
+        session._router = SimpleNamespace(enabled=True)
+
+        candidate = await prepare_provider_selection(session, "openai")
+        close = AsyncMock(wraps=candidate.close)
+        monkeypatch.setattr(candidate, "close", close)
+        build = AsyncMock(return_value=candidate)
+
+        def fail_moderation(_config):
+            raise RuntimeError("fixture details should stay private")
+
+        try:
+            with monkeypatch.context() as fault:
+                fault.setattr(moderation, "build_moderation_guard", fail_moderation)
+                fault.setattr(session, "_build_route_client", build)
+                with pytest.raises(ValueError, match=r"Check the session configuration, including \[wairu.moderation\]") as error:
+                    await apply_route(session, provider="openai", draft_client=candidate if use_draft else None)
+                assert "fixture details" not in str(error.value)
+            assert current_route(session) == previous
+            assert not session.manual_route and session._router.enabled
+            assert session._llmcore is None and session._tool_dispatcher is None
+            if use_draft:
+                close.assert_not_awaited()
+                await close_provider_draft(session, candidate)
+            close.assert_awaited_once()
+
+            route = await apply_route(session, provider="openai")
+            assert current_route(session) == route
+            assert session.manual_route and not session._router.enabled
+            assert session._tool_dispatcher is not None
+        finally:
+            if close.await_count == 0:
+                await candidate.close()
+            await session.cleanup()
+
+
+async def test_cancelling_route_activation_releases_unpublished_resources(tmp_path, monkeypatch):
+    from wairu.plugins.registry import PluginRegistry
+
+    with replacement.serve(Script()) as base:
+        config = setup_workspace(tmp_path, monkeypatch, base, startup="unavailable-startup", name="openai",
+                                 adapter="openai", model="gpt-4.1-mini")
+        session = REPLSession(config_path=config, provider="unavailable-startup", enable_tui=False)
+        await session.initialize()
+        assert session._llmcore is None
+        previous = current_route(session)
+        candidate = await prepare_provider_selection(session, "openai")
+        close = AsyncMock(wraps=candidate.close)
+        monkeypatch.setattr(candidate, "close", close)
+        monkeypatch.setattr(session, "_build_route_client", AsyncMock(return_value=candidate))
+        entered = asyncio.Event()
+        registries = []
+
+        async def pause_collection(registry):
+            registries.append(registry)
+            entered.set()
+            await asyncio.Future()
+
+        shutdown = PluginRegistry.shutdown
+        stopped = []
+
+        async def stop_registry(registry):
+            await shutdown(registry)
+            stopped.append(registry)
+
+        monkeypatch.setattr(session._command_handler, "collect_plugin_commands", pause_collection)
+        monkeypatch.setattr(PluginRegistry, "shutdown", stop_registry)
+        selection = asyncio.create_task(apply_route(session, provider="openai"))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            assert current_route(session) == previous
+            assert session._llmcore is None and session._plugin_registry is None
+        finally:
+            selection.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await selection
+            await session.cleanup()
+        assert stopped == registries and len(stopped) == 1
+        close.assert_awaited_once()
+        assert current_route(session) == previous
 
 
 @pytest.mark.parametrize("selection", ["model", "auth", "placeholder"])

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
@@ -151,7 +152,8 @@ async def _new_client(session, provider, model):
 
 async def close_provider_draft(session, client) -> None:
     if client is not None and getattr(session, "_llmcore", None) is not client:
-        await client.close()
+        with suppress(Exception):
+            await client.close()
 
 
 def _effort_unavailable(session) -> str | None:
@@ -260,6 +262,8 @@ async def apply_route(session, *, provider: str | None = None, model: str | None
         await prepare_provider_selection(session, provider)
     try:
         choice = _validate_route(session, llm, previous, provider, model, effort)
+        if bootstrapping:
+            await session._activate_route_client(llm, choice)
     except BaseException:
         if bootstrapping and draft_client is None:
             await close_provider_draft(session, llm)
@@ -269,8 +273,6 @@ async def apply_route(session, *, provider: str | None = None, model: str | None
     router = getattr(session, "_router", None)
     if router is not None:
         router.enabled = False
-    if bootstrapping:
-        await session._activate_route_client(llm)
     return choice
 
 

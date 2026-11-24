@@ -160,8 +160,7 @@ def command(
 class CommandRegistry:
     """Registry mapping command names (and aliases) to :class:`CommandSpec`.
 
-    Preserves registration order for ``/help`` rendering.  Lookups are
-    case-insensitive (names are stored lowercased).
+    Preserves registration order internally. Lookups are case-insensitive.
     """
 
     _specs: list[CommandSpec] = field(default_factory=list)
@@ -276,7 +275,12 @@ class REPLCommandHandler:
         Returns:
             Number of commands registered.
         """
-        added = 0
+        specs = await self.collect_plugin_commands(plugin_registry)
+        return sum(self.registry.register(spec) for spec in specs)
+
+    async def collect_plugin_commands(self, plugin_registry: Any) -> list[CommandSpec]:
+        """Read plugin commands before publishing any of their handlers."""
+        specs = []
         for plugin in plugin_registry.get_enabled():
             try:
                 commands = await plugin.get_commands()
@@ -300,9 +304,8 @@ class REPLCommandHandler:
                         "Plugin %s command %r is not callable — skipped", plugin.name, name
                     )
                     continue
-                if self.registry.register(spec):
-                    added += 1
-        return added
+                specs.append(spec)
+        return specs
 
     async def handle(self, command_line: str) -> bool:
         """
