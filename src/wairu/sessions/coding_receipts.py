@@ -2042,9 +2042,10 @@ class RecordedOutputReader:
 
     @staticmethod
     def tool_definition(handler: Callable[..., Any], *, handoff=False) -> ToolDefinition:
-        description = "Read verified bytes from a settled shell output artifact in the current turn."
-        if handoff:
-            description += " You can also read artifacts explicitly authorized in the admitted conversation handoff."
+        description = (
+            "Read verified shell output authorized by this turn or its handoff."
+            if handoff else "Read verified bytes from a settled shell output artifact in the current turn."
+        )
         return ToolDefinition(
             name=OUTPUT_READER_TOOL,
             description=description,

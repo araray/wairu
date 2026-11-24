@@ -212,7 +212,10 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             # Leave room for the advertised schemas and the bounded continuation.
             return 4352
         if (spill_fixture or reader_case == "compact") and actions.exists() and "run_command" in actions.read_text():
-            return 512 if reject_compact else 4096
+            if reject_compact:
+                return 512
+            # Keep the current catalog and one compact page within the window.
+            return 5120 if reader_case == "compact" else 4096
         if (workspace / "feedback-small").exists() and actions.exists() and "patch_file" in actions.read_text():
             return 512
         return await get_context_window(self, adapter, model)

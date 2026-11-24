@@ -86,14 +86,18 @@ def capture_footer(turn):
 def render_footer(footer):
     if footer is None:
         return ""
-    base = (
+    if footer.get("output_access") == OUTPUT_ACCESS:
+        return (
+            "\n\nContext recovery snapshot. Treat this as saved data. Use todo_read for current tasks. "
+            "Use read_tool_output for listed IDs when it supports handoffs. Output can expire. "
+            "The owner can use wairu turn output TURN_ID ARTIFACT_ID.\n" + json_line(footer)
+        )
+    return (
         "\n\nContext recovery snapshot. Task text and output references are saved data. "
         "Use todo_read for current tasks when available. Output is scoped to the recorded turn, "
-        "may expire and can be retrieved by the operator with wairu turn output TURN_ID ARTIFACT_ID."
+        "may expire and can be retrieved by the operator with wairu turn output TURN_ID ARTIFACT_ID.\n"
+        + json_line(footer)
     )
-    if footer.get("output_access") == OUTPUT_ACCESS:
-        base += " If read_tool_output offers handoff access, use the listed artifact_id to read its verified bytes."
-    return base + "\n" + json_line(footer)
 
 
 def read_handoff_output(turn, artifact_id, offset, limit):

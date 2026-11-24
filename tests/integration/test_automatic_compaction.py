@@ -167,7 +167,7 @@ def test_read_output_from_the_admitted_handoff_only(routes, monkeypatch, mode, c
             if condition == "unlisted":
                 assert requested not in wire
             reader = next(tool["function"] for tool in payload["tools"] if tool["function"]["name"] == "read_tool_output")
-            assert "explicitly authorized" in reader["description"]
+            assert "authorized by this turn or its handoff" in reader["description"]
             blob = previous.output_directory / f"{expected_id}.bin"
             if condition == "tampered":
                 blob.write_bytes(b"!" * artifact["retained_bytes"])
