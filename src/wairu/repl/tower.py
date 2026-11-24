@@ -17,12 +17,22 @@ def is_tower_inspection(command: str) -> bool:
         return False
     if len(parts) == 2 and parts[0].casefold() in {"batch", "launch"}:
         return True
+    if len(parts) == 3 and parts[0].casefold() == "review":
+        return True
     return not parts or (len(parts) == 1 and parts[0].casefold() in {"status", "teardown"})
 
 
 def is_tower_runner(command: str) -> bool:
     parts = command.casefold().split(maxsplit=2)
-    return len(parts) >= 2 and (parts[1] == "resume" or (parts[1] == "launch" and not is_tower_inspection(command)))
+    if len(parts) < 2:
+        return False
+    if parts[1] == "assign" and len(parts) == 3:
+        try:
+            return any(word.partition("=")[0] in {"--reviewer-preset", "--review-budget"}
+                       for word in shlex.split(parts[2]))
+        except ValueError:
+            return False
+    return parts[1] == "resume" or (parts[1] in {"launch", "review"} and not is_tower_inspection(command))
 
 
 def tower_report(args: str, *, stop=None) -> str:
@@ -36,7 +46,7 @@ def tower_report(args: str, *, stop=None) -> str:
     if action.lower() == "base" and len(rest) == 1:
         return _status(tower.set_mode(True, rest[0]))
     if action.lower() == "assign":
-        return _assignment(_create_assignment(tower, rest))
+        return _assignment(_create_assignment(tower, _assignment_request(rest)))
     if action.lower() == "enroll" and len(rest) == 1:
         return _assignment(tower.enroll(rest[0]))
     if action.lower() == "launch" and len(rest) == 1:
@@ -47,6 +57,11 @@ def tower_report(args: str, *, stop=None) -> str:
         from wairu.sessions.tower_missions import batch_status
 
         return _batch(*batch_status(tower, rest[0]))
+    if action.lower() == "review" and len(rest) == 2:
+        from wairu.sessions.tower_reviews import preview_review
+
+        batch, member = rest
+        return _review_preview(*preview_review(tower, batch, _review_member(member)))
     if action.lower() == "stop" and len(rest) == 3:
         from wairu.sessions.swarm_control import request_member_stop
         from wairu.sessions.tower_missions import launch_record
@@ -62,7 +77,7 @@ def tower_report(args: str, *, stop=None) -> str:
             return _teardown(tower.preview_teardown())
         if len(rest) == 2 and rest[0] == "--apply":
             return _outcome(tower.apply_teardown(rest[1], stop=stop))
-    elif (action.lower() not in {"status", "on", "off", "base", "assign", "enroll", "launch", "batch", "resume", "stop"}
+    elif (action.lower() not in {"status", "on", "off", "base", "assign", "enroll", "launch", "batch", "resume", "stop", "review"}
           and not rest and not action.startswith("-")):
         return _status(tower.set_mode(True, action))
     raise ValueError("Use /help tower for command arguments.")
@@ -73,10 +88,19 @@ async def run_tower(args: str, config_path, notify) -> str:
 
     action, *rest = shlex.split(args)
     tower = Tower(await asyncio.to_thread(Worktrees, default_journal(), Path.cwd()))
+    if action.casefold() == "assign":
+        return _assignment(await _assign_reviewed(tower, rest, config_path))
     if action.casefold() == "launch":
         if len(rest) != 3 or rest[1] != "--apply":
             raise ValueError("Use /tower launch FILE --apply DIGEST")
         return _batch(*await launch(tower, Path(rest[0]), rest[2], config_path, notify))
+    if action.casefold() == "review":
+        from wairu.sessions.tower_reviews import run_review
+
+        if len(rest) != 4 or rest[2] != "--apply":
+            raise ValueError("Use /tower review BATCH MEMBER --apply DIGEST")
+        batch, member, _, digest = rest
+        return _review_result(await run_review(tower, batch, _review_member(member), digest, config_path, notify))
     parser = argparse.ArgumentParser(prog="/tower resume", add_help=False, allow_abbrev=False, exit_on_error=False)
     parser.add_argument("batch", nargs="?")
     parser.add_argument("--generation", type=int)
@@ -112,25 +136,91 @@ def _batch(plan, roster):
             lines.append(f"  Checkout ready for inspection · {worker['worktree']['path']}")
         if detail := result.get("error") or result.get("summary"):
             lines.append(f"  {detail}")
+        if handoff := worker.get("worktree", {}).get("handoff"):
+            lines.append(f"  Handoff {handoff['id']} · {handoff['state']}")
     return "\n".join(lines)
 
 
-def _create_assignment(tower, args):
-    from wairu.sessions.worktree_verifiers import read_profile
+def _review_member(value):
+    if not value.isascii() or not value.isdecimal() or int(value) < 1:
+        raise ValueError("Choose a member ordinal from /tower batch BATCH")
+    return int(value)
+
+
+def _review_preview(proposal, digest):
+    source, pins = proposal["source"], proposal["pins"]
+    touched = proposal["touched_paths"]
+    return "\n".join([
+        f"Tower review · member {source['member']} · generation {source['generation']}",
+        f"Assignment {pins['assignment']}", f"Base {_display_ref(proposal['target'])} · {pins['base']}",
+        f"Head {pins['head']}", f"Changes {', '.join(proposal['paths'])}",
+        *([f"Paths touched in history {', '.join(touched)}"] if touched != proposal["paths"] else []),
+        f"Checks {', '.join(proposal['checks'])}",
+        f"Council {proposal['preset']} · budget {proposal['budget']}", "",
+        f"/tower review {source['batch']} {source['member']} --apply {digest}",
+    ])
+
+
+def _review_result(job):
+    lines = [f"Tower handoff {job['id']} · {job['state']}"]
+    if verification := job.get("verification"):
+        lines.extend(f"  {check['name']} · {check['state']}" for check in verification["checks"])
+    if council := job.get("council"):
+        lines.append(f"  Council {council['id']} · {council['recommendation'] or council['status']}")
+    elif block := job.get("block"):
+        lines.append(f"  Council {block['council']} · review blocked")
+    return "\n".join(lines)
+
+
+def _assignment_request(args):
 
     parser = argparse.ArgumentParser(prog="/tower assign", add_help=False, allow_abbrev=False, exit_on_error=False)
     parser.add_argument("path", type=Path, nargs="?")
     parser.add_argument("--owns", action="append", default=[])
     parser.add_argument("--require-verification", action="store_true")
     parser.add_argument("--verifier-profile", type=Path)
+    parser.add_argument("--reviewer-preset")
+    parser.add_argument("--review-budget")
     try:
         options, unknown = parser.parse_known_args(args)
     except argparse.ArgumentError as exc:
         raise ValueError(str(exc)) from exc
     if options.path is None or unknown:
-        raise ValueError("Use /tower assign PATH [--owns PATH] [--require-verification | --verifier-profile FILE].")
+        raise ValueError("Use /help tower for assignment arguments.")
+    if bool(options.reviewer_preset) != bool(options.review_budget) or (
+        options.reviewer_preset and options.verifier_profile is None
+    ):
+        raise ValueError("Pinned review requires --reviewer-preset, --review-budget and --verifier-profile")
+    return options
+
+
+def _create_assignment(tower, options, reviewer=None):
+    from wairu.sessions.worktree_verifiers import read_profile
+
+    if options.reviewer_preset and reviewer is None:
+        raise ValueError("The selected reviewer preset must be pinned before creating the assignment")
     profile = read_profile(options.verifier_profile) if options.verifier_profile else None
-    return tower.assign(options.path, options.owns, require_verification=options.require_verification, profile=profile)
+    return tower.assign(options.path, options.owns, require_verification=options.require_verification,
+                        profile=profile, reviewer=reviewer)
+
+
+async def _assign_reviewed(tower, args, config_path):
+    from llmcore.exceptions import LLMCoreError
+
+    from wairu.cli.commands.council import pin_worktree_review
+    from wairu.cli.main import _load_toml_config
+
+    options = _assignment_request(args)
+    policy = None
+    if options.reviewer_preset:
+        config = await asyncio.to_thread(_load_toml_config, config_path)
+        try:
+            policy = await pin_worktree_review(options.reviewer_preset, options.review_budget, {
+                "config_path": config_path, "early_config": config,
+            })
+        except LLMCoreError as exc:
+            raise ValueError("The Tower reviewer roster could not be initialized") from exc
+    return await asyncio.to_thread(_create_assignment, tower, options, policy)
 
 
 def _display_ref(value):

@@ -747,6 +747,20 @@ class Worktrees:
             "required": bool(manifest.get("require_verification")),
         }
 
+    def _committed_submission(self, manifest, checkpoint):
+        base = self._ref(manifest["target"])
+        _, head, _ = self._live_tree(manifest, status=False)
+        if not base or not head:
+            raise ValueError("The assignment or its target has no current commit")
+        self._check_revisions(manifest, base, head)
+        self._check_ancestry(manifest, base, head)
+        paths, touched = self._changed_paths(manifest, base, head)
+        current = self.worker_checkpoint({**manifest, "common": self.workspace, "checkpoint": checkpoint}, advance=True)
+        if current["head"] != head or current["content_sha256"] != checkpoint["content_sha256"]:
+            raise ValueError("The current checkout differs from the submitted files")
+        _check_committed_content(Path(manifest["path"]), head)
+        return base, head, paths, touched
+
     @contextmanager
     def task_verification(self, submission):
         """Inspect check receipts for the exact contents sealed when the worker submitted."""
@@ -758,19 +772,7 @@ class Worktrees:
             if submission["required"] != info["required"]:
                 raise ValueError("The submitted worktree verification policy changed")
             try:
-                checkpoint = submission["checkpoint"]
-                base = self._ref(manifest["target"])
-                _, head, _ = self._live_tree(manifest, status=False)
-                if not base or not head:
-                    raise ValueError("The assignment or its target has no current commit")
-                self._check_revisions(manifest, base, head)
-                self._check_ancestry(manifest, base, head)
-                self._changed_paths(manifest, base, head)
-                current = self.worker_checkpoint({**manifest, "common": self.workspace, "checkpoint": checkpoint},
-                                                 advance=True)
-                if current["head"] != head or current["content_sha256"] != checkpoint["content_sha256"]:
-                    raise ValueError("The current checkout differs from the submitted files")
-                _check_committed_content(Path(manifest["path"]), head)
+                base, head, _, _ = self._committed_submission(manifest, submission["checkpoint"])
                 self._transaction(f"verify {manifest['branch']} {head}", f"verify {manifest['target']} {base}")
             except (ValueError, OSError) as exc:
                 yield {**info, "state": "unavailable", "reason": str(exc), "checks": []}
@@ -953,6 +955,31 @@ class Worktrees:
     def reviewer_profile(self, assignment: str) -> dict | None:
         return self._events(assignment)[0]["body"].get("reviewer_profile")
 
+    @staticmethod
+    def _handoff_pins(manifest, base, head):
+        reviewers = manifest.get("reviewer_profile")
+        if not reviewers or reviewers["version"] != 2:
+            raise ValueError("Handoff requires destination-bound reviewers and a pinned verifier profile")
+        return {
+            "assignment": manifest["assignment"], "base": base, "head": head,
+            "verifier_profile_sha256": manifest["verification_profile"]["sha256"],
+            "reviewer_profile_sha256": reviewers["sha256"],
+        }
+
+    @contextmanager
+    def handoff_submission(self, assignment, checkpoint):
+        """Hold the assignment coordinator while selecting one committed worker result."""
+        with self.coordinator.claim(wait_seconds=10):
+            manifest = self._events(assignment)[0]["body"]
+            base, head, paths, touched = self._committed_submission(manifest, checkpoint)
+            pins = self._handoff_pins(manifest, base, head)
+            profile, reviewers = manifest["verification_profile"], manifest["reviewer_profile"]
+            yield pins, {
+                "target": manifest["target"], "paths": paths, "touched_paths": touched,
+                "checks": [check["name"] for check in profile["checks"]],
+                "preset": reviewers["preset"]["name"], "budget": reviewers["budget"],
+            }
+
     def handoff_inputs(self, assignment: str, base: str, head: str) -> dict:
         """Validate a scheduled candidate without starting either verifier or council."""
         if not _OID.fullmatch(base) or not _OID.fullmatch(head):
@@ -962,17 +989,11 @@ class Worktrees:
             manifest = events[0]["body"]
             if len(events) == 1:
                 raise ValueError("The assignment has not finished provisioning")
-            reviewers = manifest.get("reviewer_profile")
-            if not reviewers or reviewers["version"] != 2:
-                raise ValueError("Scheduled handoff requires destination-bound reviewers and a pinned verifier profile")
+            pins = self._handoff_pins(manifest, base, head)
             self._check_revisions(manifest, base, head)
             self._check_ancestry(manifest, base, head)
             self._changed_paths(manifest, base, head)
-            return {
-                "assignment": assignment, "base": base, "head": head,
-                "verifier_profile_sha256": manifest["verification_profile"]["sha256"],
-                "reviewer_profile_sha256": reviewers["sha256"],
-            }
+            return pins
 
     def council_packet(self, assignment: str, base: str, head: str, verifications: list[int]) -> dict:
         if not _OID.fullmatch(base) or not _OID.fullmatch(head):

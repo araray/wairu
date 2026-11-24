@@ -118,17 +118,26 @@ class WorktreeHandoffs:
         except (FileNotFoundError, UninitializedJournal):
             return False
 
-    def enqueue(self, assignment: str, base: str, head: str, due: int | None = None) -> dict:
+    def _queue_id(self, assignment: str, base: str, head: str, due: int | None) -> str:
         request = {"assignment": assignment, "base": base, "head": head, "due_utc": due}
-        job = uuid.uuid5(uuid.NAMESPACE_URL,
-                         f"wairu:worktree-handoff:{self.workspace}:{contract_digest(request)}").hex
+        return uuid.uuid5(uuid.NAMESPACE_URL,
+                          f"wairu:worktree-handoff:{self.workspace}:{contract_digest(request)}").hex
+
+    def enqueue_pinned(self, db, pins: dict, due: int | None = None) -> str:
+        """Join an already checked candidate to the caller's admission transaction."""
+        job = self._queue_id(pins["assignment"], pins["base"], pins["head"], due)
+        self.journal.append_in_transaction(
+            db, stream=job, workspace=self.workspace, parent=pins["assignment"], category=CATEGORY,
+            expected_tail=0, command="schedule", kind="handoff.opened", body=handoff_opening(job, pins, due),
+        )
+        return job
+
+    def enqueue(self, assignment: str, base: str, head: str, due: int | None = None) -> dict:
+        job = self._queue_id(assignment, base, head, due)
         if not self._lookup(job):
             pins = self.worktrees.handoff_inputs(assignment, base, head)
-            self.journal.append(
-                stream=job, workspace=self.workspace, parent=assignment, category=CATEGORY,
-                expected_tail=0, command="schedule", kind="handoff.opened",
-                body=handoff_opening(job, pins, due),
-            )
+            with self.journal.transaction(write=True) as db:
+                self.enqueue_pinned(db, pins, due)
         return self.show(job)
 
     def show(self, job: str) -> dict:

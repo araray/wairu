@@ -97,11 +97,11 @@ class Tower:
             raise ValueError("Enable Tower with /tower on before adding an assignment")
         return state["base"]
 
-    def assign(self, path: Path, owned: list[str], *, require_verification=False, profile=None):
+    def assign(self, path: Path, owned: list[str], *, require_verification=False, profile=None, reviewer=None):
         with self.coordinator.claim():
             state, _ = self._snapshot()
             return self.worktrees.create(path, self._active_base(state), owned, require_verification,
-                                         profile, tower_id=self.coordinator.id)
+                                         profile, reviewer, tower_id=self.coordinator.id)
 
     def enroll(self, assignment: str):
         with self.coordinator.claim():

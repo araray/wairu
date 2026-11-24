@@ -4385,8 +4385,34 @@ one member against the displayed generation, or resume unfinished work from
 the original directory after interruption. Add `--retry-unknown` if you accept
 another provider request for an unconfirmed attempt. `wairu swarm status BATCH`
 and `wairu swarm resume BATCH --generation G` also work from that directory.
-Successful writers leave edits in their assigned checkout. Commit and review
-the candidate with the existing worktree verification and handoff commands.
+
+#### Review a finished Tower mission
+
+To enroll a mission for verification and independent council review, pin
+checks and a configured council preset when you create its assignment.
+
+```text
+/tower assign ../parser --owns src/parser --verifier-profile checks.toml --reviewer-preset release --review-budget BUDGET_ID
+```
+
+Commit the finished worker's edits in its assigned checkout. `/tower review`
+checks that the committed files still match the worker's sealed result. Its
+preview shows the exact base, candidate commit, changed paths, verifier names
+and reviewer preset. The apply command queues and runs those checks and the
+council review.
+
+```text
+/tower review BATCH MEMBER
+/tower review BATCH MEMBER --apply DIGEST
+```
+
+AVUI can review a finished member while its siblings continue working. Repeat
+the apply command after restarting Wairu to recover the same handoff. Settled
+checks and council results are reused. `/tower batch BATCH` displays the
+handoff state. A reviewed handoff retains the verifier receipts and council
+recommendation for `wairu worktree review` and `wairu worktree prepare`.
+
+#### Clean up Tower checkouts
 
 `/tower teardown` previews the eligible enrolled checkouts for the selected
 base. Run its printed apply command to retire those exact revisions. Active

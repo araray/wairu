@@ -119,7 +119,7 @@ class WairuAvui:
         self.session_selection = None
         self.foreground_job_id = None
         self.turn: asyncio.Task | None = None
-        self.tower_run: asyncio.Task | None = None
+        self.tower_runs: dict[str, asyncio.Task] = {}
         self._foreground_chat: _ForegroundChat | None = None
         self.inspection: asyncio.Task | None = None
         self.member_actions: set[asyncio.Task] = set()
@@ -343,10 +343,12 @@ class WairuAvui:
             args = parts[1] if len(parts) == 2 else ""
             self.inspection = asyncio.create_task(self._inspect_statistics(token, args))
         elif token == "tower" and is_tower_runner(command):
-            if self.tower_run is not None and not self.tower_run.done():
-                done(False, "A Tower launch is already running in this terminal")
+            if command in self.tower_runs:
+                done(False, "This Tower command is already running")
                 return
-            self.tower_run = asyncio.create_task(self._run_tower(command.split(maxsplit=1)[1]))
+            task = asyncio.create_task(self._run_tower(command.split(maxsplit=1)[1]))
+            self.tower_runs[command] = task
+            task.add_done_callback(lambda _: self.tower_runs.pop(command, None))
         elif token == "tower" and (is_tower_inspection(command) or command.casefold().split()[1:2] == ["stop"]):
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
@@ -1476,9 +1478,10 @@ class WairuAvui:
             if self.turn is not None:
                 self.turn.cancel()
                 await asyncio.gather(self.turn, return_exceptions=True)
-            if self.tower_run is not None:
-                self.tower_run.cancel()
-                await asyncio.gather(self.tower_run, return_exceptions=True)
+            tower_runs = tuple(self.tower_runs.values())
+            for task in tower_runs:
+                task.cancel()
+            await asyncio.gather(*tower_runs, return_exceptions=True)
             if self.inspection is not None:
                 self.inspection.cancel()
                 await asyncio.gather(self.inspection, return_exceptions=True)

@@ -539,18 +539,20 @@ class REPLCommandHandler:
 
     @command(
         "tower",
-        options=("assign", "base", "batch", "enroll", "launch", "off", "on", "resume", "status", "stop", "teardown"),
+        options=("assign", "base", "batch", "enroll", "launch", "off", "on", "resume", "review", "status", "stop", "teardown"),
         help=(
             "Coordinate managed worktrees in this Git repository\n"
             "/tower [status]                         Show base and assignments\n"
             "/tower on | off                         Enable or disable Tower\n"
             "/tower [base] LOCAL_BRANCH              Select an existing local base\n"
             "/tower assign PATH [--owns PATH] [--require-verification | --verifier-profile FILE]\n"
+            "  With --verifier-profile, add --reviewer-preset NAME --review-budget ID for council review\n"
             "/tower enroll ASSIGNMENT                Include an existing managed worktree\n"
             "/tower launch FILE [--apply DIGEST]     Review or launch parallel missions\n"
             "/tower batch BATCH                      Inspect mission results\n"
             "/tower stop BATCH MEMBER GENERATION     Stop a selected mission\n"
             "/tower resume BATCH --generation G [--member N] [--retry-unknown]\n"
+            "/tower review BATCH MEMBER [--apply DIGEST]  Verify and review a committed mission\n"
             "/tower teardown [--apply DIGEST]        Preview or retire reviewed checkouts"
         ),
     )

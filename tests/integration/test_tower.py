@@ -226,7 +226,7 @@ def test_tower_launch_rechecks_the_mode_revision_and_current_base(tmp_path, monk
         preview_launch(tower, path)
 
 
-def test_installed_tower_runs_parallel_writers_and_recovers_the_original_checkout(tmp_path, monkeypatch):
+def test_installed_tower_reviews_a_completed_writer_and_recovers_its_running_sibling(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
     entry = Path(sys.executable).with_name("wairu")
@@ -237,23 +237,38 @@ def test_installed_tower_runs_parallel_writers_and_recovers_the_original_checkou
     from replacement_interactive import Peer
 
     from wairu.sessions.tower_missions import batch_status, preview_launch
+    from wairu.sessions.tower_reviews import admit_review, preview_review
+    from wairu.sessions.worktree_handoffs import WorktreeHandoffs
 
     workspace = repo(tmp_path / "checkout")
     manifest = workspace / "missions.json"
     config = tmp_path / "wairu.toml"
     original = {name: (workspace / f"{name}.txt").read_text() for name in ("left", "right")}
+    checked = tmp_path / "verifier-invocations"
+    argv = [sys.executable, "-c", "import sys; from pathlib import Path; "
+            "assert Path('left.txt').read_text() == 'Mission left updated this file.\\n'; "
+            "open(sys.argv[1], 'a').write('checked\\n')", str(checked)]
+    (workspace / "checks.toml").write_text(
+        f'version=1\n[[checks]]\nname="candidate"\nargv={json.dumps(argv)}\ntimeout_seconds=10\n'
+    )
 
     class Model:
         def __init__(self):
             self.lock = Lock()
             self.requests, self.failures = [], []
             self.right_held, self.release = Event(), Event()
-            self.counts = {"left": 0, "right": 0, "chat": 0}
+            self.counts = {"left": 0, "right": 0, "chat": 0, "review": 0}
             self.right_delivery = []
 
         def answer(self, body):
             messages = body["messages"]
             users = "\n".join(row["content"] for row in messages if row["role"] == "user")
+            if users.startswith("{") and (evidence := json.loads(users).get("review_evidence")):
+                assert evidence["paths"] == ["left.txt"] and "+Mission left updated this file." in evidence["diff"]
+                assert not body.get("tools") and evidence["verifications"][0]["state"] == "passed"
+                self.counts["review"] += 1
+                return json.dumps({"choice": "approve", "rationale": "Scoped edit.",
+                                   "strongest_objection": "Check other callers.", "verification": "Test passed."})
             which = next((key for key in ("left", "right") if f"Mission {key}\n" in users), None)
             if which is None:
                 assert "Can I use the main chat now?" in users
@@ -280,7 +295,7 @@ def test_installed_tower_runs_parallel_writers_and_recovers_the_original_checkou
                 if len(self.right_delivery) == 1:
                     def hold():
                         self.right_held.set()
-                        self.release.wait(45)
+                        self.release.wait(90)
                         return None
                     return hold
             return f"Completed {which}. GOAL_COMPLETE"
@@ -292,26 +307,33 @@ def test_installed_tower_runs_parallel_writers_and_recovers_the_original_checkou
         config.write_text(config.read_text() + (
             f'\n[providers.secondary]\ntype="deepseek"\napi_key="{fixture.KEY}"\n'
             f'base_url="{endpoint}/secondary/v1"\ndefault_model="{fixture.MODEL}"\nthinking="disabled"\n'
+            '\n[wairu.council.presets.release]\nrevision=1\n'
+            'seats=["primary=deepseek/deepseek-flash","second=deepseek/deepseek-chat"]\n'
         ))
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         tower = Tower(Worktrees(journal, workspace))
         tower.set_mode(True)
-        assignments = {name: tower.assign(tmp_path / f"{name} assignment", [f"{name}.txt"])
-                       for name in original}
         budget = BudgetLedger(journal, str(workspace)).create(1_000_000_000, 320)
-        specification = {"budget": budget, "missions": [
-            {"id": name, "assignment": row["assignment"], "objective": f"Edit only {name}.txt",
-             "route": f"{'deepseek' if name == 'left' else 'secondary'}:{fixture.MODEL}"}
-            for name, row in assignments.items()
-        ]}
-        manifest.write_text(json.dumps(specification))
         command = [str(entry), "--config", str(config), "run", "--engine", "lite", "--provider", "deepseek",
                    "--model", fixture.MODEL, "--session", "owner", "--record-turns", "--tui-backend", "avui"]
         monkeypatch.chdir(workspace)
-        submission = preview_launch(tower, manifest)
-        apply = f"/tower launch missions.json --apply {submission.sha256}\r".encode()
-        with Peer(command, env, workspace, 85, tmp_path / "launch.log") as peer:
+        left_path = tmp_path / "left"
+        with Peer(command, env, workspace, 130, tmp_path / "launch.log") as peer:
             peer.terminal(b"Enter sends")
+            peer.send(("/tower assign ../left --owns left.txt --verifier-profile checks.toml "
+                       f"--reviewer-preset release --review-budget {budget}\r").encode())
+            peer.terminal(b"Owns left.txt")
+            [left] = tower.status()["assignments"]
+            assert left["reviewer_profile"]["preset"]["name"] == "release"
+            assignments = {"left": left, "right": tower.assign(tmp_path / "right", ["right.txt"])}
+            specification = {"budget": budget, "missions": [
+                {"id": name, "assignment": row["assignment"], "objective": f"Edit only {name}.txt",
+                 "route": f"{'deepseek' if name == 'left' else 'secondary'}:{fixture.MODEL}"}
+                for name, row in assignments.items()
+            ]}
+            manifest.write_text(json.dumps(specification))
+            submission = preview_launch(tower, manifest)
+            apply = f"/tower launch missions.json --apply {submission.sha256}\r".encode()
             peer.send(b"/tower launch missions.json\r")
             peer.terminal(submission.sha256.encode())
             assert not model.requests
@@ -337,6 +359,49 @@ def test_installed_tower_runs_parallel_writers_and_recovers_the_original_checkou
                 peer.terminal("2. right · started".encode())
                 peer.send(f"/tower stop {submission.batch} 2 2\r".encode())
                 peer.terminal(b"Stale generation 2.")
+
+                review = f"/tower review {submission.batch} 1"
+                peer.send(f"{review}\r".encode())
+                peer.terminal(b"assignment is not a clean checkout")
+                left_edit = left_path / "left.txt"
+                left_edit.write_text("changed after the worker settled\n")
+                git(left_path, "add", "left.txt")
+                git(left_path, "commit", "-qm", "different bytes")
+                peer.send(f"{review}\r".encode())
+                peer.terminal(b"differs from the submitted files")
+                left_edit.write_text("Mission left updated this file.\n")
+                git(left_path, "add", "left.txt")
+                git(left_path, "commit", "--amend", "-qm", "verified worker candidate")
+                _, digest = preview_review(tower, submission.batch, 1)
+                peer.send(f"{review}\r".encode())
+                peer.terminal(digest.encode())
+                assert not checked.exists() and not model.counts["review"]
+
+                git(left_path, "commit", "--allow-empty", "-qm", "new revision with the same bytes")
+                with pytest.raises(ValueError, match="Tower review preview changed"):
+                    admit_review(tower, submission.batch, 1, digest)
+                _, digest = preview_review(tower, submission.batch, 1)
+
+                append = journal.append_in_transaction
+
+                def interrupt_tower_link(db, **event):
+                    if event["kind"] == "tower.reviewed_candidate":
+                        raise RuntimeError("interrupted before Tower link")
+                    return append(db, **event)
+
+                with monkeypatch.context() as cut:
+                    cut.setattr(journal, "append_in_transaction", interrupt_tower_link)
+                    with pytest.raises(RuntimeError, match="interrupted"):
+                        admit_review(tower, submission.batch, 1, digest)
+                assert WorktreeHandoffs(tower.worktrees).list() == []
+
+                review_apply = f"{review} --apply {digest}\r".encode()
+                peer.send(review_apply)
+                peer.terminal(b"candidate \xc2\xb7 passed")
+                [handoff] = WorktreeHandoffs(tower.worktrees).list()
+                assert handoff["state"] == "reviewed" and handoff["council"]["recommendation"] == "approve"
+                assert checked.read_text() == "checked\n" and model.counts["review"] == 2
+                assert batch_status(tower, submission.batch)[1]["members"][1]["state"] == "started"
                 peer.kill()
             finally:
                 model.release.set()
@@ -347,6 +412,8 @@ def test_installed_tower_runs_parallel_writers_and_recovers_the_original_checkou
             peer.terminal("completed · generation 2".encode())
             peer.send(apply)
             peer.terminal("completed · generation 2".encode())
+            peer.send(review_apply)
+            peer.terminal(b"candidate \xc2\xb7 passed")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 
@@ -354,8 +421,15 @@ def test_installed_tower_runs_parallel_writers_and_recovers_the_original_checkou
     assert plan == submission.tower_plan and [row["state"] for row in state["members"]] == ["completed", "completed"]
     attached = Tower(Worktrees(journal, Path(assignments["right"]["path"])))
     assert batch_status(attached, submission.batch)[1] == state
-    assert model.counts == {"left": 2, "right": 3, "chat": 1} and not model.failures
+    assert WorktreeHandoffs(tower.worktrees).list() == [handoff] and checked.read_text() == "checked\n"
+    assert model.counts == {"left": 2, "right": 3, "chat": 1, "review": 2} and not model.failures
     assert model.right_delivery[0] == model.right_delivery[1]
+    checks = tuple(check["seq"] for check in handoff["verification"]["checks"])
+    verdict = tower.worktrees.review(handoff["assignment"], handoff["base"], handoff["head"],
+                                     "operator", "approve", [], checks, handoff["council"]["id"])
+    publication = tower.worktrees.prepare(handoff["assignment"], verdict["seq"])
+    assert git(workspace, "rev-parse", publication["branch"]) == handoff["head"]
+    assert git(workspace, "rev-parse", "HEAD") == handoff["base"]
     for name, row in assignments.items():
         sibling = "left" if name == "right" else "right"
         assert (workspace / f"{name}.txt").read_text() == original[name]
