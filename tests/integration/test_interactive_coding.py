@@ -589,6 +589,143 @@ def test_avui_turn_attachment_approves_then_follows_a_recovered_turn(workspace, 
     assert (workspace / "checks").read_text().splitlines() == ["file checked"]
 
 
+_CUT_APPROVAL_CONNECTION = """
+import json
+import sys
+from pathlib import Path
+from threading import Event
+from wairu.cli.main import main
+from wairu.host.protocol import HostConnection
+
+mode = sys.argv.pop(1)
+traffic = Path("approval-traffic")
+send = HostConnection.reply
+competing_decision = Event()
+
+def reply(self, frame):
+    request = json.loads(frame)
+    method = request["method"]
+    if method != "interaction.decide":
+        response = send(self, frame)
+        if mode == "uncommitted" and method == "interaction.read" and traffic.exists():
+            if json.loads(response).get("result", {}).get("state") == "pending":
+                assert Path("answer.py").read_text() == "value = 1\\n"
+                assert Path("requests").read_text().splitlines() == ["request"] * 2
+                with traffic.open("a") as log:
+                    log.write("pending after cut\\n")
+        return response
+    first = not traffic.exists()
+    with traffic.open("a") as log:
+        log.write("allow\\n" if request["params"]["approved"] else "deny\\n")
+    if mode == "opposing" and first:
+        assert competing_decision.wait(10)
+        raise ConnectionResetError("Fixture closes after another client decides")
+    if mode == "uncommitted" and first:
+        raise ConnectionResetError("Fixture closes this connection before dispatch")
+    response = send(self, frame)
+    if mode == "committed" and first and "result" in json.loads(response):
+        raise ConnectionResetError("Fixture closes this connection after commit")
+    if mode == "opposing" and json.loads(response).get("result", {}).get("approved") is False:
+        competing_decision.set()
+    return response
+
+HostConnection.reply = reply
+main()
+"""
+
+
+@pytest.mark.parametrize("cut", ["review", "uncommitted", "committed", "opposing"])
+@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
+def test_approval_client_disconnect_leaves_the_owner_running(workspace, monkeypatch, cut):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    monkeypatch.setenv("HOME", str(workspace))
+    viewer = workspace / "viewer-home"
+    viewer.mkdir()
+    approved = cut != "opposing"
+    final = "Verified the edit." if approved else "Edit was denied."
+    if not approved:
+        (workspace / "deny-patch").touch()
+    owner, _, output = _start(
+        workspace, ["run", "--engine", "lite", "--no-tui", "--record-turns", "--session", "owner"], initial=True,
+    )
+    try:
+        turn = _eventually(owner, output, lambda: _pending(workspace))
+        [pending] = turn.status()["pending_approvals"]
+        target = {"turn_id": turn.id, "request_id": pending["request_id"]}
+        approve = f"/allow {pending['sequence']}\r".encode()
+        with TemporaryDirectory(prefix="wairu-approval-") as directory:
+            endpoint = Path(directory) / "host.sock"
+            server = (sys.executable, "-c", _CUT_APPROVAL_CONNECTION, cut, "host")
+            with local_host(workspace, workspace, endpoint, command=server) as listener:
+                async def inspect():
+                    async with ready_socket(listener, endpoint, workspace) as client:
+                        return client.hello["instance_id"], await client.call("interaction.read", **target)
+
+                instance, reviewed = asyncio.run(inspect())
+                assert reviewed["state"] == "pending" and "+value = 2" in reviewed["diff"]
+                command = [sys.executable, "-c", "from wairu.cli.main import main; main()",
+                           "turn", "attach", turn.id, "--socket", str(endpoint)]
+                env = {**os.environ, "HOME": str(viewer), "TERM": "xterm-256color"}
+                opening = [(b"patch_file requires approval", b"/review\r")]
+
+                def check_pending():
+                    assert listener.poll() is None and owner.is_alive()
+                    assert asyncio.run(inspect()) == (instance, reviewed)
+                    assert (workspace / "answer.py").read_text() == "value = 1\n"
+                    assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
+                    return b""
+
+                if cut == "review":
+                    run_terminal_case(command, env, [*opening, (b"+value = 2", b"\x11")],
+                                      cwd=workspace, dimensions=(24, 80), line_input=False)
+                    check_pending()
+                actions = [*opening, (b"+value = 2", approve)]
+                if not approved:
+                    async def deny_from_second_client():
+                        async with ready_socket(listener, endpoint, workspace) as peer:
+                            assert peer.hello["instance_id"] == instance
+                            assert await peer.call("interaction.read", **target) == reviewed
+                            return await peer.call("interaction.decide", **target, approved=False,
+                                                   at=reviewed["through_seq"], arguments_sha256=reviewed["arguments_sha256"])
+
+                    def deny():
+                        assert asyncio.run(deny_from_second_client())["approved"] is False
+                        return b""
+
+                    actions.append((workspace / "approval-traffic", deny))
+                confirmation = {"review": b"Decision recorded", "opposing": b"Denial confirmed"}
+                actions.append((confirmation.get(cut, b"Approval confirmed"), b"\x11"))
+                run_terminal_case(command, env, actions, cwd=workspace, dimensions=(24, 80), line_input=False)
+                assert listener.poll() is None
+                final_instance, receipt = asyncio.run(inspect())
+                assert final_instance == instance and receipt["state"] == "decided" and receipt["approved"] is approved
+        code, text, failure = output.get(timeout=10)
+        assert code == 0 and final in text, (text, failure)
+    finally:
+        _stop(owner, output)
+    compared = {"uncommitted": ["allow", "pending after cut", "allow"], "opposing": ["allow", "deny"]}
+    expected = compared.get(cut, ["allow"])
+    assert (workspace / "approval-traffic").read_text().splitlines() == expected
+    closed = _turn(workspace)
+    key = closed.call_key(1, "patch_file")
+    assert closed.approval_sequences[key] == receipt["sequence"] == pending["sequence"] + 1
+    assert closed.closed["response"] == final
+    handlers = (workspace / "handlers").read_text().splitlines()
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * (4 if approved else 3)
+    if approved:
+        assert closed.effect_sequences[key] > receipt["sequence"]
+        assert (workspace / "answer.py").read_text() == "value = 2\n"
+        assert (workspace / "checks").read_text().splitlines() == ["file checked"]
+        assert handlers == ["read_file_lines", "patch_file", "run_command"]
+    else:
+        assert key not in closed.effect_sequences and not (workspace / "checks").exists()
+        assert (workspace / "answer.py").read_text() == "value = 1\n"
+        assert handlers == ["read_file_lines"]
+    assert not (viewer / ".local/share/wairu/journal").exists()
+
+
 @pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
 def test_avui_conversation_follows_archive_and_approves_the_successor_turn(workspace, monkeypatch):
     pytest.importorskip("avui")

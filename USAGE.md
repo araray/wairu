@@ -4638,10 +4638,12 @@ The transcript follows committed prompts, approval decisions, tool outcomes
 and the saved final response. Use `/review` for the only pending approval, or
 `/review SEQUENCE` to choose one. After reading the arguments and any patch
 preview, enter `/allow SEQUENCE` or `/deny SEQUENCE`. A read-only host permits
-review and refuses decisions. If the decision reply is lost, repeat the same
-command after reconnecting to check its receipt. The original coordinator
-executes approved work. If it exits, resume it from the original environment
-with `wairu run --resume-turn TURN_ID`. Press Ctrl+Q to close the observer.
+review and refuses decisions. If the decision reply is lost, the terminal
+reconnects to check the result. It shows a committed choice or retries once
+when the exact reviewed request is still pending. If the check cannot complete,
+repeat the same command after reconnecting. The original coordinator executes
+approved work. If it exits, resume it from the original environment with
+`wairu run --resume-turn TURN_ID`. Press Ctrl+Q to close the observer.
 
 Enter `/artifacts` in the attached terminal to browse settled shell output
 for the anchor turn, or `/artifacts TURN_ID` to inspect a different recorded

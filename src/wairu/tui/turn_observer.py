@@ -838,20 +838,47 @@ class TurnObserver:
         if self.unconfirmed is not None and approved != self.unconfirmed:
             raise ValueError("Repeat the same decision to confirm its receipt")
         _, turn_id, request_id, digest, at = self.review
+        intent = {"turn_id": turn_id, "request_id": request_id, "arguments_sha256": digest, "at": at, "approved": approved}
         try:
-            receipt = await client.call(
-                "interaction.decide", turn_id=turn_id, request_id=request_id,
-                arguments_sha256=digest, at=at, approved=approved,
-            )
+            receipt = await client.call("interaction.decide", **intent)
         except OSError as exc:
             self.unconfirmed = approved
-            raise ValueError("Decision reply unavailable. Repeat the same decision after reconnecting") from exc
+            receipt = await self._recover_decision(intent)
+            if receipt is None:
+                raise ValueError("Decision reply unavailable. Repeat the same decision after reconnecting") from exc
+            label = "Approval confirmed" if receipt["approved"] else "Denial confirmed"
         except HostError as exc:
             if exc.error["code"] in ("conflict", "not_found"):
                 self.review = self.unconfirmed = None
             raise
+        else:
+            label = "Decision recorded"
         self.review = self.unconfirmed = None
-        self.status.set_text(f"Decision recorded · sequence {receipt['sequence']}")
+        self.status.set_text(f"{label} · sequence {receipt['sequence']}")
+
+    async def _recover_decision(self, intent):
+        """Check the receipt first and retry only the original pending review."""
+        target = {field: intent[field] for field in ("turn_id", "request_id")}
+        try:
+            async with attach_host(self.endpoint, workspace=self.workspace, request_timeout=3) as client:
+                receipt = await client.call("interaction.read", **target)
+                if any(receipt.get(field) != value for field, value in target.items()):
+                    return None
+                if (
+                    receipt.get("state") == "pending" and receipt.get("through_seq") == intent["at"]
+                    and receipt.get("arguments_sha256") == intent["arguments_sha256"]
+                    and "interaction.decide" in client.hello["capabilities"]
+                ):
+                    return await client.call("interaction.decide", **intent)
+        except (OSError, HostError):
+            return None
+        if (
+            receipt.get("state") == "decided" and type(receipt.get("approved")) is bool
+            and type(receipt.get("sequence")) is int and type(receipt.get("through_seq")) is int
+            and intent["at"] < receipt["sequence"] <= receipt["through_seq"]
+        ):
+            return receipt
+        return None
 
     async def run(self):
         update = asyncio.create_task(self._follow())
