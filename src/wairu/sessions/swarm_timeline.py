@@ -105,6 +105,8 @@ def _batch_timeline(rows, size, batch):
 
 
 def _worker_events(journal, db, receipt, manifest, starts, member, captures):
+    from wairu.sessions.tower_surveys import worker_context
+
     size = len(manifest["items"])
     routes = manifest_routes(manifest) or [None] * size
     worktrees = member_worktrees(manifest) or [None] * size
@@ -133,6 +135,7 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
             manifest.get("budget_id"), routes[ordinal - 1], forked=forked,
             wake_inputs=manifest.get("guarded_wake_inputs") == GUARDED_WAKE_INPUTS,
             task_board=manifest.get("task_board"),
+            tower_context=worker_context(manifest.get("operator_submission", {}).get("tower"), ordinal),
         )
         worktree = worktrees[ordinal - 1]
         if (

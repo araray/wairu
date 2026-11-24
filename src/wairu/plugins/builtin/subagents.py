@@ -577,12 +577,15 @@ class SubagentsPlugin(WairuPlugin):
         review_files: list[dict] | None = None,
     ) -> dict[str, Any]:
         """Launch local review members against their admitted read-only tool snapshot."""
-        if not scoped:
+        from wairu.sessions.tower_surveys import is_survey
+
+        if not scoped and not (recorded_workers and all(is_survey(worker) for worker in recorded_workers)):
             return {"ok": False, "error": "No permitted workspace readers for this swarm."}
         runners = [
             self._runner_from_scope(
                 self._mount_worktree(worker.checkout, *worktree_scope)
-                if worker and worker.checkout else self._mount_review_file(review_file, scoped) if review_file else scoped,
+                if worker and worker.checkout else self._mount_review_file(review_file, scoped) if review_file
+                else [] if is_survey(worker) else scoped,
                 self._max_iterations, prefix, guard, schedule,
                 route if isinstance(route, MemberRoute) else None,
                 review=True, inbox=inbox, system_prompt=system, recorded_worker=worker,

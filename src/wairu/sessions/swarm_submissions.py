@@ -205,7 +205,7 @@ def _workspace_readers(config, workspace):
 
 
 async def operator_swarm(client, journal, workspace, config, runtime, *, routes, budget, roles, worker_preset=None,
-                         worktrees=None):
+                         worktrees=None, tower_survey_only=False):
     from wairu.plugins.builtin.files import FilesPlugin
     from wairu.plugins.builtin.shell import ShellPlugin
     from wairu.plugins.builtin.subagents import SubagentsPlugin
@@ -216,6 +216,8 @@ async def operator_swarm(client, journal, workspace, config, runtime, *, routes,
     settings = config.get("wairu", {})
     tools = []
     plugins = [("files", FilesPlugin)] if worktrees else [("files", FilesPlugin), ("shell", ShellPlugin)]
+    if tower_survey_only:
+        plugins = []
     names = WORKTREE_READS | WORKTREE_EDITS if worktrees else _READERS
     for name, plugin_type in plugins:
         section = settings.get("plugins", {}).get(name, {})
@@ -241,7 +243,7 @@ async def operator_swarm(client, journal, workspace, config, runtime, *, routes,
     await workers.initialize()
     workers.set_llmcore(client)
     workers.configure_parent(dispatcher=dispatcher)
-    if not workers.review_scope()[0]:
+    if not tower_survey_only and not workers.review_scope()[0]:
         raise ValueError("There are no granted readers in this workspace")
     swarm = LocalSwarm(dispatcher, workers, journal=journal, runtime=runtime,
                        worker_compaction_config=settings.get("swarm_compaction", {}))

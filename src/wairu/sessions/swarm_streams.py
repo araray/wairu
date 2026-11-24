@@ -68,6 +68,7 @@ class RecordedWorker:
     nested_parent: dict | None = None
     attached_retry: bool = False
     task_board: dict | None = None
+    tower_context: dict | None = None
 
     @property
     def review_depth(self) -> int:
@@ -95,6 +96,7 @@ class RecordedWorker:
             "iteration": iteration, "route": self.route.record() if self.route else None,
             **({"worktree": worktree} if worktree is not None else {}),
             **({"task_board": self.task_board} if self.task_board is not None else {}),
+            **({"tower_context": contract_digest(self.tower_context)} if self.tower_context else {}),
         }
 
     def owner(self, generation: int) -> str:
@@ -144,6 +146,12 @@ class RecordedWorker:
             "SELECT body FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'", (self.batch,),
         ).fetchone()
         manifest = json.loads(opened["body"])
+        tower_plan = manifest.get("operator_submission", {}).get("tower")
+        if self.tower_context or tower_plan:
+            from wairu.sessions.tower_surveys import worker_context
+
+            if self.tower_context != worker_context(tower_plan, self.member):
+                raise ValueError("The worker's survey or report authority differs from admission")
         worktree = (manifest.get("member_worktrees") or [None] * len(manifest["items"]))[self.member - 1]
         if (
             manifest.get("budget_id") != self.budget

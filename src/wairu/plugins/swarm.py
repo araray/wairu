@@ -1252,6 +1252,7 @@ class LocalSwarm:
                     checkouts=checkout_mounts,
                     worktree_scope=worktree_scope,
                     worktree_system=worktree_manifest.get("worktree_system"),
+                    tower_plan=_operator_submission.tower_plan if tower_launch else None,
                 )
         except (GoalConversationBusy, GoalRevisionChanged):
             raise
@@ -1597,6 +1598,7 @@ class LocalSwarm:
                     guarded_wake=guarded_wake,
                     recorded_parent=parent_effect is not None,
                     workflow_review=workflow_review,
+                    tower_plan=manifest.get("operator_submission", {}).get("tower"),
                 )
         except CoordinatorBusy as exc:
             return {"ok": False, "error": str(exc), **({"retry_pending": True} if retry_request else {})}
@@ -1851,6 +1853,7 @@ class LocalSwarm:
         worktree_scope: tuple[list, list[dict]] | None = None,
         worktree_system: str | None = None,
         workflow_review: dict | None = None,
+        tower_plan: dict | None = None,
     ) -> dict[str, Any]:
         state = "failed"
         parent_result = None
@@ -1891,6 +1894,8 @@ class LocalSwarm:
             return {i for i, member in enumerate(ordinals, 1) if member in stopped}
 
         try:
+            from wairu.sessions.tower_surveys import worker_context
+
             guards = None
             if budget_id:
                 ledger = BudgetLedger(self.journal, receipt.workspace)
@@ -1921,6 +1926,7 @@ class LocalSwarm:
                     peer_effects=guarded_peers, wake_inputs=guarded_wake,
                     task_board=task_board,
                     checkout=(checkouts or {}).get(ordinal),
+                    tower_context=worker_context(tower_plan, ordinal),
                     capture=self.worker_capture,
                     compaction=worker_compaction,
                     nested_reviewers=nested_reviewers,

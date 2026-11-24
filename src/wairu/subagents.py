@@ -477,7 +477,9 @@ class SubagentRunner:
 
     async def _drive(self, description: str, result: SubagentResult) -> None:
         """Run the worker loop, mutating ``result`` in place."""
-        if not self._tool_entries:
+        from wairu.sessions.tower_surveys import is_survey
+
+        if not self._tool_entries and not is_survey(self._recorded_worker):
             result.ok = False
             result.error = "no tools available to the subagent after scoping"
             return

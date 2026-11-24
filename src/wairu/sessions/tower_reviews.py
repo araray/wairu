@@ -24,6 +24,8 @@ def _source(tower, batch, member):
     if row["state"] != "completed" or row.get("continued_as"):
         raise ValueError("Choose a completed Tower writer with its original assignment")
     binding = plan["worktrees"][member - 1]
+    if binding is None:
+        raise ValueError("Inspect a survey result with /tower survey BATCH MEMBER")
     checkpoint = worker_settlement(binding, row["result"])
     return binding["assignment"], {
         "batch": batch, "member": member, "generation": row.get("generation", 1),

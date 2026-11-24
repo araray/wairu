@@ -27,6 +27,7 @@ from wairu.sessions.tower_missions import (
     batch_status,
     launch_submission,
 )
+from wairu.sessions.tower_surveys import report_in, survey_report, survey_scope
 from wairu.sessions.worktree_verifiers import read_profile
 from wairu.sessions.worktrees import WORKTREE_CATEGORIES, _git, _owned_path
 
@@ -49,7 +50,10 @@ def _assignment(plan_id, mission_id):
 
 
 def _launch_item(mission, assignment):
-    return {**{key: mission[key] for key in ("id", "objective", "route")}, "assignment": assignment}
+    item = {key: mission[key] for key in ("id", "objective", "route")}
+    if mission.get("kind") == "survey":
+        return {**item, "kind": "survey", "scope": mission["scope"]}
+    return {**item, "assignment": assignment}
 
 
 def _profile(tower, mission, workspace):
@@ -81,15 +85,25 @@ def prepare_plan(tower, raw, *, pinned_profile=None):
     state, _ = tower._snapshot()
     target, head = tower.worktrees.target_branch(tower._active_base(state))
     workspace = str(Path.cwd().resolve())
-    required = {"id", "objective", "route", "path", "owns"}
-    optional = {"depends", "verifier_profile", "review_profile_from"}
+    common = {"id", "objective", "route"}
+    required = common | {"path", "owns"}
+    optional = {"depends", "verifier_profile", "review_profile_from", "kind"}
     missions, paths = [], []
     for mission in raw["missions"]:
-        if (not isinstance(mission, dict) or not required <= mission.keys() or mission.keys() - required - optional
+        if (not isinstance(mission, dict) or not common <= mission.keys()
+                or not isinstance(mission.get("depends", []), list)
+                or any(not isinstance(item, str) for item in mission.get("depends", []))):
+            raise ValueError("Supply the mission ID, objective, route and any prerequisites")
+        if mission.get("kind") == "survey":
+            if mission.keys() - common - {"kind", "scope", "depends"}:
+                raise ValueError("A survey accepts read scopes and prerequisites")
+            missions.append({**{key: mission[key] for key in common}, "kind": "survey",
+                             "scope": survey_scope(mission.get("scope")), "depends": mission.get("depends", [])})
+            continue
+        if (not required <= mission.keys() or mission.keys() - required - optional
+                or mission.get("kind", "build") != "build"
                 or not isinstance(mission["owns"], list) or not mission["owns"]
                 or any(not isinstance(item, str) for item in mission["owns"])
-                or not isinstance(mission.get("depends", []), list)
-                or any(not isinstance(item, str) for item in mission.get("depends", []))
                 or not isinstance(mission["path"], str) or not mission["path"]):
             raise ValueError("Supply each mission's id, objective, route, unused checkout path, and owned paths")
         checkout = Path(mission["path"])
@@ -210,36 +224,48 @@ def _view(tower, identifier, events):
     paused = _paused(events)
     active = state["enabled"] and state["base"] == plan["target"] and _ancestor(tower, plan["anchor"], head)
     waves = _waves(events)
-    rows = {mission["id"]: {**mission, "assignment": _assignment(identifier, mission["id"]), "state": "waiting"}
+    rows = {mission["id"]: {**mission, "state": "waiting",
+                           **({"assignment": _assignment(identifier, mission["id"])} if "path" in mission else {})}
             for mission in plan["missions"]}
     pending = None
     for wave in waves:
         batch = wave.get("batch")
         has_batch = batch and operator_manifest(tower.journal, plan["workspace"], batch)
-        workers = batch_status(tower, batch)[1]["members"] if has_batch else []
+        launch, roster = batch_status(tower, batch) if has_batch else (None, None)
         if not has_batch:
             pending = wave
         for ordinal, mission in enumerate(wave["missions"], 1):
             row = rows[mission]
             row.update(state="provisioning" if not batch else "queued", batch=batch, member=ordinal)
-            if workers:
-                worker = workers[ordinal - 1]
-                row["state"] = "awaiting review" if worker["state"] == "completed" else worker["state"]
+            if roster is None:
+                continue
+            worker = roster["members"][ordinal - 1]
+            row["state"] = worker["state"]
+            if row["state"] != "completed":
+                continue
+            if row.get("kind") == "survey":
+                receipt = survey_report(launch, batch, worker)
+                if receipt and _ancestor(tower, receipt[0]["head"], head):
+                    row.update(state="survey complete", proof=receipt[0])
+                else:
+                    row["state"] = "report stale" if receipt else "report missing"
+            else:
+                row["state"] = "awaiting review"
     progress = landing_progress(tower)
     for row in rows.values():
-        assignment = row["assignment"]
+        assignment = row.get("assignment")
         if row["state"] == "awaiting review" and (proof := _landed(tower, assignment, progress, head)):
             row.update(state="landed", proof=proof)
         elif row["state"] == "awaiting review" and progress.get(assignment, {}).get("state") == "integrated":
             row["state"] = "landing changed"
     for row in rows.values():
         if row["state"] == "waiting":
-            row["blocked_by"] = [key for key in row["depends"] if rows[key]["state"] != "landed"]
+            row["blocked_by"] = [key for key in row["depends"] if "proof" not in rows[key]]
             if not row["blocked_by"] and active and not paused:
                 row["state"] = "ready"
     return {"id": identifier, "target": plan["target"], "workspace": plan["workspace"],
             "head": head, "active": active and not paused, "paused": paused, "missions": list(rows.values()),
-            "waves": waves, "unfinished_wave": pending, "complete": all(row["state"] == "landed" for row in rows.values())}
+            "waves": waves, "unfinished_wave": pending, "complete": all("proof" in row for row in rows.values())}
 
 
 def plan_status(tower, identifier):
@@ -257,6 +283,8 @@ def list_plans(tower):
 
 
 def _provision(tower, mission, identifier, target, head):
+    if mission.get("kind") == "survey":
+        return None
     worktrees = tower.worktrees
     assignment = _assignment(identifier, mission["id"])
     with tower.journal.transaction() as db:
@@ -308,8 +336,8 @@ def next_wave(tower, identifier):
         missions = [_launch_item(rows[key], _provision(tower, rows[key], identifier, plan["target"], head))
                     for key in wave["missions"]]
         address = {"plan": identifier, "number": wave["number"]}
-        submission = _preview_launch(tower, {"budget": plan["budget"], "missions": missions},
-                                     wave=address, findings=wave.get("findings"))
+        submission = _preview_launch(tower, {"budget": plan["budget"], "missions": missions}, wave=address,
+                                     findings=wave.get("findings"), survey_inputs=_survey_inputs(rows, wave))
         if submission.tower_plan["head"] != wave["head"]:
             raise ValueError("The target advanced before binding the Tower wave")
         if wave.get("batch") != submission.batch:
@@ -329,8 +357,18 @@ def require_wave_launch(db, batch, marker):
         raise ValueError("The guarded batch differs from the admitted Tower wave")
     opened = db.execute("""SELECT e.body FROM events e WHERE e.stream=? AND e.kind=?
         AND json_extract(e.body,'$.number')=?""", (identifier, _OPENED, number)).fetchone()
-    if not opened or json.loads(opened["body"]).get("findings") != plan.get("findings"):
+    wave = json.loads(opened["body"]) if opened else None
+    if not wave or wave.get("findings") != plan.get("findings"):
         raise ValueError("The guarded batch's finding grant differs from the reserved Tower wave")
+    if plan.get("survey_inputs") or any(pin.get("kind") == "survey" for pin in wave["prerequisites"].values()):
+        published = db.execute("SELECT body FROM events WHERE stream=? AND kind=? AND seq=1",
+                               (identifier, _PUBLISHED)).fetchone()
+        source = {mission["id"]: mission for mission in json.loads(published["body"])["missions"]}
+        if _survey_inputs(source, wave) != plan.get("survey_inputs", {}):
+            raise ValueError("The survey reports differ from the reserved Tower wave")
+        for pins in plan["survey_inputs"].values():
+            for mission, pin in pins.items():
+                report_in(db, plan["workspace"], plan["repository"], mission, pin)
     latest = db.execute("SELECT kind FROM events WHERE stream=? AND kind IN (?,?) ORDER BY seq DESC LIMIT 1",
                         (identifier, _PAUSED, _RESUMED)).fetchone()
     if latest and latest["kind"] == _PAUSED:
@@ -348,11 +386,25 @@ def check_wave_base(tower, plan):
         raise ValueError("The planned Tower wave is missing")
     head = tower.worktrees._ref(plan["base"])
     progress = landing_progress(tower)
-    if head != plan["head"] or any(
-        _landed(tower, _assignment(identifier, key), progress, head) != expected
-        for key, expected in wave["prerequisites"].items()
-    ):
+    if head != plan["head"]:
         raise ValueError("The bound Tower wave's base or prerequisite changed before dispatch")
+    with tower.journal.transaction() as db:
+        db.execute("BEGIN")
+        for key, expected in wave["prerequisites"].items():
+            if expected.get("kind") == "survey" and _ancestor(tower, expected["head"], head):
+                report_in(db, plan["workspace"], tower.workspace, key, expected)
+            elif _landed(tower, _assignment(identifier, key), progress, head) != expected:
+                raise ValueError("The bound Tower wave's base or prerequisite changed before dispatch")
+
+
+def _survey_inputs(rows, wave):
+    inputs = {}
+    for key in wave["missions"]:
+        reports = {dep: wave["prerequisites"][dep] for dep in rows[key]["depends"]
+                   if wave["prerequisites"][dep].get("kind") == "survey"}
+        if reports:
+            inputs[key] = reports
+    return inputs
 
 
 async def run_plan(tower, identifier, config_path, notify, *, watch=False):

@@ -4439,6 +4439,48 @@ new batches for that plan while its admitted workers can finish. Run the plan
 again to resume scheduling. `/tower off` disarms watchers at the next
 scheduling boundary. Plan receipts stay accessible through `/tower graph`.
 
+#### Run a read-only Tower survey
+
+Use a survey for repository research that ends with a report. A survey has an
+explicit `scope` of Git paths. It reads Git objects from the commit at which
+its wave starts and uses no worktree. The worker sees the approved scope
+through `tower_survey_list` and `tower_survey_read`.
+
+```json
+{
+  "budget": "WORKSPACE_BUDGET_ID",
+  "missions": [
+    {
+      "id": "inspect-parser",
+      "kind": "survey",
+      "scope": ["src/parser"],
+      "objective": "Identify where quoted tokens lose their delimiters. Cite the file and line.",
+      "route": "deepseek:deepseek-flash"
+    },
+    {
+      "id": "fix-parser",
+      "path": "../parser-fix",
+      "owns": ["src/parser"],
+      "objective": "Use the survey to fix handling of quoted tokens.",
+      "route": "deepseek:deepseek-flash",
+      "depends": ["inspect-parser"]
+    }
+  ]
+}
+```
+
+Preview and apply the file with `/tower plan`, then use `/tower run PLAN --watch`.
+A survey closes and unlocks its dependents after a successful read and a settled
+report. Dependent workers can retrieve only their direct
+survey prerequisites using `tower_survey_reports`. Each report carries the
+surveyed commit and a digest. If the target advances, the report still describes
+its original revision.
+
+Use `/tower batch BATCH` to find a survey's member number, then
+`/tower survey BATCH MEMBER` to read the settled report. You can also include a
+survey in a standalone `/tower launch` manifest with `id`, `kind`, `scope`,
+`objective`, and `route`.
+
 #### Draft a Tower plan from an objective
 
 Give Tower an objective and a budgeted planner route. The text after `--` is

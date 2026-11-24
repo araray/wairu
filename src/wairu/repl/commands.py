@@ -561,6 +561,7 @@ class REPLCommandHandler:
             "/tower run PLAN [--watch]               Launch ready missions and optionally watch for landings\n"
             "/tower pause PLAN                       Disarm new waves for a plan\n"
             "/tower batch BATCH                      Inspect mission results\n"
+            "/tower survey BATCH MEMBER              Inspect a sealed read-only mission report\n"
             "/tower stop BATCH MEMBER GENERATION     Stop a selected mission\n"
             "/tower resume BATCH --generation G [--member N] [--retry-unknown]\n"
             "/tower review BATCH MEMBER [--apply DIGEST]  Verify and review a committed mission\n"

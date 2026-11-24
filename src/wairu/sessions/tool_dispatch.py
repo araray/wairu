@@ -156,6 +156,7 @@ from wairu.sessions.tool_outcomes import (
     tool_outcome_ok,
 )
 from wairu.sessions.tower_findings import FINDING_INBOX, FINDING_TOOL, allows_findings, file_finding, read_inbox
+from wairu.sessions.tower_surveys import record_survey_call, survey_tools
 from wairu.sessions.turn_steering import (
     CONTINUE_STEERED_TURN,
     MAX_GUIDANCE_BYTES,
@@ -2115,6 +2116,11 @@ class ToolDispatcher:
                 or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))):
                 raise UnsettledTurn("contract_changed", "Tower findings require the recorded native tool")
             tool_entries.extend(((FINDING_TOOL, None), (FINDING_INBOX, None)))
+        if worker_turn and (definitions := survey_tools(worker_turn.worker)):
+            if (any(td.name == tool.name for td, _ in tool_entries for tool in definitions)
+                    or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))):
+                raise UnsettledTurn("contract_changed", "Tower surveys require the recorded native tools")
+            tool_entries.extend((tool, None) for tool in definitions)
         if receipts and receipts.interactive and (lead_version := receipts.opened.get("swarm_scope", {}).get("task_proposals")):
             definitions = lead_tools(lead_version)
             names = {tool.name for tool in definitions}
@@ -3680,8 +3686,10 @@ class ToolDispatcher:
             result = await self._recorded_peer_call(receipts, step, call, source)
             executed.append(result)
         elif (
-            isinstance(receipts, RecordedWorkerTurn) and (definition is FINDING_TOOL or definition is FINDING_INBOX)
-            and source is None
+            isinstance(receipts, RecordedWorkerTurn) and source is None and (
+                definition is FINDING_TOOL or definition is FINDING_INBOX
+                or any(definition is tool for tool in survey_tools(receipts.worker))
+            )
             and self._is_tool_allowed(call["name"]) and call["name"] in (advertised_names or ())
         ):
             if moderation_reason is not None:
@@ -3691,8 +3699,12 @@ class ToolDispatcher:
                 if recorder:
                     ref = recorder.propose(call["name"])
                 try:
-                    run = file_finding if definition is FINDING_TOOL else read_inbox
-                    result = await run(receipts, step, call)
+                    if definition is FINDING_TOOL:
+                        result = await file_finding(receipts, step, call)
+                    elif definition is FINDING_INBOX:
+                        result = await read_inbox(receipts, step, call)
+                    else:
+                        result = await record_survey_call(receipts, step, call, definition)
                 except StopBeforeDispatch:
                     raise asyncio.CancelledError(MEMBER_STOP) from None
                 except ValueError as exc:

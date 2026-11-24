@@ -18,7 +18,7 @@ def is_tower_inspection(command: str) -> bool:
         return False
     if len(parts) == 2 and parts[0].casefold() in {"batch", "graph", "launch", "plan"}:
         return True
-    if len(parts) == 3 and parts[0].casefold() in {"land", "review"}:
+    if len(parts) == 3 and parts[0].casefold() in {"land", "review", "survey"}:
         return True
     draft = [part.casefold() for part in parts[:2]]
     if (len(parts) == 3 and draft == ["draft", "show"]) or (len(parts) == 2 and draft == ["draft", "list"]):
@@ -71,6 +71,10 @@ def tower_report(args: str, *, stop=None) -> str:
 
         batch, member = rest
         return _review_preview(*preview_review(tower, batch, _review_member(member)))
+    if action.lower() == "survey":
+        if len(rest) != 2:
+            raise ValueError("Use /tower survey BATCH MEMBER")
+        return _survey_report(tower, rest[0], _review_member(rest[1]))
     if action.lower() == "land":
         return _land_command(tower, rest, stop)
     if action.lower() in {"graph", "plan"}:
@@ -153,9 +157,13 @@ def _launch_preview(path, submission):
     lines = [f"Tower launch · {_display_ref(plan['base'])} · {plan['head']}",
              f"Batch {submission.batch} · budget {plan['budget']}"]
     for ordinal, (mission, binding) in enumerate(zip(plan["missions"], plan["worktrees"], strict=True), 1):
-        lines.extend(("", f"{ordinal}. {mission['id']} · {mission['route']}",
-                      f"Assignment {binding['assignment']} · {binding['path']}",
-                      f"Owns {', '.join(binding['owned_paths'])}", mission["objective"]))
+        lines.extend(("", f"{ordinal}. {mission['id']} · {mission['route']}"))
+        if binding:
+            lines.extend((f"Assignment {binding['assignment']} · {binding['path']}",
+                          f"Owns {', '.join(binding['owned_paths'])}"))
+        else:
+            lines.append(f"Survey scope {', '.join(mission['scope'])}")
+        lines.append(mission["objective"])
     lines.extend(("", f"/tower launch {shlex.quote(path)} --apply {submission.sha256}"))
     return "\n".join(lines)
 
@@ -169,11 +177,32 @@ def _batch(plan, roster):
             lines.append(f"  Checkout ready for inspection · {worker['worktree']['path']}")
         if detail := result.get("error") or result.get("summary"):
             lines.append(f"  {detail}")
+        if mission.get("kind") == "survey" and worker["state"] == "completed":
+            lines.append(f"  /tower survey {roster['batch_id']} {worker['ordinal']}")
         if handoff := worker.get("worktree", {}).get("handoff"):
             lines.append(f"  Handoff {handoff['id']} · {handoff['state']}")
     if plan.get("findings"):
         lines.extend(("", f"/tower findings list --batch {roster['batch_id']}"))
     return "\n".join(lines)
+
+
+def _survey_report(tower, batch, member):
+    from wairu.sessions.tower_missions import batch_status
+    from wairu.sessions.tower_surveys import survey_report
+
+    plan, roster = batch_status(tower, batch)
+    if member > len(roster["members"]):
+        raise ValueError("Choose a survey member from /tower batch BATCH")
+    row = roster["members"][member - 1]
+    settled = survey_report(plan, batch, row) if row["state"] == "completed" else None
+    if settled is None:
+        raise ValueError("This member does not have a completed survey report")
+    pin, report = settled
+    return "\n".join((
+        f"Tower survey {report['mission']} · batch {batch} · member {member} · generation {pin['generation']}",
+        f"Git {report['head']} · {', '.join(report['scope'])}",
+        f"Report SHA-256 {pin['sha256']}", "", report["summary"],
+    ))
 
 
 def _review_member(value):
@@ -303,8 +332,11 @@ def _render_plan(plan, identifier, apply):
     lines = [f"Tower plan · {_display_ref(plan['target'])} · {plan['anchor']}",
              f"Plan {identifier} · budget {plan['budget']}"]
     for mission in plan["missions"]:
-        lines.extend(("", f"{mission['id']} · {mission['route']}", mission["objective"],
-                      f"Checkout {mission['path']} · owns {', '.join(mission['owns'])}"))
+        lines.extend(("", f"{mission['id']} · {mission['route']}", mission["objective"]))
+        if mission.get("kind") == "survey":
+            lines.append(f"Survey scope {', '.join(mission['scope'])}")
+        else:
+            lines.append(f"Checkout {mission['path']} · owns {', '.join(mission['owns'])}")
         if mission["depends"]:
             lines.append(f"After {', '.join(mission['depends'])}")
         if policy := mission.get("verification"):

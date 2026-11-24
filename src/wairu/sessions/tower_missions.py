@@ -18,6 +18,7 @@ from wairu.sessions.swarm_submissions import (
 )
 from wairu.sessions.tower import Tower, tower_configuration, tower_identity
 from wairu.sessions.tower_findings import FINDINGS_PROTOCOL
+from wairu.sessions.tower_surveys import survey_scope, valid_report_pin
 
 _ID = re.compile(r"[0-9a-f]{32}")
 _HASH = re.compile(r"[0-9a-f]{64}")
@@ -44,16 +45,26 @@ def _missions(specification):
     if not isinstance(missions, list) or not 1 <= len(missions) <= MAX_MEMBERS:
         raise ValueError(f"Specify one to {MAX_MEMBERS} Tower missions")
     for mission in missions:
-        if (not isinstance(mission, dict) or set(mission) != {"id", "assignment", "objective", "route"}
-                or not all(isinstance(value, str) and value.strip() for value in mission.values())
-                or not _MISSION_ID.fullmatch(mission["id"]) or not _ID.fullmatch(mission["assignment"])):
-            raise ValueError("Each mission needs a lowercase ID, assignment ID, objective, and INSTANCE:MODEL route")
+        if (not isinstance(mission, dict)
+                or not all(isinstance(mission.get(key), str) and mission[key].strip()
+                           for key in ("id", "objective", "route"))
+                or not _MISSION_ID.fullmatch(mission["id"])):
+            raise ValueError("Each mission needs a lowercase ID, objective, and INSTANCE:MODEL route")
+        fields = {"id", "objective", "route"}
+        if mission.get("kind") == "survey":
+            if mission.keys() != fields | {"kind", "scope"}:
+                raise ValueError("A survey needs explicit read scopes")
+            survey_scope(mission["scope"])
+        elif (mission.keys() != fields | {"assignment"}
+                or not isinstance(mission["assignment"], str) or not _ID.fullmatch(mission["assignment"])):
+            raise ValueError("A build mission needs a managed worktree assignment ID")
         _grant(mission["route"])
         try:
             mission["objective"].encode("utf-8")
         except UnicodeEncodeError as exc:
             raise ValueError("The Tower objective must contain valid Unicode") from exc
-    if any(len({mission[key] for mission in missions}) != len(missions) for key in ("id", "assignment")):
+    assignments = [mission["assignment"] for mission in missions if "assignment" in mission]
+    if len({mission["id"] for mission in missions}) != len(missions) or len(set(assignments)) != len(assignments):
         raise ValueError("Mission IDs and worktree assignments must be unique in the same launch")
     return missions
 
@@ -72,7 +83,7 @@ def preview_launch(tower: Tower, path: Path) -> OperatorSubmission:
     return _preview_launch(tower, specification)
 
 
-def _preview_launch(tower, specification, *, wave=None, findings=FINDINGS_PROTOCOL):
+def _preview_launch(tower, specification, *, wave=None, findings=FINDINGS_PROTOCOL, survey_inputs=None):
     missions = _missions(specification)
     state, members = tower._snapshot()
     if not state["enabled"]:
@@ -83,6 +94,9 @@ def _preview_launch(tower, specification, *, wave=None, findings=FINDINGS_PROTOC
     BudgetLedger(tower.journal, workspace).status(budget)
     worktrees = []
     for mission in missions:
+        if mission.get("kind") == "survey":
+            worktrees.append(None)
+            continue
         assignment = mission["assignment"]
         if assignment not in members:
             raise ValueError(f"Mission {mission['id']} requires a Tower assignment. Enroll it with /tower enroll.")
@@ -98,17 +112,29 @@ def _preview_launch(tower, specification, *, wave=None, findings=FINDINGS_PROTOC
         "budget": budget, "missions": missions, "worktrees": worktrees,
         **({"findings": findings} if findings is not None else {}),
         **({"wave": wave} if wave else {}),
+        **({"survey_inputs": survey_inputs} if survey_inputs else {}),
     })
 
 
 def _arguments(plan):
     missions = plan["missions"]
+    items = []
+    for mission in missions:
+        prompt = f"Mission {mission['id']}\n\n{mission['objective']}"
+        if mission.get("kind") == "survey":
+            prompt += ("\n\nThis is a read-only survey of a pinned Git commit. Use tower_survey_list and "
+                       "tower_survey_read to examine the approved scope. Deliver a concise report with paths and "
+                       "line numbers, and label any remaining uncertainties. Finish with GOAL_COMPLETE.")
+        if mission["id"] in plan.get("survey_inputs", {}):
+            prompt += "\n\nUse tower_survey_reports to inspect the completed survey prerequisites."
+        items.append(prompt)
+    worktrees = [mission.get("assignment") for mission in missions]
     return {
         "description": "Tower missions",
         "prompt_template": "{{item}}",
-        "items": [f"Mission {mission['id']}\n\n{mission['objective']}" for mission in missions],
+        "items": items,
         "member_models": [_grant(mission["route"]) for mission in missions],
-        "member_worktrees": [mission["assignment"] for mission in missions],
+        **({"member_worktrees": worktrees} if any(worktrees) else {}),
     }
 
 
@@ -118,7 +144,7 @@ def validate_launch(opened, workspace, marker):
     fields = {"version", "tower", "repository", "workspace", "at", "base", "head", "budget", "missions", "worktrees"}
     if (set(marker) != {"version", "sha256", "tower"} or type(marker["version"]) is not int
             or not isinstance(plan, dict) or type(plan.get("version")) is not int or plan["version"] not in (1, 2)
-            or set(plan) - {"findings"} != (fields | {"wave"} if plan["version"] == 2 else fields)
+            or set(plan) - {"findings", "survey_inputs"} != (fields | {"wave"} if plan["version"] == 2 else fields)
             or ("findings" in plan and (type(plan["findings"]) is not int or plan["findings"] != FINDINGS_PROTOCOL))
             or plan["workspace"] != workspace or not Path(workspace).is_absolute()
             or not isinstance(plan["repository"], str) or not Path(plan["repository"]).is_absolute()
@@ -134,7 +160,15 @@ def validate_launch(opened, workspace, marker):
                 or not isinstance(wave["plan"], str) or not _ID.fullmatch(wave["plan"])
                 or type(wave["number"]) is not int or wave["number"] < 1):
             raise ValueError("Invalid Tower wave address")
-    _missions({key: plan[key] for key in ("budget", "missions")})
+    missions = _missions({key: plan[key] for key in ("budget", "missions")})
+    if "survey_inputs" in plan:
+        inputs = plan["survey_inputs"]
+        if (not plan.get("wave") or not isinstance(inputs, dict) or not inputs
+                or inputs.keys() - {mission["id"] for mission in missions}
+                or any(not isinstance(pins, dict) or not pins
+                       or any(not _MISSION_ID.fullmatch(key) or not valid_report_pin(pin) for key, pin in pins.items())
+                       for pins in inputs.values())):
+            raise ValueError("Invalid Tower survey prerequisites")
     if (opened.get("session_id") != operator_parent(workspace) or opened.get("budget_id") != plan["budget"]
             or not opened.get("worker_transport") or opened.get("member_control") != 1
             or any(field in opened for field in (
@@ -150,10 +184,11 @@ def validate_launch(opened, workspace, marker):
         raise ValueError("The swarm objectives or provider routes differ from the reviewed Tower plan")
     from wairu.sessions.swarm_worktrees import member_worktrees
 
-    bindings = member_worktrees(opened)
+    bindings = member_worktrees(opened) or [None] * len(missions)
     if (bindings != plan["worktrees"]
-            or [binding and binding["assignment"] for binding in bindings] != args["member_worktrees"]
-            or any(binding["common"] != plan["repository"] or binding["base"] != plan["head"] for binding in bindings)):
+            or [binding and binding["assignment"] for binding in bindings] != [mission.get("assignment") for mission in missions]
+            or any(binding and (binding["common"] != plan["repository"] or binding["base"] != plan["head"])
+                   for binding in bindings)):
         raise ValueError("The writable roster differs from the reviewed Tower assignments")
 
 
@@ -169,6 +204,8 @@ def require_launch_admission(db, batch, marker):
 
         require_wave_launch(db, batch, marker)
     for mission in plan["missions"]:
+        if mission.get("kind") == "survey":
+            continue
         assignment = mission["assignment"]
         if assignment not in members:
             raise ValueError("The reviewed roster includes an unenrolled Tower assignment")
@@ -273,7 +310,9 @@ async def _coordinate(tower, plan, config_path, action):
         async with goal_model_client(config_path, instance, model) as client:
             swarm = await operator_swarm(
                 client, tower.journal, plan["workspace"], config, None, routes=args["member_models"],
-                budget=plan["budget"], roles=None, worktrees=args["member_worktrees"],
+                budget=plan["budget"], roles=None,
+                worktrees=[key for key in args.get("member_worktrees", []) if key],
+                tower_survey_only="member_worktrees" not in args,
             )
             return await action(swarm)
     except LLMCoreError as exc:
