@@ -28,7 +28,7 @@ def validate_swarm_scope(scope, session):
     grants = {"routes", "roles"}
     selectors = {"peer_group", "budget_id"}
     optional = {"worktree_grants", "worker_compaction", "nested_reviewers", "nested_depth", "nested_compaction",
-                "nested_peers", "task_board", "task_proposals",
+                "nested_peers", "nested_peer_group", "task_board", "task_proposals",
                 "worker_preset", "worker_preset_routes", "worker_default"}
     if not isinstance(scope, dict) or set(scope) - optional != flags | grants | selectors | {"history"}:
         raise ValueError("Invalid recorded swarm scope")
@@ -95,6 +95,10 @@ def validate_swarm_scope(scope, session):
         or "nested_reviewers" not in scope or not scope["allow_peers"]
     ):
         raise ValueError("Nested peer messaging requires a recorded nested review and peer grant")
+    if "nested_peer_group" in scope and (
+        "nested_reviewers" not in scope or not scope["peer_group"] or scope["nested_peer_group"] != scope["peer_group"]
+    ):
+        raise ValueError("Nested peer groups require a recorded nested review and matching group grant")
     if (history := scope["history"]) is not None:
         if (not scope["allow_fork"] or not isinstance(history, dict)
             or set(history) != {"session", "message_ids", "digest", "provider", "model"}
@@ -210,6 +214,8 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
             raise ValueError("Nested compaction differs from the recorded parent grant")
         if opened.get("nested_peers") != scope.get("nested_peers"):
             raise ValueError("Nested peer messaging differs from the recorded parent grant")
+        if opened.get("nested_peer_group") != scope.get("nested_peer_group"):
+            raise ValueError("Nested peer group differs from the recorded parent grant")
         if scope.get("nested_peers"):
             from wairu.sessions.swarm_peers import peer_grant
 

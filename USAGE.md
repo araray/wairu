@@ -982,6 +982,18 @@ address members and generations of their own batch. Revoke new sends across
 the tree with `wairu swarm revoke-peers ROOT --parent SESSION --generation G`.
 Earlier observations keep their original sender and delivery receipt.
 
+To share findings across branches, add `--peer-group GROUP` to the recorded
+root configuration. Use `wairu swarm status BATCH` to find each reviewer's
+stable `agent_id` and `peer_tree_root`, then link the two addresses with
+`wairu swarm link-peers GROUP SENDER RECIPIENT --parent SESSION`. Each link
+allows one direction between batches under the same approved root. Reviewers
+can discover and send to active, linked recipients through
+`list_peer_workers`, `send_worker_observation`, and
+`broadcast_worker_observation`. The group grants observations only. Reusing a
+group ID in another review tree leaves the trees isolated. `wairu swarm
+revoke-peer-group GROUP --parent SESSION` revokes future sends in every batch
+enrolled in that group.
+
 `wairu swarm tree BATCH --text` shows the whole review tree from any of its
 batches. In AVUI, `/swarm tree BATCH` opens the same view. The timeline for
 each batch shows the originating worker and exact tool receipt.

@@ -174,6 +174,7 @@ class LocalSwarm:
         self.nested_depth: int | None = None
         self.nested_compaction: int | None = None
         self.nested_peers: int | None = None
+        self.nested_peer_group: str | None = None
         self.role_grants: tuple[str, ...] = ()
         self.worker_preset: dict | None = None
         self._preset_routes: dict[str, WorkerRoute] = {}
@@ -348,6 +349,7 @@ class LocalSwarm:
         self.nested_compaction = NESTED_COMPACTION_VERSION if self.nested_reviewers and compaction else None
         self.nested_peers = NESTED_PEER_VERSION if self.nested_reviewers and self.allow_peers else None
         self.peer_group = peer_group if enabled else None
+        self.nested_peer_group = self.peer_group if self.nested_reviewers else None
         self.task_board = task_board if enabled else None
         self.task_proposals = task_proposals if enabled else None
         self.accept_attached_retries = enabled and accept_attached_retries
@@ -635,6 +637,7 @@ class LocalSwarm:
             **({"nested_depth": self.nested_depth} if self.nested_depth is not None else {}),
             **({"nested_compaction": self.nested_compaction} if self.nested_compaction is not None else {}),
             **({"nested_peers": self.nested_peers} if self.nested_peers is not None else {}),
+            **({"nested_peer_group": self.nested_peer_group} if self.nested_peer_group else {}),
             **({"task_board": self.task_board} if self.task_board else {}),
             **({"task_proposals": self.task_proposals} if self.task_proposals else {}),
         }
@@ -642,10 +645,12 @@ class LocalSwarm:
     def restore_recorded_scope(self, scope: dict) -> None:
         validate_swarm_scope(scope, self.dispatcher.session_id)
         self.set_enabled(True, **{key: value for key, value in scope.items()
-                                 if key not in {"history", "worker_compaction", "nested_compaction", "nested_peers"}})
+                                 if key not in {"history", "worker_compaction", "nested_compaction", "nested_peers",
+                                                "nested_peer_group"}})
         self.worker_compaction = scope.get("worker_compaction")
         self.nested_compaction = scope.get("nested_compaction")
         self.nested_peers = scope.get("nested_peers")
+        self.nested_peer_group = scope.get("nested_peer_group")
         if history := scope["history"]:
             self._history = ParentHistory(**{**history, "message_ids": tuple(history["message_ids"])})
         if self.recorded_scope() != scope:
@@ -1177,8 +1182,11 @@ class LocalSwarm:
                 ordinals = list(range(1, len(items) + 1))
                 peers = peer_grant(ordinals) if self.allow_peers and len(ordinals) > 1 else None
                 group = self.peer_group
+                nested_group = _delegating_worker.nested_peer_group if nested_parent else self.nested_peer_group
                 guarded_peers = bool(guarded and (peers or group))
-                wake_tools = (GUARDED_WAKE_TOOLS if guarded else BUFFERED_WAKE_TOOLS) if group else None
+                wake_tools = None
+                if group and not nested_group:
+                    wake_tools = GUARDED_WAKE_TOOLS if guarded else BUFFERED_WAKE_TOOLS
                 if group and not steering:
                     raise ValueError("Peer group requires native steering")
                 if _wake_request and not steering:
@@ -1206,8 +1214,10 @@ class LocalSwarm:
                     peer_version = _delegating_worker.nested_peers if nested_parent else self.nested_peers
                     if peer_version is not None:
                         nested["nested_peers"] = peer_version
+                    if nested_group:
+                        nested["nested_peer_group"] = nested_group
                     nested["nested_binding"] = nested_binding({
-                        **nested, "parent_effect": _parent_effect, "worker_compaction": compaction,
+                        **nested, "parent_effect": _parent_effect, "worker_compaction": compaction, "peer_group": group,
                     })
                 preset_admission = {
                     "worker_preset": self.worker_preset,
@@ -1288,6 +1298,7 @@ class LocalSwarm:
                     nested_parent=nested_parent,
                     nested_compaction=nested.get("nested_compaction"),
                     nested_peers=nested.get("nested_peers"),
+                    nested_peer_group=nested_group,
                     guarded_steering=guarded and steering,
                     guarded_peers=guarded_peers,
                     task_board=self.task_board,
@@ -1637,6 +1648,7 @@ class LocalSwarm:
                     nested_parent=nested_parent,
                     nested_compaction=manifest.get("nested_compaction"),
                     nested_peers=manifest.get("nested_peers"),
+                    nested_peer_group=manifest.get("nested_peer_group"),
                     checkouts=checkouts,
                     worktree_scope=worktree_scope,
                     worktree_system=manifest.get("worktree_system"),
@@ -1895,6 +1907,7 @@ class LocalSwarm:
         nested_parent: dict | None = None,
         nested_compaction: int | None = None,
         nested_peers: int | None = None,
+        nested_peer_group: str | None = None,
         retry_unknown: bool = False,
         attached_retry: bool = False,
         recover_existing: bool = False,
@@ -2002,6 +2015,7 @@ class LocalSwarm:
                     nested_parent=nested_parent,
                     nested_compaction=nested_compaction,
                     nested_peers=nested_peers,
+                    nested_peer_group=nested_peer_group,
                 )
                 for ordinal, route, prefix in zip(
                     ordinals, routes or [None] * len(items), histories or [history] * len(items), strict=True,
@@ -2225,6 +2239,7 @@ class NestedReviewSource:
         swarm.set_enabled(
             True, budget_id=worker.budget, routes=[worker.route.grant], guarded_streams=True,
             allow_peers=worker.nested_peers is not None,
+            peer_group=worker.nested_peer_group,
         )
         if admitted:
             if result := await swarm.reconcile_recorded_parent(effect):

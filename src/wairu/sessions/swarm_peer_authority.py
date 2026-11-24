@@ -4,7 +4,13 @@ import json
 
 from wairu.sessions.journal import JournalConflict, contract_digest
 from wairu.sessions.swarm_continuations import member_ref
-from wairu.sessions.swarm_peer_groups import _enrolled_head, _group, _insert_group, _insert_link
+from wairu.sessions.swarm_peer_groups import (
+    _enrolled_head,
+    _group,
+    _insert_group,
+    _insert_link,
+    require_link_scope,
+)
 from wairu.sessions.swarm_peer_wakes import (
     _insert_wake_grant,
     _require_wake_link,
@@ -74,6 +80,8 @@ def _plan(db, workspace, batch, anchor, request):
             sender=_head(db, workspace, parent, group, sender),
             recipient=_head(db, workspace, parent, group, recipient),
         )
+        require_link_scope(db, group, member_ref(plan["sender"]["target"])[0],
+                           member_ref(plan["recipient"]["target"])[0], anchor=batch)
         if action == "wake":
             plan["budget_id"], seal = _wake_grant_basis(db, workspace, parent, group, sender, recipient)
         else:

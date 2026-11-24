@@ -14,6 +14,7 @@ from wairu.sessions.swarm_peer_groups import (
     _enrolled_head,
     _group,
     _sender_head,
+    peer_tree,
 )
 from wairu.sessions.swarm_wake import (
     _initialize as initialize_wakes,
@@ -159,8 +160,6 @@ def grant_peer_wake(journal, workspace, parent, group, sender, recipient, activa
     with journal.transaction(write=True) as db:
         group = _group(db, workspace, parent, group, active=True)["id"]
         _require_wake_link(db, group, sender, recipient)
-        _enrolled_head(db, workspace, parent, group, sender)
-        _enrolled_head(db, workspace, parent, group, recipient)
         budget, _ = _wake_grant_basis(db, workspace, parent, group, sender, recipient)
         return _insert_wake_grant(db, group, sender, recipient, budget, activation_limit, ttl_seconds)
 
@@ -174,6 +173,10 @@ def _require_wake_link(db, group, sender, recipient):
 
 
 def _wake_grant_basis(db, workspace, parent, group, sender, recipient):
+    for worker in (sender, recipient):
+        enrolled, _, _ = _enrolled_head(db, workspace, parent, group, worker)
+        if peer_tree(db, enrolled, group) is not None:
+            raise ValueError("Peer links in a review tree grant observations only")
     batch, _, _, seal = _settled(db, workspace, parent, recipient)
     budget = _target_budget(db, workspace, batch)
     if _exists(db) and db.execute(

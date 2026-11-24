@@ -111,10 +111,10 @@ def read_peer_group(journal, workspace, parent, group):
                 "wake_grants": group_wake_grants(db, row["id"])}
 
 
-def bind_peer_group(db, workspace, parent, group):
+def bind_peer_group(db, workspace, parent, group, *, active=True):
     if UUID(group).hex != group:
         raise ValueError("Use the peer group ID from Wairu")
-    _group(db, workspace, parent, group, active=True)
+    _group(db, workspace, parent, group, active=active)
 
 
 def peer_group_active(journal, workspace, parent, group):
@@ -132,6 +132,24 @@ def revoke_peer_group(journal, workspace, parent, group):
     return {"group_id": row["id"], "revoked": True}
 
 
+def peer_tree(db, batch, group):
+    row = db.execute(
+        """SELECT coalesce(json_extract(body,'$.parent_effect.root_batch'), stream)
+           FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'
+           AND json_extract(body,'$.nested_peer_group')=?""",
+        (batch, group),
+    ).fetchone()
+    return row[0] if row else None
+
+
+def require_link_scope(db, group, sender_batch, recipient_batch, *, anchor=None):
+    root = peer_tree(db, sender_batch, group)
+    if root != peer_tree(db, recipient_batch, group) or (
+        anchor is not None and root != peer_tree(db, anchor, group)
+    ):
+        raise ValueError("Peer links in a review tree require the same approved root batch")
+
+
 def _enrolled_head(db, workspace, parent, group, worker):
     from wairu.sessions.swarm_inbox import _scope
 
@@ -140,6 +158,9 @@ def _enrolled_head(db, workspace, parent, group, worker):
     admission = _scope(db, workspace, parent, batch)
     if admission.get("peer_group") != group:
         raise ValueError("Worker's current batch has not joined this peer group")
+    origin, _ = member_ref(worker)
+    if origin != batch and peer_tree(db, origin, group) != peer_tree(db, batch, group):
+        raise ValueError("Peer membership cannot move into or out of an approved review tree")
     return batch, member, admission
 
 
@@ -148,8 +169,9 @@ def link_peer_workers(journal, workspace, parent, group, sender, recipient):
         raise ValueError("Choose two distinct stable workers")
     with journal.transaction(write=True) as db:
         group = _group(db, workspace, parent, group, active=True)["id"]
-        for worker in (sender, recipient):
-            _enrolled_head(db, workspace, parent, group, worker)
+        sender_batch, _, _ = _enrolled_head(db, workspace, parent, group, sender)
+        recipient_batch, _, _ = _enrolled_head(db, workspace, parent, group, recipient)
+        require_link_scope(db, group, sender_batch, recipient_batch)
         return _insert_link(db, group, sender, recipient)
 
 
@@ -158,8 +180,9 @@ def _insert_link(db, group, sender, recipient):
     return {"group_id": group, "sender": sender, "recipient": recipient}
 
 
-def _live(db, batch, member, generation, admission):
+def _live(db, journal, batch, member, generation, admission):
     from wairu.sessions.swarm_inbox import _active
+    from wairu.sessions.swarm_nested import require_nested_message_target
 
     _active(db, batch, member, generation, admission)
     if not db.execute(
@@ -167,13 +190,14 @@ def _live(db, batch, member, generation, admission):
         (batch, f"{generation}:start-{member}"),
     ).fetchone():
         raise ValueError("Peer worker has not started")
+    require_nested_message_target(db, journal, batch)
 
 
 def _sender_head(db, source, group, worker):
     batch, member, admission = _enrolled_head(db, source.workspace, source.parent, group, worker)
     if (batch, member, admission["generation"]) != (source.batch, source.member, source.generation):
         raise ValueError("The native sender no longer owns this worker address")
-    _live(db, batch, member, source.generation, admission)
+    _live(db, source.journal, batch, member, source.generation, admission)
 
 
 def discover_peer_workers(source, group, worker, *, guarded=None):
@@ -198,7 +222,8 @@ def discover_peer_workers(source, group, worker, *, guarded=None):
                 generation = admission["generation"]
                 if batch == source.batch:
                     continue
-                _live(db, batch, member, generation, admission)
+                require_link_scope(db, group, source.batch, batch)
+                _live(db, source.journal, batch, member, generation, admission)
             except ValueError:
                 continue
             recipients.append({"worker_id": recipient, "target": f"{batch}/{member}", "generation": generation})
@@ -234,7 +259,8 @@ def _queue_cross_peer(db, source, group, worker, arguments, identity, digest, te
         raise ValueError("Cross-batch delivery requires a worker in another batch")
     if (f"{batch}/{member}", admission["generation"]) != (target, generation):
         raise JournalConflict(f"Stale peer target. Current target {batch}/{member} generation {admission['generation']}")
-    _live(db, batch, member, generation, admission)
+    require_link_scope(db, group, source.batch, batch)
+    _live(db, source.journal, batch, member, generation, admission)
     sent = db.execute(
         """SELECT COUNT(*) FROM swarm_cross_peer_messages
            WHERE sender_batch=? AND sender_generation=? AND sender_member=?""",

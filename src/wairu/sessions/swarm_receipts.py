@@ -178,7 +178,8 @@ class SwarmReceipts(JournalWriter):
             if kind == "batch.opened" and "peer_group" in body:
                 if body.get("steering") != 1:
                     raise ValueError("A peer group requires native steering")
-                bind_peer_group(db, self.workspace, self.parent, body["peer_group"])
+                inherited = body.get("nested_peer_group") and "root_batch" in (body.get("parent_effect") or {})
+                bind_peer_group(db, self.workspace, self.parent, body["peer_group"], active=not inherited)
             if kind == "batch.opened" and "task_board" in body:
                 from wairu.sessions.swarm_tasks import bind_board
 
@@ -320,6 +321,7 @@ def _nested_binding(body):
     if body.get("nested_binding") != binding or (binding and (
         not body.get("worker_transport") or not body.get("budget_id")
         or not isinstance(body.get("nested_reader_catalog"), list) or not body["nested_reader_catalog"]
+        or (body.get("nested_peer_group") and not _broadcast_protocol(body))
         or ("nested_reviewers" in body and (
             not effect or "workflow" in effect or "member_worktrees" in body
         ))
@@ -620,6 +622,7 @@ def read_swarm(
         **({"worker_compaction": compaction["policy"]["auto"]} if compaction else {}),
         **({"nested_reviewers": opened["nested_reviewers"]} if "nested_reviewers" in opened else {}),
         **({"nested_depth": opened["nested_depth"]} if "nested_depth" in opened else {}),
+        **({"peer_tree_root": effect.get("root_batch", batch)} if opened.get("nested_peer_group") else {}),
         **({"delegated_by": {key: opened["parent_effect"][key]
                             for key in ("root_batch", "parent_batch", "depth", "member", "origin")
                             if key in opened["parent_effect"]}}

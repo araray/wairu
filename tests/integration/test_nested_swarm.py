@@ -30,6 +30,9 @@ from wairu.sessions.swarm_addresses import (
 from wairu.sessions.swarm_broadcast import broadcast_message, read_broadcast
 from wairu.sessions.swarm_inbox import submit_message
 from wairu.sessions.swarm_nested import nested_parent_start
+from wairu.sessions.swarm_peer_authority import preview_peer_authority
+from wairu.sessions.swarm_peer_groups import link_peer_workers
+from wairu.sessions.swarm_peer_wakes import grant_peer_wake
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_timeline import inspect_swarm_timeline
 
@@ -90,6 +93,8 @@ FINAL = "Q06_NESTED_REVIEW_END"
 ORIGINAL = "Original sample content."
 CORRECTION = "Keep the original calibration terms in scope."
 PEER_NOTE = "The sample baseline belongs to the earlier revision."
+CONTROL = "Review the control group."
+CONTROL_END = "CONTROL_REVIEW_DONE"
 
 
 async def _stop_via_host(command, env, workspace, root, leaf):
@@ -677,3 +682,175 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
                           + ["started"] * (int(cut == "sent") + additional_send))
         assert (status["held"] > 0) == (cut == "sent")
         assert len(journal.streams(str(workspace), "swarm")) == len(chain)
+
+
+class CrossBranchScript:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.requests = []
+        self.failures = []
+        self.sender_ready = threading.Event()
+        self.receiver_ready = threading.Event()
+        self.linked = threading.Event()
+        self.queued = threading.Event()
+        self.revoked = threading.Event()
+        self.delivered = threading.Event()
+        self.target = None
+        self.acceptance = None
+
+    def answer(self, body):
+        messages = body["messages"]
+        query = messages[-1]["content"]
+        tools = {tool["function"]["name"] for tool in body.get("tools") or ()}
+        if query == CONTROL:
+            return "control", "agent_swarm", {
+                "description": "Control review", "prompt_template": "Check control {{item}}", "items": ["A", "B"],
+            }
+        if query.endswith(("Check control A", "Check control B")):
+            return "Reviewed the control. GOAL_COMPLETE"
+        if query == START:
+            return "top", "agent_swarm", {
+                "description": "Cross-branch review", "prompt_template": "Delegate {{item}}",
+                "items": ["sender", "receiver"],
+            }
+        if query.startswith("Use the tool results above"):
+            assert json.loads(messages[-2]["content"])["ok"]
+            return CONTROL_END if messages[-2]["tool_call_id"] == "control" else FINAL
+        if query.endswith(("Delegate sender", "Delegate receiver")):
+            branch = query.rsplit(" ", 1)[-1]
+            return "child", "delegate_review", {
+                "description": branch, "prompt_template": "Inspect {{item}}", "items": [branch],
+            }
+        if query.endswith(("Inspect sender", "Inspect receiver")):
+            assert {"list_peer_workers", "send_worker_observation", "broadcast_worker_observation"} <= tools
+            assert not {"wake_peer_worker", "list_parked_peer_workers", "delegate_review", "run_command"} & tools
+        if query.endswith("Inspect sender"):
+            def discover():
+                self.sender_ready.set()
+                assert self.linked.wait(25)
+                return "discover", "list_peer_workers", {}
+
+            return discover
+        if query.endswith("Inspect receiver"):
+            def read():
+                self.receiver_ready.set()
+                assert self.revoked.wait(25)
+                return "read", "read_file_lines", {"path": "sample.txt"}
+
+            return read
+        last = next(row for row in reversed(messages) if row["role"] == "tool")
+        call = last["tool_call_id"]
+        if call == "discover":
+            [address] = json.loads(last["content"])["recipients"]
+            assert address == {"worker_id": self.target, "target": self.target, "generation": 1}
+            return "send", "send_worker_observation", {
+                "worker": self.target, "target": self.target, "generation": 1, "text": PEER_NOTE,
+            }
+        if call == "send":
+            self.acceptance = json.loads(last["content"])
+            assert "send_worker_observation" in tools
+
+            def send_after_revocation():
+                self.queued.set()
+                assert self.revoked.wait(25)
+                return "late", "send_worker_observation", {
+                    "worker": self.target, "target": self.target, "generation": 1, "text": "Late finding.",
+                }
+
+            return send_after_revocation
+        if call == "late":
+            assert "Peer group has been revoked" in last["content"]
+            assert "send_worker_observation" not in tools
+            return "Sent the finding. GOAL_COMPLETE"
+        if call == "read":
+            assert ORIGINAL in last["content"] and PEER_NOTE in query
+            assert "send_worker_observation" not in tools
+            self.delivered.set()
+            return "Checked the finding. GOAL_COMPLETE"
+        assert call == "child" and json.loads(last["content"])["ok"]
+        return "Received the branch review. GOAL_COMPLETE"
+
+
+def test_native_cross_branch_observations_stay_in_the_approved_tree(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    pytest.importorskip("openai")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "sample.txt").write_text(ORIGINAL + "\n")
+    script = CrossBranchScript()
+    with fixture.serve(script) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
+        command = [sys.executable, "-c", "from wairu.cli.main import main; main()", "--config", str(tmp_path / "wairu.toml")]
+
+        def cli(*args):
+            code, expired, output, error = fixture.invoke(command[0], [*command[1:], *args], env, workspace, 25)
+            assert code == 0 and not expired, error.decode(errors="replace")
+            return json.loads(output)
+
+        group = cli("swarm", "peer-group-create", "--parent", "owner")["group_id"]
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "320")["budget_id"]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        launch = [*command, "run", "--engine", "lite", "--tui-backend", "avui", "--provider", "deepseek",
+                  "--model", fixture.MODEL, "--record-turns", "--session", "owner"]
+        with Peer(launch, env, workspace, 90, tmp_path / "review.log") as peer:
+            try:
+                peer.terminal(b"Enter sends")
+                peer.send((f"/swarm on --guarded-stream --budget {budget} --route deepseek/{fixture.MODEL} "
+                           f"--nested-reviewers 2 --nested-depth 1 --peer-group {group}\r").encode())
+                peer.terminal(b"Local swarm on.")
+                peer.send(CONTROL.encode() + b"\r")
+                peer.terminal(b"/allow 1")
+                peer.send(b"/allow 1\r")
+                peer.terminal(CONTROL_END.encode())
+                peer.send(START.encode() + b"\r")
+                peer.terminal(b"/allow 2")
+                peer.send(b"/allow 2\r")
+                assert script.sender_ready.wait(20) and script.receiver_ready.wait(20), script.failures
+                rosters = [read_swarm(journal, str(workspace), row["id"])
+                           for row in journal.streams(str(workspace), "swarm")]
+                control, root, sender, recipient = (next(row for row in rosters if row["description"] == name)
+                                                    for name in ("Control review", "Cross-branch review", "sender", "receiver"))
+                assert {row["peer_tree_root"] for row in (root, sender, recipient)} == {root["batch_id"]}
+                assert {row["peer_group"] for row in rosters} == {group}
+                worker, script.target = (row["members"][0]["agent_id"] for row in (sender, recipient))
+                foreign = control["members"][0]["agent_id"]
+                with pytest.raises(ValueError, match="same approved root batch"):
+                    link_peer_workers(journal, str(workspace), "owner", group, worker, foreign)
+                with pytest.raises(ValueError, match="same approved root batch"):
+                    preview_peer_authority(journal, str(workspace), control["batch_id"], {
+                        "action": "link", "sender": worker, "recipient": script.target,
+                    })
+                plan = preview_peer_authority(journal, str(workspace), root["batch_id"], {
+                    "action": "link", "sender": worker, "recipient": script.target,
+                })
+                assert plan["group_id"] == group and not plan["already_linked"]
+                cli("swarm", "link-peers", group, worker, script.target, "--parent", "owner")
+                with pytest.raises(ValueError, match="observations only"):
+                    grant_peer_wake(journal, str(workspace), "owner", group, worker, script.target, 1, 60)
+                script.linked.set()
+                assert script.queued.wait(20), script.failures
+                revoke = cli("swarm", "revoke-peer-group", group, "--parent", "owner")
+                assert revoke["revoked"]
+                script.revoked.set()
+                peer.terminal(FINAL.encode())
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+            finally:
+                script.linked.set()
+                script.revoked.set()
+        assert script.delivered.is_set() and not script.failures
+        sent = cli("swarm", "status", sender["batch_id"])
+        received = cli("swarm", "status", recipient["batch_id"])
+        [outgoing] = sent["members"][0]["sent_messages"]
+        [incoming] = received["members"][0]["messages"]
+        assert outgoing["sequence"] == incoming["sequence"] == script.acceptance["sequence"]
+        assert outgoing["state"] == incoming["state"] == "delivered"
+        assert incoming["source"]["batch_id"] == sender["batch_id"]
+        message = cli("swarm", "message", recipient["batch_id"], incoming["message_id"], "--parent", "owner")
+        assert message["text"] == PEER_NOTE
+        assert PEER_NOTE not in json.dumps([sent, received])

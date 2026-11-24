@@ -61,6 +61,13 @@ def nested_binding(opened):
         if type(version) is not int or version != NESTED_PEER_VERSION or (not grant and "root_batch" not in effect):
             raise ValueError("Invalid nested peer policy")
         inherited["nested_peers"] = version
+    if "nested_peer_group" in opened:
+        group = opened["nested_peer_group"]
+        if (not isinstance(group, str) or not group or group != opened.get("peer_group")
+                or (not grant and "root_batch" not in effect)
+                or "peer_wake_tools" in opened or "wake_request" in opened):
+            raise ValueError("Invalid nested peer group policy")
+        inherited["nested_peer_group"] = group
     if "root_batch" in effect:
         explicit_depth = "depth" in effect
         if (explicit_depth != ("parent_batch" in effect) or explicit_depth != ("nested_depth" in grant)
@@ -100,7 +107,8 @@ def _worker(db, receipt, effect, *, current, retry_unknown=False):
         raise ValueError("Nested review has no matching root grant")
     inherited_compaction = root_manifest.get("nested_compaction")
     inherited_peers = root_manifest.get("nested_peers")
-    if ({"nested_compaction", "nested_peers"} & root_manifest.keys()
+    inherited_group = root_manifest.get("nested_peer_group")
+    if ({"nested_compaction", "nested_peers", "nested_peer_group"} & root_manifest.keys()
             and nested_binding(root_manifest) != root_manifest.get("nested_binding")):
         raise ValueError("The root's nested review binding changed")
     depth_limit = root_manifest.get("nested_depth")
@@ -122,6 +130,7 @@ def _worker(db, receipt, effect, *, current, retry_unknown=False):
             or manifest.get("budget_id") != root_manifest["budget_id"]
             or manifest.get("nested_compaction") != inherited_compaction
             or manifest.get("nested_peers") != inherited_peers
+            or manifest.get("nested_peer_group") != inherited_group
             or manifest.get("worker_compaction") != (root_manifest.get("worker_compaction") if inherited_compaction else None)
         ):
             raise ValueError("Nested review has no matching immediate parent")
@@ -153,6 +162,7 @@ def _worker(db, receipt, effect, *, current, retry_unknown=False):
         nested_parent=ancestry,
         nested_compaction=inherited_compaction,
         nested_peers=inherited_peers,
+        nested_peer_group=inherited_group,
         task_board=manifest.get("task_board"),
     )
     if source.turn_id(iteration) != effect["turn"]:
@@ -168,7 +178,7 @@ def fence_nested_owner(db, worker):
     if (worker.nested_compaction != source.nested_compaction
             or worker.compaction != (source.compaction if source.nested_compaction else None)):
         raise ValueError("The nested worker's compaction policy differs from its parent")
-    if worker.nested_peers != source.nested_peers:
+    if (worker.nested_peers, worker.nested_peer_group) != (source.nested_peers, source.nested_peer_group):
         raise ValueError("The nested worker's peer policy differs from its parent")
     _require_pending(db, worker.nested_parent)
 
@@ -249,9 +259,11 @@ def nested_parent_start(db, receipt, effect, opened=None, *, current=False, retr
             or opened.get("nested_compaction") != source.nested_compaction
             or opened.get("worker_compaction") != (source.compaction if source.nested_compaction else None)
             or opened.get("nested_peers") != source.nested_peers
+            or opened.get("nested_peer_group") != source.nested_peer_group
+            or opened.get("peer_group") != source.nested_peer_group
             or opened.get("peer_messages") != peers
             or any(name in opened for name in (
-                "peer_group", "fork", "continuations", "member_worktrees", "task_board",
+                "fork", "continuations", "member_worktrees", "task_board",
                 "wake_request",
             ))
         ):
