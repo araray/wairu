@@ -5329,6 +5329,7 @@ message to the agent.
 | `/queue [list\|pause\|resume\|remove ID]` | | Manage next-turn prompts in the AVUI terminal |
 | `/cancel` | | Stop the active AVUI turn and pause waiting follow-ups |
 | `/editor [COMMAND\|auto]` | | Show or choose the external editor for this AVUI terminal |
+| `/attach PATH [PATH ...]` | | Stage image files and add workspace references to an AVUI draft |
 | `/quote PATH FIRST [LAST]` | | Stage a numbered file excerpt in the owning AVUI terminal |
 | `/steer TEXT` | | Guide the next model step of an active recorded Lite turn |
 | `/undo` | | Revert the most recent file mutation |
@@ -5344,8 +5345,8 @@ the list, `/image remove 2` to remove one, or `/image clear` to clear the
 draft's images. Wairu accepts PNG, JPEG, WebP and GIF, up to 20 MiB per file
 and eight images or 64 MiB of local image data per prompt.
 
-On Linux, press `Ctrl+V` in the main composer to stage a desktop clipboard
-image or paste the clipboard's text when it offers no supported image.
+On Linux, press `Ctrl+V` in the main composer to paste desktop clipboard
+images, file lists or text.
 Use `/image paste` when you want the image explicitly or your terminal handles
 the paste shortcut itself. Desktop image paste uses `wl-paste` on Wayland or
 `xclip` on X11 when the appropriate helper is available. Pasted content stays
