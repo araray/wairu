@@ -17,12 +17,19 @@ from wairu.sessions.resilience import SingleModelAttempt
 from wairu.sessions.response_schema import ResponseSchema
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_routes import MemberRoute, split_route
+from wairu.sessions.swarm_scheduling import shared_model_schedule
 from wairu.sessions.swarm_tasks import MAX_TASKS
 from wairu.sessions.tower_findings import MAX_PLAN_FINDINGS, draft_evidence, require_draft_evidence
 from wairu.sessions.tower_missions import _grant
 from wairu.sessions.tower_plans import _profile, admit_prepared_plan, prepare_plan
 from wairu.sessions.tower_surveys import survey_path
-from wairu.sessions.workflow_models import MAX_OUTPUT_TOKENS, enroll_model, prepare_model, run_model
+from wairu.sessions.workflow_models import (
+    MAX_OUTPUT_TOKENS,
+    MODEL_TIMEOUT_SECONDS,
+    enroll_model,
+    prepare_model,
+    run_model,
+)
 from wairu.sessions.worktrees import _owned_path
 
 _CATEGORY = "tower-draft"
@@ -390,7 +397,12 @@ async def _drive(tower, identifier, config_path, notify, *, selection=None):
         if (model["instance"], model["model"]) != split_route(route) or model["budget"] != selection["budget"]:
             raise ValueError("The recorded Tower draft route or budget changed")
         admitted = MemberRoute(route, model["provider"], model["instance"], model["destination_revision"])
-        schedule = SingleModelAttempt(admitted, partial(_require_current, tower, selection))
+        # Tower's stream belongs to the Git common directory. The request
+        # spends and competes for slots in the admitted checkout.
+        capacity = await shared_model_schedule(
+            writer, model["instance"], MODEL_TIMEOUT_SECONDS, recovering=recovering, workspace=ledger.workspace,
+        )
+        schedule = SingleModelAttempt(admitted, partial(_require_current, tower, selection), schedule=capacity)
         outcome = await run_model(factory, ledger, identifier, request, recovering=recovering,
                                   schedule=schedule, owner_scope="tower-draft")
         result = {key: value for key, value in outcome.items() if key != "value"}

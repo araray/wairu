@@ -4,14 +4,16 @@ import json
 import os
 import signal
 import sys
+import time
 from pathlib import Path
 from threading import Lock
 
 import pytest
 
 from tests.integration.test_managed_worktrees import git, repo
-from wairu.sessions.journal import SessionJournal
+from wairu.sessions.journal import JournalWriter, SessionJournal
 from wairu.sessions.spending import BudgetLedger
+from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.tower import Tower
 from wairu.sessions.tower_drafts import draft_status, list_drafts
 from wairu.sessions.tower_plans import list_plans, plan_status
@@ -96,6 +98,9 @@ def test_installed_avui_recovers_a_draft_and_admits_only_the_exact_reviewed_grap
         original = tower.set_mode(True)["head"]
         ledger = BudgetLedger(journal, str(workspace.resolve()))
         budget = ledger.create(1_000_000_000, 1800)
+        scheduler = RouteScheduler(journal, str(workspace.resolve()))
+        scheduler.set_capacity("team", 1, ["deepseek", "review-alias"])
+        holder = JournalWriter(journal, str(workspace.resolve()), "peer", "swarm")
         options = ["--config", str(tmp_path / "wairu.toml"), "run", "--engine", "lite", "--provider", "deepseek",
                    "--model", fixture.MODEL, "--tui-backend", "avui"]
         request = (f'/tower draft --route deepseek:{fixture.MODEL} --worker-route deepseek:deepseek-chat '
@@ -141,6 +146,24 @@ def test_installed_avui_recovers_a_draft_and_admits_only_the_exact_reviewed_grap
             peer.send(f"/tower draft apply {fresh['id']} {fresh['sha256']}\r".encode())
             peer.terminal(b"Draft against the current base")
             assert len(list_plans(tower)) == 1 and not list(root.iterdir())
+
+            with holder.claim():
+                scheduler.start_generation(holder.id, 1)
+                member = scheduler.bind(holder.id, 1, 1, float("inf"))
+                assert scheduler.poll("occupied", member, "review-alias", "other-model") == 0
+                charges = ledger.status(budget, attempts=True)["attempts"]
+                peer.send(f"{request}Draft with a live review in progress.\r".encode())
+                deadline = time.monotonic() + 15
+                while scheduler.capacities()[0]["queued"] != 1:
+                    assert peer.process.poll() is None and time.monotonic() < deadline
+                    time.sleep(.025)
+                assert len(model.drafts) == len(charges) == 3
+                assert ledger.status(budget, attempts=True)["attempts"] == charges
+                git(workspace, "commit", "--allow-empty", "-qm", "target moves while drafting")
+                scheduler.finish("occupied", "completed")
+                peer.terminal(b"model_dispatch_refused")
+                assert model.drafts[-1] == "Draft again for a separate operator decision."
+                assert ledger.status(budget, attempts=True)["attempts"] == charges
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 

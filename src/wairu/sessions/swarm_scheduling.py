@@ -283,9 +283,10 @@ async def _write(operation, *args, **kwargs):
 
 async def shared_model_schedule(
     writer: JournalWriter, instance: str, wait_seconds: float, *, recovering: bool = False,
+    workspace: str | None = None,
 ) -> MemberSchedule | None:
     """Bind a single model request under its existing coordinator lease."""
-    scheduler = RouteScheduler(writer.journal, writer.workspace)
+    scheduler = RouteScheduler(writer.journal, workspace if workspace is not None else writer.workspace)
     groups = await asyncio.to_thread(scheduler.capacities)
     grouped = any(instance in group["instances"] for group in groups)
     if recovering or grouped:
