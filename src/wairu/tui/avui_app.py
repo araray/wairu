@@ -38,7 +38,7 @@ from wairu.repl.command_input import (
     credential_command_has_extra_input,
     is_credential_command,
 )
-from wairu.repl.tower import is_tower_inspection, tower_report
+from wairu.repl.tower import is_tower_inspection, is_tower_runner, run_tower, tower_report
 from wairu.repl.usage_stats import TerminalActivity, status_rows, usage_rows, usage_turn_number
 from wairu.sessions.journal import default_journal
 from wairu.sessions.process_jobs import ProcessJobs
@@ -119,6 +119,7 @@ class WairuAvui:
         self.session_selection = None
         self.foreground_job_id = None
         self.turn: asyncio.Task | None = None
+        self.tower_run: asyncio.Task | None = None
         self._foreground_chat: _ForegroundChat | None = None
         self.inspection: asyncio.Task | None = None
         self.member_actions: set[asyncio.Task] = set()
@@ -341,7 +342,12 @@ class WairuAvui:
             parts = command.split(maxsplit=1)
             args = parts[1] if len(parts) == 2 else ""
             self.inspection = asyncio.create_task(self._inspect_statistics(token, args))
-        elif token == "tower" and is_tower_inspection(command):
+        elif token == "tower" and is_tower_runner(command):
+            if self.tower_run is not None and not self.tower_run.done():
+                done(False, "A Tower launch is already running in this terminal")
+                return
+            self.tower_run = asyncio.create_task(self._run_tower(command.split(maxsplit=1)[1]))
+        elif token == "tower" and (is_tower_inspection(command) or command.casefold().split()[1:2] == ["stop"]):
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
                 return
@@ -1109,12 +1115,32 @@ class WairuAvui:
         self._show_report(report, report_status)
 
     async def _inspect_tower(self, args: str) -> None:
+        from wairu.repl.commands import _escape_terminal_controls
+
         try:
             report = await asyncio.to_thread(tower_report, args)
         except (ValueError, OSError, sqlite3.Error) as exc:
-            self._show_report(str(exc), TranscriptStatus.FAILED)
+            self._show_report(_escape_terminal_controls(str(exc)), TranscriptStatus.FAILED)
         else:
-            self._show_report(report)
+            self._show_report(_escape_terminal_controls(report))
+
+    def _tower_notice(self, text: str, status=TranscriptStatus.COMPLETE) -> None:
+        from wairu.repl.commands import _escape_terminal_controls
+
+        if not self._closing:
+            text = _escape_terminal_controls(text)
+            if self.streaming_block is not None:
+                self.status.set_text(text.splitlines()[0])
+            else:
+                self._append(TranscriptRole.SYSTEM, text, status)
+
+    async def _run_tower(self, args: str) -> None:
+        try:
+            report = await run_tower(args, self.session.config_path, self._tower_notice)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            self._tower_notice(str(exc), TranscriptStatus.FAILED)
+        else:
+            self._tower_notice(report)
 
     def _show_report(self, report: str, status: TranscriptStatus = TranscriptStatus.COMPLETE) -> None:
         if self.streaming_block is None:
@@ -1450,6 +1476,9 @@ class WairuAvui:
             if self.turn is not None:
                 self.turn.cancel()
                 await asyncio.gather(self.turn, return_exceptions=True)
+            if self.tower_run is not None:
+                self.tower_run.cancel()
+                await asyncio.gather(self.tower_run, return_exceptions=True)
             if self.inspection is not None:
                 self.inspection.cancel()
                 await asyncio.gather(self.inspection, return_exceptions=True)

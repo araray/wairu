@@ -23,30 +23,35 @@ _MAX_MANIFEST = 1024 * 1024
 _READERS = {"list_dir", "glob", "grep", "read_file_lines", "read_file"}
 
 
-def _unique_keys(pairs):
+def _unique_keys(pairs, label):
     result = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError(f"Duplicate swarm manifest key {key!r}")
+            raise ValueError(f"Duplicate {label} manifest key {key!r}")
         result[key] = value
     return result
 
 
-def _nonfinite(value):
-    raise ValueError(f"Invalid JSON value {value} in swarm manifest")
+def _nonfinite(value, label):
+    raise ValueError(f"Invalid JSON value {value} in {label} manifest")
+
+
+def read_manifest(path: Path, label: str):
+    with path.open("rb") as stream:
+        content = stream.read(_MAX_MANIFEST + 1)
+    if len(content) > _MAX_MANIFEST:
+        raise ValueError(f"A {label} manifest must be at most 1 MiB")
+    try:
+        return json.loads(content.decode("utf-8"), object_pairs_hook=lambda pairs: _unique_keys(pairs, label),
+                          parse_constant=lambda value: _nonfinite(value, label))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError(f"Use a UTF-8 JSON {label} manifest") from exc
 
 
 def read_submission(path: Path, *, preset: str | None = None) -> dict:
     from wairu.plugins.swarm import _review_inputs
 
-    with path.open("rb") as stream:
-        content = stream.read(_MAX_MANIFEST + 1)
-    if len(content) > _MAX_MANIFEST:
-        raise ValueError("A swarm manifest must be at most 1 MiB")
-    try:
-        args = json.loads(content.decode("utf-8"), object_pairs_hook=_unique_keys, parse_constant=_nonfinite)
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
-        raise ValueError("Use a UTF-8 JSON swarm manifest") from exc
+    args = read_manifest(path, "swarm")
     if not isinstance(args, dict) or args.keys() - _FIELDS:
         raise ValueError("Use a JSON object with supported swarm manifest fields: " + ", ".join(sorted(_FIELDS)))
     if "preset" in args and (not isinstance(args["preset"], str) or not args["preset"].strip()):
@@ -93,6 +98,7 @@ def operator_parent(workspace: str) -> str:
 class OperatorSubmission:
     batch: str
     sha256: str
+    tower_plan: dict | None = None
 
     @classmethod
     def bind(cls, workspace, request_id, args, budget):
@@ -104,6 +110,8 @@ class OperatorSubmission:
         return cls(batch, contract_digest({"arguments": ordered, "budget": budget}))
 
     def record(self):
+        if self.tower_plan is not None:
+            return {"version": 2, "sha256": self.sha256, "tower": self.tower_plan}
         return {"version": 1, "sha256": self.sha256}
 
 
@@ -111,6 +119,11 @@ def operator_admission(body, workspace):
     if "operator_submission" not in body:
         return None
     marker = body["operator_submission"]
+    if isinstance(marker, dict) and marker.get("version") == 2:
+        from wairu.sessions.tower_missions import validate_launch
+
+        validate_launch(body, workspace, marker)
+        return marker
     if (not isinstance(marker, dict) or marker.keys() != {"version", "sha256"}
             or type(marker["version"]) is not int or marker["version"] != 1
             or not isinstance(marker["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", marker["sha256"])
@@ -191,23 +204,39 @@ def _workspace_readers(config, workspace):
     return sorted(roots)
 
 
-async def operator_swarm(client, journal, workspace, config, runtime, *, routes, budget, roles, worker_preset=None):
+async def operator_swarm(client, journal, workspace, config, runtime, *, routes, budget, roles, worker_preset=None,
+                         worktrees=None):
     from wairu.plugins.builtin.files import FilesPlugin
     from wairu.plugins.builtin.shell import ShellPlugin
     from wairu.plugins.builtin.subagents import SubagentsPlugin
     from wairu.plugins.swarm import LocalSwarm
+    from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_READS
     from wairu.sessions.tool_dispatch import ToolDispatcher
 
     settings = config.get("wairu", {})
     tools = []
-    for name, plugin_type in (("files", FilesPlugin), ("shell", ShellPlugin)):
+    plugins = [("files", FilesPlugin)] if worktrees else [("files", FilesPlugin), ("shell", ShellPlugin)]
+    names = WORKTREE_READS | WORKTREE_EDITS if worktrees else _READERS
+    for name, plugin_type in plugins:
         section = settings.get("plugins", {}).get(name, {})
-        roots = _workspace_readers(section, Path(workspace))
-        if roots:
-            plugin = plugin_type({**section, "allowed_dirs": roots})
-            await plugin.initialize()
-            tools.extend(tool for tool in plugin.get_tools() if tool.name in _READERS)
-    dispatcher = ToolDispatcher(client, operator_parent(workspace), tools=tools, coding_loop=True)
+        if worktrees:
+            if not section.get("enabled", True):
+                raise ValueError("Tower writers require the native files plugin")
+        else:
+            roots = _workspace_readers(section, Path(workspace))
+            if not roots:
+                continue
+            section = {**section, "allowed_dirs": roots}
+        plugin = plugin_type(section)
+        await plugin.initialize()
+        tools.extend(tool for tool in plugin.get_tools() if tool.name in names)
+    allowed = None
+    if worktrees:
+        from wairu.personas import default_persona_name, resolve_persona
+
+        persona = default_persona_name(config)
+        allowed = resolve_persona(persona, config).tool_allow if persona else None
+    dispatcher = ToolDispatcher(client, operator_parent(workspace), tools=tools, coding_loop=True, tool_allow=allowed)
     workers = SubagentsPlugin(settings.get("subagents", {}))
     await workers.initialize()
     workers.set_llmcore(client)
@@ -217,7 +246,7 @@ async def operator_swarm(client, journal, workspace, config, runtime, *, routes,
     swarm = LocalSwarm(dispatcher, workers, journal=journal, runtime=runtime,
                        worker_compaction_config=settings.get("swarm_compaction", {}))
     await asyncio.to_thread(swarm.set_enabled, True, budget_id=budget, routes=routes, roles=roles,
-                            guarded_streams=budget is not None, worker_preset=worker_preset)
+                            guarded_streams=budget is not None, worker_preset=worker_preset, worktree_grants=worktrees)
     return swarm
 
 

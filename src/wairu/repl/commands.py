@@ -539,7 +539,7 @@ class REPLCommandHandler:
 
     @command(
         "tower",
-        options=("assign", "base", "enroll", "off", "on", "status", "teardown"),
+        options=("assign", "base", "batch", "enroll", "launch", "off", "on", "resume", "status", "stop", "teardown"),
         help=(
             "Coordinate managed worktrees in this Git repository\n"
             "/tower [status]                         Show base and assignments\n"
@@ -547,16 +547,22 @@ class REPLCommandHandler:
             "/tower [base] LOCAL_BRANCH              Select an existing local base\n"
             "/tower assign PATH [--owns PATH] [--require-verification | --verifier-profile FILE]\n"
             "/tower enroll ASSIGNMENT                Include an existing managed worktree\n"
+            "/tower launch FILE [--apply DIGEST]     Review or launch parallel missions\n"
+            "/tower batch BATCH                      Inspect mission results\n"
+            "/tower stop BATCH MEMBER GENERATION     Stop a selected mission\n"
+            "/tower resume BATCH --generation G [--member N] [--retry-unknown]\n"
             "/tower teardown [--apply DIGEST]        Preview or retire reviewed checkouts"
         ),
     )
     async def _cmd_tower(self, args: str) -> bool:
         from threading import Event
 
-        from wairu.repl.tower import is_tower_inspection, tower_report
+        from wairu.repl.tower import is_tower_inspection, is_tower_runner, run_tower, tower_report
 
         try:
-            if is_tower_inspection(f"/tower {args}"):
+            if is_tower_runner(f"/tower {args}"):
+                report = await run_tower(args, self.session.config_path, lambda msg: console.print(Text(msg)))
+            elif is_tower_inspection(f"/tower {args}"):
                 report = await asyncio.to_thread(tower_report, args)
             else:
                 stop = Event()

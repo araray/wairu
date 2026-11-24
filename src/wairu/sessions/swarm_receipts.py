@@ -105,6 +105,10 @@ class SwarmReceipts(JournalWriter):
         def admit(db):
             if kind == "batch.opened" and "parent_effect" in body:
                 require_parent_effect(db, self, body["parent_effect"], opened=body)
+            if kind == "batch.opened" and body.get("operator_submission", {}).get("version") == 2:
+                from wairu.sessions.tower_missions import require_launch_admission
+
+                require_launch_admission(db, self.id, body["operator_submission"])
             if kind == "batch.resumed" or (kind == "batch.closed" and body.get("coding_result") is not None):
                 opening = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (self.id,)).fetchone()
                 manifest = json.loads(opening["body"]) if opening else {}
@@ -576,7 +580,7 @@ def read_swarm(
     effect = opened.get("parent_effect") or {}
     workflow = effect.get("workflow")
     return {
-        **({"submission": "operator"} if operator else {}),
+        **({"submission": "tower" if operator.get("tower") else "operator"} if operator else {}),
         **({"worker_preset": opened["worker_preset"]} if profiles else {}),
         **({"workflow": {"run": workflow, "step": opened["parent_effect"]["step"]}} if workflow else {}),
         **({"goal": {"id": effect["goal"], "round": effect["ordinal"], "at": effect["at"]}} if "goal" in effect else {}),

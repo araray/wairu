@@ -160,6 +160,19 @@ def resume_swarm(
             member = [row["ordinal"] for row in roster["members"] if row["state"] == "failed" and retry_candidate(row)]
             if not member:
                 raise ValueError("There are no failed members to resume")
+        if opening["operator_submission"].get("tower"):
+            from wairu.sessions.tower import Tower
+            from wairu.sessions.tower_missions import resume
+            from wairu.sessions.worktrees import Worktrees
+
+            if restart:
+                raise ValueError("Tower writers recover the original checkout and worker history")
+            tower = Tower(Worktrees(journal, Path(workspace)))
+            _, report = asyncio.run(resume(
+                tower, batch, generation, member or None, retry_unknown, (ctx.obj or {}).get("config_path"),
+            ))
+            typer.echo(json.dumps(report))
+            return
         recovering_preset = "worker_preset" in opening
         if recovering_preset:
             # Initialize the client with the original preset's route order.

@@ -1,6 +1,8 @@
 """Exercise the repository Tower against real managed Git worktrees."""
 
+import json
 import sys
+import time
 from pathlib import Path
 from threading import Event, Lock
 
@@ -8,6 +10,7 @@ import pytest
 
 from tests.integration.test_managed_worktrees import git, repo
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.tower import Tower
 from wairu.sessions.worktrees import Worktrees
 
@@ -193,3 +196,168 @@ def test_installed_avui_inspects_tower_during_an_approval_and_retires_from_its_p
 
     assert not model.failures and len(model.requests) == 2
     assert source.read_text() == fixture.EXPECTED and not checkout.exists()
+
+
+def test_tower_launch_rechecks_the_mode_revision_and_current_base(tmp_path, monkeypatch):
+    from wairu.sessions.tower_missions import preview_launch, require_launch_admission
+
+    workspace = repo(tmp_path / "checkout")
+    monkeypatch.chdir(workspace)
+    journal = SessionJournal(tmp_path / "journal")
+    worktrees = Worktrees(journal, workspace)
+    tower = Tower(worktrees)
+    tower.set_mode(True)
+    checkout = tower.assign(tmp_path / "assigned", ["left.txt"])
+    budget = BudgetLedger(journal, str(workspace)).create(100_000, 320)
+    path = tmp_path / "missions.json"
+    path.write_text(json.dumps({"budget": budget, "missions": [{
+        "id": "fix", "objective": "Fix left.txt", "assignment": checkout["assignment"],
+        "route": "openrouter:thinkingmachines/inkling-2-mini",
+    }]}))
+    submission = preview_launch(tower, path)
+    with journal.transaction(write=True) as db:
+        require_launch_admission(db, submission.batch, submission.record())
+    tower.set_mode(False)
+    tower.set_mode(True)
+    with pytest.raises(ValueError, match="Tower changed"), journal.transaction(write=True) as db:
+        require_launch_admission(db, submission.batch, submission.record())
+    git(workspace, "commit", "--allow-empty", "-qm", "advance the base")
+    with pytest.raises(ValueError, match="current Tower base"):
+        preview_launch(tower, path)
+
+
+def test_installed_tower_runs_parallel_writers_and_recovers_the_original_checkout(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    pytest.importorskip("openai")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    from wairu.sessions.tower_missions import batch_status, preview_launch
+
+    workspace = repo(tmp_path / "checkout")
+    manifest = workspace / "missions.json"
+    config = tmp_path / "wairu.toml"
+    original = {name: (workspace / f"{name}.txt").read_text() for name in ("left", "right")}
+
+    class Model:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+            self.right_held, self.release = Event(), Event()
+            self.counts = {"left": 0, "right": 0, "chat": 0}
+            self.right_delivery = []
+
+        def answer(self, body):
+            messages = body["messages"]
+            users = "\n".join(row["content"] for row in messages if row["role"] == "user")
+            which = next((key for key in ("left", "right") if f"Mission {key}\n" in users), None)
+            if which is None:
+                assert "Can I use the main chat now?" in users
+                self.counts["chat"] += 1
+                return "TOWER-CHAT-AVAILABLE"
+            self.counts[which] += 1
+            route = "/secondary/v1/chat/completions" if which == "right" else "/v1/chat/completions"
+            assert self.requests[-1]["path"] == route
+            tools = {tool["function"]["name"] for tool in body["tools"]}
+            assert {"read_file_lines", "patch_file"} <= tools <= {"read_file_lines", "patch_file", "edit_file", "patch_files"}
+            if not (feedback := fixture.native_feedback(messages, which)):
+                edit = (which, "patch_file", {"path": f"{which}.txt", "old_string": original[which],
+                                              "new_string": f"Mission {which} updated this file.\n"})
+                if which == "left":
+                    return [edit, ("outside", "patch_file", {"path": "right.txt", "old_string": original["right"],
+                                                             "new_string": "Outside owned paths"})]
+                return edit
+            effect = json.loads(feedback[-1][1])
+            assert Path(effect["path"]).name == f"{which}.txt" and effect["replaced"] == 1
+            if which == "left":
+                assert "denied" in fixture.native_feedback(messages, "outside")[-1][1].lower()
+            else:
+                self.right_delivery.append(feedback[-1][1])
+                if len(self.right_delivery) == 1:
+                    def hold():
+                        self.right_held.set()
+                        self.release.wait(45)
+                        return None
+                    return hold
+            return f"Completed {which}. GOAL_COMPLETE"
+
+    model = Model()
+    with fixture.serve(model) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        config.write_text(config.read_text() + (
+            f'\n[providers.secondary]\ntype="deepseek"\napi_key="{fixture.KEY}"\n'
+            f'base_url="{endpoint}/secondary/v1"\ndefault_model="{fixture.MODEL}"\nthinking="disabled"\n'
+        ))
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        tower = Tower(Worktrees(journal, workspace))
+        tower.set_mode(True)
+        assignments = {name: tower.assign(tmp_path / f"{name} assignment", [f"{name}.txt"])
+                       for name in original}
+        budget = BudgetLedger(journal, str(workspace)).create(1_000_000_000, 320)
+        specification = {"budget": budget, "missions": [
+            {"id": name, "assignment": row["assignment"], "objective": f"Edit only {name}.txt",
+             "route": f"{'deepseek' if name == 'left' else 'secondary'}:{fixture.MODEL}"}
+            for name, row in assignments.items()
+        ]}
+        manifest.write_text(json.dumps(specification))
+        command = [str(entry), "--config", str(config), "run", "--engine", "lite", "--provider", "deepseek",
+                   "--model", fixture.MODEL, "--session", "owner", "--record-turns", "--tui-backend", "avui"]
+        monkeypatch.chdir(workspace)
+        submission = preview_launch(tower, manifest)
+        apply = f"/tower launch missions.json --apply {submission.sha256}\r".encode()
+        with Peer(command, env, workspace, 85, tmp_path / "launch.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/tower launch missions.json\r")
+            peer.terminal(submission.sha256.encode())
+            assert not model.requests
+            stale = {**specification, "missions": [{**specification["missions"][0], "objective": "Changed"},
+                                               specification["missions"][1]]}
+            manifest.write_text(json.dumps(stale))
+            peer.send(apply)
+            peer.terminal(b"Tower launch preview changed")
+            assert not model.requests and journal.streams(str(workspace), "swarm") == []
+            manifest.write_text(json.dumps(specification))
+            try:
+                peer.send(apply)
+                peer.terminal(f"Starting Tower batch {submission.batch}".encode())
+                assert model.right_held.wait(30), (model.counts, model.failures)
+                deadline = time.monotonic() + 12
+                while batch_status(tower, submission.batch)[1]["members"][0]["state"] != "completed":
+                    assert time.monotonic() < deadline, model.failures
+                    time.sleep(0.04)
+                peer.send(b"Can I use the main chat now?\r")
+                peer.terminal(b"TOWER-CHAT-AVAILABLE")
+                peer.terminal(b"turn 1")
+                peer.send(f"/tower batch {submission.batch}\r".encode())
+                peer.terminal("2. right · started".encode())
+                peer.send(f"/tower stop {submission.batch} 2 2\r".encode())
+                peer.terminal(b"Stale generation 2.")
+                peer.kill()
+            finally:
+                model.release.set()
+
+        with Peer(command, env, workspace, 75, tmp_path / "resume.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(f"/tower resume {submission.batch} --generation 1 --member 2 --retry-unknown\r".encode())
+            peer.terminal("completed · generation 2".encode())
+            peer.send(apply)
+            peer.terminal("completed · generation 2".encode())
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    plan, state = batch_status(tower, submission.batch)
+    assert plan == submission.tower_plan and [row["state"] for row in state["members"]] == ["completed", "completed"]
+    attached = Tower(Worktrees(journal, Path(assignments["right"]["path"])))
+    assert batch_status(attached, submission.batch)[1] == state
+    assert model.counts == {"left": 2, "right": 3, "chat": 1} and not model.failures
+    assert model.right_delivery[0] == model.right_delivery[1]
+    for name, row in assignments.items():
+        sibling = "left" if name == "right" else "right"
+        assert (workspace / f"{name}.txt").read_text() == original[name]
+        assert (Path(row["path"]) / f"{name}.txt").read_text() == f"Mission {name} updated this file.\n"
+        assert (Path(row["path"]) / f"{sibling}.txt").read_text() == original[sibling]

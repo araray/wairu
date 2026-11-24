@@ -672,10 +672,14 @@ class Worktrees:
         rows.sort(key=lambda row: row["created"], reverse=True)
         return [self.show(row["id"]) for row in rows[:limit]]
 
-    def bind_worker(self, assignment: str) -> dict[str, Any]:
+    def bind_worker(self, assignment: str, *, target: tuple[str, str] | None = None) -> dict[str, Any]:
         current = self.show(assignment)
         if current["state"] != "ready" or current["dirty"] or current["head"] != current["base"]:
             raise ValueError("A new worker needs a clean assignment at its original base")
+        if target is not None:
+            branch, head = target
+            if current["target"] != branch or current["base"] != head or current["target_head"] != head:
+                raise ValueError("A new Tower mission needs an assignment created at the current Tower base")
         return {
             key: current[key] for key in ("assignment", "path", "branch", "base", "owned_paths")
         } | {"common": str(self.common)}

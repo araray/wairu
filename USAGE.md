@@ -4339,6 +4339,55 @@ Pass `--verifier-profile FILE` to pin a verifier profile, or enroll an existing
 managed assignment that targets the current base. Use the assignment ID with
 `/swarm on --worktree ASSIGNMENT` or the `wairu worktree` review commands.
 
+To dispatch a set of missions together, create a workspace budget with
+`wairu budget create --usd 1 --max-output-tokens 2048`. Give each mission a
+fresh Tower assignment at the current base. Save the roster as JSON.
+
+```json
+{
+  "budget": "BUDGET_ID",
+  "missions": [
+    {
+      "id": "parser",
+      "assignment": "PARSER_ASSIGNMENT_ID",
+      "objective": "Fix the quoted-token handling in the parser.",
+      "route": "deepseek:deepseek-flash"
+    },
+    {
+      "id": "guide",
+      "assignment": "DOCS_ASSIGNMENT_ID",
+      "objective": "Document quoted tokens in the reference guide.",
+      "route": "deepseek-docs:deepseek-flash"
+    }
+  ]
+}
+```
+
+```text
+/tower launch missions.json
+/tower launch missions.json --apply DIGEST
+/tower batch BATCH
+/tower stop BATCH MEMBER GENERATION
+/tower resume BATCH --generation G --member N
+```
+
+Specify routes as `INSTANCE:MODEL` using configured instances that support
+guarded native streaming. A `/` within the model ID stays part of that ID.
+The preview shows each objective, writable path scope, route and assignment.
+Running it makes no model calls. The apply command checks the reviewed digest
+again before the swarm can claim the worktrees. The recorded batch pins the
+resolved provider destinations and runs with the workspace budget. Repeating
+the same apply command opens the original batch status. AVUI keeps the main
+conversation available while the missions run.
+
+`/tower batch` lists member ordinals, results and checkout locations. Stop
+one member against the displayed generation, or resume unfinished work from
+the original directory after interruption. Add `--retry-unknown` if you accept
+another provider request for an unconfirmed attempt. `wairu swarm status BATCH`
+and `wairu swarm resume BATCH --generation G` also work from that directory.
+Successful writers leave edits in their assigned checkout. Commit and review
+the candidate with the existing worktree verification and handoff commands.
+
 `/tower teardown` previews the eligible enrolled checkouts for the selected
 base. Run its printed apply command to retire those exact revisions. Active
 workers, pending handoffs, active schedules, and dirty checkouts can block

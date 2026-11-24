@@ -1,6 +1,7 @@
 """Shared terminal syntax and reports for the repository Tower."""
 
 import argparse
+import asyncio
 import shlex
 from pathlib import Path
 
@@ -10,8 +11,18 @@ from wairu.sessions.worktrees import Worktrees
 
 
 def is_tower_inspection(command: str) -> bool:
-    parts = command.split(maxsplit=1)
-    return len(parts) == 1 or parts[1].lower() in {"status", "teardown"}
+    try:
+        _, *parts = shlex.split(command)
+    except ValueError:
+        return False
+    if len(parts) == 2 and parts[0].casefold() in {"batch", "launch"}:
+        return True
+    return not parts or (len(parts) == 1 and parts[0].casefold() in {"status", "teardown"})
+
+
+def is_tower_runner(command: str) -> bool:
+    parts = command.casefold().split(maxsplit=2)
+    return len(parts) >= 2 and (parts[1] == "resume" or (parts[1] == "launch" and not is_tower_inspection(command)))
 
 
 def tower_report(args: str, *, stop=None) -> str:
@@ -28,14 +39,80 @@ def tower_report(args: str, *, stop=None) -> str:
         return _assignment(_create_assignment(tower, rest))
     if action.lower() == "enroll" and len(rest) == 1:
         return _assignment(tower.enroll(rest[0]))
+    if action.lower() == "launch" and len(rest) == 1:
+        from wairu.sessions.tower_missions import preview_launch
+
+        return _launch_preview(rest[0], preview_launch(tower, Path(rest[0])))
+    if action.lower() == "batch" and len(rest) == 1:
+        from wairu.sessions.tower_missions import batch_status
+
+        return _batch(*batch_status(tower, rest[0]))
+    if action.lower() == "stop" and len(rest) == 3:
+        from wairu.sessions.swarm_control import request_member_stop
+        from wairu.sessions.tower_missions import launch_record
+
+        batch, member, generation = rest
+        if not all(value.isascii() and value.isdecimal() and int(value) > 0 for value in (member, generation)):
+            raise ValueError("Use /tower stop BATCH MEMBER GENERATION")
+        plan = launch_record(tower, batch)
+        request_member_stop(tower.journal, plan["workspace"], batch, int(member), int(generation))
+        return f"Tower stop requested for member {member} in generation {generation}."
     if action.lower() == "teardown":
         if not rest:
             return _teardown(tower.preview_teardown())
         if len(rest) == 2 and rest[0] == "--apply":
             return _outcome(tower.apply_teardown(rest[1], stop=stop))
-    elif action.lower() not in {"status", "on", "off", "base", "assign", "enroll"} and not rest and not action.startswith("-"):
+    elif (action.lower() not in {"status", "on", "off", "base", "assign", "enroll", "launch", "batch", "resume", "stop"}
+          and not rest and not action.startswith("-")):
         return _status(tower.set_mode(True, action))
     raise ValueError("Use /help tower for command arguments.")
+
+
+async def run_tower(args: str, config_path, notify) -> str:
+    from wairu.sessions.tower_missions import launch, resume
+
+    action, *rest = shlex.split(args)
+    tower = Tower(await asyncio.to_thread(Worktrees, default_journal(), Path.cwd()))
+    if action.casefold() == "launch":
+        if len(rest) != 3 or rest[1] != "--apply":
+            raise ValueError("Use /tower launch FILE --apply DIGEST")
+        return _batch(*await launch(tower, Path(rest[0]), rest[2], config_path, notify))
+    parser = argparse.ArgumentParser(prog="/tower resume", add_help=False, allow_abbrev=False, exit_on_error=False)
+    parser.add_argument("batch", nargs="?")
+    parser.add_argument("--generation", type=int)
+    parser.add_argument("--member", type=int, action="append")
+    parser.add_argument("--retry-unknown", action="store_true")
+    try:
+        opts, extras = parser.parse_known_args(rest)
+    except argparse.ArgumentError as exc:
+        raise ValueError(str(exc)) from exc
+    if extras or not opts.batch or not opts.generation or opts.generation < 1 or any(n < 1 for n in opts.member or []):
+        raise ValueError("Use /tower resume BATCH --generation G [--member N] [--retry-unknown]")
+    return _batch(*await resume(tower, opts.batch, opts.generation, opts.member, opts.retry_unknown, config_path, notify))
+
+
+def _launch_preview(path, submission):
+    plan = submission.tower_plan
+    lines = [f"Tower launch · {_display_ref(plan['base'])} · {plan['head']}",
+             f"Batch {submission.batch} · budget {plan['budget']}"]
+    for ordinal, (mission, binding) in enumerate(zip(plan["missions"], plan["worktrees"], strict=True), 1):
+        lines.extend(("", f"{ordinal}. {mission['id']} · {mission['route']}",
+                      f"Assignment {binding['assignment']} · {binding['path']}",
+                      f"Owns {', '.join(binding['owned_paths'])}", mission["objective"]))
+    lines.extend(("", f"/tower launch {shlex.quote(path)} --apply {submission.sha256}"))
+    return "\n".join(lines)
+
+
+def _batch(plan, roster):
+    lines = [f"Tower batch {roster['batch_id']} · {roster['state']} · generation {roster['generation']}"]
+    for mission, worker in zip(plan["missions"], roster["members"], strict=True):
+        lines.append(f"{worker['ordinal']}. {mission['id']} · {worker['state']} · {mission['route']}")
+        result = worker.get("result", {})
+        if result.get("worktree_checkpoint"):
+            lines.append(f"  Checkout ready for inspection · {worker['worktree']['path']}")
+        if detail := result.get("error") or result.get("summary"):
+            lines.append(f"  {detail}")
+    return "\n".join(lines)
 
 
 def _create_assignment(tower, args):

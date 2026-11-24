@@ -824,7 +824,7 @@ class LocalSwarm:
             items.append(member["item"])
         return sources, routes, items, packets, writers
 
-    async def _worktree_assignments(self, receipt, writers, fresh, count, continued, worker_store):
+    async def _worktree_assignments(self, receipt, writers, fresh, count, continued, worker_store, *, target=None):
         from wairu.subagents import subagent_system_prompt
 
         if not (self.guarded_streams or worker_store):
@@ -845,7 +845,7 @@ class LocalSwarm:
             bindings[ordinal - 1] = await asyncio.to_thread(manager.continue_worker, binding, previous)
         for ordinal, assignment in enumerate(fresh, continued + 1):
             if assignment is not None:
-                bindings[ordinal - 1] = await asyncio.to_thread(manager.bind_worker, assignment)
+                bindings[ordinal - 1] = await asyncio.to_thread(manager.bind_worker, assignment, target=target)
         checkouts = {ordinal: WorkerCheckout(manager, binding) for ordinal, binding in enumerate(bindings, 1) if binding}
         system = subagent_system_prompt() + "\n\nUse paths relative to your assigned Git worktree. Leave changes in the worktree for review."
         return checkouts, worktree_scope, {
@@ -903,6 +903,7 @@ class LocalSwarm:
             return {"ok": False, "error": reason}
         workflow_review = (_parent_effect or {}).get("review")
         goal_round = (_parent_effect or {}).get("goal")
+        tower_launch = _operator_submission is not None and _operator_submission.tower_plan is not None
         nested_parent = _parent_effect if _delegating_worker else None
         if self.task_board and (not _parent_effect or "turn" not in _parent_effect or workflow_review
                                 or goal_round or nested_parent or _wake_request):
@@ -912,7 +913,7 @@ class LocalSwarm:
         try:
             items, prompts, requests = _review_inputs(
                 description, prompt_template, items, resume_agent_ids,
-                minimum=1 if goal_round or nested_parent or (workflow_review and workflow_review.get("discovery")) else 2,
+                minimum=1 if tower_launch or goal_round or nested_parent or (workflow_review and workflow_review.get("discovery")) else 2,
             )
             if goal_round and items:
                 prompts = [prompt_template.replace(ITEM, item, 1) for item in items]
@@ -1011,7 +1012,7 @@ class LocalSwarm:
                         self._resolve_routes, choices, budget_id, guarded_stream=guarded,
                         output_cap=workflow_review["output_limit"] if workflow_review else None,
                     )
-                    if goal_round:
+                    if goal_round or tower_launch:
                         from wairu.sessions.coding_pool import checked_destination
 
                         routes = [replace(route, destination_revision=checked_destination(self.dispatcher._llmcore, route.target))
@@ -1063,8 +1064,13 @@ class LocalSwarm:
                     items = prior_items + items
                     prompts = list(requests.values()) + prompts
                 if assignments or writers:
+                    target = None
+                    if tower_launch:
+                        plan = _operator_submission.tower_plan
+                        target = plan["base"], plan["head"]
                     checkout_mounts, worktree_scope, worktree_manifest = await self._worktree_assignments(
                         receipt, writers, member_worktrees if assignments else [], len(items), len(sources), worker_store,
+                        target=target,
                     )
                 role_manifest = {}
                 if any(packets) or any(selected_roles):
