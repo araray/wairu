@@ -205,7 +205,7 @@ def _workspace_readers(config, workspace):
 
 
 async def operator_swarm(client, journal, workspace, config, runtime, *, routes, budget, roles, worker_preset=None,
-                         worktrees=None, tower_survey_only=False):
+                         worktrees=None, tower_survey_only=False, allow_peers=False):
     from wairu.plugins.builtin.files import FilesPlugin
     from wairu.plugins.builtin.shell import ShellPlugin
     from wairu.plugins.builtin.subagents import SubagentsPlugin
@@ -248,7 +248,8 @@ async def operator_swarm(client, journal, workspace, config, runtime, *, routes,
     swarm = LocalSwarm(dispatcher, workers, journal=journal, runtime=runtime,
                        worker_compaction_config=settings.get("swarm_compaction", {}))
     await asyncio.to_thread(swarm.set_enabled, True, budget_id=budget, routes=routes, roles=roles,
-                            guarded_streams=budget is not None, worker_preset=worker_preset, worktree_grants=worktrees)
+                            guarded_streams=budget is not None, worker_preset=worker_preset, worktree_grants=worktrees,
+                            allow_peers=allow_peers)
     return swarm
 
 

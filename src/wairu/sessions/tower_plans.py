@@ -24,6 +24,7 @@ from wairu.sessions.tower_findings import FINDINGS_PROTOCOL, valid_finding_selec
 from wairu.sessions.tower_landing import landing_progress
 from wairu.sessions.tower_missions import (
     _missions,
+    _peer_messages,
     _preview_launch,
     batch_status,
     launch_submission,
@@ -82,9 +83,10 @@ def preview_plan(tower, path):
 
 
 def prepare_plan(tower, raw, *, pinned_profile=None, selected_findings=None):
-    if (not isinstance(raw, dict) or set(raw) != {"missions", "budget"}
+    if (not isinstance(raw, dict) or set(raw) - {"peer_messages"} != {"missions", "budget"}
             or not isinstance(raw["missions"], list) or not 1 <= len(raw["missions"]) <= MAX_TASKS):
         raise ValueError(f"Supply a workspace budget and one to {MAX_TASKS} missions")
+    peers = _peer_messages(raw)
     state, _ = tower._snapshot()
     target, head = tower.worktrees.target_branch(tower._active_base(state))
     if selected_findings and not valid_finding_selection(selected_findings, tower.workspace, target):
@@ -154,6 +156,7 @@ def prepare_plan(tower, raw, *, pinned_profile=None, selected_findings=None):
     proposal = {"version": 1, "tower": tower.coordinator.id, "workspace": workspace,
                 "target": target, "anchor": head, "at": state["through_seq"],
                 "budget": raw["budget"], "missions": missions,
+                **({"peer_messages": True} if peers else {}),
                 **({"findings": selected_findings} if selected_findings else {})}
     digest = contract_digest(proposal)
     return _plan_id(tower, digest), proposal, digest
@@ -297,6 +300,7 @@ def _view(tower, identifier, events, *, historical_landings=False):
     return {"id": identifier, "target": plan["target"], "workspace": plan["workspace"],
             "head": head, "active": active and not paused, "paused": paused, "missions": list(rows.values()),
             "waves": waves, "unfinished_wave": pending, "complete": all("proof" in row for row in rows.values()),
+            **({"peer_messages": True} if plan.get("peer_messages") else {}),
             **({"findings": plan["findings"]} if "findings" in plan else {})}
 
 
@@ -411,7 +415,8 @@ def next_wave(tower, identifier):
         missions = [_launch_item(rows[key], _provision(tower, rows[key], identifier, plan["target"], head))
                     for key in wave["missions"]]
         address = {"plan": identifier, "number": wave["number"]}
-        submission = _preview_launch(tower, {"budget": plan["budget"], "missions": missions}, wave=address,
+        specification = {"budget": plan["budget"], "missions": missions, "peer_messages": plan.get("peer_messages", False)}
+        submission = _preview_launch(tower, specification, wave=address,
                                      findings=wave.get("findings"), survey_inputs=_survey_inputs(rows, wave),
                                      finding_inputs=_finding_inputs(plan, wave["missions"]))
         if submission.tower_plan["head"] != wave["head"]:
@@ -439,6 +444,8 @@ def require_wave_launch(db, batch, marker):
     published = db.execute("SELECT body FROM events WHERE stream=? AND kind=? AND seq=1",
                            (identifier, _PUBLISHED)).fetchone()
     source_plan = json.loads(published["body"])
+    if plan.get("peer_messages") != source_plan.get("peer_messages"):
+        raise ValueError("The guarded batch's peer grant differs from the reviewed Tower plan")
     if _finding_inputs(source_plan, wave["missions"]) != plan.get("finding_inputs", {}):
         raise ValueError("The finding evidence differs from the reviewed Tower plan")
     if plan.get("survey_inputs") or any(pin.get("kind") == "survey" for pin in wave["prerequisites"].values()):

@@ -123,6 +123,17 @@ def tower_report(args: str, *, stop=None) -> str:
         plan = launch_record(tower, batch)
         request_member_stop(tower.journal, plan["workspace"], batch, int(member), int(generation))
         return f"Tower stop requested for member {member} in generation {generation}."
+    if action.lower() == "revoke-peers":
+        from wairu.sessions.swarm_peers import revoke_peers
+        from wairu.sessions.swarm_submissions import operator_parent
+        from wairu.sessions.tower_missions import launch_record
+
+        if len(rest) != 2 or not rest[1].isascii() or not rest[1].isdecimal() or int(rest[1]) < 1:
+            raise ValueError("Use /tower revoke-peers BATCH GENERATION")
+        batch, generation = rest
+        workspace = launch_record(tower, batch)["workspace"]
+        revoke_peers(tower.journal, workspace, operator_parent(workspace), batch, int(generation))
+        return f"Tower peer observations revoked for batch {batch}. Queued observations remain available."
     if action.lower() == "teardown":
         if not rest:
             return _teardown(tower.preview_teardown())
@@ -181,6 +192,8 @@ def _launch_preview(path, submission):
     plan = submission.tower_plan
     lines = [f"Tower launch · {_display_ref(plan['base'])} · {plan['head']}",
              f"Batch {submission.batch} · budget {plan['budget']}"]
+    if plan.get("peer_messages") and len(plan["missions"]) > 1:
+        lines.append("Peer observations enabled between running missions in this batch")
     for ordinal, (mission, binding) in enumerate(zip(plan["missions"], plan["worktrees"], strict=True), 1):
         lines.extend(("", f"{ordinal}. {mission['id']} · {mission['route']}"))
         if binding:
@@ -199,6 +212,11 @@ def _launch_preview(path, submission):
 
 def _batch(plan, roster):
     lines = [f"Tower batch {roster['batch_id']} · {roster['state']} · generation {roster['generation']}"]
+    if roster.get("peer_messages"):
+        state = "revoked" if roster.get("peer_messages_revoked") else "enabled"
+        lines.append(f"Peer observations {state}")
+        if state == "enabled" and roster["state"] == "open":
+            lines.append(f"/tower revoke-peers {roster['batch_id']} {roster['generation']}")
     for mission, worker in zip(plan["missions"], roster["members"], strict=True):
         lines.append(f"{worker['ordinal']}. {mission['id']} · {worker['state']} · {mission['route']}")
         result = worker.get("result", {})
@@ -214,6 +232,8 @@ def _batch(plan, roster):
             lines.append(f"  Handoff {handoff['id']} · {handoff['state']}")
         if messages := worker.get("messages"):
             lines.append(f"  {len(messages)} inbox receipt(s) · /tower messages {roster['batch_id']} {mission['id']}")
+        if outgoing := worker.get("sent_messages"):
+            lines.append(f"  {len(outgoing)} peer observation(s) sent")
     if plan.get("findings"):
         lines.extend(("", f"/tower findings list --batch {roster['batch_id']}"))
     lines.append(f"/tower timeline {roster['batch_id']}")
@@ -300,6 +320,9 @@ def _message_report(tower, args):
         generation = row["generation"]
         attempt = next((pin for pin in reversed(row["attempts"]) if pin["state"] == row["state"]), None)
         detail = f" · attempt in generation {attempt['generation']}" if attempt and attempt["generation"] != generation else ""
+        source = row.get("source", {})
+        if source.get("kind") == "peer" and "batch_id" not in source:
+            detail += f" · from {plan['missions'][source['member'] - 1]['id']}"
         lines.append(f"{mission} · {row['message_id']} · {state} · generation {generation}{detail}")
     if len(receipts) > 20:
         lines.append("Showing the 20 most recent. Use a mission name or --id ID to narrow the view.")
@@ -577,6 +600,8 @@ def _plan_command(tower, action, args, stop):
 def _render_plan(plan, identifier, apply):
     lines = [f"Tower plan · {_display_ref(plan['target'])} · {plan['anchor']}",
              f"Plan {identifier} · budget {plan['budget']}"]
+    if plan.get("peer_messages"):
+        lines.append("Peer observations enabled between running missions in each wave")
     lines.extend(_plan_findings(plan))
     for mission in plan["missions"]:
         lines.extend(("", f"{mission['id']} · {mission['route']}", mission["objective"]))
@@ -642,6 +667,7 @@ async def _run_draft(tower, payload, config_path, notify):
     parser.add_argument("--kind", action="append", choices=("build", "survey", "artifact"), default=[])
     parser.add_argument("--evidence", action="append", default=[])
     parser.add_argument("--finding", action="append", default=[])
+    parser.add_argument("--peer-messages", action="store_true")
     try:
         options, extras = parser.parse_known_args(options_text)
     except argparse.ArgumentError as exc:
@@ -654,7 +680,7 @@ async def _run_draft(tower, payload, config_path, notify):
                                  worker_route=options.worker_route, budget=options.budget, root=options.root,
                                  owns=options.owns, reads=options.reads, kinds=options.kind,
                                  survey_route=options.survey_route, evidence=options.evidence, profile=profile,
-                                 findings=options.finding)
+                                 findings=options.finding, peer_messages=options.peer_messages)
     return _render_draft(draft)
 
 
@@ -678,6 +704,8 @@ def _render_draft(view):
 def _plan_status(view):
     state = "complete" if view["complete"] else "open" if view["active"] else "paused"
     lines = [f"Tower plan {view['id']} · {state} · {_display_ref(view['target'])}"]
+    if view.get("peer_messages"):
+        lines.append("Peer observations enabled within each wave")
     lines.extend(_plan_findings(view))
     for row in view["missions"]:
         entry = f"{row['id']} · {row['state']}"

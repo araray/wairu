@@ -357,7 +357,7 @@ class WairuAvui:
             self.inspection = asyncio.create_task(self._open_swarm_timeline("tower", args[0] if args else ""))
         elif token == "tower" and (
             is_tower_inspection(command)
-            or command.casefold().split(maxsplit=2)[1:2] in (["pause"], ["stop"], ["send"], ["broadcast"])
+            or command.casefold().split(maxsplit=2)[1:2] in (["pause"], ["stop"], ["send"], ["broadcast"], ["revoke-peers"])
         ):
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")

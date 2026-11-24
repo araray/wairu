@@ -170,7 +170,7 @@ async def _context(origin, head, objective, scopes, reads, kinds, evidence):
 
 
 async def _selection(tower, objective, route, worker_route, budget, root, owns, evidence, profile,
-                     reads=(), kinds=(), survey_route=None, findings=()):
+                     reads=(), kinds=(), survey_route=None, findings=(), peer_messages=False):
     if not objective.strip() or len(objective.encode("utf-8")) > 4096:
         raise ValueError("Supply a development objective of up to 4096 UTF-8 bytes")
     if not _ID.fullmatch(budget):
@@ -205,6 +205,7 @@ async def _selection(tower, objective, route, worker_route, budget, root, owns, 
     return {"version": version, "tower": tower.coordinator.id, "workspace": workspace, "target": target,
             "head": head, "at": state["through_seq"], "route": route, "worker_route": worker_route, "survey_route": survey_route,
             "budget": budget, "checkout_root": parent, "profile": pinned, "context": context,
+            **({"peer_messages": True} if peer_messages else {}),
             "schema": schema.digest, "instruction": instruction}
 
 
@@ -290,6 +291,8 @@ def _candidate(tower, identifier, selection, text):
     spec = {"budget": selection["budget"], "missions": [
         _draft_mission(row, identifier, selection) for row in checked.value["missions"]
     ]}
+    if selection.get("peer_messages"):
+        spec["peer_messages"] = True
     _require_current(tower, selection)
     plan_id, plan, digest = prepare_plan(tower, spec, pinned_profile=selection["profile"],
                                         selected_findings=selection["context"].get("findings"))
@@ -317,9 +320,9 @@ def accept_draft(tower, identifier, digest):
 
 
 async def generate_draft(tower, config_path, notify, *, objective, route, worker_route, budget, root, owns, evidence, profile,
-                         reads=(), kinds=(), survey_route=None, findings=()):
+                         reads=(), kinds=(), survey_route=None, findings=(), peer_messages=False):
     selection = await _selection(tower, objective, route, worker_route, budget, root, owns, evidence, profile,
-                                 reads, kinds, survey_route, findings)
+                                 reads, kinds, survey_route, findings, peer_messages)
     return await _drive(tower, _identifier(tower, selection), config_path, notify, selection=selection)
 
 

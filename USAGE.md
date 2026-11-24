@@ -4425,6 +4425,28 @@ Reuse `--id ID` with the same address, generation and instruction to retry
 submission safely. `/tower messages BATCH --id ID` looks up a particular
 message. Receipt views omit the instruction text.
 
+#### Let Tower missions share observations
+
+Set `"peer_messages": true` at the top level of a Tower launch or plan JSON
+file, or add `--peer-messages` to `/tower draft`. The preview shows the grant
+before you apply it. In a multi-member wave, each worker gets a roster of the
+mission names and member numbers. A worker can call `send_peer_message` with
+the peer's member number, the current generation, and the observation text.
+The sender and recipient must both be active in that generation.
+
+The recipient receives the text as attributed evidence through its own model
+route. Its ordinary tool permissions and budget govern the next request.
+`/tower messages` shows the sender and the delivery state.
+
+```text
+/tower messages BATCH MISSION
+/tower revoke-peers BATCH GENERATION
+```
+
+Revocation closes new peer sends for the batch, including resumed generations.
+Accepted observations stay available for delivery. Each subsequent plan wave
+gets its own grant under the approved plan settings.
+
 #### Run a Tower mission graph
 
 For dependent missions, start with one JSON plan. Give each mission a worktree

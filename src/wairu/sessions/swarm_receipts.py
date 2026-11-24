@@ -113,6 +113,9 @@ class SwarmReceipts(JournalWriter):
                 opening = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (self.id,)).fetchone()
                 manifest = json.loads(opening["body"]) if opening else {}
                 effect = manifest.get("parent_effect") or {}
+                if kind == "batch.resumed" and (manifest.get("operator_submission") or {}).get("tower"):
+                    if any(body.get(key) != manifest.get(key) for key in ("peer_messages", "guarded_peer_effects")):
+                        raise ValueError("A resumed Tower wave requires the original peer grant")
                 if "workflow" in effect:
                     require_parent_effect(db, self, effect, opened=manifest)
                 elif "goal" in effect:
@@ -471,6 +474,7 @@ def read_swarm(
                 body.get("worker_transport") != transport or body.get("guarded_inputs") != guarded_inputs
                 or body.get("guarded_peer_effects") != guarded_peers
                 or body.get("guarded_wake_inputs") != guarded_wake
+                or (operator and operator.get("tower") and body.get("peer_messages") != opened.get("peer_messages"))
                 or body.get("peer_wake_tools") != native_wakes
                 or body.get("peer_broadcast") != peer_broadcast
                 or body.get("pool_binding") != pool_binding

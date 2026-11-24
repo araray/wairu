@@ -211,11 +211,21 @@ def test_tower_launch_rechecks_the_mode_revision_and_current_base(tmp_path, monk
     checkout = tower.assign(tmp_path / "assigned", ["left.txt"])
     budget = BudgetLedger(journal, str(workspace)).create(100_000, 320)
     path = tmp_path / "missions.json"
-    path.write_text(json.dumps({"budget": budget, "missions": [{
+    manifest = {"budget": budget, "missions": [{
         "id": "fix", "objective": "Fix left.txt", "assignment": checkout["assignment"],
         "route": "openrouter:thinkingmachines/inkling-2-mini",
-    }]}))
+    }]}
+    path.write_text(json.dumps(manifest))
     submission = preview_launch(tower, path)
+    path.write_text(json.dumps({**manifest, "peer_messages": False}))
+    assert preview_launch(tower, path) == submission
+    path.write_text(json.dumps({**manifest, "peer_messages": True}))
+    enabled = preview_launch(tower, path)
+    assert enabled.tower_plan["peer_messages"] is True and enabled.sha256 != submission.sha256
+    path.write_text(json.dumps({**manifest, "peer_messages": 1}))
+    with pytest.raises(ValueError, match="a JSON boolean"):
+        preview_launch(tower, path)
+    path.write_text(json.dumps(manifest))
     with journal.transaction(write=True) as db:
         require_launch_admission(db, submission.batch, submission.record())
     tower.set_mode(False)

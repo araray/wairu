@@ -217,6 +217,8 @@ def tower_timeline_in(db, receipt, manifest, rows, member):
             continue
         facts = {"route": mission["route"], "mission_kind": mission.get("kind", "build"),
                  "base": plan["head"], "target": plan["base"], **plan.get("wave", {})}
+        if manifest.get("peer_messages"):
+            facts["peer_messages"] = "enabled"
         events.append(_entry(opening, receipt.id, ordinal, mission, **facts))
         events.extend(_finding_entries(db, receipt, plan, mission, ordinal))
         if "assignment" in mission:
@@ -237,6 +239,7 @@ def format_tower_event(entry):
              f"  {entry['at']} · journal {entry['stream']} #{entry['sequence']}"]
     for key, label in (("generation", "Generation"), ("worker_result", "Worker result #"), ("assignment", "Assignment"),
                        ("mission_kind", "Kind"), ("route", "Route"), ("plan", "Plan"), ("number", "Wave"),
+                       ("peer_messages", "Peer observations"),
                        ("target", "Target"), ("base", "Base"), ("head", "Head"), ("before", "Before"), ("onto", "Onto"),
                        ("rebased_from", "Rebased from"), ("conflicts", "Conflicts"), ("handoff", "Handoff"),
                        ("council", "Council"), ("council_sequence", "Council seal #"), ("recommendation", "Recommendation"),

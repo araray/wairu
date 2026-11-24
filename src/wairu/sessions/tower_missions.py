@@ -9,7 +9,9 @@ from pathlib import Path
 
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.spending import BudgetLedger
+from wairu.sessions.swarm_peers import peer_grant
 from wairu.sessions.swarm_routes import MemberRoute, manifest_routes, split_route
+from wairu.sessions.swarm_streams import GUARDED_PEER_EFFECTS
 from wairu.sessions.swarm_submissions import (
     OperatorSubmission,
     operator_manifest,
@@ -37,12 +39,20 @@ def _grant(route):
     return grant
 
 
+def _peer_messages(document):
+    enabled = document.get("peer_messages", False)
+    if type(enabled) is not bool:
+        raise ValueError("Set peer_messages to a JSON boolean")
+    return enabled
+
+
 def _missions(specification):
     from wairu.plugins.swarm import MAX_MEMBERS
 
-    if (not isinstance(specification, dict) or set(specification) != {"budget", "missions"}
+    if (not isinstance(specification, dict) or set(specification) - {"peer_messages"} != {"budget", "missions"}
             or not isinstance(specification["budget"], str) or not _ID.fullmatch(specification["budget"])):
         raise ValueError("Supply a workspace budget ID and a missions array in the Tower manifest")
+    _peer_messages(specification)
     missions = specification["missions"]
     if not isinstance(missions, list) or not 1 <= len(missions) <= MAX_MEMBERS:
         raise ValueError(f"Specify one to {MAX_MEMBERS} Tower missions")
@@ -123,6 +133,7 @@ def _preview_launch(tower, specification, *, wave=None, findings=FINDINGS_PROTOC
         "version": 2 if wave else 1, "tower": tower.coordinator.id, "repository": tower.workspace,
         "workspace": workspace, "at": state["through_seq"], "base": base, "head": head,
         "budget": budget, "missions": missions, "worktrees": worktrees,
+        **({"peer_messages": True} if _peer_messages(specification) else {}),
         **({"findings": findings} if findings is not None else {}),
         **({"wave": wave} if wave else {}),
         **({"survey_inputs": survey_inputs} if survey_inputs else {}),
@@ -132,6 +143,8 @@ def _preview_launch(tower, specification, *, wave=None, findings=FINDINGS_PROTOC
 
 def _arguments(plan):
     missions = plan["missions"]
+    peers = (", ".join(f"{ordinal}: {mission['id']}" for ordinal, mission in enumerate(missions, 1))
+             if plan.get("peer_messages") and len(missions) > 1 else None)
     items = []
     for mission in missions:
         prompt = f"Mission {mission['id']}\n\n{mission['objective']}"
@@ -148,6 +161,8 @@ def _arguments(plan):
             prompt += "\n\nUse tower_survey_reports to inspect the completed survey prerequisites."
         if mission["id"] in plan.get("finding_inputs", {}):
             prompt += "\n\nUse tower_plan_findings to inspect the findings linked to this mission."
+        if peers:
+            prompt += f"\n\nTower peer roster (member: mission): {peers}. Share observations within your mission scope."
         items.append(prompt)
     worktrees = [mission.get("assignment") for mission in missions]
     return {
@@ -165,10 +180,11 @@ def validate_launch(opened, workspace, marker):
     fields = {"version", "tower", "repository", "workspace", "at", "base", "head", "budget", "missions", "worktrees"}
     if (set(marker) != {"version", "sha256", "tower"} or type(marker["version"]) is not int
             or not isinstance(plan, dict) or type(plan.get("version")) is not int or plan["version"] not in (1, 2)
-            or set(plan) - {"findings", "survey_inputs", "finding_inputs"} != (
+            or set(plan) - {"findings", "survey_inputs", "finding_inputs", "peer_messages"} != (
                 fields | {"wave"} if plan["version"] == 2 else fields
             )
             or ("findings" in plan and (type(plan["findings"]) is not int or plan["findings"] != FINDINGS_PROTOCOL))
+            or ("peer_messages" in plan and plan["peer_messages"] is not True)
             or plan["workspace"] != workspace or not Path(workspace).is_absolute()
             or not isinstance(plan["repository"], str) or not Path(plan["repository"]).is_absolute()
             or plan["tower"] != tower_identity(plan["repository"])
@@ -198,10 +214,14 @@ def validate_launch(opened, workspace, marker):
                        or any(not _MISSION_ID.fullmatch(key) or not valid_report_pin(pin) for key, pin in pins.items())
                        for pins in inputs.values())):
             raise ValueError("Invalid Tower survey prerequisites")
+    peers = peer_grant(range(1, len(missions) + 1)) if plan.get("peer_messages") and len(missions) > 1 else None
+    if (opened.get("peer_messages") != peers or opened.get("guarded_peer_effects") != (GUARDED_PEER_EFFECTS if peers else None)
+            or (peers and opened.get("steering") != 1)):
+        raise ValueError("The native peer grant differs from the reviewed Tower launch")
     if (opened.get("session_id") != operator_parent(workspace) or opened.get("budget_id") != plan["budget"]
             or not opened.get("worker_transport") or opened.get("member_control") != 1
             or any(field in opened for field in (
-                "parent_effect", "fork", "continuations", "peer_group", "peer_messages", "task_board", "wake_request",
+                "parent_effect", "fork", "continuations", "peer_group", "task_board", "wake_request",
                 "nested_reviewers", "worker_preset", "worker_checkpoint",
             ))):
         raise ValueError("Tower requires a native guarded swarm with independent worktree grants")
@@ -284,8 +304,8 @@ async def launch(tower, path, digest, config_path, notify=None):
     existing = await asyncio.to_thread(operator_manifest, tower.journal, workspace, batch)
     if existing is not None:
         plan = existing["operator_submission"].get("tower") or {}
-        if (plan.get("repository"), plan.get("missions"), plan.get("budget")) != (
-            tower.workspace, missions, specification["budget"],
+        if (plan.get("repository"), plan.get("missions"), plan.get("budget"), plan.get("peer_messages", False)) != (
+            tower.workspace, missions, specification["budget"], _peer_messages(specification),
         ):
             raise ValueError("The manifest differs from the original Tower launch")
         return await asyncio.to_thread(batch_status, tower, batch)
@@ -351,6 +371,7 @@ async def _coordinate(tower, plan, config_path, action):
                 budget=plan["budget"], roles=None,
                 worktrees=[key for key in args.get("member_worktrees", []) if key],
                 tower_survey_only="member_worktrees" not in args,
+                allow_peers=plan.get("peer_messages", False),
             )
             return await action(swarm)
     except LLMCoreError as exc:
