@@ -103,3 +103,61 @@ def test_new_conversation_keeps_the_route_and_leaves_history_reopenable(tmp_path
     [previous, fresh] = browse_sessions(journal, str(workspace))["sessions"]
     assert previous["session_id"] == "previous" and fresh["preview"] == "FRESH-REPLY"
     assert fresh["session_id"] != "previous" and fresh["settled_turns"] == 1
+
+
+def test_new_conversation_leaves_a_parked_approval_with_its_original_session(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    pytest.importorskip("openai")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires a Wairu installation")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.session_history import show_session
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, request):
+            return "reviewed-edit", "edit_file", {
+                "path": "record.txt", "edits": [{"old": "before", "new": "approved"}],
+            }
+
+    script = Script()
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "record.txt"
+    target.write_text("before\n")
+    with fixture.serve(script) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share" / "tiktoken"))
+        command = [
+            str(entry), "--config", str(tmp_path / "wairu.toml"), "run", "--engine", "lite",
+            "--provider", "deepseek", "--model", fixture.MODEL, "--record-turns", "--tui-backend", "avui",
+            "--session", "previous",
+        ]
+        with Peer(command, env, workspace, 45, tmp_path / "parked.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Propose the edit to record.txt.\r")
+            peer.terminal(b"/allow 1")
+            peer.kill()
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        original = show_session(journal, str(workspace), "previous")
+        assert original["state"] == "pending"
+
+        with Peer(command, env, workspace, 45, tmp_path / "fresh.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/new\r")
+            peer.terminal(b"Started a fresh conversation")
+            peer.terminal(original["resume_turn_id"].encode())
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    assert len(script.requests) == 1 and not script.failures
+    assert target.read_text() == "before\n"
+    assert show_session(journal, str(workspace), "previous") == original
