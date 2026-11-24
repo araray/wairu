@@ -2167,9 +2167,14 @@ def test_retry_the_initial_request_with_a_saved_interactive_prefix(workspace, mo
     assert "Verified conversation continued." in _complete(workspace, ["run", "--no-tui", "--resume-turn", turn.id])
     assert (workspace / "requests").read_text().splitlines() == ["after archive"] * 2
     session = ChatSession.model_validate_json((workspace / "sessions/owner.json").read_text())
-    assert [message.content for message in session.messages] == [
-        "Earlier prompt", "", "Old result", "Earlier answer", NEXT_PROMPT, "Verified conversation continued.",
+    expected = [
+        ("user", "Earlier prompt"), ("assistant", ""), ("tool", "Old result"), ("assistant", "Earlier answer"),
     ]
+    if getattr(LLMCore, "supports_portable_session_imports", False):
+        assert turn.initial_input["send_system"] is True
+        expected.append(("system", turn.opened["system_prompt"]))
+    expected.extend([("user", NEXT_PROMPT), ("assistant", "Verified conversation continued.")])
+    assert [(message.role, message.content) for message in session.messages] == expected
     assert session.messages[1].tool_calls[0]["id"] == session.messages[2].tool_call_id == "prior-read"
 
 
