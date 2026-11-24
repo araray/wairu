@@ -17,7 +17,7 @@ def is_tower_inspection(command: str) -> bool:
         _, *parts = shlex.split(command)
     except ValueError:
         return False
-    if len(parts) == 2 and parts[0].casefold() in {"batch", "graph", "launch", "plan"}:
+    if len(parts) == 2 and parts[0].casefold() in {"batch", "graph", "launch", "plan", "rebase"}:
         return True
     if len(parts) == 3 and parts[0].casefold() in {"land", "review", "survey"}:
         return True
@@ -91,6 +91,8 @@ def tower_report(args: str, *, stop=None) -> str:
         return _survey_report(tower, rest[0], _review_member(rest[1]))
     if action.lower() == "land":
         return _land_command(tower, rest, stop)
+    if action.lower() == "rebase":
+        return _rebase_command(tower, rest, stop)
     if action.lower() == "artifact":
         return _artifact_command(tower, rest, stop)
     if action.lower() in {"graph", "plan"}:
@@ -330,6 +332,7 @@ def _review_preview(proposal, digest):
         f"Tower review · member {source['member']} · generation {source['generation']}",
         f"Assignment {pins['assignment']}", f"Base {_display_ref(proposal['target'])} · {pins['base']}",
         f"Head {pins['head']}", f"Changes {', '.join(proposal['paths'])}",
+        *([f"Replayed worker submission from {proposal['rebase']['before']}"] if "rebase" in proposal else []),
         *([f"Paths touched in history {', '.join(touched)}"] if touched != proposal["paths"] else []),
         f"Checks {', '.join(proposal['checks'])}",
         f"Council {proposal['preset']} · budget {proposal['budget']}", "",
@@ -346,6 +349,33 @@ def _review_result(job):
     elif block := job.get("block"):
         lines.append(f"  Council {block['council']} · review blocked")
     return "\n".join(lines)
+
+
+def _rebase_command(tower, args, stop):
+    from wairu.sessions.journal import contract_digest
+    from wairu.sessions.tower_rebase import apply_rebase, preview_rebase
+
+    if len(args) == 1:
+        proposal, pending = preview_rebase(tower, args[0])
+        digest = contract_digest(proposal)
+        command = f"/tower rebase {args[0]}"
+        return "\n".join([
+            f"Tower rebase {'pending' if pending else 'preview'} · {args[0]}",
+            f"Checkout {proposal['checkout']}", f"Current commit {proposal['head']}",
+            f"Replay from {proposal['base']} onto {_display_ref(proposal['target'])} · {proposal['onto']}",
+            f"Mission changes {', '.join(proposal['paths']) or 'no net changes'}", "",
+            f"{command} --apply {digest}", *([f"{command} --abort {digest}"] if pending else []),
+        ])
+    if len(args) == 3 and args[1] in {"--apply", "--abort"}:
+        result = apply_rebase(tower, args[0], args[2], abort=args[1] == "--abort", stop=stop)
+        if result["state"] == "conflict":
+            paths = "\n".join(f"  {path}" for path in result["paths"])
+            return f"Tower rebase blocked by conflicts\n{paths}\nThe assignment is still at {result['proposal']['head']}."
+        if result["state"] == "aborted":
+            return "\n".join(filter(None, ("Tower rebase aborted.", result.get("reason"))))
+        return (f"Rebased assignment to {result['head']}\nTarget {result['onto']}\n"
+                f"Original commit retained at {result['retained']}\nReview the new commit before integration.")
+    raise ValueError("Use /tower rebase ASSIGNMENT [--apply DIGEST | --abort DIGEST]")
 
 
 def _findings_command(tower, args, stop):
@@ -882,6 +912,8 @@ def _status(state):
             details.append("handoff prepared")
         if owner := row["owner"]:
             details.append(f"swarm {owner['batch']} member {owner['member']}")
+        if row.get("rebase_pending"):
+            details.append(f"rebase pending · /tower rebase {row['assignment']}")
         if landing:
             if landing["state"] == "pending":
                 from wairu.sessions.tower_landing import integration_command

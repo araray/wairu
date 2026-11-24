@@ -35,6 +35,8 @@ _ABORTED = "tower.land_aborted"
 def _entries(origin, base, head):
     raw = _git(origin, "diff", "--raw", "--no-abbrev", "-z", "--no-renames", "--no-relative",
                "--ignore-submodules=none", base, head, "--").stdout
+    if not raw:
+        return {}
     records = iter(raw.removesuffix(b"\0").split(b"\0"))
     result = {}
     for metadata, name in zip(records, records, strict=True):
@@ -225,14 +227,17 @@ def preview_artifact(tower, assignment, digest=None):
 
 
 @contextmanager
-def _prepared_refs(checkout, target, base, head, verifies, marker=None):
+def _prepared_refs(checkout, target, base, head, verifies, marker=None, *, expect=(), delete=(),
+                   reason="integrate reviewed worktree"):
     commands = [f"verify {ref} {head}" for ref in verifies]
+    commands.extend(f"verify {ref} {oid}" for ref, oid in expect)
+    commands.extend(f"delete {ref} {oid}" for ref, oid in delete)
     commands.append(f"update {target} {head} {base}")
     if marker:
         commands.append(f"create {marker} {head}")
     setup = "start\n" + "".join(f"option no-deref\n{command}\n" for command in commands) + "prepare\n"
     argv = ["git", "--no-replace-objects", "-C", str(checkout), "-c", f"core.hooksPath={os.devnull}",
-            "update-ref", "-m", "wairu: integrate reviewed worktree", "--stdin"]
+            "update-ref", "-m", f"wairu: {reason}", "--stdin"]
     # On a process cut Git rolls back the prepared refs when its input pipe closes.
     with tempfile.TemporaryFile() as errors, subprocess.Popen(
         argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, env=repository_environment(),

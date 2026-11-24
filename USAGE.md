@@ -4719,7 +4719,7 @@ Applying it fast-forwards the target to that commit. Unrelated staged,
 unstaged, and untracked work stays in place. A local edit or file that would
 get overwritten blocks integration, including an ignored file at a reviewed
 destination. When the base advances, rebase the assignment and obtain a fresh
-review against the new base. Conflicts stay in the assignment checkout.
+review against the new base.
 
 If interrupted, `/tower status` shows the pending operation. Reuse its apply
 command to finish the exact update, or use `--abort DIGEST` to restore the
@@ -4728,6 +4728,27 @@ still match the recorded checkout state. If the branch or affected files
 have changed, abort releases the pending operation and reports the checkout
 for inspection. Tower keeps the applied commit in its receipts and reports a
 later assignment tip separately.
+
+#### Rebase a Tower assignment after the target advances
+
+Commit the assignment's files after its worker batch settles. Preview the
+assignment commit and the exact target commit, then apply the digest.
+
+```text
+/tower rebase ASSIGNMENT
+/tower rebase ASSIGNMENT --apply DIGEST
+/tower review BATCH MEMBER
+```
+
+Tower replays linear assignment commits in an isolated Git checkout. A conflict
+reports the affected paths and leaves the original assignment ready to inspect.
+A successful replay updates only the assignment, retains its pre-rebase commit,
+and links a build's exact worker submission to the new commit. Run a fresh
+review or artifact acceptance against the rebased result.
+
+If interrupted, `/tower rebase ASSIGNMENT` shows the pending digest. Reuse it
+to finish the original update. Use `--abort DIGEST` to restore the original
+tracked contents when the rebased commit has yet to publish.
 
 #### Clean up Tower checkouts
 

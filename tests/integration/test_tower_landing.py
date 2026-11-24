@@ -11,9 +11,11 @@ from threading import Lock
 import pytest
 
 from tests.integration.test_managed_worktrees import git, repo
-from wairu.sessions.journal import SessionJournal
+from wairu.sessions import tower_rebase
+from wairu.sessions.journal import SessionJournal, contract_digest
 from wairu.sessions.tower import Tower
 from wairu.sessions.tower_landing import apply_landing, preview_landing
+from wairu.sessions.tower_rebase import apply_rebase, preview_rebase
 from wairu.sessions.worktrees import Worktrees
 
 _CUT = """
@@ -173,7 +175,7 @@ def test_parallel_missions_require_current_reviews_after_the_base_advances(tmp_p
     base = tower.set_mode(True)["head"]
     first, approved, first_commit = prepared(tower, tmp_path / "left", "first mission\n")
     conflicting_path = tmp_path / "conflict"
-    conflict, conflict_review, _ = prepared(tower, conflicting_path, "overlapping mission\n")
+    conflict, conflict_review, conflict_head = prepared(tower, conflicting_path, "overlapping mission\n")
     second_path = tmp_path / "right"
     second = tower.assign(second_path, ["right.txt"])["assignment"]
     (second_path / "right.txt").write_text("second mission\n")
@@ -189,18 +191,93 @@ def test_parallel_missions_require_current_reviews_after_the_base_advances(tmp_p
         apply_landing(tower, second, old["seq"], stale)
     with pytest.raises(ValueError, match="Target advanced"):
         preview_landing(tower, conflict, conflict_review)
-    stopped = subprocess.run(["git", "-C", str(conflicting_path), "rebase", "main"], capture_output=True)
-    assert stopped.returncode != 0 and tower.worktrees.show(conflict)["state"] == "rebasing"
+    proposal, pending = preview_rebase(tower, conflict)
+    assert not pending and proposal["onto"] == first_commit
+    result = apply_rebase(tower, conflict, contract_digest(proposal))
+    assert result["state"] == "conflict" and result["paths"] == ["left.txt"]
+    assert git(conflicting_path, "rev-parse", "HEAD") == conflict_head and not git(conflicting_path, "status", "--porcelain")
 
-    git(second_path, "rebase", "main")
-    new = tower.worktrees.review(second, first_commit, git(second_path, "rev-parse", "HEAD"),
-                                 "reviewer", "approve", [])
+    proposal, pending = preview_rebase(tower, second)
+    assert not pending and proposal["head"] == initial_head
+    (second_path / "notes").write_text("uncommitted owner file\n")
+    with pytest.raises(ValueError, match="Unretained worktree entry"):
+        apply_rebase(tower, second, contract_digest(proposal))
+    (second_path / "notes").unlink()
+    rebased = apply_rebase(tower, second, contract_digest(proposal))
+    assert rebased["state"] == "rebased" and git(second_path, "rev-parse", "HEAD^") == first_commit
+    assert git(origin, "rev-parse", rebased["retained"]) == initial_head
+    assert git(origin, "rev-parse", "HEAD") == first_commit
+    assert apply_rebase(tower, second, contract_digest(proposal)) == rebased
+    new = tower.worktrees.review(second, first_commit, rebased["head"], "reviewer", "approve", [])
     tower.worktrees.prepare(second, new["seq"])
     _, accepted = preview_landing(tower, second, new["seq"])
     assert apply_landing(tower, second, new["seq"], accepted)["state"] == "integrated"
     assert (origin / "left.txt").read_text() == "first mission\n"
     assert (origin / "right.txt").read_text() == "second mission\n"
-    assert tower.worktrees.show(conflict)["state"] == "rebasing"
+    assert tower.worktrees.show(conflict)["state"] == "ready"
+
+
+@pytest.mark.parametrize("recovery", ["resume", "abort", "settle"])
+def test_tower_rebase_recovers_the_exact_staged_checkout(tmp_path, monkeypatch, recovery):
+    origin = repo(tmp_path / "source")
+    journal = SessionJournal(tmp_path / "journal")
+    tower = Tower(Worktrees(journal, origin))
+    tower.set_mode(True)
+    mission = tmp_path / "mission"
+    assignment, _, original = prepared(tower, mission, "ready to land\n")
+    (origin / "right.txt").write_text("new target baseline\n")
+    git(origin, "add", "right.txt")
+    git(origin, "commit", "-qm", "advance target")
+    onto = git(origin, "rev-parse", "HEAD")
+    proposal, _ = preview_rebase(tower, assignment)
+    digest = contract_digest(proposal)
+    write_phase = tower_rebase._write_phase
+
+    def interrupt(*args):
+        write_phase(*args)
+        raise RuntimeError("interrupted before ref publication")
+
+    append = journal.append
+
+    def interrupt_settlement(**event):
+        if event["kind"] == "tower.rebase_settled":
+            raise RuntimeError("interrupted after ref publication")
+        return append(**event)
+
+    with monkeypatch.context() as cut:
+        if recovery == "settle":
+            cut.setattr(journal, "append", interrupt_settlement)
+        else:
+            cut.setattr(tower_rebase, "_write_phase", interrupt)
+        with pytest.raises(RuntimeError, match=r"interrupted .* ref publication"):
+            apply_rebase(tower, assignment, digest)
+    recorded_head = git(mission, "rev-parse", "HEAD")
+    if recovery == "settle":
+        assert recorded_head != original
+        git(mission, "commit", "--allow-empty", "-qm", "advance the assignment after publication")
+    else:
+        assert recorded_head == original
+    assert (mission / "right.txt").read_text() == "new target baseline\n"
+
+    tower = Tower(Worktrees(journal, origin))
+    assert preview_rebase(tower, assignment) == (proposal, True)
+    assert tower.status()["assignments"][0]["rebase_pending"]
+    with pytest.raises(ValueError, match="pending Tower rebase"):
+        tower.worktrees.retirement_candidate(assignment)
+    result = apply_rebase(tower, assignment, digest, abort=recovery == "abort")
+    assert not git(mission, "status", "--porcelain")
+    assert git(origin, "rev-parse", "HEAD") == onto
+    if recovery == "abort":
+        assert result["state"] == "aborted"
+        assert git(mission, "rev-parse", "HEAD") == original and (mission / "right.txt").read_text() == "base\n"
+        renewed, _ = preview_rebase(tower, assignment)
+        assert contract_digest(renewed) != digest
+    else:
+        assert result["state"] == "rebased" and git(mission, "rev-parse", f"{result['head']}^") == onto
+        assert (mission / "right.txt").read_text() == "new target baseline\n"
+        assert apply_rebase(tower, assignment, digest) == result
+        if recovery == "settle":
+            assert result["head"] == recorded_head and git(mission, "rev-parse", "HEAD") != recorded_head
 
 
 def test_installed_avui_lands_the_prepared_commit_without_a_model_call(tmp_path, monkeypatch):

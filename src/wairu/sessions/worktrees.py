@@ -69,14 +69,19 @@ def _git(
     input_data: bytes | None = None,
     allowed: tuple[int, ...] = (0,),
     independent: bool = False,
+    isolated_config: bool = False,
 ) -> subprocess.CompletedProcess:
+    env = repository_environment()
+    if isolated_config:
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM="1",
+                   GIT_ALLOW_PROTOCOL="file")
     try:
         result = subprocess.run(
             ["git", "--no-replace-objects", "--literal-pathspecs", "-C", str(cwd), *args],
             input=input_data,
             capture_output=True,
             timeout=90,
-            env=repository_environment(),
+            env=env,
             start_new_session=independent and os.name == "posix",
         )
     except (OSError, subprocess.TimeoutExpired) as exc:

@@ -50,17 +50,28 @@ def _check_source(db, assignment, source):
         raise ValueError("The Tower writer's checkout receipt changed")
 
 
-def _proposal(tower, source, pins, details):
-    return {"version": 1, "tower": tower.coordinator.id, "source": source, "pins": pins, **details}
+def _submission(tower, assignment, source):
+    from wairu.sessions.tower_rebase import rebased_submission
+
+    rebase = rebased_submission(tower, assignment, source)
+    if not rebase:
+        return source["checkpoint"], {}
+    proof = {key: rebase[key] for key in ("before", "onto", "head", "ref", "retained")}
+    return rebase["checkpoint"], {"rebase": proof}
+
+
+def _proposal(tower, source, pins, details, evidence):
+    return {"version": 1, "tower": tower.coordinator.id, "source": source, "pins": pins, **details, **evidence}
 
 
 def preview_review(tower, batch, member):
     assignment, source = _source(tower, batch, member)
-    with tower.worktrees.handoff_submission(assignment, source["checkpoint"]) as (pins, details):
+    checkpoint, evidence = _submission(tower, assignment, source)
+    with tower.worktrees.handoff_submission(assignment, checkpoint) as (pins, details):
         with tower.journal.transaction() as db:
             db.execute("BEGIN")
             _check_source(db, assignment, source)
-        proposal = _proposal(tower, source, pins, details)
+        proposal = _proposal(tower, source, pins, details, evidence)
     return proposal, contract_digest(proposal)
 
 
@@ -83,8 +94,9 @@ def admit_review(tower, batch, member, digest):
         return queue.show(receipt["handoff"])
 
     assignment, source = _source(tower, batch, member)
-    with tower.worktrees.handoff_submission(assignment, source["checkpoint"]) as (pins, details):
-        proposal = _proposal(tower, source, pins, details)
+    checkpoint, evidence = _submission(tower, assignment, source)
+    with tower.worktrees.handoff_submission(assignment, checkpoint) as (pins, details):
+        proposal = _proposal(tower, source, pins, details, evidence)
         if contract_digest(proposal) != digest:
             raise ValueError("The Tower review preview changed. Run /tower review BATCH MEMBER again.")
         with tower.journal.transaction(write=True) as db:

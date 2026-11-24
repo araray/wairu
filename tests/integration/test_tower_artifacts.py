@@ -10,11 +10,12 @@ from threading import Lock
 import pytest
 
 from tests.integration.test_managed_worktrees import git, repo
-from wairu.sessions.journal import SessionJournal
+from wairu.sessions.journal import SessionJournal, contract_digest
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.tower import Tower
 from wairu.sessions.tower_landing import landing_progress, preview_artifact
 from wairu.sessions.tower_plans import plan_status, preview_plan
+from wairu.sessions.tower_rebase import apply_rebase, preview_rebase
 from wairu.sessions.worktrees import Worktrees
 
 _CUT = """
@@ -142,8 +143,11 @@ def test_installed_avui_accepts_exact_artifacts_and_recovers_the_original_integr
         current_base = git(origin, "rev-parse", "HEAD")
         with pytest.raises(ValueError, match="descend from the current target"):
             preview_artifact(tower, assignment)
-        git(candidate, "rebase", "main")
+        proposal, pending = preview_rebase(tower, assignment)
+        assert not pending and proposal["onto"] == current_base
+        rebased = apply_rebase(tower, assignment, contract_digest(proposal))
         final = git(candidate, "rev-parse", "HEAD")
+        assert rebased["state"] == "rebased" and rebased["head"] == final
         assert tower.worktrees.verify_profile(assignment, current_base, final)["state"] == "passed"
         _, digest = preview_artifact(tower, assignment)
         assert digest != first_digest

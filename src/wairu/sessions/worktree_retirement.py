@@ -31,6 +31,15 @@ def require_active_assignment(db, assignment):
     row = db.execute(_LATEST.format("?"), (assignment,)).fetchone()
     if row and row["kind"] != CANCELLED:
         raise ValueError("Worktree retirement is pending or complete")
+    _require_no_rebase(db, assignment)
+
+
+def _require_no_rebase(db, assignment):
+    if db.execute("""SELECT 1 FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
+        WHERE s.workspace=(SELECT workspace FROM streams WHERE id=?) AND s.category='tower-rebase' AND s.parent=?
+          AND e.kind IN ('tower.rebase_admitted', 'tower.rebase_started', 'tower.rebase_staged') LIMIT 1""",
+        (assignment, assignment)).fetchone():
+        raise ValueError("Finish or abort the pending Tower rebase for this assignment")
 
 
 def worktree_owner(db, assignment):
@@ -65,29 +74,31 @@ def _require_settled_owner(db, batch, member):
     raise ValueError("The worktree owner has no settled swarm result")
 
 
-def require_idle(db, workspace, assignment, expected_owner):
-    """Check work that was admitted before the retirement reservation."""
+def require_idle(db, workspace, assignment, expected_owner, *, operation="retirement"):
+    """Check work admitted before an operator changes the worktree."""
+    if operation != "rebase":
+        _require_no_rebase(db, assignment)
     if worktree_owner(db, assignment) != expected_owner:
-        raise ValueError("Worktree ownership changed during retirement")
+        raise ValueError(f"Worktree ownership changed during {operation}")
     if expected_owner:
         _require_settled_owner(db, *expected_owner)
     if db.execute("""SELECT 1 FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
         WHERE s.workspace=? AND s.category='tower-landing' AND s.parent=?
           AND e.kind IN ('tower.land_admitted', 'tower.land_checkout_started') LIMIT 1""",
         (workspace, assignment)).fetchone():
-        raise ValueError("Finish or abort the pending Tower integration before retirement")
+        raise ValueError(f"Finish or abort the pending Tower integration before {operation}")
     if db.execute("""SELECT 1 FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
         WHERE s.workspace=? AND s.category='worktree-handoff-schedule'
           AND json_extract(e.body, '$.target.assignment')=? AND json_extract(e.body, '$.state')='active'
         LIMIT 1""", (workspace, assignment)).fetchone():
-        raise ValueError("Pause the active worktree handoff schedule before retirement")
+        raise ValueError(f"Pause the active worktree handoff schedule before {operation}")
     if db.execute("""SELECT 1 FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
         WHERE s.workspace=? AND s.category='worktree-handoff' AND s.parent=?
           AND e.kind<>'handoff.reviewed' AND NOT (e.kind='handoff.disposition' AND
             COALESCE(json_extract(e.body, '$.state'), '') IN (
               'reviewed', 'cancelled', 'candidate_stale', 'verification_failed', 'verification_unconfirmed'))
         LIMIT 1""", (workspace, assignment)).fetchone():
-        raise ValueError("Finish or cancel the pending worktree handoff before retirement")
+        raise ValueError(f"Finish or cancel the pending worktree handoff before {operation}")
 
 
 def install_fence(db):

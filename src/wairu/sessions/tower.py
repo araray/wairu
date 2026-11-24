@@ -75,6 +75,7 @@ class Tower:
 
     def status(self):
         from wairu.sessions.tower_landing import landing_progress
+        from wairu.sessions.tower_rebase import pending_rebases
 
         state, owners = self._snapshot()
         base = state["base"]
@@ -82,9 +83,12 @@ class Tower:
         assignments = self._assignments(owners)
         if assignments:
             progress = landing_progress(self)
+            rebases = pending_rebases(self)
             for row in assignments:
                 if row["assignment"] in progress:
                     row["landing"] = progress[row["assignment"]]
+                if row["assignment"] in rebases:
+                    row["rebase_pending"] = True
         return {**state, "head": head, "assignments": assignments}
 
     def set_mode(self, enabled: bool, branch: str | None = None):
