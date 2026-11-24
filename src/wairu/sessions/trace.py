@@ -47,6 +47,7 @@ from wairu.sessions.trace_links import (
     effect_link,
     format_effect_link,
     inspect_local_effect,
+    merge_result_links,
     model_start_link,
     proposal_link,
 )
@@ -673,8 +674,8 @@ class TraceProjection:
                 validate_worker_input_basis({**basis, "history_positions": row["worker_history_positions"]})
         link = effect_link(row, turn_bound=self.turn_id is not None)
         if link and kind != "effect.started":
-            if self.effect_links.setdefault(link["journal_seq"], link) != link:
-                raise ValueError("Conflicting tool links at the same journal sequence")
+            at = link["journal_seq"]
+            self.effect_links[at] = merge_result_links(self.effect_links.get(at), link)
         for source, bindings in self.context_bindings.items():
             if (field := f"{source}_sequence") not in row:
                 continue

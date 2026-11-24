@@ -2276,6 +2276,9 @@ in AVUI or the classic terminal. In AVUI use ↑ and ↓ to choose a capture or
 journal entry, Enter to read it and Esc to return to the current turn. Capture
 numbers follow the input order and journal entries follow receipt order. Older
 captures can show provider routes without a verified journal start.
+If a capture contains both an earlier completion link and a reconciliation
+link for the same result, the timeline shows one reconciliation observation
+after checking both links against the local journal.
 
 ### Investigate a recorded council across captures
 

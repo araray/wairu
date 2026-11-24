@@ -72,6 +72,21 @@ def test_tool_links_require_safe_labels_and_ordered_journal_cursors(tmp_path, su
         inspect_trace(path)
 
 
+def test_conflicting_completion_links_still_rejected(tmp_path):
+    path = tmp_path / "trace"
+    recorder = TraceRecorder(path, turn_id="a" * 32, provider_attempts=True)
+    try:
+        call = recorder.propose("patch_file")
+        scope = {"journal_seq": 10, "step": 0, "tool": "patch_file", "proposal_sequence": 4, "effect_sequence": 7}
+        recorder.tool_event("effect.succeeded", call, **scope)
+        recorder.tool_event("effect.failed", call, **scope)
+        recorder.receipt("effect.reconciled", 10)
+    finally:
+        recorder.close(0)
+    with pytest.raises(ValueError, match="Conflicting tool links"):
+        inspect_trace(path)
+
+
 def write_provider_trace(path):
     recorder = TraceRecorder(path, provider_attempts=True)
 

@@ -4,9 +4,11 @@ import json
 
 import pytest
 
+from wairu.sessions.batch_patch import PATCH_OBSERVED
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.trace import TraceRecorder
 from wairu.sessions.trace_export import export_shareable_trace, read_trace_report
+from wairu.sessions.trace_links import inspect_effect_link, select_effect_link
 from wairu.sessions.trace_timeline import format_timeline, inspect_timeline
 
 
@@ -69,6 +71,69 @@ def test_timeline_preserves_routes_with_missing_or_mismatched_links(tmp_path, sc
     assert observation["capture"] == 2 and observation["routes"] == [unbound_route]
     assert "private input" not in json.dumps(report) and "private-parent" not in json.dumps(report)
     assert "unavailable journal links" in format_timeline(report)
+
+
+@pytest.mark.parametrize("case", ["single", "partial_batch", "wrong_tool"])
+def test_old_paired_recovery_links_are_verified_once(tmp_path, scoped_turn, case):
+    turn, journal, workspace = scoped_turn
+    scope = {"stream": turn, "workspace": workspace, "parent": "private-parent", "category": "coding"}
+    wire = "private-wire-id"
+    if case == "partial_batch":
+        name, completion, recovery = "patch_files", "effect.failed", PATCH_OBSERVED
+        payload = {"status": "stopped", "files": [], "error": "The patch did not reach every post-image"}
+        disposition = "Patch file states observed"
+    else:
+        name, completion, recovery = "patch_file", "effect.succeeded", "post_image_observed"
+        payload = {"replaced": 1}
+        disposition = "Approved post-image observed"
+    proposal = journal.append(
+        **scope, expected_tail=2, command="proposal", kind="attempt.settled",
+        body={"step": 0, "calls": [{"id": wire, "name": name, "arguments": {"path": "private-file"}}]},
+    )
+    approval = journal.append(
+        **scope, expected_tail=proposal, command="allow", kind="approval.decided",
+        body={"step": 0, "call_id": wire, "approved": True},
+    )
+    started = journal.append(
+        **scope, expected_tail=approval, command="effect", kind="effect.started",
+        body={"step": 0, "call_id": wire},
+    )
+    settled = journal.append(
+        **scope, expected_tail=started, command="result", kind="tool.result",
+        body={"step": 0, "executed": True, "pending": None, "result": {
+            "call_id": wire, "tool_name": name, "success": True, "result": payload, "recovery": recovery,
+        }},
+    )
+    path = tmp_path / "old.jsonl"
+    recorder = TraceRecorder(path, turn_id=turn, provider_attempts=True)
+    try:
+        call = recorder.propose(name)
+        recorder.tool_event(completion, call, journal_seq=settled, step=0, tool="write_file" if case == "wrong_tool" else name,
+                            proposal_sequence=proposal, approval_sequence=approval, effect_sequence=started)
+        recorder.receipt("effect.reconciled", settled)
+    finally:
+        recorder.close(0)
+
+    original = path.read_bytes()
+    report = read_trace_report(path)
+    link, = report["effect_links"]
+    assert link == select_effect_link(report, str(settled))
+    assert link["kind"] == "effect.reconciled" and link["legacy_completion_kind"] == completion
+    timeline = inspect_timeline([path], journal=journal, workspace=workspace)
+    row = next(item for item in timeline["events"] if item["sequence"] == settled)
+    capture, = timeline["captures"]
+    if case == "wrong_tool":
+        assert "observed_in" not in row
+        assert capture["unavailable_links"][0]["journal_sequence"] == settled
+        with pytest.raises(ValueError, match="label differs"):
+            inspect_effect_link(journal, workspace, turn, link)
+    else:
+        assert not capture["unavailable_links"]
+        observation, = row["observed_in"]
+        assert observation["kind"] == "effect.reconciled" and observation["disposition"] == disposition
+        assert inspect_effect_link(journal, workspace, turn, link)["disposition"] == disposition
+    assert wire not in json.dumps(timeline) and "private-file" not in json.dumps(timeline)
+    assert path.read_bytes() == original
 
 
 def test_capture_snapshot_preserves_the_complete_opened_prefix(tmp_path, scoped_turn):

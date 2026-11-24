@@ -23,6 +23,7 @@ _TITLES = {
 }
 _CURSOR_LIMIT = 2**63 - 1
 _CATALOG_STATES = ("advertised", "not_advertised", "resolved", "not_resolved")
+_COMPLETION_KINDS = ("effect.succeeded", "effect.failed")
 
 
 def _cursor(value):
@@ -87,6 +88,18 @@ def effect_link(row, *, turn_bound):
     return link
 
 
+def merge_result_links(previous: dict | None, link: dict) -> dict:
+    """Recognize the completion-then-reconciliation pair emitted by old writers."""
+    if previous is None or previous == link:
+        return link
+    if link["kind"] == "effect.reconciled" and previous["journal_seq"] == link["journal_seq"]:
+        if previous["kind"] in _COMPLETION_KINDS and "effect_sequence" in previous:
+            return {**previous, **link, "legacy_completion_kind": previous["kind"]}
+        if previous["kind"] == "effect.reconciled" and "legacy_completion_kind" in previous:
+            return previous
+    raise ValueError("Conflicting tool links at the same journal sequence")
+
+
 def _event(journal, workspace, turn, sequence):
     if not _cursor(sequence):
         raise ValueError("Invalid journal sequence")
@@ -146,7 +159,12 @@ def verify_effect_link(event, link):
     sequence = link["journal_seq"]
     kind, body = event(sequence)
     if link["kind"] == "effect.reconciled":
-        return {**link, **_reconciled(kind, body, sequence)}
+        detail = _reconciled(kind, body, sequence)
+        if completion := link.get("legacy_completion_kind"):
+            if completion not in _COMPLETION_KINDS or "effect_sequence" not in link:
+                raise ValueError("Invalid recovered result completion link")
+            verify_effect_link(event, {**link, "kind": completion})
+        return {**link, **detail}
     if type(body.get("step")) is not int or body["step"] != link["step"]:
         raise ValueError("Tool link points to a different model step")
     proposal_kind, proposal = event(link["proposal_sequence"])

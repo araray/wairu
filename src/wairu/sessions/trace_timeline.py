@@ -100,6 +100,26 @@ def read_timeline_capture(path):
         report = read_trace_report(stream, on_record=observe, extent=info.st_size)
     if "turn_id" not in report and "council_id" not in report:
         raise ValueError("Timeline requires private traces of a recorded coding turn, swarm worker or council")
+    reconciled = {
+        link["journal_seq"]: link for link in report.get("effect_links", ())
+        if "legacy_completion_kind" in link
+    }
+    if reconciled:
+        # Keep the recovery observation and its completion proof once.
+        merged = []
+        seen = set()
+        for mark in marks:
+            at = mark["journal_seq"]
+            if pair := reconciled.get(at):
+                if mark["kind"] == pair["legacy_completion_kind"]:
+                    continue
+                if mark["kind"] == "effect.reconciled":
+                    if at in seen:
+                        continue
+                    seen.add(at)
+                    mark.update(pair)
+            merged.append(mark)
+        marks = merged
     return report, marks
 
 
