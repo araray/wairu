@@ -36,6 +36,11 @@ catalog, (record,) = produced.publish_artifact_batch(
     journal, idle, 'fixture', kind='media',
     outputs=(produced.ProducedArtifact('Expiring media', 'application/octet-stream', b'expired payload'),),
 )
+produced.RETENTION_SECONDS = 16
+late_catalog, (late_record,) = produced.publish_artifact_batch(
+    journal, idle, 'fixture', kind='media',
+    outputs=(produced.ProducedArtifact('Post-exit media', 'application/octet-stream', b'pending expiry'),),
+)
 writer = JournalWriter(journal, active, 'fixture', 'coding')
 journal.append(stream=writer.id, workspace=active, parent='fixture', category='coding', expected_tail=0,
                command='open', kind='turn.opened', body={})
@@ -46,7 +51,8 @@ with writer.claim():
     with tempfile.NamedTemporaryFile(dir=directory, suffix='.part') as stage:
         stage.write(b'active writer bytes')
         stage.flush()
-        print(json.dumps({'catalog': catalog, 'record': record, 'stage': stage.name, 'active': writer.id}), flush=True)
+        print(json.dumps({'catalog': catalog, 'record': record, 'stage': stage.name, 'active': writer.id,
+                          'late_catalog': late_catalog, 'late_record': late_record}), flush=True)
         while True:
             time.sleep(1)
 """
@@ -88,10 +94,13 @@ def test_expired_artifacts_are_reclaimed_across_idle_workspaces(tmp_path, monkey
             assert line, publisher.stderr.read().decode(errors="replace")
             info = json.loads(line)
             catalog, record = info["catalog"], info["record"]
+            late_catalog, late_record = info["late_catalog"], info["late_record"]
             output = artifact_directory(journal.path, catalog) / f"{record['artifact_id']}.bin"
+            late_output = artifact_directory(journal.path, late_catalog) / f"{late_record['artifact_id']}.bin"
             stage = Path(info["stage"])
             assert output.read_bytes() == b"expired payload"
             receipts = journal.events(idle, "media", catalog)
+            late_receipts = journal.events(idle, "media", late_catalog)
             with monkeypatch.context() as fault:
                 def spawn_again(*_args, **_kwargs):
                     pytest.fail("A live worker already owns the output reaper lease")
@@ -102,13 +111,18 @@ def test_expired_artifacts_are_reclaimed_across_idle_workspaces(tmp_path, monkey
             assert time.time() >= record["expires_at"]
             assert publisher.poll() is None
             assert stage.read_bytes() == b"active writer bytes"
+            assert late_output.read_bytes() == b"pending expiry"
+            assert time.time() < late_record["expires_at"]
         finally:
             publisher.kill()
             publisher.wait(timeout=5)
 
     _wait_for(lambda: not stage.parent.exists())
+    _wait_for(lambda: not late_output.exists())
+    assert time.time() >= late_record["expires_at"]
     assert invalid_file.is_symlink() and outside.read_bytes() == b"outside the journal"
     assert journal.events(idle, "media", catalog) == receipts
+    assert journal.events(idle, "media", late_catalog) == late_receipts
     assert journal.events(active, "coding", info["active"])[0]["kind"] == "turn.opened"
     host = HostService(journal, idle, read_only=True)
     scope = {"kind": "media", "stream_id": catalog}
