@@ -37,6 +37,8 @@ import asyncio
 import logging
 import os
 import tempfile
+from collections import Counter
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Callable, ClassVar, Optional
 
@@ -48,6 +50,7 @@ from wairu.sessions.research_corpus import (
     research_collection_name,
     within_size_bound,
 )
+from wairu.sessions.research_provenance import DocumentRevision, ImportedDocument
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +58,8 @@ logger = logging.getLogger(__name__)
 _INGEST_TOOL_NAMES: frozenset[str] = frozenset({"research_ingest", "research_search"})
 
 _DEFAULT_TOP_K: int = 8
+_MAX_RESEARCH_HITS: int = 50
+_MAX_RESEARCH_EXCERPT_BYTES: int = 48 * 1024
 _DEFAULT_FETCH_TIMEOUT: int = 30
 # Per-run corpus retrieval strategy. Passed EXPLICITLY to semantiscan (its own
 # default is "vector"); research grounding wants hybrid retrieval.
@@ -98,9 +103,8 @@ class ResearchPlugin(WairuPlugin):
         self._corpus_override: Any = None  # test seam (an object with the corpus API)
         self._collection_created: bool = False
         self._cleaned_up: bool = False
-        # Map an ingested document's on-disk path → its originating source, so
-        # retrieved chunks can be linked back to a part-A citation id.
         self._ingested: dict[str, dict[str, Any]] = {}
+        self._documents: dict[str, tuple[ImportedDocument, dict[str, Any], bool]] = {}
 
         self._initialized = True
 
@@ -185,17 +189,18 @@ class ResearchPlugin(WairuPlugin):
             return False
         return self._corpus is not None or self._collection_created
 
-    async def _corpus_hits_for(self, query: str) -> list[dict[str, Any]]:
+    async def _corpus_hits_for(self, query: str) -> tuple[list[dict[str, Any]], bool]:
         """Best-effort grounded retrieval for verification (never raises)."""
         try:
             corpus = await self._ensure_corpus()
             results = await corpus.retrieve(
-                query=query, top_k=self._top_k, strategy=_RETRIEVAL_STRATEGY
+                query=query, top_k=max(1, min(self._top_k, _MAX_RESEARCH_HITS)), strategy=_RETRIEVAL_STRATEGY
             )
         except Exception as exc:
             logger.debug("research_verify corpus retrieval failed: %s", exc)
-            return []
-        return [self._result_item(r) for r in (results or [])]
+            return [], False
+        hits, withheld = await asyncio.to_thread(self._project_corpus_hits, results or [])
+        return hits, not withheld
 
     # ------------------------------------------------------------------
     # Tools — citations (part A)
@@ -281,13 +286,13 @@ class ResearchPlugin(WairuPlugin):
 
         verifications: list[dict[str, Any]] = []
         for claim in resolved:
-            hits = await self._corpus_hits_for(claim) if corpus_available else []
+            hits, corpus_searched = await self._corpus_hits_for(claim) if corpus_available else ([], False)
             verifications.append(
                 verify_claim(
                     claim,
                     sources,
                     corpus_hits=hits,
-                    corpus_searched=corpus_available,
+                    corpus_searched=corpus_searched,
                 )
             )
         return {
@@ -354,13 +359,22 @@ class ResearchPlugin(WairuPlugin):
 
         try:
             corpus = await self._ensure_corpus()
-            chunks = int(await corpus.ingest(path) or 0)
-            self._register_ingested(src, path, chunks)
+            if self._corpus_override is None:
+                document = await corpus.ingest(path, max_bytes=cap)
+                link = self._source_link(src if is_temp else str(document.original))
+                self._documents[document.indexed_path] = (document, link, is_temp)
+                count = len(document.passages)
+                provenance = {"document": document.describe()}
+            else:
+                count = int(await corpus.ingest(path) or 0)
+                self._register_ingested(src, path, count)
+                provenance = {}
             return {
                 "status": "success",
                 "source": src,
                 "collection": corpus.collection,
-                "chunks_indexed": chunks,
+                "chunks_indexed": count,
+                **provenance,
             }
         except Exception as exc:
             logger.warning("research_ingest failed for %s: %s", src, exc)
@@ -408,7 +422,7 @@ class ResearchPlugin(WairuPlugin):
             # Nothing has been ingested yet — no corpus to search.
             return {"status": "success", "query": query, "count": 0, "results": []}
 
-        k = top_k if top_k > 0 else self._top_k
+        k = max(1, min(top_k if top_k > 0 else self._top_k, _MAX_RESEARCH_HITS))
         try:
             corpus = await self._ensure_corpus()
             results = await corpus.retrieve(
@@ -418,7 +432,7 @@ class ResearchPlugin(WairuPlugin):
             logger.warning("research_search failed: %s", exc)
             return {"status": "error", "error": str(exc), "query": query}
 
-        items = [self._result_item(r) for r in (results or [])]
+        items, withheld = await asyncio.to_thread(self._project_corpus_hits, results or [])
         return {
             "status": "success",
             "query": query,
@@ -426,6 +440,7 @@ class ResearchPlugin(WairuPlugin):
             "collection": corpus.collection,
             "count": len(items),
             "results": items,
+            "withheld": withheld,
         }
 
     # ------------------------------------------------------------------
@@ -447,6 +462,8 @@ class ResearchPlugin(WairuPlugin):
                 self._corpus = self._build_corpus(collection)
         # Guard: whatever backend we hold must be run-scoped.
         assert_run_scoped(self._corpus.collection, default_collection=self._default_collection)
+        if self._corpus.collection != research_collection_name(self._run_id):
+            raise ValueError("Research collection belongs to a different run")
         if not self._collection_created:
             await self._corpus.create()
             self._collection_created = True
@@ -540,38 +557,8 @@ class ResearchPlugin(WairuPlugin):
         return tmp, None, True
 
     def _register_ingested(self, source: str, path: str, chunks: int) -> None:
-        """Record a path→source link so retrieved chunks map to a citation id."""
-        entry = self._source_link(source)
-        for key in self._path_keys(path):
-            self._ingested[key] = entry
-
-    def _link_source(self, source_file: str) -> dict[str, Any] | None:
-        """Look up the originating source for a retrieved chunk's source_file."""
-        if not source_file:
-            return None
-        for key in self._path_keys(source_file):
-            hit = self._ingested.get(key)
-            if hit:
-                return hit
-        return None
-
-    @staticmethod
-    def _path_keys(path: str) -> list[str]:
-        """Candidate lookup keys for a path (raw, resolved, basename)."""
-        keys = [str(path)]
-        try:
-            keys.append(str(Path(path).resolve()))
-        except Exception:
-            pass
-        keys.append(Path(path).name)
-        # De-dup while preserving order.
-        seen: set[str] = set()
-        out: list[str] = []
-        for k in keys:
-            if k and k not in seen:
-                seen.add(k)
-                out.append(k)
-        return out
+        """Record an exact link for an unversioned corpus adapter."""
+        self._ingested[path] = self._source_link(source)
 
     @staticmethod
     def _source_link(source: str) -> dict[str, Any]:
@@ -588,24 +575,59 @@ class ResearchPlugin(WairuPlugin):
         digest = hashlib.sha1(source.encode("utf-8")).hexdigest()[:10]
         return {"source_id": f"src-{digest}", "url": source, "title": ""}
 
-    def _result_item(self, result: Any) -> dict[str, Any]:
-        """Serialize a retrieval result and attach citation linkback."""
-        source_file = getattr(result, "source_file", "") or ""
-        item: dict[str, Any] = {
-            "content": getattr(result, "content", "") or "",
-            "score": getattr(result, "score", 0.0),
-            "source_file": source_file,
-            "start_line": getattr(result, "start_line", None),
-            "end_line": getattr(result, "end_line", None),
-            "chunk_id": getattr(result, "chunk_id", None),
-        }
-        link = self._link_source(source_file)
-        if link:
-            item["source_id"] = link["source_id"]
-            item["url"] = link["url"]
-            if link.get("title"):
-                item["title"] = link["title"]
-        return item
+    def _project_corpus_hits(self, results: list[Any]) -> tuple[list[dict], dict[str, int]]:
+        """Verify the observed passage and refresh local source revisions once per document."""
+        items = []
+        withheld: Counter[str] = Counter()
+        freshness = {}
+        remaining = _MAX_RESEARCH_EXCERPT_BYTES
+        if len(results) > _MAX_RESEARCH_HITS:
+            withheld["result_limit"] = len(results) - _MAX_RESEARCH_HITS
+        for result in results[:_MAX_RESEARCH_HITS]:
+            path = getattr(result, "source_file", "") or ""
+            chunk_id = getattr(result, "chunk_id", None)
+            content = getattr(result, "content", "") or ""
+            score = getattr(result, "score", 0.0)
+            if not isinstance(path, str) or not isinstance(content, str):
+                withheld["unverifiable_passage"] += 1
+                continue
+            if path not in self._documents:
+                link = self._ingested.get(path)
+                if link is None:
+                    withheld["unbound_passage"] += 1
+                    continue
+                items.append({
+                    **link, "content": content, "score": score, "source_file": path, "chunk_id": chunk_id,
+                    "start_line": getattr(result, "start_line", None), "end_line": getattr(result, "end_line", None),
+                    "provenance": {"status": "unversioned_source"},
+                })
+                continue
+            document, link, downloaded = self._documents[path]
+            passage = document.passages.get(chunk_id) if isinstance(chunk_id, str) else None
+            excerpt = content.encode("utf-8", errors="surrogatepass")
+            if passage is None or sha256(excerpt).hexdigest() != passage.sha256:
+                withheld["passage_mismatch"] += 1
+                continue
+            if path not in freshness:
+                freshness[path] = "captured" if downloaded else document.revision.check(document.original)
+            status = freshness[path]
+            if status not in {"current", "captured"}:
+                withheld[status] += 1
+                continue
+            if len(excerpt) > remaining:
+                withheld["output_budget"] += 1
+                continue
+            remaining -= len(excerpt)
+            items.append({
+                **link, "content": content, "score": score, "source_file": link["url"], "chunk_id": chunk_id,
+                "start_line": None, "end_line": None,
+                "provenance": {
+                    **document.describe(), "status": status, "excerpt_sha256": passage.sha256,
+                    "pages": list(passage.pages) if passage.pages is not None else None,
+                    "retrieval_method": getattr(result, "strategy", "unknown"),
+                },
+            })
+        return items, dict(withheld)
 
     @staticmethod
     def _safe_unlink(path: str) -> None:
@@ -657,10 +679,19 @@ class _SemantiscanResearchCorpus:
         self._ensure_backends()
         await self._api.create_collection(self.collection)
 
-    async def ingest(self, path: str) -> int:
+    async def ingest(self, path: str, *, max_bytes: int) -> ImportedDocument:
         self._ensure_backends()
-        result = await self._ingestor.ingest(Path(path), incremental=False)
-        return int(getattr(result, "chunks_stored", 0) or 0)
+        original = Path(path).resolve(strict=True)  # noqa: ASYNC240
+        with tempfile.TemporaryDirectory(prefix="wairu-research-") as private:
+            snapshot = Path(private) / f"document{Path(path).suffix}"
+
+            def stage():
+                with snapshot.open("xb") as destination:
+                    return DocumentRevision.read(original, max_bytes if max_bytes > 0 else -1, copy=destination)
+
+            revision = await asyncio.to_thread(stage)
+            result = await self._ingestor.ingest(snapshot, incremental=False)
+            return ImportedDocument.from_ingest(original, snapshot, revision, result)
 
     async def retrieve(self, *, query: str, top_k: int, strategy: str) -> list[Any]:
         self._ensure_backends()

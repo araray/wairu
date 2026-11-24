@@ -38,7 +38,10 @@ integrations for [semantiscan](https://github.com/araray/semantiscan)
   (`wairu mcp serve`).
 - **Deep research** (`wairu research`) — a research-tuned preset with a deduped
   citation ledger, opt-in per-run document ingestion, a claim-verification
-  pass, and cited-report export (`--output report.md`).
+  pass, and cited-report export (`--output report.md`). Imported passages carry
+  source and excerpt digests and page numbers when available. Fresh searches
+  withhold passages from changed local originals and identify downloaded copies
+  as captures.
 - **Long-term memory** (opt-in) — cross-session episodic/semantic memory backed
   by semantiscan, recalled into context before each turn.
 - **Personas & skills** (opt-in) — named prompt/model/toolset bundles (F7) and
@@ -66,6 +69,7 @@ pip install -e .
 
 # With optional extras
 pip install -e ".[rag]"     # semantiscan-backed memory / retrieval
+pip install -e ".[research]" # PDF, EPUB and HTML ingestion for research mode
 pip install -e ".[mcp]"     # MCP client + server (mcp SDK)
 pip install -e ".[all]"     # everything, including dev tooling
 ```
