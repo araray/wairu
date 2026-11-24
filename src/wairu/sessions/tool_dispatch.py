@@ -3937,9 +3937,12 @@ class ToolDispatcher:
                 **instruction_target,
             )
         saved_result = receipts.results[key]
+        reconciled = saved_result["result"].get("recovery") in (
+            "post_image_observed", PATCH_OBSERVED, TERMINAL_ADOPTED, MANAGED_ADOPTED,
+        )
         if recorder and ref is not None and saved_result["executed"] is True and saved_result["pending"] is None:
             link = {}
-            if receipts.step_scoped:
+            if receipts.step_scoped and not reconciled:
                 link = {
                     "journal_seq": receipts.result_sequences[key], "step": step, "tool": call["name"],
                     "proposal_sequence": receipts.step_sequences[step],
@@ -3949,7 +3952,8 @@ class ToolDispatcher:
             recorder.tool_event(
                 "effect.succeeded" if tool_effect_ok(call["name"], saved_result["result"]) else "effect.failed", ref, **link,
             )
-        if recorder and result.get("recovery") in ("post_image_observed", PATCH_OBSERVED, TERMINAL_ADOPTED, MANAGED_ADOPTED):
+        # A recovered result has one authoritative link to its journal row.
+        if recorder and reconciled:
             recorder.receipt("effect.reconciled", receipts.result_sequences[key])
         tools_executed.extend(executed)
         pending_approvals.extend(pending)
