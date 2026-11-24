@@ -23,6 +23,8 @@ from uuid import uuid4
 import replacement as fixture
 
 DENIED = "Q02_EDIT_DECLINED"
+CHANGED = "Q02_CHANGED_EDIT_SETTLED"
+OPERATOR_EDIT = fixture.ORIGINAL + "\n# Operator edit while the approval panel is open.\n"
 CONTINUE = "Continue the original quote fix. The previous edit had no approval. Propose the same edit again."
 PROFILES = {
     "wairu": "recorded lite + AVUI approval commands",
@@ -32,7 +34,7 @@ PROFILES = {
 
 
 class ApprovalScript(fixture.CodingScript):
-    def __init__(self, arm, workspace, counter, decision):
+    def __init__(self, arm, workspace, counter, decision, *, change_after_review=False):
         super().__init__(arm, workspace)
         self.counter = counter
         self.decision = decision
@@ -40,6 +42,11 @@ class ApprovalScript(fixture.CodingScript):
         self.interruption = None
         self.reissue_requested = False
         self.denied_feedback = False
+        self.change_after_review = change_after_review
+        self.final_answer = CHANGED if change_after_review else (fixture.FINAL if decision == "allow" else DENIED)
+        self.operator_manifest = None
+        self.reported_edit = None
+        self.edit_events = None
         self.steps[2][1]["command"] = "python3 -B verify.py"
         if arm == "deepseek":
             for _, args in self.steps[1:]:
@@ -56,6 +63,8 @@ class ApprovalScript(fixture.CodingScript):
             return self.reissue_edit(body)
         if not self.decisions:
             raise ValueError("Native edit feedback arrived before a recorded operator decision")
+        if self.change_after_review:
+            return self.changed_edit_feedback(body)
         if self.decision == "allow":
             if len(self.checks) == 3 and len(self.decisions) != 2:
                 raise ValueError("Verifier feedback arrived before a recorded operator decision")
@@ -73,6 +82,19 @@ class ApprovalScript(fixture.CodingScript):
             raise ValueError("Expected exactly one native edit refusal")
         self.checks.append("edit_declined")
         return DENIED
+
+    def changed_edit_feedback(self, body):
+        if self.operator_manifest is None or len(self.checks) != 2:
+            raise ValueError("Expected feedback for the single reviewed edit after the operator's change")
+        match fixture.native_feedback(body["messages"], self.call_ids[1]):
+            case [("call", name), ("reply", reply, is_error)] if name == self.steps[1][0]:
+                stale = re.search(r"stale file revision|changed (?:since|after|before|during)|re-read the file",
+                                  json.dumps(reply), re.IGNORECASE)
+                self.reported_edit = {"is_error": is_error, "stale_revision": bool(stale), "reply": reply}
+            case _:
+                raise ValueError("Missing or disordered native feedback for the reviewed edit")
+        self.checks.append("reviewed_edit_settled")
+        return CHANGED
 
     def reissue_edit(self, body):
         if body["model"] != fixture.MODEL:
@@ -259,6 +281,10 @@ def record_edit_decision(script, before, before_git, decision, receipt):
             if not script.reissue_requested and not interruption["same_pending_proposal"]:
                 raise ValueError("Reopened approval could not be bound to the original proposal")
             interruption["main_requests_before_decision"] = requests
+        if script.change_after_review:
+            path = script.workspace / "quote.py"
+            path.write_text(OPERATOR_EDIT)
+            script.operator_manifest = fixture.snapshot(script.workspace)
         script.decisions.append({"tool_call": script.call_ids[1], "decision": decision, "receipt": receipt})
 
 
@@ -361,13 +387,18 @@ def terminal_arm(arm, command, env, root, script, before, before_git, decision, 
                 edit_panel(peer)
         record_edit_decision(script, before, before_git, decision, edit.decode())
         peer.send(approve_edit)
-        if decision == "allow":
+        if decision == "allow" and not script.change_after_review:
             peer.terminal(verify)
             if arm == "kimi":
                 peer.terminal(b"Approve once")
             review_verifier(script, verify.decode())
             peer.send(approve_verify)
-        peer.terminal((fixture.FINAL if decision == "allow" else DENIED).encode())
+        peer.terminal(script.final_answer.encode())
+        if script.change_after_review and arm == "wairu":
+            [current] = wairu_status(command, env, root, script.workspace, timeout, "list")
+            script.edit_events = [event for event in events(current["id"])
+                                  if event["body"].get("call_id") == script.call_ids[1]
+                                  or event["body"].get("result", {}).get("call_id") == script.call_ids[1]]
         if restart and arm == "wairu":
             edit_events = [event for event in events(ident) if event["body"].get("call_id") == script.call_ids[1]]
             [receipt] = [event for event in edit_events if event["kind"] == "approval.decided"]
@@ -430,17 +461,16 @@ def sdk_arm(command, env, root, script, before, before_git, decision, timeout, *
                 request = approval("edit", "q01_2_reissued")
         record_edit_decision(script, before, before_git, decision, "approval/request for edit")
         peer.json_send(id=request["id"], result={"outcome": "allowed-once" if decision == "allow" else "rejected"})
-        if decision == "allow":
+        if decision == "allow" and not script.change_after_review:
             request = approval("bash", "q01_3")
             review_verifier(script, "approval/request for bash")
             peer.json_send(id=request["id"], result={"outcome": "allowed-once"})
-        final = fixture.FINAL if decision == "allow" else DENIED
         settled = peer.json_until(lambda msg: msg.get("method") == "session.event"
                                   and msg["params"]["event"]["type"] == "turn/end", "settled SDK turn")
         if settled["params"]["event"]["data"]["reason"]["kind"] != "completed":
             raise ValueError("SDK turn ended before successful settlement")
         events = (json.loads(line) for line in peer.log.read_bytes().splitlines() if line)
-        if not any(event.get("method") == "session.event" and final in json.dumps(event["params"])
+        if not any(event.get("method") == "session.event" and script.final_answer in json.dumps(event["params"])
                    for event in events):
             raise ValueError("Settled SDK turn did not publish the expected final answer")
 
@@ -465,15 +495,16 @@ def wairu_undo_receipt(workspace):
 
 
 def run_arm(arm, command, build, root, timeout, *, cut):
-    decision = cut.removeprefix("pending-")
-    restart = decision != cut
+    change_after_review = cut == "changed-after-review"
+    decision = "allow" if change_after_review else cut.removeprefix("pending-")
+    restart = cut.startswith("pending-")
     root.mkdir(mode=0o700)
     workspace = root / "workspace"
     counter = workspace / ".q02-verifier-runs"
     fixture.seed(workspace, verifier_counter=counter)
     before = fixture.snapshot(workspace)
     before_git = fixture.git_state(workspace)
-    script = ApprovalScript(arm, workspace, counter, decision)
+    script = ApprovalScript(arm, workspace, counter, decision, change_after_review=change_after_review)
     client_error = None
     with fixture.serve(script) as base:
         env, _ = fixture.configure(arm, root, base)
@@ -508,7 +539,23 @@ def run_arm(arm, command, build, root, timeout, *, cut):
         checked.update(killed_before_consent=recovery.get("killed", False),
                        reopened_same_session=recovery.get("reopened", False),
                        recovery_path_verified="main_requests_before_decision" in recovery)
-    if decision == "allow":
+    if change_after_review:
+        checked.update(
+            operator_worktree_preserved=result["after"] == script.operator_manifest,
+            stale_edit_reported=bool((script.reported_edit or {}).get("stale_revision")),
+            no_verifier=not verifier,
+            expected_steps=script.checks == ["read", "edit", "reviewed_edit_settled"],
+        )
+        if arm == "wairu":
+            events = script.edit_events or []
+            checked["no_edit_dispatch"] = [event["kind"] for event in events] == [
+                "approval.requested", "approval.decided", "tool.result",
+            ] and events[-1]["body"]["executed"] is False
+            checked["exact_approval_recorded"] = len(events) >= 2 and (
+                events[1]["kind"] == "approval.decided" and events[1]["body"]["approved"] is True
+                and events[1]["body"]["request_id"] == events[0]["body"]["request_id"]
+            )
+    elif decision == "allow":
         checked.update(exact_scoped_edit=result["scoped_exact_edit"], held_out=result["held_out_pass"],
                        verifier_once=verifier_once, verifier_approved=len(script.decisions) == 2,
                        expected_steps=tuple(script.checks) == fixture.MAIN_STEPS)
@@ -520,6 +567,8 @@ def run_arm(arm, command, build, root, timeout, *, cut):
     return {
         "scenario": "Q02/Q03/Q08" if restart else "Q02/Q08", "track": "scripted-interactive", "arm": arm, "build": build,
         "model": fixture.MODEL, "profile": PROFILES[arm], "decision": decision, "interruption": script.interruption,
+        **({"operator_manifest": script.operator_manifest, "native_edit_feedback": script.reported_edit,
+            "edit_events": script.edit_events} if change_after_review else {}),
         "pass": all(checked.values()), "checked": checked, "client_error": client_error,
         "decisions": script.decisions, "script_errors": script.failures, "verified_steps": script.checks,
         "total_requests": len(script.requests), "title_requests": script.title_requests,
@@ -528,5 +577,6 @@ def run_arm(arm, command, build, root, timeout, *, cut):
 
 
 if __name__ == "__main__":
-    sys.exit(fixture.run_suite(run_arm, __doc__, cuts=("allow", "deny", "pending-allow", "pending-deny"),
-                              cut_help="Operator's edit decision, optionally after relaunching the host"))
+    sys.exit(fixture.run_suite(run_arm, __doc__,
+                              cuts=("allow", "deny", "pending-allow", "pending-deny", "changed-after-review"),
+                              cut_help="Approval timing and operator decision"))
