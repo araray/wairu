@@ -22,6 +22,7 @@ _TITLES = {
     "effect.reconciled": "Reconciled effect",
 }
 _CURSOR_LIMIT = 2**63 - 1
+_CATALOG_STATES = ("advertised", "not_advertised", "resolved", "not_resolved")
 
 
 def _cursor(value):
@@ -35,6 +36,22 @@ def model_start_link(row, *, turn_bound):
     if not turn_bound or not _cursor(sequence) or not _cursor(attempt) or type(step) is not int or step < 0:
         raise ValueError("Invalid model start link")
     return {"kind": "attempt.started", "journal_seq": sequence, "attempt": attempt, "step": step}
+
+
+def proposal_link(row, *, turn_bound):
+    """Validate an optional proposal position without exposing the wire call ID."""
+    if row["kind"] != "call.proposed":
+        return None
+    if "catalog" in row and row["catalog"] not in _CATALOG_STATES:
+        raise ValueError("Invalid tool catalog observation")
+    fields = {"proposal_sequence", "step", "invocation"}
+    if not fields & row.keys():
+        return None
+    if (not turn_bound or not fields <= row.keys() or not _cursor(row.get("call"))
+            or not _cursor(row["proposal_sequence"]) or not _cursor(row["invocation"])
+            or type(row["step"]) is not int or not 0 <= row["step"] <= _CURSOR_LIMIT):
+        raise ValueError("Invalid recorded tool proposal link")
+    return {"proposal_sequence": row["proposal_sequence"], "step": row["step"], "invocation": row["invocation"]}
 
 
 def effect_link(row, *, turn_bound):

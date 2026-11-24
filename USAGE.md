@@ -2183,6 +2183,25 @@ own entry. Missing or mismatched receipts show as unavailable.
 one directly with `wairu trace effect FILE JOURNAL_SEQUENCE --tree`, or with
 `/trace effect FILE JOURNAL_SEQUENCE` in either terminal. Omit `--tree` for JSON.
 
+### Explain one tool call
+
+List the observed calls in a capture, then use its call number to inspect the
+proposal, catalog observation, policy decisions, and invocation.
+
+```sh
+wairu trace explain turn.jsonl --tree
+wairu trace explain turn.jsonl 2 --tree
+```
+
+Use `/trace explain FILE [CALL]` in either composer. For a recorded call, the
+original workspace journal supplies the verified proposal position, approval,
+invocation start, and settled result. The same capture can show a pending
+approval now and the result after the coordinator restarts. Shell exit codes
+and recorded stalls are shown when the corresponding receipt is available.
+Worker calls use the worker's verified swarm admission. Older captures with
+effect links can recover a proposal position from those links. Shareable
+captures show their recorded call phases with private evidence redacted.
+
 ### Investigate a turn across captures
 
 From the original workspace, select the private captures for the same recorded

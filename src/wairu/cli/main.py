@@ -567,6 +567,11 @@ def trace(
         if action == "show" and left is None and right is None:
             summary = read_trace_report(path)
             typer.echo(format_trace_report(summary) if tree else json.dumps(summary, indent=2))
+        elif action == "explain" and right is None:
+            from wairu.sessions.trace_explain import explain_trace_call, format_trace_explanation
+
+            explanation = explain_trace_call(path, left)
+            typer.echo(format_trace_explanation(explanation) if tree else json.dumps(explanation, indent=2))
         elif action == "diff" and left is not None and right is not None:
             comparison = compare_contexts(inspect_trace(path, include_context=True), left, right)
             typer.echo(format_context_diff(comparison) if tree else json.dumps(comparison, indent=2))

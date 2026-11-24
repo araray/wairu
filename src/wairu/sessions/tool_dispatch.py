@@ -3532,6 +3532,15 @@ class ToolDispatcher:
         recorder = self._recorder
         ref = None
         definition, source = self._resolve_tool(call["name"], tool_entries)
+        if recorder:
+            binding = {}
+            if receipts.step_scoped and step in receipts.step_sequences:
+                position = next((i for i, proposal in enumerate(receipts.steps[step]["calls"], 1)
+                                 if proposal["id"] == call_id), None)
+                if position is not None:
+                    binding = {"step": step, "proposal_sequence": receipts.step_sequences[step], "invocation": position}
+            catalog = self._trace_catalog(call["name"], definition, advertised_names)
+            ref = recorder.propose(call["name"], catalog=catalog, **binding)
         from wairu.plugins.swarm import NestedReviewSource
 
         program = None
@@ -3550,8 +3559,6 @@ class ToolDispatcher:
 
                 if receipts.budget_id:
                     await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)
-                if recorder:
-                    ref = recorder.propose(call["name"])
 
                 async def approve(tool, arguments, preview):
                     return await self._request_approval(
@@ -3640,8 +3647,6 @@ class ToolDispatcher:
                 else:
                     if receipts.budget_id:
                         await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)
-                    if recorder:
-                        ref = recorder.propose(call["name"])
                     payload = await wait_for_question(receipts, step, call, spec, question_prompt)
                     result.update(success=True, result=payload)
                     executed.append(result)
@@ -3709,8 +3714,6 @@ class ToolDispatcher:
                 (result,) = await self._moderation_blocked_round([call], moderation_reason)
             else:
                 await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)
-                if recorder:
-                    ref = recorder.propose(call["name"])
                 try:
                     if definition is FINDING_TOOL:
                         result = await file_finding(receipts, step, call)
@@ -3747,8 +3750,6 @@ class ToolDispatcher:
                         require_no_cancel(db, receipts.workspace, receipts.id, "effect.started")
 
                 await asyncio.to_thread(check_cancel)
-            if recorder:
-                ref = recorder.propose(call["name"])
             (result,) = await self._execute_tool_round(
                 [call], tool_entries, advertised_names=advertised_names, tools_executed=executed,
                 pending_approvals=pending, receipts=receipts, step=step, trace_ref=ref, repeat_read=read_proof,
@@ -3818,8 +3819,6 @@ class ToolDispatcher:
                 if receipts.budget_id:
                     await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)
                 result = await self._confirm_editor_handoff(receipts, step, call, definition, offer)
-                if recorder:
-                    ref = recorder.propose(call["name"])
             elif patch_proof := proof.get("patch_files"):
                 patch = bound_patch(definition)
                 checkout = receipts.worker.checkout if isinstance(receipts, RecordedWorkerTurn) else None
@@ -3837,8 +3836,6 @@ class ToolDispatcher:
         elif moderation_reason is not None:
             (result,) = await self._moderation_blocked_round([call], moderation_reason)
         else:
-            if recorder:
-                ref = recorder.propose(call["name"])
             (result,) = await self._execute_tool_round(
                 [call],
                 tool_entries,
@@ -3866,7 +3863,8 @@ class ToolDispatcher:
                 pending=pending[0] if pending else None,
                 **instruction_target,
             )
-        if recorder and ref is not None and executed:
+        saved_result = receipts.results[key]
+        if recorder and ref is not None and saved_result["executed"] is True and saved_result["pending"] is None:
             link = {}
             if receipts.step_scoped:
                 link = {
@@ -3876,7 +3874,7 @@ class ToolDispatcher:
                     "approval_sequence": receipts.approval_sequences.get(key),
                 }
             recorder.tool_event(
-                "effect.succeeded" if tool_effect_ok(call["name"], result) else "effect.failed", ref, **link,
+                "effect.succeeded" if tool_effect_ok(call["name"], saved_result["result"]) else "effect.failed", ref, **link,
             )
         if recorder and result.get("recovery") in ("post_image_observed", PATCH_OBSERVED, TERMINAL_ADOPTED, MANAGED_ADOPTED):
             recorder.receipt("effect.reconciled", receipts.result_sequences[key])
@@ -3963,6 +3961,14 @@ class ToolDispatcher:
         await self._emit_tool_activity(name, arguments, "success" if result["success"] else "error")
         return {"tool_name": name, "call_id": call_id, **result}
 
+    @staticmethod
+    def _trace_catalog(name, definition, advertised_names):
+        if definition is None:
+            return "not_resolved"
+        if advertised_names is None:
+            return "resolved"
+        return "advertised" if name in advertised_names else "not_advertised"
+
     async def _execute_tool_round(
         self,
         tool_calls: list[dict[str, Any]],
@@ -3988,8 +3994,10 @@ class ToolDispatcher:
         round_results: list[dict[str, Any]] = []
         recorder = self._recorder
         for call in tool_calls:
-            ref = (trace_ref if trace_ref is not None else recorder.propose(call["name"])) if recorder else 0
             tool_def, tool_source = self._resolve_tool(call["name"], tool_entries)
+            ref = trace_ref
+            if recorder and ref is None:
+                ref = recorder.propose(call["name"], catalog=self._trace_catalog(call["name"], tool_def, advertised_names))
             if tool_def is None:
                 if recorder:
                     recorder.tool_event("call.unknown", ref)

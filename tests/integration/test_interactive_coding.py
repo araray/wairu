@@ -958,6 +958,43 @@ def test_attached_terminal_archives_the_reviewed_unknown_effect(workspace, monke
     assert (workspace / "answer.py").read_text() == "value = 2\n"
 
 
+def test_original_trace_explains_an_approval_before_and_after_restart(workspace, monkeypatch):
+    from wairu.sessions.trace_explain import explain_trace_call
+
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(workspace))
+    captures = workspace / "trace captures"
+    captures.mkdir()
+    profile = ["run", "--engine", "lite", "--no-tui", "--trace-dir", str(captures)]
+    process, _, output = _start(workspace, [*profile, "--record-turns", "--session", "owner"], initial=True)
+    try:
+        turn = _eventually(process, output, lambda: _pending(workspace))
+        [request] = turn.status()["pending_approvals"]
+        [path] = captures.glob("*.jsonl")
+
+        def captured_patch():
+            listing = explain_trace_call(path)
+            return next((str(row["call"]) for row in listing["calls"] if row["tool"] == "patch_file"), None)
+
+        selector = _eventually(process, output, captured_patch)
+        pending = _command(["trace", "explain", str(path), selector])
+        assert pending["catalog"] == "advertised" and pending["journal"]["disposition"] == "approval_pending"
+        assert pending["journal"]["events"][0]["sequence"] == request["sequence"]
+    finally:
+        _stop(process, output)
+    original = path.read_bytes()
+    decide_interactive_approval(turn.journal, str(workspace), turn.id, turn.parent,
+                                request["request_id"], turn.tail, True)
+    assert "Verified the edit." in _complete(workspace, [*profile, "--resume-turn", turn.id])
+    after = _command(["trace", "explain", str(path), selector])
+    assert not after["capture_closed"] and after["journal"]["disposition"] == "succeeded"
+    assert [event["kind"] for event in after["journal"]["events"]] == [
+        "approval.requested", "approval.decided", "effect.started", "tool.result",
+    ]
+    assert after["journal"]["proposal"] == pending["journal"]["proposal"] and original == path.read_bytes()
+    assert (workspace / "answer.py").read_text() == "value = 2\n"
+
+
 def test_interactive_pending_preview_survives_death_and_rejects_changed_file(workspace, monkeypatch):
     monkeypatch.chdir(workspace)
     monkeypatch.setenv("HOME", str(workspace))

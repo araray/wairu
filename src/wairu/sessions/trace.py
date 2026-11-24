@@ -47,6 +47,7 @@ from wairu.sessions.trace_links import (
     format_effect_link,
     inspect_local_effect,
     model_start_link,
+    proposal_link,
 )
 from wairu.sessions.trace_liveness import WRITER_LOCK, hold_writer_lock
 from wairu.sessions.trace_provider import ProviderProjection, provider_fields, validate_scope
@@ -448,13 +449,16 @@ class TraceRecorder:
     def round_rejected(self) -> None:
         self._event("round.rejected", attempt=self._attempt)
 
-    def propose(self, name: str) -> int:
+    def propose(self, name: str, *, catalog=None, step=None, proposal_sequence=None, invocation=None) -> int:
         self._call += 1
         self._event(
             "call.proposed",
             attempt=self._attempt,
             call=self._call,
             tool=name if name in PUBLIC_TOOLS else "other",
+            **({"catalog": catalog} if catalog is not None else {}),
+            **({"step": step, "proposal_sequence": proposal_sequence, "invocation": invocation}
+               if self._turn and proposal_sequence is not None else {}),
         )
         return self._call
 
@@ -634,6 +638,7 @@ class TraceProjection:
         ) and (type(row.get("journal_seq")) is not int or row["journal_seq"] < 1):
             raise ValueError("invalid trace journal cursor")
         start_link = model_start_link(row, turn_bound=self.turn_id is not None)
+        proposal_link(row, turn_bound=self.turn_id is not None)
         if {"worker_input_basis", "worker_history_positions"} & row.keys():
             if self.worker is None or not self.context_comparison or start_link is None:
                 raise ValueError("Worker input basis requires an opted-in worker request start")
@@ -901,6 +906,12 @@ def inspect_trace_command(args: str) -> str:
     from wairu.sessions.trace_export import format_trace_report, read_trace_report
 
     parts = shlex.split(args)
+    if parts[:1] == ["explain"]:
+        from wairu.sessions.trace_explain import explain_trace_call, format_trace_explanation
+
+        if len(parts) not in (2, 3):
+            raise ValueError("Use /trace explain FILE [CALL]")
+        return format_trace_explanation(explain_trace_call(*parts[1:]))
     if parts and parts[0] in ("find", "queries"):
         from wairu.sessions.trace_find import trace_find_command
 

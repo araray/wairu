@@ -510,6 +510,7 @@ async def test_tool_audit_during_stream_keeps_the_last_assistant_block(tmp_path)
     ('"provider trace.jsonl"', "HTTP 429"),
     ('diff "provider trace.jsonl" 1 2', "schema changed"),
     ('tools "provider trace.jsonl" 2', "Declaration changed"),
+    ('explain "provider trace.jsonl" 1', "Tool lookup failed"),
     ('diff "preparation trace.jsonl" 1 2', "Omitted by history budget"),
     ('"exported trace.jsonl"', "Shareable trace"),
 ])
@@ -526,6 +527,14 @@ def test_real_terminal_inspects_a_provider_trace(tmp_path, subcommand, expected)
         write_context_trace(tmp_path / "preparation trace.jsonl", preparation=True)
     elif subcommand.startswith(("diff ", "tools ")):
         write_context_trace(path)
+    elif subcommand.startswith("explain "):
+        from wairu.sessions.trace import TraceRecorder
+
+        recorder = TraceRecorder(path)
+        with recorder.attempt(0, 0, 0):
+            call = recorder.propose("fixture_unknown_tool", catalog="not_resolved")
+            recorder.tool_event("call.unknown", call)
+        recorder.close(0)
     else:
         write_provider_trace(path)
     if "exported trace" in subcommand:

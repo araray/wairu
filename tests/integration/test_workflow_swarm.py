@@ -272,6 +272,20 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
                                     "approval_sequence": receipts["step.decided"],
                                     "start_sequence": receipts["step.started"]}
         assert not any(source["unavailable_links"] or source["unlinked_routes"] for source in joined["captures"])
+        from wairu.sessions.trace_explain import explain_trace_call
+
+        scope = {"journal": journal, "workspace": str(root)}
+        indexed_calls = [(capture, item) for capture in paths
+                         for item in explain_trace_call(capture, **scope)["calls"] if item["tool"] == "read_file_lines"]
+        assert indexed_calls
+        outcomes = []
+        for capture, item in indexed_calls:
+            explained = explain_trace_call(capture, str(item["call"]), **scope)
+            assert explained["journal"]["state"] == "verified"
+            outcomes.append(explained["journal"]["disposition"])
+        assert "succeeded" in outcomes and set(outcomes) <= {"succeeded", "failed", "skipped"}
+        if cut == "in_flight":
+            assert "failed" in outcomes
         assert all(("http_bodies" in read_trace_report(path)) == retain_worker_bodies for path in paths)
         if retain_worker_bodies:
             assert all(source["http_bodies"]["version"] == 1 for source in joined["captures"])
