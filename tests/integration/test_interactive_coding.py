@@ -1795,6 +1795,50 @@ def test_attached_steering_preserves_an_exact_pending_patch_approval(workspace, 
         _stop(owner, output)
 
 
+def test_avui_owner_steers_the_next_step_while_approval_stays_pending(workspace):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    (workspace / "steer-approval").touch()
+    launch = """import sys
+from pathlib import Path
+from threading import Event
+from tests.integration.test_interactive_coding import _interactive_host
+_interactive_host(Path.cwd(), sys.argv[1:], None, Event(), None, False, terminal=True)
+"""
+    command = [sys.executable, "-c", launch, "run", "--engine", "lite", "--record-turns",
+               "--session", "owner", "--tui-backend", "avui"]
+    original = []
+
+    def send_correction():
+        turn = _turn(workspace)
+        assert turn.opened["owner_steering"] is True and not turn.attached_steering
+        original.append((turn.id, turn.tail, turn.status()["pending_approvals"]))
+        return f"/steer {FIRST_STEER}\r".encode()
+
+    def authorize_original_patch():
+        turn = _turn(workspace)
+        assert original == [(turn.id, turn.tail, turn.status()["pending_approvals"])]
+        assert (workspace / "answer.py").read_text() == "value = 1\n"
+        return b"/allow 1\r"
+
+    run_terminal_case(
+        command, {**os.environ, "TERM": "xterm-256color", "HOME": str(workspace),
+                  "XDG_DATA_HOME": str(workspace / ".local/share")},
+        [(b"Enter sends", PROMPT.encode() + b"\r"), (b"/allow 1", send_correction),
+         (b"queued for the next model step", authorize_original_patch), (b"/allow 2", b"/allow 2\r"),
+         (b"Verified the edit.", b"/quit\r")],
+        cwd=workspace, dimensions=(24, 80), line_input=False,
+    )
+    turn = _turn(workspace)
+    assert original[0][0] == turn.id and turn.closed["response"] == "Verified the edit."
+    [correction] = turn.steering_steps[2]
+    assert correction["text"] == FIRST_STEER
+    assert (workspace / "steered-feedback").exists()
+    assert (workspace / "answer.py").read_text() == "value = 2\n"
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+
+
 def _question_profile(workspace):
     with (workspace / "fixture.toml").open("a") as config:
         config.write("\n[wairu.protocol]\ninteractive_questions=true\ntool_loop='coding'\n")

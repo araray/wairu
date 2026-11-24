@@ -70,6 +70,64 @@ async def test_composer_can_submit_review_and_decide_exact_pending_request():
     assert list(b.content for b in host.model.blocks).count("Checking.") == 2
 
 
+async def test_owner_steering_recovers_lost_acknowledgement_without_retargeting(tmp_path, monkeypatch):
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.turn_steering import bind_steering, queue_steering, queued_steering
+
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    turns, written = [], []
+
+    class Session(ReviewSession):
+        async def _chat(self, prompt):
+            turn = CodingReceipts(journal, workspace, parent="owner")
+            await turn.open_interactive(llmcore_session_id="owner", display_prompt=prompt, owner_steering=True)
+            turns.append(turn)
+            await self.ui.recorded_turn_started(turn)
+            await self.ui.approve(SimpleNamespace(name="patch_file"), {"path": prompt})
+            selection = queued_steering(turn)
+            await turn.add(
+                "attempt.started", "0", step=0, steering=selection,
+                before_insert=lambda db: bind_steering(db, turn, 0, selection),
+            )
+            await turn.add("attempt.settled", "0", step=0, calls=[], text="Done", history="proof")
+            await turn.add("turn.closed", "", response="Done")
+
+    def lose_ack(*args):
+        written.append(queue_steering(*args))
+        raise OSError("Reply lost after commit")
+
+    monkeypatch.setattr("wairu.tui.avui_app.queue_steering", lose_ack)
+    host = WairuAvui(Session(), HeadlessBackend(HeadlessConfig(Size(80, 24))))
+    run = asyncio.create_task(host.run())
+
+    async def submit(text):
+        host.composer.set_text(text)
+        assert host.composer.submit()
+        await wait_for(lambda: not host.composer.submission_pending)
+
+    try:
+        await wait_for(lambda: host.composer.tree is not None)
+        await submit("first.py")
+        await wait_for(lambda: host.pending is not None)
+        draft = "/steer Keep the review focused."
+        await submit(draft)
+        assert host.composer.value == draft and not host.pending.done()
+        assert len(queued_steering(turns[0])) == 1
+        await submit("/deny 1")
+        await wait_for(lambda: host.turn.done())
+        await submit("second.py")
+        await wait_for(lambda: host.decision_id == 2 and host.pending is not None)
+        await submit(draft)
+        assert not host.composer.value and not host.pending.done()
+        assert len(written) == 1 and written[0]["turn_id"] == turns[0].id
+        assert turns[0].steering_steps[0][0]["command_id"] == written[0]["command_id"]
+        assert queued_steering(turns[1]) == []
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_composer_queues_only_submitted_prompts_and_can_remove_and_resume_them():
     active = asyncio.Event()
     sent = []

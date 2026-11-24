@@ -26,6 +26,7 @@ from wairu.host.client import attach_host
 from wairu.host.job_access import HostJobAccess, JobNotices, run_job_command
 from wairu.host.protocol import HostError
 from wairu.sessions.coding_archive import describe_archive
+from wairu.sessions.turn_steering import describe_steering
 from wairu.sessions.user_questions import (
     FORM_COMMANDS,
     QuestionFormDraft,
@@ -491,13 +492,7 @@ class TurnObserver:
 
     def _show_steering(self, receipt):
         self.steering = receipt
-        self.status.set_text({
-            "queued": "Steering queued for the next model step",
-            "admitted": "Steering included in the admitted request",
-            "delivered": "Steering delivered",
-            "unconfirmed": "Steering delivery unconfirmed",
-            "undelivered": "Turn ended before steering was delivered",
-        }[receipt["state"]])
+        self.status.set_text(describe_steering(receipt))
 
     async def _steer_turn(self, text):
         client = self._connected("turn.steer")

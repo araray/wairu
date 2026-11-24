@@ -57,6 +57,7 @@ from wairu.sessions.followups import format_followups, parse_queue_command
 from wairu.sessions.journal import default_journal
 from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.swarm_broadcast import format_broadcast
+from wairu.sessions.turn_steering import describe_steering, queue_steering, steering_status
 from wairu.sessions.user_questions import (
     FORM_COMMANDS,
     QuestionFormDraft,
@@ -93,6 +94,8 @@ class _ForegroundChat:
 
 
 class WairuAvui:
+    accepts_owner_steering = True
+
     def __init__(self, session: Any, backend: Any = None) -> None:
         self.session = session
         self._closing = False
@@ -150,6 +153,8 @@ class WairuAvui:
         self.session_selection = None
         self.foreground_job_id = None
         self.turn: asyncio.Task | None = None
+        self._steering_target = None
+        self._unconfirmed_steer = None
         recorded_queue = getattr(session, "recorded_followup_queue", None)
         self.followups = TerminalFollowups(recorded_queue() if callable(recorded_queue) else None)
         self.followup_action: asyncio.Task | None = None
@@ -227,6 +232,13 @@ class WairuAvui:
 
     def recorded_steering(self, row: dict) -> None:
         self._append_transcript_row(row)
+
+    async def recorded_turn_started(self, receipts):
+        owner = asyncio.current_task()
+        if owner is self.turn:
+            self._steering_target = (
+                (owner, receipts.journal, receipts.workspace, receipts.id) if receipts.steering_enabled else None
+            )
 
     def _append_transcript_row(self, row: dict) -> None:
         role = row.get("role")
@@ -373,6 +385,9 @@ class WairuAvui:
         elif token == "queue":
             args = command.split(maxsplit=1)
             self._start_queue_action(self._queue_command, done, args[1] if len(args) > 1 else "")
+            return
+        elif token == "steer":
+            self._start_steering(command, done)
             return
         elif token == "compact" and (chat := self._foreground_chat) is not None:
             parts = command.split(maxsplit=1)
@@ -630,6 +645,53 @@ class WairuAvui:
             else:
                 self._start_foreground_chat(self._process, draft, predict=True)
         done(True, "")
+
+    def _start_steering(self, command, done):
+        parts = command.split(maxsplit=1)
+        if len(parts) != 2:
+            self._reject_steering("Use /steer TEXT to guide the active recorded Lite turn", done)
+            return
+        text = parts[1]
+        target = self._steering_target
+        if self._unconfirmed_steer is not None and self._unconfirmed_steer[2] == text:
+            attempt = self._unconfirmed_steer
+        elif target is not None and target[0] is self.turn and not target[0].done():
+            attempt = (target, uuid4().hex, text)
+        else:
+            self._reject_steering("No active recorded Lite turn that supports steering", done)
+            return
+        action = asyncio.create_task(self._submit_steering(attempt, done))
+        self.member_actions.add(action)
+        action.add_done_callback(self.member_actions.discard)
+
+    async def _submit_steering(self, attempt, done):
+        (owner, journal, workspace, turn_id), command_id, text = attempt
+        active = owner is self.turn and not owner.done()
+
+        def send():
+            if active:
+                return queue_steering(journal, workspace, turn_id, command_id, None, text)
+            with journal.transaction() as db:
+                if receipt := steering_status(db, workspace, turn_id, command_id):
+                    return receipt
+            raise ValueError("The selected turn ended before steering was queued")
+
+        try:
+            receipt = await asyncio.to_thread(send)
+        except (OSError, sqlite3.Error):
+            self._unconfirmed_steer = attempt
+            self._reject_steering("Steering receipt unavailable. Repeat the unchanged /steer command", done)
+        except ValueError as exc:
+            self._unconfirmed_steer = None
+            self._reject_steering(str(exc), done)
+        else:
+            self._unconfirmed_steer = None
+            self.notices.announce(describe_steering(receipt))
+            done(True, "")
+
+    def _reject_steering(self, message, done):
+        self.notices.announce(message, NotificationSeverity.WARNING)
+        done(False, message)
 
     def _cancel_turn(self, turn):
         if turn is not None and not turn.done():

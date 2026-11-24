@@ -1165,6 +1165,13 @@ class REPLSession:
             editor_patch = self._tool_dispatcher.editor_patch_admission(receipts.workspace) if editor_guard and not planning else None
             program_profile = None if planning else await self._tool_dispatcher.program_admission(receipts.workspace)
             task_policy = None if planning else self._tool_dispatcher.recorded_task_policy()
+            steering = {}
+            attached = self.accepts_attached_prompts
+            if (
+                (attached or getattr(self._ui, "accepts_owner_steering", False) is True)
+                and self._tool_dispatcher.supports_attached_steering()
+            ):
+                steering["attached_steering" if attached else "owner_steering"] = True
             await receipts.open_interactive(
                 submission=submission,
                 llmcore_session_id=self.llmcore_session_id,
@@ -1177,8 +1184,7 @@ class REPLSession:
                    if not planning and self._tool_dispatcher.tool_schema_budget else {}),
                 binding=self._recorded_binding(RECORDED_PROJECT_BINDING, frozen_swarm_preset=frozen_swarm_preset),
                 archive_history_digest=history.pop("archive_digest"), history=history,
-                **({"attached_steering": True} if self.accepts_attached_prompts
-                   and self._tool_dispatcher.supports_attached_steering() else {}),
+                **steering,
                 **questions,
                 **({"editor_buffer_guard": True} if editor_guard else {}),
                 **({"editor_patch": editor_patch} if editor_patch else {}),
@@ -1354,7 +1360,7 @@ class REPLSession:
                         **receipts.question_markers,
                         **({"tool_stop": turn.tool_stop} if turn.tool_stop else {}),
                         **({"before_insert": lambda db: require_steering_drained(db, receipts)}
-                           if receipts.attached_steering else {}),
+                           if receipts.steering_enabled else {}),
                     )
                 except SteeringAdvanced:
                     continue

@@ -5327,6 +5327,7 @@ message to the agent.
 | `/resume [n\|id]` | | List recent llmcore sessions or re-attach to one |
 | `/tools` | `all`, `explain TOOL`, `search TERMS`, `sources [SOURCE]`, `saved [TURN [SEQUENCE]]` | Inspect live or recorded tool inventories and integration readiness |
 | `/queue [list\|pause\|resume\|remove ID]` | | Manage next-turn prompts in the AVUI terminal |
+| `/steer TEXT` | | Guide the next model step of an active recorded Lite turn |
 | `/undo` | | Revert the most recent file mutation |
 | `/cost` | | Token usage and estimated cost for the session |
 | `/memory [...]` | | Inspect [long-term memory](#long-term-memory) (F6) |
@@ -5353,6 +5354,20 @@ can run. Each queued ID becomes the native turn ID at admission, so recovery
 can resume an admitted prompt in place. In an unrecorded session the queue
 lives in the open AVUI conversation. Use `/sessions` to switch conversations
 while a recorded queue is waiting.
+
+### Steer the active turn in AVUI
+
+On a recorded Lite turn with a compatible native session, submit `/steer TEXT`
+in the owning terminal. Wairu queues the correction for the next model step
+of that turn. The in-flight request and any pending approval keep their
+original input. A queued correction can also continue a turn that reaches a
+natural stop. Plain prompts still enter the next-turn queue.
+
+The owner can steer without a companion host. For steering from an attached
+terminal, enable `accept_attached_prompts = true` in `[wairu.protocol]` when
+starting the turn. Each turn accepts up to eight corrections of up to 4,096
+UTF-8 bytes each. If the receipt is unavailable, repeat the unchanged
+`/steer` command to check the original submission.
 
 In AVUI, including attached turns, job completions and requests for attention
 appear as brief alerts while you work. `/notices` opens their recent history

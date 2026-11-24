@@ -8,11 +8,13 @@ import pytest
 from wairu.host.protocol import HostError
 from wairu.host.service import HostService
 from wairu.sessions.coding_receipts import CodingReceipts
-from wairu.sessions.journal import SessionJournal
+from wairu.sessions.journal import JournalConflict, SessionJournal
 from wairu.sessions.turn_steering import (
     MAX_STEERS_PER_TURN,
     SteeringAdvanced,
     bind_steering,
+    install_steering_inbox,
+    queue_steering,
     queued_steering,
     require_steering_drained,
     with_steering_guidance,
@@ -93,3 +95,44 @@ async def test_steering_has_a_bounded_queue_and_finishes_with_the_original_turn(
     assert full.value.error["code"] == "busy"
     await turn.add("archive.requested", "", reviewed_at=turn.tail)
     assert host.call("turn.steer", last)["state"] == "undelivered"
+
+
+async def test_owner_steering_installs_its_fence_without_granting_companion_writes(tmp_path):
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    with journal.transaction(write=True) as db:
+        install_steering_inbox(db)
+    turn = CodingReceipts(journal, workspace, parent="owner")
+    await turn.open_interactive(llmcore_session_id="owner", display_prompt="Start", owner_steering=True)
+    assert turn.steering_enabled and not turn.attached_steering
+
+    with pytest.raises(sqlite3.IntegrityError, match="compatible owner"):
+        journal.append(
+            stream=turn.id, workspace=workspace, parent=turn.parent, category=turn.category,
+            expected_tail=turn.tail, command="old-start", kind="attempt.started", body={"step": 0},
+        )
+    await turn.add("attempt.started", "0", step=0, steering=[])
+    await turn.add("attempt.settled", "0", step=0, calls=[], text="Initial reply", history="proof")
+    command, text = uuid4().hex, "Local correction."
+    submitted = queue_steering(journal, workspace, turn.id, command, None, text)
+    assert submitted["state"] == "queued" and submitted["at"] == turn.tail
+    host = HostService(journal, workspace)
+    remote = {"turn_id": turn.id, "command_id": uuid4().hex, "at": turn.tail, "text": "From a companion."}
+    with pytest.raises(HostError, match="not enabled attached steering"):
+        host.call("turn.steer", remote)
+    with pytest.raises(HostError) as missing_cursor:
+        host.call("turn.steer", {**remote, "at": None})
+    assert missing_cursor.value.error["code"] == "invalid_params"
+
+    selection = queued_steering(turn)
+    assert selection == [{"command_id": command, "text": text}]
+    await turn.add(
+        "attempt.started", "1", step=1, steering=selection,
+        before_insert=lambda db: bind_steering(db, turn, 1, selection),
+    )
+    await turn.add("attempt.settled", "1", step=1, calls=[], text="Corrected reply", history="proof")
+    await turn.add("turn.closed", "", response="Corrected reply")
+    turn.load()
+    assert turn.status()["steering"] == [{"step": 1, "commands": [command]}]
+    assert queue_steering(journal, workspace, turn.id, command, None, text)["state"] == "delivered"
+    with pytest.raises(JournalConflict, match="ended before steering was queued"):
+        queue_steering(journal, workspace, turn.id, uuid4().hex, None, text)

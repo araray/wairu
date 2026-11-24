@@ -116,7 +116,8 @@ wairu run --provider deepseek --model deepseek-chat
 
 In the AVUI terminal, press Enter during a chat turn to queue a separate
 follow-up. `/queue` lists waiting prompts and their controls. Recorded Lite
-sessions keep their follow-ups across restarts.
+sessions keep their follow-ups across restarts. Use `/steer TEXT` to guide
+the next model step of the active recorded Lite turn.
 
 Enter `/tasks` or `/task` to see this conversation's jobs and swarm batches.
 In AVUI, Enter opens live job output or a swarm roster that updates while the

@@ -586,6 +586,10 @@ class CodingReceipts(JournalWriter):
                 version not in _INTERACTIVE_VERSIONS or body["attached_steering"] is not True
             ):
                 raise ValueError("Invalid attached steering profile")
+            if "owner_steering" in body and (
+                version not in _INTERACTIVE_VERSIONS or body["owner_steering"] is not True
+            ):
+                raise ValueError("Invalid owner steering profile")
             if "editor_buffer_guard" in body and (
                 version not in _INTERACTIVE_VERSIONS or body["editor_buffer_guard"] is not True
             ):
@@ -656,7 +660,7 @@ class CodingReceipts(JournalWriter):
             if self.headless_program and self.program_admission is None:
                 raise ValueError("The headless program capability has no admission receipt")
             self._check_question_boundary(body)
-            if self.attached_steering:
+            if self.steering_enabled:
                 from wairu.sessions.turn_steering import MAX_STEERS_PER_TURN, validate_steer_text
 
                 step, steering = body["step"], body.get("steering")
@@ -1556,8 +1560,9 @@ class CodingReceipts(JournalWriter):
                 bind_followup(db, self.workspace, self.parent, self.id, body.get("display_prompt"), local_followup)
             if followup is not None:
                 bind_background_followup(db, self.workspace, self.parent, self.id, body.get("display_prompt"), followup)
-            if body.get("attached_steering") is True:
-                install_steering_inbox(db)
+            owner_steering = body.get("owner_steering") is True
+            if body.get("attached_steering") is True or owner_steering:
+                install_steering_inbox(db, owner=owner_steering)
             if body.get("interactive_questions") is True:
                 protect_question_profile(db, version=body.get("question_version"))
             if body.get("editor_buffer_guard") is True:
@@ -1634,6 +1639,10 @@ class CodingReceipts(JournalWriter):
     @property
     def attached_steering(self) -> bool:
         return self.interactive and self.opened.get("attached_steering") is True
+
+    @property
+    def steering_enabled(self) -> bool:
+        return self.attached_steering or (self.interactive and self.opened.get("owner_steering") is True)
 
     @property
     def interactive_questions(self) -> bool:
@@ -1843,7 +1852,7 @@ class CodingReceipts(JournalWriter):
         if previous and not previous["calls"]:
             return bool((self.is_response_repair(self.inflight) or previous.get("tool_rejection", {}).get("repair"))
                         and previous.get("history")) or bool(
-                self.attached_steering and self.steering_steps.get(self.inflight)
+                self.steering_enabled and self.steering_steps.get(self.inflight)
                 and previous.get("history") and not previous.get("tool_round_rejected")
             )
         return bool(previous and previous["calls"] and all(
@@ -2034,7 +2043,7 @@ class CodingReceipts(JournalWriter):
                 **({"steering": [
                     {"step": step, "commands": [item["command_id"] for item in messages]}
                     for step, messages in self.steering_steps.items() if messages
-                ]} if self.attached_steering else {}),
+                ]} if self.steering_enabled else {}),
                 **({"questions": [
                     {"question_id": request["question_id"], "sequence": request["sequence"], "step": request["step"],
                      **({"items": [item["id"] for item in request["questions"]]} if "questions" in request else {}),

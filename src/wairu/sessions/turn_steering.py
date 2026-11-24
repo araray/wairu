@@ -24,7 +24,7 @@ def _installed(db):
     return db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='coding_turn_steering'").fetchone()
 
 
-def install_steering_inbox(db):
+def _install_inbox(db):
     if _installed(db):
         return
     db.execute("""
@@ -48,6 +48,20 @@ def install_steering_inbox(db):
          ))
         BEGIN SELECT RAISE(ABORT,'Recorded turn steering requires a compatible owner'); END
     """)
+
+
+def install_steering_inbox(db, *, owner=False):
+    _install_inbox(db)
+    if owner:
+        # Existing journals can already have the companion guard installed.
+        db.execute("""
+            CREATE TRIGGER IF NOT EXISTS protect_owner_turn_steering BEFORE INSERT ON events
+            WHEN NEW.kind='attempt.started' AND json_type(NEW.body,'$.steering') IS NULL AND EXISTS (
+                SELECT 1 FROM events e WHERE e.stream=NEW.stream AND e.seq=1
+                AND json_type(e.body,'$.owner_steering')='true'
+            )
+            BEGIN SELECT RAISE(ABORT,'Recorded turn steering requires a compatible owner'); END
+        """)
 
 
 def validate_steer_text(text):
@@ -82,22 +96,30 @@ def _receipt(db, row):
 
 def queue_steering(journal, workspace, turn, command, at, text):
     validate_steer_text(text)
+    owner = at is None
     with journal.transaction(write=True) as db:
         install_steering_inbox(db)
-        if prior := _row(db, workspace, turn, command):
-            if (prior["at"], prior["text"]) != (at, text):
-                raise JournalConflict("The steering command ID already names different input")
-            return _receipt(db, prior)
         target = db.execute(
-            """SELECT s.tail,json_extract(e.body,'$.attached_steering') AS enabled
+            """SELECT s.tail,json_type(e.body,'$.attached_steering')='true' AS attached,
+                      json_type(e.body,'$.owner_steering')='true' AS owner
                FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
                WHERE s.workspace=? AND s.id=? AND s.category='coding' AND e.kind='turn.opened'""",
             (workspace, turn),
         ).fetchone()
-        if target is None or target["enabled"] != 1:
-            raise JournalConflict("The recorded owner has not enabled attached steering")
+        if target is None or not (target["attached"] or (owner and target["owner"])):
+            raise JournalConflict("This recorded turn cannot accept owner steering" if owner else
+                                  "The recorded owner has not enabled attached steering")
+        if prior := _row(db, workspace, turn, command):
+            if prior["text"] != text or (not owner and prior["at"] != at):
+                raise JournalConflict("The steering command ID already names different input")
+            return _receipt(db, prior)
+        # The owning terminal supplies the exact turn from its running task.
+        # Only companions need to supply a previously observed journal cursor.
+        if owner:
+            at = target["tail"]
         if target["tail"] != at or db.execute(_TERMINAL, (turn,)).fetchone():
-            raise JournalConflict("Turn changed. Refresh before steering")
+            raise JournalConflict("The selected turn ended before steering was queued" if owner else
+                                  "Turn changed. Refresh before steering")
         require_no_cancel(db, workspace, turn, "attempt.started")
         position = db.execute(
             "SELECT coalesce(max(position),0)+1 FROM coding_turn_steering WHERE workspace=? AND turn_id=?",
@@ -114,6 +136,16 @@ def steering_status(db, workspace, turn, command):
     if row := _row(db, workspace, turn, command):
         return _receipt(db, row)
     return None
+
+
+def describe_steering(receipt):
+    return {
+        "queued": "Steering queued for the next model step",
+        "admitted": "Steering included in the admitted request",
+        "delivered": "Steering delivered",
+        "unconfirmed": "Steering delivery unconfirmed",
+        "undelivered": "Turn ended before steering was delivered",
+    }[receipt["state"]]
 
 
 def delivered_steering(db, workspace, turns):
