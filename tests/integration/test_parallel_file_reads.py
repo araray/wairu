@@ -29,7 +29,7 @@ def install_read_gates():
 
     read_page = FilesPlugin._read_line_page
 
-    def gated(self, path, offset, limit, column, expected, budget, stop):
+    def gated(self, path, offset, limit, column, expected, budget, stop, tail_lines):
         name = Path(path).stem
         with Path(f"{name}.starts").open("a") as count:
             count.write("read\n")
@@ -38,7 +38,7 @@ def install_read_gates():
                 if stop.wait(.01):
                     Path(f"{name}.stopped").touch()
                     raise asyncio.CancelledError
-        return read_page(self, path, offset, limit, column, expected, budget, stop)
+        return read_page(self, path, offset, limit, column, expected, budget, stop, tail_lines)
 
     FilesPlugin._read_line_page = gated
 
