@@ -139,6 +139,7 @@ class WairuAvui:
         self.swarm_board = None
         self.job_output = None
         self.managed_jobs = None
+        self.task_browser = None
         self.session_browser = None
         self.side_chat = None
         self.session_selection = None
@@ -427,6 +428,14 @@ class WairuAvui:
             if problem := self._open_questions():
                 done(False, problem)
                 return
+        elif token in {"tasks", "task"}:
+            if len(command.split()) != 1:
+                done(False, "Use /tasks")
+                return
+            if self.inspection is not None and not self.inspection.done():
+                done(False, "Inspection in progress")
+                return
+            self.inspection = asyncio.create_task(self._open_tasks())
         elif command == "/detach" or command.split()[:1] == ["/jobs"]:
             if command == "/detach":
                 if self.foreground_job_id is None:
@@ -682,7 +691,7 @@ class WairuAvui:
     def _inspection_open(self):
         return any(view is not None for view in (self.picker, self.evidence, self.trace_browser, self.question_inbox,
                                                 self.swarm_board, self.job_output, self.managed_jobs, self.session_browser,
-                                                self.route_picker, self.side_chat, self.tower_batches))
+                                                self.route_picker, self.side_chat, self.tower_batches, self.task_browser))
 
     def _open_side_chat(self, question):
         from wairu.repl.side_chat import SideConversation, validate_question
@@ -769,6 +778,28 @@ class WairuAvui:
         if not (session := getattr(self.session, "session_id", None)):
             raise ValueError("No open Wairu conversation")
         return LocalJobAccess(ProcessJobs(default_journal(), Path.cwd(), session))
+
+    async def _open_tasks(self):
+        from wairu.sessions.tasks import ConversationTasks
+        from wairu.tui.task_browser import TaskBrowser
+
+        try:
+            store = ConversationTasks.for_session(self.session)
+            rows = await asyncio.to_thread(store.rows)
+            if not self._closing:
+                browser = TaskBrowser(store, rows, self._close_tasks)
+                self._mount_view(browser, browser.selection)
+                self.task_browser = browser
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self._show_report(str(exc), TranscriptStatus.FAILED)
+
+    def _close_tasks(self, browser):
+        asyncio.get_running_loop().call_soon(self._finish_tasks, browser)
+
+    def _finish_tasks(self, browser):
+        if self.task_browser is browser and self.surface.tree is not None:
+            self.task_browser = None
+            self._unmount_view(browser)
 
     async def _job_command(self, args):
         from wairu.tui.job_output import open_job_output
@@ -1793,6 +1824,8 @@ class WairuAvui:
                 await self.job_output.shutdown()
             if self.managed_jobs is not None:
                 await self.managed_jobs.shutdown()
+            if self.task_browser is not None:
+                await self.task_browser.shutdown()
             if self.member_actions:
                 await asyncio.gather(*self.member_actions, return_exceptions=True)
             self.session.attach_ui(None)

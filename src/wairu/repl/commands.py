@@ -1492,6 +1492,20 @@ class REPLCommandHandler:
         console.print(message, markup=False, highlight=False)
         return True
 
+    @command("tasks", aliases=("task",), help="Browse this conversation's jobs and swarm workers.")
+    async def _cmd_tasks(self, args: str) -> bool:
+        from wairu.sessions.tasks import ConversationTasks, format_tasks
+
+        try:
+            if args.strip():
+                raise ValueError("Use /tasks")
+            store = ConversationTasks.for_session(self.session)
+            message = format_tasks(await asyncio.to_thread(store.rows))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            message = str(exc)
+        console.print(message, markup=False, highlight=False)
+        return True
+
     @command(
         "swarm",
         help=(

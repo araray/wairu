@@ -114,6 +114,11 @@ wairu run --provider deepseek --model deepseek-chat
 # /quit to exit.
 ```
 
+Enter `/tasks` or `/task` to see this conversation's jobs and swarm batches.
+In AVUI, Enter opens live job output or a swarm roster that updates while the
+batch runs. Select an individual worker to read its result. Press `s` for job
+stderr, `r` to refresh the list, and Esc to go back.
+
 Autonomous goal:
 
 ```bash

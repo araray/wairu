@@ -70,6 +70,78 @@ async def test_composer_can_submit_review_and_decide_exact_pending_request():
     assert list(b.content for b in host.model.blocks).count("Checking.") == 2
 
 
+async def test_tasks_opens_worker_and_live_job_output_during_an_approval(tmp_path, monkeypatch):
+    import sys
+
+    from avui.runtime import Event
+
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.process_jobs import ProcessJobs
+    from wairu.sessions.swarm_receipts import SwarmReceipts
+
+    monkeypatch.chdir(tmp_path)
+    journal = SessionJournal(tmp_path / "journal")
+    swarm = SwarmReceipts(journal, str(tmp_path), "provider-session")
+    await swarm.record("open", "batch.opened", {
+        "version": 1, "session_id": swarm.parent, "items": ["Parser", "Emitter"], "description": "Concurrent review",
+    })
+    jobs = ProcessJobs(journal, tmp_path, "conversation")
+    job = await asyncio.to_thread(
+        jobs.start, [sys.executable, "-c", "print('Retained job output')"], label="Build fixtures",
+    )
+    backend = HeadlessBackend(HeadlessConfig(Size(84, 24)))
+    session = ReviewSession()
+    session.session_id = "conversation"
+    session.llmcore_session_id = "provider-session"
+    session._swarm = SimpleNamespace(journal=journal)
+    host = WairuAvui(session, backend)
+    run = asyncio.create_task(host.run())
+    approval = None
+
+    def key(value):
+        host.surface.tree.router.dispatch_input(Event("input.key.pressed", source="test", payload={"key": value}))
+
+    def choose(view, identifier, keys):
+        view.selection.move_cursor_edge(False)
+        view.selection.move_cursor(list(keys).index(identifier))
+        assert view.selection.activate_cursor()
+
+    try:
+        await wait_for(lambda: host.surface.tree is not None)
+        approval = asyncio.create_task(host.approve(SimpleNamespace(name="patch_file"), {"path": "parser.py"}))
+        await wait_for(lambda: host.pending is not None)
+        host.composer.set_text("/tasks")
+        assert host.composer.submit()
+        await wait_for(lambda: "Concurrent review" in backend.plain_text() and "Build fixtures" in backend.plain_text())
+        view = host.task_browser
+        choose(view, f"swarm:{swarm.id}", view.rows)
+        await wait_for(lambda: "Emitter" in backend.plain_text())
+        choose(view, f"{swarm.id}/1", view.nodes)
+        await swarm.record("result-1", "member.result", {
+            "ordinal": 1, "result": {"ok": True, "summary": "Worker found a missing return."},
+        })
+        await wait_for(lambda: "Worker found a missing return." in backend.plain_text())
+        key("Esc")
+        await wait_for(lambda: "Build fixtures" in backend.plain_text() and view.batch is None)
+        choose(view, f"job:{job['job_id']}", view.rows)
+        await wait_for(lambda: "Retained job output" in backend.plain_text())
+        assert host.surface.tree.focused_widget is view.output.body
+        key("Esc")
+        await wait_for(lambda: "Build fixtures" in backend.plain_text() and view.output is None)
+        assert view.selection.cursor_key == f"job:{job['job_id']}"
+        key("Esc")
+        await wait_for(lambda: host.task_browser is None and host.surface.tree.focused_widget is host.composer)
+        assert not approval.done()
+        host.composer.set_text("/deny 1")
+        assert host.composer.submit()
+        assert await approval is False
+    finally:
+        if approval is not None and not approval.done():
+            approval.cancel()
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_background_notices_preserve_stream_and_pending_approval(monkeypatch):
     from avui.runtime import Event
 
