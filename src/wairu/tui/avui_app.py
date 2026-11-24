@@ -1161,9 +1161,9 @@ class WairuAvui:
             )
             self._append(TranscriptRole.SYSTEM, text)
         except CouncilRosterChanged as exc:
-            self.error(str(exc))
             if picker is not None:
                 await self._open_picker(picker, exc)
+            self.error(str(exc))
         except Exception as exc:
             self._append(TranscriptRole.SYSTEM, f"Council command failed. {exc}", TranscriptStatus.FAILED)
 
