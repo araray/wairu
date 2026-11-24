@@ -51,6 +51,26 @@ def test_parent_paths_stay_relative_to_the_launch_directory(tmp_path):
     )
 
 
+def test_mixed_file_selection_uses_scoped_references_and_pins_local_images(tmp_path):
+    from base64 import b64decode
+
+    workspace = tmp_path / "workspace"
+    (workspace / "docs").mkdir(parents=True)
+    notes = workspace / "docs" / "notes v2.md"
+    notes.write_text("This file remains a path reference")
+    image = tmp_path / "a screenshot.gif"
+    encoded = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+    image.write_bytes(b64decode(encoded))
+    files = DraftFiles(workspace, ("docs",))
+
+    references, images = files.prepare_attachments((image, notes, notes.parent), ())
+    image.unlink()
+    assert references == ["docs/notes v2.md", "docs/"]
+    assert images == [{"data": encoded, "media_type": "image/gif"}]
+    with pytest.raises(ValueError, match="PNG, JPEG"):
+        files.prepare_attachments((notes,), (), image_only=True)
+
+
 @pytest.mark.parametrize(
     ("data", "args", "message"),
     [

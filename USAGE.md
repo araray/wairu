@@ -5361,6 +5361,19 @@ prompt intact. Select a compatible route and run `/queue resume`.
 
 ### Reference workspace files in AVUI
 
+Copy files in the desktop file manager and use `Ctrl+V` in the owning AVUI
+composer. Wairu accepts local clipboard file lists and terminal pastes
+containing only local file URIs. For terminals that drop shell-quoted paths,
+type `/attach ` first, drop the paths, then press Enter to prepare the draft.
+For example, use `/attach "notes v2.md" "/tmp/screenshot.png"`.
+
+A selection can contain up to 32 paths. Workspace documents and directories
+become path references under the current file grants. PNG, JPEG, GIF and WebP
+files stage like `/image` and can come from outside the workspace. `/image paste`
+also accepts a file list containing only images. If any path fails validation,
+the selection leaves the draft intact. A separate Enter sends or queues the
+prepared prompt.
+
 In the owning terminal, type `@` or `@partial-path` in your prompt and press
 Tab. Use the arrow keys to select a file and Enter to insert its path. Esc
 returns to the draft. Results respect the configured file roots and project

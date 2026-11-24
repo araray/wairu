@@ -8,7 +8,14 @@ import pytest
 pytest.importorskip("avui")
 
 from wairu.sessions.handoff_images import encode_draft_image
-from wairu.tui.clipboard import ClipboardImage, _read_output, clipboard_helpers, read_clipboard
+from wairu.tui.clipboard import (
+    ClipboardFiles,
+    ClipboardImage,
+    _read_output,
+    clipboard_file_list,
+    clipboard_helpers,
+    read_clipboard,
+)
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux desktop helpers")
 
@@ -56,6 +63,35 @@ async def test_clipboard_prefers_image_checks_its_type_and_can_fall_back_to_text
     assert await read_clipboard((text,), image_only=True) is None
     assert await read_clipboard((text,)) == "Café\nText"
     assert (tmp_path / "targets-read").read_text() == "image/png\nUTF8_STRING\n"
+
+
+@pytest.mark.parametrize(("target", "prefix"), [
+    ("text/uri-list", "# copied files\r\n"),
+    ("x-special/gnome-copied-files", "cut\n"),
+])
+async def test_clipboard_selects_file_list_ahead_of_plain_text(tmp_path, target, prefix):
+    first, second = tmp_path / "café notes #1.md", tmp_path / "snapshot.png"
+    source = f"{prefix}{first.as_uri()}\r\n{second.as_uri()}\r\n"
+    helper = _helper(tmp_path, f"UTF8_STRING\n{target}", source.encode())
+    assert await read_clipboard((helper,)) == ClipboardFiles((first, second))
+    assert await read_clipboard((helper,), image_only=True) == ClipboardFiles((first, second))
+    assert (tmp_path / "targets-read").read_text() == f"{target}\n{target}\n"
+
+
+@pytest.mark.parametrize("uri", [
+    "file://remote.example/tmp/test.png", "file:relative.png", "file:///tmp/image%00.png",
+    "file:///tmp/line%0Aend.png", "file:///tmp/image%Z0.png", "file:///tmp/image.png?sample",
+])
+def test_file_lists_reject_remote_paths_or_ambiguous_uri_encoding(uri):
+    with pytest.raises(ValueError, match="valid local file paths"):
+        clipboard_file_list(uri)
+
+
+async def test_web_uri_list_preserves_text(tmp_path):
+    url = "https://example.test/screenshot.png"
+    helper = _helper(tmp_path, "text/uri-list", url.encode())
+    assert await read_clipboard((helper,)) == url
+    assert await read_clipboard((helper,), image_only=True) is None
 
 
 async def test_oversized_clipboard_data_is_rejected_whole():

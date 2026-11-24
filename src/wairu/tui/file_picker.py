@@ -25,6 +25,13 @@ from wairu.plugins.lexical_search import (
     snapshot_text,
 )
 from wairu.plugins.workspace import resolve_workspace_path
+from wairu.sessions.handoff_images import (
+    MAX_BYTES,
+    MAX_IMAGES,
+    read_draft_image,
+    validate_draft_images,
+)
+from wairu.tui.clipboard import MAX_PASTED_FILES
 
 _MENTION = re.compile(r"""(?<!\S)@(?:"([^"]*)|([^\s@"']*))$""")
 _RESULTS = 32
@@ -32,6 +39,7 @@ _SOURCE_BYTES = 2 * 1024 * 1024
 _QUOTE_BYTES = 12 * 1024
 _QUOTE_LINES = 200
 _VCS_NAMES = frozenset({".git", ".hg", ".svn"})
+_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
 
 
 def mention_at_cursor(composer):
@@ -58,6 +66,18 @@ def format_mention(path):
     return f"@{path}"
 
 
+def file_reference_text(composer, paths):
+    """Add separators at the current selection without rewriting its neighbors."""
+    start, end = composer.selection
+    start_line = composer.buffer.find_line(start.line_id)
+    end_line = composer.buffer.find_line(end.line_id)
+    before = graphemes(composer.buffer.plain_line(start_line))
+    after = graphemes(composer.buffer.plain_line(end_line))
+    prefix = " " if start.grapheme and not before[start.grapheme - 1].isspace() else ""
+    suffix = " " if end.grapheme >= len(after) or not after[end.grapheme].isspace() else ""
+    return prefix + " ".join(format_mention(path) for path in paths) + suffix
+
+
 class DraftFiles:
     def __init__(self, workspace, allowed_dirs, *, directory=None):
         self.workspace = workspace
@@ -79,6 +99,38 @@ class DraftFiles:
         if any(part.casefold() in _VCS_NAMES for part in relative.parts) or not relative.as_posix().isprintable():
             raise ValueError("Choose a workspace file with a displayable path")
         return resolved, os.path.relpath(resolved, self.directory)
+
+    def prepare_attachments(self, paths, staged, *, image_only=False):
+        """Prepare one ordered file selection while leaving both drafts untouched."""
+        if not 1 <= len(paths) <= MAX_PASTED_FILES:
+            raise ValueError(f"Choose between 1 and {MAX_PASTED_FILES} files")
+        references, images = [], []
+        size = validate_draft_images(staged)
+        for path in paths:
+            if not str(path).isprintable():
+                raise ValueError("Choose files with displayable paths")
+            try:
+                candidate = self.directory / path.expanduser()
+            except RuntimeError as exc:
+                raise ValueError("Could not resolve the selected file path") from exc
+            if (path.suffix.casefold() in _IMAGE_SUFFIXES or image_only) and candidate.is_file():
+                if len(staged) + len(images) == MAX_IMAGES:
+                    raise ValueError(f"A prompt holds at most {MAX_IMAGES} images")
+                image = read_draft_image(candidate)
+                size += validate_draft_images((image,))
+                if size > MAX_BYTES:
+                    raise ValueError("The draft images exceed 64 MiB in total")
+                images.append(image)
+            elif image_only:
+                raise ValueError("Select regular image files for /image paste")
+            else:
+                resolved, relative = self._resolve(path)
+                if resolved.is_dir():
+                    relative += "/"
+                elif not resolved.is_file():
+                    raise ValueError("Choose existing workspace files or directories")
+                references.append(relative)
+        return references, images
 
     def suggestions(self, query, budget):
         scope = self.workspace

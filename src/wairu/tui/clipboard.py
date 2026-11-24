@@ -2,11 +2,14 @@
 
 import asyncio
 import os
+import re
 import shutil
 import signal
 import sys
 from contextlib import suppress
 from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 from avui.widgets import DEFAULT_COMPOSER_PASTE_BYTES
 
@@ -14,14 +17,53 @@ from wairu.sessions.handoff_images import DRAFT_IMAGE_TYPES, MAX_IMAGE_BYTES
 
 _TARGET_LIMIT = 16 * 1024
 _READ_TIMEOUT = 2
-_TEXT_TYPES = ("text/plain;charset=utf-8", "utf8_string", "text/plain", "text/uri-list", "string")
+_FILE_TYPES = ("text/uri-list", "x-special/gnome-copied-files")
+_TEXT_TYPES = ("text/plain;charset=utf-8", "utf8_string", "text/plain", "string")
 _DESKTOP_ENV = ("DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XAUTHORITY", "HOME", "LANG", "LC_ALL", "LC_CTYPE")
+_INVALID_ESCAPE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+MAX_PASTED_FILES = 32
 
 
 @dataclass(frozen=True)
 class ClipboardImage:
     data: bytes
     media_type: str
+
+
+@dataclass(frozen=True)
+class ClipboardFiles:
+    paths: tuple[Path, ...]
+
+
+def path_from_file_uri(value):
+    try:
+        if not value.isprintable() or _INVALID_ESCAPE.search(value) or "?" in value or "#" in value:
+            raise ValueError
+        uri = urlsplit(value)
+        if uri.scheme != "file" or uri.netloc.casefold() not in ("", "localhost"):
+            raise ValueError
+        decoded = unquote(uri.path, encoding="utf-8", errors="strict")
+        if not decoded.isprintable() or not Path(decoded).is_absolute():
+            raise ValueError
+    except ValueError as exc:
+        raise ValueError("The file selection must contain valid local file paths") from exc
+    return Path(decoded)
+
+
+def clipboard_file_list(text, *, gnome=False):
+    lines = text.replace("\r\n", "\n").split("\n")
+    if gnome:
+        operation, *lines = lines
+        if operation not in ("copy", "cut"):
+            raise ValueError("The desktop clipboard offered an invalid file selection")
+    entries = [line for line in lines if line and not line.startswith("#")]
+    if not entries or not all(line.casefold().startswith("file:") for line in entries):
+        if gnome and entries:
+            raise ValueError("Select local files in the file manager")
+        return None
+    if len(entries) > MAX_PASTED_FILES:
+        raise ValueError(f"Paste at most {MAX_PASTED_FILES} files at a time")
+    return ClipboardFiles(tuple(path_from_file_uri(line) for line in entries))
 
 
 def clipboard_helpers():
@@ -68,12 +110,13 @@ async def _read_output(command, limit):
 
 async def read_clipboard(helpers, *, image_only=False):
     """Choose one format from the first responding desktop selection."""
+    types = (*DRAFT_IMAGE_TYPES, *_FILE_TYPES, *(() if image_only else _TEXT_TYPES))
     for list_types, read_type in helpers:
         targets = await _read_output(list_types, _TARGET_LIMIT)
         if targets is None:
             continue
         offered = {value.casefold(): value for value in targets.decode("ascii", errors="ignore").split()}
-        types = DRAFT_IMAGE_TYPES if image_only else (*DRAFT_IMAGE_TYPES, *_TEXT_TYPES)
+        uri_text = None
         for name in types:
             if name not in offered:
                 continue
@@ -86,8 +129,16 @@ async def read_clipboard(helpers, *, image_only=False):
             if image:
                 return ClipboardImage(data, name)
             try:
-                return data.decode("latin-1" if name == "string" else "utf-8")
+                result = data.decode("latin-1" if name == "string" else "utf-8")
             except UnicodeDecodeError as exc:
                 raise ValueError("The clipboard does not contain valid text in its advertised format") from exc
-        return None
+            if name in _FILE_TYPES:
+                selection = clipboard_file_list(result, gnome=name == "x-special/gnome-copied-files")
+                if selection is not None:
+                    return selection
+                if name == "text/uri-list":
+                    uri_text = result
+            else:
+                return result
+        return None if image_only else uri_text
     return None

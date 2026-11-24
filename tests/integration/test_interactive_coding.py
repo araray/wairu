@@ -2280,6 +2280,8 @@ def _recorded_avui_terminal(workspace, monkeypatch):
     pytest.param("clipboard", marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux desktop clipboard")),
     pytest.param("clipboard-command",
                  marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux desktop clipboard")),
+    pytest.param("clipboard-file-list",
+                 marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux desktop clipboard")),
 ])
 def test_avui_local_followups_survive_process_death_before_and_after_native_admission(
     workspace, monkeypatch, image_source,
@@ -2287,8 +2289,9 @@ def test_avui_local_followups_survive_process_death_before_and_after_native_admi
     from wairu.sessions.followups import ConversationFollowups
 
     with_image = image_source is not None
-    use_clipboard = image_source in ("clipboard", "clipboard-command")
+    use_clipboard = image_source in ("clipboard", "clipboard-command", "clipboard-file-list")
     if use_clipboard:
+        target = "text/uri-list" if image_source == "clipboard-file-list" else "image/png"
         helper = workspace / "xclip"
         helper.write_text(
             f"#!{sys.executable} -B\n"
@@ -2297,9 +2300,11 @@ def test_avui_local_followups_survive_process_death_before_and_after_native_admi
             "text = Path('clipboard-text').exists()\n"
             "target = sys.argv[5]\n"
             "if target == 'TARGETS':\n"
-            "    print('UTF8_STRING' if text else 'UTF8_STRING\\nimage/png')\n"
+            f"    print('UTF8_STRING' if text else 'UTF8_STRING\\n{target}')\n"
             "elif target == 'image/png' and not text:\n"
             "    sys.stdout.buffer.write(Path('screen detail.png').read_bytes())\n"
+            "elif target == 'text/uri-list' and not text:\n"
+            "    print(Path('screen detail.png').resolve().as_uri())\n"
             "elif target == 'UTF8_STRING' and text:\n"
             "    sys.stdout.write('Finish the local ')\n"
             "else:\n"

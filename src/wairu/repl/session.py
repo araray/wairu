@@ -611,7 +611,11 @@ class REPLSession:
             raise ValueError("The draft changed before the clipboard paste finished. Paste again")
         if self.staged_images != current:
             raise ValueError("The staged images changed. Attach the file again")
-        self._pending_attachments.append(image)
+        self.append_prepared_draft_images((image,))
+
+    def append_prepared_draft_images(self, images):
+        """Publish an already validated selection without yielding the owning loop."""
+        self._pending_attachments.extend(images)
 
     def release_staged_images(self, selected):
         if selected and tuple(self._pending_attachments[:len(selected)]) == selected:

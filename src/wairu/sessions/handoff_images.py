@@ -72,6 +72,7 @@ def validate_draft_images(images):
             size += _record("draft", index, image)["bytes"]
     if size > MAX_BYTES:
         raise ValueError("The draft images exceed 64 MiB in total")
+    return size
 
 
 def read_draft_image(path):
@@ -83,28 +84,33 @@ def read_draft_image(path):
         before = fstat(stream.fileno())
         if not S_ISREG(before.st_mode) or not 0 < before.st_size <= MAX_IMAGE_BYTES:
             raise ValueError("Choose a nonempty image file up to 20 MiB")
-        data = stream.read(MAX_IMAGE_BYTES + 1)
+        header = stream.read(12)
+        mime = _draft_image_type(header)
+        data = header + stream.read(MAX_IMAGE_BYTES + 1 - len(header))
         after = fstat(stream.fileno())
     if (len(data) != before.st_size
             or (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
             != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
         raise ValueError("The image changed while it was being read. Attach it again")
-    return encode_draft_image(data)
+    return {"data": b64encode(data).decode("ascii"), "media_type": mime}
+
+
+def _draft_image_type(data):
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image/webp"
+    raise ValueError("Attach a PNG, JPEG, GIF or WebP image")
 
 
 def encode_draft_image(data, *, expected_type=None):
     if not 0 < len(data) <= MAX_IMAGE_BYTES:
         raise ValueError("Choose a nonempty image up to 20 MiB")
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        mime = "image/png"
-    elif data.startswith(b"\xff\xd8\xff"):
-        mime = "image/jpeg"
-    elif data.startswith((b"GIF87a", b"GIF89a")):
-        mime = "image/gif"
-    elif data.startswith(b"RIFF") and data[8:12] == b"WEBP":
-        mime = "image/webp"
-    else:
-        raise ValueError("Attach a PNG, JPEG, GIF or WebP image")
+    mime = _draft_image_type(data)
     if expected_type is not None and expected_type != mime:
         raise ValueError("The clipboard bytes do not match the offered image type. Copy the image again")
     return {"data": b64encode(data).decode("ascii"), "media_type": mime}

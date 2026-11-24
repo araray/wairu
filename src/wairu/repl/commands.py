@@ -1532,6 +1532,11 @@ class REPLCommandHandler:
         console.print("Use /editor in AVUI to choose the editor for that terminal.")
         return True
 
+    @command("attach", help="Stage image files and insert workspace references in AVUI. /attach PATH [PATH …]")
+    def _cmd_attach(self, args: str) -> bool:
+        console.print("Use /attach PATH [PATH …] in the owning AVUI terminal.")
+        return True
+
     @command("quote", help="Stage numbered workspace lines in an unsent AVUI draft. /quote PATH FIRST [LAST]")
     def _cmd_quote(self, args: str) -> bool:
         console.print("Use /quote PATH FIRST [LAST] in the owning AVUI terminal.")

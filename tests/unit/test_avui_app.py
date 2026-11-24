@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -278,6 +279,50 @@ async def test_file_picker_and_quote_preserve_caret_and_foreground_approval(tmp_
         [followup] = host.followups.entries
         assert followup.text == staged
         assert host.pending is pending and not pending.done()
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
+async def test_file_drop_does_not_stage_a_partial_selection(tmp_path, monkeypatch):
+    from avui.runtime import EventEmitter, VirtualClock
+
+    from wairu.tui.clipboard import ClipboardFiles
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("Outside the workspace")
+    image = workspace / "first.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+
+    monkeypatch.setattr("wairu.tui.avui_app.clipboard_helpers", lambda: (("fixture", "fixture"),))
+
+    async def clipboard(*_args, **_kwargs):
+        return ClipboardFiles((image, outside))
+
+    monkeypatch.setattr("wairu.tui.avui_app.read_clipboard", clipboard)
+
+    class Session(ReviewSession):
+        staged_images = ()
+
+        def append_prepared_draft_images(self, images):
+            self.staged_images += tuple(images)
+
+    session = Session()
+    backend = HeadlessBackend(HeadlessConfig(Size(95, 24)))
+    host = WairuAvui(session, backend)
+    run = asyncio.create_task(host.run())
+    emitter = EventEmitter(lambda: 1, VirtualClock(), "file-clipboard-test")
+    try:
+        await wait_for(lambda: host.composer.mounted)
+        host.composer.set_text("Keep this draft")
+        backend.push_event(emitter.emit("input.key.pressed", {"key": "Ctrl+V", "repeat": False}))
+        await wait_for(lambda: host.followup_action is not None and host.followup_action.done())
+        assert host.composer.value == "Keep this draft"
+        assert not session.staged_images and not host.followups.entries and host.turn is None
+        await wait_for(lambda: "inside the current workspace" in backend.plain_text())
     finally:
         host.app.stop(reason="test complete")
         await run
@@ -1973,6 +2018,81 @@ def test_file_picker_and_quote_keep_a_previewed_draft_until_enter(tmp_path):
             (b"Received the exact staged quote.", b"/quit\r"),
         ],
         cwd=tmp_path, line_input=False,
+    )
+
+
+@pytest.mark.parametrize("entry", [
+    "terminal-uris",
+    "quoted-paths",
+    pytest.param("desktop", marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux clipboard")),
+])
+def test_file_selection_inserts_references_and_stages_images_in_a_real_terminal(tmp_path, entry):
+    import os
+    import shlex
+    from base64 import b64decode
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    note = workspace / "repro notes.md"
+    note.write_text("File content should remain available to the read tool.")
+    image = tmp_path / "screenshot.gif"
+    encoded = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+    image.write_bytes(b64decode(encoded))
+    uris = f"{note.as_uri()}\r\n{image.as_uri()}\r\n"
+    env = {**os.environ, "TERM": "xterm-256color"}
+    if entry == "desktop":
+        helper = tmp_path / "xclip"
+        helper.write_text(
+            f"#!{sys.executable} -B\n"
+            "import sys\n"
+            "assert sys.argv[1:5] == ['-selection', 'clipboard', '-out', '-target']\n"
+            "if sys.argv[5] == 'TARGETS':\n"
+            "    print('UTF8_STRING\\ntext/uri-list')\n"
+            "elif sys.argv[5] == 'text/uri-list':\n"
+            f"    sys.stdout.write({uris!r})\n"
+            "else:\n"
+            "    raise SystemExit(1)\n"
+        )
+        helper.chmod(0o700)
+        env.update(PATH=str(tmp_path) + os.pathsep + env["PATH"], DISPLAY=":clipboard-fixture")
+        env.pop("WAYLAND_DISPLAY", None)
+        paste = b"\x16"
+    elif entry == "quoted-paths":
+        paste = b"/attach " + b"\x1b[200~" + shlex.join([note.name, str(image)]).encode() + b"\x1b[201~\r"
+    else:
+        paste = b"\x1b[200~" + uris.encode() + b"\x1b[201~"
+
+    program = (
+        "import asyncio, sys\nfrom pathlib import Path\n"
+        "from tests.unit.test_avui_app import ReviewSession\n"
+        "from wairu.tui.avui_app import WairuAvui\n"
+        "class Session(ReviewSession):\n"
+        "    staged_images = ()\n"
+        "    def append_prepared_draft_images(self, images):\n"
+        "        self.staged_images += tuple(images)\n"
+        "    def release_staged_images(self, selected):\n"
+        "        assert selected == self.staged_images\n"
+        "        self.staged_images = ()\n"
+        "    def check_draft_image_route(self, prompt): pass\n"
+        "    async def _chat(self, prompt, *, draft_images=None):\n"
+        "        assert Path('explicit-submit').exists()\n"
+        "        assert prompt.strip() == '@\"repro notes.md\"'\n"
+        "        assert draft_images == ({'data': sys.argv[1], 'media_type': 'image/gif'},)\n"
+        "        self.ui.assistant_message('Received the staged file selection.')\n"
+        "        return True\n"
+        "asyncio.run(WairuAvui(Session()).run())"
+    )
+
+    def send():
+        image.unlink()
+        (workspace / "explicit-submit").touch()
+        return b"\r"
+
+    run_terminal_case(
+        [sys.executable, "-B", "-c", program, encoded], env,
+        [(b"Enter sends", paste), (b'@"repro notes.md"', send),
+         (b"Received the staged file selection.", b"/quit\r")],
+        cwd=workspace, line_input=False,
     )
 
 

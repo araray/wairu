@@ -22,6 +22,7 @@ from avui.core import Visibility
 from avui.layout import Length
 from avui.widget import WidgetConfig
 from avui.widgets import (
+    DEFAULT_COMPOSER_PASTE_BYTES,
     AgentTranscript,
     AgentTranscriptModel,
     Dialog,
@@ -64,9 +65,22 @@ from wairu.sessions.user_questions import (
     describe_question,
     parse_question_command,
 )
-from wairu.tui.clipboard import ClipboardImage, clipboard_helpers, read_clipboard
+from wairu.tui.clipboard import (
+    ClipboardFiles,
+    ClipboardImage,
+    clipboard_file_list,
+    clipboard_helpers,
+    path_from_file_uri,
+    read_clipboard,
+)
 from wairu.tui.draft_editor import DraftComposer
-from wairu.tui.file_picker import DraftFiles, FilePicker, format_mention, mention_at_cursor
+from wairu.tui.file_picker import (
+    DraftFiles,
+    FilePicker,
+    file_reference_text,
+    format_mention,
+    mention_at_cursor,
+)
 from wairu.tui.followups import TerminalFollowups
 from wairu.tui.interrupt import InterruptSurface
 from wairu.tui.notices import ActivityNotices
@@ -79,17 +93,21 @@ class _WorkspaceSurface(Stack):
     def __init__(self, root, notices, recipe_review, shortcut):
         super().__init__(root, notices, recipe_review, id="wairu-workspace")
         self._shortcut = shortcut
-        self._key_handler = None
+        self._router = None
+        self._handlers = ()
 
     def on_mount(self):
         super().on_mount()
         if self.tree is not None and self.tree.router is not None:
-            self._key_handler = self.tree.router.add_handler(self, "input.key.pressed", self._shortcut, capture=True)
+            self._router = self.tree.router
+            self._handlers = tuple(self._router.add_handler(self, event, self._shortcut, capture=True)
+                                   for event in ("input.key.pressed", "input.paste"))
 
     def on_unmount(self):
-        if self._key_handler is not None:
-            self.tree.router.remove_handler(self._key_handler)
-            self._key_handler = None
+        for handler in self._handlers:
+            self._router.remove_handler(handler)
+        self._handlers = ()
+        self._router = None
         super().on_unmount()
 
 
@@ -463,6 +481,11 @@ class WairuAvui:
             parts = command.split(maxsplit=1)
             args = parts[1] if len(parts) == 2 else ""
             self._start_queue_action(self._image_command, done, args, token == "image-ref")
+            return
+        elif token == "attach":
+            parts = command.split(maxsplit=1)
+            self._start_queue_action(self._attach_files_command, done, parts[1] if len(parts) == 2 else "",
+                                     self._clipboard_draft())
             return
         elif token == "btw":
             parts = command.split(maxsplit=1)
@@ -938,22 +961,53 @@ class WairuAvui:
     def _clipboard_draft(self):
         return (self.composer.value, self.composer.cursor, self.composer.selection, self.composer.submission_pending)
 
+    def _same_paste_draft(self, draft):
+        tree = self.composer.tree
+        return (not self._closing and tree is not None and tree.focused_widget is self.composer
+                and self._clipboard_draft() == draft)
+
+    async def _attach_files_command(self, args, draft):
+        try:
+            parts = shlex.split(args)
+        except ValueError as exc:
+            raise ValueError("Quote paths with spaces. Use /attach PATH [PATH …]") from exc
+        if not parts or not all(parts):
+            raise ValueError("Use /attach PATH [PATH …]")
+        paths = tuple(path_from_file_uri(part) if part.casefold().startswith("file:") else Path(part) for part in parts)
+        await self._stage_file_selection(paths, draft, replace_command=True)
+
+    async def _stage_file_selection(self, paths, draft, *, image_only=False, replace_command=False):
+        staged = self._staged_images()
+        references, images = await asyncio.to_thread(
+            self._draft_files().prepare_attachments, paths, staged, image_only=image_only,
+        )
+        if not self._same_paste_draft(draft) or self._staged_images() != staged:
+            raise ValueError("The draft changed while the files were being prepared. Try again")
+        append = getattr(self.session, "append_prepared_draft_images", None)
+        if images and not callable(append):
+            raise ValueError("Image attachments are unavailable in this session")
+        if references:
+            if replace_command:
+                self.composer.select_all()
+            if not self.composer.paste(file_reference_text(self.composer, references)):
+                self.composer.clear_selection()
+                raise ValueError("The file references could not be inserted")
+        if images:
+            append(images)
+
     async def _paste_desktop_clipboard(self, helpers, draft, *, image_only=False):
         selection = await read_clipboard(helpers, image_only=image_only)
 
-        def still_current():
-            tree = self.composer.tree
-            return (not self._closing and tree is not None and tree.focused_widget is self.composer
-                    and self._clipboard_draft() == draft)
-
-        if not still_current():
+        if not self._same_paste_draft(draft):
             raise ValueError("The draft changed before the clipboard paste finished. Paste again")
         if isinstance(selection, ClipboardImage):
             stage = getattr(self.session, "stage_clipboard_image", None)
             if not callable(stage):
                 raise ValueError("Image attachments are unavailable in this session")
-            await stage(selection.data, selection.media_type, accept=still_current)
+            await stage(selection.data, selection.media_type, accept=lambda: self._same_paste_draft(draft))
             self.notices.announce("Image staged · Send a prompt to use it")
+        elif isinstance(selection, ClipboardFiles):
+            await self._stage_file_selection(selection.paths, draft, image_only=image_only)
         elif image_only:
             raise ValueError("Copy a PNG, JPEG, GIF or WebP image first")
         elif isinstance(selection, str):
@@ -1403,6 +1457,9 @@ class WairuAvui:
     def _terminal_shortcut(self, context):
         if self.recipe_review.is_open:
             return
+        if context.event.type == "input.paste":
+            self._terminal_file_paste(context)
+            return
         key = context.event.payload.get("key")
         if self._prediction_hint is not None and key in ("Tab", "Esc", "Escape"):
             request, text, hint, _, expires = self._prediction_hint
@@ -1466,6 +1523,35 @@ class WairuAvui:
                     context.stop_propagation()
                     return
         self._question_shortcut(context)
+
+    def _terminal_file_paste(self, context):
+        if self.surface.tree.focused_widget is not self.composer or self.composer.value.lstrip().startswith("/"):
+            return
+        payload = context.event.payload
+        text = payload.get("text")
+        size = payload.get("size", 0)
+        if (not isinstance(text, str) or payload.get("truncated") or text.lstrip()[:5].casefold() != "file:"
+                or (isinstance(size, int) and size > DEFAULT_COMPOSER_PASTE_BYTES)
+                or len(text.encode("utf-8")) > DEFAULT_COMPOSER_PASTE_BYTES):
+            return
+        try:
+            selection = clipboard_file_list(text)
+        except ValueError as exc:
+            problem = str(exc)
+        else:
+            if selection is None:
+                return
+            problem = None
+        context.mark_handled()
+        context.prevent_default()
+        context.stop_propagation()
+        if problem is not None:
+            self.notices.waiting(problem)
+        elif self._queue_busy() or self.composer.submission_pending or self.composer.editor_active:
+            self.notices.waiting("Wait for the current composer action before pasting files")
+        else:
+            self._start_queue_action(self._stage_file_selection, lambda *_: None, selection.paths,
+                                     self._clipboard_draft())
 
     def _question_shortcut(self, context):
         if context.event.payload.get("key") in ("Esc", "Escape") and self.route_picker is not None:
