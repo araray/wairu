@@ -23,7 +23,7 @@ from threading import Event
 from typing import Any, ClassVar
 
 from wairu.plugins.base import WairuPlugin, tool
-from wairu.plugins.text_edits import write_revision
+from wairu.plugins.patch_files import write_revision
 from wairu.plugins.workspace import resolve_workspace_path
 from wairu.sessions.local_process import (
     ShellOutputSink as ShellOutputSink,
@@ -226,11 +226,8 @@ class ShellPlugin(WairuPlugin):
         try:
             file_path = resolve_workspace_path(path, self.allowed_dirs)
 
-            # Create parent directories
-            file_path.parent.mkdir(parents=True, exist_ok=True)
-
             data = content.encode("utf-8")
-            revision = write_revision(file_path, data, expected_revision)
+            revision = write_revision(file_path, data, expected_revision, create_parents=True)
 
             return {
                 "written": True,

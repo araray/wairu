@@ -583,7 +583,8 @@ async def test_workspace_roots_apply_to_both_file_plugins(tmp_path):
 
 
 @pytest.mark.parametrize("name", ["patch_file", "edit_file"])
-async def test_edit_and_preview_preserve_mixed_newlines_and_bom(initialized_plugin, tmp_path, name):
+@pytest.mark.parametrize("pinned", [False, True])
+async def test_edit_and_preview_preserve_mixed_newlines_and_bom(initialized_plugin, tmp_path, name, pinned):
     from wairu.sessions.mutation_preview import compute_mutation_preview
 
     target = tmp_path / "mixed.txt"
@@ -597,6 +598,8 @@ async def test_edit_and_preview_preserve_mixed_newlines_and_bom(initialized_plug
         args["edits"] = [{"old": old, "new": new}]
     preview = compute_mutation_preview(name, args)
     assert preview.error is None and "+new one\r\n" in preview.diff
+    if pinned:
+        args["expected_revision"] = preview.revision
     result = await getattr(initialized_plugin, name)(**args)
     assert "error" not in result
     assert target.read_bytes() == b"\xef\xbb\xbftop\nnew one\r\nnew two\r\nlast"

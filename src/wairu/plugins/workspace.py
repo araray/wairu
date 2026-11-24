@@ -17,9 +17,11 @@ def resolve_workspace_path(path: str, allowed_dirs: list[str]) -> Path:
 
 
 @contextmanager
-def open_canonical_directory(path: Path):
+def open_canonical_directory(path: Path, *, create: bool = False):
     """Open a resolved directory without following new links in its ancestry."""
     if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+        if create and path.resolve() == path:
+            path.mkdir(parents=True, exist_ok=True)
         if path.resolve(strict=True) != path:
             raise OSError("Directory path changed since resolution")
         yield None
@@ -28,7 +30,16 @@ def open_canonical_directory(path: Path):
     handle = os.open(path.anchor, flags)
     try:
         for component in path.parts[1:]:
-            child = os.open(component, flags, dir_fd=handle)
+            try:
+                child = os.open(component, flags, dir_fd=handle)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(component, dir_fd=handle)
+                except FileExistsError:
+                    pass
+                child = os.open(component, flags, dir_fd=handle)
             os.close(handle)
             handle = child
         yield handle

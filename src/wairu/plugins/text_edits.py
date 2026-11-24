@@ -23,21 +23,6 @@ def file_revision(path: Path) -> str:
         return "absent"
 
 
-def write_revision(path: Path, data: bytes, expected: str) -> str:
-    """Compare at the local write boundary and return the revision of submitted bytes."""
-    if expected == "absent":
-        try:
-            with path.open("xb") as target:
-                target.write(data)
-        except FileExistsError as exc:
-            raise ValueError("Stale file revision: the target now exists") from exc
-    else:
-        if expected and file_revision(path) != expected:
-            raise ValueError("Stale file revision: re-read the file before editing")
-        path.write_bytes(data)
-    return byte_revision(data)
-
-
 def decode_editable(data: bytes) -> str:
     """Decode without replacing corrupt bytes or translating line endings."""
     if b"\0" in data:

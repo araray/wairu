@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import os
 import re
 import stat
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Event, Lock
+from uuid import uuid4
 
 from wairu.plugins.text_edits import apply_text_edits, byte_revision, decode_editable
 from wairu.plugins.workspace import open_canonical_directory
@@ -60,7 +63,9 @@ class _Target:
         ):
             raise ValueError(f"Patch parent changed: {parent}")
 
-    def read(self, name: str | None = None) -> tuple[bytes | None, int | None]:
+    @contextmanager
+    def open_file(self, name: str | None = None):
+        """Read a regular file through the opened parent and validate its identity."""
         name = name or self.path.name
         self.check_parent()
         args = {"dir_fd": self.parent} if self.parent is not None else {}
@@ -72,31 +77,49 @@ class _Target:
                 raise ValueError(f"Expected a regular patch file: {self.path}")
             fd = os.open(target, flags, **args)
         except FileNotFoundError:
-            return None, None
+            yield None, None
+            return
         with os.fdopen(fd, "rb") as stream:
             initial = os.fstat(stream.fileno())
-            if not os.path.samestat(initial, observed) or initial.st_size > MAX_BYTES:
-                raise ValueError(f"Patch file changed or exceeds its byte limit: {self.path}")
-            data = stream.read(MAX_BYTES + 1)
+            if not os.path.samestat(initial, observed) or _stamp(initial) != _stamp(observed):
+                raise ValueError(f"Patch file changed during open: {self.path}")
+            yield stream, initial
             final = os.fstat(stream.fileno())
-            if len(data) > MAX_BYTES or _stamp(initial) != _stamp(final):
+            observed = os.stat(target, follow_symlinks=False, **args)
+            if (not os.path.samestat(initial, observed) or _stamp(initial) != _stamp(observed)
+                    or _stamp(initial) != _stamp(final)):
                 raise ValueError(f"Patch file changed during read: {self.path}")
-        return data, stat.S_IMODE(final.st_mode)
+
+    def read(self, name: str | None = None) -> tuple[bytes | None, int | None]:
+        with self.open_file(name) as (stream, info):
+            if stream is None:
+                return None, None
+            if info.st_size > MAX_BYTES:
+                raise ValueError(f"Patch file exceeds its byte limit: {self.path}")
+            data = stream.read(MAX_BYTES + 1)
+            if len(data) > MAX_BYTES:
+                raise ValueError(f"Patch file exceeds its byte limit: {self.path}")
+        return data, stat.S_IMODE(info.st_mode)
 
     def stage(self, name: str, edit: PreparedFile, cleanup: ExitStack):
+        return self.stage_bytes(name, edit.after, edit.post_mode, cleanup)
+
+    def stage_bytes(self, name: str, data: bytes, mode: int | None, cleanup: ExitStack, *, source=None):
         self.check_parent()
         args = {"dir_fd": self.parent} if self.parent is not None else {}
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-        fd = os.open(self.name(name), flags, 0o666 if edit.post_mode is None else 0o600, **args)
+        fd = os.open(self.name(name), flags, 0o666 if mode is None else 0o600, **args)
         with os.fdopen(fd, "wb") as stream:
             cleanup.callback(self.remove_stage, name, os.fstat(stream.fileno()))
-            stream.write(edit.after)
+            stream.write(data)
             stream.flush()
-            if edit.post_mode is not None:
+            if source is not None:
+                _copy_file_metadata(source.fileno(), fd)
+            if mode is not None:
                 if hasattr(os, "fchmod"):
-                    os.fchmod(stream.fileno(), edit.post_mode)
+                    os.fchmod(stream.fileno(), mode)
                 else:
-                    os.chmod(self.name(name), edit.post_mode)
+                    os.chmod(self.name(name), mode)
             os.fsync(stream.fileno())
             return stat.S_IMODE(os.fstat(stream.fileno()).st_mode)
 
@@ -110,11 +133,14 @@ class _Target:
         if data != edit.after or (edit.post_mode is not None and mode != edit.post_mode):
             raise ValueError(f"Staged patch image changed: {edit.path}")
         self.require_before(edit)
+        self.publish(staged, create=edit.before is None)
+
+    def publish(self, staged: str, *, create: bool) -> None:
         args = {"src_dir_fd": self.parent, "dst_dir_fd": self.parent} if self.parent is not None else {}
-        if edit.before is None:
+        if create:
             stat_args = {"dir_fd": self.parent} if self.parent is not None else {}
             identity = os.stat(self.name(staged), follow_symlinks=False, **stat_args)
-            os.link(self.name(staged), self.name(self.path.name), **args)
+            os.link(self.name(staged), self.name(self.path.name), follow_symlinks=False, **args)
             self.remove_stage(staged, identity)
         else:
             os.replace(self.name(staged), self.name(self.path.name), **args)
@@ -132,9 +158,121 @@ class _Target:
         if self.read() != (edit.before, edit.mode):
             raise ValueError(f"Stale file revision or mode: {self.path}")
 
+    def require_writable(self, info: os.stat_result) -> None:
+        # Rename checks directory permissions. Also require write access to
+        # the file itself, as the in-place writer did.
+        flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        args = {"dir_fd": self.parent} if self.parent is not None else {}
+        fd = os.open(self.name(self.path.name), flags, **args)
+        try:
+            if not os.path.samestat(info, os.fstat(fd)):
+                raise ValueError(f"Stale file revision: {self.path}")
+        finally:
+            os.close(fd)
+
 
 def _stamp(value):
     return value.st_mode, value.st_size, value.st_mtime_ns, value.st_ctime_ns
+
+
+def _copy_file_metadata(source: int, destination: int) -> None:
+    before = os.fstat(source)
+    after = os.fstat(destination)
+    if before.st_mode & (stat.S_ISUID | stat.S_ISGID):
+        raise PermissionError("Cannot stage a revision-pinned edit to a set-ID file")
+    if (before.st_uid, before.st_gid) != (after.st_uid, after.st_gid):
+        if not hasattr(os, "fchown"):
+            raise PermissionError("Cannot preserve the file's owner and group")
+        os.fchown(destination, before.st_uid, before.st_gid)
+    if not hasattr(os, "listxattr"):
+        return
+    try:
+        source_attrs = set(os.listxattr(source))
+        staged_attrs = set(os.listxattr(destination))
+    except OSError as exc:
+        if exc.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
+            return
+        raise
+    if "security.capability" in source_attrs:
+        raise PermissionError("Cannot stage a revision-pinned edit to a file with executable capabilities")
+    for name in staged_attrs - source_attrs:
+        os.removexattr(destination, name)
+    for name in source_attrs:
+        value = os.getxattr(source, name)
+        if name not in staged_attrs or os.getxattr(destination, name) != value:
+            os.setxattr(destination, name, value)
+
+
+def _stream_revision(stream) -> str:
+    return "absent" if stream is None else "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _open_write_parents(paths: set[Path], cleanup: ExitStack, *, create: bool = False) -> dict[Path, int | None]:
+    parents = {
+        path: cleanup.enter_context(open_canonical_directory(path, create=create))
+        for path in paths
+    }
+    try:
+        import fcntl
+    except ImportError:
+        return parents
+
+    distinct = {}
+    for path, fd in parents.items():
+        if fd is not None:
+            identity = os.fstat(fd)
+            distinct.setdefault((identity.st_dev, identity.st_ino), (path, fd))
+    for path, fd in (distinct[key] for key in sorted(distinct)):
+        try:
+            # The opened descriptor holds the lock until ExitStack closes it.
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError(f"Another writer holds the patch directory: {path}") from exc
+        except OSError as exc:
+            if exc.errno not in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+                raise
+    return parents
+
+
+def write_revision(path: Path, data: bytes, expected: str, *, create_parents: bool = False) -> str:
+    """Publish a complete image after rechecking the pinned file revision."""
+    revision = byte_revision(data)
+    if not expected:
+        if create_parents:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return revision
+
+    create = expected == "absent"
+    with _PATCH_WRITER, ExitStack() as cleanup:
+        parents = _open_write_parents({path.parent}, cleanup, create=create and create_parents)
+        target = _Target(path, parents[path.parent])
+        staged = _stage_name(uuid4().hex, 0)
+        with target.open_file() as (source, before):
+            if _stream_revision(source) != expected:
+                raise ValueError(f"Stale file revision: {path}")
+            mode = stat.S_IMODE(before.st_mode) if before is not None else None
+            if before is not None:
+                target.require_writable(before)
+            staged_mode = target.stage_bytes(staged, data, mode, cleanup, source=source)
+
+        with target.open_file(staged) as (image, staged_info):
+            if _stream_revision(image) != revision or stat.S_IMODE(staged_info.st_mode) != staged_mode:
+                raise ValueError(f"Staged patch image changed: {path}")
+
+        with target.open_file() as (current, observed):
+            if _stream_revision(current) != expected or (
+                before is not None and (
+                    not os.path.samestat(before, observed) or _stamp(before) != _stamp(observed)
+                )
+            ):
+                raise ValueError(f"Stale file revision: {path}")
+        target.check_parent()
+        try:
+            target.publish(staged, create=create)
+        except FileExistsError as exc:
+            raise ValueError(f"Stale file revision: {path} now exists") from exc
+    return revision
 
 
 def _path(resolve, raw: str) -> Path:
@@ -271,12 +409,15 @@ def apply_prepared_files(
             _inspect_locked(manifest, token, resolve)
         try:
             with ExitStack() as stack:
+                if stop.is_set():
+                    raise InterruptedError("Patch stopped")
+                paths = [_path(resolve, str(edit.path)) for edit in plan]
+                parents = _open_write_parents({path.parent for path in paths}, stack)
                 targets = []
-                for index, edit in enumerate(plan):
+                for index, (edit, path) in enumerate(zip(plan, paths, strict=True)):
                     if stop.is_set():
                         raise InterruptedError("Patch stopped")
-                    path = _path(resolve, str(edit.path))
-                    target = _Target(path, stack.enter_context(open_canonical_directory(path.parent)))
+                    target = _Target(path, parents[path.parent])
                     unchanged = resume and target.read() == (edit.after, edit.post_mode if edit.after is not None else None)
                     if not unchanged:
                         target.require_before(edit)

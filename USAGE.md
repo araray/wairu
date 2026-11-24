@@ -1878,11 +1878,20 @@ it matches the complete saved contract.
 `read_file_lines` returns a SHA-256 revision of the whole file, even for a single
 page. Pass it as `expected_revision` on `patch_file`, `edit_file` or `write_file`.
 Use `absent` to require exclusive creation. The lite dispatcher also binds a
-successfully computed local edit preview to its original bytes. A change observed
-before the write rejects that edit. When a guarded edit has an undo snapshot,
-`/undo` compares the current bytes against the intended post-image before restoring
-or deleting anything. On conflict, it keeps both the human edit and the snapshot.
-Existing-file writes still have a compare/write race with independent processes.
+successfully computed local edit preview to its original bytes.
+
+A revision-pinned write stages the complete new image beside the target,
+checks the revision again, and publishes the image atomically. Replacing
+an existing file updates the reviewed directory entry. Other hard links
+continue to point at the old image. Wairu preserves ordinary permissions
+and ownership and requires write access to the target and its directory.
+On filesystems with directory locks, concurrent Wairu patch writers share
+those locks. An independent writer can still race the final revision check
+and rename of an existing file.
+
+When a guarded edit has an undo snapshot, `/undo` compares the current bytes
+against the intended post-image before restoring or deleting anything. On
+conflict, it keeps both the human edit and the snapshot.
 
 ### Review several file edits together
 

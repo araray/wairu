@@ -55,12 +55,12 @@ from wairu.plugins.lexical_search import (
     snapshot_text,
 )
 from wairu.plugins.line_reader import MAX_TAIL_LINES, read_line_page
+from wairu.plugins.patch_files import write_revision
 from wairu.plugins.text_edits import (
     apply_text_edits,
     byte_revision,
     read_editable,
     replace_unique_text,
-    write_revision,
 )
 from wairu.plugins.workspace import resolve_workspace_path
 
@@ -537,9 +537,10 @@ class FilesPlugin(WairuPlugin):
 
         # Create-new path
         if not old_string:
-            resolved.parent.mkdir(parents=True, exist_ok=True)
             try:
-                revision = write_revision(resolved, new_string.encode("utf-8"), expected_revision)
+                revision = write_revision(
+                    resolved, new_string.encode("utf-8"), expected_revision, create_parents=True,
+                )
             except (OSError, ValueError) as exc:
                 return {"error": str(exc)}
             return {

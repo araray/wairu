@@ -1,10 +1,12 @@
+import errno
+import os
 from threading import Event
 
 import pytest
 
 from wairu.plugins import patch_files
 from wairu.plugins.text_edits import byte_revision
-from wairu.plugins.workspace import resolve_workspace_path
+from wairu.plugins.workspace import open_canonical_directory, resolve_workspace_path
 from wairu.sessions.batch_patch import BatchPatch, valid_patch_proof
 from wairu.sessions.mutation_preview import workspace_patch_diff
 
@@ -19,6 +21,128 @@ def observed(path, current, replacement):
 @pytest.fixture
 def resolve(tmp_path):
     return lambda path, *, write: resolve_workspace_path(path, [str(tmp_path)])
+
+
+def test_pinned_write_replaces_complete_image_and_preserves_metadata(tmp_path):
+    target = tmp_path / "document"
+    original = b"old\n" * (patch_files.MAX_BYTES // 4 + 1)
+    target.write_bytes(original)
+    target.chmod(0o640)
+    previous = target.stat()
+    has_attribute = False
+    if hasattr(os, "setxattr"):
+        try:
+            os.setxattr(target, "user.wairu_test", b"keep")
+            has_attribute = True
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP):
+                raise
+
+    with target.open("rb") as reader:
+        actual = patch_files.write_revision(target, b"new\n", byte_revision(original))
+        assert reader.read() == original
+    assert actual == byte_revision(b"new\n")
+    assert target.read_bytes() == b"new\n"
+    current = target.stat()
+    assert (current.st_mode, current.st_uid, current.st_gid) == (
+        previous.st_mode, previous.st_uid, previous.st_gid,
+    )
+    if has_attribute:
+        assert os.getxattr(target, "user.wairu_test") == b"keep"
+    assert not list(tmp_path.glob(".wairu-patch-*"))
+
+
+def test_pinned_write_keeps_external_change_made_while_staging(tmp_path, monkeypatch):
+    target = tmp_path / "document"
+    target.write_bytes(b"original")
+    stage = patch_files._Target.stage_bytes
+
+    def stage_with_edit(self, *args, **kwargs):
+        mode = stage(self, *args, **kwargs)
+        target.write_bytes(b"new user content")
+        return mode
+
+    monkeypatch.setattr(patch_files._Target, "stage_bytes", stage_with_edit)
+    with pytest.raises(ValueError, match="file changed"):
+        patch_files.write_revision(target, b"proposed", byte_revision(b"original"))
+    assert target.read_bytes() == b"new user content"
+    assert not list(tmp_path.glob(".wairu-patch-*"))
+
+
+def test_pinned_creation_does_not_overwrite_a_competing_file(tmp_path, monkeypatch):
+    target = tmp_path / "new-directory" / "nested" / "document"
+    publish = patch_files._Target.publish
+
+    def publish_with_competitor(self, staged, *, create):
+        target.write_bytes(b"competing content")
+        publish(self, staged, create=create)
+
+    monkeypatch.setattr(patch_files._Target, "publish", publish_with_competitor)
+    with pytest.raises(ValueError, match="Stale file revision"):
+        patch_files.write_revision(target, b"proposed", "absent", create_parents=True)
+    assert target.read_bytes() == b"competing content"
+    assert not list(target.parent.glob(".wairu-patch-*"))
+
+
+def test_pinned_write_refuses_to_replace_a_readonly_file(tmp_path):
+    target = tmp_path / "document"
+    target.write_text("original")
+    target.chmod(0o440)
+    if os.access(target, os.W_OK):
+        pytest.skip("The effective user can write read-only files")
+    with pytest.raises(PermissionError):
+        patch_files.write_revision(target, b"proposed", byte_revision(b"original"))
+    assert target.read_text() == "original"
+    assert not list(tmp_path.glob(".wairu-patch-*"))
+
+
+def test_pinned_write_refuses_a_parent_replaced_during_staging(tmp_path, monkeypatch):
+    workspace, moved, foreign = (tmp_path / name for name in ("workspace", "moved", "foreign"))
+    workspace.mkdir()
+    foreign.mkdir()
+    target = workspace / "document"
+    target.write_text("original")
+    outside = foreign / target.name
+    outside.write_text("original")
+    stage = patch_files._Target.stage_bytes
+
+    def stage_with_moved_parent(self, *args, **kwargs):
+        mode = stage(self, *args, **kwargs)
+        workspace.rename(moved)
+        workspace.symlink_to(foreign, target_is_directory=True)
+        return mode
+
+    monkeypatch.setattr(patch_files._Target, "stage_bytes", stage_with_moved_parent)
+    with pytest.raises(ValueError, match="parent changed"):
+        patch_files.write_revision(target, b"proposed", byte_revision(b"original"))
+    assert outside.read_text() == (moved / target.name).read_text() == "original"
+    assert not list(moved.glob(".wairu-patch-*"))
+
+
+def test_pinned_writer_and_batch_respect_a_competing_directory_lock(tmp_path, resolve):
+    fcntl = pytest.importorskip("fcntl")
+    target = tmp_path / "document"
+    target.write_text("original")
+    operand = observed(target, "original", "proposed")
+    plan = patch_files.prepare_files([operand], resolve)
+
+    with open_canonical_directory(tmp_path) as fd:
+        if fd is None:
+            pytest.skip("The platform does not expose directory descriptors")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+                pytest.skip("The filesystem does not support directory locks")
+            raise
+        with pytest.raises(ValueError, match="Another writer"):
+            patch_files.write_revision(target, b"proposed", operand["expected_revision"])
+        batch = patch_files.apply_prepared_files(plan, TOKEN, resolve, Event())
+        assert batch["status"] == "stopped" and "Another writer" in batch["error"]
+        assert target.read_text() == "original"
+
+    patch_files.write_revision(target, b"proposed", operand["expected_revision"])
+    assert target.read_text() == "proposed"
 
 
 def test_group_stages_existing_and_new_content_with_exact_bytes_and_modes(tmp_path, resolve):
