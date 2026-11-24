@@ -10,6 +10,7 @@ class TerminalFollowups:
     def __init__(self, store):
         self.store = store
         self.entries: list[Followup] = []
+        self._live_images = {}
         self._admitted = None
         self._lock = asyncio.Lock()
 
@@ -24,23 +25,27 @@ class TerminalFollowups:
         self._admitted = turn_id
         self._refresh(self.entries)
 
-    async def add(self, turn_id, text):
+    async def add(self, turn_id, text, images=()):
         validate_prompt(text)
         async with self._lock:
             if self.store is not None:
-                self._refresh(await asyncio.to_thread(self.store.add, turn_id, text))
+                self._refresh(await asyncio.to_thread(self.store.add, turn_id, text, images))
             elif len(self.entries) >= MAX_FOLLOWUPS:
                 raise ValueError(f"The queue holds at most {MAX_FOLLOWUPS} follow-ups")
             else:
                 state = self.entries[0].state if self.entries else "queued"
-                self.entries.append(Followup(turn_id, text, state))
+                self.entries.append(Followup(turn_id, text, state, len(images)))
+                if images:
+                    self._live_images[turn_id] = tuple(images)
 
     async def update(self, action, identifier=""):
         async with self._lock:
             if self.store is not None:
                 self._refresh(await asyncio.to_thread(self.store.update, action, identifier))
             elif action == "remove":
-                self.entries.remove(select_followup(self.entries, identifier))
+                entry = select_followup(self.entries, identifier)
+                self.entries.remove(entry)
+                self._live_images.pop(entry.turn_id, None)
             elif action in ("pause", "resume"):
                 state = "paused" if action == "pause" else "queued"
                 self.entries = [replace(entry, state=state) for entry in self.entries]
@@ -50,4 +55,8 @@ class TerminalFollowups:
             if self.ready != selected:
                 return False
             self.entries.pop(0)
+            self._live_images.pop(selected.turn_id, None)
             return True
+
+    def live_images(self, selected):
+        return self._live_images.get(selected.turn_id, ())

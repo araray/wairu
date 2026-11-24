@@ -1,10 +1,14 @@
 """Identify exact inline images in the original private conversation."""
 
 import re
-from base64 import b64decode
+from base64 import b64decode, b64encode
 from binascii import Error
 from hashlib import sha256
+from os import fstat
+from pathlib import Path
+from stat import S_ISREG
 
+from wairu.plugins.workspace import open_canonical_file
 from wairu.sessions.handoff_summary import json_line
 from wairu.sessions.journal import contract_digest
 
@@ -22,7 +26,7 @@ def require_vision_route(client, provider, model):
 
     routing = client.routing.settings()
     if routing.get("enabled") and any(routing.get(key) for key in ("default_pool", "default_lane", "classifier_chain")):
-        raise ValueError("Use a direct vision model to reattach a saved image")
+        raise ValueError("Use a direct vision model for image attachments")
     try:
         adapter = client.get_provider(provider)
         card = client.get_chat_model_card(adapter, model or adapter.default_model)
@@ -30,7 +34,7 @@ def require_vision_route(client, provider, model):
         raise ValueError("The selected vision route is unavailable") from exc
     if (card is None or card.capabilities.vision is not True
             or getattr(adapter, "supports_inline_chat_image_data", False) is not True):
-        raise ValueError("Reattaching a saved image requires a model with known vision support")
+        raise ValueError("Image attachments require a model with known vision support")
 
 
 def _record(message_id, index, image):
@@ -51,6 +55,50 @@ def _record(message_id, index, image):
     record = {"message_id": message_id, "index": index, "media_type": mime,
               "bytes": len(raw), "sha256": sha256(raw).hexdigest()}
     return {"ref": contract_digest(record), **record}
+
+
+def validate_draft_images(images):
+    """Bound a new prompt's inline bytes and handoff references before queueing."""
+    if len(images) > MAX_IMAGES:
+        raise ValueError(f"A prompt holds at most {MAX_IMAGES} images")
+    size = 0
+    for index, image in enumerate(images):
+        if isinstance(image, dict) and set(image) == {"saved_ref"}:
+            ref = image["saved_ref"]
+            if not isinstance(ref, str) or not _REFERENCE.fullmatch(ref):
+                raise ValueError("Use a saved image reference from the current handoff")
+        else:
+            size += _record("draft", index, image)["bytes"]
+    if size > MAX_BYTES:
+        raise ValueError("The draft images exceed 64 MiB in total")
+
+
+def read_draft_image(path):
+    try:
+        source = Path(path).expanduser().resolve(strict=True)
+    except RuntimeError as exc:
+        raise ValueError("Could not resolve the selected image path") from exc
+    with open_canonical_file(source) as stream:
+        before = fstat(stream.fileno())
+        if not S_ISREG(before.st_mode) or not 0 < before.st_size <= _IMAGE_BYTES:
+            raise ValueError("Choose a nonempty image file up to 20 MiB")
+        data = stream.read(_IMAGE_BYTES + 1)
+        after = fstat(stream.fileno())
+    if (len(data) != before.st_size
+            or (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+            != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+        raise ValueError("The image changed while it was being read. Attach it again")
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        mime = "image/png"
+    elif data.startswith(b"\xff\xd8\xff"):
+        mime = "image/jpeg"
+    elif data.startswith((b"GIF87a", b"GIF89a")):
+        mime = "image/gif"
+    elif data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        mime = "image/webp"
+    else:
+        raise ValueError("Attach a PNG, JPEG, GIF or WebP image")
+    return {"data": b64encode(data).decode("ascii"), "media_type": mime}
 
 
 def image_records(message, *, enabled=True):

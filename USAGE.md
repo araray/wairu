@@ -5336,6 +5336,22 @@ message to the agent.
 | `/memory [...]` | | Inspect [long-term memory](#long-term-memory) (F6) |
 | `/skills [...]` | | List/inspect/run [Grimoire skills & recipes](#personas--skills) (F8) |
 
+### Attach images in AVUI
+
+In the owning terminal, use `/image "screen detail.png"` to stage a local
+image. Wairu shows the staged count above the composer. Use `/image` to see
+the list, `/image remove 2` to remove one, or `/image clear` to clear the
+draft's images. Wairu accepts PNG, JPEG, WebP and GIF, up to 20 MiB per file
+and eight images or 64 MiB of local image data per prompt.
+
+Press Enter on your prompt to submit its text and the staged images together.
+`/image PATH MESSAGE` stages the image and submits the given message in one
+command. `/queue` lists waiting prompts with their image counts. In recorded
+Lite, a submitted prompt keeps its exact image bytes across restarts and
+changes to the original files. Use a direct Lite route with known vision
+support. If the route cannot deliver the images, the queue pauses with the
+prompt intact. Select a compatible route and run `/queue resume`.
+
 ### Reference workspace files in AVUI
 
 In the owning terminal, type `@` or `@partial-path` in your prompt and press

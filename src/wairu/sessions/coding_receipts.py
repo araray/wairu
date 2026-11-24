@@ -827,7 +827,9 @@ class CodingReceipts(JournalWriter):
             valid_source = (
                 source is None or (source == "history_handoff" and self.active_handoff)
                 or (source == "inline_images" and step == 0 and (
-                    options.get("attachment_references") or (self.image_limits and options.get("attachments"))
+                    options.get("attachment_references") or (
+                        (self.image_limits or options.get("require_attachments")) and options.get("attachments")
+                    )
                 ))
                 or (source == "request_guidance" and (
                     self.opened.get("workspace_instructions")
@@ -1557,7 +1559,11 @@ class CodingReceipts(JournalWriter):
                 raise JournalConflict("A handoff changed during admission. Submit the turn again.")
             bind_submission(db, self.workspace, self.parent, self.id, body.get("display_prompt"), submission)
             if local_followup is not None:
-                bind_followup(db, self.workspace, self.parent, self.id, body.get("display_prompt"), local_followup)
+                options = body.get("options", {})
+                if local_followup.image_count and options.get("require_attachments") is not True:
+                    raise JournalConflict("The follow-up requires its admitted images")
+                bind_followup(db, self.workspace, self.parent, self.id, body.get("display_prompt"),
+                              local_followup, options.get("attachments") or ())
             if followup is not None:
                 bind_background_followup(db, self.workspace, self.parent, self.id, body.get("display_prompt"), followup)
             owner_steering = body.get("owner_steering") is True

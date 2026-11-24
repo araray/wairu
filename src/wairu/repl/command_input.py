@@ -1,12 +1,22 @@
 """Local slash completion and input handling for interactive terminals."""
 
 import shlex
+from io import StringIO
 
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.history import FileHistory
 
 CREDENTIAL_COMMANDS = frozenset({"auth", "login", "logout"})
 PRIVATE_HISTORY_COMMANDS = CREDENTIAL_COMMANDS | {"btw"}
+
+
+def split_path_argument(arguments):
+    """Read a shell-quoted path while leaving subsequent prompt prose intact."""
+    stream = StringIO(arguments)
+    lexer = shlex.shlex(stream, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    return lexer.get_token(), stream.read().strip()
 
 
 def command_token(line: str) -> str:

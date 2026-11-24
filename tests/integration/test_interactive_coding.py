@@ -8,6 +8,7 @@ import signal
 import socket
 import sys
 import time
+from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
@@ -41,6 +42,7 @@ from wairu.sessions.turn_submissions import next_submission
 workspace = coding_workspace
 NEXT_PROMPT = "Continue from the verified review."
 LOCAL_DRAFT = "Finish the local draft."
+QUEUED_IMAGE = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWioAAAAASUVORK5CYII="
 FRESH_ATTACHED = "Handle this fresh attached prompt."
 FIRST_STEER = "Include the verification result in your answer."
 SECOND_STEER = "Keep the answer to two sentences."
@@ -61,6 +63,15 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
     from wairu.repl import session
 
     provider = install_coding_provider(root, crash, reached)
+    image_case = (root / "queued-image-vision").exists()
+    if image_case:
+        from llmcore.model_cards.schema import ModelCard
+
+        provider.supports_inline_chat_image_data = True
+        LLMCore.get_chat_model_card = lambda self, adapter, model: ModelCard(
+            provider=adapter.get_name(), model_id=model, model_type="chat",
+            capabilities={"vision": not (root / "queued-image-unavailable").exists()},
+        )
     provider.supports_stream_completion_receipts = True
     provider.extract_delta_content.side_effect = lambda chunk: chunk["choices"][0]["delta"].get("content", "")
     respond = provider.chat_completion.side_effect
@@ -140,6 +151,12 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
             response = "Applied first correction." if correction == FIRST_STEER else "Applied both corrections."
             return {"message": {"role": "assistant", "content": response}}
         if current.content in {LOCAL_DRAFT, FRESH_ATTACHED}:
+            if image_case:
+                assert [image for row in context for image in row.metadata.get("inline_images", ())] == [
+                    {"data": QUEUED_IMAGE, "media_type": "image/png"},
+                ]
+                if current.content == LOCAL_DRAFT:
+                    assert prior[-1].metadata["inline_images"][0]["data"] == QUEUED_IMAGE
             with (root / "owner-prompts").open("a") as log:
                 log.write(current.content + "\n")
             response = "Local draft completed." if current.content == LOCAL_DRAFT else "Fresh attached prompt completed."
@@ -2257,24 +2274,39 @@ def _recorded_avui_terminal(workspace, monkeypatch):
     return terminal
 
 
-def test_avui_local_followups_survive_process_death_before_and_after_native_admission(workspace, monkeypatch):
+@pytest.mark.parametrize("with_image", [False, True], ids=["text", "image"])
+def test_avui_local_followups_survive_process_death_before_and_after_native_admission(
+    workspace, monkeypatch, with_image,
+):
     from wairu.sessions.followups import ConversationFollowups
 
     terminal = _recorded_avui_terminal(workspace, monkeypatch)
     journal = SessionJournal(workspace / ".local/share/wairu/journal")
     queue = ConversationFollowups(journal, str(workspace), "owner")
+    screenshot = workspace / "screen detail.png"
+    if with_image:
+        (workspace / "queued-image-vision").touch()
+        screenshot.write_bytes(b64decode(QUEUED_IMAGE))
     with terminal("queue-first.log", "--record-turns", "--session", "owner") as peer:
         peer.terminal(b"Enter sends")
         peer.send(PROMPT.encode() + b"\r")
         peer.terminal(b"/allow 1")
+        if with_image:
+            peer.send(b'/image "screen detail.png"\r')
+            peer.terminal(b"1 staged image")
         peer.send(LOCAL_DRAFT.encode() + b"\r")
-        peer.terminal(b"1 waiting")
+        peer.terminal("waiting · /queue".encode())
         peer.send(FRESH_ATTACHED.encode() + b"\r")
         while len(queue.entries()) < 2:
             assert peer.process.poll() is None and time.monotonic() < peer.deadline
             time.sleep(0.02)
         first, second = queue.entries()
         assert (first.text, second.text) == (LOCAL_DRAFT, FRESH_ATTACHED)
+        assert (first.image_count, second.image_count) == (int(with_image), 0)
+        if with_image:
+            screenshot.unlink()
+            assert queue.images_for(first) == [{"data": QUEUED_IMAGE, "media_type": "image/png"}]
+            (workspace / "queued-image-unavailable").touch()
         assert not (workspace / "owner-prompts").exists()
         origin = pending_interactive(journal, str(workspace), "owner")
         assert origin is not None
@@ -2285,6 +2317,15 @@ def test_avui_local_followups_survive_process_death_before_and_after_native_admi
         peer.send(b"/allow 1\r")
         peer.terminal(b"/allow 2")
         peer.send(b"/allow 2\r")
+        if with_image:
+            peer.terminal(b"known vision support")
+            peer.terminal(b"paused")
+            assert not (workspace / "owner-prompts").exists()
+            paused = queue.entries()
+            assert [entry.state for entry in paused] == ["paused", "paused"]
+            assert paused[0].image_count == 1
+            (workspace / "queued-image-unavailable").unlink()
+            peer.send(b"/queue resume\r")
         assert peer.process.wait(timeout=30) == -signal.SIGKILL
     assert queue.entries() == [second]
     assert pending_interactive(journal, str(workspace), "owner") == first.turn_id
@@ -2302,6 +2343,11 @@ def test_avui_local_followups_survive_process_death_before_and_after_native_admi
         turn = CodingReceipts(journal, str(workspace), entry.turn_id, parent="owner")
         turn.load()
         assert turn.opened["display_prompt"] == entry.text and turn.closed["response"] == response
+        if entry == first and with_image:
+            assert turn.opened["options"]["require_attachments"] is True
+            assert turn.opened["options"]["attachments"] == [{"data": QUEUED_IMAGE, "media_type": "image/png"}]
+        else:
+            assert "attachments" not in turn.opened["options"]
 
 
 @pytest.mark.parametrize("stop", ["slash-command", "ctrl-c", "sigint"])

@@ -1069,10 +1069,9 @@ class REPLCommandHandler:
         "image",
         aliases=("img",),
         help=(
-            "Attach a local image to the next message: /image <path> [message]\n"
-            "The image rides your next turn via the inline_images convention so a "
-            "vision-capable model can see it. If you add a message after the path, "
-            "it is sent immediately with the image attached."
+            "Stage an image with /image PATH or submit it with /image PATH MESSAGE.\n"
+            "In AVUI, /image lists staged images. Use /image remove NUMBER or /image clear to change the draft. "
+            "Queued images require a direct Lite vision route."
         ),
     )
     async def _cmd_image(self, args: str) -> bool:

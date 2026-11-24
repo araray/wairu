@@ -40,6 +40,7 @@ from wairu.repl.command_input import (
     command_token,
     credential_command_has_extra_input,
     is_credential_command,
+    split_path_argument,
 )
 from wairu.repl.prompt_prediction import DEBOUNCE_SECONDS, VISIBLE_SECONDS, PromptPrediction
 from wairu.repl.skill_actions import RecipeError, prepare_recipe, select_skill, skill_text
@@ -108,6 +109,7 @@ class _RecordedTurn:
 
 class WairuAvui:
     accepts_owner_steering = True
+    manages_draft_images = True
 
     def __init__(self, session: Any, backend: Any = None) -> None:
         self.session = session
@@ -131,8 +133,10 @@ class WairuAvui:
         self.inline_view = TextView(WidgetConfig("inline-details", focusable=True, tab_index=2))
         self.inline_view.set_visibility(Visibility.HIDDEN)
         self.followup_status = Label("")
+        self.image_status = Label("")
         self._inline_lines = 0
-        self.root = Stack(self.transcript, self.inline_view, self.followup_status, self.status, self.composer)
+        self.root = Stack(self.transcript, self.inline_view, self.followup_status, self.image_status,
+                          self.status, self.composer)
         self._layout_chat()
         self._slash_notice = ""
         self._before_slash_notice = ""
@@ -178,6 +182,7 @@ class WairuAvui:
         self.followups = TerminalFollowups(recorded_queue() if callable(recorded_queue) else None)
         self.followup_action: asyncio.Task | None = None
         self.followup_attempt = None
+        self._image_submission = None
         self.followup_blocked = False
         self._opening_followup = None
         self.tower_runs: dict[str, asyncio.Task] = {}
@@ -453,6 +458,11 @@ class WairuAvui:
             parts = command.split(maxsplit=1)
             self.inspection = asyncio.create_task(self._quote_file(draft, parts[1] if len(parts) == 2 else "", done))
             return
+        elif token in ("image", "img", "image-ref"):
+            parts = command.split(maxsplit=1)
+            args = parts[1] if len(parts) == 2 else ""
+            self._start_queue_action(self._image_command, done, args, token == "image-ref")
+            return
         elif token == "btw":
             parts = command.split(maxsplit=1)
             try:
@@ -659,6 +669,7 @@ class WairuAvui:
             action.add_done_callback(self.member_actions.discard)
         elif command and not command.startswith("/") and (
             self._foreground_chat is not None or self.followups.entries or self.followup_attempt is not None or self._queue_busy()
+            or self._staged_images()
         ):
             self._start_queue_action(self._queue_prompt, done, draft)
             return
@@ -861,10 +872,59 @@ class WairuAvui:
             done(True, "")
 
     async def _queue_prompt(self, draft):
-        if self.followup_attempt is None or self.followup_attempt[0] != draft:
-            self.followup_attempt = draft, uuid4().hex
-        await self.followups.add(self.followup_attempt[1], draft)
+        images = self._staged_images()
+        if self.followup_attempt is None or self.followup_attempt[:2] != (draft, images):
+            self.followup_attempt = draft, images, uuid4().hex
+        await self.followups.add(self.followup_attempt[2], draft, images)
+        if images:
+            self.session.release_staged_images(images)
         self.followup_attempt = None
+        self._image_submission = None
+
+    def _staged_images(self):
+        return getattr(self.session, "staged_images", ())
+
+    async def _image_command(self, args, saved):
+        if not callable(getattr(self.session, "stage_draft_image", None)):
+            raise ValueError("Image attachments are unavailable in this session")
+        try:
+            source, text = split_path_argument(args)
+        except ValueError as exc:
+            raise ValueError("Quote image paths with spaces. Use /image PATH [MESSAGE]") from exc
+        if not saved and source in (None, "list") and not text:
+            images = self._staged_images()
+            labels = [image.get("media_type", "saved image") for image in images]
+            self._show_report("\n".join(f"{index}. {label}" for index, label in enumerate(labels, 1))
+                              if labels else "No images staged. Use /image PATH.")
+            return
+        if not saved and source in ("remove", "clear"):
+            if source == "clear" and not text:
+                self.session.remove_staged_image(None)
+            elif source == "remove" and text.isascii() and text.isdecimal() and len(text) <= 3:
+                self.session.remove_staged_image(int(text))
+            else:
+                raise ValueError("Use /image clear or /image remove NUMBER")
+            self._image_submission = None
+            return
+        if not source:
+            raise ValueError("Use /image-ref REF [MESSAGE]")
+        if text.startswith("/"):
+            raise ValueError("Give the image a prompt, or omit the message to stage it")
+
+        attempt = source, saved, text
+        if not text or self._image_submission != attempt:
+            if saved:
+                await self.session.stage_saved_image(source)
+            else:
+                await self.session.stage_draft_image(source)
+        if text:
+            self._image_submission = attempt
+            try:
+                await self._queue_prompt(text)
+            finally:
+                self._show_followups()
+        else:
+            self.notices.announce("Image staged · Send a prompt to use it")
 
     async def _queue_command(self, args):
         action, identifier = parse_queue_command(args)
@@ -885,11 +945,14 @@ class WairuAvui:
         count = len(self.followups.entries)
         state = "waiting" if self._ready_followup() else "paused"
         self.followup_status.set_text(f"{count} {state} · /queue" if count else "")
+        images = len(self._staged_images())
+        self.image_status.set_text(f"{images} staged {'image' if images == 1 else 'images'} · /image" if images else "")
         self._layout_chat()
 
     def _layout_chat(self):
         self.root.set_tracks([Length.fill(), Length.cells(self._inline_lines),
-                              Length.cells(int(bool(self.followup_status.text))), Length.cells(1), Length.cells(3)])
+                              Length.cells(int(bool(self.followup_status.text))),
+                              Length.cells(int(bool(self.image_status.text))), Length.cells(1), Length.cells(3)])
 
     def _ready_followup(self):
         return None if self.followup_blocked else self.followups.ready
@@ -1266,6 +1329,7 @@ class WairuAvui:
     def _prediction_current(self, request):
         tree = self.composer.tree
         return (not self._closing and not self.composer.value and not self.composer.submission_pending
+                and not self._staged_images()
                 and not self.composer.editor_active
                 and tree is not None and tree.focused_widget is self.composer
                 and self.root.visibility is Visibility.VISIBLE and not self._inspection_open()
@@ -1955,7 +2019,7 @@ class WairuAvui:
                 self.recipe_review.cancel()
             self.recipe_plan.set_text("")
 
-    async def _process(self, draft: str, skill_args: str | None = None) -> bool | None:
+    async def _process(self, draft: str, skill_args: str | None = None, *, draft_images=None) -> bool | None:
         try:
             if skill_args is not None:
                 request, selected = await select_skill(self.session, skill_args)
@@ -1973,7 +2037,7 @@ class WairuAvui:
                 if not keep_running:
                     self.app.stop(reason="operator quit")
             else:
-                return await self.session._chat(draft)
+                return await self.session._chat(draft, **({"draft_images": draft_images} if draft_images else {}))
         except asyncio.CancelledError:
             self._settle_stream(TranscriptStatus.CANCELLED)
             self.status.set_text("Turn cancelled")
@@ -2037,6 +2101,7 @@ class WairuAvui:
             and (self.inspection is None or self.inspection.done())
             and not self.composer.editor_active
             and not self.composer.value.strip()
+            and not self._staged_images()
             and not self._ready_followup()
             and not self._queue_busy()
         )
@@ -2059,6 +2124,7 @@ class WairuAvui:
             and self._idle_for_prompt()
             and not self._ready_followup()
             and not self.composer.value.strip()
+            and not self._staged_images()
         )
 
     async def _follow_attached_prompts(self):
@@ -2087,11 +2153,14 @@ class WairuAvui:
 
     async def _send_followup(self, request):
         if self.followups.store is None:
+            images = self.followups.live_images(request)
+            if images:
+                self.session.check_draft_image_route(request.text)
             if not await self.followups.take(request):
                 return None
             self._show_followups()
             self._append(TranscriptRole.USER, request.text)
-            return await self._process(request.text)
+            return await self._process(request.text, draft_images=images)
         self._opening_followup = request.turn_id
         try:
             return await self.session.run_recorded_followup(request)

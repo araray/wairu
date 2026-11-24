@@ -582,6 +582,37 @@ class REPLSession:
             "count": len(self._pending_attachments),
         }
 
+    @property
+    def staged_images(self):
+        return tuple(self._pending_attachments)
+
+    async def stage_draft_image(self, path):
+        from wairu.sessions.handoff_images import read_draft_image, validate_draft_images
+
+        current = self.staged_images
+
+        def load():
+            image = read_draft_image(path)
+            validate_draft_images((*current, image))
+            return image
+
+        image = await asyncio.to_thread(load)
+        if self.staged_images != current:
+            raise ValueError("The staged images changed. Attach the file again")
+        self._pending_attachments.append(image)
+
+    def release_staged_images(self, selected):
+        if selected and tuple(self._pending_attachments[:len(selected)]) == selected:
+            del self._pending_attachments[:len(selected)]
+
+    def remove_staged_image(self, position):
+        if position is None:
+            self._pending_attachments.clear()
+        elif 1 <= position <= len(self._pending_attachments):
+            self._pending_attachments.pop(position - 1)
+        else:
+            raise ValueError("Choose an image number from /image")
+
     async def stage_saved_image(self, reference: str) -> str:
         from wairu.sessions.coding_handoff import restore_offloaded_images
         from wairu.sessions.handoff_images import MAX_IMAGES, require_vision_route
@@ -633,7 +664,8 @@ class REPLSession:
                 display_error(f"Command error: {e}")
                 logger.exception("Error handling slash command")
 
-    async def _chat(self, message: str, *, submission=None, selected_skill=None, swarm_task=False) -> bool:
+    async def _chat(self, message: str, *, submission=None, selected_skill=None, swarm_task=False,
+                    draft_images=None) -> bool:
         """
         Send a message through the cognitive cycle.
 
@@ -699,6 +731,7 @@ class REPLSession:
                     message, route=route, **({"submission": submission} if submission is not None else {}),
                     **({"selected_skill": selected_skill} if selected_skill is not None else {}),
                     **({"swarm_task": True} if swarm_task else {}),
+                    **({"draft_images": draft_images} if draft_images else {}),
                 )
 
             if renderer is not None:
@@ -864,10 +897,22 @@ class REPLSession:
         return None
 
     async def run_recorded_followup(self, request) -> bool:
-        if not self._record_coding_turns or self.active_engine != "lite" or self._tool_dispatcher is None:
+        queue = self.recorded_followup_queue()
+        if queue is None or self.active_engine != "lite" or self._tool_dispatcher is None:
             self._recorded_notice("Reopen this queue in recorded Lite mode")
             return False
-        return await self._chat(request.text, submission=request)
+        images = await asyncio.to_thread(queue.images_for, request)
+        return await self._chat(request.text, submission=request, draft_images=images)
+
+    def _require_draft_image_route(self, route):
+        if self.active_engine != "lite" or self._tool_dispatcher is None or self._recorded_budget is not None:
+            raise ValueError("Use a direct Lite vision route to send the queued images")
+        self._tool_dispatcher.require_attachment_route(
+            route.provider if route else self.provider, route.model if route else self.model,
+        )
+
+    def check_draft_image_route(self, prompt):
+        self._require_draft_image_route(self._maybe_route(prompt, announce=False))
 
     @property
     def accepts_background_replies(self):
@@ -1472,6 +1517,7 @@ class REPLSession:
 
     async def _run_cognitive_cycle(
         self, user_message: str, route: Optional[Any] = None, *, submission=None, selected_skill=None, swarm_task=False,
+        draft_images=None,
     ) -> str:
         """
         Run one iteration of the cognitive cycle.
@@ -1497,7 +1543,9 @@ class REPLSession:
                 "and the current tool and approval policy.\n"
                 + json.dumps(selected_skill, ensure_ascii=False)
             )
-        darwin_response = None if self._record_coding_turns else await self._maybe_run_darwin_turn(task)
+        if draft_images:
+            self._require_draft_image_route(route)
+        darwin_response = None if self._record_coding_turns or draft_images else await self._maybe_run_darwin_turn(task)
         if darwin_response is not None:
             if isinstance(darwin_response, _UnavailableReply):
                 return darwin_response
@@ -1556,8 +1604,11 @@ class REPLSession:
                     run_kwargs["manual_route"] = True
                     if self.reasoning_effort is not None:
                         run_kwargs["effort"] = self.reasoning_effort
-                if submission is None and self._pending_attachments:
-                    if any("saved_ref" in image for image in self._pending_attachments):
+                legacy_images = (not draft_images and submission is None and self._pending_attachments
+                                 and not getattr(self._ui, "manages_draft_images", False))
+                images = draft_images or (self._pending_attachments if legacy_images else ())
+                if images:
+                    if any("saved_ref" in image for image in images):
                         from wairu.sessions.handoff_images import require_vision_route
 
                         if self._recorded_budget is not None:
@@ -1565,8 +1616,11 @@ class REPLSession:
                         require_vision_route(self._llmcore, run_kwargs["provider"] or self.provider,
                                              run_kwargs["model"] or self.model)
                         run_kwargs["attachment_references"] = True
-                    run_kwargs["attachments"] = self._pending_attachments
-                    self._pending_attachments = []
+                    run_kwargs["attachments"] = list(images)
+                    if draft_images:
+                        run_kwargs["require_attachments"] = True
+                    if legacy_images:
+                        self._pending_attachments = []
                 if self._swarm is not None and self._swarm.enabled and self._swarm.allow_fork:
                     await self._swarm.prepare_parent_turn(run_kwargs["provider"], run_kwargs["model"])
                 recall = (observation, recalled_block, recall_slot) if isinstance(observation, dict) else None
@@ -1586,7 +1640,7 @@ class REPLSession:
                 reply = clean_assistant_text(turn.response_text)
                 return _UnavailableReply(reply) if turn.moderation is not None else reply
             except Exception as e:
-                if self._record_coding_turns or swarm_task or handoff_options:
+                if self._record_coding_turns or swarm_task or handoff_options or draft_images:
                     raise
                 last_error = e
                 logger.warning(f"Tool dispatcher chat failed, trying plain chat: {e}")
@@ -3255,6 +3309,8 @@ class REPLSession:
         from wairu.sessions.session_forks import validate_session_fork
 
         if llmcore_session_id != self.llmcore_session_id:
+            if self._pending_attachments and getattr(self._ui, "manages_draft_images", False):
+                raise ValueError("Clear staged images with /image clear before switching conversations")
             queue = self.recorded_followup_queue()
             if getattr(self._ui, "has_waiting_followups", False) is True or (
                 queue is not None and await asyncio.to_thread(queue.entries)

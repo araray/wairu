@@ -2013,6 +2013,7 @@ class ToolDispatcher:
         effort: str | None = None,
         attachments: Optional[list[dict[str, Any]]] = None,
         attachment_references: bool = False,
+        require_attachments: bool = False,
         receipts: CodingReceipts | None = None,
         history_handoff: Any = None,
         worker_inbox: WorkerInbox | None = None,
@@ -2277,20 +2278,19 @@ class ToolDispatcher:
 
         # F12: an image/media attachment rides the FIRST chat of the turn as an
         # extra user message carrying inline_images metadata (None otherwise).
-        required_images = attachment_references or bool(attachments and receipts and receipts.image_limits)
+        recorded_images = attachment_references or bool(attachments and receipts and receipts.image_limits)
+        required_images = require_attachments or recorded_images
         if required_images:
             from llmcore.routing.models import Target
 
             from wairu.sessions.coding_handoff import restore_offloaded_images
             from wairu.sessions.handoff_images import require_vision_route
 
-            if (not receipts or not receipts.interactive or self._coding_pool or self._spend_guard
-                    or not self._extra_messages_supported()
-                    or not self._supports_chat_field("require_inline_images")):
-                raise UnsettledTurn("image_unavailable", "Required recorded images need a compatible direct vision route")
+            if recorded_images and (not receipts or not receipts.interactive):
+                raise UnsettledTurn("image_unavailable", "Recorded images require an interactive Lite turn")
             try:
-                require_vision_route(self._llmcore, provider or self._provider, model or self._model)
-                if retry := receipts.opened.get("context_retry_target"):
+                self.require_attachment_route(provider or self._provider, model or self._model)
+                if retry := receipts and receipts.opened.get("context_retry_target"):
                     target = Target.parse(retry)
                     require_vision_route(self._llmcore, target.instance or target.provider, target.model)
                 if attachment_references:
@@ -2305,6 +2305,8 @@ class ToolDispatcher:
             except (OSError, ValueError) as exc:
                 raise UnsettledTurn("image_unavailable", str(exc)) from exc
         attachment_messages = self._build_attachment_messages(attachments)
+        if required_images and not attachment_messages:
+            raise UnsettledTurn("image_unavailable", "Could not prepare the required image attachments")
 
         if self.coding_loop and max_tool_rounds <= 0:
             llmcore_tools = None
@@ -4984,6 +4986,15 @@ class ToolDispatcher:
         if chat_with_usage is not None and not self._usage_unsupported:
             return _accepts_kwarg(chat_with_usage, "extra_messages")
         return True
+
+    def require_attachment_route(self, provider, model):
+        from wairu.sessions.handoff_images import require_vision_route
+
+        if (self._coding_pool or self._member_route or self._spend_guard
+                or not self._extra_messages_supported()
+                or not self._supports_chat_field("require_inline_images")):
+            raise ValueError("Required images need a compatible direct Lite vision route")
+        require_vision_route(self._llmcore, provider, model)
 
     def _build_attachment_messages(
         self, attachments: Optional[list[dict[str, Any]]]

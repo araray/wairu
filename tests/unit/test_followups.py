@@ -1,3 +1,4 @@
+from base64 import b64decode
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -6,6 +7,7 @@ import pytest
 from wairu.repl.session import REPLSession
 from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn
 from wairu.sessions.followups import ConversationFollowups, bind_followup
+from wairu.sessions.handoff_images import read_draft_image
 from wairu.sessions.journal import JournalConflict, SessionJournal
 
 
@@ -52,6 +54,53 @@ async def test_followups_claim_the_exact_fifo_head_at_native_admission(tmp_path)
     with journal.transaction() as db:
         rows = db.execute("SELECT state,text FROM coding_followups ORDER BY position").fetchall()
         assert list(map(tuple, rows)) == [("admitted", None), ("removed", None)]
+
+
+async def test_followup_admission_must_claim_the_exact_images(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    queue = ConversationFollowups(journal, str(tmp_path), "owner")
+    prompt = "Review the screenshot"
+    image = {"data": "YWJj", "media_type": "image/png"}
+    other = {"data": "ZGVm", "media_type": "image/png"}
+    turn_id = uuid4().hex
+    [entry] = queue.add(turn_id, prompt, [image])
+    assert entry.image_count == 1 and queue.images_for(entry) == [image]
+    assert queue.add(turn_id, prompt, [image]) == [entry]
+    with pytest.raises(JournalConflict, match="already bound"):
+        queue.add(turn_id, prompt, [other])
+
+    async def admit(options):
+        turn = CodingReceipts(journal, str(tmp_path), turn_id, parent="owner")
+        await turn.open_interactive(
+            submission=entry, llmcore_session_id="owner", display_prompt=prompt, options=options,
+        )
+        return turn
+
+    with pytest.raises(JournalConflict, match="requires its admitted images"):
+        await admit({"attachments": [image]})
+    with pytest.raises(JournalConflict, match="archived submission"):
+        await admit({"attachments": [other], "require_attachments": True})
+    assert queue.images_for(entry) == [image]
+
+    opened = await admit({"attachments": [image], "require_attachments": True})
+    assert opened.opened["options"]["attachments"] == [image]
+    assert not queue.entries()
+    assert not queue.add(turn_id, prompt, [image])
+    [discarded] = queue.add(uuid4().hex, prompt, [other])
+    queue.update("remove", discarded.turn_id)
+    with journal.transaction() as db:
+        assert db.execute("SELECT count(*) FROM coding_followup_images").fetchone()[0] == 0
+
+
+def test_draft_image_uses_the_file_content_instead_of_its_extension(tmp_path):
+    misleading = tmp_path / "screenshot.png"
+    misleading.write_text("Text with an image extension")
+    with pytest.raises(ValueError, match="PNG, JPEG, GIF or WebP"):
+        read_draft_image(misleading)
+    path = tmp_path / "screenshot"
+    encoded = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+    path.write_bytes(b64decode(encoded))
+    assert read_draft_image(path) == {"media_type": "image/gif", "data": encoded}
 
 
 @pytest.mark.parametrize("recorded", [False, True], ids=["live", "recorded"])

@@ -283,6 +283,63 @@ async def test_file_picker_and_quote_preserve_caret_and_foreground_approval(tmp_
         await run
 
 
+async def test_live_image_followup_waits_for_vision_and_preserves_the_next_draft():
+    image = {"data": "YWJj", "media_type": "image/png"}
+    later = {"data": "ZGVm", "media_type": "image/png"}
+    chats = []
+
+    class Session(ReviewSession):
+        vision = False
+        staged_images = ()
+
+        async def stage_draft_image(self, path):
+            self.staged_images += (image if path == "screen detail.png" else later,)
+
+        def remove_staged_image(self, position):
+            self.staged_images = self.staged_images[position:]
+
+        def release_staged_images(self, selected):
+            assert self.staged_images[:len(selected)] == selected
+            self.staged_images = self.staged_images[len(selected):]
+
+        def check_draft_image_route(self, prompt):
+            if not self.vision:
+                raise ValueError("Choose a vision route")
+
+        async def _chat(self, prompt, *, draft_images=None):
+            chats.append((prompt, draft_images))
+            return True
+
+    session = Session()
+    host = WairuAvui(session, HeadlessBackend(HeadlessConfig(Size(94, 24))))
+    run = asyncio.create_task(host.run())
+
+    async def submit(command):
+        host.composer.set_text(command)
+        assert host.composer.submit()
+        await wait_for(lambda: not host.composer.submission_pending)
+
+    try:
+        await wait_for(lambda: host.composer.mounted)
+        await submit('/image "screen detail.png"')
+        assert "1 staged image" in host.image_status.text and session.staged_images == (image,)
+        await submit("/image remove 1")
+        assert not host.image_status.text and not session.staged_images
+        await submit('/image "screen detail.png" Let\'s inspect the screenshot.')
+        await wait_for(lambda: host.followups.entries and host.followups.entries[0].state == "paused")
+        assert not chats and not session.staged_images
+
+        await submit("/image next.png")
+        session.vision = True
+        await submit("/queue resume")
+        await wait_for(lambda: host.turn is not None and host.turn.done() and chats)
+        assert chats == [("Let's inspect the screenshot.", (image,))]
+        assert session.staged_images == (later,) and "1 staged image" in host.image_status.text
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_composer_queues_only_submitted_prompts_and_can_remove_and_resume_them():
     active = asyncio.Event()
     sent = []
