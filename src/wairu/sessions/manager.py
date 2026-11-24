@@ -17,6 +17,7 @@ import json
 import logging
 import uuid
 from collections.abc import AsyncIterator
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -24,9 +25,12 @@ from typing import Any, Optional
 from wairu.sessions import signals
 from wairu.sessions.context_window import ContextWindowPolicy
 from wairu.sessions.correlation import correlation_scope
+from wairu.sessions.deferred_approvals import DeferredToolApprovals
+from wairu.sessions.journal import contract_digest
 from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.signals import parse_control_signal
 from wairu.sessions.tool_dispatch import (
+    ApprovalContext,
     ToolDispatcher,
     convert_tools_to_llmcore,
     coding_loop_from_config,
@@ -414,9 +418,9 @@ class AutonomousSession:
         # loaded lazily on first dispatcher turn and closed in close().
         self._grimoire_sources: list[Any] = []
 
-        # Tool approval whitelist — populated by ``approve_tool()`` when
-        # the user grants permission through the escalation UI.
+        # Explicit programmatic grants and the UI's separate one-use grants.
         self._approved_tools: set[str] = set()
+        self._deferred_tool_approvals = DeferredToolApprovals()
 
         # F3: [wairu.hooks] runner (None = hooks disabled, the default).
         self._hook_runner: Optional[Any] = None
@@ -565,7 +569,7 @@ class AutonomousSession:
         # It owns the chat → tool-call → execute → feed-back loop and tracks
         # whether the system message has been sent (P5 fix).  Approval is
         # deferred in fly mode: the callback returns False for unapproved
-        # tools so the fly UI can prompt and pre-approve via approve_tool().
+        # tools so the fly UI can review each proposed invocation.
         self._init_tool_dispatcher()
 
     async def _init_hooks(self) -> None:
@@ -1631,8 +1635,8 @@ class AutonomousSession:
         :func:`~wairu.sessions.darwin_stream.build_darwin_tool_handler`
         pipeline (persona → pre_tool → moderation → approval → execute →
         record → post_tool).  The fly approval strategy queues the pending
-        approval for the escalation UI and raises; pre-approved tool names
-        (:meth:`approve_tool`) pass.  NOTE (behavior change, release-noted):
+        approval for the escalation UI and raises; a matching one-use grant
+        or explicit programmatic pre-approval allows the call.
         approval now runs AFTER pre_tool/moderation — a vetoed or
         moderation-blocked call no longer queues a pending approval.
         """
@@ -1651,19 +1655,48 @@ class AutonomousSession:
             recorder=self._record_darwin_tool_result,
         )
 
-    async def _darwin_approval_strategy(self, tool_def: Any, arguments: dict[str, Any]) -> None:
-        """Fly ApprovalStrategy: queue for the escalation UI, then raise.
-
-        Pre-approved names (granted via :meth:`approve_tool` after a prior
-        escalation) pass silently; anything else records the pending
-        approval and raises so the cycle pauses for the human.
-        """
+    async def _darwin_approval_strategy(
+        self, tool_def: Any, arguments: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Offer the exact invocation or consume its one-use approval."""
         if tool_def.name in self._approved_tools:
-            return
-        self._add_darwin_pending_tool_approval(tool_def, arguments)
-        raise PermissionError(
-            f"Tool '{tool_def.name}' requires Wairu approval before execution"
+            return None
+
+        from wairu.sessions.coding_receipts import local_edit
+        from wairu.sessions.mutation_preview import (
+            bind_mutation_revision,
+            compute_mutation_preview,
+            mutation_preview_is_current,
         )
+
+        proposal = deepcopy(arguments)
+        preview = None
+        bound = None
+        if local_edit(tool_def):
+            preview = await asyncio.to_thread(
+                compute_mutation_preview, tool_def.name, proposal, definition=tool_def,
+            )
+            if preview is None or preview.error or preview.proposed_revision is None:
+                detail = preview.error if preview and preview.error else "target or revision unavailable"
+                raise PermissionError(f"Could not prepare the file edit for review: {detail}")
+            try:
+                bound = bind_mutation_revision(proposal, preview)
+            except ValueError as exc:
+                raise PermissionError(str(exc)) from exc
+
+        offer = self._deferred_tool_approvals.review(tool_def, proposal, preview, bound)
+        if offer is not None:
+            if offer not in self._darwin_pending_tool_approval:
+                self._darwin_pending_tool_approval.append(offer)
+            raise PermissionError(f"Tool '{tool_def.name}' requires Wairu approval before execution")
+
+        if preview is not None and not await asyncio.to_thread(
+            mutation_preview_is_current, tool_def.name, proposal, tool_def, preview,
+        ):
+            raise PermissionError("Stale file revision: re-read the file and propose a new edit for review")
+        if arguments != proposal:
+            raise PermissionError("Tool arguments changed after approval. Request a new approval.")
+        return bound if bound is not None else proposal
 
     def _reset_darwin_tool_results(self) -> None:
         """Drop any buffered raw tool results before a fresh Darwin run/stream."""
@@ -1699,39 +1732,6 @@ class AutonomousSession:
         if not bucket:
             return None
         return bucket.pop(0)
-
-    def _add_darwin_pending_tool_approval(
-        self,
-        tool_def: Any,
-        arguments: dict[str, Any],
-    ) -> None:
-        """Track a Darwin tool call that needs Wairu approval UI handling."""
-        pending = {
-            "tool_name": tool_def.name,
-            "arguments": arguments,
-            "risk_level": getattr(tool_def, "risk_level", "unknown"),
-            "description": getattr(tool_def, "description", ""),
-        }
-        # F3: mutating file tools carry a diff preview for the approval UI.
-        try:
-            from wairu.sessions.mutation_preview import compute_mutation_preview
-
-            preview = compute_mutation_preview(str(tool_def.name), arguments, definition=tool_def)
-            if preview is not None and preview.diff:
-                pending["diff"] = preview.diff
-                pending["diff_path"] = preview.path
-                pending["diff_is_creation"] = preview.is_creation
-        except Exception as e:
-            logger.debug("Darwin approval preview skipped: %s", e)
-
-        for existing in self._darwin_pending_tool_approval:
-            if (
-                existing.get("tool_name") == pending["tool_name"]
-                and existing.get("arguments") == pending["arguments"]
-            ):
-                return
-
-        self._darwin_pending_tool_approval.append(pending)
 
     @staticmethod
     def _darwin_tool_metadata(tool_def: Any) -> dict[str, Any]:
@@ -1907,7 +1907,7 @@ class AutonomousSession:
         # semantiscan bus, tool execution) can be attributed back to the
         # iteration.  No-op on environments without llmcore.shared_events.
         correlation_id = f"fly-{self.session_id}-i{self._iteration}"
-        with correlation_scope(correlation_id):
+        with self._deferred_tool_approvals.attempt(), correlation_scope(correlation_id):
             if self._execution_engine == "darwin":
                 result = await self._run_darwin_iteration(
                     prompt_augmentation=prompt_augmentation,
@@ -2295,6 +2295,7 @@ class AutonomousSession:
             persona=self._persona_llmcore_id(),
             skip_validation=skip_validation,
         )
+        self._deferred_tool_approvals.begin_attempt()
         try:
             while True:
                 # Resource check at the update boundary (may throttle/sleep).
@@ -2333,6 +2334,7 @@ class AutonomousSession:
                 if result.get("is_final"):
                     return
         finally:
+            self._deferred_tool_approvals.end_attempt()
             await stream.aclose()
             # 2.7: flush THIS segment's per-phase token/cost usage into the
             # llmcore session (best-effort) so token stats cover Darwin runs.
@@ -2843,8 +2845,9 @@ class AutonomousSession:
             escalation_msg = control_signal.escalation_message
 
             # If any tool was denied pending approval, escalate so the
-            # UI layer can prompt the user and call approve_tool().
+            # UI layer can prompt for the precise invocation.
             if pending_approvals:
+                goal_complete = False
                 needs_escalation = True
                 first = pending_approvals[0]
                 escalation_msg = (
@@ -2891,30 +2894,35 @@ class AutonomousSession:
         self,
         tool_def: Any,
         arguments: dict[str, Any],
+        context: ApprovalContext | None = None,
     ) -> bool:
-        """Request HITL approval for a tool that requires it.
-
-        If the tool has already been pre-approved via :meth:`approve_tool`,
-        returns ``True`` immediately.  Otherwise fires a non-blocking
-        escalation (for logging/notification) and returns ``False`` so the
-        caller can surface the approval requirement in the iteration result.
-
-        The fly command detects the ``pending_tool_approval`` key in the
-        result, prompts the user, and calls :meth:`approve_tool` if
-        granted — the LLM will typically re-invoke the tool on the next
-        iteration and the pre-approval whitelist will let it through.
-
-        Args:
-            tool_def: The ToolDefinition requiring approval.
-            arguments: The arguments the LLM wants to pass.
-
-        Returns:
-            True if approved (pre-approved), False otherwise.
-        """
-        # Fast path: already approved for this session
+        """Check a one-use Lite grant or attach a non-blocking review offer."""
         if tool_def.name in self._approved_tools:
             logger.debug("Tool '%s' already pre-approved", tool_def.name)
             return True
+
+        if context is not None:
+            from wairu.sessions.coding_receipts import local_edit
+            from wairu.sessions.mutation_preview import bind_mutation_revision
+
+            preview = context.preview
+            review_arguments = context.review_arguments
+            if local_edit(tool_def):
+                if preview is None or preview.error or preview.proposed_revision is None:
+                    detail = preview.error if preview and preview.error else "target or revision unavailable"
+                    context.pending_offer = {
+                        "tool_name": tool_def.name,
+                        "arguments": arguments,
+                        "review_error": f"Could not prepare the file edit for review: {detail}",
+                    }
+                    return False
+                review_arguments = bind_mutation_revision(arguments, preview)
+            context.pending_offer = self._deferred_tool_approvals.review(
+                tool_def, arguments, preview, review_arguments,
+            )
+            if context.pending_offer is None:
+                context.approved_arguments_sha256 = contract_digest(arguments)
+                return True
 
         desc = (
             f"Tool '{tool_def.name}' (risk={tool_def.risk_level}) "
@@ -3207,7 +3215,7 @@ class AutonomousSession:
         return tasks
 
     def approve_tool(self, tool_name: str) -> None:
-        """Grant pre-approval for a tool that requires HITL confirmation.
+        """Explicitly grant session-wide pre-approval from application code.
 
         Once approved, subsequent invocations of *tool_name* within this
         session will be executed without prompting.
@@ -3217,6 +3225,10 @@ class AutonomousSession:
         """
         self._approved_tools.add(tool_name)
         logger.info("Tool '%s' pre-approved for this session", tool_name)
+
+    def approve_pending_tool(self, offer: dict[str, Any]) -> bool:
+        """Authorize one matching retry of the displayed invocation."""
+        return self._deferred_tool_approvals.approve(offer)
 
     def get_darwin_state_snapshot(self) -> Optional[dict[str, Any]]:
         """Return the latest JSON-safe Darwin state snapshot for persistence."""

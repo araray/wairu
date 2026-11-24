@@ -272,48 +272,26 @@ class TestDenialDoesNotPoisonSession:
 class TestRetryAugmentation:
     """Verify the fly.py retry augmentation logic (tested at unit level)."""
 
-    def test_augmentation_string_includes_tool_names(self):
-        """The retry augmentation must name the approved tools."""
-        # Simulate the logic from fly.py _handle_escalation follow-up
-        pending = [
-            {"tool_name": "run_command", "risk_level": "high", "arguments": {}},
-            {"tool_name": "write_file", "risk_level": "medium", "arguments": {}},
-        ]
-        approved_tools = {"run_command"}  # only one was approved
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("answer", ["yes", "no"])
+    async def test_only_confirmed_invocations_are_sent_back_for_retry(self, monkeypatch, answer):
+        from wairu.cli.commands import fly
 
-        approved = [pa["tool_name"] for pa in pending if pa["tool_name"] in approved_tools]
-
-        if approved:
-            augmentation = (
-                "IMPORTANT: The following tools have been "
-                "approved and are now available for use: "
-                + ", ".join(approved)
-                + ". Call the appropriate tool to proceed "
-                "with the goal. Do NOT merely describe "
-                "what you would do — invoke the tool."
-            )
+        reviewed = {"tool_name": "run_command", "arguments": {"command": "pwd"}, "request_id": "first"}
+        other = {"tool_name": "run_command", "arguments": {"command": "ls"}, "request_id": "second"}
+        session = MagicMock(grimoire_runtime=None)
+        session.approve_pending_tool.return_value = True
+        monkeypatch.setattr(fly.console, "input", MagicMock(side_effect=[answer, "no"]))
+        approved = await fly._handle_escalation({"pending_tool_approval": [reviewed, other]}, session=session)
+        if answer == "no":
+            assert approved == []
+            session.approve_pending_tool.assert_not_called()
         else:
-            augmentation = ""
-
-        assert "run_command" in augmentation
-        assert "write_file" not in augmentation
-        assert "IMPORTANT" in augmentation
-        assert "invoke the tool" in augmentation
-
-    def test_no_augmentation_when_all_denied(self):
-        """No augmentation when user denies all tools."""
-        pending = [
-            {"tool_name": "run_command", "risk_level": "high", "arguments": {}},
-        ]
-        approved_tools = set()  # user denied
-
-        approved = [pa["tool_name"] for pa in pending if pa["tool_name"] in approved_tools]
-
-        augmentation = ""
-        if approved:
-            augmentation = "IMPORTANT: ..."
-
-        assert augmentation == ""
+            assert approved == [reviewed]
+            session.approve_pending_tool.assert_called_once_with(reviewed)
+            augmentation = fly._tools_approved_augmentation(session, approved)
+            assert '"command": "pwd"' in augmentation
+            assert '"command": "ls"' not in augmentation
 
     def test_augmentation_prepended_to_solver(self):
         """Retry augmentation is prepended to solver's augmentation."""

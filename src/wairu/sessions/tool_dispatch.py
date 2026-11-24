@@ -1198,12 +1198,16 @@ class ApprovalContext:
             every other tool or when no preview could be computed.
         review_arguments: Canonical argument display for a prepared effect.
             The original model arguments still identify the approval.
+        pending_offer: Exact review offer supplied by a deferred approval callback.
+        approved_arguments_sha256: One-use grant's argument digest, checked after hooks.
     """
 
     tool_name: str
     risk_level: str = "unknown"
     preview: Optional[MutationPreview] = None
     review_arguments: dict[str, Any] | None = None
+    pending_offer: dict[str, Any] | None = None
+    approved_arguments_sha256: str | None = None
 
 
 @dataclass
@@ -4121,6 +4125,7 @@ class ToolDispatcher:
                     continue
 
             execution_arguments = call["arguments"]
+            approved_arguments_sha256 = None
             expected_post = None
             preview = None
             index_launch = None
@@ -4220,6 +4225,7 @@ class ToolDispatcher:
                     approved = await self._request_approval(tool_def, call["arguments"], context)
                     if receipts:
                         await receipts.approval(call["id"], approved, preview, step=step, **review_binding)
+                approved_arguments_sha256 = context.approved_arguments_sha256
                 if recorder:
                     link = {}
                     if not approved and receipts and receipts.step_scoped:
@@ -4248,7 +4254,10 @@ class ToolDispatcher:
                         pending["diff"] = context.preview.diff
                         pending["diff_path"] = context.preview.path
                         pending["diff_is_creation"] = context.preview.is_creation
-                    pending_approvals.append(pending)
+                    if context.pending_offer is None:
+                        pending_approvals.append(pending)
+                    elif context.pending_offer not in pending_approvals:
+                        pending_approvals.append(context.pending_offer)
                     round_results.append(
                         {
                             "tool_name": call["name"],
@@ -4290,7 +4299,7 @@ class ToolDispatcher:
             ):
                 await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)
 
-            if (receipts and tool_source is None and expected_post and local_edit(tool_def)
+            if ((receipts or approved_arguments_sha256) and tool_source is None and expected_post and local_edit(tool_def)
                     and not await asyncio.to_thread(
                         mutation_preview_is_current, call["name"], call["arguments"], tool_def, preview,
                     )):
@@ -4437,6 +4446,16 @@ class ToolDispatcher:
                         "error": PRE_TOOL_BLOCKED_ERROR,
                     }
                 )
+                continue
+
+            if approved_arguments_sha256 and contract_digest(call["arguments"]) != approved_arguments_sha256:
+                if recorder:
+                    recorder.tool_event("call.blocked", ref)
+                await self._emit_tool_activity(call["name"], call["arguments"], "error")
+                round_results.append({
+                    "tool_name": call["name"], "call_id": call["id"], "success": False,
+                    "result": None, "error": "Tool arguments changed after approval. Request a new approval.",
+                })
                 continue
 
             if recorder:

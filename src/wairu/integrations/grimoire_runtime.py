@@ -101,7 +101,9 @@ REQUIRED_SPELLS: tuple[RequiredSpell, ...] = (
         },
     ),
     RequiredSpell("wairu/fly/continuation_tool_results", dict(TOKEN_VARS)),
-    RequiredSpell("wairu/fly/retry_tools_approved", {"approved_tools": "run_command"}),
+    RequiredSpell("wairu/fly/retry_tools_approved", {
+        "approved_tools": '[{"name":"run_command","arguments":{"command":"pwd"}}]',
+    }),
     RequiredSpell("wairu/turn/continuation_direct_answer"),
     RequiredSpell("wairu/subagents/worker_system", dict(TOKEN_VARS)),
     RequiredSpell("wairu/subagents/continuation", dict(TOKEN_VARS)),

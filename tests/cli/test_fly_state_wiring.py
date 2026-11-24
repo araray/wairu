@@ -209,7 +209,8 @@ class TestSessionStateRestore:
             total_cost_usd=0.42,
             extra={
                 "approved_tools": ["run_command"],
-                "pending_tool_approval": [{"tool_name": "write_file"}],
+                "approved_tools_explicit": True,
+                "pending_tool_approval": [{"tool_name": "write_file", "request_id": "previous-process"}],
                 "darwin_state": {
                     "resume_snapshot": {
                         "schema_version": "llmcore.enhanced_agent_state.v1",
@@ -241,7 +242,7 @@ class TestSessionStateRestore:
         assert session._approved_tools == {"run_command"}
         assert session._darwin_pending_tool_approval == [{"tool_name": "write_file"}]
 
-    def test_restores_wairu_counters_without_darwin_snapshot(self):
+    def test_restores_wairu_counters_without_inheriting_legacy_tool_grants(self):
         from wairu.sessions.state_restore import restore_session_from_state
 
         session = SimpleNamespace(
@@ -263,7 +264,7 @@ class TestSessionStateRestore:
         assert session.session_id == "resume-session"
         assert session._iteration == 3
         assert session._total_cost == 0.11
-        assert session._approved_tools == {"run_command"}
+        assert session._approved_tools == set()
 
 
 __all__ = []

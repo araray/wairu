@@ -17,6 +17,7 @@ Features:
 """
 
 import asyncio
+import json
 import logging
 import re
 import signal
@@ -30,6 +31,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn, TextColumn
 from rich.table import Table
+from rich.text import Text
 
 from wairu.sessions.checkpoint_metadata import build_checkpoint_extra
 from wairu.tui.components import display_error
@@ -53,22 +55,15 @@ def _strip_think_blocks(text: str) -> str:
     return _THINK_RE.sub("", text).strip()
 
 
-def _tools_approved_augmentation(session: Any, approved: list[str]) -> str:
-    """Render the post-approval retry augmentation (W2, one helper).
-
-    Replaces the two duplicated inline strings: the
-    ``wairu/fly/retry_tools_approved`` spell is rendered through the
-    session's shared runtime (honoring a user overlay) with the
-    comma-joined approved tool names.
-    """
+def _tools_approved_augmentation(session: Any, approved: list[dict[str, Any]]) -> str:
+    """Send the original tool arguments back for an exact retry."""
     runtime = getattr(session, "grimoire_runtime", None)
     if runtime is None:
         from wairu.integrations.grimoire_runtime import bundled_runtime
 
         runtime = bundled_runtime()
-    return runtime.render(
-        "wairu/fly/retry_tools_approved", approved_tools=", ".join(approved)
-    )
+    calls = [{"name": offer["tool_name"], "arguments": offer["arguments"]} for offer in approved]
+    return runtime.render("wairu/fly/retry_tools_approved", approved_tools=json.dumps(calls, ensure_ascii=False))
 
 
 def fly_command(
@@ -763,26 +758,17 @@ async def _run_autonomous(
                             # control, causing the input to hang.
                             progress.stop()
                             try:
-                                await _handle_escalation(
+                                approved = await _handle_escalation(
                                     result,
                                     original_sigint,
                                     original_sigterm,
                                     handle_signal,
                                     session=session,
                                 )
-                                # If tools were just approved, build a retry
-                                # augmentation so the LLM knows they're available.
-                                pending = result.get("pending_tool_approval")
-                                if pending and session is not None:
-                                    approved = [
-                                        pa["tool_name"]
-                                        for pa in pending
-                                        if pa["tool_name"] in session._approved_tools
-                                    ]
-                                    if approved:
-                                        _tool_retry_augmentation = (
-                                            _tools_approved_augmentation(session, approved)
-                                        )
+                                if approved:
+                                    _tool_retry_augmentation = _tools_approved_augmentation(
+                                        session, approved,
+                                    )
                                 if state_mgr is not None:
                                     await _checkpoint_autonomous_state(
                                         state_mgr,
@@ -1023,15 +1009,13 @@ async def _handle_escalation(
     original_sigterm=None,
     custom_handler=None,
     session: Optional[Any] = None,
-) -> None:
+) -> list[dict[str, Any]]:
     """Handle escalation requiring human input.
 
     When the escalation carries ``pending_tool_approval`` info (set by
     the non-blocking tool-approval flow in
     :class:`~wairu.sessions.manager.AutonomousSession`), the user is
-    prompted per-tool and approvals are registered via
-    :meth:`session.approve_tool` so the LLM can retry on the next
-    iteration.
+    prompted per invocation and confirmed offers can be retried once.
 
     For non-tool escalations, displays the escalation message with
     context about what step is active, the iteration number, and
@@ -1043,6 +1027,7 @@ async def _handle_escalation(
     """
     pending = result.get("pending_tool_approval")
     is_tool_approval = bool(pending and session is not None)
+    approved = []
 
     console.print("\n[yellow]⚠ Human input required[/yellow]")
 
@@ -1061,7 +1046,7 @@ async def _handle_escalation(
 
     console.print(
         Panel(
-            escalation_msg,
+            Text(escalation_msg) if is_tool_approval else escalation_msg,
             title="Tool Approval" if is_tool_approval else "Escalation",
             border_style="yellow",
         )
@@ -1073,10 +1058,15 @@ async def _handle_escalation(
         signal.signal(signal.SIGINT, original_sigint)
     try:
         if is_tool_approval:
-            # Per-tool approval prompt.  Approved tools are added to the
-            # session whitelist so the next iteration succeeds.
             for tool_info in pending:
                 tool_name = tool_info.get("tool_name", "unknown")
+                if not tool_info.get("request_id"):
+                    console.print(tool_info.get("review_error", "This request needs a fresh review."), markup=False)
+                    continue
+                console.print(
+                    json.dumps(tool_info.get("review_arguments", tool_info["arguments"]), ensure_ascii=False, indent=2),
+                    markup=False, highlight=False,
+                )
                 # F3: mutating file tools carry a diff preview — show the
                 # exact proposed change before asking.
                 diff = tool_info.get("diff")
@@ -1090,11 +1080,14 @@ async def _handle_escalation(
                             is_creation=bool(tool_info.get("diff_is_creation", False)),
                         )
                     )
-                prompt_text = f"[bold]Approve tool '{tool_name}'? (y/n):[/bold] "
+                prompt_text = f"[bold]Approve this '{tool_name}' call once? (y/n):[/bold] "
                 response = console.input(prompt_text)
                 if response.strip().lower() in ("y", "yes"):
-                    session.approve_tool(tool_name)
-                    console.print(f"[green]✓ Tool '{tool_name}' approved[/green]")
+                    if session.approve_pending_tool(tool_info):
+                        approved.append(tool_info)
+                        console.print(f"[green]✓ Approved one '{tool_name}' retry[/green]")
+                    else:
+                        console.print("[yellow]This request needs a fresh review.[/yellow]")
                 else:
                     console.print(f"[red]✗ Tool '{tool_name}' denied[/red]")
         else:
@@ -1105,6 +1098,7 @@ async def _handle_escalation(
         # Re-install the custom handler for the next iteration
         if custom_handler is not None:
             signal.signal(signal.SIGINT, custom_handler)
+    return approved
 
 
 def _use_darwin_streaming(session: Any) -> bool:
@@ -1298,24 +1292,15 @@ async def _run_darwin_streaming_loop(
             if segment_final.get("needs_escalation", False):
                 progress.stop()
                 try:
-                    await _handle_escalation(
+                    approved = await _handle_escalation(
                         segment_final,
                         original_sigint,
                         original_sigterm,
                         handle_signal,
                         session=session,
                     )
-                    pending = segment_final.get("pending_tool_approval")
-                    if pending:
-                        approved = [
-                            pa["tool_name"]
-                            for pa in pending
-                            if pa["tool_name"] in session._approved_tools
-                        ]
-                        if approved:
-                            prompt_augmentation = _tools_approved_augmentation(
-                                session, approved
-                            )
+                    if approved:
+                        prompt_augmentation = _tools_approved_augmentation(session, approved)
                     if state_mgr is not None:
                         await _checkpoint_autonomous_state(
                             state_mgr,

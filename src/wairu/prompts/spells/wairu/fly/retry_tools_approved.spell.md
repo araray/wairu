@@ -8,8 +8,12 @@ variables:
   approved_tools:
     type: string
     required: true
-    description: Comma-separated approved tool names
+    description: JSON array of reviewed tool calls with their original arguments
 ---
 
 # USER
-IMPORTANT: The following tools have been approved and are now available for use: {{ approved_tools }}. Call the appropriate tool to proceed with the goal. Do NOT merely describe what you would do — invoke the tool.
+The operator approved one retry of each call below. Invoke the needed calls with the exact arguments shown. If you need different arguments or another call, request approval again.
+
+```json
+{{ approved_tools }}
+```

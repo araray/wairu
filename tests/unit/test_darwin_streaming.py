@@ -613,7 +613,6 @@ class FakeStreamingSession:
         self._segments = list(segments)
         self._streaming_enabled = streaming_enabled
         self.stream_calls: list[dict[str, Any]] = []
-        self._approved_tools: set[str] = set()
         self.approve_calls: list[str] = []
 
     def darwin_streaming_enabled(self) -> bool:
@@ -623,9 +622,9 @@ class FakeStreamingSession:
     def darwin_streaming_available(self) -> bool:
         return True
 
-    def approve_tool(self, tool_name: str) -> None:
-        self.approve_calls.append(tool_name)
-        self._approved_tools.add(tool_name)
+    def approve_pending_tool(self, offer: dict[str, Any]) -> bool:
+        self.approve_calls.append(offer["request_id"])
+        return True
 
     async def run_darwin_streaming(self, **kwargs: Any):
         self.stream_calls.append(kwargs)
@@ -778,6 +777,7 @@ class TestFlyStreamingLoop:
                                 "tool_name": "run_command",
                                 "arguments": {"cmd": "ls"},
                                 "risk_level": "high",
+                                "request_id": "one-call",
                             }
                         ],
                     )
@@ -796,10 +796,11 @@ class TestFlyStreamingLoop:
         with patch.object(fly_module.console, "input", return_value="y"):
             outcome = await self._run(session)
 
-        assert session.approve_calls == ["run_command"]
+        assert session.approve_calls == ["one-call"]
         assert outcome["stop_reason"] == "goal_complete"
         # The retry augmentation reached the SECOND stream segment.
         assert "run_command" in session.stream_calls[1]["prompt_augmentation"]
+        assert '"cmd": "ls"' in session.stream_calls[1]["prompt_augmentation"]
         assert session.stream_calls[0]["prompt_augmentation"] == ""
 
     async def test_empty_segment_never_spins(self):

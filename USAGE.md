@@ -5998,6 +5998,12 @@ wairu fly "Quick doc fix" --engine lite
 Routing COMPLEX-classified REPL turns through the streaming Darwin engine is
 opt-in via `[wairu.darwin] repl_routing = true`.
 
+In `wairu fly`, a confirmation authorizes one retry of the displayed tool
+call on the next iteration or Darwin stream segment. A different argument,
+workspace, or reviewed file revision requires a fresh approval. One-use
+grants expire when that attempt ends or the process exits. Checkpoints from
+older Wairu versions require fresh approvals for their saved tool names.
+
 In the REPL and `wairu -p`, Wairu can switch to Lite automatically if Darwin
 setup fails. Once the cycle starts, a stop without an answer ends the turn.
 Check for effects from the interrupted turn before retrying. Headless Darwin

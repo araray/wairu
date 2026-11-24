@@ -52,8 +52,8 @@ logger = logging.getLogger(__name__)
 #: path's own message) to deny — the three hosts preserve their historical
 #: behaviors through it:
 #:
-#: * fly: pre-approved names pass; otherwise queue the pending approval for
-#:   the escalation UI and raise ("requires Wairu approval before execution").
+#: * fly: an exact one-use grant or programmatic pre-approval passes. Other
+#:   proposals go to the escalation UI ("requires Wairu approval before execution").
 #: * REPL: interactive prompt (with the F3 diff-preview ApprovalContext);
 #:   a "no" raises ("denied by user").
 #: * headless: the declarative approval policy decides; a denial raises

@@ -310,10 +310,12 @@ class TestOutcomeTelemetry:
 
 class TestFlySurface:
     def _session(self, tool_allow=None):
+        from wairu.sessions.deferred_approvals import DeferredToolApprovals
         from wairu.sessions.manager import AutonomousSession
 
         session = AutonomousSession.__new__(AutonomousSession)
         session._approved_tools = set()
+        session._deferred_tool_approvals = DeferredToolApprovals()
         session._hook_runner = None
         session._darwin_pending_tool_approval = []
         session._moderation_guard = None
@@ -343,6 +345,51 @@ class TestFlySurface:
         handler = session._make_darwin_tool_handler(self._gated_tool(recorder))
         assert await handler(cmd="x") == {"out": "fine"}
         assert session._darwin_pending_tool_approval == []
+
+    async def test_darwin_retry_of_changed_file_requires_new_review(self, tmp_path):
+        from wairu.plugins.builtin.shell import ShellPlugin
+
+        plugin = ShellPlugin({"allowed_dirs": [str(tmp_path)]})
+        await plugin.initialize()
+        tool = next(item for item in plugin.get_tools() if item.name == "write_file")
+        target = tmp_path / "document.txt"
+        target.write_text("original\n")
+        session = self._session()
+        invoke = session._make_darwin_tool_handler(tool)
+        arguments = {"path": str(target), "content": "reviewed\n"}
+        with pytest.raises(PermissionError, match="requires Wairu approval"):
+            await invoke(**arguments)
+        first, = session._darwin_pending_tool_approval
+        assert "-original" in first["diff"]
+        assert session.approve_pending_tool(first)
+
+        target.write_text("user edit\n")
+        session._darwin_pending_tool_approval.clear()
+        with session._deferred_tool_approvals.attempt():
+            with pytest.raises(PermissionError, match="requires Wairu approval"):
+                await invoke(**arguments)
+        assert target.read_text() == "user edit\n"
+        second, = session._darwin_pending_tool_approval
+        assert second["request_id"] != first["request_id"]
+        assert "-user edit" in second["diff"]
+        assert session.approve_pending_tool(second)
+        with session._deferred_tool_approvals.attempt():
+            assert (await invoke(**arguments))["written"] is True
+        assert target.read_text() == "reviewed\n"
+
+    async def test_unspent_darwin_grant_expires_after_next_attempt(self):
+        recorder = _Recorder()
+        session = self._session()
+        invoke = session._make_darwin_tool_handler(self._gated_tool(recorder))
+        with pytest.raises(PermissionError):
+            await invoke(cmd="first")
+        offer, = session._darwin_pending_tool_approval
+        assert session.approve_pending_tool(offer)
+        with session._deferred_tool_approvals.attempt(), pytest.raises(PermissionError):
+            await invoke(cmd="other")
+        with session._deferred_tool_approvals.attempt(), pytest.raises(PermissionError):
+            await invoke(cmd="first")
+        assert recorder.events == []
 
     async def test_behavior_change_vetoed_call_no_longer_queues_approval(self):
         """CHANGELOG'd W4 change: approval runs AFTER pre_tool/moderation —

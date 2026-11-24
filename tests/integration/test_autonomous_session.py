@@ -1268,19 +1268,23 @@ class TestDarwinExecutionEngine:
         assert tool_manager._tool_metadata["danger_tool"]["permissions"] == ["write_fs"]
         assert tool_manager._tool_metadata["danger_tool"]["execution_target"] == "local"
         assert tool_manager._tool_metadata["danger_tool"]["tags"] == ["filesystem"]
-        assert darwin_session._darwin_pending_tool_approval == [
-            {
-                "tool_name": "danger_tool",
-                "arguments": {"path": "/tmp/file"},
-                "risk_level": "high",
-                "description": "Danger tool",
-            }
-        ]
+        offer, = darwin_session._darwin_pending_tool_approval
+        assert offer["tool_name"] == "danger_tool"
+        assert offer["arguments"] == {"path": "/tmp/file"}
+        assert offer["risk_level"] == "high"
+        assert not darwin_session.approve_pending_tool({**offer, "arguments": {"path": "/tmp/other"}})
+        assert darwin_session.approve_pending_tool(offer)
+        assert not darwin_session.approve_pending_tool(offer)
 
-        darwin_session.approve_tool("danger_tool")
-        allowed = await tool_manager.execute_tool("danger_tool", {"path": "/tmp/file"})
+        with darwin_session._deferred_tool_approvals.attempt():
+            changed = await tool_manager.execute_tool("danger_tool", {"path": "/tmp/other"})
+            allowed = await tool_manager.execute_tool("danger_tool", {"path": "/tmp/file"})
+            again = await tool_manager.execute_tool("danger_tool", {"path": "/tmp/file"})
+        assert changed.is_error is True
         assert allowed.is_error is False
         assert allowed.content == "deleted /tmp/file"
+        assert again.is_error is True
+        assert not darwin_session._approved_tools
 
     async def test_darwin_iteration_surfaces_pending_approval(self, darwin_session):
         """Pending approvals are copied into the Wairu iteration result."""
@@ -1295,10 +1299,8 @@ class TestDarwinExecutionEngine:
         darwin_session._darwin_manager = AsyncMock()
 
         async def run_with_pending_approval(**kwargs):
-            darwin_session._add_darwin_pending_tool_approval(
-                tool_def,
-                {"path": "/tmp/file"},
-            )
+            with pytest.raises(PermissionError, match="requires Wairu approval"):
+                await darwin_session._darwin_approval_strategy(tool_def, {"path": "/tmp/file"})
             return SimpleNamespace(
                 final_answer="approval needed",
                 success=False,
