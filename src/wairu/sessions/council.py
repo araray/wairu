@@ -17,6 +17,16 @@ from pathlib import Path
 from typing import Any
 
 from wairu.sessions.coding_pool import CodingPool, checked_destination
+from wairu.sessions.council_decision import (
+    active_seats,
+    decision_stage,
+    method_calls,
+    method_rounds,
+    model_identity,
+    record_method_outcome,
+    terminal_seal,
+    validate_method_inputs,
+)
 from wairu.sessions.council_evidence_requests import ASSESSMENTS, REQUEST_PROTOCOL, parse_requests
 from wairu.sessions.council_review import (
     FACILITATOR_ORDER_VERSION,
@@ -135,9 +145,11 @@ class Seat:
         return cls(*match.groups())
 
 
-def parse_seats(specs: list[str]) -> list[Seat]:
+def parse_seats(specs: list[str], *, minimum: int = 2) -> list[Seat]:
     seats = [Seat.from_spec(spec) for spec in specs]
-    if len(seats) < 2 or len({s.name for s in seats}) != len(seats):
+    if len(seats) < minimum or len({s.name for s in seats}) != len(seats):
+        if minimum == 1:
+            raise ValueError("Choose at least one uniquely named seat.")
         raise ValueError("Choose at least two uniquely named seats.")
     return seats
 
@@ -173,7 +185,8 @@ def council_roster(
     llm: Any, seats: list[Seat] | tuple[Seat, ...], facilitator: Seat | None,
     rounds: int, budget_id: str | None, output_limit: int | None, *, roles: dict | None = None,
     guarded_stream: bool = False, bind_destinations: bool = False, order: str = "concurrent",
-    knowledge: str = "previous-round", evidence_requests: bool = False,
+    knowledge: str = "previous-round", evidence_requests: bool = False, decision_method: str | None = None,
+    decision_prompts_sha256: str | None = None,
 ) -> tuple[list[Seat], Seat | None, dict]:
     """Preview exact configured routes and local card prices without submitting requests."""
     from llmcore.routing.reservations import SpendError, SpendQuote
@@ -184,7 +197,9 @@ def council_roster(
                   bind_destinations=bind_destinations)
     pinned = [pin(seat) for seat in seats]
     moderator = pin(facilitator) if facilitator else None
-    participants = [(s, rounds, "voter") for s in pinned]
+    if decision_method == "paired" and len({(seat.adapter, seat.model) for seat in pinned}) != 2:
+        raise ValueError("Paired synthesis needs two distinct configured model identities")
+    participants = [(seat, method_calls(decision_method, index, rounds), "voter") for index, seat in enumerate(pinned)]
     if moderator:
         participants.append((moderator, rounds - 1, "facilitator"))
     rows = []
@@ -233,6 +248,8 @@ def council_roster(
             voting_routes.add((seat.instance, seat.model))
     projection = {
         "schema": "wairu.council.roster.v1",
+        **({"decision_method": decision_method, "decision_prompts_sha256": decision_prompts_sha256}
+           if decision_method else {}),
         **({"evidence_requests": REQUEST_PROTOCOL} if evidence_requests else {}),
         **({"order": order} if ordered else {}),
         **({"knowledge": knowledge} if latest else {}),
@@ -584,10 +601,12 @@ async def deliberate(
     knowledge: str = "previous-round",
     poll: dict | None = None,
     evidence_requests: bool = False,
+    decision_method: str | None = None,
 ) -> dict:
     from wairu.sessions.council_polls import require_poll_parent, require_poll_voters
 
     poll = previous.opened.get("poll") if previous else poll
+    decision_method = previous.opened.get("decision_method") if previous else decision_method
     evidence_requests = previous.opened.get("evidence_requests") == REQUEST_PROTOCOL if previous else evidence_requests
     if evidence_requests and writer is None:
         raise ValueError("Evidence requests require a recorded council")
@@ -605,8 +624,15 @@ async def deliberate(
     if pooled and not (previous or (guarded_stream and budget_id and writer)):
         raise ValueError("Council pools require --budget, --guarded-stream and a journal")
     profiled = bool(evidence and evidence.get("reviewer_profile_sha256"))
+    worktree_review = bool(evidence and evidence.get("schema") == WORKTREE_REVIEW_SCHEMA)
     workflow_owned = workflow_effect is not None
     finding_owned = previous.finding_owned if previous else finding_review is not None
+    if decision_method:
+        if (writer is None or order != "fixed" or latest or poll or workflow_owned or finding_owned or worktree_review
+                or review_between_rounds or intent or source_refresh or preset
+                or rounds != method_rounds(decision_method, len(seats), facilitator is not None)):
+            raise ValueError("Decision methods require their recorded fixed assessment stages")
+        validate_method_inputs(decision_method, source_packet, seats, facilitator)
     if poll and (writer is None or order != "fixed" or rounds != 1 or latest or facilitator
                  or workflow_owned or profiled or finding_owned):
         raise ValueError("A named poll requires one recorded independent round with its frozen voters")
@@ -640,7 +666,7 @@ async def deliberate(
         facilitator_system = previous.opened.get("facilitator_system")
         roles = previous.opened.get("voter_roles", {})
     else:
-        system = voter_system(runtime, knowledge, evidence_requests=evidence_requests)
+        system = voter_system(runtime, knowledge, evidence_requests=evidence_requests, decision_method=decision_method)
         if workflow_owned:
             system += WORKFLOW_EVIDENCE_GUIDANCE
         try:
@@ -661,7 +687,7 @@ async def deliberate(
         raise ValueError("Guarded council streaming requires a shared budget")
     if scheduled and writer is None:
         raise ValueError("Scheduled council streaming requires a coordination journal")
-    bind_poll_destinations = bool(poll and budget_id)
+    bind_decision_destinations = bool((poll and budget_id) or decision_method)
     # SQLite canonicalizes journal keys. Bind the wire encoding so a restored challenge
     # or swarm packet produces the same bytes as its first delivery.
     sort_brief_keys = (
@@ -670,7 +696,6 @@ async def deliberate(
         else owner_review
     )
     material = {"question": question, "options": options}
-    worktree_review = bool(evidence and evidence.get("schema") == WORKTREE_REVIEW_SCHEMA)
     if evidence is not None:
         material["review_evidence"] = evidence
     council_id = writer.id if writer else (trace.council_id if trace else uuid.uuid4().hex)
@@ -702,8 +727,9 @@ async def deliberate(
                 seats, facilitator, preview = council_roster(
                     llm, seats, facilitator, rounds, budget_id, output_limit, roles=roles,
                     order=order, knowledge=knowledge, guarded_stream=guarded_stream,
-                    evidence_requests=evidence_requests,
-                    bind_destinations=bind_poll_destinations or workflow_owned or finding_owned or bool(
+                    evidence_requests=evidence_requests, decision_method=decision_method,
+                    decision_prompts_sha256=(reviewer_prompts_digest(system, facilitator_system) if decision_method else None),
+                    bind_destinations=bind_decision_destinations or workflow_owned or finding_owned or bool(
                         evidence and evidence.get("reviewer_profile_version") == 2
                     ),
                 )
@@ -719,12 +745,12 @@ async def deliberate(
                 )
         elif preset or owner_review or roles:
             pinned = [
-                seat.pin(llm, output_limit, guarded_stream=guarded_stream, bind_destinations=bind_poll_destinations)
+                seat.pin(llm, output_limit, guarded_stream=guarded_stream, bind_destinations=bind_decision_destinations)
                 if seat.name in review_seats else seat
                 for seat in seats
             ]
             moderator = (
-                facilitator.pin(llm, output_limit, guarded_stream=guarded_stream)
+                facilitator.pin(llm, output_limit, guarded_stream=guarded_stream, bind_destinations=bool(decision_method))
                 if facilitator and not source_refresh
                 else facilitator
             )
@@ -982,6 +1008,7 @@ async def deliberate(
             {
                 "version": opening_version,
                 **({"poll": poll} if poll else {}),
+                **({"decision_method": decision_method} if decision_method else {}),
                 **({"evidence_requests": REQUEST_PROTOCOL} if evidence_requests else {}),
                 **({"order": order, "base_version": base_version} if ordered and owner_review else {}),
                 **({"knowledge": knowledge} if latest else {}),
@@ -1161,12 +1188,15 @@ async def deliberate(
 
     seats_by_name = {seat.name: seat for seat in seats}
     for number in range(first_round, rounds + 1):
+        current_seats = active_seats(decision_method, number, seats)
+        if decision_method:
+            material["decision_stage"] = decision_stage(decision_method, number)
         brief = json.dumps(material, ensure_ascii=False, sort_keys=sort_brief_keys)
         seat_material = {
             seat.name: scoped_material(material, source_packet, source_packet["seats"][seat.name])
             if source_packet
             else material
-            for seat in seats
+            for seat in current_seats
         }
         if answer_request:
             name = answer_request["seat"]
@@ -1244,6 +1274,8 @@ async def deliberate(
                 agenda_sequence = published if type(published) is int else None
             if pause_seq is not None:
                 return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()
+            if decision_method == "facilitated" and agenda["status"] != "published":
+                current_seats = []
             for challenge in agenda["challenges"]:
                 target = challenge["target"]
                 seat_material[target] = {**seat_material[target], "facilitator_question": challenge}
@@ -1255,7 +1287,8 @@ async def deliberate(
         if ordered:
             outcomes = {}
             earlier = []
-            for name in voting_order["seats"] if voting_order else seats_by_name:
+            sequence = voting_order["seats"] if voting_order else [seat.name for seat in current_seats]
+            for name in sequence:
                 seat = seats_by_name[name]
                 peer_ballots = None
                 if latest and name in review_seats:
@@ -1280,7 +1313,7 @@ async def deliberate(
                     break
                 if latest and name in review_seats:
                     earlier.extend(ballot_projection([record]))
-            records = list(outcomes.values()) if pause_seq is not None else [outcomes[name] for name in seats_by_name]
+            records = list(outcomes.values()) if pause_seq is not None else [outcomes[seat.name] for seat in current_seats]
         else:
             try:
                 async with asyncio.TaskGroup() as group:
@@ -1290,7 +1323,7 @@ async def deliberate(
             records = [task.result() for task in tasks]
         if pause_seq is not None:
             return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()
-        decision = summarize_round(question, options, seats, records)
+        decision = summarize_round(question, options, current_seats, records)
         if ordered:
             decision["order"] = order
         if voting_order:
@@ -1307,6 +1340,8 @@ async def deliberate(
         seal = {"round": number, "brief_sha256": hashlib.sha256(brief.encode()).hexdigest()}
         if agenda:
             decision["facilitation"] = agenda
+        if decision_method:
+            record_method_outcome(decision, decision_method, number, agenda)
         if agenda or source_packet or latest:
             decision["seat_brief_sha256"] = {
                 name: hashlib.sha256(value.encode()).hexdigest()
@@ -1346,7 +1381,7 @@ async def deliberate(
             source_seal_sequence = accepted if type(accepted) is int else None
         if owner_review:
             recorded = await asyncio.to_thread(CouncilReview.read, writer)
-            if number == rounds:
+            if terminal_seal(seal, rounds):
                 memo = recorded.report(recorded.seals, awaiting=False)
                 await publish("memo", "council.closed", memo)
                 return memo
@@ -1400,13 +1435,7 @@ def summarize_round(
             r for r in records if r["status"] == "voted" and r["ballot"]["choice"] == option
         ]
         resolved = {r["resolved"] for r in agreeing}
-        model_ids = {
-            (
-                r["resolved"].partition(":")[0],
-                r.get("reported_model") or r["resolved"].partition(":")[2],
-            )
-            for r in agreeing
-        }
+        model_ids = {model_identity(r) for r in agreeing}
         support[option] = {
             "distinct_routes": len(resolved),
             "distinct_model_identities": len(model_ids),

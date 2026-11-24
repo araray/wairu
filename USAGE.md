@@ -2648,6 +2648,23 @@ scheduled call. An unknown card price is shown as unknown. Actual charges depend
 on usage, retries and the provider’s receipts. A shared budget checks capacity
 at each enrolled send. Its displayed available balance can change after preview.
 
+### Choose a decision method
+
+Use `--method single`, `self-critique`, `paired` or `facilitated` to select a
+recorded advisory workflow. `paired` collects two independent drafts and
+asks the first seat to synthesize them. `facilitated` adds a facilitator
+between two rounds of independent voting.
+
+```sh
+wairu council run --method paired \
+  --seat primary=deepseek/deepseek-flash --seat critic=deepseek/deepseek-v4-pro \
+  --question "Which migration preserves writes during backfill?" \
+  --option snapshot-only --option replay-writes --budget BUDGET
+```
+
+Use `--preview-roster` to inspect the method's planned calls and pricing.
+Use the same flags with `/council run` in AVUI. [Decision methods](docs/COUNCIL_DECISION_METHODS.md)
+
 ### Open a named follow-up poll
 
 Use a closed council as the parent. A poll freezes one question, the options,

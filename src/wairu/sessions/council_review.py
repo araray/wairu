@@ -6,6 +6,13 @@ import hashlib
 import re
 from dataclasses import dataclass
 
+from wairu.sessions.council_decision import (
+    active_seats,
+    method_calls,
+    method_failure,
+    method_rounds,
+    terminal_seal,
+)
 from wairu.sessions.council_evidence_requests import REQUEST_PROTOCOL, sealed_requests
 from wairu.sessions.council_sources import WORKSPACE_SOURCE_PROTOCOL, packet_at
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
@@ -161,6 +168,25 @@ class CouncilReview:
             or not self.live or type(self.opened.get("pause_between_rounds")) is not bool
         ):
             raise ValueError("Invalid council evidence request protocol")
+        if "decision_method" in self.opened:
+            from wairu.sessions.worktree_advice import reviewer_prompts_digest
+
+            opened = self.opened
+            method = opened["decision_method"]
+            roster = opened.get("roster_preview", {})
+            rounds = method_rounds(method, len(opened.get("pinned_seats", ())), bool(opened.get("pinned_facilitator")))
+            calls = [row["calls"] for row in roster.get("seats", ()) if row["role"] == "voter"]
+            if (
+                not self.ordered or not self.live or opened.get("order") != "fixed" or opened.get("knowledge")
+                or opened.get("pause_between_rounds") is not False or opened.get("round_limit") != rounds
+                or roster.get("decision_method") != method or calls != [
+                    method_calls(method, i, rounds) for i in range(len(opened["pinned_seats"]))
+                ]
+                or roster.get("decision_prompts_sha256") != reviewer_prompts_digest(
+                    opened["voter_system"], opened["facilitator_system"],
+                )
+            ):
+                raise ValueError("Invalid recorded decision method")
         if self.ordered:
             opened, roster = self.opened, self.opened.get("roster_preview")
             base = self.base_version
@@ -407,12 +433,14 @@ class CouncilReview:
             raise ValueError("The Tower finding council's reviewed question is fixed")
         if "poll" in self.opened and request["action"] == "redirect":
             raise ValueError("The named poll's question is fixed. Open a new poll for a different question.")
+        if self.decision_method and request["action"] == "redirect":
+            raise ValueError("The recorded decision method uses its original question")
         if event := self.resolved_pause(request):
             if event["kind"] == "council.closed":
                 return event["body"]
             if seal := next((e for e in self.seals if e["seq"] > event["seq"]), None):
                 history = [e for e in self.seals if e["seq"] <= seal["seq"]]
-                if seal["body"]["round"] < self.opened["round_limit"]:
+                if not terminal_seal(seal["body"], self.opened["round_limit"]):
                     return self.report(history, awaiting=True)
                 if self.events[-1]["kind"] == "council.closed":
                     return self.inspect()
@@ -435,6 +463,7 @@ class CouncilReview:
                 **({"knowledge": self.knowledge} if self.knowledge == "latest" else {}),
                 **({"voter_roles": self.opened["voter_roles"]} if "voter_roles" in self.opened else {}),
                 **({"poll": self.opened["poll"]} if "poll" in self.opened else {}),
+                **({"decision_method": self.decision_method} if self.decision_method else {}),
                 **({"evidence_requests": sealed_requests(self.council_id, self.seals)}
                    if "evidence_requests" in self.opened else {}),
                 "ended_by_pause": request,
@@ -498,7 +527,7 @@ class CouncilReview:
         if "evidence_requests" in self.opened:
             result["evidence_requests"] = sealed_requests(self.council_id, seals)
         for key in ("preset", "roster_preview", "review_evidence", "voter_roles", "ballot_instructions", "transport",
-                    "workflow", "finding_review", "poll"):
+                    "workflow", "finding_review", "poll", "decision_method"):
             if key in self.opened:
                 result[key] = self.opened[key]
         if "budget" in last["body"]:
@@ -526,6 +555,7 @@ class CouncilReview:
         report = {
             "council_id": self.council_id,
             **({"poll": self.opened["poll"]} if "poll" in self.opened else {}),
+            **({"decision_method": self.decision_method} if self.decision_method else {}),
             "status": "paused" if pause else "incomplete",
             "through_seq": last["seq"],
             "owner_decision": next(
@@ -583,6 +613,10 @@ class CouncilReview:
         if self.opened["owner_parent"] != parent:
             raise ValueError("This council belongs to a different parent session")
 
+    @property
+    def decision_method(self) -> str | None:
+        return self.opened.get("decision_method")
+
     def admit(self, intent: dict | None, parent: str) -> dict | None:
         """Return the original result on replay, or validate the boundary for further execution."""
         self.require_owner(parent)
@@ -592,6 +626,8 @@ class CouncilReview:
             raise ValueError("The Tower finding council's reviewed question and round policy are fixed")
         if "poll" in self.opened and intent is not None:
             raise ValueError("A named poll has one frozen round. Use resume or open a new poll.")
+        if self.decision_method and intent is not None:
+            raise ValueError("The selected decision method uses fixed stages. Use resume to finish it.")
         if intent is None:
             if self.automatic or (self.pooled and self.seals and self.seals[-1]["body"]["round"] == self.opened["round_limit"]):
                 return None
@@ -643,11 +679,14 @@ class CouncilReview:
         for event in events:
             if event["kind"] == "owner.decided" and "applied_sources" in event["body"]:
                 return set(event["body"]["applied_sources"]["review_seats"]) <= returned
-        roster = {s["name"] for s in self.opened["pinned_seats"]}
+        agenda = next((e["body"] for e in events if e["kind"] == "facilitator.returned"), None)
+        if self.decision_method == "facilitated" and agenda and agenda["status"] != "published":
+            return not returned
+        roster = {s["name"] for s in active_seats(self.decision_method, len(self.seals) + 1, self.opened["pinned_seats"])}
         return returned == roster and (
             not self.seals
             or not self.opened["pinned_facilitator"]
-            or any(e["kind"] == "facilitator.returned" for e in events)
+            or agenda is not None
         )
 
     def needs_no_provider(self) -> bool:
@@ -655,7 +694,13 @@ class CouncilReview:
             return False
         if not self.automatic:
             return True
-        return (len(self.seals) + 1) == self.opened["round_limit"]
+        number = len(self.seals) + 1
+        if number == self.opened["round_limit"]:
+            return True
+        if self.decision_method:
+            records = [e["body"]["record"] for e in self.eligible_events() if e["kind"] == "seat.returned"]
+            return method_failure(self.decision_method, number, records, None) is not None
+        return False
 
     def unconfirmed(self) -> list[dict]:
         pending = {}

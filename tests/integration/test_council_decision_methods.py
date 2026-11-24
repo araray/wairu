@@ -1,0 +1,229 @@
+"""Exercise all four matched decision shapes through real SDK calls and journal replay."""
+
+import json
+import os
+import shlex
+import signal
+import subprocess
+import sys
+from hashlib import sha256
+from pathlib import Path
+from threading import Event, Lock
+
+import pytest
+
+QUESTION = "Which migration preserves writes that arrive during backfill?"
+OBJECTION = "A write arriving after the snapshot would disappear after cutover."
+EVIDENCE = "A live row is written after snapshot and acknowledged before cutover."
+PRIMARY = "deepseek-flash"
+CRITIC = "deepseek-reasoner"
+FACILITATOR = "deepseek-v4-pro"
+
+
+class Script:
+    def __init__(self):
+        self.lock = Lock()
+        self.requests = []
+        self.failures = []
+        self.phases = []
+        self.syntheses = []
+        self.malformed = False
+        self.malformed_facilitator = False
+        self.cut = None
+
+    def answer(self, wire):
+        model = wire["model"]
+        assert not wire.get("tools")
+        messages = wire["messages"]
+        assert [message["role"] for message in messages] == ["system", "user"]
+        brief = json.loads(messages[1]["content"])
+        assert brief["question"] == QUESTION
+        assert brief["options"] == ["snapshot-only", "replay-writes"]
+        [passage] = brief["source_passages"]
+        assert passage["text"].strip() == EVIDENCE
+        phase = brief["decision_stage"]["phase"]
+        self.phases.append((phase, model))
+        prior = brief.get("previous_round")
+        if phase in ("assessment", "initial_assessment", "independent_drafts", "blind_vote"):
+            assert prior is None and "earlier_ballots" not in brief
+        if phase == "self_critique":
+            assert model == PRIMARY and [row["ballot"]["choice"] for row in prior] == ["snapshot-only"]
+        if phase == "synthesis":
+            assert model == PRIMARY and [row["ballot"]["choice"] for row in prior] == ["snapshot-only", "replay-writes"]
+            assert prior[1]["ballot"]["strongest_objection"] == OBJECTION
+            self.syntheses.append(messages)
+        if model == FACILITATOR:
+            assert brief["source_round"] == 1 and prior[1]["ballot"]["strongest_objection"] == OBJECTION
+            if self.malformed_facilitator:
+                return "{unparseable"
+            return json.dumps({"challenges": [{"source": "critic", "target": "primary", "field": "strongest_objection",
+                                               "question": "Where does the post-snapshot write go?"}]})
+        if phase == "facilitated_vote" and model == PRIMARY:
+            assert brief["facilitator_question"]["source_text"] == OBJECTION
+        if self.malformed:
+            return "{unparseable"
+        final = phase in ("self_critique", "synthesis", "facilitated_vote")
+        ballot = json.dumps({
+            "choice": "replay-writes" if final or model == CRITIC else "snapshot-only",
+            "rationale": EVIDENCE, "strongest_objection": OBJECTION, "verification": "Check the live row survives.",
+            "citations": [{"field": "rationale", "entry_id": passage["entry_id"], "quote": EVIDENCE}],
+        })
+        if phase == "synthesis" and self.cut and len(self.syntheses) == 1:
+            stopped, release = self.cut
+
+            def hold():
+                stopped.set()
+                release.wait(30)
+                return ballot
+
+            return hold
+        return ballot
+
+
+@pytest.fixture
+def comparison(tmp_path, monkeypatch):
+    pytest.importorskip("openai")
+    pytest.importorskip("semantiscan.indexing.passages")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+
+    import wairu
+
+    workspace = tmp_path / "migration"
+    workspace.mkdir()
+    (workspace / "migration.md").write_text(f"{EVIDENCE}\n", encoding="utf-8")
+    for args in (("init",), ("add", "migration.md"), ("commit", "-m", "Record the migration evidence")):
+        subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "user.name=Fixture", "-c",
+                        "user.email=fixture@example.invalid", *args], cwd=workspace, check=True, capture_output=True)
+    starting_tree = fixture.snapshot(workspace), fixture.git_state(workspace)
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
+        entry = Path(sys.executable).with_name("wairu")
+        root = ["--config", str(tmp_path / "wairu.toml")]
+
+        def cli(*args, expect=0):
+            status, timed_out, stdout, stderr = fixture.invoke(entry, [*root, *args], env, workspace, 35)
+            assert not timed_out and status == expect, stderr.decode()
+            return json.loads(stdout) if stdout else stderr.decode()
+
+        budget = cli("budget", "create", "--usd", "5", "--max-output-tokens", "200")["budget_id"]
+
+        def args(method):
+            values = ["council", "run", "--method", method, "--budget", budget, "--question", QUESTION,
+                      "--option", "snapshot-only", "--option", "replay-writes", "--seat", f"primary=deepseek/{PRIMARY}",
+                      "--cite", "primary=migration.md:1-1"]
+            if method in ("paired", "facilitated"):
+                values += ["--seat", f"critic=deepseek/{CRITIC}", "--cite", "critic=migration.md:1-1"]
+            if method == "facilitated":
+                values += ["--facilitator", f"deepseek/{FACILITATOR}"]
+            return values
+
+        def start(*values):
+            return subprocess.Popen([str(entry), *root, *values], env=env, cwd=workspace, start_new_session=True,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        def terminal():
+            from replacement_interactive import Peer
+
+            launch = [str(entry), *root, "run", "--engine", "lite", "--tui-backend", "avui", "--session", "method-owner",
+                      "--provider", "deepseek", "--model", PRIMARY]
+            return Peer(launch, {**env, "TERM": "xterm-256color"}, workspace, 55, tmp_path / "method.log")
+
+        yield script, cli, args, start, budget, terminal
+    assert not script.failures
+    assert (fixture.snapshot(workspace), fixture.git_state(workspace)) == starting_tree
+
+
+@pytest.mark.parametrize(("method", "calls"), [("single", 1), ("self-critique", 2), ("paired", 3), ("facilitated", 5)])
+def test_matched_decision_methods_on_the_same_migration_evidence(comparison, method, calls):
+    script, cli, args, _, budget, _ = comparison
+    preview = cli(*args(method), "--preview-roster")
+    roster = preview["roster_preview"]
+    assert roster["decision_method"] == method and roster["max_model_calls"] == calls
+    assert len(roster["decision_prompts_sha256"]) == 64 and not script.phases and cli("council", "list") == []
+    memo = cli(*args(method), "--expect-roster", roster["sha256"],
+               "--expect-evidence", preview["evidence_preview"]["sha256"])
+    assert memo["decision_method"] == method and memo["decision_stage"]["state"] == "complete"
+    first = memo["rounds"][0]
+    assert first["seats"][0]["ballot"]["choice"] == "snapshot-only"
+    assert memo["recommendation"] == ("snapshot-only" if method == "single" else "replay-writes")
+    assert len(script.phases) == calls
+    [citation] = memo["seats"][0]["source_citations"]
+    assert citation["quote_sha256"] == sha256(EVIDENCE.encode()).hexdigest()
+    if method in ("paired", "facilitated"):
+        assert first["recommendation"] is None
+        assert first["seats"][1]["ballot"]["strongest_objection"] == OBJECTION
+    if method == "paired":
+        assert [row["seat"] for row in memo["seats"]] == ["primary"]
+    if method == "facilitated":
+        assert memo["support"]["replay-writes"]["distinct_model_identities"] == 2
+    ledger = cli("budget", "show", budget, "--attempts")
+    assert ledger["held"] == 0 and ledger["settled"] > 0 and len(ledger["attempts"]) == calls
+    assert all(row["state"] == "settled" for row in ledger["attempts"])
+    assert cli("council", "show", memo["council_id"]) == memo
+    assert len(script.phases) == calls
+
+
+def test_incomplete_first_assessment_closes_without_critique(comparison):
+    script, cli, args, _, _, _ = comparison
+    script.malformed = True
+    memo = cli(*args("self-critique"), expect=1)
+    assert memo["recommendation"] is None and memo["decision_stage"]["state"] == "incomplete"
+    assert memo["decision_stage"]["reason"] == "required_assessment_missing"
+    assert len(memo["rounds"]) == 1 and cli("council", "show", memo["council_id"]) == memo
+    assert script.phases == [("initial_assessment", PRIMARY)]
+
+
+def test_incomplete_facilitation_closes_without_followup_ballots(comparison):
+    script, cli, args, _, _, _ = comparison
+    script.malformed_facilitator = True
+    memo = cli(*args("facilitated"), expect=1)
+    assert memo["recommendation"] is None and memo["decision_stage"]["reason"] == "facilitation_unavailable"
+    assert memo["facilitation"]["status"] == "invalid_challenges" and memo["seats"] == []
+    assert script.phases == [("blind_vote", PRIMARY), ("blind_vote", CRITIC), ("facilitated_vote", FACILITATOR)]
+    assert cli("council", "show", memo["council_id"]) == memo
+
+
+def test_synthesis_recovers_only_the_authorized_call_with_identical_inputs(comparison):
+    script, cli, args, start, _, _ = comparison
+    stopped, release = script.cut = Event(), Event()
+    with start(*args("paired")) as process:
+        try:
+            assert stopped.wait(30), f"Synthesis was never dispatched: {script.failures}"
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+            process.communicate(timeout=10)
+            release.set()
+    [row] = cli("council", "list")
+    identifier = row["id"]
+    pending = cli("council", "show", identifier)
+    assert pending["decision_method"] == "paired"
+    assert "unconfirmed outcome" in cli("council", "resume", identifier, expect=2)
+    memo = cli("council", "resume", identifier, "--retry-unknown-at", str(pending["through_seq"]))
+    assert memo["recommendation"] == "replay-writes" and len(memo["rounds"]) == 2
+    assert script.phases == [("independent_drafts", PRIMARY), ("independent_drafts", CRITIC),
+                             ("synthesis", PRIMARY), ("synthesis", PRIMARY)]
+    assert script.syntheses[0] == script.syntheses[1]
+
+
+def test_avui_stages_a_pinned_self_critique_before_dispatch(comparison):
+    pytest.importorskip("avui")
+    script, cli, args, _, _, terminal = comparison
+    with terminal() as peer:
+        peer.terminal(b"Enter sends")
+        command = shlex.join(["/council", *args("self-critique")[1:], "--preview-roster"])
+        peer.send((command + "\r").encode())
+        peer.terminal(b"Pinned council draft ready")
+        assert script.phases == []
+        peer.send(b"\r")
+        peer.terminal(b"Recommendation")
+        peer.terminal(b"replay-writes")
+        peer.send(b"/quit\r")
+        assert peer.process.wait(timeout=15) == 0
+    [row] = cli("council", "list")
+    memo = cli("council", "show", row["id"])
+    assert memo["decision_method"] == "self-critique" and memo["recommendation"] == "replay-writes"
+    assert script.phases == [("initial_assessment", PRIMARY), ("self_critique", PRIMARY)]

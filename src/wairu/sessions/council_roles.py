@@ -11,12 +11,14 @@ BALLOT = "wairu.council.ballot.v1"
 BASE_SPELL = "wairu/council/independent_review"
 
 
-def voter_system(runtime, knowledge: str, *, evidence_requests: bool = False) -> str:
+def voter_system(runtime, knowledge: str, *, evidence_requests: bool = False, decision_method: str | None = None) -> str:
     base = runtime.render_system(BASE_SPELL)
     if knowledge == "latest":
         base += "\n\n" + runtime.render_system("wairu/council/earlier_ballots")
     if evidence_requests:
         base += "\n\n" + runtime.render_system("wairu/council/request_evidence")
+    if decision_method:
+        base += "\n\n" + runtime.render_system("wairu/council/decision_method")
     return base
 
 

@@ -24,6 +24,7 @@ from wairu.sessions.council import (
     deliberate,
     parse_seats,
 )
+from wairu.sessions.council_decision import method_rounds, terminal_seal, validate_method_inputs
 from wairu.sessions.council_evidence_requests import read_requests
 from wairu.sessions.council_polls import list_polls, poll_id, prepare_poll, read_poll_question
 from wairu.sessions.council_presets import preset_names, resolve_preset, restore_preset
@@ -413,6 +414,7 @@ def roles(ctx: typer.Context, role_id: str | None = typer.Argument(None)) -> Non
 async def preview_roster(
     llm, seats, moderator, rounds, budget, *, runtime=None, selectors=None, guarded_stream=False, workspace=None,
     bind_destinations=False, order="concurrent", knowledge="previous-round", journal=None, evidence_requests=False,
+    decision_method=None,
 ):
     from wairu.sessions.spending import BudgetLedger, require_guarded_chat
 
@@ -424,12 +426,16 @@ async def preview_roster(
         ledger = BudgetLedger(journal or default_journal(), workspace or str(Path.cwd().resolve()))
         balance = await asyncio.to_thread(ledger.status, budget)
         limit, available = min(1200, balance["output_token_limit"]), balance["available"]
-    base = voter_system(runtime, knowledge, evidence_requests=evidence_requests) if selectors else None
+    base = (voter_system(runtime, knowledge, evidence_requests=evidence_requests, decision_method=decision_method)
+            if selectors or decision_method else None)
     roles = voter_roles(runtime, selectors, base) if selectors else {}
+    decision_prompts = None
+    if decision_method:
+        decision_prompts = reviewer_prompts_digest(base, facilitator_system(runtime, order) if moderator else None)
     _, _, preview = council_roster(
         llm, seats, moderator, rounds, budget, limit, roles=roles, guarded_stream=guarded_stream,
         bind_destinations=bind_destinations, order=order, knowledge=knowledge,
-        evidence_requests=evidence_requests,
+        evidence_requests=evidence_requests, decision_method=decision_method, decision_prompts_sha256=decision_prompts,
     )
     if roles:
         preview["ballot_instructions"] = base
@@ -510,9 +516,12 @@ async def consult_options(
     order: str | None = None,
     knowledge: str | None = None,
     evidence_requests: bool = False,
+    decision_method: str | None = None,
 ) -> dict:
     worktrees = None
     policy = None
+    if decision_method is not None and (preset or worktree is not None or review_between_rounds or order or knowledge):
+        raise ValueError("A decision method supplies its own stages and order. Supply explicit seats and options.")
     if trace_context and (trace_file is None or preview_only):
         raise ValueError("--trace-context requires a traced council run")
     if trace_http and (trace_file is None or preview_only):
@@ -568,8 +577,14 @@ async def consult_options(
         selected = resolve_preset(council_config if council_config is not None else {}, preset)
         seats, rounds, moderator = list(selected.seats), selected.rounds, selected.facilitator
     else:
-        seats = parse_seats(seat)
-        rounds = rounds if rounds is not None else 1
+        seats = parse_seats(seat, minimum=1 if decision_method is not None else 2)
+        if decision_method is not None:
+            fixed_rounds = method_rounds(decision_method, len(seats), facilitator is not None)
+            if rounds is not None and rounds != fixed_rounds:
+                raise ValueError(f"The {decision_method} method uses {fixed_rounds} rounds")
+            rounds, order = fixed_rounds, "fixed"
+        else:
+            rounds = rounds if rounds is not None else 1
         if facilitator is not None:
             if rounds < 2:
                 raise ValueError("--facilitator requires --max-rounds 2 or 3")
@@ -597,6 +612,8 @@ async def consult_options(
             config_path=config if config is not None else getattr(session, "config_path", None),
         ) if cite or cite_read or cite_index or cite_search else None
     )
+    if decision_method is not None:
+        validate_method_inputs(decision_method, source_packet, seats, moderator)
     evidence_preview = (
         preview_evidence(evidence, source_packet)
         if (preview_only or expected_evidence is not None) and (evidence is not None or source_packet is not None)
@@ -611,7 +628,7 @@ async def consult_options(
         from wairu.cli.commands.print_cmd import _create_llmcore
 
         runtime = None
-        if selectors or policy:
+        if selectors or policy or decision_method:
             runtime = session._require_grimoire_runtime() if session else build_grimoire_runtime(grimoire or {})
         if session is not None:
             client = session._llmcore
@@ -624,8 +641,8 @@ async def consult_options(
             result = await preview_roster(
                 client, seats, moderator, rounds, budget, runtime=runtime, selectors=selectors,
                 guarded_stream=guarded_stream, workspace=policy["workspace"] if policy else None,
-                bind_destinations=bool(policy and policy["version"] == 2), order=order, knowledge=knowledge,
-                evidence_requests=evidence_requests,
+                bind_destinations=bool(decision_method or (policy and policy["version"] == 2)), order=order,
+                knowledge=knowledge, evidence_requests=evidence_requests, decision_method=decision_method,
             )
             if policy and (result["sha256"] != expected_roster
                            or _worktree_prompts(runtime, moderator, knowledge, order) != policy["prompts_sha256"]):
@@ -651,7 +668,8 @@ async def consult_options(
     else:
         writer = (
             JournalWriter(default_journal(), str(Path.cwd().resolve()), parent, "council")
-            if evidence_requests or record or review_between_rounds or source_packet or guarded_stream or worktree is not None
+            if decision_method or evidence_requests or record or review_between_rounds or source_packet
+            or guarded_stream or worktree is not None
             else None
         )
     options_for_run = dict(
@@ -660,7 +678,7 @@ async def consult_options(
         preset=selected.snapshot() if selected else None, expected_roster=expected_roster, role_selectors=selectors,
         review_between_rounds=review_between_rounds, guarded_stream=guarded_stream,
         order=order, knowledge=knowledge,
-        evidence_requests=evidence_requests,
+        evidence_requests=evidence_requests, decision_method=decision_method,
         reviewer_prompts_sha256=policy["prompts_sha256"] if policy else None,
     )
     with (
@@ -744,6 +762,8 @@ async def _drive(
 def council_exit_code(report: dict) -> int:
     if "roster_preview" in report and "status" not in report:
         return 0
+    if report.get("decision_stage", {}).get("state") == "incomplete":
+        return 1
     return (
         0
         if report["status"] in {"awaiting_owner", "running", "paused", "ended"}
@@ -921,7 +941,7 @@ async def _continue_council(
             opened, seals = saved.opened, saved.seals
             last = seals[-1]["body"] if seals else None
             ending = intent is not None and intent["action"] == "end"
-            if ending or (last and last["round"] == opened["round_limit"]):
+            if ending or (last and terminal_seal(last, opened["round_limit"])):
                 report = saved.report(seals, awaiting=False)
                 if ending:
                     report["ended_by_owner"] = intent
@@ -1001,7 +1021,7 @@ async def _continue_council(
                 budget_id=opened.get("budget_id"),
                 facilitator=facilitator,
                 preset=opened.get("preset"),
-                review_between_rounds=True,
+                review_between_rounds=not bool(saved.decision_method),
                 previous=saved,
                 intent=intent,
                 retry_unknown_at=retry_unknown_at,
@@ -1325,6 +1345,9 @@ def run(
     seat_role: list[str] = typer.Option([], "--seat-role", help="Assign a Grimoire role with NAME=QUALIFIED_ID[@SHA256]."),
     seat: list[str] = typer.Option([], "--seat", help="Repeat NAME=PROVIDER/MODEL or NAME=pool:NAME for each seat."),
     option: list[str] = typer.Option([], "--option", help="Repeat for each alternative."),
+    decision_method: str | None = typer.Option(
+        None, "--method", help="Use a fixed decision method: single, self-critique, paired or facilitated.",
+    ),
     seat_seconds: int = typer.Option(
         120, "--seat-timeout", min=1, help="Seconds per seat per round."
     ),
@@ -1450,6 +1473,12 @@ def format_evidence_requests(rows: list[dict]) -> str:
 def format_memo(report: dict) -> str:
     """Render the council's evidence and explicit stances in the parent terminal."""
     heading = []
+    if method := report.get("decision_method"):
+        heading = [f"Decision method · {method}"]
+        if stage := report.get("decision_stage"):
+            heading.append(f"Assessment · {stage['state']}")
+            if reason := stage.get("reason"):
+                heading.append(reason.replace("_", " "))
     if followup := report.get("poll"):
         heading = [f"Poll · {followup['name']} · parent {followup['parent']} · seal #{followup['seal']}"]
         if group := followup.get("workgroup"):
@@ -1556,6 +1585,8 @@ def format_memo(report: dict) -> str:
         lines.append(f"Preset {saved['name']} · revision {saved['revision']} · {saved['sha256']}")
     for index, result in enumerate(report.get("rounds", [report]), 1):
         lines.append(f"Round {index} · {result['status']}")
+        if stage := result.get("decision_stage"):
+            lines.append(f"  {stage['phase'].replace('_', ' ').capitalize()}")
         if plan := result.get("voting_order"):
             lines.append(_format_voting_order(plan))
         if refresh := result.get("source_refresh"):
@@ -1732,6 +1763,7 @@ async def council_command(
             "and --guarded-stream for supported budgeted seats are available. "
             "Use /council show ID to get the active round and its pause command. "
             "Use /council poll PARENT NAME --question TEXT --option A --option B --preview for a named follow-up. "
+            "Use --method single, self-critique, paired or facilitated to select a fixed decision method. "
             "Add --evidence-requests to a run and use /council requests ID to reopen its sealed requests. "
             "Use /council workgroup PARENT NAME --member SEAT --invite NAME=PROVIDER/MODEL to appoint future voters. "
             "/council workgroups PARENT lists them. Use --workgroup NAME when opening a poll. "
