@@ -12,6 +12,7 @@ RANGE_SCHEMA = "wairu.artifact.range.v1"
 CATALOG_LIMIT = 8
 _COMMON = ("artifact_id", "sha256", "retained_bytes", "expires_at", "step")
 _FIELDS = {
+    "research": (*_COMMON, "label", "media_type"),
     "workflow": (*_COMMON, "label", "source", "media_type", "item", "map_step"),
     "turn": (*_COMMON, "stream", "observed_bytes", "gap", "call_id"),
 }

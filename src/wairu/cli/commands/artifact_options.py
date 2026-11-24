@@ -1,14 +1,24 @@
-"""Shared arguments for retained artifacts exposed by the companion host."""
+"""CLI access to retained artifacts exposed by the companion host."""
 
 import asyncio
 import json
 import sqlite3
+from enum import Enum
 from pathlib import Path
 from typing import Annotated
 
 import typer
 
 from wairu.host.artifact_access import ArtifactAccess
+from wairu.sessions.tool_artifacts import RANGE_LIMIT
+
+artifact_app = typer.Typer(help="List and open verified workspace artifacts.", no_args_is_help=True)
+
+
+class ArtifactKind(str, Enum):
+    research = "research"
+    turn = "turn"
+    workflow = "workflow"
 
 ArtifactSocket = Annotated[Path | None, typer.Option("--socket", help="Read from this shared workspace host.")]
 ArtifactTui = Annotated[bool, typer.Option("--tui", help="Browse the verified artifacts in AVUI.")]
@@ -28,6 +38,31 @@ def show_artifact_catalog(kind, stream, socket_path, tui, after, through):
             typer.echo(json.dumps(report, ensure_ascii=False))
     except ImportError as exc:
         raise typer.BadParameter("Artifact browsing requires AVUI with its Python widgets") from exc
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+@artifact_app.command("list")
+def list_artifacts(
+    kind: ArtifactKind, stream: str, socket_path: ArtifactSocket = None, tui: ArtifactTui = False,
+    after: ArtifactAfter = None, through: ArtifactThrough = None,
+) -> None:
+    """List the settled artifacts in a research run, recorded turn or workflow."""
+    show_artifact_catalog(kind.value, stream, socket_path, tui, after, through)
+
+
+@artifact_app.command("open")
+def open_artifact(
+    kind: ArtifactKind, stream: str, artifact: str, socket_path: ArtifactSocket = None,
+    offset: Annotated[int, typer.Option(min=0, help="Zero-based byte offset.")] = 0,
+    limit: Annotated[int, typer.Option(min=1, max=RANGE_LIMIT, help="Maximum bytes in this page.")] = 4096,
+    expected: Annotated[str | None, typer.Option(help="SHA-256 from the reviewed catalog row.")] = None,
+) -> None:
+    """Read a verified byte range as base64 in a JSON response."""
+    try:
+        access = ArtifactAccess(str(Path.cwd().resolve()), kind.value, stream, socket_path=socket_path)
+        response, _ = asyncio.run(access.open(artifact, offset=offset, limit=limit, expected=expected))
+        typer.echo(json.dumps(response, ensure_ascii=False))
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 

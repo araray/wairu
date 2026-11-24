@@ -50,6 +50,13 @@ class TestResearchTopicExtraction:
 
 
 class TestWriteOutputResearch:
+    def test_renders_research_report_without_requesting_a_file_export(self):
+        report = _write_output(
+            None, research=True, session=_FakeSession(_research_state()), last_response="", iteration_results=[],
+        )
+        assert report is not None
+        assert report.startswith(b"# Research Report") and b"Widget spin dynamics" in report
+
     def test_research_preset_writes_cited_report(self, tmp_path):
         out = tmp_path / "report.md"
         session = _FakeSession(_research_state())

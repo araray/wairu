@@ -123,7 +123,7 @@ class WorkspaceOutputQuota:
             scoped = db.execute(
                 "SELECT s.category, a.base_bytes, a.reserved_bytes FROM streams AS s "
                 "LEFT JOIN tool_output_allocations AS a ON a.turn=s.id "
-                "WHERE s.id=? AND s.workspace=? AND s.category IN ('coding', 'workflow')",
+                "WHERE s.id=? AND s.workspace=? AND s.category IN ('coding', 'workflow', 'research')",
                 (directory.name, self.workspace),
             ).fetchone()
             if scoped is None:

@@ -71,6 +71,7 @@ def research_command(
     max_hours: float = 2.0,
     early_config: Optional[dict[str, Any]] = None,
     evidence_output: Path | None = None,
+    retain_artifacts: bool = False,
 ) -> None:
     """Run an autonomous research session.
 
@@ -87,6 +88,7 @@ def research_command(
         max_hours: Maximum runtime in hours (default 2.0).
         early_config: Pre-loaded config dict.
         evidence_output: New private file for captured imported-document passages.
+        retain_artifacts: Retain the report and evidence under workspace artifact quota.
     """
     depth_key = (depth or "medium").strip().lower()
     if depth_key not in _DEPTH_PRESETS:
@@ -147,6 +149,7 @@ def research_command(
         auto_decompose=auto_decompose,
         research=True,
         evidence_output=evidence_output,
+        retain_artifacts=retain_artifacts,
     )
 
 

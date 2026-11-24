@@ -3705,6 +3705,7 @@ under the interactive prompt you answer, `skip`, or `abort`.
 ```bash
 wairu research "<topic>" [--provider/-p NAME] [--model/-m NAME] [--engine E]
                          [--depth shallow|medium|deep] [--output/-o PATH]
+                         [--evidence-output PATH] [--retain-artifacts]
                          [--max-iterations/-n N] [--max-cost USD] [--max-hours H]
 ```
 
@@ -3730,6 +3731,24 @@ and a numbered sources section built from the citation ledger). Opt-in per-run
 document ingestion and grounded retrieval are controlled by `[wairu.research]`
 (see [config](#configuration-reference)). See
 [deep research below](#deep-research-details) for the research tools.
+
+`--retain-artifacts` keeps the cited Markdown report and its research evidence
+receipt in the private workspace catalog for 24 hours, subject to the shared
+artifact quota. Wairu prints the catalog ID when both snapshots are committed.
+When you also request `--output` or `--evidence-output`, those files receive
+the same bytes as the corresponding retained snapshots.
+
+From the same workspace, use the printed catalog ID to reopen the outputs.
+
+```bash
+wairu artifact list research CATALOG_ID
+wairu artifact list research CATALOG_ID --tui
+wairu artifact open research CATALOG_ID ARTIFACT_ID --expected SHA256 --offset 0 --limit 4096
+```
+
+`artifact open` returns a verified byte range as base64 in JSON. Use
+`next_offset` to request the following range. Both artifact commands accept
+`--socket PATH` for an owner-private companion host in the same workspace.
 
 ### goal
 

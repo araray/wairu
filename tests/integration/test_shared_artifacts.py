@@ -1,22 +1,27 @@
-"""Read native workflow publications across companion connections."""
+"""Read native workflow and research publications across companion connections."""
 
 import asyncio
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
+from base64 import b64decode
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pytest
 
+from benchmarks import replacement
 from tests.integration.test_companion_socket import local_host, ready_socket
+from tests.integration.test_repl_route_picker import Script
 from tests.unit.test_avui_app import run_terminal_case
 from tests.unit.test_workflows import plan, step
 from wairu.host.protocol import HostError
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.research_receipt import verify_research_receipt
 from wairu.sessions.workflow_plan import PRESENT
 from wairu.sessions.workflows import Workflows, WorkflowTools
 
@@ -122,3 +127,80 @@ async def test_readonly_artifact_pages_are_scoped_and_survive_host_restart(tmp_p
                     await host.open_artifact("workflow", run, report_id)
                 assert foreign.value.error["code"] == "not_found"
     assert not (viewer / ".local/share/wairu/journal").exists()
+
+
+async def test_research_command_retains_exact_exports_for_cli_and_companion(tmp_path):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    fixture = Script()
+    with replacement.serve(fixture) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(NO_PROXY="127.0.0.1", LC_ALL="C", TERM="xterm-256color")
+        report_path = root / "report.md"
+        evidence_path = root / "evidence.json"
+        run = await asyncio.to_thread(
+            subprocess.run,
+            [*CLI, "--config", str(tmp_path / "wairu.toml"), "research", "Check retained research",
+             "--depth", "shallow", "--engine", "lite", "--max-iterations", "1", "--output", str(report_path),
+             "--evidence-output", str(evidence_path), "--retain-artifacts"],
+            cwd=root, env=env, capture_output=True, text=True, timeout=45,
+        )
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert fixture.requests and not fixture.failures
+    match = re.search(r"Retained research artifacts · ([a-f0-9]{32})", run.stdout)
+    assert match is not None, run.stdout
+    handle = match[1]
+    report, evidence = report_path.read_bytes(), evidence_path.read_bytes()
+    seal = verify_research_receipt(evidence_path)["sha256"]
+    assert seal.encode() in report
+    report_path.unlink()
+    evidence_path.unlink()
+
+    def cli_json(*args):
+        result = subprocess.run([*CLI, "artifact", *args], cwd=root, env=env, capture_output=True, timeout=20)
+        assert result.returncode == 0, result.stderr.decode(errors="replace")
+        return json.loads(result.stdout)
+
+    catalog = await asyncio.to_thread(cli_json, "list", "research", handle)
+    report_row, evidence_row = catalog["artifacts"]
+    assert report_row["state"] == evidence_row["state"] == "available"
+    assert report_row["sequence"] == evidence_row["sequence"] == catalog["through_seq"]
+    assert report_row["media_type"] == "text/markdown" and evidence_row["media_type"] == "application/json"
+    page = await asyncio.to_thread(
+        cli_json, "open", "research", handle, report_row["artifact_id"], "--limit", "23",
+        "--expected", report_row["sha256"],
+    )
+    assert b64decode(page["base64"]) == report[:23] and page["next_offset"] == 23
+
+    home = Path(env["HOME"])
+    with TemporaryDirectory(prefix="wairu-sock-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with local_host(root, home, endpoint, "--read-only") as process:
+            async with ready_socket(process, endpoint, root) as host:
+                assert await host.artifacts("research", handle) == catalog
+                _, raw = await host.open_artifact("research", handle, evidence_row["artifact_id"],
+                                                  expected=evidence_row["sha256"])
+                assert raw == evidence
+            await asyncio.to_thread(
+                run_terminal_case,
+                [*CLI, "artifact", "list", "research", handle, "--socket", str(endpoint), "--tui"],
+                env, [(b"Cited research report", b"\r"), (b"Research Report", b"\x1b")],
+                cwd=root, dimensions=(24, 100), line_input=False,
+            )
+
+
+def test_research_quota_rejection_publishes_no_partial_catalog(tmp_path, monkeypatch):
+    from wairu.host.service import HostService
+    from wairu.sessions import tool_artifacts
+    from wairu.sessions.research_artifacts import retain_research_artifacts
+
+    monkeypatch.setattr(tool_artifacts, "WORKSPACE_LIMIT", 9)
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = str(tmp_path)
+    with pytest.raises(ValueError, match="available output quota"):
+        retain_research_artifacts(journal, workspace, "run-session", b"report", b"receipt")
+    [stream] = journal.streams(workspace, "research")
+    service = HostService(journal, workspace, read_only=True)
+    result = service.call("artifact.list", {"kind": "research", "stream_id": stream["id"]})
+    assert result["artifacts"] == []
+    assert tool_artifacts.WorkspaceOutputQuota(journal, workspace).reclaim()["used_or_reserved_bytes"] == 0

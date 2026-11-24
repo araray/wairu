@@ -84,6 +84,7 @@ def fly_command(
     persona: Optional[str] = None,
     research: bool = False,
     evidence_output: Path | None = None,
+    retain_artifacts: bool = False,
 ) -> None:
     """
     Start autonomous operation with a goal.
@@ -110,6 +111,7 @@ def fly_command(
             for medium/deep depths.
         research: If True, activate the F9 research preset (structured research
             working memory + citation tools). Set by `wairu research`.
+        retain_artifacts: Retain the research report and evidence receipt in the workspace catalog.
     """
     console.print("\n[bold blue]🚀 Launching autonomous mode[/bold blue]")
     console.print(f"[dim]Goal: {goal}[/dim]")
@@ -139,6 +141,7 @@ def fly_command(
                 persona=persona,
                 research=research,
                 evidence_output=evidence_output,
+                retain_artifacts=retain_artifacts,
             )
         )
     except KeyboardInterrupt:
@@ -320,6 +323,7 @@ async def _run_autonomous(
     persona: Optional[str] = None,
     research: bool = False,
     evidence_output: Path | None = None,
+    retain_artifacts: bool = False,
 ) -> None:
     """
     Run autonomous operation.
@@ -409,7 +413,7 @@ async def _run_autonomous(
             research=research,
         )
         research_evidence = None
-        if evidence_output is not None:
+        if evidence_output is not None or retain_artifacts:
             from wairu.sessions.research_receipt import ResearchEvidence
 
             research_evidence = ResearchEvidence()
@@ -847,16 +851,21 @@ async def _run_autonomous(
         # Optionally write the final agent response to a dedicated file.
         # Used by `wairu research --output`. Under the research preset this is a
         # structured, cited report; otherwise the plain final response.
-        receipt = None
-        if evidence_output is not None and research_evidence is not None:
-            receipt = await asyncio.to_thread(research_evidence.save, evidence_output, session.session_id)
-            console.print(
-                f"Research evidence saved to {evidence_output} ({receipt['count']} passages, "
-                f"{receipt['omitted']} omitted).\nSHA-256 {receipt['sha256']}",
-                markup=False,
-            )
-        if final_output_path is not None:
-            _write_output(
+        evidence = receipt = None
+        if research_evidence is not None:
+            evidence, receipt = await asyncio.to_thread(research_evidence.encode, session.session_id)
+            if evidence_output is not None:
+                from wairu.plugins.workspace import write_new_private_file
+
+                await asyncio.to_thread(write_new_private_file, evidence_output, evidence)
+                console.print(
+                    f"Research evidence saved to {evidence_output} ({receipt['count']} passages, "
+                    f"{receipt['omitted']} omitted).\nSHA-256 {receipt['sha256']}",
+                    markup=False,
+                )
+        report = None
+        if final_output_path is not None or retain_artifacts:
+            report = _write_output(
                 final_output_path,
                 research=research,
                 session=session,
@@ -864,6 +873,18 @@ async def _run_autonomous(
                 iteration_results=iteration_results,
                 evidence_receipt=receipt,
             )
+        if retain_artifacts:
+            from wairu.sessions.journal import default_journal
+            from wairu.sessions.research_artifacts import retain_research_artifacts
+
+            if report is None or evidence is None:
+                raise ValueError("Could not prepare the research report and evidence receipt for retention")
+            retained = await asyncio.to_thread(
+                retain_research_artifacts, default_journal(), str(Path.cwd().resolve()), session.session_id,
+                report, evidence,
+            )
+            console.print(f"Retained research artifacts · {retained}\n"
+                          f"wairu artifact list research {retained} --tui", markup=False)
 
     finally:
         # Cleanup: stop heartbeat, close autonomous session, then session manager
@@ -1628,14 +1649,14 @@ def _create_state_manager(
 
 
 def _write_output(
-    output_path: Path,
+    output_path: Path | None,
     *,
     research: bool,
     session: Any,
     last_response: str,
     iteration_results: list[dict],
     evidence_receipt: dict | None = None,
-) -> None:
+) -> bytes | None:
     """Route ``--output`` to the cited research report or the plain response.
 
     Under the research preset (``research`` and a live session) a structured,
@@ -1644,9 +1665,11 @@ def _write_output(
     non-research path identical to before).
     """
     if research and session is not None:
-        _write_research_report(output_path, session, last_response, iteration_results, evidence_receipt=evidence_receipt)
-    else:
+        return _write_research_report(output_path, session, last_response, iteration_results,
+                                      evidence_receipt=evidence_receipt)
+    if output_path is not None:
         _write_final_output(output_path, last_response, iteration_results)
+    return None
 
 
 def _research_topic_from_goal(goal: str) -> str:
@@ -1665,14 +1688,14 @@ def _research_topic_from_goal(goal: str) -> str:
 
 
 def _write_research_report(
-    output_path: Path,
+    output_path: Path | None,
     session: Any,
     last_response: str,
     iteration_results: list[dict],
     *,
     evidence_receipt: dict | None = None,
-) -> None:
-    """Write a structured, cited research report to ``output_path`` (F9 Full).
+) -> bytes | None:
+    """Render the research report and export the same bytes when a path was supplied.
 
     Renders the accumulated research working memory — executive summary,
     findings, claim-verification table, numbered bibliography — via
@@ -1703,19 +1726,22 @@ def _write_research_report(
 
     accessed = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     try:
-        report = render_research_report(state, accessed=accessed)
+        report = render_research_report(state, accessed=accessed).encode("utf-8")
     except Exception as exc:
         logger.warning("Failed to render research report: %s", exc)
-        _write_final_output(output_path, last_response, iteration_results)
-        return
+        if output_path is not None:
+            _write_final_output(output_path, last_response, iteration_results)
+        return None
 
-    try:
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(report, encoding="utf-8")
-        console.print(f"[green]Cited research report written to: {output_path}[/green]")
-    except Exception as exc:
-        logger.warning("Failed to write research report to %s: %s", output_path, exc)
-        console.print(f"[yellow]Could not write research report to {output_path}: {exc}[/yellow]")
+    if output_path is not None:
+        try:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_bytes(report)
+            console.print(f"[green]Cited research report written to: {output_path}[/green]")
+        except Exception as exc:
+            logger.warning("Failed to write research report to %s: %s", output_path, exc)
+            console.print(f"[yellow]Could not write research report to {output_path}: {exc}[/yellow]")
+    return report
 
 
 def _write_final_output(

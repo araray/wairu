@@ -145,7 +145,8 @@ class ResearchEvidence:
             self._passages[key] = passage
             self._bytes += cost
 
-    def save(self, path: Path, run_id: str) -> dict:
+    def encode(self, run_id: str) -> tuple[bytes, dict]:
+        """Seal the evidence once for file export and retained output."""
         payload = {
             "schema": SCHEMA,
             "run_sha256": observation_digest(run_id),
@@ -156,12 +157,16 @@ class ResearchEvidence:
         payload["sha256"] = _checksum(payload)
         data = contract_bytes(payload) + b"\n"
         _check(len(data) <= _MAX_BYTES, "Research receipt exceeds 128 KiB")
-        write_new_private_file(path, data)
-        return {
+        return data, {
             "sha256": payload["sha256"], "count": len(self._passages), "omitted": self.omitted,
             "claim_digests": sorted({row["input_sha256"] for row in self._passages.values()
                                      if row["observation_kind"] == "claim"}),
         }
+
+    def save(self, path: Path, run_id: str) -> dict:
+        data, receipt = self.encode(run_id)
+        write_new_private_file(path, data)
+        return receipt
 
 
 def _unique_fields(pairs) -> dict:
