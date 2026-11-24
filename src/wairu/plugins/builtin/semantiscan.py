@@ -15,7 +15,7 @@ Configuration (via ``[wairu.plugins.semantiscan]``)::
     collection = "default"           # vector collection name
     target_path = "."                # default path to index
     top_k = 10                       # default number of chunks to retrieve
-    strategy = "auto"                # identifiers, Python dependencies, or hybrid retrieval
+    strategy = "auto"                # identifiers, live dependencies, or hybrid retrieval
     rewrite_queries = true           # enable query rewriting
     max_context_tokens = 8000        # max tokens for context assembly
 
@@ -320,7 +320,8 @@ class SemantiscanPlugin(WairuPlugin):
 
     @tool(
         description=(
-            "Search indexed code for relevant chunks with paths and line numbers. "
+            "Search code with verified paths and line numbers. Ask who imports a Python module or "
+            "JavaScript/TypeScript file to trace static dependencies. "
             "Use strategy='sparse' for keyword search without embeddings, "
             "or 'hybrid' to combine keyword and semantic ranking."
         ),

@@ -609,7 +609,10 @@ class WorkspaceCodeIndex:
         report = _search_report(query, collection, "dependency")
         request = parse_dependency_query(query, explicit=True)
         if request is None:
-            return {**report, "status": "error", "error": "Supply a Python module, path, or dependency question"}
+            return {
+                **report, "status": "error",
+                "error": "Supply a Python module, a Python/JavaScript/TypeScript file, or a dependency question",
+            }
         source, roots, grants = await self._live_scope(collection, target_path)
         files = FilesPlugin(files_config)
         await files.initialize()

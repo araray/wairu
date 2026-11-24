@@ -63,13 +63,13 @@ def search(
     collection: str = typer.Option("", "--collection"),
     strategy: str = typer.Option(
         "", "--strategy", help="Auto finds identifiers in live text and configured language servers. "
-        "Python dependency questions use the live import graph. Other queries use hybrid ranking. "
+        "Python, JavaScript and TypeScript dependency questions use live import graphs. Other queries use hybrid ranking. "
         "Use lexical, dependency, or sparse to select a specific route."
     ),
     top_k: int = typer.Option(0, "--top", min=0, max=50),
     receipt: Path | None = typer.Option(None, "--receipt", help="Save the verified results to a new private file."),
 ):
-    """Find live identifiers or search verified chunks from the published index."""
+    """Find live identifiers and dependencies or search verified chunks from the published index."""
     from wairu.sessions.code_index_job import run_index_search
 
     _report(

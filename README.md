@@ -198,6 +198,14 @@ Wairu is a thin, opinionated CLI over llmcore's cognitive infrastructure:
 - **grimoire** (optional): typed tool/skill contracts (runes) and recipes
   (rituals).
 
+Ask `wairu index search 'what transitively imports src/store.ts?'` to trace live
+source dependencies without building an index. JavaScript and TypeScript use
+static imports and re-exports with explicit relative filenames. They can cross
+between JavaScript and TypeScript files. The graph skips `node_modules` and
+reports unresolved relative specifiers, including extensionless imports and
+TypeScript extension substitutions. CommonJS calls, dynamic imports and package
+aliases are outside this graph. Save source-verified edges with `--receipt FILE`.
+
 ## Development
 
 ```bash

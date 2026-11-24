@@ -1,4 +1,4 @@
-"""Offline Python dependency search through Wairu's normal model tool."""
+"""Offline dependency search through Wairu's normal model tool."""
 
 import subprocess
 from types import SimpleNamespace
@@ -10,6 +10,7 @@ from wairu.plugins import code_dependencies
 from wairu.plugins.builtin import FilesPlugin, SemantiscanPlugin
 from wairu.plugins.registry import workspace_semantiscan_config
 from wairu.plugins.text_edits import byte_revision
+from wairu.sessions.code_search_receipt import save_code_search_receipt, verify_code_search_receipt
 
 
 @pytest.fixture
@@ -125,3 +126,90 @@ async def test_ambiguous_module_names_and_missing_graph_report_the_outcome(proje
     assert fallback["status"] == "not_indexed"
     assert fallback["strategy_selected"] == "hybrid"
     assert fallback["degradation"] == ["dependency_target_missing", "run_index_code"]
+
+
+async def test_ecmascript_graph_cites_cross_language_workspace_edges(project, tmp_path):
+    pytest.importorskip("tree_sitter_javascript")
+    pytest.importorskip("tree_sitter_typescript")
+    workspace, package = project
+    store = package / "data-store.mts"
+    store.write_text("export const value = 1;\n")
+    (package / "entry.mjs").write_bytes(b"// header\r\nexport {\r\n    value\r\n} from './data-store.mts';\r\n")
+    (package / "page.tsx").write_text("import { value } from './entry.mjs';\nexport const Page = <b>{value}</b>;\n")
+    (package / "literal.js").write_text(
+        "// import './data-store.mts';\n"
+        "const example = \"import './data-store.mts'\";\n"
+        "import('./data-store.mts');\n"
+        "require('./data-store.mts');\n"
+        "import './data-store';\n"
+        "import './data-store.mts/';\n"
+    )
+    (package / "broken.js").write_text("import './data-store.mts';\nexport const =\n")
+    (package / ".gitignore").write_text("hidden.js\n")
+    (package / "hidden.js").write_text("import './data-store.mts';\n")
+    (package / "alias.js").symlink_to(package / "hidden.js")
+    (package / "node_modules").mkdir()
+    (package / "node_modules" / "ignored.js").write_text("import '../data-store.mts';\n")
+    (workspace / "ungranted.js").write_text("import './src/acme/data-store.mts';\n")
+    plugin = SemantiscanPlugin(workspace_semantiscan_config({
+        "files": {"allowed_dirs": [str(package)]},
+        "semantiscan": {"target_path": str(package)},
+    }))
+    await plugin.initialize()
+
+    report = await plugin.search_code("what transitively imports data-store.mts?")
+    assert report["strategy_selected"] == "dependency"
+    assert report["retrieval_components"] == ["ecmascript_import_graph"]
+    assert report["dependency"]["language"] == "typescript"
+    assert report["dependency"]["resolution"] == "explicit_relative_paths"
+    assert report["dependency"]["resolved_file"] == "src/acme/data-store.mts"
+    assert report["degradation"] == ["partial_dependency_graph"]
+    assert report["skipped"] == {"unparseable_ecmascript": 1, "unresolved_relative_import": 2}
+    assert [
+        (hit["file_path"], edge["imported"], edge["depth"])
+        for hit in report["results"] for edge in hit["relationships"]
+    ] == [
+        ("src/acme/entry.mjs", "src/acme/data-store.mts", 1),
+        ("src/acme/page.tsx", "src/acme/entry.mjs", 2),
+    ]
+    assert report["results"][0]["content"] == "export {\n    value\n} from './data-store.mts';"
+    forward = await plugin.search_code("what does entry.mjs import?")
+    assert forward["dependency"]["language"] == "javascript"
+    assert forward["results"] == report["results"][:1]
+
+    receipt = tmp_path / "dependency.json"
+    saved = save_code_search_receipt(receipt, workspace, report, elapsed_ms=9)
+    assert verify_code_search_receipt(receipt, expect=saved["sha256"], source_root=workspace)["source_verified"]
+    store.write_text("export const value = 2;\n")
+    stale = verify_code_search_receipt(receipt, source_root=workspace)
+    assert stale["status"] == "source_mismatch"
+    assert stale["source_checks"][0]["imported_sources"] == [{"path": "src/acme/data-store.mts", "status": "stale"}]
+
+
+async def test_unavailable_ecmascript_parser_has_explicit_degradation(project, monkeypatch):
+    _, package = project
+    (package / "entry.js").write_text("const value = 1;\n")
+
+    def unavailable(*args, **kwargs):
+        raise ImportError
+
+    monkeypatch.setattr(code_dependencies, "extract_ecmascript_imports", unavailable)
+    plugin = SemantiscanPlugin(workspace_semantiscan_config({}))
+    await plugin.initialize()
+    report = await plugin.search_code("src/acme/entry.js", strategy="dependency")
+    assert report["status"] == "unavailable"
+    assert report["results"] == []
+    assert report["skipped"] == {"ecmascript_parser_unavailable": 1}
+    assert "ecmascript_parser_unavailable" in report["degradation"]
+
+
+async def test_dotted_python_module_can_end_with_a_javascript_extension(project):
+    _, package = project
+    (package / "js.py").write_text("value = 1\n")
+    (package / "consumer.py").write_text("import acme.js\n")
+    plugin = SemantiscanPlugin(workspace_semantiscan_config({}))
+    await plugin.initialize()
+    report = await plugin.search_code("what imports acme.js?")
+    assert report["retrieval_components"] == ["python_import_graph"]
+    assert report["dependency"]["resolved_file"] == "src/acme/js.py"
+    assert [hit["file_path"] for hit in report["results"]] == ["src/acme/consumer.py"]

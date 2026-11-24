@@ -1,4 +1,4 @@
-"""Live Python import relationships and revision-bound source excerpts."""
+"""Live import relationships and revision-bound source excerpts."""
 
 from __future__ import annotations
 
@@ -10,6 +10,13 @@ from functools import lru_cache
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 
+from wairu.plugins.ecmascript_imports import (
+    ECMASCRIPT_EXTENSIONS,
+    JAVASCRIPT_EXTENSIONS,
+    EcmascriptImport,
+    build_ecmascript_graph,
+    extract_ecmascript_imports,
+)
 from wairu.plugins.lexical_search import (
     SearchBudget,
     SearchSkip,
@@ -46,12 +53,17 @@ def _module_target(value: str) -> str | None:
     name = value.strip("'\"\x60")
     if not name or len(name) > 256:
         return None
-    if name.endswith(".py"):
-        path = PurePosixPath(name)
-        if not path.is_absolute() and ".." not in path.parts and all(
-            part.isidentifier() for part in path.with_suffix("").parts
+    path = PurePosixPath(name)
+    if path.suffix in ECMASCRIPT_EXTENSIONS:
+        if not path.is_absolute() and ".." not in path.parts and name.isprintable() and not any(
+            char in name for char in "\\:*?\"<>|`"
         ):
             return path.as_posix()
+        return None
+    if path.suffix == ".py" and not path.is_absolute() and ".." not in path.parts and all(
+        part.isidentifier() for part in path.with_suffix("").parts
+    ):
+        return path.as_posix()
     return name if all(part.isidentifier() for part in name.split(".")) else None
 
 
@@ -74,6 +86,8 @@ def find_dependencies(
     request: DependencyQuery,
     limit: int,
     budget: SearchBudget,
+    *,
+    python_only: bool = False,
 ) -> dict:
     """Build the graph from bounded working-tree reads and verify the traversed edges."""
     from semantiscan.analysis import (
@@ -83,12 +97,16 @@ def find_dependencies(
         extract_python_imports,
     )
 
+    suffix = PurePosixPath(request.target).suffix
+    ecmascript = not python_only and suffix in ECMASCRIPT_EXTENSIONS
     project = ProjectStructure(root_path=str(checkout))
+    modules: dict[Path, list[EcmascriptImport]] = {}
     revisions: dict[str, str] = {}
     degraded: list[str] = []
     skipped: Counter[str] = Counter()
     total_bytes = 0
     import_sites = 0
+    seen_target_file = False
 
     def candidates():
         for root in roots:
@@ -102,9 +120,14 @@ def find_dependencies(
             grant = next(item for item in grants if root.is_relative_to(item))
             rules = inherited_ignore_rules(grant, root, directory=True, budget=budget)
             if rules is not None:
-                yield from discover_files(root, Path("*.py"), recursive=True, budget=budget, skipped=skipped, rules=rules)
+                paths = discover_files(
+                    root, Path("*" if ecmascript else "*.py"), recursive=True, budget=budget, skipped=skipped,
+                    rules=rules, excluded_directories=frozenset({"node_modules"}) if ecmascript else frozenset(),
+                )
+                yield from (path for path in paths if not ecmascript or path.suffix in ECMASCRIPT_EXTENSIONS)
 
     for index, path in enumerate(candidates()):
+        seen_target_file |= ecmascript and path.name == request.target
         if index >= _MAX_FILES:
             degraded.append("graph_file_limit")
             break
@@ -114,60 +137,89 @@ def find_dependencies(
             if total_bytes > _MAX_BYTES:
                 degraded.append("graph_byte_limit")
                 break
-            encoding, _ = tokenize.detect_encoding(BytesIO(data).readline)
-            if encoding not in {"utf-8", "utf-8-sig"}:
-                skipped["unsupported_encoding"] += 1
-                continue
-            text = data.decode(encoding)
-            native_lines = text.splitlines()
-            python_lines = text.replace("\r\n", "\n").replace("\r", "\n").removesuffix("\n").split("\n")
-            if text and native_lines != python_lines:
-                skipped["unsupported_line_endings"] += 1
-                continue
             label = str(path)
-            imports = extract_python_imports(data, file_path=label)
+            if ecmascript:
+                js_imports = extract_ecmascript_imports(path, data, budget, max_sites=_MAX_IMPORT_SITES - import_sites + 1)
+                count = len(js_imports)
+            else:
+                encoding, _ = tokenize.detect_encoding(BytesIO(data).readline)
+                if encoding not in {"utf-8", "utf-8-sig"}:
+                    raise SearchSkip("unsupported_encoding")
+                text = data.decode(encoding)
+                python_lines = text.replace("\r\n", "\n").replace("\r", "\n").removesuffix("\n").split("\n")
+                if text and text.splitlines() != python_lines:
+                    raise SearchSkip("unsupported_line_endings")
+                python_imports = extract_python_imports(data, file_path=label)
+                count = len(python_imports)
         except SearchSkip as exc:
             skipped[str(exc)] += 1
             continue
+        except ImportError:
+            skipped["ecmascript_parser_unavailable"] += 1
+            continue
         except (SyntaxError, UnicodeError, RecursionError, ValueError):
-            skipped["unparseable_python"] += 1
+            skipped["unparseable_ecmascript" if ecmascript else "unparseable_python"] += 1
             continue
         except OSError:
             skipped["unreadable_source"] += 1
             continue
-        import_sites += len(imports)
+        import_sites += count
         if import_sites > _MAX_IMPORT_SITES:
             degraded.append("graph_import_limit")
             break
-        project.add_module(ModuleStructure(label, "python", import_sites=imports))
+        if ecmascript:
+            modules[path] = js_imports
+        else:
+            project.add_module(ModuleStructure(label, "python", import_sites=python_imports))
         revisions[label] = byte_revision(data)
 
     budget.check()
-    graph = build_dependency_graph(project)
+    if ecmascript:
+        graph, edge_sites, unresolved = build_ecmascript_graph(checkout, modules, budget)
+        component = "ecmascript_import_graph"
+        language = "javascript" if suffix in JAVASCRIPT_EXTENSIONS else "typescript"
+        if skipped["ecmascript_parser_unavailable"]:
+            degraded.append("ecmascript_parser_unavailable")
+        if unresolved:
+            skipped["unresolved_relative_import"] = unresolved
+    else:
+        graph = build_dependency_graph(project)
+        component = "python_import_graph"
+        language = "python"
     if any(reason in skipped for reason in (
-        "unparseable_python", "unreadable_source", "search_root_changed", "unsupported_encoding",
-        "unsupported_line_endings", "changed_during_search", "too_large",
+        "unparseable_python", "unparseable_ecmascript", "unreadable_source", "search_root_changed",
+        "unsupported_encoding", "unsupported_line_endings", "changed_during_search", "too_large",
+        "unavailable_directory", "ecmascript_parser_unavailable", "unresolved_relative_import",
     )):
         degraded.append("partial_dependency_graph")
     detail = {
         "target": request.target, "direction": request.direction, "max_depth": request.depth,
-        "language": "python", "files_parsed": len(project.modules),
+        "language": language, "files_parsed": len(revisions),
     }
+    if ecmascript:
+        detail["resolution"] = "explicit_relative_paths"
     report = {
         "status": "success",
         "dependency": detail,
-        "retrieval_components": ["python_import_graph"] if project.modules else [],
+        "retrieval_components": [component] if revisions else [],
         "degradation": degraded,
         "skipped": dict(skipped),
         "withheld": [],
         "results": [],
     }
     targets = graph.resolve_modules(request.target, match_basename=True)
-    if not targets and request.target.endswith(".py") and source != checkout:
+    if not targets and (ecmascript or request.target.endswith(".py")) and source != checkout:
         relative = source.relative_to(checkout) / request.target
         targets = graph.resolve_modules(relative.as_posix())
+    if ecmascript and not targets and "/" not in request.target:
+        targets = {path.relative_to(checkout).as_posix() for path in modules if path.name == request.target}
     if not targets:
-        degraded.append("dependency_target_missing" if project.modules else "dependency_graph_unavailable")
+        # An existing Python module like acme.ts has the same spelling as a TypeScript filename.
+        if ecmascript and not seen_target_file and all(part.isidentifier() for part in request.target.split(".")):
+            python_report = find_dependencies(checkout, source, roots, grants, request, limit, budget, python_only=True)
+            if python_report["status"] != "unavailable":
+                return python_report
+        degraded.append("dependency_target_missing" if revisions else "dependency_graph_unavailable")
         return {**report, "status": "unavailable"}
     if len(targets) != 1:
         detail["candidates"] = sorted(
@@ -176,6 +228,7 @@ def find_dependencies(
         degraded.append("dependency_target_ambiguous")
         return {**report, "status": "ambiguous"}
     anchor, = targets
+
     @lru_cache(maxsize=16)
     def snapshot(label):
         budget.check()
@@ -230,7 +283,7 @@ def find_dependencies(
                 queue.clear()
                 break
             seen_edges.add(edge)
-            sites = graph.get_import_sites(origin, destination)
+            sites = edge_sites.get(edge) if ecmascript else graph.get_import_sites(origin, destination)
             if not sites:
                 continue
             importer = graph.get_dependency(origin).file_path

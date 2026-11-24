@@ -177,7 +177,8 @@ def inherited_ignore_rules(scope: Path, target: Path, *, directory: bool, budget
 
 
 def discover_files(root: Path, pattern: Path, *, recursive: bool, budget: SearchBudget,
-                   skipped: Counter[str], rules: IgnoreRules | None = None) -> Iterator[Path]:
+                   skipped: Counter[str], rules: IgnoreRules | None = None,
+                   excluded_directories: frozenset[str] = frozenset()) -> Iterator[Path]:
     """Yield matched regular files in lexical order, pruning nonmatching branches."""
     segments = (("**",) if recursive else ()) + pattern.parts
     parts = tuple(None if part == "**" else re.compile(fnmatch.translate(os.path.normcase(part))) for part in segments)
@@ -211,6 +212,8 @@ def discover_files(root: Path, pattern: Path, *, recursive: bool, budget: Search
                         states = _after_recursive_parts(parts, targets)
                         child = path / entry.name
                         directory = entry.is_dir(follow_symlinks=False)
+                        if directory and name in excluded_directories:
+                            continue
                         eligible = any(index < last for index in states) if directory else (
                             last in states and entry.is_file(follow_symlinks=False)
                         )
