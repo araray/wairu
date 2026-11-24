@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from importlib.metadata import PackageNotFoundError, version
+from inspect import signature
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -43,6 +44,15 @@ def _native_sdk() -> bool:
     from openai import AsyncOpenAI
 
     return callable(AsyncOpenAI)
+
+
+def _tool_proposal_validation() -> bool:
+    from llmcore.api import LLMCore
+
+    return LLMCore.supports_tool_proposal_validation is True and all(
+        "validate_tool_proposal" in signature(method).parameters
+        for method in (LLMCore.chat, LLMCore.chat_with_usage)
+    )
 
 
 def _terminal() -> bool:
@@ -144,6 +154,7 @@ def preview_report() -> dict:
             ("versioned_voter_role", _roles),
             ("guarded_chat", _guarded_chat),
             ("native_openai_sdk", _native_sdk),
+            ("native_tool_proposal_validation", _tool_proposal_validation),
             ("avui_workflow", _terminal),
             ("exact_index_apis", _indexed_evidence),
             ("mcp_sdk", _mcp),

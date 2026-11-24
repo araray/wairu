@@ -33,9 +33,9 @@ class Source:
 SOURCES = {
     "avui": Source("3fa7bcfd22bc9395f2cd7edfa221a3b5587a21d0", "python"),
     "confy": Source("0a58bd81b7a019e9a152cd01fe59bdd15c7e5333"),
-    "grimoire": Source("2b817614e1d24272c2568073048c8794bf274d69"),
-    "llmcore": Source("a2a2a688bfaa27a5687fb6d55f740d4c621cafbd", extras="chromadb,kimi,sandbox-docker"),
-    "semantiscan": Source("fe0dd13591e9ca5edf14a136d37c25e3482e1a6d"),
+    "grimoire": Source("9a599d4b187abe5651883d7a33af13475d28b39d"),
+    "llmcore": Source("4e0f8f917828bc6fa75687d495e949165da24d0e", extras="chromadb,kimi,sandbox-docker"),
+    "semantiscan": Source("749e694b86af02d4601b15eb3875769422edc5ad"),
     "wairu": Source("HEAD", extras="index-evidence,mcp"),
 }
 
