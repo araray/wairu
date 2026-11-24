@@ -21,6 +21,8 @@ from __future__ import annotations
 import difflib
 import json
 import logging
+import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -32,7 +34,7 @@ from wairu.plugins.text_edits import (
     decode_editable,
     replace_unique_text,
 )
-from wairu.plugins.workspace import resolve_workspace_path
+from wairu.plugins.workspace import open_canonical_file, resolve_workspace_path
 
 logger = logging.getLogger(__name__)
 
@@ -127,6 +129,23 @@ def compute_mutation_preview(
     except Exception as e:  # never let a preview failure block dispatch
         logger.debug("Mutation preview failed for %s(%s): %s", tool_name, target, e)
         return MutationPreview(path=target, error=f"preview unavailable: {e}")
+
+
+def mutation_preview_is_current(tool_name: str, arguments: dict, definition: Any, preview: MutationPreview) -> bool:
+    """Verify the reviewed target and its bounded pre-image before dispatch."""
+    if mutation_target_path(tool_name, arguments, definition=definition) != preview.path:
+        return False
+    try:
+        with open_canonical_file(Path(preview.path)) as source:
+            metadata = os.fstat(source.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > _MAX_PREVIEW_BYTES:
+                return False
+            data = source.read(_MAX_PREVIEW_BYTES + 1)
+            return len(data) <= _MAX_PREVIEW_BYTES and byte_revision(data) == preview.revision
+    except FileNotFoundError:
+        return preview.revision == "absent"
+    except OSError:
+        return False
 
 
 def _preview_for(tool_name: str, target: Path, arguments: dict[str, Any]) -> MutationPreview:

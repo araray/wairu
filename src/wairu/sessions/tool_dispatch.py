@@ -109,6 +109,7 @@ from wairu.sessions.mutation_preview import (
     MUTATING_FILE_TOOLS,
     MutationPreview,
     compute_mutation_preview,
+    mutation_preview_is_current,
     mutation_target_path,
 )
 from wairu.sessions.process_jobs import (
@@ -4081,6 +4082,19 @@ class ToolDispatcher:
                                          and receipts.worker.checkout and preview)
             ):
                 await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)
+
+            if (receipts and tool_source is None and expected_post and local_edit(tool_def)
+                    and not await asyncio.to_thread(
+                        mutation_preview_is_current, call["name"], call["arguments"], tool_def, preview,
+                    )):
+                if recorder:
+                    recorder.tool_event("call.blocked", ref)
+                await self._emit_tool_activity(call["name"], call["arguments"], "error")
+                round_results.append({
+                    "tool_name": call["name"], "call_id": call["id"], "success": False,
+                    "result": None, "error": "Stale file revision: re-read the file and propose a new edit for review",
+                })
+                continue
 
             # F3: the pre_tool hook may veto this execution (its own
             # failures are non-fatal; only a deliberate non-zero exit

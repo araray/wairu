@@ -18,9 +18,12 @@ from dataclasses import dataclass
 from typing import Any, Callable
 from unittest.mock import AsyncMock
 
+import pytest
+
 from wairu.sessions.mutation_preview import (
     MUTATING_FILE_TOOLS,
     compute_mutation_preview,
+    mutation_preview_is_current,
     mutation_target_path,
     unified_diff_text,
 )
@@ -171,6 +174,25 @@ class TestComputeMutationPreview:
 
     def test_mutating_tool_names_frozen(self):
         assert MUTATING_FILE_TOOLS == {"patch_file", "edit_file", "write_file"}
+
+    @pytest.mark.parametrize("change", ["bytes", "created", "redirected"])
+    def test_current_preview_compares_target_and_bytes(self, tmp_path, change):
+        target = tmp_path / "target.txt"
+        if change != "created":
+            target.write_bytes(b"reviewed\n")
+        arguments = {"path": str(target), "content": "replacement\n"}
+        preview = compute_mutation_preview("write_file", arguments)
+        assert mutation_preview_is_current("write_file", arguments, None, preview)
+
+        if change == "redirected":
+            redirected = tmp_path / "different.txt"
+            redirected.write_bytes(target.read_bytes())
+            target.unlink()
+            target.symlink_to(redirected)
+        else:
+            target.write_bytes(b"operator\n")
+
+        assert not mutation_preview_is_current("write_file", arguments, None, preview)
 
 
 # =========================================================================
