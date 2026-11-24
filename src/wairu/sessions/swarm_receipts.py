@@ -45,7 +45,7 @@ from wairu.sessions.swarm_streams import (
     RecordedWorker,
 )
 from wairu.sessions.swarm_submissions import operator_admission
-from wairu.sessions.swarm_wake import admit_wake
+from wairu.sessions.swarm_wake import admit_wake, public_wake_ancestry, require_wake_ancestry
 from wairu.sessions.swarm_worktrees import (
     member_worktrees,
     reserve_worktrees,
@@ -117,6 +117,10 @@ class SwarmReceipts(JournalWriter):
                 opening = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (self.id,)).fetchone()
                 manifest = json.loads(opening["body"]) if opening else {}
                 effect = manifest.get("parent_effect") or {}
+                if kind == "batch.resumed" and "wake_ancestry" in manifest:
+                    if body.get("wake_ancestry") != manifest["wake_ancestry"]:
+                        raise ValueError("Wake recovery requires the original review ancestry")
+                    require_wake_ancestry(db, self, manifest)
                 if kind == "batch.resumed" and (manifest.get("operator_submission") or {}).get("tower"):
                     if any(body.get(key) != manifest.get(key) for key in ("peer_messages", "guarded_peer_effects")):
                         raise ValueError("A resumed Tower wave requires the original peer grant")
@@ -229,10 +233,10 @@ class SwarmReceipts(JournalWriter):
                     raise ValueError("A wake requires one verified continuation with a native inbox")
                 admit_wake(
                     db, self.journal, self.workspace, self.parent, self.id, body["wake_request"],
-                    sources[0], body.get("budget_id"),
-                    transport=body.get("worker_transport"),
-                    compaction=body.get("worker_compaction"),
+                    sources[0], body,
                 )
+            elif kind == "batch.opened" and "wake_ancestry" in body:
+                raise ValueError("Recorded wake ancestry requires a wake request")
             if claim:
                 claim(db)
             if kind == "batch.resumed":
@@ -632,6 +636,7 @@ def read_swarm(
         **({"guarded_wake_inputs": guarded_wake} if guarded_wake else {}),
         **({"peer_broadcast": peer_broadcast} if peer_broadcast else {}),
         **({"wake_request": opened["wake_request"]} if "wake_request" in opened else {}),
+        **({"wake_ancestry": public_wake_ancestry(opened["wake_ancestry"])} if "wake_ancestry" in opened else {}),
         **({"peer_group": opened["peer_group"], "peer_group_revoked": not peer_group_active(
             journal, workspace, opened["session_id"], opened["peer_group"]
         )} if "peer_group" in opened else {}),

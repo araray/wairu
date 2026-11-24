@@ -178,6 +178,9 @@ def _node(identity, label, state, detail, *, parent=None):
 
 def _batch_detail(batch, roster, requests):
     lines = [f"Batch {batch}", f"{roster['state']} · journal event {roster['through_seq']}"]
+    if ancestry := roster.get("wake_ancestry"):
+        lines.append(f"Wake of nested reviewer {ancestry['original_batch']}/{ancestry['original_member']} · depth {ancestry['depth']}")
+        lines.append(f"Approved review root {ancestry['root_batch']}")
     if preset := roster.get("worker_preset"):
         lines.append(f"Worker preset {preset['name']} · {preset['sha256'][:12]} · default {preset['default']}")
     if grant := roster.get("peer_messages"):

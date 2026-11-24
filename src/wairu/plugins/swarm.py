@@ -76,7 +76,7 @@ from wairu.sessions.swarm_streams import (
     RecordedWorker,
 )
 from wairu.sessions.swarm_submissions import OperatorSubmission, operator_manifest
-from wairu.sessions.swarm_wake import block_wake, list_wakes, read_wake, request_wake, wake_compaction
+from wairu.sessions.swarm_wake import block_wake, list_wakes, read_wake, request_wake, wake_ancestry, wake_compaction
 from wairu.sessions.swarm_worktrees import (
     ASSIGNMENT_ID,
     WorkerCheckout,
@@ -778,9 +778,12 @@ class LocalSwarm:
                     raise ValueError("Continue this worker under its original spending budget")
                 if roster.get("worker_transport") and not self.guarded_streams:
                     raise ValueError("Enable --guarded-stream to continue a guarded worker")
-                if "reader_catalog" in opened["body"] and opened["body"]["reader_catalog"] != reader_catalog(scoped):
-                    raise ValueError("Source worker reader schemas differ from the admitted catalog")
                 manifest = opened["body"]
+                catalog = (manifest.get("wake_ancestry") or {}).get("readers") or manifest.get(
+                    "nested_reader_catalog", manifest.get("reader_catalog"),
+                )
+                if catalog is not None and catalog != reader_catalog(scoped):
+                    raise ValueError("Source worker reader schemas differ from the admitted catalog")
                 batches[batch] = roster, continuation_records(manifest), manifest_roles(manifest), manifest
             roster, ancestry, archived, manifest = batches[batch]
             if ordinal > len(roster["members"]):
@@ -940,10 +943,19 @@ class LocalSwarm:
             raise ValueError("Fresh worktree handoffs require a recorded goal round")
         tower_launch = _operator_submission is not None and _operator_submission.tower_plan is not None
         nested_parent = _parent_effect if _delegating_worker else None
-        if self.task_board and (not _parent_effect or "turn" not in _parent_effect or workflow_review
-                                or goal_round or nested_parent or _wake_request):
+        wake_scope = None
+        if _wake_request:
+            wake_scope = await asyncio.to_thread(
+                wake_ancestry, self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id, _wake_request,
+            )
+            if reason := self._unavailable():
+                return {"ok": False, "error": reason}
+        task_board = None if wake_scope else self.task_board
+        nested_limit = None if wake_scope else self.nested_reviewers
+        if task_board and (not _parent_effect or "turn" not in _parent_effect or workflow_review
+                           or goal_round or nested_parent or _wake_request):
             return {"ok": False, "error": "Task boards require an approved swarm call from the recorded parent"}
-        if self.nested_reviewers and (_parent_effect is None or workflow_review or nested_parent or goal_round):
+        if nested_limit and (_parent_effect is None or workflow_review or nested_parent or goal_round):
             return {"ok": False, "error": "Nested reviewers require a recorded coding parent and approved swarm request"}
         try:
             items, prompts, requests = _review_inputs(
@@ -1085,7 +1097,7 @@ class LocalSwarm:
                 if _operator_submission and not (guarded or worker_store):
                     raise ValueError("Operator swarms require a persistent llmcore session store for recovery")
                 checkout_mounts, worktree_scope, worktree_manifest = {}, None, {}
-                if any(selected_roles) or requests or worker_store or self.nested_reviewers or nested_parent:
+                if any(selected_roles) or requests or worker_store or nested_limit or nested_parent:
                     scoped = freeze_readers(scoped)
                 sources, packets, writers = [], [], {}
                 if requests:
@@ -1133,6 +1145,8 @@ class LocalSwarm:
                 if nested_parent:
                     compaction = _delegating_worker.compaction if _delegating_worker.nested_compaction else None
                 elif _wake_request:
+                    if wake_scope and (wake_scope["policy"] != policy or wake_scope["readers"] != reader_catalog(scoped)):
+                        raise ValueError("Wake requires the original nested reader catalog")
                     compaction = await asyncio.to_thread(
                         wake_compaction, self.journal, receipt.workspace, receipt.parent, _wake_request,
                     )
@@ -1146,7 +1160,7 @@ class LocalSwarm:
                     )
                 if guarded and (not routes or not all(pinned_route(route) for route in routes)):
                     raise ValueError("Guarded workers require a configured route or pool for every member")
-                if self.nested_reviewers:
+                if nested_limit:
                     def pin_destination(route):
                         if isinstance(route, CodingPool) or route.destination_revision:
                             return route
@@ -1181,8 +1195,10 @@ class LocalSwarm:
                 steering = not (workflow_review or goal_round) and (guarded or self._can_steer())
                 ordinals = list(range(1, len(items) + 1))
                 peers = peer_grant(ordinals) if self.allow_peers and len(ordinals) > 1 else None
-                group = self.peer_group
-                nested_group = _delegating_worker.nested_peer_group if nested_parent else self.nested_peer_group
+                group = None if wake_scope else self.peer_group
+                nested_group = None
+                if group:
+                    nested_group = _delegating_worker.nested_peer_group if nested_parent else self.nested_peer_group
                 guarded_peers = bool(guarded and (peers or group))
                 wake_tools = None
                 if group and not nested_group:
@@ -1197,10 +1213,10 @@ class LocalSwarm:
                 ) if steering else None
                 route_records = [route.record() if route else None for route in routes]
                 nested = {}
-                if self.nested_reviewers or nested_parent:
+                if nested_limit or nested_parent:
                     nested["nested_reader_catalog"] = reader_catalog(scoped)
-                    if self.nested_reviewers:
-                        nested["nested_reviewers"] = self.nested_reviewers
+                    if nested_limit:
+                        nested["nested_reviewers"] = nested_limit
                     if nested_parent:
                         nested["nested_system"] = _delegated_system
                         if _delegating_worker.nested_depth is not None:
@@ -1247,9 +1263,10 @@ class LocalSwarm:
                         **({"peer_messages": peers} if peers else {}),
                         **({"peer_group": group} if group else {}),
                         **({"peer_broadcast": PEER_BROADCAST_VERSION} if group else {}),
-                        **({"task_board": self.task_board} if self.task_board else {}),
+                        **({"task_board": task_board} if task_board else {}),
                         **({"peer_wake_tools": wake_tools} if wake_tools else {}),
                         **({"wake_request": _wake_request} if _wake_request else {}),
+                        **({"wake_ancestry": wake_scope} if wake_scope else {}),
                         **({"parent_effect": _parent_effect} if _parent_effect else {}),
                         **({"operator_submission": _operator_submission.record()} if _operator_submission else {}),
                         **preset_admission,
@@ -1301,7 +1318,7 @@ class LocalSwarm:
                     nested_peer_group=nested_group,
                     guarded_steering=guarded and steering,
                     guarded_peers=guarded_peers,
-                    task_board=self.task_board,
+                    task_board=task_board,
                     workflow_review=workflow_review,
                     guarded_wake=bool(guarded and _wake_request),
                     recorded_parent=_parent_effect is not None,
@@ -1414,6 +1431,10 @@ class LocalSwarm:
                     scoped = freeze_readers(scoped)
                     if manifest["nested_reader_catalog"] != reader_catalog(scoped):
                         raise ValueError("Nested review reader schemas differ from the admitted catalog")
+                if wake_scope := manifest.get("wake_ancestry"):
+                    scoped = freeze_readers(scoped)
+                    if wake_scope["readers"] != reader_catalog(scoped) or wake_scope["policy"] != policy:
+                        raise ValueError("Wake recovery requires the original nested reader catalog")
                 if manifest.get("policy") != policy:
                     raise ValueError(
                         "The original reader, route or budget policy differs from this session"
@@ -1595,6 +1616,7 @@ class LocalSwarm:
                             **({"task_board": task_board} if task_board else {}),
                             **({"peer_wake_tools": wake_tools} if wake_tools else {}),
                             **({"wake_request": wake, "wake_protocol": 1} if wake else {}),
+                            **({"wake_ancestry": wake_scope} if wake_scope else {}),
                             **({"member_control": 1} if controls else {}),
                             **({"worker_transport": GUARDED_WORKER_TRANSPORT} if guarded else {}),
                             **({"worker_checkpoint": checkpoint["version"], "restart": restart} if checkpoint else {}),

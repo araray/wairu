@@ -3,6 +3,7 @@
 import asyncio
 import json
 import socket
+import sqlite3
 import sys
 import threading
 import time
@@ -79,6 +80,8 @@ async def pause_request(self, kind, key, **body):
     if (cut == 'cross_branch_compacted' and self.worker.review_depth == 1 and self.iteration == 1
             and kind == 'context.pressure' and body.get('outcome') == 'compacted'):
         await stop_after_receipt()
+    if cut == 'owner_wake' and self.worker.wake_inputs and kind == 'attempt.started':
+        await stop_after_receipt('nested-wake-admitted')
     if ((cut == 'undispatched' or (cut == 'ancestor_stopped' and not self.worker.can_delegate))
             and self.worker.nested_parent
             and kind == 'attempt.started' and body['step'] == 0):
@@ -98,6 +101,8 @@ CORRECTION = "Keep the original calibration terms in scope."
 PEER_NOTE = "The sample baseline belongs to the earlier revision."
 CONTROL = "Review the control group."
 CONTROL_END = "CONTROL_REVIEW_DONE"
+WAKE_NOTES = ("Check the original read against the follow-up.", "Use the same calibration terms.")
+WAKE_END = "NESTED_WAKE_PROVED"
 
 
 async def _stop_via_host(command, env, workspace, root, leaf):
@@ -185,11 +190,20 @@ class NestedScript:
         self.peer_sequence = None
         self.peer_queued = threading.Event()
         self.release_observer = threading.Event()
+        self.wake_sends = 0
 
     def answer(self, body):
         messages = body["messages"]
         query = messages[-1]["content"]
         tools = {tool["function"]["name"] for tool in body.get("tools") or ()}
+        if self.cut == "owner_wake" and WAKE_NOTES[0] in query:
+            assert body["stream"] and query.index(WAKE_NOTES[0]) < query.index(WAKE_NOTES[1])
+            assert messages[0]["content"] == self.lead_system
+            assert any(row["role"] == "tool" and ORIGINAL in row["content"] for row in messages)
+            assert "read_file_lines" in tools
+            assert not {"delegate_review", "run_command", "send_worker_observation", "wake_peer_worker"} & tools
+            self.wake_sends += 1
+            return WAKE_END + " GOAL_COMPLETE"
         if query.endswith(SUMMARY_QUERY):
             assert self.compacts and not tools and not body.get("stream")
             assert messages[0]["content"] == WORKER_SYSTEM and WORKER_EVIDENCE in query
@@ -349,7 +363,7 @@ class NestedScript:
     [("sealed", None, None), ("undispatched", None, None), ("sent", None, None), ("stop", None, None),
      ("sent", 3, None), ("stop", 3, None), ("race", 1, None),
      ("sent", 3, "admitted"), ("sent", 3, "prepared"), ("sent", 3, "sent"), ("compacted", 2, None),
-     ("ancestor_stopped", 2, None), ("peer_compacted", 2, None)],
+     ("ancestor_stopped", 2, None), ("peer_compacted", 2, None), ("owner_wake", 2, None)],
 )
 def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut, depth, retry_cut):
     if retry_cut and not hasattr(socket, "SO_PEERCRED"):
@@ -377,6 +391,8 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
             return json.loads(output)
 
         budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "320")["budget_id"]
+        if cut == "owner_wake":
+            group = cli("swarm", "peer-group-create", "--parent", "owner")["group_id"]
         summary_budget = None
         if script.compacts:
             summary_budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "320")["budget_id"]
@@ -389,8 +405,75 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
         launch = [*command[3:], "run", "--engine", "lite", "--tui-backend", "avui",
                   "--provider", "deepseek", "--model", fixture.MODEL]
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+
+        def exercise_nested_wake(peer, profile):
+            leaf, creator, root = journal.streams(str(workspace), "swarm")
+            prior = read_swarm(journal, str(workspace), leaf["id"])
+            assert prior["state"] == "completed"
+            assert read_swarm(journal, str(workspace), creator["id"])["state"] == "completed"
+            assert read_swarm(journal, str(workspace), root["id"])["state"] == "completed"
+            worker = prior["members"][0]["agent_id"]
+            prior_spend = cli("budget", "show", budget, "--attempts")["attempts"]
+
+            async def queue():
+                async with connect_host(workspace, command=[*command, "host"], env=env) as client:
+                    address = await client.call("swarm.address", worker_id=worker, batch_id=root["id"])
+                    assert address["can_wake"] and address["wake_generation"] == 1
+                    return [await client.call(
+                        "swarm.wake", worker_id=worker, target=address["target"], generation=address["wake_generation"],
+                        message_id=f"wake-leaf-{index}", text=note, batch_id=root["id"],
+                    ) for index, note in enumerate(WAKE_NOTES, 1)]
+
+            wakes = asyncio.run(queue())
+            peer.send(f"/swarm activate {wakes[0]['id']}\r".encode())
+            deadline = time.monotonic() + 25
+            while not (workspace / "nested-wake-admitted").exists():
+                assert peer.process.poll() is None and time.monotonic() < deadline, script.failures
+                time.sleep(.025)
+            peer.kill()
+            wake, *scoped_tree = journal.streams(str(workspace), "swarm")
+            assert [node["id"] for node in scoped_tree] == [leaf["id"], creator["id"], root["id"]]
+            opening = journal.events(str(workspace), "swarm", wake["id"], limit=1)[0]["body"]
+            ancestry = opening["wake_ancestry"]
+            assert ancestry["root_batch"] == root["id"] and ancestry["depth"] == 2
+            assert ancestry["original_batch"] == leaf["id"] and ancestry["delegated_by"]["parent_batch"] == creator["id"]
+            original = journal.events(str(workspace), "swarm", leaf["id"], limit=1)[0]["body"]
+            assert ancestry["readers"] == original["nested_reader_catalog"]
+            assert opening["member_routes"] == original["member_routes"] and opening["budget_id"] == budget
+            assert script.wake_sends == 0
+            old_resume = {key: opening[key] for key in ("steering", "worker_transport", "guarded_inputs",
+                                                        "guarded_wake_inputs", "wake_request")}
+            with pytest.raises(sqlite3.IntegrityError, match="Wake recovery requires the original review ancestry"):
+                journal.append(stream=wake["id"], workspace=str(workspace), parent="owner", category="swarm",
+                               expected_tail=wake["tail"], command="2:resume", kind="batch.resumed",
+                               body={**old_resume, "generation": 2, "ordinals": [1], "wake_protocol": 1})
+
+            with Peer([*command[:3], *launch, "--record-turns", "--session", "owner"],
+                      env, workspace, 50, tmp_path / "wake-recovered.log") as recovered:
+                recovered.terminal(b"Enter sends")
+                recovered.send(profile)
+                recovered.terminal(b"Local swarm on.")
+                recovered.send(f"/swarm resume {wake['id']} --generation 1\r".encode())
+                recovered.terminal(WAKE_END.encode())
+                recovered.send(b"/quit\r")
+                assert recovered.process.wait(timeout=10) == 0
+
+            assert script.wake_sends == 1 and not script.failures
+            final = cli("swarm", "status", wake["id"])
+            assert len(final["members"]) == 1 and final["generation"] == 2
+            assert final["members"][0]["agent_id"] == worker and final["members"][0]["state"] == "completed"
+            assert [row["state"] for row in final["members"][0]["messages"]] == ["delivered", "delivered"]
+            assert len(journal.streams(str(workspace), "swarm")) == 4
+            spend = cli("budget", "show", budget, "--attempts")["attempts"]
+            assert spend[:-1] == prior_spend and spend[-1]["state"] == "settled"
+            for queued in wakes:
+                current = cli("swarm", "wake-status", queued["id"], "--parent", "owner")
+                assert current["destination"] == wake["id"] and current["delivery"] == "delivered"
+                assert current["wake_ancestry"] == final["wake_ancestry"]
+
         with Peer([sys.executable, "-c", PAUSE_CHILD, *launch, "--record-turns", "--session", "owner"],
-                  {**env, "WAIRU_FIXTURE_NESTED_CUT": cut}, workspace, 40, tmp_path / "original.log") as peer:
+                  {**env, "WAIRU_FIXTURE_NESTED_CUT": cut}, workspace, 65 if cut == "owner_wake" else 40,
+                  tmp_path / "original.log") as peer:
             peer.terminal(b"Enter sends")
             if depth == 3 and cut == "sent":
                 peer.send(b"/swarm on --nested-depth 4\r")
@@ -399,12 +482,19 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
                 peer.terminal(b"Nested depth requires --nested-reviewers")
             depth_flag = f" --nested-depth {depth}" if depth is not None else ""
             peer_flag = " --peer-messages" if script.peer_compaction else ""
-            peer.send((f"/swarm on --guarded-stream --budget {budget} --route deepseek/{fixture.MODEL} "
-                       f"--nested-reviewers {limit}{depth_flag}{peer_flag}\r").encode())
+            if cut == "owner_wake":
+                peer_flag = f" --peer-group {group}"
+            profile = (f"/swarm on --guarded-stream --budget {budget} --route deepseek/{fixture.MODEL} "
+                       f"--nested-reviewers {limit}{depth_flag}{peer_flag}\r").encode()
+            peer.send(profile)
             peer.terminal(b"Local swarm on.")
             peer.send(START.encode() + b"\r")
             peer.terminal(b"/allow 1")
             peer.send(b"/allow 1\r")
+            if cut == "owner_wake":
+                peer.terminal(FINAL.encode())
+                exercise_nested_wake(peer, profile)
+                return
             if cut == "compacted":
                 try:
                     assert script.leaf_entered.wait(20), script.failures

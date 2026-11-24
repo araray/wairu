@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 from wairu.sessions.journal import JournalConflict, UninitializedJournal, contract_digest
@@ -38,6 +39,17 @@ def _initialize(db):
           WHERE w.destination=NEW.stream
           AND json_extract(e.body,'$.worker_transport') IS NOT json_extract(NEW.body,'$.worker_transport'))
         BEGIN SELECT RAISE(ABORT,'Wake requires the original worker transport'); END""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS require_nested_wake_ancestry BEFORE INSERT ON events
+        WHEN NEW.kind='batch.opened' AND EXISTS(
+          SELECT 1 FROM swarm_wakes w JOIN events e ON e.stream=substr(w.worker,1,32) AND e.seq=1
+          WHERE w.destination=NEW.stream AND json_type(e.body,'$.parent_effect.root_batch')='text'
+          AND json_extract(e.body,'$.parent_effect.root_batch') IS NOT json_extract(NEW.body,'$.wake_ancestry.root_batch'))
+        BEGIN SELECT RAISE(ABORT,'Wake requires the original review ancestry'); END""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS require_nested_wake_ancestry_on_resume BEFORE INSERT ON events
+        WHEN NEW.kind='batch.resumed' AND EXISTS(
+          SELECT 1 FROM events e WHERE e.stream=NEW.stream AND e.seq=1 AND json_type(e.body,'$.wake_ancestry')='object'
+          AND json_extract(e.body,'$.wake_ancestry') IS NOT json_extract(NEW.body,'$.wake_ancestry'))
+        BEGIN SELECT RAISE(ABORT,'Wake recovery requires the original review ancestry'); END""")
     _guard_wake_compaction(db)
 
 
@@ -156,6 +168,7 @@ def request_wake(journal, workspace, parent, worker, target, generation, message
             return _receipt(prior)
 
         observed = _observed_head(db, workspace, parent, worker, target, generation)
+        _wake_ancestry(db, journal, workspace, parent, worker)
         return _receipt(_queue(db, workspace, parent, worker, message_id, observed, text))
 
 
@@ -184,6 +197,8 @@ def read_wake(journal, workspace, parent, request):
                 receipt[field] = source[field]
     if receipt["destination"]:
         roster = read_swarm(journal, workspace, receipt["destination"])
+        if "wake_ancestry" in roster:
+            receipt["wake_ancestry"] = roster["wake_ancestry"]
         delivery = next(
             (m for m in roster["members"][0].get("messages", [])
              if m["sequence"] == receipt["message_sequence"]), None,
@@ -229,13 +244,60 @@ def _source_manifest(db, batch):
     return json.loads(row["body"])
 
 
+def _wake_ancestry(db, journal, workspace, parent, worker):
+    """Resolve the reviewer's birth admission even after its creator settles."""
+    from wairu.sessions.swarm_nested import _batch_manifest, nested_binding, nested_parent_start
+
+    batch, member = member_ref(worker)
+    receipt = SimpleNamespace(id=batch, journal=journal, workspace=workspace, parent=parent)
+    opening = _batch_manifest(db, receipt, batch)
+    if opening is None:
+        raise ValueError("Wake has no original worker admission in this parent session")
+    effect = opening.get("parent_effect") or {}
+    if "root_batch" not in effect:
+        return None
+    if member > len(opening["items"]):
+        raise ValueError("Wake has no original delegated worker")
+    proof = nested_parent_start(db, receipt, effect)
+    root = _batch_manifest(db, receipt, proof["root_batch"])
+    if (root is None or nested_binding(opening) != opening.get("nested_binding")
+            or any(opening.get(key) != root.get(key) for key in ("nested_reader_catalog", "policy", "budget_id"))):
+        raise ValueError("Wake differs from the reviewer's original root scope")
+    return {
+        "root_batch": proof["root_batch"], "original_batch": batch, "original_member": member,
+        "depth": proof.get("depth", 1), "delegated_by": proof,
+        "readers": opening["nested_reader_catalog"], "policy": opening["policy"], "budget_id": opening["budget_id"],
+        "route": opening["member_routes"][member - 1],
+        "instruction_digest": contract_digest({"system": opening["nested_system"]}),
+    }
+
+
+def wake_ancestry(journal, workspace, parent, request):
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        row = _find(db, workspace, parent, request)
+        return _wake_ancestry(db, journal, workspace, parent, row["worker"])
+
+
+def public_wake_ancestry(ancestry):
+    return {key: ancestry[key] for key in ("root_batch", "original_batch", "original_member", "depth", "delegated_by")}
+
+
+def require_wake_ancestry(db, receipt, opening):
+    row = _find(db, receipt.workspace, receipt.parent, opening["wake_request"])
+    if (row["destination"] != receipt.id or opening["wake_ancestry"] != _wake_ancestry(
+        db, receipt.journal, receipt.workspace, receipt.parent, row["worker"],
+    )):
+        raise ValueError("The wake differs from its recorded review ancestry")
+
+
 def wake_compaction(journal, workspace, parent, request):
     with journal.transaction() as db:
         row = _find(db, workspace, parent, request)
         return _source_manifest(db, row["source"]).get("worker_compaction")
 
 
-def admit_wake(db, journal, workspace, parent, destination, request, source, budget, *, transport, compaction):
+def admit_wake(db, journal, workspace, parent, destination, request, source, opening):
     from wairu.sessions.swarm_peer_wakes import (
         activation_cohort,
         record_native_delivery,
@@ -252,12 +314,26 @@ def admit_wake(db, journal, workspace, parent, destination, request, source, bud
     ):
         raise JournalConflict("The original wake source changed")
     opened = _source_manifest(db, row["source"])
-    if opened.get("worker_transport") != transport:
+    budget = opening.get("budget_id")
+    if opened.get("worker_transport") != opening.get("worker_transport"):
         raise ValueError("Wake this reviewer using its original worker transport")
     if opened.get("budget_id") != budget:
         raise ValueError("Wake this reviewer with its original spending budget")
-    if opened.get("worker_compaction") != compaction:
+    if opened.get("worker_compaction") != opening.get("worker_compaction"):
         raise ValueError("Wake this reviewer using its original worker compaction")
+    ancestry = _wake_ancestry(db, journal, workspace, parent, row["worker"])
+    if opening.get("wake_ancestry") != ancestry:
+        raise ValueError("Wake this reviewer using its original review ancestry")
+    if ancestry and (
+        opening.get("policy") != ancestry["policy"] or budget != ancestry["budget_id"]
+        or opening.get("member_routes") != [ancestry["route"]]
+        or source["history"].get("instruction_digest") != ancestry["instruction_digest"]
+        or {"worktree_binding", "member_worktrees", "parent_effect", "task_board", "peer_group", "peer_messages"}
+        & opening.keys()
+    ):
+        raise ValueError("A nested review wake requires its original read-only scope and route")
+    if ancestry:
+        _initialize(db)
     _guard_wake_compaction(db)
     pending = db.execute(
         """SELECT * FROM swarm_wakes WHERE workspace=? AND parent=? AND source=? AND member=?

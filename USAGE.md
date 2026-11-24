@@ -1500,6 +1500,14 @@ creator exits. To accept queued requests while AVUI is idle, opt in with
 `/swarm on --accept-wakes` and the original route, budget and transport options.
 Use `--guarded-stream` when the parked reviewer used that transport.
 
+An owner can wake a completed nested reviewer after the delegating branch
+finishes. The original parent's nested review configuration can stay enabled.
+The activation verifies the original review tree and uses the recipient's
+frozen reader catalog, saved instructions, route, compaction and budget. It
+starts only the selected reviewer. Its status and wake receipt identify the
+original reviewed root and delegating batch. The owner grants a read-only
+follow-up, and the worker receives just its original readers and inbox.
+
 Once admitted, the receipt names the new batch. If its first request has an
 unknown outcome, inspect the receipt and use `/swarm resume NEW_BATCH --member 1
 --retry-unknown` to authorize replay. A recorded budget denial keeps the
