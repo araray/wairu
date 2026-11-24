@@ -22,7 +22,8 @@ class TaskBrowser(Stack):
         self.batch = self.worker = self.output = self.operation = None
         self.watch = None
         self.output_scroll = 0
-        self.router = self.key_handler = None
+        self.router = None
+        self.key_handlers = []
         self.rows = {}
         self.nodes = {}
         self.stop_targets = {}
@@ -40,12 +41,15 @@ class TaskBrowser(Stack):
     def on_mount(self):
         super().on_mount()
         self.router = self.tree.router
-        self.key_handler = self.router.add_handler(self, "input.key.pressed", self._key, capture=True)
+        self.key_handlers = [
+            self.router.add_handler(self, kind, self._key, capture=True)
+            for kind in ("input.key.pressed", "input.text")
+        ]
 
     def on_unmount(self):
-        if self.key_handler is not None:
-            self.router.remove_handler(self.key_handler)
-            self.key_handler = None
+        for handle in self.key_handlers:
+            self.router.remove_handler(handle)
+        self.key_handlers.clear()
         if self.operation is not None and not self.operation.done():
             self.operation.cancel()
         if self.watch is not None:
@@ -63,7 +67,8 @@ class TaskBrowser(Stack):
             await self.output.shutdown()
 
     def _key(self, context):
-        key = context.event.payload.get("key")
+        payload = context.event.payload
+        key = payload.get("text") if context.event.type == "input.text" else payload.get("key")
         if key in ("Esc", "Escape"):
             if self.output is not None:
                 self._start(self._close_output)

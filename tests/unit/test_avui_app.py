@@ -88,7 +88,8 @@ async def test_tasks_opens_worker_and_live_job_output_during_an_approval(tmp_pat
     })
     jobs = ProcessJobs(journal, tmp_path, "conversation")
     job = await asyncio.to_thread(
-        jobs.start, [sys.executable, "-c", "print('Retained job output')"], label="Build fixtures",
+        jobs.start, [sys.executable, "-c", "import sys; print('Retained job output'); "
+                    "print('Retained error output', file=sys.stderr)"], label="Build fixtures",
     )
     backend = HeadlessBackend(HeadlessConfig(Size(84, 24)))
     session = ReviewSession()
@@ -123,7 +124,7 @@ async def test_tasks_opens_worker_and_live_job_output_during_an_approval(tmp_pat
         })
         await wait_for(lambda: "Worker found a missing return." in backend.plain_text())
         choose(view, f"{swarm.id}/2", view.nodes)
-        key("c")
+        host.surface.tree.router.dispatch_input(Event("input.text", source="test", payload={"text": "c"}))
         await wait_for(lambda: "Stop requested for worker 2" in backend.plain_text())
         roster = await asyncio.to_thread(read_swarm, journal, str(tmp_path), swarm.id)
         assert [member["state"] for member in roster["members"]] == ["completed", "stop_requested"]
@@ -135,6 +136,10 @@ async def test_tasks_opens_worker_and_live_job_output_during_an_approval(tmp_pat
         key("Esc")
         await wait_for(lambda: "Build fixtures" in backend.plain_text() and view.output is None)
         assert view.selection.cursor_key == f"job:{job['job_id']}"
+        host.surface.tree.router.dispatch_input(Event("input.text", source="test", payload={"text": "s"}))
+        await wait_for(lambda: "Retained error output" in backend.plain_text())
+        key("Esc")
+        await wait_for(lambda: view.output is None)
         key("Esc")
         await wait_for(lambda: host.task_browser is None and host.surface.tree.focused_widget is host.composer)
         assert not approval.done()
