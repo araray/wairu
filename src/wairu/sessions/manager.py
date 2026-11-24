@@ -692,6 +692,13 @@ class AutonomousSession:
             logger.debug("Research-state snapshot failed: %s", exc)
         return out
 
+    def set_research_evidence_observer(self, observe) -> None:
+        """Subscribe to this run's built-in document research tools."""
+        plugin = self._plugin_registry.get("research") if self._plugin_registry is not None else None
+        setter = getattr(plugin, "set_evidence_observer", None)
+        if callable(setter):
+            setter(observe)
+
     def _log_budget_warnings(self) -> None:
         """Log each newly crossed ``[wairu.budget]`` threshold once (F12)."""
         if self._budget_watcher is None:

@@ -70,6 +70,7 @@ def research_command(
     max_cost: Optional[float] = None,
     max_hours: float = 2.0,
     early_config: Optional[dict[str, Any]] = None,
+    evidence_output: Path | None = None,
 ) -> None:
     """Run an autonomous research session.
 
@@ -85,6 +86,7 @@ def research_command(
         max_cost: Override the depth preset's cost ceiling (USD).
         max_hours: Maximum runtime in hours (default 2.0).
         early_config: Pre-loaded config dict.
+        evidence_output: New private file for captured imported-document passages.
     """
     depth_key = (depth or "medium").strip().lower()
     if depth_key not in _DEPTH_PRESETS:
@@ -95,6 +97,18 @@ def research_command(
     preset_iterations, preset_cost = _DEPTH_PRESETS[depth_key]
     effective_iterations = max_iterations if max_iterations is not None else preset_iterations
     effective_cost = max_cost if max_cost is not None else preset_cost
+
+    if evidence_output is not None:
+        evidence_output = evidence_output.expanduser()
+        try:
+            if output is not None and evidence_output.resolve() == output.expanduser().resolve():
+                raise ValueError("Choose different files for the report and the evidence receipt.")
+            if evidence_output.exists() or evidence_output.is_symlink():
+                raise ValueError("Choose a new file for the evidence receipt.")
+            evidence_output = evidence_output.parent.resolve(strict=True) / evidence_output.name
+        except (OSError, RuntimeError, ValueError) as exc:
+            console.print(str(exc), markup=False)
+            raise SystemExit(2) from exc
 
     # Decompose the research goal into explicit sub-goals for medium/deep runs
     # (each sub-goal costs one LLM call up front). Shallow stays single-goal.
@@ -132,6 +146,7 @@ def research_command(
         final_output_path=output,
         auto_decompose=auto_decompose,
         research=True,
+        evidence_output=evidence_output,
     )
 
 

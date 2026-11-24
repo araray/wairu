@@ -517,6 +517,8 @@ def render_research_report(state: dict[str, Any] | None, accessed: str = "") -> 
     sources = [s for s in (state.get("sources") or []) if isinstance(s, dict)]
     verifications = [v for v in (state.get("verifications") or []) if isinstance(v, dict)]
     open_questions = [str(q) for q in (state.get("open_questions") or []) if str(q).strip()]
+    receipt = state.get("evidence_receipt")
+    claim_digests = set(receipt["claim_digests"]) if receipt is not None else set()
 
     citations = render_citations(sources, accessed=str(accessed or "").strip())
     # Map a source id → its 1-based citation number so the verification table
@@ -544,7 +546,11 @@ def render_research_report(state: dict[str, Any] | None, accessed: str = "") -> 
 
     if verifications:
         lines += ["", "## Claim Verification", ""]
-        lines += ["| Claim | Status | Sources |", "| --- | --- | --- |"]
+        if claim_digests:
+            from wairu.sessions.research_receipt import observation_digest
+
+        lines += (["| Claim | Status | Sources | Evidence SHA-256 |", "| --- | --- | --- | --- |"] if claim_digests else
+                  ["| Claim | Status | Sources |", "| --- | --- | --- |"])
         for entry in verifications:
             claim = _md_cell(entry.get("claim", ""))
             status = _md_cell(entry.get("status", CLAIM_STATUS_UNCERTAIN))
@@ -552,7 +558,16 @@ def render_research_report(state: dict[str, Any] | None, accessed: str = "") -> 
             for sid in entry.get("source_ids") or []:
                 num = id_to_num.get(str(sid))
                 refs.append(f"[{num}]" if num else _md_cell(str(sid)))
-            lines.append(f"| {claim} | {status} | {', '.join(refs) if refs else '—'} |")
+            row = f"| {claim} | {status} | {', '.join(refs) if refs else '—'} |"
+            if claim_digests:
+                digest = observation_digest(str(entry.get("claim") or ""))
+                row += f" `{digest}` |" if digest in claim_digests else " — |"
+            lines.append(row)
+
+    if receipt is not None:
+        lines += ["", "## Imported Document Evidence", "",
+                  f"Receipt SHA-256 `{receipt['sha256']}`.",
+                  f"Saved {receipt['count']} passage observations. Omitted {receipt['omitted']}."]
 
     if open_questions:
         lines += ["", "## Open Questions", ""]

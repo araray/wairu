@@ -18,6 +18,11 @@ from wairu.sessions.research_corpus import (
     RESEARCH_COLLECTION_PREFIX,
     research_collection_name,
 )
+from wairu.sessions.research_receipt import (
+    ResearchEvidence,
+    observation_digest,
+    verify_research_receipt,
+)
 from wairu.sessions.research_state import make_source
 
 RUN_ID = "fly-abcd1234"
@@ -270,6 +275,8 @@ async def test_downloaded_document_keeps_capture_provenance_after_cleanup(tmp_pa
         "These observations covered historical events and present-day monitoring.</p></article></body></html>"
     )
     digest = sha256(download.read_bytes()).hexdigest()
+    original_copy = tmp_path / "retained-copy.html"
+    original_copy.write_bytes(download.read_bytes())
 
     async def materialize(self, url, cap):
         return str(download), None, True
@@ -277,7 +284,9 @@ async def test_downloaded_document_keeps_capture_provenance_after_cleanup(tmp_pa
     monkeypatch.setattr(ResearchPlugin, "_download_url", materialize)
     plugin = await _make_plugin()
     plugin.set_llmcore(object())
-    url = "https://example.com/observations"
+    evidence = ResearchEvidence()
+    plugin.set_evidence_observer(evidence.observe)
+    url = "https://user:private@example.com/observations?token=private"
     result = await plugin.research_ingest(url)
     assert result["status"] == "success", result
     assert not download.exists()
@@ -289,6 +298,19 @@ async def test_downloaded_document_keeps_capture_provenance_after_cleanup(tmp_pa
         assert hit["url"] == url
         assert hit["provenance"]["status"] == "captured"
         assert hit["provenance"]["source_sha256"] == digest
+
+    claim = "Researchers recorded volcanic activity in three valleys."
+    await plugin.research_verify([claim])
+    await plugin.on_session_end(RUN_ID)
+    assert result["collection"] not in await document_backend.list_collections()
+    receipt = tmp_path / "research.json"
+    saved = evidence.save(receipt, RUN_ID)
+    assert "private" not in receipt.read_text() and str(tmp_path) not in receipt.read_text()
+    assert saved["claim_digests"] == [observation_digest(claim)]
+    checked = verify_research_receipt(receipt, expect=saved["sha256"], sources={digest: original_copy})
+    assert checked["source_verified"] and checked["expected_digest_matched"]
+    assert {item["observation_kind"] for item in checked["passages"]} == {"claim", "search"}
+    assert all(row["source_kind"] == "download_capture" for row in checked["passages"])
 
 
 class TestSizeBound:

@@ -83,6 +83,7 @@ def fly_command(
     auto_decompose: bool = False,
     persona: Optional[str] = None,
     research: bool = False,
+    evidence_output: Path | None = None,
 ) -> None:
     """
     Start autonomous operation with a goal.
@@ -137,6 +138,7 @@ def fly_command(
                 auto_decompose=auto_decompose,
                 persona=persona,
                 research=research,
+                evidence_output=evidence_output,
             )
         )
     except KeyboardInterrupt:
@@ -317,6 +319,7 @@ async def _run_autonomous(
     auto_decompose: bool = False,
     persona: Optional[str] = None,
     research: bool = False,
+    evidence_output: Path | None = None,
 ) -> None:
     """
     Run autonomous operation.
@@ -405,6 +408,12 @@ async def _run_autonomous(
             persona=persona,
             research=research,
         )
+        research_evidence = None
+        if evidence_output is not None:
+            from wairu.sessions.research_receipt import ResearchEvidence
+
+            research_evidence = ResearchEvidence()
+            session.set_research_evidence_observer(research_evidence.observe)
         if resume_state is not None:
             _restore_session_from_state(session, resume_state)
 
@@ -838,6 +847,14 @@ async def _run_autonomous(
         # Optionally write the final agent response to a dedicated file.
         # Used by `wairu research --output`. Under the research preset this is a
         # structured, cited report; otherwise the plain final response.
+        receipt = None
+        if evidence_output is not None and research_evidence is not None:
+            receipt = await asyncio.to_thread(research_evidence.save, evidence_output, session.session_id)
+            console.print(
+                f"Research evidence saved to {evidence_output} ({receipt['count']} passages, "
+                f"{receipt['omitted']} omitted).\nSHA-256 {receipt['sha256']}",
+                markup=False,
+            )
         if final_output_path is not None:
             _write_output(
                 final_output_path,
@@ -845,6 +862,7 @@ async def _run_autonomous(
                 session=session,
                 last_response=last_response,
                 iteration_results=iteration_results,
+                evidence_receipt=receipt,
             )
 
     finally:
@@ -1616,6 +1634,7 @@ def _write_output(
     session: Any,
     last_response: str,
     iteration_results: list[dict],
+    evidence_receipt: dict | None = None,
 ) -> None:
     """Route ``--output`` to the cited research report or the plain response.
 
@@ -1625,7 +1644,7 @@ def _write_output(
     non-research path identical to before).
     """
     if research and session is not None:
-        _write_research_report(output_path, session, last_response, iteration_results)
+        _write_research_report(output_path, session, last_response, iteration_results, evidence_receipt=evidence_receipt)
     else:
         _write_final_output(output_path, last_response, iteration_results)
 
@@ -1650,6 +1669,8 @@ def _write_research_report(
     session: Any,
     last_response: str,
     iteration_results: list[dict],
+    *,
+    evidence_receipt: dict | None = None,
 ) -> None:
     """Write a structured, cited research report to ``output_path`` (F9 Full).
 
@@ -1677,6 +1698,8 @@ def _write_research_report(
     topic = _research_topic_from_goal(str(state.get("goal") or ""))
     if topic:
         state["title"] = topic
+    if evidence_receipt is not None:
+        state["evidence_receipt"] = evidence_receipt
 
     accessed = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     try:

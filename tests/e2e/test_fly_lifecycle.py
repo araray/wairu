@@ -70,6 +70,40 @@ class TestSessionCleanup:
         mock_session_manager.close.assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_research_receipt_is_linked_before_the_session_closes(
+        self, mock_session, mock_session_manager, tmp_path,
+    ):
+        from wairu.sessions.research_receipt import verify_research_receipt
+
+        receipt = tmp_path / "evidence.json"
+        report = tmp_path / "report.md"
+        mock_session.get_research_state.return_value = {"goal": "Research topic"}
+
+        async def close():
+            checked = verify_research_receipt(receipt)
+            assert checked["receipt_verified"]
+            assert checked["sha256"] in report.read_text()
+
+        mock_session.close.side_effect = close
+        with patch("wairu.sessions.manager.SessionManager", return_value=mock_session_manager):
+            await _run_autonomous(
+                goal="test",
+                config=None,
+                provider=None,
+                model=None,
+                max_iterations=1,
+                max_hours=1.0,
+                max_cost=10.0,
+                dry_run=False,
+                research=True,
+                final_output_path=report,
+                evidence_output=receipt,
+            )
+        mock_session.set_research_evidence_observer.assert_called_once()
+        mock_session.close.assert_awaited_once()
+        mock_session_manager.close.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_darwin_engine_skips_wairu_solver(self, mock_session, mock_session_manager):
         """Darwin engine results are not overridden by the Wairu solver."""
         mock_session.execution_engine = "darwin"

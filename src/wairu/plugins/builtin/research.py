@@ -83,6 +83,7 @@ class ResearchPlugin(WairuPlugin):
         # Live accessor to the full research working memory (synthesis_draft /
         # findings), used by research_verify to auto-extract claims.
         self._memory_getter: Optional[Callable[[], dict[str, Any]]] = None
+        self._evidence_observer: Callable[[str, str, list[dict]], None] | None = None
 
         # F9 part B — per-run ingestion gating (all default OFF/conservative).
         self._ingest_enabled: bool = bool(self.config.get("ingest", False))
@@ -136,6 +137,10 @@ class ResearchPlugin(WairuPlugin):
     def set_llmcore(self, llmcore: Any) -> None:
         """Inject the shared LLMCore instance (used to build the corpus backend)."""
         self._llmcore = llmcore
+
+    def set_evidence_observer(self, observe: Callable[[str, str, list[dict]], None]) -> None:
+        """Capture passages at the tool boundary before a model sees the result."""
+        self._evidence_observer = observe
 
     def set_run_id(self, run_id: str) -> None:
         """Inject the run identifier used to scope the per-run collection."""
@@ -200,6 +205,8 @@ class ResearchPlugin(WairuPlugin):
             logger.debug("research_verify corpus retrieval failed: %s", exc)
             return [], False
         hits, withheld = await asyncio.to_thread(self._project_corpus_hits, results or [])
+        if self._evidence_observer is not None:
+            self._evidence_observer("claim", query, hits)
         return hits, not withheld
 
     # ------------------------------------------------------------------
@@ -433,6 +440,8 @@ class ResearchPlugin(WairuPlugin):
             return {"status": "error", "error": str(exc), "query": query}
 
         items, withheld = await asyncio.to_thread(self._project_corpus_hits, results or [])
+        if self._evidence_observer is not None:
+            self._evidence_observer("search", query, items)
         return {
             "status": "success",
             "query": query,

@@ -210,6 +210,21 @@ reports unresolved relative specifiers, including extensionless imports and
 TypeScript extension substitutions. CommonJS calls, dynamic imports and package
 aliases are outside this graph. Save source-verified edges with `--receipt FILE`.
 
+With `[wairu.research] ingest = true`, add `--evidence-output evidence.json`
+to `wairu research "TOPIC" --output report.md` to preserve imported passages
+after the run's temporary index is deleted. The receipt is private and
+includes exact excerpts, document and excerpt digests, page ranges when
+available, and references from the report's claim verification table.
+
+```bash
+wairu verify-research evidence.json --expect "$RECEIPT_SHA256" --source "$DOCUMENT_SHA256=copy.pdf"
+```
+
+Repeat `--source` for other original documents. Verification checks the
+archived excerpts and the bytes of each supplied file. Page ranges are
+recorded at extraction time. The offline verifier reads the documents as
+bytes and uses the stored page ranges without running extraction again.
+
 ## Development
 
 ```bash

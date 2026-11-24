@@ -909,6 +909,9 @@ def research(
         "-o",
         help="Path to write the final report to",
     ),
+    evidence_output: Optional[Path] = typer.Option(
+        None, "--evidence-output", help="Save verified imported-document passages to a new private receipt file.",
+    ),
     max_iterations: Optional[int] = typer.Option(
         None,
         "--max-iterations",
@@ -955,7 +958,38 @@ def research(
         max_cost=max_cost,
         max_hours=max_hours,
         early_config=early_config,
+        evidence_output=evidence_output,
     )
+
+
+@app.command(name="verify-research")
+def verify_research(
+    receipt: Path = typer.Argument(..., help="A research evidence receipt exported by Wairu."),
+    expect: str = typer.Option("", "--expect", help="Receipt SHA-256 printed by the original run."),
+    source: Optional[list[str]] = typer.Option(
+        None, "--source", metavar="SHA256=FILE", help="Check an original source file against its recorded digest. Repeatable.",
+    ),
+) -> None:
+    """Check research evidence offline and optionally verify original document bytes."""
+    import json
+
+    from wairu.sessions.research_receipt import verify_research_receipt
+
+    try:
+        paths = {}
+        for binding in source or ():
+            digest, separator, filename = binding.partition("=")
+            digest = digest.removeprefix("sha256:")
+            if not separator or not digest or not filename or digest in paths:
+                raise ValueError("Supply each source once as SHA256=FILE")
+            paths[digest] = Path(filename)
+        report = verify_research_receipt(receipt, expect=expect, sources=paths)
+    except (OSError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(json.dumps(report, ensure_ascii=False))
+    if report["status"] != "success":
+        raise typer.Exit(1)
 
 
 @app.command(name="status")
