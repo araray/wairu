@@ -3114,6 +3114,12 @@ coverage. `/status` shows the selected and last observed routes, engine,
 workspace, context and session state. `/help` lists commands alphabetically
 and `/help model` shows the complete model command syntax.
 
+In AVUI, you can run `/status` or `/usage` while a response streams or a
+tool waits for approval. `/usage last` shows the current turn's settled calls
+so far. `/usage run` also shows available, held and settled amounts when the
+run has a workspace spending budget. During streaming, the report appears in
+a scrollable pane. Press Escape to hide it and keep reading the live response.
+
 #### Start, name, and export conversations
 
 - `/new` opens an empty conversation in the same terminal. It keeps the

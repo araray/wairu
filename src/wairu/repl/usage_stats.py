@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import logging
 import math
+import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -19,13 +20,24 @@ Rows = list[tuple[str, str]]
 _PROVIDER_USAGE_METADATA = "llmcore_provider_usage"
 
 
-async def usage_rows(session, args: str = "") -> Rows:
+@dataclass(frozen=True)
+class TerminalActivity:
+    label: str
+    # None means there is no observed active chat. False means the dispatcher
+    # has not started accounting for this turn yet.
+    current_turn_meter: bool | None = None
+
+
+async def usage_rows(session, args: str = "", *, activity: TerminalActivity | None = None) -> Rows:
     """Load independent saved-history and live dispatch counters."""
     scope = args.strip().lower()
     if scope not in {"", "session", "run", "last"}:
         raise ValueError("Usage: /usage [session|run|last]")
 
-    rows: Rows = []
+    current_turn_meter = activity.current_turn_meter if activity else None
+    live = _live_usage_rows(session, scope, current_turn_meter) if scope in {"", "run", "last"} else []
+    budget = _text(getattr(session, "_recorded_budget", None)) if scope in {"", "run"} else None
+    rows: Rows = [("Activity", activity.label)] if activity and current_turn_meter is not None else []
     if scope in {"", "session"}:
         client = getattr(session, "_llmcore", None)
         parent = session.get_session_info().get("session_id")
@@ -43,20 +55,22 @@ async def usage_rows(session, args: str = "") -> Rows:
         darwin_calls = _darwin_calls(darwin)
         if darwin_calls:
             rows.extend(_saved_usage_rows("Saved Darwin phases", darwin_calls, client))
-    if scope in {"", "run", "last"}:
-        rows.extend(_live_usage_rows(session, scope))
+    rows.extend(live)
+    if budget:
+        rows.append(("Workspace spending · USD", await _budget_balance(budget)))
     if scope in {"", "session"}:
-        rows.append(("Last context", await _last_context(session)))
+        rows.append(("Last context", await _last_context(client, saved_id)))
         rows.append(("Provider quota", "Unavailable in local usage"))
     return rows
 
 
-async def status_rows(session, args: str = "") -> Rows:
+async def status_rows(session, args: str = "", *, activity: TerminalActivity | None = None) -> Rows:
     """Show effective runtime state without preparing context or sending a request."""
     if args.strip():
         raise ValueError("Usage: /status")
     info = session.get_session_info()
     saved_id = _saved_session_id(session)
+    client = getattr(session, "_llmcore", None)
     dispatcher = getattr(session, "_tool_dispatcher", None)
     recorded = getattr(session, "_record_coding_turns", False) is True
     pool = info.get("provider") == "pool"
@@ -69,11 +83,18 @@ async def status_rows(session, args: str = "") -> Rows:
         ("Recorded turns", "On" if recorded else "Off"),
         ("Turn count", _tokens(info.get("turn_count"))),
     ]
+    if activity:
+        rows.insert(0, ("Activity", activity.label))
+    tally = _tally(session)
+    run_usage = (
+        f"{tally.total_tokens:,} tokens · {_calls(tally.calls, tally.unmetered_calls)} calls"
+        if tally is not None and (tally.calls or tally.unmetered_calls) else None
+    )
     if saved_id and saved_id != info.get("session_id"):
         rows.append(("Attached conversation", _display(saved_id)))
     if effort := _text(info.get("effort")) or _text(getattr(session, "reasoning_effort", None)):
         rows.append(("Reasoning effort", _display(effort)))
-    saved = await _read_session(getattr(session, "_llmcore", None), saved_id)
+    saved = await _read_session(client, saved_id)
     last_service = next(
         (meta for message in reversed(_assistant_messages(saved))
          if (meta := _metadata(message)).get("provider") and meta.get("model")),
@@ -113,16 +134,31 @@ async def status_rows(session, args: str = "") -> Rows:
             rows.append(("Attached steering", "Enabled"))
         if getattr(session, "accepts_background_replies", False) is True:
             rows.append(("Background replies", "Enabled"))
-    rows.append(("Last context", await _last_context(session)))
-    tally = _tally(session)
-    if tally is not None and (tally.calls or tally.unmetered_calls):
-        rows.append(("This run · Lite", f"{tally.total_tokens:,} tokens · {_calls(tally.calls, tally.unmetered_calls)} calls"))
+    rows.append(("Last context", await _last_context(client, saved_id)))
+    if run_usage:
+        rows.append(("This run · Lite", run_usage))
     rows.append(("Usage details", "/usage"))
     return rows
 
 
 async def _read_session(client, session_id):
     return await _read(client, "get_session", session_id) if session_id else None
+
+
+async def _budget_balance(budget: str) -> str:
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.spending import BudgetLedger, format_usd
+
+    ledger = BudgetLedger(default_journal(), str(Path.cwd().resolve()))
+    try:
+        balance = await asyncio.to_thread(ledger.status, budget)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        logger.debug("Workspace spending summary unavailable (%s)", type(exc).__name__)
+        return "Unavailable in this workspace"
+    detail = " · ".join(f"{format_usd(balance[key])} {key}" for key in ("available", "held", "settled"))
+    if balance["quote_breached"]:
+        detail += " · new requests frozen after provider overrun"
+    return detail
 
 
 async def _read(owner, method: str, *args):
@@ -383,33 +419,43 @@ def _tally(session) -> UsageTally | None:
     return tally if isinstance(tally, UsageTally) else None
 
 
+def usage_turn_number(session) -> int:
+    tally = _tally(session)
+    return tally.turns if tally is not None else 0
+
+
 def _calls(counted: int, unmetered: int) -> str:
     return f"{counted:,} (+{unmetered:,} unmetered)" if unmetered else f"{counted:,}"
 
 
-def _live_usage_rows(session, scope: str) -> Rows:
+def _live_usage_rows(session, scope: str, current_turn_meter: bool | None) -> Rows:
     tally = _tally(session)
-    if tally is None or not (tally.calls or tally.unmetered_calls):
-        attribution = _attribution(session) if scope != "run" else []
-        return attribution or ([("Lite dispatcher", "No live usage in this process")] if scope else [])
-    rows = []
-    if scope != "last":
+    rows: Rows = []
+    has_run_usage = tally is not None and (tally.calls or tally.unmetered_calls)
+    if scope != "last" and has_run_usage:
         rows.extend([
             ("This run · Lite calls", _calls(tally.calls, tally.unmetered_calls)),
             ("This run · input / output", f"{tally.input_tokens:,} / {tally.output_tokens:,} tokens"),
             ("This run · estimate", _live_cost(tally.cost_usd, tally.priced_calls, tally.calls + tally.unmetered_calls)),
             ("Live accounting scope", "Lite dispatcher counts, including local estimates, merged workers and resumed conversations"),
         ])
-    if scope != "run" and (tally.turn_calls or tally.turn_unmetered_calls):
-        last = f"in {tally.turn_input_tokens:,} / out {tally.turn_output_tokens:,}"
-        last += f" · {_calls(tally.turn_calls, tally.turn_unmetered_calls)} calls"
-        rows.append(("Last turn · Lite", last))
-        rows.append(("Last turn · estimate", _live_cost(
-            tally.turn_cost_usd, tally.turn_priced_calls, tally.turn_calls + tally.turn_unmetered_calls,
-        )))
     if scope != "run":
-        rows.extend(_attribution(session))
-    return rows or [("Lite dispatcher", "No usage recorded for the latest turn")]
+        if current_turn_meter is not False and tally is not None and (tally.turn_calls or tally.turn_unmetered_calls):
+            name = "Current turn" if current_turn_meter else "Last turn"
+            counts = f"in {tally.turn_input_tokens:,} / out {tally.turn_output_tokens:,}"
+            counts += f" · {_calls(tally.turn_calls, tally.turn_unmetered_calls)} calls"
+            rows.append((f"{name} · Lite", counts))
+            rows.append((f"{name} · estimate", _live_cost(
+                tally.turn_cost_usd, tally.turn_priced_calls, tally.turn_calls + tally.turn_unmetered_calls,
+            )))
+        elif current_turn_meter is not None:
+            rows.append(("Current turn · Lite", "No settled Lite usage observed yet"))
+        if current_turn_meter is not False:
+            rows.extend(_attribution(session))
+    if not rows and scope:
+        detail = "No usage recorded for the latest turn" if has_run_usage else "No live usage in this process"
+        rows.append(("Lite dispatcher", detail))
+    return rows
 
 
 def _live_cost(cost: float, priced: int, calls: int) -> str:
@@ -429,9 +475,8 @@ def _attribution(session) -> Rows:
     return []
 
 
-async def _last_context(session) -> str:
-    saved_id = _saved_session_id(session)
-    details = await _read(getattr(session, "_llmcore", None), "get_last_interaction_context_info", saved_id) if saved_id else None
+async def _last_context(client, saved_id: str | None) -> str:
+    details = await _read(client, "get_last_interaction_context_info", saved_id) if saved_id else None
     window = _nonnegative_int(getattr(details, "max_context_length", None))
     messages = _nonnegative_int(getattr(details, "final_token_count", None))
     schema = _nonnegative_int(getattr(details, "tool_schema_tokens", None))

@@ -38,6 +38,7 @@ from wairu.repl.command_input import (
     credential_command_has_extra_input,
     is_credential_command,
 )
+from wairu.repl.usage_stats import TerminalActivity, status_rows, usage_rows, usage_turn_number
 from wairu.sessions.journal import default_journal
 from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.swarm_broadcast import format_broadcast
@@ -69,6 +70,7 @@ class _WorkspaceSurface(Stack):
 
 @dataclass
 class _ForegroundChat:
+    previous_usage_turn: int
     queued_compaction: Namespace | None = None
     finished: bool = False
 
@@ -92,9 +94,9 @@ class WairuAvui:
             if self._background_enabled() else
             "Enter sends · /sessions history · /council · /cancel · /quit"
         )
-        self.question_view = TextView(WidgetConfig("question-form", focusable=True, tab_index=2))
-        self.question_view.set_visibility(Visibility.HIDDEN)
-        self.root = Stack(self.transcript, self.question_view, self.status, self.composer)
+        self.inline_view = TextView(WidgetConfig("inline-details", focusable=True, tab_index=2))
+        self.inline_view.set_visibility(Visibility.HIDDEN)
+        self.root = Stack(self.transcript, self.inline_view, self.status, self.composer)
         self.root.set_tracks([Length.fill(), Length.cells(0), Length.cells(1), Length.cells(3)])
         self._slash_notice = ""
         self._before_slash_notice = ""
@@ -123,6 +125,7 @@ class WairuAvui:
         self.question_form: QuestionFormDraft | None = None
         self.decision_id = 0
         self.streaming_block: int | None = None
+        self._stream_report: tuple[str, TranscriptStatus] | None = None
 
     def _append(
         self, role: TranscriptRole, text: str, status: TranscriptStatus = TranscriptStatus.COMPLETE
@@ -140,6 +143,10 @@ class WairuAvui:
         if self.streaming_block is not None:
             self.model.set_status(self.streaming_block, status)
             self.streaming_block = None
+        if self._stream_report is not None:
+            report, report_status = self._stream_report
+            self._close_stream_report()
+            self._append(TranscriptRole.SYSTEM, report, report_status)
 
     def assistant_message(self, text: str) -> None:
         streamed = (
@@ -253,10 +260,7 @@ class WairuAvui:
         block = None
         if "questions" in question:
             self.question_form = QuestionFormDraft(question)
-            self.question_view.set_text(self.question_form.describe())
-            self.question_view.scroll_to_line(0)
-            self.question_view.set_visibility(Visibility.VISIBLE)
-            self.root.set_tracks([Length.fill(), Length.cells(11), Length.cells(1), Length.cells(3)])
+            self._show_inline(self.question_form.describe(), lines=11)
         else:
             block = self._append(TranscriptRole.SYSTEM, describe_question(question), TranscriptStatus.PENDING)
         self.status.set_text("Waiting for a question answer")
@@ -270,9 +274,7 @@ class WairuAvui:
             self.pending_question = None
             if self.question_form is not None:
                 self.question_form = None
-                self.question_view.set_text("")
-                self.question_view.set_visibility(Visibility.HIDDEN)
-                self.root.set_tracks([Length.fill(), Length.cells(0), Length.cells(1), Length.cells(3)])
+                self._hide_inline()
             elif block is not None:
                 self.model.set_status(block, TranscriptStatus.COMPLETE)
             self.status.set_text("Question closed")
@@ -315,6 +317,13 @@ class WairuAvui:
         elif self.route_picker is not None:
             done(False, "Finish or close the model picker")
             return
+        elif token in {"status", "s", "usage"}:
+            if self.inspection is not None and not self.inspection.done():
+                done(False, "Inspection in progress")
+                return
+            parts = command.split(maxsplit=1)
+            args = parts[1] if len(parts) == 2 else ""
+            self.inspection = asyncio.create_task(self._inspect_statistics(token, args))
         elif command == "/questions":
             if problem := self._open_questions():
                 done(False, problem)
@@ -348,8 +357,8 @@ class WairuAvui:
                 elif payload := self.question_form.apply(draft):
                     answer.set_result(payload)
                 else:
-                    self.question_view.set_text(self.question_form.describe())
-                    self.question_view.scroll_to_line(0)
+                    self.inline_view.set_text(self.question_form.describe())
+                    self.inline_view.scroll_to_line(0)
                     if command.startswith("/choose "):
                         self.status.set_text("Draft selection saved")
             except ValueError as exc:
@@ -484,7 +493,7 @@ class WairuAvui:
         if args.casefold() == "cancel":
             queued = chat.queued_compaction is not None
             chat.queued_compaction = None
-            self._append(TranscriptRole.SYSTEM, "Queued compaction cancelled." if queued else "No compaction is queued.")
+            self._show_report("Queued compaction cancelled." if queued else "No compaction is queued.")
             return None
         if chat.finished:
             return "Compaction is already running"
@@ -499,11 +508,11 @@ class WairuAvui:
         except ValueError as exc:
             return str(exc)
         chat.queued_compaction = flags
-        self._append(TranscriptRole.SYSTEM, "Compaction queued for the end of this turn.")
+        self._show_report("Compaction queued for the end of this turn.")
         return None
 
     def _start_foreground_chat(self, operation, *args):
-        chat = self._foreground_chat = _ForegroundChat()
+        chat = self._foreground_chat = _ForegroundChat(usage_turn_number(self.session))
         self.turn = asyncio.create_task(self._drive_foreground_chat(chat, operation, args))
 
     async def _drive_foreground_chat(self, chat, operation, args):
@@ -719,6 +728,12 @@ class WairuAvui:
 
     def _terminal_shortcut(self, context):
         key = context.event.payload.get("key")
+        if key in ("Esc", "Escape") and self._stream_report is not None and self.root.visibility is Visibility.VISIBLE:
+            self._close_stream_report()
+            context.mark_handled()
+            context.prevent_default()
+            context.stop_propagation()
+            return
         if key == "Tab" and self.surface.tree.focused_widget is self.composer:
             candidates = self._slash_candidates()
             draft = self.composer.value
@@ -996,11 +1011,71 @@ class WairuAvui:
         swarm = getattr(self.session, "_swarm", None)
         try:
             text = await swarm.status_text() if swarm else "Local swarm unavailable."
-            self._append(TranscriptRole.SYSTEM, text)
+            self._show_report(text)
         except Exception as exc:
-            self._append(
-                TranscriptRole.SYSTEM, f"Could not inspect swarm: {exc}", TranscriptStatus.FAILED
-            )
+            self._show_report(f"Could not inspect swarm: {exc}", TranscriptStatus.FAILED)
+
+    def _terminal_activity(self) -> TerminalActivity:
+        chat = self._foreground_chat
+        if self.pending is not None and not self.pending.done():
+            label = f"Waiting for approval · /allow {self.decision_id} or /deny {self.decision_id}"
+        elif self.pending_question is not None and not self.pending_question[1].done():
+            label = "Waiting for a question answer"
+        elif self.foreground_job_id is not None:
+            label = f"Waiting for shell job {self.foreground_job_id}"
+        elif self.streaming_block is not None:
+            label = "Receiving a response"
+        elif chat is not None and chat.finished:
+            return TerminalActivity("Compacting conversation")
+        elif chat is not None:
+            label = "Working on a turn"
+        elif self.turn is not None and not self.turn.done():
+            return TerminalActivity("Running a command")
+        else:
+            return TerminalActivity("Idle")
+        observed = chat is None or usage_turn_number(self.session) != chat.previous_usage_turn
+        return TerminalActivity(label, current_turn_meter=observed)
+
+    async def _inspect_statistics(self, token: str, args: str) -> None:
+        # The foreground handler may be streaming, using the shared console
+        # capture, or awaiting an approval. Only append the independent read.
+        title, reader = ("Usage", usage_rows) if token == "usage" else ("Session Status", status_rows)
+        try:
+            rows = await reader(self.session, args, activity=self._terminal_activity())
+        except ValueError as exc:
+            report, report_status = str(exc), TranscriptStatus.FAILED
+        except Exception:
+            report, report_status = "Could not read local statistics.", TranscriptStatus.FAILED
+        else:
+            lines = [title, *(f"{name} · {value}" for name, value in rows)]
+            report, report_status = "\n".join(lines), TranscriptStatus.COMPLETE
+        self._show_report(report, report_status)
+
+    def _show_report(self, report: str, status: TranscriptStatus = TranscriptStatus.COMPLETE) -> None:
+        if self.streaming_block is None:
+            self._append(TranscriptRole.SYSTEM, report, status)
+        else:
+            # AVUI only accepts chunks for the last transcript block.
+            self._stream_report = (report, status)
+            self._show_inline(f"Esc hides · Tab to scroll\n{report}", lines=8)
+
+    def _show_inline(self, text: str, *, lines: int) -> None:
+        self.inline_view.set_text(text)
+        self.inline_view.scroll_to_line(0)
+        self.inline_view.set_visibility(Visibility.VISIBLE)
+        self.root.set_tracks([Length.fill(), Length.cells(lines), Length.cells(1), Length.cells(3)])
+
+    def _hide_inline(self) -> None:
+        tree = self.inline_view.tree
+        if tree is not None and tree.focused_widget is self.inline_view:
+            tree.focus_manager.request_focus(self.composer, "close-inline-details")
+        self.inline_view.set_text("")
+        self.inline_view.set_visibility(Visibility.HIDDEN)
+        self.root.set_tracks([Length.fill(), Length.cells(0), Length.cells(1), Length.cells(3)])
+
+    def _close_stream_report(self) -> None:
+        self._stream_report = None
+        self._hide_inline()
 
     async def _inspect_swarm_board(self, arguments) -> None:
         from wairu.host.swarm_board_access import LocalBoardAccess

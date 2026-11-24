@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from wairu.repl.usage_stats import status_rows, usage_rows
+from wairu.repl.usage_stats import TerminalActivity, status_rows, usage_rows
 from wairu.sessions.usage import UsageTally
 
 
@@ -128,6 +128,29 @@ async def test_usage_scopes_keep_live_worker_tally_out_of_saved_history():
     assert default["Recorded input / output"] == "16 / 4 tokens · 20 total"
     assert default["This run · input / output"] == "23 / 7 tokens"
     assert (await usage_rows(session(client), "last"))[0][1] == "No live usage in this process"
+
+
+async def test_usage_keeps_the_live_slice_and_context_identity_when_storage_yields():
+    tally = UsageTally()
+    tally.begin_turn()
+    tally.record_call(16, 4)
+    current = session(tally=tally)
+
+    class AdvancingStore(StoredUsage):
+        async def get_session(self, session_id):
+            if session_id == "attached":
+                current._tool_dispatcher.session_id = "newly-attached"
+                tally.begin_turn()
+                tally.record_call(62, 12)
+            return await super().get_session(session_id)
+
+    current._llmcore = AdvancingStore(context=SimpleNamespace(
+        provider="alpha", model="a", max_context_length=100, final_token_count=20,
+    ))
+    rows = dict(await usage_rows(current, activity=TerminalActivity("Working on a turn", True)))
+    assert rows["Current turn · Lite"] == "in 16 / out 4 · 1 calls"
+    assert rows["This run · input / output"] == "16 / 4 tokens"
+    assert rows["Last context"] == "20/100 tokens (20%) · local estimate · alpha/a"
 
 
 @pytest.mark.asyncio

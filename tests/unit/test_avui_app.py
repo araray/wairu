@@ -70,6 +70,75 @@ async def test_composer_can_submit_review_and_decide_exact_pending_request():
     assert list(b.content for b in host.model.blocks).count("Checking.") == 2
 
 
+async def test_live_statistics_leave_the_active_stream_and_task_intact():
+    from avui.runtime import EventEmitter, VirtualClock
+
+    from wairu.sessions.usage import UsageTally
+
+    tally = UsageTally()
+    tally.begin_turn()
+    tally.record_call(600, 30)
+    session = ReviewSession()
+    session.active_engine = "lite"
+    session.get_session_info = lambda: {"session_id": "owner", "provider": "fixture", "model": "text"}
+    session._tool_dispatcher = SimpleNamespace(usage_tally=tally, session_id="owner")
+    prepare, settle = asyncio.Event(), asyncio.Event()
+
+    async def chat(_):
+        await prepare.wait()
+        tally.begin_turn()
+        session.ui.token("Alpha ")
+        await settle.wait()
+        session.ui.token("beta")
+        session.ui.assistant_message("Alpha beta")
+
+    session._chat = chat
+    backend = HeadlessBackend(HeadlessConfig(Size(95, 24)))
+    host = WairuAvui(session, backend)
+    run = asyncio.create_task(host.run())
+
+    async def inspect(command, marker):
+        await wait_for(lambda: not host.composer.submission_pending)
+        host.composer.set_text(command)
+        assert host.composer.submit()
+        await wait_for(lambda: host.inspection is not None and host.inspection.done())
+        if host.streaming_block is not None:
+            await wait_for(lambda: marker in backend.plain_text())
+            return backend.plain_text()
+        output = host.model.blocks[-1].content
+        assert marker in output
+        return output
+
+    try:
+        await wait_for(lambda: getattr(session, "ui", None) is host)
+        host.composer.set_text("Begin streaming")
+        assert host.composer.submit()
+        turn = host.turn
+        report = await inspect("/usage last", "No settled Lite usage observed yet")
+        assert "600" not in report
+        prepare.set()
+        await wait_for(lambda: host.streaming_block is not None)
+        block = host.streaming_block
+        await inspect("/status", "Activity · Receiving a response")
+        emitter = EventEmitter(lambda: 1, VirtualClock(), "statistics-test")
+        backend.push_event(emitter.emit("input.key.pressed", {"key": "Escape", "repeat": False}))
+        await wait_for(lambda: host._stream_report is None)
+        await inspect("/compact --preview", "Compaction queued for the end of this turn.")
+        await inspect("/compact cancel", "Queued compaction cancelled.")
+        await inspect("/swarm status", "Local swarm unavailable.")
+        await inspect("/usage invalid-scope", "Usage: /usage [session|run|last]")
+        assert host.turn is turn and not turn.done()
+        assert host.streaming_block == block and host.model.block(block).content == "Alpha "
+        settle.set()
+        await wait_for(turn.done)
+        assert host.model.block(block).content == "Alpha beta"
+        assert sum(row.content == "Alpha beta" for row in host.model.blocks) == 1
+        assert host._stream_report is None
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
 @pytest.mark.parametrize("ending", ["cancel-queue", "cancel-turn", "cancel-before-start", "failed"])
 async def test_avui_discards_queued_compaction_when_cancelled_or_turn_fails(ending):
     from unittest.mock import AsyncMock
