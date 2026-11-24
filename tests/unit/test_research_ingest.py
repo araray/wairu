@@ -7,6 +7,7 @@ Semantiscan with an in-memory vector store and an offline embedder.
 
 from __future__ import annotations
 
+import json
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
@@ -300,7 +301,19 @@ async def test_downloaded_document_keeps_capture_provenance_after_cleanup(tmp_pa
         assert hit["provenance"]["source_sha256"] == digest
 
     claim = "Researchers recorded volcanic activity in three valleys."
-    await plugin.research_verify([claim])
+
+    async def judge(prompt):
+        entry, = json.loads(prompt)["claims"]
+        passage = next(row for row in entry["passages"] if claim in row["text"])
+        return json.dumps({"claims": [{"claim_id": entry["claim_id"], "evidence": [
+            {"passage_id": passage["passage_id"], "relation": "supports", "quote": claim},
+        ]}]})
+
+    plugin.set_claim_judge(judge)
+    verdict, = (await plugin.research_verify([claim]))["verifications"]
+    assert verdict["status"] == "supported"
+    citation, = verdict["evidence"]
+    assert citation["source_sha256"] == digest and citation["quote"] == claim
     await plugin.on_session_end(RUN_ID)
     assert result["collection"] not in await document_backend.list_collections()
     receipt = tmp_path / "research.json"
@@ -311,6 +324,10 @@ async def test_downloaded_document_keeps_capture_provenance_after_cleanup(tmp_pa
     assert checked["source_verified"] and checked["expected_digest_matched"]
     assert {item["observation_kind"] for item in checked["passages"]} == {"claim", "search"}
     assert all(row["source_kind"] == "download_capture" for row in checked["passages"])
+    supporting = next(row for row in checked["passages"]
+                      if row["chunk_id"] == citation["chunk_id"] and row["observation_kind"] == "claim")
+    start, end = citation["char_span"]
+    assert supporting["excerpt"][start:end] == citation["quote"]
 
 
 class TestSizeBound:

@@ -15,7 +15,7 @@ from wairu.cli.commands.fly import (
     _write_output,
 )
 from wairu.sessions.research_receipt import observation_digest
-from wairu.sessions.research_state import make_source, verify_claim
+from wairu.sessions.research_state import make_source
 
 
 class _FakeSession:
@@ -37,7 +37,7 @@ def _research_state() -> dict:
         "synthesis_draft": "Widgets spin.",
         "findings": ["[iter 1] observed spin"],
         "sources": sources,
-        "verifications": [verify_claim(claim, sources)],
+        "verifications": [{"claim": claim, "status": "supported", "source_ids": [sources[0]["id"]]}],
     }
 
 
@@ -81,6 +81,21 @@ class TestWriteOutputResearch:
         assert f"Receipt SHA-256 `{sha}`." in report
         assert f"`{digest}` |" in report
         assert "Saved 2 passage observations. Omitted 1." in report
+
+    def test_report_includes_escaped_exact_quote_and_source_span(self, tmp_path):
+        out = tmp_path / "report.md"
+        state = _research_state()
+        quote = "Observed <rate> A | B."
+        digest = observation_digest(quote)
+        state["verifications"][0]["evidence"] = [{
+            "source_id": state["sources"][0]["id"], "source_kind": "web_capture", "relation": "supports",
+            "quote": quote, "char_span": [8, 8 + len(quote)], "revision_sha256": digest,
+        }]
+        _write_output(out, research=True, session=_FakeSession(state), last_response="", iteration_results=[])
+        report = out.read_text()
+        assert "### Quoted Evidence" in report
+        assert f"captured text characters [8, {8 + len(quote)})" in report
+        assert digest in report and "Observed &lt;rate&gt; A \\| B." in report
 
     def test_summary_falls_back_to_final_response(self, tmp_path):
         out = tmp_path / "report.md"

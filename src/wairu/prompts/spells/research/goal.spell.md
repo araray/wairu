@@ -15,7 +15,7 @@ Research the following topic and produce a structured report with citations and 
 
 Sources you discover are tracked and deduplicated automatically; call get_sources to review what has been gathered, and format_citations to produce the numbered reference list for the report.
 
-Before writing the final report, run a verification pass: call research_verify (optionally passing your key claims) to check each claim against the gathered sources. Revise or drop any claim it marks 'unsupported' or 'uncertain', and cite the supporting source ids it returns.
+Before writing the final report, call research_verify with your key claims. Use its quoted evidence to cite supported claims and explain contradictory evidence. Describe claims marked insufficient as unresolved.
 
 Your final response MUST be a markdown report with:
 - a concise summary (2-3 sentences)

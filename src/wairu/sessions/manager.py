@@ -24,7 +24,7 @@ from typing import Any, Optional
 
 from wairu.sessions import signals
 from wairu.sessions.context_window import ContextWindowPolicy
-from wairu.sessions.correlation import correlation_scope
+from wairu.sessions.correlation import correlation_scope, record_attribution
 from wairu.sessions.deferred_approvals import DeferredToolApprovals
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.resilience import RetryPolicy, retry_call
@@ -358,6 +358,8 @@ class AutonomousSession:
         # Default OFF so plain fly/REPL are unchanged.
         self._research_flag: bool = bool(research)
         self._research_mode: bool = False
+        self._research_check_cost = 0.0
+        self._research_check_tokens = 0
 
         # Runtime state
         self._iteration = 0
@@ -1159,6 +1161,7 @@ class AutonomousSession:
             from wairu.sessions.research_state import (
                 RESEARCH_STATE_DEFAULTS,
                 merge_sources,
+                merge_verifications,
                 sources_from_tool_result,
                 verifications_from_tool_result,
             )
@@ -1176,13 +1179,12 @@ class AutonomousSession:
                 incoming.extend(
                     sources_from_tool_result(entry.get("tool_name"), entry.get("result"))
                 )
-                # F9 Full: capture the latest research_verify verdicts so the
-                # exported report can render the claim-verification table.
                 verified = verifications_from_tool_result(
                     entry.get("tool_name"), entry.get("result")
                 )
                 if verified is not None:
-                    state.set_working_memory("verifications", verified)
+                    prior = state.get_working_memory("verifications", []) or []
+                    state.set_working_memory("verifications", merge_verifications(prior, verified))
 
             if incoming:
                 existing = list(state.get_working_memory("sources", []) or [])
@@ -1349,8 +1351,49 @@ class AutonomousSession:
             # F9 Full: give research_verify the live draft/findings for claim
             # auto-extraction.
             inject_research_memory_into_plugins(self._plugin_registry, self.get_research_state)
+            research_plugin = self._plugin_registry.get("research")
+            set_judge = getattr(research_plugin, "set_claim_judge", None)
+            if callable(set_judge):
+                set_judge(self._judge_research_claims)
+            capture = getattr(research_plugin, "capture_web_fetch", None)
+            set_observer = getattr(self._plugin_registry.get("web"), "set_research_observer", None)
+            if callable(capture) and callable(set_observer):
+                set_observer(capture)
         except Exception as e:
             logger.debug(f"Research-state injection skipped: {e}")
+
+    async def _judge_research_claims(self, prompt: str) -> str:
+        """Make a stateless assessment on the run's selected route and account for its usage."""
+        from wairu.sessions.research_claims import MAX_VERIFIER_OUTPUT
+
+        chat = getattr(self._llmcore, "chat_with_usage", None)
+        if not callable(chat) or self._total_cost + self._research_check_cost >= self.max_cost_usd:
+            raise RuntimeError("Research verifier is unavailable within the run budget")
+        if self.deadline is not None and datetime.now(timezone.utc) >= self.deadline:
+            raise RuntimeError("Research verification exceeded the run deadline")
+        system = self._require_grimoire_runtime().render_system("research/claim_verification")
+        answer, usage = await chat(
+            prompt, system_message=system, provider_name=self.provider, model_name=self.model,
+            save_session=False, enable_rag=False, stream=False, tools=[], max_tokens=MAX_VERIFIER_OUTPUT,
+        )
+        if usage.is_available:
+            input_tokens, output_tokens = usage.prompt_tokens or 0, usage.completion_tokens or 0
+            self._research_check_tokens += input_tokens + output_tokens
+            record_attribution(
+                provider=usage.provider, model=usage.model,
+                input_tokens=input_tokens, output_tokens=output_tokens, session_id=f"fly-{self.session_id}",
+            )
+            if usage.provider and usage.model:
+                try:
+                    estimate = self._llmcore.estimate_cost(
+                        provider_name=usage.provider, model_name=usage.model,
+                        prompt_tokens=input_tokens, completion_tokens=output_tokens,
+                    )
+                    if estimate.pricing_source != "unavailable":
+                        self._research_check_cost += estimate.total_cost
+                except Exception as exc:
+                    logger.debug("Research verifier cost estimate unavailable: %s", type(exc).__name__)
+        return answer
 
     def _load_runtime_config(self) -> dict[str, Any]:
         """Resolve this session's file configuration once."""
@@ -2010,6 +2053,13 @@ class AutonomousSession:
 
     async def _post_iteration(self, result: dict) -> None:
         """Post-iteration bookkeeping: update goals, recent context, resources."""
+        if self._research_check_cost or self._research_check_tokens:
+            result["cost"] = result.get("cost", 0.0) + self._research_check_cost
+            self._total_cost += self._research_check_cost
+            for field in ("tokens", "tokens_used"):
+                result[field] = result.get(field, 0) + self._research_check_tokens
+            self._research_check_cost = 0.0
+            self._research_check_tokens = 0
         response_text = result.get("response") or ""
 
         # F6: track episodic-capture inputs (outcome snippet + tools used).

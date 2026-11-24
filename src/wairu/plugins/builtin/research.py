@@ -40,9 +40,18 @@ import tempfile
 from collections import Counter
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Callable, ClassVar, Optional
+from typing import Any, Awaitable, Callable, ClassVar, Optional
 
 from wairu.plugins.base import WairuPlugin, tool
+from wairu.sessions.research_claims import (
+    MAX_CLAIM_CHARS,
+    MAX_CLAIMS,
+    WebEvidence,
+    assessments,
+    imported_passages,
+    insufficient,
+    verifier_input,
+)
 from wairu.sessions.research_corpus import (
     DEFAULT_MAX_INGEST_BYTES,
     assert_run_scoped,
@@ -84,6 +93,9 @@ class ResearchPlugin(WairuPlugin):
         # findings), used by research_verify to auto-extract claims.
         self._memory_getter: Optional[Callable[[], dict[str, Any]]] = None
         self._evidence_observer: Callable[[str, str, list[dict]], None] | None = None
+        self._claim_judge: Callable[[str], Awaitable[str]] | None = None
+        self._web_evidence = WebEvidence()
+        self._imported_sources: dict[str, dict] = {}
 
         # F9 part B — per-run ingestion gating (all default OFF/conservative).
         self._ingest_enabled: bool = bool(self.config.get("ingest", False))
@@ -142,6 +154,12 @@ class ResearchPlugin(WairuPlugin):
         """Capture passages at the tool boundary before a model sees the result."""
         self._evidence_observer = observe
 
+    def set_claim_judge(self, judge: Callable[[str], Awaitable[str]]) -> None:
+        self._claim_judge = judge
+
+    def capture_web_fetch(self, response: dict) -> None:
+        self._web_evidence.capture(response)
+
     def set_run_id(self, run_id: str) -> None:
         """Inject the run identifier used to scope the per-run collection."""
         self._run_id = str(run_id or "").strip()
@@ -162,15 +180,17 @@ class ResearchPlugin(WairuPlugin):
 
     def _accumulated_sources(self) -> list[dict[str, Any]]:
         """Return the accumulated sources (best-effort; never raises)."""
+        from wairu.sessions.research_state import merge_sources
+
         getter = getattr(self, "_sources_getter", None)
-        if not callable(getter):
-            return []
         try:
-            sources = getter() or []
+            sources = (getter() or []) if callable(getter) else []
         except Exception as exc:  # never break a tool call
             logger.debug("research source accessor failed: %s", exc)
-            return []
-        return [s for s in sources if isinstance(s, dict)]
+            sources = []
+        gathered = [*self._web_evidence.sources(), *(record.copy() for record in self._imported_sources.values())]
+        merged, _ = merge_sources([s.copy() for s in sources if isinstance(s, dict)], gathered)
+        return merged
 
     def _research_memory(self) -> dict[str, Any]:
         """Return the current research working memory (best-effort; never raises)."""
@@ -253,30 +273,16 @@ class ResearchPlugin(WairuPlugin):
 
     @tool(
         description=(
-            "Verify research claims against the gathered evidence BEFORE writing "
-            "the final report. Pass a list of claims to check, or omit them to "
-            "auto-extract candidate claims from the working draft/findings. Each "
-            "claim is checked against the deduplicated sources and — when a "
-            "per-run corpus exists — grounded retrieval over the ingested "
-            "documents. Returns per claim {claim, status: supported|unsupported|"
-            "uncertain, source_ids}. Use it to catch ungrounded assertions and "
-            "cite the supporting sources by id."
+            "Assess up to 20 claims against fetched web text or verified imported passages before writing "
+            "the report. Uses one bounded model verification call when evidence is available. "
+            "Returns supported, contradicted or insufficient with exact quotes and source references. "
+            "Omit claims to use the working draft."
         ),
         risk_level="low",
-        idempotent=True,
     )
     async def research_verify(self, claims: Optional[list[str]] = None) -> dict[str, Any]:
-        """Check claims against gathered sources and the per-run corpus (F9 Full).
-
-        Args:
-            claims: Explicit claims to verify. When empty/omitted, claims are
-                auto-extracted from the current ``synthesis_draft`` / ``findings``.
-
-        Returns:
-            Dict with ``status``, ``count`` and ``verifications`` — a list of
-            ``{claim, status, source_ids}`` (see :func:`verify_claim`).
-        """
-        from wairu.sessions.research_state import extract_claims, verify_claim
+        """Record only assessments with quotes that the host can reopen in captured evidence."""
+        from wairu.sessions.research_state import extract_claims
 
         resolved = [str(c).strip() for c in (claims or []) if str(c).strip()]
         if not resolved:
@@ -288,24 +294,48 @@ class ResearchPlugin(WairuPlugin):
         if not resolved:
             return {"status": "success", "count": 0, "verifications": []}
 
-        sources = self._accumulated_sources()
+        omitted = max(0, len(resolved) - MAX_CLAIMS)
+        resolved = resolved[:MAX_CLAIMS]
         corpus_available = self._corpus_search_available()
-
-        verifications: list[dict[str, Any]] = []
+        candidates = []
+        reasons = []
         for claim in resolved:
+            if len(claim) > MAX_CLAIM_CHARS:
+                candidates.append([])
+                reasons.append("claim_too_long")
+                continue
             hits, corpus_searched = await self._corpus_hits_for(claim) if corpus_available else ([], False)
-            verifications.append(
-                verify_claim(
-                    claim,
-                    sources,
-                    corpus_hits=hits,
-                    corpus_searched=corpus_searched,
-                )
+            documents = imported_passages(hits)
+            web = self._web_evidence.passages(claim)
+            candidates.append(documents[:2] + web[:2] + documents[2:] + web[2:])
+            reasons.append("source_unavailable" if corpus_available and not corpus_searched else "no_captured_evidence")
+
+        prompt, sent = verifier_input(resolved, candidates)
+        judged = {}
+        reason = "verifier_unavailable"
+        if sent and self._claim_judge is not None:
+            try:
+                async with asyncio.timeout(60):
+                    answer = await self._claim_judge(prompt)
+            except Exception as exc:
+                logger.debug("Research verifier call failed: %s", type(exc).__name__)
+            else:
+                try:
+                    judged = assessments(answer, resolved, sent)
+                    reason = "unassessed_claim"
+                except (ValueError, RecursionError):
+                    reason = "invalid_verdict"
+        verifications = [
+            judged.get(index) or insufficient(
+                claim, reason if index in sent else "evidence_budget" if candidates[index] else reasons[index],
             )
+            for index, claim in enumerate(resolved)
+        ]
         return {
             "status": "success",
             "count": len(verifications),
             "verifications": verifications,
+            **({"omitted_claims": omitted} if omitted else {}),
         }
 
     # ------------------------------------------------------------------
@@ -371,7 +401,12 @@ class ResearchPlugin(WairuPlugin):
                 link = self._source_link(src if is_temp else str(document.original))
                 self._documents[document.indexed_path] = (document, link, is_temp)
                 count = len(document.passages)
-                provenance = {"document": document.describe()}
+                citation = {
+                    "id": link["source_id"], "url": link["url"], "title": link["title"],
+                    "snippet": "", "fetched": True,
+                }
+                self._imported_sources[link["source_id"]] = citation
+                provenance = {"document": document.describe(), "citation_source": citation.copy()}
             else:
                 count = int(await corpus.ingest(path) or 0)
                 self._register_ingested(src, path, count)

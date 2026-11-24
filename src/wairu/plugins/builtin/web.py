@@ -29,7 +29,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from typing import Any, ClassVar
+from typing import Any, Callable, ClassVar
 
 from wairu.plugins.base import WairuPlugin, tool
 
@@ -114,6 +114,7 @@ class WebPlugin(WairuPlugin):
             _DEFAULT_NATIVE_SEARCH_MODE
         )
         self._llmcore: Any = None
+        self._research_observer: Callable[[dict], None] | None = None
         self._initialized = True
 
     async def shutdown(self) -> None:
@@ -122,6 +123,14 @@ class WebPlugin(WairuPlugin):
     def set_llmcore(self, llmcore: Any) -> None:
         """Inject the shared LLMCore instance (owns the search providers)."""
         self._llmcore = llmcore
+
+    def set_research_observer(self, observe: Callable[[dict], None]) -> None:
+        self._research_observer = observe
+
+    def _observe_fetch(self, result: dict) -> dict:
+        if self._research_observer is not None:
+            self._research_observer(result)
+        return result
 
     # ------------------------------------------------------------------
     # Provider resolution
@@ -334,7 +343,7 @@ class WebPlugin(WairuPlugin):
                 if isinstance(content, bytes):
                     content = content.decode("utf-8", errors="replace")
                 content = self._clean_html(str(content))
-                return {
+                return self._observe_fetch({
                     "status": "success",
                     "url": url,
                     "content": self._truncate(content, cap),
@@ -342,13 +351,13 @@ class WebPlugin(WairuPlugin):
                     "bytes": len(content),
                     "provider": getattr(scraped, "provider", None),
                     "truncated": len(content) > cap,
-                }
+                })
             except NotImplementedError:
                 logger.info("Search provider does not implement scrape; using curl fallback")
             except Exception as exc:
                 logger.warning("Provider scrape failed, using curl fallback: %s", exc)
 
-        return await self._fallback_curl(url, cap)
+        return self._observe_fetch(await self._fallback_curl(url, cap))
 
     # ------------------------------------------------------------------
     # Fallbacks

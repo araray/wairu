@@ -41,7 +41,9 @@ integrations for [semantiscan](https://github.com/araray/semantiscan)
   pass, and cited-report export (`--output report.md`). Imported passages carry
   source and excerpt digests and page numbers when available. Fresh searches
   withhold passages from changed local originals and identify downloaded copies
-  as captures.
+  as captures. Claim verification uses a bounded model assessment over fetched
+  web text or verified imported passages. Wairu checks each quoted span and
+  reports supported, contradicted, or insufficient evidence.
 - **Long-term memory** (opt-in) — cross-session episodic/semantic memory backed
   by semantiscan, recalled into context before each turn.
 - **Personas & skills** (opt-in) — named prompt/model/toolset bundles (F7) and
