@@ -57,6 +57,22 @@ async def journal(self, command, kind, body, **options):
 CodingReceipts.add = coding
 SwarmReceipts.record = swarm
 JournalWriter.record = journal
+if cut in ('fork-slot', 'fork-compact', 'fork-compact-published'):
+    from wairu.tui.avui_app import WairuAvui
+
+    start_chat = WairuAvui._start_foreground_chat
+
+    def foreground(self, *args, **kwargs):
+        start_chat(self, *args, **kwargs)
+
+        def settled(task):
+            if not task.cancelled() and task.exception() is None:
+                markers = Path(os.environ['WAIRU_SWARM_TEST_MARKERS'])
+                (markers / f'foreground-settled-{self.session._turn_count}').touch()
+
+        self.turn.add_done_callback(settled)
+
+    WairuAvui._start_foreground_chat = foreground
 main()
 """
 
@@ -193,6 +209,15 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
             assert status == 0 and not expired, error.decode(errors="replace")
             return json.loads(output)
 
+        def warmup(peer, prompt, reply, number):
+            peer.send(prompt.encode() + b"\r")
+            peer.terminal(reply.encode())
+            # The response can render while the foreground task is still settling.
+            marker = tmp_path / f"foreground-settled-{number}"
+            while not marker.exists():
+                assert peer.process.poll() is None and time.monotonic() < peer.deadline
+                time.sleep(0.01)
+
         if compact:
             budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "384")["budget_id"]
             with (tmp_path / "wairu.toml").open("a") as stream:
@@ -233,18 +258,18 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                     peer.send(f'/trace browse "{trace}"\r'.encode())
                     peer.terminal(b"Reconciled effect")
                     peer.send(b"\x1b[F\x1b[A\r")
-                    peer.terminal(b"Saved swarm effect start")
+                    peer.terminal(b"Effect start")
+                    peer.send(b"\x1b[A\r")
+                    peer.terminal(b"swarm effect start")
 
         with tty("original", "--record-turns", "--session", "owner", *trace_workers, fault=cut) as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/swarm on --fork\r" if fork_warmup else b"/swarm on\r")
             peer.terminal(b"Local swarm on.")
             if fork_warmup:
-                peer.send(seed_prompt.encode() + b"\r")
-                peer.terminal(seed_reply.encode())
+                warmup(peer, seed_prompt, seed_reply, 1)
             if compact:
-                peer.send(recent_prompt.encode() + b"\r")
-                peer.terminal(recent_reply.encode())
+                warmup(peer, recent_prompt, recent_reply, 2)
             peer.send(PROMPT.encode() + b"\r")
             peer.terminal(b"/allow 1")
             assert len(script.requests) == 1 + fork_warmup
