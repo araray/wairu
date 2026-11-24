@@ -9,7 +9,8 @@ from pathlib import Path
 import typer
 
 
-def goal_run_command(context, journal, session, revision, rounds, route, budget, verify_rounds):
+def goal_run_command(context, journal, session, revision, rounds, route, budget, verify_rounds, *,
+                     fresh_rounds=False, deadline_seconds=None):
     from llmcore.exceptions import LLMCoreError
 
     from wairu.sessions.goal_runner import goal_model_client, run_verified_goal
@@ -21,11 +22,12 @@ def goal_run_command(context, journal, session, revision, rounds, route, budget,
         response = asyncio.run(run_verified_goal(
             connect, journal, str(Path.cwd().resolve()), session, _revision(revision),
             limit=rounds, route=route, budget=budget, config=config, verify_rounds=verify_rounds,
+            fresh_rounds=fresh_rounds, deadline_seconds=deadline_seconds,
         ))
     except LLMCoreError as exc:
         raise typer.BadParameter("The goal worker model client could not be initialized or recovered") from exc
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps({**response, "goal": goal_view(response["goal"])}, ensure_ascii=False))
-    if response["outcome"] in {"failed", "pending", "blocked"}:
+    if response["outcome"] in {"failed", "pending", "blocked", "deadline_reached"}:
         raise typer.Exit(1)

@@ -107,7 +107,7 @@ async def _terminate_command(
 async def run_local_command(
     command: str | list[str],
     *,
-    timeout_seconds: int,
+    timeout_seconds: float,
     output_limit: int,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,

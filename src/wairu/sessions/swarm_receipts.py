@@ -120,6 +120,10 @@ class SwarmReceipts(JournalWriter):
                     require_parent_effect(db, self, effect, opened=manifest)
                 elif "goal" in effect:
                     require_parent_effect(db, self, effect, opened=manifest if kind == "batch.resumed" else None)
+                    if kind == "batch.resumed" and "goal_deadline" in manifest and (
+                        body["generation_deadline"] > manifest["goal_deadline"]
+                    ):
+                        raise ValueError("A resumed goal worker cannot extend its deadline")
                 elif "root_batch" in effect and kind == "batch.resumed":
                     nested_parent_start(
                         db, self, effect, manifest, current=True, retry_unknown=body.get("retry_unknown", False),
@@ -131,7 +135,8 @@ class SwarmReceipts(JournalWriter):
                 if kind == "batch.closed":
                     supersede_queued_retries(db, self.id)
             if worktrees:
-                reserve_worktrees(db, self.id, worktrees, body.get("continuations", []))
+                reserve_worktrees(db, self.id, worktrees, body.get("continuations", []),
+                                  goal_handoff=body.get("goal_worktree_handoff"))
             if kind == "batch.opened" and "worker_transport" in body:
                 ensure_stop_table(db)
                 db.execute("""CREATE TRIGGER IF NOT EXISTS require_guarded_worker_transport BEFORE INSERT ON events

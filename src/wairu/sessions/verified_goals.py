@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -390,8 +391,10 @@ def _history(journal, workspace, session, after):
             event["decision"] = body["decision"]
         if row["kind"] == "goal.completed" and "completion" in body:
             event["completion"] = body["completion"]
-        if row["kind"] in {"goal.round.opened", "goal.round.settled"}:
+        if row["kind"] in {"goal.round.opened", "goal.round.settled", "goal.execution.ended"}:
             event["round"] = body["execution"]["round"]
+        if row["kind"] == "goal.execution.ended":
+            event["outcome"] = body["execution"]["stop"]
         if "plan_criteria" in body:
             view = goal_view(_snapshot(row))
             event["criterion_status"] = view["criterion_status"]
@@ -474,6 +477,11 @@ def format_verified_goal(goal):
     if execution := goal.get("execution"):
         round_ = execution["round"]
         lines.append(f"Goal round {round_['ordinal']}/{execution['limit']} · {round_['state']} · batch {round_['batch']}")
+        if execution.get("fresh_rounds") == 1:
+            deadline = datetime.fromtimestamp(execution["deadline"], timezone.utc).isoformat(timespec="seconds")
+            lines.append(f"Fresh goal workers · deadline {deadline}")
+        if stop := execution.get("stop"):
+            lines.append(f"Goal execution ended · {stop.replace('_', ' ')}")
         if candidate := round_.get("verification"):
             lines.append(f"Candidate checks {candidate['state']} · {candidate['id']}")
             lines.extend(f"  {check['name']} · {check['state']}" for check in candidate["checks"])

@@ -323,12 +323,14 @@ async def test_structured_plan_criteria_follow_exact_candidate_receipts_and_waiv
 
 
 @pytest.mark.parametrize("repair", [True, False], ids=["repair", "unchanged"])
-async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(plan_host, candidate, repair):
+@pytest.mark.parametrize("fresh", [False, True], ids=["continuation", "fresh"])
+async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(plan_host, candidate, repair, fresh):
     workspace, connect, model, transport, _, _ = plan_host
     cli, assignment, checkout, _, _ = candidate
     session, goal = await _track_goal(plan_host, assignment)
     budget = await asyncio.to_thread(cli, "budget", "create", "--usd", "1", "--max-output-tokens", "240")
     sent = []
+    discarded = "Earlier worker transcript marker."
 
     def answer(body):
         messages = body["messages"]
@@ -339,9 +341,20 @@ async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(
             assert "Previous candidate verifier checks" not in latest
             if not transport.native_feedback(messages, "first-edit"):
                 return "first-edit", "patch_file", {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 0"}
+            return f"{discarded} GOAL_COMPLETE"
         else:
             assert "Round 2 of 3" in latest
-            assert "Previous candidate verifier checks:\n- syntax: passed\n- behavior: failed" in latest
+            if fresh:
+                _, _, handoff = latest.partition("Previous round handoff (host evidence):\n")
+                proof = json.loads(handoff)
+                assert proof["previous_round"] == 1
+                assert proof["verification"] == {"state": "failed", "checks": [
+                    {"name": "syntax", "state": "passed"}, {"name": "behavior", "state": "failed"},
+                ]}
+                assert len(inputs) == 1 and discarded not in json.dumps(messages)
+                assert not transport.native_feedback(messages, "first-edit")
+            else:
+                assert "Previous candidate verifier checks:\n- syntax: passed\n- behavior: failed" in latest
             assert "Traceback" not in latest and str(workspace.parent) not in latest
             if repair and not transport.native_feedback(messages, "repair"):
                 return "repair", "patch_file", {"path": "answer.py", "old_string": "value = 0", "new_string": "value = 2"}
@@ -352,8 +365,9 @@ async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(
     async with connect(editor) as (connection, _):
         await _initialize(connection, notices=True)
         await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+        mode = "--fresh-rounds --deadline-seconds 120" if fresh else "--verify-rounds"
         armed = await _prompt(connection, session,
-            f"/goal run {goal['at']} --rounds 3 --route deepseek/{transport.MODEL} --budget {budget['budget_id']} --verify-rounds")
+            f"/goal run {goal['at']} --rounds 3 --route deepseek/{transport.MODEL} --budget {budget['budget_id']} {mode}")
         assert armed.field_meta["wairu.dev/goalDriver"]["state"] == "armed"
         await asyncio.wait_for(editor.background_notice.wait(), 30)
         result = (await _prompt(connection, session, "/goal status")).field_meta
@@ -364,6 +378,11 @@ async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(
     settled = [event["round"] for event in history["events"] if event["event"] == "goal.round.settled"]
     assert [row["ordinal"] for row in settled] == [1, 2]
     first, second = (row["verification"] for row in settled)
+    if fresh:
+        assert current["execution"]["fresh_rounds"] == 1 and current["execution"]["deadline"] > 0
+        assert settled[1]["worker"] != settled[0]["worker"] and settled[1]["source"] is None
+        assert settled[1]["handoff"] == {"source_id": f"{settled[0]['batch']}/1", "generation": settled[0]["generation"]}
+        assert first["content_sha256"] in sent[-1]
     assert first["state"] == "failed" and first["checks"][1]["state"] == "failed"
     local_receipt = await asyncio.to_thread(cli, "goal", "checks", first["id"], "behavior", "--session", session)
     assert local_receipt["seq"] == first["checks"][1]["seq"] and "AssertionError" in local_receipt["stderr"]
@@ -392,8 +411,56 @@ async def test_goal_candidate_feedback_drives_repairs_and_bounds_unchanged_work(
         assert finished["state"] == "completed" and finished["evidence"] == committed
 
 
+@pytest.mark.parametrize("hold", ["model", "verifier"])
+async def test_fresh_goal_deadline_fences_recovery_and_candidate_work(plan_host, candidate, hold):
+    _, _, model, transport, _, _ = plan_host
+    cli, assignment, checkout, verifier_state, verifier_entered = candidate
+    session, goal = await _track_goal(plan_host, assignment)
+    budget = await asyncio.to_thread(cli, "budget", "create", "--usd", "1", "--max-output-tokens", "200")
+    release = Event()
+    sent = []
+    if hold == "verifier":
+        verifier_state.write_text("hold")
+
+    def answer(body):
+        sent.append(body["messages"])
+        if hold == "model":
+            release.wait(18)
+        elif not transport.native_feedback(body["messages"], "deadline-edit"):
+            return "deadline-edit", "patch_file", {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2"}
+        return "Work prepared. GOAL_COMPLETE"
+
+    model.answer = answer
+    try:
+        result = await asyncio.to_thread(
+            cli, "goal", "run", goal["at"], "--session", session, "--rounds", "3",
+            "--route", f"deepseek/{transport.MODEL}", "--budget", budget["budget_id"],
+            "--fresh-rounds", "--deadline-seconds", "8", code=1,
+        )
+    finally:
+        release.set()
+        verifier_state.write_text("pass")
+    assert result["outcome"] == "deadline_reached" and result["goal"]["state"] == "active"
+    execution = result["goal"]["execution"]
+    round_ = execution["round"]
+    assert round_["ordinal"] == 1
+    if hold == "model":
+        assert len(sent) == 1 and execution["stop"] == "deadline_reached" and round_["state"] == "expired"
+        assert not verifier_entered.exists() and (checkout / "answer.py").read_text() == "value = 1\n"
+        spend = await asyncio.to_thread(cli, "budget", "show", budget["budget_id"], "--attempts")
+        assert len(spend["attempts"]) == 1 and spend["held"] > 0
+    else:
+        assert verifier_entered.exists() and (checkout / "answer.py").read_text() == "value = 2\n"
+        assert round_["verification"]["state"] == "deadline_reached"
+        assert [check["state"] for check in round_["verification"]["checks"]] == ["passed", "deadline_reached"]
+    request_count = len(sent)
+    reopened = await asyncio.to_thread(cli, "goal", "run", result["goal"]["at"], "--session", session, code=1)
+    assert reopened == result and len(sent) == request_count
+
+
 @pytest.mark.skipif(os.name != "posix", reason="kills a coordinator after a real verifier effect")
-async def test_goal_candidate_checks_recover_without_repeating_an_uncertain_effect(plan_host, candidate):
+@pytest.mark.parametrize("fresh", [False, True], ids=["continuation", "fresh"])
+async def test_goal_candidate_checks_recover_without_repeating_an_uncertain_effect(plan_host, candidate, fresh):
     workspace, _, model, transport, command, env = plan_host
     cli, assignment, _, _, entered = candidate
     session, goal = await _track_goal(plan_host, assignment)
@@ -430,10 +497,11 @@ def hold(*args):
 goal_candidate_checks._preserved = hold
 app()
 """
+    policy = ["--fresh-rounds", "--deadline-seconds", "120"] if fresh else ["--verify-rounds"]
     coordinator = await asyncio.create_subprocess_exec(
         sys.executable, "-c", cut, str(marker), *command[1:], "goal", "run", str(goal["at"]),
         "--session", session, "--rounds", "2", "--route", f"deepseek/{transport.MODEL}",
-        "--budget", budget["budget_id"], "--verify-rounds", cwd=workspace, env=env,
+        "--budget", budget["budget_id"], *policy, cwd=workspace, env=env,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
     try:
@@ -455,6 +523,8 @@ app()
     count = len(sent)
     recovered = await asyncio.to_thread(cli, "goal", "run", current["at"], "--session", session, code=1)
     assert recovered["outcome"] == "blocked" and not entered.exists() and len(sent) == count
+    if fresh:
+        assert recovered["goal"]["execution"]["deadline"] == current["execution"]["deadline"]
     round_ = recovered["goal"]["execution"]["round"]
     proof = round_["verification"]
     assert proof["state"] == "unconfirmed"

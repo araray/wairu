@@ -13,8 +13,9 @@ from wairu.sessions.verified_goals import (
 )
 
 logger = logging.getLogger(__name__)
-_FLAGS = {"--rounds": "limit", "--route": "route", "--budget": "budget"}
-_USAGE = "Use /goal run AT [--rounds N --route INSTANCE/MODEL --budget BUDGET [--verify-rounds]]"
+_FLAGS = {"--rounds": "limit", "--route": "route", "--budget": "budget", "--deadline-seconds": "deadline_seconds"}
+_SWITCHES = {"--verify-rounds": "verify_rounds", "--fresh-rounds": "fresh_rounds"}
+_USAGE = "Use /goal run AT [--rounds N --route INSTANCE/MODEL --budget BUDGET --fresh-rounds --deadline-seconds N]"
 
 
 def _request(arguments):
@@ -22,23 +23,25 @@ def _request(arguments):
     if (at := next(positionals, None)) is None:
         raise ValueError(_USAGE)
     values = {}
-    verify_rounds = False
     for flag in positionals:
-        if flag == "--verify-rounds" and not verify_rounds:
-            verify_rounds = True
+        if flag in _SWITCHES:
+            name = _SWITCHES[flag]
+            if name in values:
+                raise ValueError(_USAGE)
+            values[name] = True
             continue
         name = _FLAGS.get(flag)
         value = next(positionals, None)
         if name is None or name in values or not value or value.startswith("--"):
             raise ValueError(_USAGE)
-        values[name] = _revision(value) if name == "limit" else value
-    return _revision(at), {**{name: values.get(name) for name in _FLAGS.values()}, "verify_rounds": verify_rounds}
+        values[name] = _revision(value) if name in {"limit", "deadline_seconds"} else value
+    return _revision(at), {**dict.fromkeys(_FLAGS.values()), **values}
 
 
 def format_goal_driver(view):
     states = {"armed": "armed", "limit_reached": "reached its round limit", "disarmed": "disarmed",
               "failed": "stopped after a failed round", "pending": "needs recovery", "blocked": "blocked",
-              "ready_for_review": "ready for review"}
+              "ready_for_review": "ready for review", "deadline_reached": "reached its deadline"}
     state = states.get(view["state"], "idle")
     return f"Goal runner {state}" + (f" · {view['reason']}" if "reason" in view else "")
 

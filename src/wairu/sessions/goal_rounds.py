@@ -1,5 +1,7 @@
 """Durable admission and settlement for one bounded verified-goal writer."""
 
+import json
+import time
 from uuid import UUID, uuid5
 
 from wairu.sessions.journal import JournalConflict, contract_digest
@@ -19,6 +21,28 @@ from wairu.sessions.worktree_retirement import require_active_assignment, worktr
 
 MAX_ROUNDS = 10
 ROUND_SECONDS = 300
+MAX_DEADLINE_SECONDS = 24 * 3600
+
+
+class GoalDeadlineReached(ValueError):
+    """The original execution window has closed."""
+
+
+def fresh_deadline_seconds(fresh, seconds, limit):
+    if not fresh:
+        if seconds is not None:
+            raise ValueError("--deadline-seconds requires --fresh-rounds")
+        return None
+    if seconds is None:
+        return limit * ROUND_SECONDS
+    if type(seconds) is not int or not 1 <= seconds <= MAX_DEADLINE_SECONDS:
+        raise ValueError(f"Choose a goal deadline between 1 and {MAX_DEADLINE_SECONDS} seconds")
+    return seconds
+
+
+def deadline_reached(execution):
+    deadline = (execution or {}).get("deadline")
+    return deadline is not None and time.time() >= deadline
 
 
 def _live_plan(db, workspace, session, goal):
@@ -33,7 +57,7 @@ def effect_for(goal):
     return {"goal": goal["id"], "ordinal": round_["ordinal"], "at": round_["at"], "batch": round_["batch"]}
 
 
-def _request(goal, plan, ordinal, limit, previous, feedback=None):
+def _request(goal, plan, ordinal, limit, previous, feedback=None, *, fresh=False):
     description = f"Work on verified goal {goal['id']} (round {ordinal}/{limit})"
     instructions = (
         f"Round {ordinal} of {limit}. Use the assigned worktree to implement or refine the accepted plan. "
@@ -42,7 +66,16 @@ def _request(goal, plan, ordinal, limit, previous, feedback=None):
         "the candidate for the operator to verify. Report changes, remaining work, and uncertainties.\n\n"
         f"Accepted plan:\n{plan_document(plan)}"
     )
-    if feedback:
+    if fresh and feedback:
+        handoff = {
+            "previous_round": ordinal - 1,
+            "candidate": {key: feedback[key] for key in ("head", "content_sha256")},
+            "verification": {"state": feedback["state"], "checks": [
+                {key: row[key] for key in ("name", "state")} for row in feedback["checks"]
+            ]},
+        }
+        instructions += "\n\nPrevious round handoff (host evidence):\n" + json.dumps(handoff, sort_keys=True)
+    elif feedback:
         status = "\n".join(f"- {row['name']}: {row['state']}" for row in feedback["checks"])
         instructions += "\n\nPrevious candidate verifier checks:\n" + status
     assignment = goal["assignment"]
@@ -59,7 +92,11 @@ def _request(goal, plan, ordinal, limit, previous, feedback=None):
 
 
 def round_outcome(execution):
+    if stop := execution.get("stop"):
+        return stop
     round_ = execution["round"]
+    if round_.get("blocker", {}).get("code") == "deadline_reached":
+        return "deadline_reached"
     if "blocker" in round_:
         return "blocked"
     if round_["state"] == "failed":
@@ -71,30 +108,59 @@ def round_outcome(execution):
     return None
 
 
-def prepare_round(journal, workspace, session, at, authority, *, limit=None, verify_rounds=False):
+def stop_expired(journal, workspace, session, at):
+    with journal.transaction(write=True) as db:
+        goal = _goal_in(db, workspace, session)
+        if goal["at"] != at or goal["state"] != "active":
+            raise GoalRevisionChanged("The goal changed before its deadline could be recorded")
+        run = goal["execution"]
+        if round_outcome(run) or not deadline_reached(run):
+            return goal
+        return _end_at_deadline(journal, db, workspace, session, goal)
+
+
+def _end_at_deadline(journal, db, workspace, session, goal):
+    run = goal["execution"]
+    round_ = run["round"]
+    if round_["state"] == "pending":
+        round_ = {**round_, "state": "expired"}
+    return _append(journal, db, workspace, session, goal, "goal.execution.ended",
+                   {**_body(goal), "execution": {**run, "round": round_, "stop": "deadline_reached"}})
+
+
+def prepare_round(journal, workspace, session, at, authority, *, limit=None, verify_rounds=False,
+                  fresh_rounds=False, deadline_seconds=None):
     """Reserve the next ordinal or return the identical pending round after a restart."""
     with journal.transaction(write=True) as db:
         goal = _goal_in(db, workspace, session)
         if goal["at"] != at or goal["state"] != "active":
             raise GoalRevisionChanged("The goal is not active at that revision. Use /goal status.")
-        plan = _live_plan(db, workspace, session, goal)
         execution = goal.get("execution")
         if execution:
-            if limit is not None or verify_rounds:
+            if round_outcome(execution):
+                return goal, None
+            if deadline_reached(execution):
+                return _end_at_deadline(journal, db, workspace, session, goal), None
+        plan = _live_plan(db, workspace, session, goal)
+        handoff = None
+        if execution:
+            if limit is not None or verify_rounds or fresh_rounds or deadline_seconds is not None:
                 raise ValueError("This goal already has a recorded round limit and route. Resume with its revision alone.")
             if authority != execution["authority"]:
                 raise JournalConflict("The original goal runner route, store, budget or tool policy changed")
             previous = execution["round"]
-            if round_outcome(execution):
-                return goal, None
             limit = execution["limit"]
+            fresh_rounds = execution.get("fresh_rounds") == 1
             if previous["state"] == "pending":
-                args, digest = _request(goal, plan, previous["ordinal"], limit, previous["source"], previous.get("feedback"))
+                args, digest = _request(goal, plan, previous["ordinal"], limit, previous["source"],
+                                        previous.get("feedback"), fresh=fresh_rounds)
                 if digest != previous["request_sha256"]:
                     raise JournalConflict("The pending goal round prompt differs from its recorded request")
                 return goal, args
             ordinal, source = previous["ordinal"] + 1, f"{previous['batch']}/1"
             feedback = previous.get("verification")
+            if fresh_rounds:
+                handoff, source = {"source_id": source, "generation": previous["generation"]}, None
         else:
             if type(limit) is not int or not 1 <= limit <= MAX_ROUNDS:
                 raise ValueError(f"Choose between 1 and {MAX_ROUNDS} goal rounds")
@@ -102,13 +168,18 @@ def prepare_round(journal, workspace, session, at, authority, *, limit=None, ver
                 raise JournalConflict("The goal needs a worktree without an assigned swarm writer")
             ordinal, source = 1, None
             feedback = None
-        args, digest = _request(goal, plan, ordinal, limit, source, feedback)
+        args, digest = _request(goal, plan, ordinal, limit, source, feedback, fresh=fresh_rounds)
         round_ = {"ordinal": ordinal, "source": source, "state": "pending", "at": at + 1,
                   "batch": uuid5(UUID(goal["id"]), f"round:{ordinal}").hex, "request_sha256": digest}
         if feedback:
             round_["feedback"] = feedback
+        if handoff:
+            round_["handoff"] = handoff
         run = {**(execution or {}), "limit": limit, "authority": authority, "round": round_}
-        if verify_rounds:
+        if execution is None and fresh_rounds:
+            seconds = fresh_deadline_seconds(True, deadline_seconds, limit)
+            run.update(fresh_rounds=1, deadline=time.time() + seconds)
+        if verify_rounds or fresh_rounds:
             run["verify_rounds"] = True
         goal = _append(journal, db, workspace, session, goal, "goal.round.opened", {**_body(goal), "execution": run})
         return goal, args
@@ -135,6 +206,8 @@ def require_goal_effect(db, receipt, effect, *, opened=None, current=False):
         if (goal["at"] != receipt.goal_at or goal["state"] != "active" or goal["id"] != effect["goal"]
             or goal["execution"]["round"] != original["execution"]["round"]):
             raise GoalRevisionChanged("The goal changed before the worker could be admitted")
+        if deadline_reached(goal["execution"]):
+            raise GoalDeadlineReached("The goal execution deadline elapsed")
         _live_plan(db, workspace, session, goal)
     if opened is None:
         return
@@ -152,6 +225,9 @@ def require_goal_effect(db, receipt, effect, *, opened=None, current=False):
         or opened.get("budget_id") != authority["budget"] or not opened.get("worker_transport")
         or contract_digest(opened.get("policy")) != authority["policy_sha256"]
         or contract_digest(opened.get("worktree_catalog")) != authority["catalog_sha256"]
+        or opened.get("goal_worktree_handoff") != expected.get("handoff")
+        or opened.get("goal_deadline") != run.get("deadline")
+        or ("deadline" in run and opened["generation_deadline"] > run["deadline"])
         or [source["source_id"] for source in opened.get("continuations", [])] != ([expected["source"]] if expected["source"] else [])
         or any(key in opened for key in ("fork", "steering", "nested_binding", "peer_group", "peer_messages", "worker_compaction"))
     ):

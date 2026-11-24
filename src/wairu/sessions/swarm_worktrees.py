@@ -56,10 +56,19 @@ def worker_settlement(binding, result):
     return checkpoint
 
 
+def goal_handoff_source(handoff) -> bool:
+    return (
+        isinstance(handoff, dict) and set(handoff) == {"source_id", "generation"}
+        and isinstance(handoff["source_id"], str) and re.fullmatch(r"[a-f0-9]{32}/1", handoff["source_id"]) is not None
+        and type(handoff["generation"]) is int and handoff["generation"] > 0
+    )
+
+
 def member_worktrees(manifest):
     bindings = manifest.get("member_worktrees")
+    handoff = manifest.get("goal_worktree_handoff")
     if bindings is None:
-        if "worktree_binding" in manifest:
+        if "worktree_binding" in manifest or "goal_worktree_handoff" in manifest:
             raise ValueError("Missing worktree assignments")
         return []
     if (
@@ -75,13 +84,18 @@ def member_worktrees(manifest):
         raise ValueError("Invalid recorded swarm worktree binding")
     seen = set()
     sources = manifest.get("continuations", [])
+    if "goal_worktree_handoff" in manifest and (
+        not goal_handoff_source(handoff) or len(bindings) != 1 or not bindings[0] or sources
+        or not (manifest.get("parent_effect") or {}).get("goal") or "fork" in manifest
+    ):
+        raise ValueError("Invalid fresh goal worktree handoff")
     for member, binding in enumerate(bindings, 1):
         if binding is None:
             continue
         if (
             not isinstance(binding, dict)
             or set(binding) - {"checkpoint"} != {"assignment", "path", "branch", "base", "owned_paths", "common"}
-            or ("checkpoint" in binding) != (isinstance(sources, list) and member <= len(sources))
+            or ("checkpoint" in binding) != (bool(handoff) or (isinstance(sources, list) and member <= len(sources)))
             or ("checkpoint" in binding and not _valid_checkpoint(binding["checkpoint"]))
             or not all(isinstance(binding[key], str) for key in ("assignment", "path", "branch", "base", "common"))
             or not ASSIGNMENT_ID.fullmatch(binding["assignment"])
@@ -97,7 +111,7 @@ def member_worktrees(manifest):
     return bindings
 
 
-def reserve_worktrees(db, batch, bindings, sources):
+def reserve_worktrees(db, batch, bindings, sources, *, goal_handoff=None):
     db.execute("""CREATE TABLE IF NOT EXISTS swarm_worktree_owners (
         assignment TEXT PRIMARY KEY, batch TEXT NOT NULL REFERENCES streams(id), member INTEGER NOT NULL
     )""")
@@ -105,8 +119,8 @@ def reserve_worktrees(db, batch, bindings, sources):
         if binding:
             require_active_assignment(db, binding["assignment"])
         if binding and "checkpoint" in binding:
-            source = sources[member - 1]
-            _transfer_worktree(db, batch, member, binding, source)
+            source = goal_handoff if goal_handoff is not None else sources[member - 1]
+            _transfer_worktree(db, batch, member, binding, source, fresh=goal_handoff is not None)
         elif binding and not db.execute(
             "INSERT INTO swarm_worktree_owners VALUES (?,?,?) ON CONFLICT DO NOTHING",
             (binding["assignment"], batch, member),
@@ -119,7 +133,7 @@ def reserve_worktrees(db, batch, bindings, sources):
         BEGIN SELECT RAISE(ABORT,'This batch requires its original worktree binding'); END""")
 
 
-def _transfer_worktree(db, batch, member, binding, source):
+def _settled_worktree(db, source):
     prior_batch, prior_member = member_ref(source["source_id"])
     opening = db.execute("SELECT body FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'", (prior_batch,)).fetchone()
     settled = db.execute(
@@ -128,12 +142,37 @@ def _transfer_worktree(db, batch, member, binding, source):
     ).fetchone()
     if not opening or not settled:
         raise ValueError("The original writer has no settled assignment")
-    prior = member_worktrees(json.loads(opening["body"]))
+    manifest = json.loads(opening["body"])
+    prior = member_worktrees(manifest)
     previous = prior[prior_member - 1] if 0 < prior_member <= len(prior) else None
-    if not previous or ({k: v for k, v in previous.items() if k != "checkpoint"} !=
-                        {k: v for k, v in binding.items() if k != "checkpoint"}):
+    if not previous:
+        raise ValueError("The original writer has no settled assignment")
+    return previous, worker_settlement(previous, json.loads(settled["body"])["result"]), manifest
+
+
+def bind_goal_handoff(manager, workspace, parent, assignment, source, catalog):
+    prior_batch, _ = member_ref(source["source_id"])
+    with manager.journal.transaction() as db:
+        db.execute("BEGIN")
+        if not db.execute("SELECT 1 FROM streams WHERE id=? AND workspace=? AND parent=? AND category='swarm'",
+                          (prior_batch, workspace, parent)).fetchone():
+            raise ValueError("The preceding goal worker is outside this workspace or session")
+        previous, checkpoint, manifest = _settled_worktree(db, source)
+        if previous["assignment"] != assignment or manifest["worktree_catalog"] != catalog:
+            raise ValueError("The preceding goal writer's assignment or tool catalog changed")
+    result = manager.continue_worker(previous, checkpoint)
+    if result["checkpoint"] != checkpoint:
+        raise ValueError("The fresh goal worker requires the exact settled checkout")
+    return result
+
+
+def _transfer_worktree(db, batch, member, binding, source, *, fresh=False):
+    prior_batch, prior_member = member_ref(source["source_id"])
+    previous, checkpoint, _ = _settled_worktree(db, source)
+    if {k: v for k, v in previous.items() if k != "checkpoint"} != {k: v for k, v in binding.items() if k != "checkpoint"}:
         raise ValueError("The continued writer's worktree assignment changed")
-    if worker_settlement(previous, json.loads(settled["body"])["result"])["content_sha256"] != binding["checkpoint"]["content_sha256"]:
+    if (checkpoint["content_sha256"] != binding["checkpoint"]["content_sha256"]
+            or (fresh and checkpoint != binding["checkpoint"])):
         raise ValueError("The continued writer's checkout does not match its sealed result")
     if not db.execute(
         "UPDATE swarm_worktree_owners SET batch=?, member=? WHERE assignment=? AND batch=? AND member=?",

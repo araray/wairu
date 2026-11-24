@@ -6,11 +6,13 @@ import re
 import shutil
 import stat
 import tempfile
+import time
 from pathlib import Path
 from uuid import UUID, uuid5
 
 from wairu.git_environment import repository_environment
 from wairu.plugins.builtin.shell import run_local_command
+from wairu.sessions.goal_rounds import GoalDeadlineReached, deadline_reached
 from wairu.sessions.journal import JournalConflict, JournalWriter
 from wairu.sessions.swarm_worktrees import member_worktrees, worker_settlement
 from wairu.sessions.verified_goals import GoalRevisionChanged, _goal_in, _require_plan
@@ -132,9 +134,11 @@ async def _inspect(function, *args):
         raise
 
 
-def _authorize(db, workspace, session, goal):
+def _authorize(db, workspace, session, goal, *, check_deadline=False):
     if _goal_in(db, workspace, session) != goal:
         raise GoalRevisionChanged("The goal changed before the candidate check could be admitted")
+    if check_deadline and deadline_reached(goal["execution"]):
+        raise GoalDeadlineReached("The goal execution deadline elapsed")
     require_active_assignment(db, goal["assignment"])
     pin = goal["plan"]
     _require_plan(db, workspace, session, pin["revision"], pin["digest"], at=pin["at"])
@@ -144,6 +148,9 @@ async def _run_check(writer, goal, check, context):
     worktrees, binding, manifest, checkpoint, proof = context
     name = check["name"]
     admission = {"name": name}
+    if deadline_reached(goal["execution"]):
+        return "deadline_reached", None
+    deadline = goal["execution"].get("deadline")
     with tempfile.TemporaryDirectory(prefix="wairu-goal-check-", ignore_cleanup_errors=True) as directory:
         checkout = Path(directory) / "candidate"
         try:
@@ -152,17 +159,27 @@ async def _run_check(writer, goal, check, context):
             return "candidate_changed", None
         except (OSError, RuntimeError, ValueError):
             return "unavailable", None
-        await writer.record(f"start/{name}", "candidate.check.started", admission,
-                            before_insert=lambda db: _authorize(db, writer.workspace, writer.parent, goal))
         try:
-            result = await run_local_command(check["argv"], timeout_seconds=check["timeout_seconds"],
+            await writer.record(f"start/{name}", "candidate.check.started", admission, before_insert=lambda db: _authorize(
+                db, writer.workspace, writer.parent, goal, check_deadline=True,
+            ))
+        except GoalDeadlineReached:
+            return "deadline_reached", None
+        timeout = check["timeout_seconds"]
+        remaining = deadline - time.time() if deadline is not None else timeout
+        try:
+            if remaining <= 0:
+                raise GoalDeadlineReached("The goal execution deadline elapsed before the verifier started")
+            result = await run_local_command(check["argv"], timeout_seconds=min(timeout, remaining),
                                              output_limit=_VERIFIER_PREVIEW_LIMIT, cwd=checkout,
                                              env=repository_environment())
+        except GoalDeadlineReached:
+            result = {"state": "deadline_reached"}
         except (OSError, ValueError) as exc:
             result = {"state": "unavailable", "stderr": str(exc)[:_VERIFIER_PREVIEW_LIMIT]}
         else:
             if result["timed_out"]:
-                result["state"] = "timed_out"
+                result["state"] = "deadline_reached" if remaining < timeout else "timed_out"
             elif not await _inspect(_preserved, checkout, checkpoint["head"], inputs):
                 result["state"] = "snapshot_changed"
             else:

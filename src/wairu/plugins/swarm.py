@@ -75,7 +75,13 @@ from wairu.sessions.swarm_streams import (
 )
 from wairu.sessions.swarm_submissions import OperatorSubmission, operator_manifest
 from wairu.sessions.swarm_wake import block_wake, list_wakes, read_wake, request_wake, wake_compaction
-from wairu.sessions.swarm_worktrees import ASSIGNMENT_ID, WorkerCheckout, member_worktrees, worker_settlement
+from wairu.sessions.swarm_worktrees import (
+    ASSIGNMENT_ID,
+    WorkerCheckout,
+    bind_goal_handoff,
+    member_worktrees,
+    worker_settlement,
+)
 from wairu.sessions.verified_goals import GoalConversationBusy, GoalRevisionChanged
 from wairu.sessions.worktrees import Worktrees
 
@@ -824,7 +830,8 @@ class LocalSwarm:
             items.append(member["item"])
         return sources, routes, items, packets, writers
 
-    async def _worktree_assignments(self, receipt, writers, fresh, count, continued, worker_store, *, target=None):
+    async def _worktree_assignments(self, receipt, writers, fresh, count, continued, worker_store, *, target=None,
+                                    goal_handoff=None):
         from wairu.subagents import subagent_system_prompt
 
         if not (self.guarded_streams or worker_store):
@@ -844,12 +851,17 @@ class LocalSwarm:
                 raise ValueError("The continued writer's session store changed")
             bindings[ordinal - 1] = await asyncio.to_thread(manager.continue_worker, binding, previous)
         for ordinal, assignment in enumerate(fresh, continued + 1):
-            if assignment is not None:
+            if goal_handoff:
+                bindings[ordinal - 1] = await asyncio.to_thread(
+                    bind_goal_handoff, manager, receipt.workspace, receipt.parent, assignment, goal_handoff, catalog,
+                )
+            elif assignment is not None:
                 bindings[ordinal - 1] = await asyncio.to_thread(manager.bind_worker, assignment, target=target)
         checkouts = {ordinal: WorkerCheckout(manager, binding) for ordinal, binding in enumerate(bindings, 1) if binding}
         system = subagent_system_prompt() + "\n\nUse paths relative to your assigned Git worktree. Leave changes in the worktree for review."
         return checkouts, worktree_scope, {
             "member_worktrees": bindings, "worktree_catalog": catalog, "worktree_system": system,
+            **({"goal_worktree_handoff": goal_handoff} if goal_handoff else {}),
             "worktree_binding": contract_digest({"members": bindings, "catalog": catalog, "system": system}),
         }
 
@@ -895,6 +907,8 @@ class LocalSwarm:
         _wake_request: str | None = None,
         _parent_effect: dict | None = None,
         _goal_at: int | None = None,
+        _goal_handoff: dict | None = None,
+        _goal_deadline: float | None = None,
         _delegating_worker: RecordedWorker | None = None,
         _delegated_system: str | None = None,
         _operator_submission: OperatorSubmission | None = None,
@@ -904,6 +918,8 @@ class LocalSwarm:
             return {"ok": False, "error": reason}
         workflow_review = (_parent_effect or {}).get("review")
         goal_round = (_parent_effect or {}).get("goal")
+        if not goal_round and (_goal_handoff is not None or _goal_deadline is not None):
+            raise ValueError("Fresh worktree handoffs require a recorded goal round")
         tower_launch = _operator_submission is not None and _operator_submission.tower_plan is not None
         nested_parent = _parent_effect if _delegating_worker else None
         if self.task_board and (not _parent_effect or "turn" not in _parent_effect or workflow_review
@@ -1071,7 +1087,7 @@ class LocalSwarm:
                         target = plan["base"], plan["head"]
                     checkout_mounts, worktree_scope, worktree_manifest = await self._worktree_assignments(
                         receipt, writers, member_worktrees if assignments else [], len(items), len(sources), worker_store,
-                        target=target,
+                        target=target, goal_handoff=_goal_handoff,
                     )
                 role_manifest = {}
                 if any(packets) or any(selected_roles):
@@ -1139,6 +1155,8 @@ class LocalSwarm:
 
                     duration = ROUND_SECONDS
                 deadline = time.time() + duration
+                if _goal_deadline is not None:
+                    deadline = min(deadline, _goal_deadline)
                 controls = self._can_stop_members()
                 steering = not (workflow_review or goal_round) and (guarded or self._can_steer())
                 ordinals = list(range(1, len(items) + 1))
@@ -1191,6 +1209,7 @@ class LocalSwarm:
                         ),
                         **({"pool_binding": contract_digest({"member_routes": route_records})} if pooled else {}),
                         "generation_deadline": deadline,
+                        **({"goal_deadline": _goal_deadline} if _goal_deadline is not None else {}),
                         **({"steering": 1} if steering else {}),
                         **({"peer_messages": peers} if peers else {}),
                         **({"peer_group": group} if group else {}),
@@ -1494,6 +1513,8 @@ class LocalSwarm:
 
                     duration = ROUND_SECONDS
                 deadline = attached["generation_deadline"] if attached else time.time() + duration
+                if goal_round and "goal_deadline" in manifest:
+                    deadline = min(deadline, manifest["goal_deadline"])
                 if deadline <= time.time():
                     raise ValueError("The admitted swarm generation deadline elapsed")
                 controls = self._can_stop_members()

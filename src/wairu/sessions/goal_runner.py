@@ -15,10 +15,13 @@ from wairu.sessions.coding_pool import checked_destination
 from wairu.sessions.coding_receipts import pending_interactive
 from wairu.sessions.goal_rounds import (
     MAX_ROUNDS,
+    deadline_reached,
     effect_for,
+    fresh_deadline_seconds,
     prepare_round,
     round_outcome,
     settle_round,
+    stop_expired,
 )
 from wairu.sessions.journal import JournalWriter, contract_digest
 from wairu.sessions.spending import BudgetLedger
@@ -48,11 +51,11 @@ async def goal_model_client(config_path, instance, model):
         await client.close()
 
 
-def select_goal_run(goal, at, *, limit, route, budget, verify_rounds=False):
+def select_goal_run(goal, at, *, limit, route, budget, verify_rounds=False, fresh_rounds=False, deadline_seconds=None):
     if goal["at"] != at or goal["state"] != "active":
         raise GoalRevisionChanged("The goal is not active at that revision. Use /goal status.")
     if execution := goal.get("execution"):
-        if verify_rounds or any(value is not None for value in (limit, route, budget)):
+        if verify_rounds or fresh_rounds or any(value is not None for value in (limit, route, budget, deadline_seconds)):
             raise ValueError("This goal already has a recorded round limit and route. Resume with its revision alone.")
         route = execution["authority"]["route"]["grant"]
         budget = execution["authority"]["budget"]
@@ -63,6 +66,7 @@ def select_goal_run(goal, at, *, limit, route, budget, verify_rounds=False):
         if type(limit) is not int or not 1 <= limit <= MAX_ROUNDS:
             raise ValueError(f"Choose between 1 and {MAX_ROUNDS} goal rounds")
         split_route(route)
+        fresh_deadline_seconds(fresh_rounds, deadline_seconds, limit)
     return route, budget, None
 
 
@@ -71,6 +75,8 @@ async def _while_busy(journal, workspace, session, at, local_idle):
         goal = await asyncio.to_thread(read_verified_goal, journal, workspace, session)
         if goal["at"] != at or goal["state"] != "active":
             return goal
+        if deadline_reached(goal.get("execution")):
+            return None
         if local_idle() and not await asyncio.to_thread(pending_interactive, journal, workspace, session):
             return None
         await asyncio.sleep(0.20)
@@ -120,7 +126,12 @@ async def _drive_round(swarm, journal, workspace, session, goal, arguments):
     if sealed is not None:
         return sealed, None
     if not admitted:
-        outcome = await swarm.run(**arguments, _parent_effect=effect, _goal_at=goal["at"])
+        execution = goal["execution"]
+        fresh = {"_goal_handoff": execution["round"].get("handoff"), "_goal_deadline": execution["deadline"]} if (
+            "deadline" in execution
+        ) else {}
+        outcome = await swarm.run(**arguments, _parent_effect=effect, _goal_at=goal["at"],
+                                  **fresh)
     else:
         sealed = await swarm.reconcile_recorded_parent(effect)
         if sealed is not None:
@@ -134,17 +145,25 @@ async def _drive_round(swarm, journal, workspace, session, goal, arguments):
 
 
 async def run_verified_goal(client_factory, journal, workspace, session, at, *, limit, route, budget, config,
-                            local_idle=None, verify_rounds=False):
+                            local_idle=None, verify_rounds=False, fresh_rounds=False, deadline_seconds=None):
     """Run an explicit operator invocation under the per-session goal coordinator lease."""
     lease = JournalWriter(journal, workspace, session, "verified-goal", _stream(workspace, session))
     with lease.claim():
         goal = await asyncio.to_thread(read_verified_goal, journal, workspace, session)
         route, budget, outcome = select_goal_run(goal, at, limit=limit, route=route, budget=budget,
-                                                verify_rounds=verify_rounds)
+                                                verify_rounds=verify_rounds, fresh_rounds=fresh_rounds,
+                                                deadline_seconds=deadline_seconds)
         if outcome:
             return {"goal": goal, "outcome": outcome}
         if local_idle is not None and (changed := await _while_busy(journal, workspace, session, at, local_idle)):
             return {"goal": changed, "outcome": "disarmed"}
+
+        async def record_expiry():
+            expired = await asyncio.to_thread(stop_expired, journal, workspace, session, at)
+            return {"goal": expired, "outcome": round_outcome(expired["execution"])}
+
+        if deadline_reached(goal.get("execution")):
+            return await record_expiry()
         if "execution" not in goal:
             worktrees = await asyncio.to_thread(Worktrees, journal, Path(workspace))
             await asyncio.to_thread(worktrees.bind_worker, goal["assignment"])
@@ -164,18 +183,24 @@ async def run_verified_goal(client_factory, journal, workspace, session, at, *, 
                         goal, arguments = await asyncio.to_thread(
                             prepare_round, journal, workspace, session, at, authority, limit=limit,
                             verify_rounds=verify_rounds,
+                            fresh_rounds=fresh_rounds, deadline_seconds=deadline_seconds,
                         )
                         if arguments is None:
                             return {"goal": goal, "outcome": round_outcome(goal["execution"])}
                         at, limit = goal["at"], None
-                        verify_rounds = False  # Subsequent rounds use the enrolled policy.
+                        verify_rounds = fresh_rounds = False  # Subsequent rounds use the enrolled policy.
+                        deadline_seconds = None
                     if local_idle is not None and (changed := await _while_busy(journal, workspace, session, at, local_idle)):
                         return {"goal": changed, "outcome": "disarmed"}
+                    if deadline_reached(goal["execution"]):
+                        return await record_expiry()
                     sealed, error = await _drive_round(swarm, journal, workspace, session, goal, arguments)
                 except GoalConversationBusy:
                     if local_idle is None:
                         raise
                     continue
+                if deadline_reached(goal["execution"]) and (sealed is None or not sealed["ok"]):
+                    return await record_expiry()
                 if sealed is None:
                     status = await asyncio.to_thread(read_verified_goal, journal, workspace, session)
                     return {"goal": status, "outcome": "pending", "reason": error}

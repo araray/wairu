@@ -1005,6 +1005,8 @@ def goal(
     route: Optional[str] = typer.Option(None, "--route", help="Configured INSTANCE/MODEL for the first goal run."),
     budget: Optional[str] = typer.Option(None, "--budget", help="Workspace spending budget for the first goal run."),
     verify_rounds: bool = typer.Option(False, "--verify-rounds", help="Run the enrolled verifier against each settled candidate."),
+    fresh_rounds: bool = typer.Option(False, "--fresh-rounds", help="Start each verified round with a fresh worker."),
+    deadline_seconds: Optional[int] = typer.Option(None, "--deadline-seconds", help="Total wall-clock limit for fresh rounds."),
 ) -> None:
     """
     Manage goals.
@@ -1039,10 +1041,11 @@ def goal(
 
         if not session or not goal_text or operands:
             raise typer.BadParameter("Use goal run AT --session SESSION")
-        goal_run_command(ctx.obj or {}, default_journal(), session, goal_text, rounds, route, budget, verify_rounds)
+        goal_run_command(ctx.obj or {}, default_journal(), session, goal_text, rounds, route, budget, verify_rounds,
+                         fresh_rounds=fresh_rounds, deadline_seconds=deadline_seconds)
         return
-    if verify_rounds or any(value is not None for value in (rounds, route, budget)):
-        raise typer.BadParameter("--rounds, --route, --budget and --verify-rounds apply to goal run")
+    if verify_rounds or fresh_rounds or any(value is not None for value in (rounds, route, budget, deadline_seconds)):
+        raise typer.BadParameter("Round, route, budget and deadline options apply to goal run")
     if action == "checks":
         from wairu.sessions.goal_candidate_checks import read_candidate_check
 

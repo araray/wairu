@@ -361,6 +361,20 @@ Copy the candidate verification ID from goal status or history to inspect the
 local receipt and its captured output. After reviewing a passing candidate,
 commit it and run `worktree verify-profile` before recording `goal complete`.
 
+##### Give each goal round a fresh worker
+
+```sh
+wairu goal run AT --session SESSION --rounds 3 --route INSTANCE/MODEL \
+  --budget BUDGET --fresh-rounds --deadline-seconds 600
+```
+
+Use the same flags with `/goal run AT` in a recorded AVUI or ACP session.
+Each round opens a fresh worker conversation in the assigned worktree. After
+a failing check, the next worker receives the accepted plan, exact candidate
+identity and named check outcomes. `--fresh-rounds` enables candidate
+verification. As with other verified goals, commit and verify a passing
+candidate to complete the goal. [Fresh rounds contract](docs/FRESH_GOAL_ROUNDS.md)
+
 ##### Waive a goal criterion
 
 Run `goal complete` to record the current check results. To accept the
