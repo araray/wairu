@@ -70,6 +70,59 @@ async def test_composer_can_submit_review_and_decide_exact_pending_request():
     assert list(b.content for b in host.model.blocks).count("Checking.") == 2
 
 
+async def test_side_question_cancel_restores_the_same_main_approval(monkeypatch):
+    from avui.runtime import EventEmitter, VirtualClock
+
+    from wairu.repl import side_chat
+
+    entered, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def ask(question, *, on_token, on_tool_activity):
+        assert question == "Check the earlier answer"
+        on_token("Side draft")
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(side_chat, "SideConversation", lambda _: SimpleNamespace(ask=ask))
+    backend = HeadlessBackend(HeadlessConfig(Size(95, 24)))
+    session = ReviewSession()
+    host = WairuAvui(session, backend)
+    run = asyncio.create_task(host.run())
+
+    async def submit(composer, command):
+        await wait_for(lambda: composer.tree is not None and not composer.submission_pending)
+        composer.set_text(command)
+        assert composer.submit()
+
+    try:
+        await wait_for(lambda: getattr(session, "ui", None) is host)
+        await submit(host.composer, "file.py")
+        await wait_for(lambda: host.pending is not None)
+        approval, turn = host.pending, host.turn
+        await submit(host.composer, "/btw Check the earlier answer")
+        await asyncio.wait_for(entered.wait(), 4)
+        side = host.side_chat
+        await wait_for(lambda: "Side conversation" in backend.plain_text())
+        assert "Main chat needs approval" in side.attention.text
+        await submit(side.composer, "/cancel")
+        await asyncio.wait_for(cancelled.wait(), 4)
+        assert side.task.cancelled() and host.turn is turn and not turn.done()
+        assert host.pending is approval and not approval.done()
+        emitter = EventEmitter(lambda: 1, VirtualClock(), "side-chat-test")
+        backend.push_event(emitter.emit("input.key.pressed", {"key": "Escape", "repeat": False}))
+        await wait_for(lambda: host.side_chat is None)
+        await submit(host.composer, "/allow 1")
+        await wait_for(turn.done)
+        assert not any("Side draft" in row.content or "earlier answer" in row.content for row in host.model.blocks)
+        assert any(row.content == "Approved." for row in host.model.blocks)
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_live_statistics_leave_the_active_stream_and_task_intact():
     from avui.runtime import EventEmitter, VirtualClock
 

@@ -3120,6 +3120,20 @@ so far. `/usage run` also shows available, held and settled amounts when the
 run has a workspace spending budget. During streaming, the report appears in
 a scrollable pane. Press Escape to hide it and keep reading the live response.
 
+#### Ask a side question
+
+`/btw [QUESTION]` opens a temporary conversation from a snapshot of the main
+chat's recent completed messages. In AVUI, it works during a running turn or a pending
+approval. Ask follow-up questions in the side pane. Use `/cancel` there to stop
+the side request, or Escape to close the pane and return to the main chat.
+The classic terminal takes one question inline, or follow-ups after a bare `/btw`.
+Submit a blank line to return to the main prompt.
+
+Side questions can search and read files in the current workspace when the
+session permits those tools. They use the selected model route and report
+their usage in the pane. A budgeted run charges side requests to the same
+workspace budget. Side messages stay in memory until you close the pane.
+
 #### Start, name, and export conversations
 
 - `/new` opens an empty conversation in the same terminal. It keeps the

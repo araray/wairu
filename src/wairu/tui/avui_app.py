@@ -114,6 +114,7 @@ class WairuAvui:
         self.job_output = None
         self.managed_jobs = None
         self.session_browser = None
+        self.side_chat = None
         self.session_selection = None
         self.foreground_job_id = None
         self.turn: asyncio.Task | None = None
@@ -239,6 +240,8 @@ class WairuAvui:
             self.question_inbox.attention.set_text("Current turn needs approval · F8 returns to chat")
         if self.swarm_board:
             self.swarm_board.attention.set_text("Chat needs approval · Esc returns to chat")
+        if self.side_chat:
+            self.side_chat.attention.set_text("Main chat needs approval · Esc returns to chat")
         review = getattr(context, "review_arguments", None) or arguments
         details = json.dumps(review, ensure_ascii=False, indent=2, default=str)
         diff = getattr(getattr(context, "preview", None), "diff", None)
@@ -252,6 +255,8 @@ class WairuAvui:
                 self.question_inbox.attention.set_text("")
             if self.swarm_board:
                 self.swarm_board.attention.set_text("")
+            if self.side_chat:
+                self.side_chat.attention.set_text("")
 
     async def prompt_question(self, question: dict) -> dict:
         self._settle_stream(TranscriptStatus.COMPLETE)
@@ -268,6 +273,8 @@ class WairuAvui:
             self.question_inbox.attention.set_text("Current turn is waiting for an answer · F8 returns to chat")
         if self.swarm_board:
             self.swarm_board.attention.set_text("Chat needs an answer · Esc returns to chat")
+        if self.side_chat:
+            self.side_chat.attention.set_text("Main chat needs an answer · Esc returns to chat")
         try:
             return await future
         finally:
@@ -282,6 +289,8 @@ class WairuAvui:
                 self.question_inbox.attention.set_text("")
             if self.swarm_board:
                 self.swarm_board.attention.set_text("")
+            if self.side_chat:
+                self.side_chat.attention.set_text("")
 
     def submit(self, draft: str, done: Callable[[bool, str], None]) -> None:
         command = draft.strip()
@@ -317,6 +326,13 @@ class WairuAvui:
         elif self.route_picker is not None:
             done(False, "Finish or close the model picker")
             return
+        elif token == "btw":
+            parts = command.split(maxsplit=1)
+            try:
+                self._open_side_chat(parts[1] if len(parts) == 2 else "")
+            except ValueError as exc:
+                done(False, str(exc))
+                return
         elif token in {"status", "s", "usage"}:
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
@@ -564,7 +580,33 @@ class WairuAvui:
     def _inspection_open(self):
         return any(view is not None for view in (self.picker, self.evidence, self.trace_browser, self.question_inbox,
                                                 self.swarm_board, self.job_output, self.managed_jobs, self.session_browser,
-                                                self.route_picker))
+                                                self.route_picker, self.side_chat))
+
+    def _open_side_chat(self, question):
+        from wairu.repl.side_chat import SideConversation, validate_question
+        from wairu.tui.side_chat import SideChatView
+
+        if question:
+            question = validate_question(question)
+        view = SideChatView(SideConversation(self.session), self._close_side_chat)
+        self._mount_view(view, view.composer)
+        self.side_chat = view
+        if self.pending is not None and not self.pending.done():
+            view.attention.set_text("Main chat needs approval · Esc returns to chat")
+        elif self.pending_question is not None and not self.pending_question[1].done():
+            view.attention.set_text("Main chat needs an answer · Esc returns to chat")
+        if question:
+            view.start(question)
+
+    def _close_side_chat(self):
+        if self.side_chat is None or self.surface.tree is None:
+            return
+        view, self.side_chat = self.side_chat, None
+        view.cancel()
+        self._unmount_view(view)
+        cleanup = asyncio.create_task(view.shutdown())
+        self.member_actions.add(cleanup)
+        cleanup.add_done_callback(self.member_actions.discard)
 
     def _open_route_picker(self, provider_only=False, worker=False):
         from wairu.tui.route_picker import RoutePicker
@@ -728,6 +770,14 @@ class WairuAvui:
 
     def _terminal_shortcut(self, context):
         key = context.event.payload.get("key")
+        if key in ("Esc", "Escape") and self.side_chat is not None:
+            context.mark_handled()
+            context.prevent_default()
+            context.stop_propagation()
+            asyncio.get_running_loop().call_soon(self._close_side_chat)
+            return
+        if self.side_chat is not None:
+            return
         if key in ("Esc", "Escape") and self._stream_report is not None and self.root.visibility is Visibility.VISIBLE:
             self._close_stream_report()
             context.mark_handled()
@@ -1378,6 +1428,8 @@ class WairuAvui:
                 await self.route_picker_cleanup
             if self.question_inbox is not None:
                 await self.question_inbox.shutdown()
+            if self.side_chat is not None:
+                await self.side_chat.shutdown()
             if self.pending is not None and not self.pending.done():
                 self.pending.set_result(False)
             if self.turn is not None:

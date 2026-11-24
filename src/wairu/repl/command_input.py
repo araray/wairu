@@ -4,6 +4,7 @@ from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.history import FileHistory
 
 CREDENTIAL_COMMANDS = frozenset({"auth", "login", "logout"})
+PRIVATE_HISTORY_COMMANDS = CREDENTIAL_COMMANDS | {"btw"}
 
 
 def command_token(line: str) -> str:
@@ -29,11 +30,11 @@ def credential_command_has_extra_input(line: str) -> bool:
 
 class OperatorHistory(FileHistory):
     def append_string(self, string):
-        if not is_credential_command(string):
+        if command_token(string) not in PRIVATE_HISTORY_COMMANDS:
             super().append_string(string)
 
     def load_history_strings(self):
-        return (line for line in super().load_history_strings() if not is_credential_command(line))
+        return (line for line in super().load_history_strings() if command_token(line) not in PRIVATE_HISTORY_COMMANDS)
 
 
 class SlashCompleter(Completer):

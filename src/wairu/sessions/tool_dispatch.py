@@ -45,6 +45,7 @@ import time
 import uuid
 from collections.abc import Iterable
 from contextlib import aclosing, contextmanager, nullcontext
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from itertools import groupby
@@ -1272,6 +1273,8 @@ class ToolDispatcher:
             with a single ``"[N older turns elided]"`` marker.  When ``None``
             (default, REPL mode), the legacy persistent-session behaviour is
             unchanged.
+        initial_history: Completed text messages to seed an in-memory context
+            window. The window policy selects the history sent on each call.
         on_token: Optional callback receiving each text delta of a streamed
             response (F2).  Streaming is only used for chats issued WITHOUT
             tool schemas — llmcore's tool-call plumbing is non-streaming
@@ -1341,6 +1344,7 @@ class ToolDispatcher:
         defer_pending_approvals: bool = True,
         retry_policy: Optional[RetryPolicy] = None,
         context_window: Optional[ContextWindowPolicy] = None,
+        initial_history: Iterable[HistoryTurn] = (),
         on_token: Optional[TokenCallback] = None,
         on_stream_preview: Callable[[str], None] | None = None,
         on_tool_activity: Optional[ToolActivityCallback] = None,
@@ -1425,7 +1429,9 @@ class ToolDispatcher:
         self._system_message_sent = False
         # C-1: dispatcher-managed bounded history (windowed mode only).
         self._context_window = context_window
-        self._history: list[HistoryTurn] = []
+        self._history: list[HistoryTurn] = list(initial_history)
+        if self._history and context_window is None:
+            raise ValueError("Initial history requires an in-memory context window")
         self._dropped_turns = 0
         # PR-1: collisions already warned about (one warning per shadowed tool).
         self._collision_warned: set[str] = set()
@@ -1607,6 +1613,20 @@ class ToolDispatcher:
             already dropped (first definition wins).
         """
         return self._aggregate_tools()
+
+    def local_tool_snapshot(self) -> list[Any]:
+        """Copy the permitted direct tools without listing or changing live sources."""
+        direct = {}
+        for definition in self._tools:
+            if self._is_tool_allowed(definition.name):
+                direct.setdefault(definition.name, definition)
+        selected = [
+            replace(definition, parameters=deepcopy(definition.parameters))
+            for definition in direct.values()
+        ]
+        if self._rune_catalog is not None:
+            self._rune_catalog.apply_catalog_policy(selected)
+        return selected
 
     def recorded_task_policy(self, entries=None):
         from wairu.sessions.session_tasks import TASK_READ, TASK_WRITE, task_policy
@@ -2231,7 +2251,7 @@ class ToolDispatcher:
         tools_executed: list[dict[str, Any]] = []
         pending_approvals: list[dict[str, Any]] = []
         call_owners: dict[str, set[str | None]] = {}
-        verify_owner = (not receipts or receipts.step_scoped) and self._retains_tool_requests()
+        verify_owner = (receipts.step_scoped if receipts else self._context_window is None) and self._retains_tool_requests()
         exclusive = {td.name for td, _ in tool_entries if getattr(td, "exclusive", False) is True}
         runtime_digest = ""
         repair_tools = (
@@ -2565,12 +2585,15 @@ class ToolDispatcher:
                         if verify_owner:
                             request_id = (cached.get("request_id") if cached
                                           else await self._native_request_id(tool_calls, raw_response))
-                        for wire_id in ids:
-                            prior = call_owners.get(wire_id)
-                            if prior and (not request_id or None in prior or request_id in prior):
-                                raise ValueError("duplicate tool call ID without a distinct assistant request")
-                        for wire_id in ids:
-                            call_owners.setdefault(wire_id, set()).add(request_id)
+                        # Windowed requests replay only the current native group.
+                        # Earlier results are text and cannot share its wire IDs.
+                        if receipts is not None or self._context_window is None:
+                            for wire_id in ids:
+                                prior = call_owners.get(wire_id)
+                                if prior and (not request_id or None in prior or request_id in prior):
+                                    raise ValueError("duplicate tool call ID without a distinct assistant request")
+                            for wire_id in ids:
+                                call_owners.setdefault(wire_id, set()).add(request_id)
                     elif observe_reads and not cached and any(c["name"] == "read_file_lines" for c in tool_calls):
                         # A native reader in the single-round profile can also prove its request.
                         request_id = await self._native_request_id(tool_calls, raw_response)
@@ -2776,6 +2799,8 @@ class ToolDispatcher:
                     tool.name == OUTPUT_READER_TOOL for tool in llmcore_tools or []
                 )),
             )
+            if feedback_messages is not None and self._context_window is not None:
+                feedback_messages[0] = self._windowed_tool_request(feedback_messages[0], raw_response, response_text)
             if worker_turn and cached and not recovered:
                 if checkout := worker_turn.worker.checkout:
                     await asyncio.to_thread(verify_worktree_feedback, checkout, tool_calls, round_results)
@@ -5436,6 +5461,8 @@ class ToolDispatcher:
             reserved_tokens += count_text_tokens(
                 str(getattr(extra, "content", "") or ""), model=effective_model
             )
+            if metadata := getattr(extra, "metadata", None):
+                reserved_tokens += count_text_tokens(json.dumps(metadata, default=str), model=effective_model)
         window, elided = build_history_window(
             self._history,
             policy,
@@ -5472,6 +5499,23 @@ class ToolDispatcher:
             str(response) if response else "",
         )
         return response
+
+    def _windowed_tool_request(self, message, raw, text):
+        """Echo provider-only metadata for the transient request owning this tool group."""
+        service = self.last_service or {}
+        instance = service.get("configured_instance") or service.get("provider")
+        metadata = {}
+        if raw and instance:
+            try:
+                adapter = self._llmcore.get_provider(instance)
+                replay = getattr(adapter, "assistant_replay_metadata", None)
+                if callable(replay):
+                    value = replay(raw)
+                    if isinstance(value, dict):
+                        metadata = value
+            except Exception as exc:
+                logger.debug("Windowed tool request replay unavailable (%s)", type(exc).__name__)
+        return message.model_copy(update={"content": text, "metadata": metadata})
 
     def _window_to_staged_messages(
         self,

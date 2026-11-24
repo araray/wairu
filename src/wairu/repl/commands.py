@@ -543,6 +543,38 @@ class REPLCommandHandler:
         console.clear()
         return True
 
+    @command("btw", help="Ask a side question from the completed conversation. /btw [QUESTION]")
+    async def _cmd_btw(self, args: str) -> bool:
+        from prompt_toolkit import PromptSession
+
+        from wairu.repl.side_chat import SideConversation, side_error, side_usage
+
+        if not args and (getattr(self.session, "_ui", None) is not None or not getattr(self.session, "_prompt_session", None)):
+            console.print("Use /btw QUESTION here.")
+            return True
+        try:
+            side = SideConversation(self.session)
+        except Exception as exc:
+            console.print(Text(side_error(exc), style="yellow"))
+            return True
+        prompt = None if args else PromptSession()
+        question = args
+        while True:
+            try:
+                if prompt is not None:
+                    question = (await prompt.prompt_async("Side question (blank returns to chat) > ")).strip()
+                if not question:
+                    return True
+                answer, usage = await side.ask(question)
+                console.print(Text(_escape_terminal_controls(answer)))
+                console.print(Text(side_usage(usage), style="dim"))
+            except (EOFError, KeyboardInterrupt):
+                return True
+            except Exception as exc:
+                console.print(Text(side_error(exc), style="yellow"))
+            if prompt is None:
+                return True
+
     @command("new", help="Start a fresh conversation and keep the previous one")
     async def _cmd_new(self, args: str) -> bool:
         if args.strip():
