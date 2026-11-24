@@ -67,6 +67,7 @@ async def reload_mcp_configuration(session) -> str:
     retired = [source for source in previous.values() if source not in sources]
     if not staged and not retired and sources == session._mcp_sources:
         session._config = snapshot.values
+        session._mcp_server_configs = configs
         return "MCP configuration is current."
 
     published = False
@@ -85,6 +86,7 @@ async def reload_mcp_configuration(session) -> str:
             )
         dispatcher.replace_mcp_sources(sources)
         session._mcp_sources = sources
+        session._mcp_server_configs = configs
         session._config = snapshot.values
         published = True
     finally:

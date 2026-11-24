@@ -285,6 +285,7 @@ class REPLSession:
         # F1: MCP tool sources built from [wairu.mcp.servers.*]; connected
         # lazily on first dispatcher turn and closed in cleanup().
         self._mcp_sources: list[Any] = []
+        self._mcp_server_configs: list[Any] | None = None
         # F8: Grimoire rune tool sources ([wairu.grimoire.skills]); loaded
         # lazily on first dispatcher turn and closed in cleanup(). Also the
         # optional Grimoire facade + procedural selector for /skills and the
@@ -1862,9 +1863,10 @@ class REPLSession:
         degrades to no MCP tools with a warning.
         """
         try:
-            from wairu.plugins.mcp_bridge import build_mcp_sources, load_mcp_config
+            from wairu.plugins.mcp_bridge import MCPToolSource, load_mcp_config, load_mcp_server_configs
 
-            self._mcp_sources = list(build_mcp_sources(load_mcp_config(self.config_path)))
+            self._mcp_server_configs = load_mcp_server_configs(load_mcp_config(self.config_path))
+            self._mcp_sources = [MCPToolSource(server) for server in self._mcp_server_configs if server.enabled]
         except Exception as e:
             logger.warning(f"MCP tool sources skipped: {e}")
             self._mcp_sources = []

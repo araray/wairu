@@ -1624,6 +1624,42 @@ class ToolDispatcher:
         """
         return self._aggregate_tools()
 
+    def inspect_tool_catalog(self):
+        """Project known tools and their current policy without activating sources."""
+        from wairu.plugins.base import WairuPlugin
+        from wairu.plugins.swarm import LocalSwarm
+
+        omissions = []
+        entries = self._aggregate_tools(preview_omissions=omissions, cached_only=True)
+        direct = self._rune_catalog.entries if self._rune_catalog is not None else {}
+        deferred = {tool.name for tool in self._deferred_candidates(entries, 5, schema_budget=self.tool_schema_budget)}
+        tools = []
+        observed = set()
+        for definition, source in entries:
+            if definition.name in observed:
+                continue
+            observed.add(definition.name)
+            if self._rune_catalog is not None:
+                definition = self._rune_catalog.inspect_policy(definition)
+            if type(source) is LocalSwarm:
+                origin = "swarm"
+            elif source is not None:
+                origin = getattr(source, "name", None) or type(source).__name__
+            elif definition.name in direct:
+                origin = direct[definition.name].source_label
+            else:
+                owner = getattr(definition.handler, "__self__", None)
+                origin = owner.name if isinstance(owner, WairuPlugin) else "plugins"
+            allowed = self._is_tool_allowed(definition.name)
+            tools.append({
+                "name": definition.name, "source": origin, "risk": definition.risk_level,
+                "approval": "ask" if definition.requires_approval else "no per-call prompt",
+                "exposure": "persona blocked" if not allowed else "on demand" if definition.name in deferred else "eligible",
+                "rune": definition.rune_id, "permissions": tuple(definition.permissions),
+                "description": definition.description, "execution_target": definition.execution_target,
+            })
+        return sorted(tools, key=lambda row: row["name"]), omissions
+
     def local_tool_snapshot(self) -> list[Any]:
         """Copy the permitted direct tools without listing or changing live sources."""
         direct = {}
@@ -1664,7 +1700,7 @@ class ToolDispatcher:
 
     def _aggregate_tools(
         self, *, guarded_peers: bool = False, local_only: bool = False,
-        preview_omissions: list[str] | None = None,
+        preview_omissions: list[str] | None = None, cached_only: bool = False,
     ) -> list[tuple[Any, Optional["ToolSource"]]]:
         """Aggregate tool definitions from the direct list and all sources.
 
@@ -1703,7 +1739,11 @@ class ToolDispatcher:
                     definitions = None
                     if isinstance(source, MCPToolSource):
                         definitions = source.cached_tool_definitions()
-                    elif type(source) in (RuneToolSource, RegistryToolSource, LocalSwarm):
+                    elif cached_only and type(source) is RuneToolSource:
+                        definitions = source.cached_tool_definitions()
+                    elif type(source) is LocalSwarm or (
+                        not cached_only and type(source) in (RuneToolSource, RegistryToolSource)
+                    ):
                         definitions = source.get_tool_definitions()
                     if definitions is None:
                         preview_omissions.append(f"Tool source {label} has no current local catalog")
@@ -1832,16 +1872,19 @@ class ToolDispatcher:
         patch = self._local_patch_binding(self._aggregate_tools(local_only=True), self._undo_manager.workspace)
         return await asyncio.to_thread(self._undo_manager.undo_last, resolve_patch=patch.resolve if patch else None)
 
-    def _deferred_catalog(self, entries, max_tool_rounds, *, schema_budget=0):
-        candidates = []
+    def _deferred_candidates(self, entries, max_tool_rounds, *, schema_budget):
         if (self.coding_loop and max_tool_rounds > 1 and self._is_tool_allowed(FIND_TOOLS)
                 and all(td.name != FIND_TOOLS for td, _ in entries)):
-            candidates = [
+            return [
                 td for td, source in entries if self._is_tool_allowed(td.name) and (
                     (isinstance(source, MCPToolSource) and source.deferred)
                     or (schema_budget and td.name not in EAGER_CODING_TOOLS)
                 )
             ]
+        return []
+
+    def _deferred_catalog(self, entries, max_tool_rounds, *, schema_budget=0):
+        candidates = self._deferred_candidates(entries, max_tool_rounds, schema_budget=schema_budget)
         if not schema_budget:
             return DeferredTools(candidates, self._is_tool_allowed) if candidates else None
 

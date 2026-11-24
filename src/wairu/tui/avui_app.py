@@ -382,6 +382,12 @@ class WairuAvui:
             parts = command.split(maxsplit=1)
             args = parts[1] if len(parts) == 2 else ""
             self.inspection = asyncio.create_task(self._inspect_statistics(token, args))
+        elif token == "tools":
+            if self.inspection is not None and not self.inspection.done():
+                done(False, "Inspection in progress")
+                return
+            parts = command.split(maxsplit=1)
+            self.inspection = asyncio.create_task(self._inspect_tools(parts[1] if len(parts) == 2 else ""))
         elif token == "notices":
             if len(command.split()) != 1:
                 done(False, "Use /notices")
@@ -1306,6 +1312,17 @@ class WairuAvui:
         try:
             report = await asyncio.to_thread(tower_report, args)
         except (ValueError, OSError, sqlite3.Error) as exc:
+            self._show_report(_escape_terminal_controls(str(exc)), TranscriptStatus.FAILED)
+        else:
+            self._show_report(_escape_terminal_controls(report))
+
+    async def _inspect_tools(self, args: str) -> None:
+        from wairu.repl.commands import _escape_terminal_controls
+        from wairu.repl.tool_inventory import inventory_report
+
+        try:
+            report = await asyncio.to_thread(inventory_report, self.session, args)
+        except (OSError, ValueError) as exc:
             self._show_report(_escape_terminal_controls(str(exc)), TranscriptStatus.FAILED)
         else:
             self._show_report(_escape_terminal_controls(report))

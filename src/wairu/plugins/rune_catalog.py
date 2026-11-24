@@ -42,7 +42,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Optional
 
 from wairu.plugins.base import ToolDefinition
@@ -272,6 +272,16 @@ class RuneCatalog:
                 tool_def.risk_level = record.risk_level
                 tool_def.owasp = list(record.owasp)
         return out
+
+    def inspect_policy(self, definition: ToolDefinition) -> ToolDefinition:
+        """Apply the catalog's effective rules to a copy without registering a rune."""
+        observed = replace(definition)
+        with self._lock:
+            if str(observed.name) in self._entries:
+                self.apply_catalog_policy([observed])
+            else:
+                self._apply_policy_override(observed)
+        return observed
 
     # ------------------------------------------------------------------
     # Registration

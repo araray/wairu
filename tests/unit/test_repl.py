@@ -571,39 +571,28 @@ class TestResumeCommand:
 
 
 class TestToolsCommand:
-    """F2: /tools lists the dispatcher's aggregated tool bus."""
-
-    @staticmethod
-    def _tool(name, *, risk="low", approval=False, description="does things"):
-        t = MagicMock()
-        t.name = name
-        t.risk_level = risk
-        t.requires_approval = approval
-        t.description = description
-        return t
+    """/tools describes the cached dispatcher catalog and active persona."""
 
     @pytest.mark.asyncio
     async def test_tools_lists_risk_and_approval_markers(self, capsys):
-        source = MagicMock()
-        source.name = "mcp:files"
-        dispatcher = MagicMock()
-        dispatcher.list_tool_entries.return_value = [
-            (self._tool("read_file"), None),
-            (self._tool("run_command", risk="high", approval=True), source),
-        ]
+        from wairu.plugins.base import ToolDefinition
+        from wairu.sessions.tool_dispatch import ToolDispatcher
+
         session = MagicMock()
-        session._tool_dispatcher = dispatcher
+        session._llmcore = None
+        session._tool_dispatcher = ToolDispatcher(None, "sid", tools=[
+            ToolDefinition("read_file", "Read files", {}, AsyncMock()),
+            ToolDefinition("run_command", "Run a command", {}, AsyncMock(), requires_approval=True, risk_level="high"),
+        ], tool_allow={"read_file"})
         handler = REPLCommandHandler(session)
-
         assert await handler.handle("/tools") is True
-
         out = capsys.readouterr().out
         assert "read_file" in out
-        assert "run_command" in out
-        assert "high" in out
-        assert "ask" in out  # approval marker
-        assert "mcp:files" in out  # source label
-        assert "plugins" in out  # direct-list label
+        assert "run_command" not in out and "1 persona-blocked tools" in out
+        assert await handler.handle("/tools explain run_command") is True
+        out = capsys.readouterr().out
+        assert "run_command" in out and "high" in out and "ask" in out
+        assert "persona blocked" in out and "plugins" in out
 
     @pytest.mark.asyncio
     async def test_tools_without_dispatcher(self, capsys):

@@ -1822,57 +1822,26 @@ class REPLCommandHandler:
         console.print(table)
         return True
 
-    @command("tools", help="List tools visible to the dispatcher")
+    @command(
+        "tools",
+        options=("all", "explain", "search", "sources"),
+        help=(
+            "Inspect the session tool catalog and explain availability\n"
+            "/tools all             Include persona-blocked tools\n"
+            "/tools explain TOOL    Show origin, exposure, and approval policy\n"
+            "/tools search TERMS    Search names, sources, and descriptions\n"
+            "/tools sources [SOURCE]    Show readiness or one integration's details"
+        ),
+    )
     async def _cmd_tools(self, args: str) -> bool:
-        """List every tool on the dispatcher bus with risk/approval markers (F2)."""
-        dispatcher = getattr(self.session, "_tool_dispatcher", None)
-        if dispatcher is None:
-            console.print("[yellow]Tool dispatcher not available — no tools loaded[/yellow]")
-            return True
-        try:
-            # Off the event loop: listing may lazily connect a tool source
-            # (e.g. an MCP server spawn + handshake) and block for seconds.
-            entries = await asyncio.to_thread(dispatcher.list_tool_entries)
-        except Exception as e:
-            console.print(f"[red]Failed to list tools: {e}[/red]")
-            return True
-        if not entries:
-            console.print("[dim]No tools registered[/dim]")
-            return True
+        from wairu.repl.tool_inventory import inventory_report
 
-        risk_styles = {"low": "green", "medium": "yellow", "high": "red"}
-        table = Table(title=f"Tools ({len(entries)})", box=None)
-        table.add_column("Tool", style="cyan")
-        table.add_column("Risk")
-        table.add_column("Approval")
-        table.add_column("Source", style="dim")
-        table.add_column("Description")
-        for tool_def, source in entries:
-            risk = str(getattr(tool_def, "risk_level", "unknown"))
-            style = risk_styles.get(risk, "white")
-            approval = (
-                "[yellow]⚠ ask[/yellow]"
-                if getattr(tool_def, "requires_approval", False)
-                else "[green]auto[/green]"
-            )
-            label = (
-                "plugins"
-                if source is None
-                else str(getattr(source, "name", None) or type(source).__name__)
-            )
-            description = " ".join(str(getattr(tool_def, "description", "")).split())
-            if len(description) > 60:
-                description = description[:57] + "..."
-            table.add_row(
-                str(tool_def.name),
-                f"[{style}]{risk}[/{style}]",
-                approval,
-                label,
-                description,
-            )
-        console.print()
-        console.print(table)
-        console.print()
+        try:
+            report = await asyncio.to_thread(inventory_report, self.session, args)
+        except (OSError, ValueError) as exc:
+            console.print(Text(_escape_terminal_controls(str(exc)), style="red"), soft_wrap=True)
+        else:
+            console.print(Text(_escape_terminal_controls(report)), soft_wrap=True)
         return True
 
     @command(

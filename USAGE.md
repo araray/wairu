@@ -5085,7 +5085,7 @@ message to the agent.
 | `/image <path> [msg]` | `/img` | Attach a local image to your next turn (vision models) |
 | `/persona [...]` | | Manage the active [persona](#personas--skills) |
 | `/resume [n\|id]` | | List recent llmcore sessions or re-attach to one |
-| `/tools` | | List the tools visible to the dispatcher |
+| `/tools` | `all`, `explain TOOL`, `search TERMS`, `sources [SOURCE]` | Inspect known tools, policy, and integration readiness |
 | `/undo` | | Revert the most recent file mutation |
 | `/cost` | | Token usage and estimated cost for the session |
 | `/memory [...]` | | Inspect [long-term memory](#long-term-memory) (F6) |
@@ -5825,7 +5825,28 @@ opt-in via `[wairu.darwin] repl_routing = true`.
 Built-in plugins are loaded automatically; toggle them with `wairu plugin` and
 tune per-plugin config under `[wairu.plugins.<name>]`. Tools whose risk is
 elevated require approval (interactive prompt in the REPL/fly, policy-driven in
-headless mode). Use `/tools` to see exactly what is live in a session.
+headless mode). Use `/tools` to inspect the known tool catalog in a session.
+
+### Inspect tools and integration readiness
+
+- `/tools` lists tools eligible under the active persona. It marks tools
+  advertised on demand under the normal Lite tool loop.
+- `/tools all` includes persona-blocked tools. `/tools search TERMS` searches
+  known names, sources, and descriptions. `/tools explain TOOL` shows one
+  tool's source, risk, approval policy, permissions, and Grimoire rune when
+  present.
+- `/tools sources` distinguishes a disabled integration, a missing executable,
+  a source that has yet to start, and a connected catalog. Use `/tools sources
+  mcp:NAME` to see build, platform, owner grants, and observed authentication.
+  The source view also shows the local model card's tool-calling declaration
+  when available.
+
+Inspection reads the current local catalog and its cached source metadata.
+In AVUI it works while a response is streaming. Use `/context DRAFT` to preview
+the opening request, or the recorded trace to inspect what a previous attempt
+actually received. [Tool inventory design](docs/TOOL_INVENTORY.md)
+
+### Bundled tool sources
 
 | Plugin | Tools | Notes |
 |--------|-------|-------|

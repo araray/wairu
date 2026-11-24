@@ -354,6 +354,12 @@ class RuneToolSource:
 
     # -- ToolSource protocol -------------------------------------------------
 
+    def cached_tool_definitions(self) -> list[ToolDefinition] | None:
+        """Inspect the already-loaded Rune repository without initiating discovery."""
+        if self._state not in {"loaded", "empty"}:
+            return None
+        return [self._skill_describe_definition()] if self.list_runes() else []
+
     def get_tool_definitions(self) -> list[ToolDefinition]:
         """Offer ``skill_describe`` when the repo has runes; ``[]`` otherwise."""
         if not self._ensure_loaded():

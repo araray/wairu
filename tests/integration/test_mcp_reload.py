@@ -107,10 +107,19 @@ def test_live_reload_keeps_old_tools_on_failure_and_revokes_the_old_grant(tmp_pa
                   "--provider", "deepseek", "--model", fixture.MODEL, "--record-turns", "--session", "owner"]
         with Peer(launch, env, workspace, 60, tmp_path / "terminal.log") as peer:
             peer.terminal(b"Enter sends")
+            peer.send(b"/tools sources mcp:demo\r")
+            peer.terminal(b"not started")
+            peer.terminal(b"configured approval exemptions")
+            assert not old_calls.with_suffix(".pid").exists()
+            peer.send(f"/tools explain {remote}\r".encode())
+            peer.terminal(b"No known tool named")
+            assert not old_calls.with_suffix(".pid").exists()
             peer.send(b"Reload probe first.\r")
             peer.terminal(b"Probe first recorded.")
             peer.terminal(b"turn 1")
             old_pid = int(old_calls.with_suffix(".pid").read_text())
+            peer.send(f"/tools explain {remote}\r".encode())
+            peer.terminal(b"no per-call prompt")
 
             profile.write_text("[broken-profile\n")
             peer.send(b"/config reload\r")
@@ -134,6 +143,8 @@ def test_live_reload_keeps_old_tools_on_failure_and_revokes_the_old_grant(tmp_pa
             peer.terminal(b"Reloaded MCP configuration")
             with pytest.raises(ProcessLookupError):
                 os.kill(old_pid, 0)
+            peer.send(f"/tools explain {remote}\r".encode())
+            peer.terminal("Approval policy · ask".encode())
             peer.send(b"Reload probe changed.\r")
             peer.terminal(b"/allow 1")
             assert not new_calls.exists()

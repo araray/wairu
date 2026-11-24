@@ -267,7 +267,13 @@ async def test_live_statistics_leave_the_active_stream_and_task_intact():
     session = ReviewSession()
     session.active_engine = "lite"
     session.get_session_info = lambda: {"session_id": "owner", "provider": "fixture", "model": "text"}
-    session._tool_dispatcher = SimpleNamespace(usage_tally=tally, session_id="owner")
+    session._tool_dispatcher = SimpleNamespace(
+        usage_tally=tally, session_id="owner", inspect_tool_catalog=lambda: ([{
+            "name": "read_file_lines", "source": "files", "exposure": "persona blocked",
+            "risk": "low", "approval": "no per-call prompt", "permissions": ("read_fs",),
+            "rune": None, "execution_target": None, "description": "Read numbered lines.",
+        }], []),
+    )
     prepare, settle = asyncio.Event(), asyncio.Event()
 
     async def chat(_):
@@ -307,6 +313,10 @@ async def test_live_statistics_leave_the_active_stream_and_task_intact():
         block = host.streaming_block
         await inspect("/status", "Activity · Receiving a response")
         emitter = EventEmitter(lambda: 1, VirtualClock(), "statistics-test")
+        backend.push_event(emitter.emit("input.key.pressed", {"key": "Escape", "repeat": False}))
+        await wait_for(lambda: host._stream_report is None)
+        await inspect("/tools explain read_file_lines", "Catalog · persona blocked")
+        assert host.streaming_block == block and host.model.block(block).content == "Alpha "
         backend.push_event(emitter.emit("input.key.pressed", {"key": "Escape", "repeat": False}))
         await wait_for(lambda: host._stream_report is None)
         await inspect("/compact --preview", "Compaction queued for the end of this turn.")
