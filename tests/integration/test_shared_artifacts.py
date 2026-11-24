@@ -7,8 +7,10 @@ import re
 import socket
 import subprocess
 import sys
-from base64 import b64decode
+import threading
+from base64 import b64decode, b64encode
 from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -16,10 +18,12 @@ import pytest
 
 from benchmarks import replacement
 from tests.integration.test_companion_socket import local_host, ready_socket
-from tests.integration.test_repl_route_picker import Script
+from tests.integration.test_repl_route_picker import Script, setup_workspace
 from tests.unit.test_avui_app import run_terminal_case
 from tests.unit.test_workflows import plan, step
+from wairu.host.artifact_access import ArtifactAccess
 from wairu.host.protocol import HostError
+from wairu.repl.session import REPLSession
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.research_receipt import verify_research_receipt
 from wairu.sessions.workflow_plan import PRESENT
@@ -192,15 +196,107 @@ async def test_research_command_retains_exact_exports_for_cli_and_companion(tmp_
 def test_research_quota_rejection_publishes_no_partial_catalog(tmp_path, monkeypatch):
     from wairu.host.service import HostService
     from wairu.sessions import tool_artifacts
-    from wairu.sessions.research_artifacts import retain_research_artifacts
+    from wairu.sessions.produced_artifacts import ProducedArtifact, publish_artifact_batch
 
     monkeypatch.setattr(tool_artifacts, "WORKSPACE_LIMIT", 9)
     journal = SessionJournal(tmp_path / "journal")
     workspace = str(tmp_path)
     with pytest.raises(ValueError, match="available output quota"):
-        retain_research_artifacts(journal, workspace, "run-session", b"report", b"receipt")
+        publish_artifact_batch(journal, workspace, "run-session", kind="research", outputs=(
+            ProducedArtifact("Report", "text/markdown", b"report"),
+            ProducedArtifact("Receipt", "application/json", b"receipt"),
+        ))
     [stream] = journal.streams(workspace, "research")
     service = HostService(journal, workspace, read_only=True)
     result = service.call("artifact.list", {"kind": "research", "stream_id": stream["id"]})
     assert result["artifacts"] == []
     assert tool_artifacts.WorkspaceOutputQuota(journal, workspace).reclaim()["used_or_reserved_bytes"] == 0
+
+
+async def test_approved_media_tools_publish_exact_inline_bytes(tmp_path, monkeypatch):
+    image = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0yYAAAAASUVORK5CYII=")
+    audio = b"ID3\x04\x00\x00\x00\x00\x00\x00" + b"fixture audio"
+    requests = []
+    replies = iter([
+        ("denied", "generate_image", {"prompt": "skip", "out_path": "denied.png"}),
+        ("approved-image", "generate_image", {"prompt": "pixel", "out_path": "picture.dat"}),
+        ("approved-speech", "generate_speech", {"text": "hello", "out_path": "speech.dat"}),
+        "Media dispatch completed.",
+    ])
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(self.path)
+            if self.path == "/v1/chat/completions":
+                mime, reply = replacement.completion(request, next(replies))
+                payload = reply.encode()
+            elif self.path == "/v1/images/generations":
+                mime = "application/json"
+                payload = json.dumps({"created": 0, "data": [{"b64_json": b64encode(image).decode()}]}).encode()
+            else:
+                assert self.path == "/v1/audio/speech"
+                mime, payload = "audio/mpeg", audio
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    approvals = []
+
+    async def approve(tool, arguments, _context):
+        approvals.append((tool.name, arguments["out_path"]))
+        return arguments["out_path"] != "denied.png"
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            config = setup_workspace(tmp_path, monkeypatch, f"http://127.0.0.1:{server.server_port}",
+                                     startup="openai", name="openai", adapter="openai", model="gpt-4.1-mini")
+            config.write_text(config.read_text() + "\n[wairu.plugins.media]\nretain_artifacts=true\n")
+            session = REPLSession(config_path=config, provider="openai", enable_tui=False)
+            monkeypatch.setattr(session, "_repl_approve_tool", approve)
+            await session.initialize()
+            try:
+                response = await session._run_cognitive_cycle("Generate the approved fixture assets.")
+                assert response == "Media dispatch completed."
+            finally:
+                await session.cleanup()
+        finally:
+            server.shutdown()
+            thread.join()
+
+    assert approvals == [("generate_image", "denied.png"), ("generate_image", "picture.dat"),
+                         ("generate_speech", "speech.dat")]
+    assert requests.count("/v1/images/generations") == requests.count("/v1/audio/speech") == 1
+
+    def replace_originals():
+        assert not (tmp_path / "denied.png").exists()
+        picture, speech = tmp_path / "picture.dat", tmp_path / "speech.dat"
+        assert picture.read_bytes() == image and speech.read_bytes() == audio
+        picture.write_bytes(b"a later edit")
+        speech.unlink()
+
+    await asyncio.to_thread(replace_originals)
+
+    recent = await asyncio.to_thread(
+        subprocess.run, [*CLI, "artifact", "recent", "media"], capture_output=True, check=True, timeout=20,
+    )
+    catalogs = json.loads(recent.stdout)["catalogs"]
+    assert len(catalogs) == 2
+    retained = {}
+    for catalog in catalogs:
+        access = ArtifactAccess(str(tmp_path), "media", catalog["catalog_id"])
+        [row] = (await access.catalog())["artifacts"]
+        assert row["state"] == "available"
+        _, raw = await access.open(row["artifact_id"], expected=row["sha256"])
+        retained[row["media_type"]] = raw
+        foreign = ArtifactAccess(str(tmp_path.parent), "media", catalog["catalog_id"])
+        with pytest.raises(HostError, match="Unknown stream"):
+            await foreign.catalog()
+    assert retained == {"image/png": image, "audio/mpeg": audio}

@@ -15,6 +15,7 @@ from wairu.sessions.tool_artifacts import (
     ArtifactExpired,
     WorkspaceOutputQuota,
     artifact_directory,
+    image_output_type,
     publish_snapshot,
     read_artifact,
     recover_snapshot,
@@ -44,15 +45,10 @@ def read_workflow_source(path: Path, *, limit: int = SOURCE_LIMIT) -> bytes:
 
 
 def _media_type(path: Path, payload: bytes) -> str:
-    for header, media_type in (
-        (b"%PDF-", "application/pdf"),
-        (b"\x89PNG\r\n\x1a\n", "image/png"),
-        (b"\xff\xd8\xff", "image/jpeg"),
-        (b"GIF87a", "image/gif"),
-        (b"GIF89a", "image/gif"),
-    ):
-        if payload.startswith(header):
-            return media_type
+    if payload.startswith(b"%PDF-"):
+        return "application/pdf"
+    if image := image_output_type(payload):
+        return image
     if b"\0" in payload:
         return "application/octet-stream"
     try:

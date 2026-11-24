@@ -875,13 +875,16 @@ async def _run_autonomous(
             )
         if retain_artifacts:
             from wairu.sessions.journal import default_journal
-            from wairu.sessions.research_artifacts import retain_research_artifacts
+            from wairu.sessions.produced_artifacts import ProducedArtifact, publish_artifact_batch
 
             if report is None or evidence is None:
                 raise ValueError("Could not prepare the research report and evidence receipt for retention")
-            retained = await asyncio.to_thread(
-                retain_research_artifacts, default_journal(), str(Path.cwd().resolve()), session.session_id,
-                report, evidence,
+            retained, _ = await asyncio.to_thread(
+                publish_artifact_batch, default_journal(), str(Path.cwd().resolve()), session.session_id,
+                kind="research", outputs=(
+                    ProducedArtifact("Cited research report", "text/markdown", report),
+                    ProducedArtifact("Research evidence receipt", "application/json", evidence),
+                ),
             )
             console.print(f"Retained research artifacts · {retained}\n"
                           f"wairu artifact list research {retained} --tui", markup=False)

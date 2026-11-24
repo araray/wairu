@@ -353,6 +353,7 @@ class TestGeneration:
         result = await plugin.generate_image("a fox", str(out))
         assert result["status"] == "success"
         assert result["written"] is True
+        assert "artifact" not in result
         assert out.read_bytes() == payload
 
     async def test_generate_image_url_only_not_written(self, tmp_path):
@@ -365,11 +366,13 @@ class TestGeneration:
 
         out = tmp_path / "out.png"
         llm = FakeLLMCore(ImgProvider())
-        plugin = await _make_plugin(llm)
+        plugin = await _make_plugin(llm, config={"retain_artifacts": True})
+        await plugin.on_session_start("main")
         result = await plugin.generate_image("a fox", str(out))
         assert result["status"] == "success"
         assert result["written"] is False
         assert result["url"] == "https://x/y.png"
+        assert "artifact" not in result
         assert not out.exists()
 
     async def test_generate_speech_unsupported(self, tmp_path):
@@ -393,3 +396,21 @@ class TestGeneration:
         assert result["written"] is True
         assert out.read_bytes() == payload
         assert result["format"] == "mp3"
+
+    async def test_failed_media_retention_reports_that_the_file_was_written(self, tmp_path, monkeypatch):
+        from wairu.sessions import tool_artifacts
+
+        class TtsProvider(FakeProvider):
+            async def generate_speech(self, text: str, **kwargs: Any) -> Any:
+                return SimpleNamespace(audio_data=b"ID3 fixture", format="mp3")
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setattr(tool_artifacts, "WORKSPACE_LIMIT", 1)
+        plugin = await _make_plugin(FakeLLMCore(TtsProvider()), config={"retain_artifacts": True})
+        await plugin.on_session_start("main")
+        out = tmp_path / "speech.mp3"
+        result = await plugin.generate_speech("hello", str(out))
+        assert result["status"] == "success" and result["written"] is True
+        assert result["artifact_state"] == "unavailable" and "artifact" not in result
+        assert out.read_bytes() == b"ID3 fixture"

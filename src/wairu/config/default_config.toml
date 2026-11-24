@@ -637,6 +637,9 @@ enabled = true
 # Cap (bytes) on files this plugin reads / base64-encodes (default 20 MiB).
 # max_bytes = 20971520
 
+# Keep a verified private copy of generated files in the workspace artifact catalog.
+# retain_artifacts = false
+
 # -----------------------------------------------------------------------------
 # Deep-research preset (wairu research / [wairu.research])
 # -----------------------------------------------------------------------------

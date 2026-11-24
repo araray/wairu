@@ -55,6 +55,21 @@ def artifact_directory(journal_path: Path, turn_id: str) -> Path:
     return journal_path.parent / "tool-output" / UUID(turn_id).hex
 
 
+def image_output_type(payload: bytes) -> str | None:
+    """Recognize supported image signatures independently of filenames."""
+    if payload.startswith(b"RIFF") and payload[8:12] == b"WEBP":
+        return "image/webp"
+    for header, mime in (
+        (b"\x89PNG\r\n\x1a\n", "image/png"),
+        (b"\xff\xd8\xff", "image/jpeg"),
+        (b"GIF87a", "image/gif"),
+        (b"GIF89a", "image/gif"),
+    ):
+        if payload.startswith(header):
+            return mime
+    return None
+
+
 def _output_files(directory: Path) -> list[tuple[Path, os.stat_result]]:
     _private_directory(directory)
     files = []
@@ -123,7 +138,7 @@ class WorkspaceOutputQuota:
             scoped = db.execute(
                 "SELECT s.category, a.base_bytes, a.reserved_bytes FROM streams AS s "
                 "LEFT JOIN tool_output_allocations AS a ON a.turn=s.id "
-                "WHERE s.id=? AND s.workspace=? AND s.category IN ('coding', 'workflow', 'research')",
+                "WHERE s.id=? AND s.workspace=? AND s.category IN ('coding', 'workflow', 'research', 'media')",
                 (directory.name, self.workspace),
             ).fetchone()
             if scoped is None:

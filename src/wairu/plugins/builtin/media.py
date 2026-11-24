@@ -38,14 +38,17 @@ Config (``[wairu.plugins.media]``)::
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 import mimetypes
+import sqlite3
 import uuid
 from pathlib import Path
 from typing import Any, ClassVar
 
 from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
+from wairu.sessions.tool_artifacts import image_output_type
 
 logger = logging.getLogger(__name__)
 
@@ -93,8 +96,22 @@ def _write_bytes(out_path: str | Path, data: bytes) -> str:
     """Write *data* to ``out_path`` (creating parents); return the final path."""
     out = Path(out_path).expanduser()
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(data)
+    if out.write_bytes(data) != len(data):
+        raise OSError("Short media write")
     return str(out)
+
+
+def _speech_output_type(data: bytes, codec: str | None) -> str:
+    if data.startswith(b"RIFF") and data[8:12] == b"WAVE":
+        return "audio/wav"
+    if data.startswith(b"OggS"):
+        return "audio/ogg"
+    if data.startswith(b"fLaC"):
+        return "audio/flac"
+    mp3_frame = len(data) >= 2 and data[0] == 0xFF and data[1] & 0xE6 == 0xE2
+    if codec == "mp3" and (data.startswith(b"ID3") or mp3_frame):
+        return "audio/mpeg"
+    return "application/octet-stream"
 
 
 def load_inline_image(
@@ -161,9 +178,12 @@ class MediaPlugin(WairuPlugin):
         self._llmcore: Any = None
         self._enabled = True
         self._max_bytes = _DEFAULT_MAX_BYTES
+        self._retain_artifacts = False
+        self._artifact_scope: tuple[str, str] | None = None
 
     async def initialize(self) -> None:
         self._enabled = bool(self.config.get("enabled", True))
+        self._retain_artifacts = self.config.get("retain_artifacts") is True
         try:
             self._max_bytes = int(self.config.get("max_bytes", _DEFAULT_MAX_BYTES))
         except (TypeError, ValueError):
@@ -173,6 +193,15 @@ class MediaPlugin(WairuPlugin):
 
     async def shutdown(self) -> None:
         self._llmcore = None
+        self._artifact_scope = None
+
+    async def on_session_start(self, session_id: str) -> None:
+        if self._retain_artifacts:
+            self._artifact_scope = str(Path.cwd().resolve()), session_id
+
+    async def on_session_end(self, session_id: str) -> None:
+        if self._artifact_scope is not None and self._artifact_scope[1] == session_id:
+            self._artifact_scope = None
 
     def set_llmcore(self, llmcore: Any) -> None:
         """Inject the shared LLMCore instance (owns providers + model cards)."""
@@ -412,6 +441,33 @@ class MediaPlugin(WairuPlugin):
     # Generation (write — approval-gated)
     # ------------------------------------------------------------------
 
+    async def _save_generated_media(
+        self, out_path: str, payload: bytes, *, label: str, media_type: str, details: dict[str, Any],
+    ) -> dict[str, Any]:
+        try:
+            written_path = await asyncio.to_thread(_write_bytes, out_path, payload)
+        except Exception as exc:
+            return {"status": "error", "error": f"could not write {out_path}: {exc}"}
+
+        result = {"status": "success", "path": written_path, "written": True, **details}
+        if not self._retain_artifacts:
+            return result
+        if self._artifact_scope is None:
+            return {**result, "artifact_state": "unavailable", "artifact_note": "No active workspace session"}
+
+        from wairu.sessions.journal import default_journal
+        from wairu.sessions.produced_artifacts import ProducedArtifact, publish_artifact_batch
+
+        workspace, session_id = self._artifact_scope
+        try:
+            catalog_id, (record,) = await asyncio.to_thread(
+                publish_artifact_batch, default_journal(), workspace, session_id, kind="media",
+                outputs=(ProducedArtifact(label, media_type, payload),),
+            )
+        except (OSError, ValueError, sqlite3.Error):
+            return {**result, "artifact_state": "unavailable", "artifact_note": "Could not retain generated media"}
+        return {**result, "artifact": {**record, "kind": "media", "catalog_id": catalog_id}}
+
     @tool(
         description=(
             "Generate an image from a text prompt using the active provider's "
@@ -463,17 +519,15 @@ class MediaPlugin(WairuPlugin):
             return {"status": "error", "error": "provider image had no data or url"}
 
         try:
-            written_path = _write_bytes(out_path, base64.b64decode(data))
-        except Exception as exc:
-            return {"status": "error", "error": f"could not write {out_path}: {exc}"}
-
-        return {
-            "status": "success",
-            "path": written_path,
-            "written": True,
-            "provider": pname,
-            "model": getattr(result, "model", None),
-        }
+            payload = base64.b64decode(data)
+        except (ValueError, TypeError):
+            return {"status": "error", "error": "provider returned invalid inline image data"}
+        if not payload:
+            return {"status": "error", "error": "provider returned empty inline image data"}
+        return await self._save_generated_media(
+            out_path, payload, label="Generated image", media_type=image_output_type(payload) or "application/octet-stream",
+            details={"provider": pname, "model": getattr(result, "model", None)},
+        )
 
     @tool(
         description=(
@@ -511,18 +565,14 @@ class MediaPlugin(WairuPlugin):
         audio = getattr(result, "audio_data", None)
         if not audio:
             return {"status": "error", "error": "provider returned no audio"}
-        try:
-            written_path = _write_bytes(out_path, audio)
-        except Exception as exc:
-            return {"status": "error", "error": f"could not write {out_path}: {exc}"}
-
-        return {
-            "status": "success",
-            "path": written_path,
-            "written": True,
-            "provider": pname,
-            "format": getattr(result, "format", None),
-        }
+        if not isinstance(audio, (bytes, bytearray, memoryview)):
+            return {"status": "error", "error": "provider returned invalid audio bytes"}
+        audio = bytes(audio)
+        output_format = getattr(result, "format", None)
+        return await self._save_generated_media(
+            out_path, audio, label="Generated speech", media_type=_speech_output_type(audio, output_format),
+            details={"provider": pname, "format": output_format},
+        )
 
 
 __all__ = [

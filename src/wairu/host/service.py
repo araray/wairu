@@ -750,6 +750,8 @@ class HostService:
         return receipt
 
     def _artifact(self, method, params):
+        from wairu.sessions.produced_artifacts import PRODUCED_KINDS, produced_artifact_receipts
+
         listing = method == "artifact.list"
         if listing:
             require_fields(params, ("kind", "stream_id"), ("after", "through", "limit"))
@@ -773,14 +775,12 @@ class HostService:
             self._scope("workflow", stream)
             tail, records = Workflows(self.journal, self.workspace).artifact_receipts(stream)
             directory = artifact_directory(self.journal.path, stream)
-        elif kind == "research":
-            from wairu.sessions.research_artifacts import research_artifact_receipts
-
-            self._scope("research", stream)
-            tail, records = research_artifact_receipts(self.journal, self.workspace, stream)
+        elif kind in PRODUCED_KINDS:
+            self._scope(kind, stream)
+            tail, records = produced_artifact_receipts(self.journal, self.workspace, kind, stream)
             directory = artifact_directory(self.journal.path, stream)
         else:
-            raise HostError("invalid_params", "Choose a research, workflow, or recorded turn artifact")
+            raise HostError("invalid_params", "Choose a media, research, workflow, or recorded turn artifact")
         if listing:
             return artifact_catalog(kind, stream, directory, tail, records, after=after, through=through, limit=limit)
         return artifact_range(kind, stream, directory, records, artifact, offset=offset, limit=limit, expected=expected)

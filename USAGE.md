@@ -6653,6 +6653,18 @@ bridges vision and media tools onto the tool bus. Read-only tools
 never crash. Generation tools (`generate_image`, `generate_speech`) write files
 and always stay behind approval.
 
+To keep a private copy of the bytes from approved image and speech generation,
+set `retain_artifacts = true` under `[wairu.plugins.media]`. Wairu retains the
+copy for 24 hours under the shared workspace quota, even if the generated
+file is later moved or deleted. Results that contain only a URL do not have
+retained bytes.
+
+```bash
+wairu artifact recent media
+wairu artifact list media CATALOG_ID --tui
+wairu artifact open media CATALOG_ID ARTIFACT_ID --expected SHA256
+```
+
 Attach an image to a turn:
 
 ```bash

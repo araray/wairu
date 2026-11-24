@@ -4,6 +4,7 @@ import hashlib
 from base64 import b64encode
 
 from wairu.host.protocol import HostError
+from wairu.sessions.produced_artifacts import PRODUCED_KINDS
 from wairu.sessions.tool_artifacts import ArtifactExpired, read_artifact
 from wairu.sessions.workflow_artifacts import artifact_state
 
@@ -12,7 +13,7 @@ RANGE_SCHEMA = "wairu.artifact.range.v1"
 CATALOG_LIMIT = 8
 _COMMON = ("artifact_id", "sha256", "retained_bytes", "expires_at", "step")
 _FIELDS = {
-    "research": (*_COMMON, "label", "media_type"),
+    **dict.fromkeys(PRODUCED_KINDS, (*_COMMON, "label", "media_type")),
     "workflow": (*_COMMON, "label", "source", "media_type", "item", "map_step"),
     "turn": (*_COMMON, "stream", "observed_bytes", "gap", "call_id"),
 }

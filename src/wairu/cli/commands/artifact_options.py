@@ -16,6 +16,7 @@ artifact_app = typer.Typer(help="List and open verified workspace artifacts.", n
 
 
 class ArtifactKind(str, Enum):
+    media = "media"
     research = "research"
     turn = "turn"
     workflow = "workflow"
@@ -47,8 +48,21 @@ def list_artifacts(
     kind: ArtifactKind, stream: str, socket_path: ArtifactSocket = None, tui: ArtifactTui = False,
     after: ArtifactAfter = None, through: ArtifactThrough = None,
 ) -> None:
-    """List the settled artifacts in a research run, recorded turn or workflow."""
+    """List the settled artifacts in a media or research run, recorded turn or workflow."""
     show_artifact_catalog(kind.value, stream, socket_path, tui, after, through)
+
+
+@artifact_app.command("recent")
+def recent_artifacts(kind: str, limit: Annotated[int, typer.Option(min=1, max=100)] = 20) -> None:
+    """Find recent media or research catalogs in the current workspace."""
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.produced_artifacts import recent_artifact_batches
+
+    try:
+        catalogs = recent_artifact_batches(default_journal(), str(Path.cwd().resolve()), kind, limit)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps({"kind": kind, "catalogs": catalogs}, ensure_ascii=False))
 
 
 @artifact_app.command("open")
