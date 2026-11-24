@@ -5,6 +5,7 @@ import asyncio
 import re
 import shlex
 from pathlib import Path
+from uuid import uuid4
 
 from wairu.sessions.journal import default_journal
 from wairu.sessions.tower import Tower
@@ -22,6 +23,8 @@ def is_tower_inspection(command: str) -> bool:
         return True
     if len(parts) >= 3 and parts[0].casefold() == "artifact":
         return len(parts) == 3 or parts[3] in {"--manifest", "--show"}
+    if parts and parts[0].casefold() == "messages":
+        return True
     draft = [part.casefold() for part in parts[:2]]
     if (len(parts) == 3 and draft == ["draft", "show"]) or (len(parts) == 2 and draft == ["draft", "list"]):
         return True
@@ -50,6 +53,10 @@ def is_tower_runner(command: str) -> bool:
 
 
 def tower_report(args: str, *, stop=None) -> str:
+    leading = args.split(maxsplit=1)
+    if leading and (action := leading[0].casefold()) in {"send", "broadcast"}:
+        return _send_instruction(Tower(Worktrees(default_journal(), Path.cwd())), action,
+                                 leading[1] if len(leading) == 2 else "", stop)
     parts = shlex.split(args)
     action, *rest = parts or ["status"]
     tower = Tower(Worktrees(default_journal(), Path.cwd()))
@@ -71,6 +78,8 @@ def tower_report(args: str, *, stop=None) -> str:
         from wairu.sessions.tower_missions import batch_status
 
         return _batch(*batch_status(tower, rest[0]))
+    if action.lower() == "messages":
+        return _message_report(tower, rest)
     if action.lower() == "review" and len(rest) == 2:
         from wairu.sessions.tower_reviews import preview_review
 
@@ -196,8 +205,96 @@ def _batch(plan, roster):
             lines.append(f"  /tower artifact {roster['batch_id']} {worker['ordinal']}")
         if handoff := worker.get("worktree", {}).get("handoff"):
             lines.append(f"  Handoff {handoff['id']} · {handoff['state']}")
+        if messages := worker.get("messages"):
+            lines.append(f"  {len(messages)} inbox receipt(s) · /tower messages {roster['batch_id']} {mission['id']}")
     if plan.get("findings"):
         lines.extend(("", f"/tower findings list --batch {roster['batch_id']}"))
+    return "\n".join(lines)
+
+
+def _mission_member(plan, mission):
+    for member, item in enumerate(plan["missions"], 1):
+        if item["id"] == mission:
+            return member
+    names = ", ".join(item["id"] for item in plan["missions"])
+    raise ValueError(f"Choose a mission from this batch: {names}")
+
+
+def _send_instruction(tower, action, args, stop):
+    from wairu.sessions.swarm_broadcast import broadcast_message, format_broadcast, read_broadcast
+    from wairu.sessions.swarm_inbox import submit_message
+    from wairu.sessions.swarm_submissions import operator_parent
+    from wairu.sessions.tower_missions import launch_record
+
+    address, divider, text = args.partition(" -- ")
+    fields = shlex.split(address)
+    required = 3 if action == "send" else 2
+    if not divider or (len(fields) != required and (len(fields) != required + 2 or fields[-2] != "--id")):
+        mission = " MISSION" if action == "send" else ""
+        raise ValueError(f"Use /tower {action} BATCH{mission} GENERATION [--id ID] -- INSTRUCTION")
+    batch, generation = fields[0], fields[required - 1]
+    if not generation.isascii() or not generation.isdecimal() or int(generation) < 1:
+        raise ValueError("Use the positive generation from /tower batch BATCH")
+    generation = int(generation)
+    plan = launch_record(tower, batch)
+    scope = (tower.journal, plan["workspace"], operator_parent(plan["workspace"]), batch)
+    identifier = fields[-1] if len(fields) > required else uuid4().hex
+    if stop is not None and stop.is_set():
+        raise ValueError("Tower instruction cancelled before submission")
+    if action == "broadcast":
+        broadcast_message(*scope, generation, identifier, text)
+        receipt = read_broadcast(*scope, identifier)
+        return f"{format_broadcast(receipt)}\n/tower messages {batch} --broadcast {identifier}"
+    mission = fields[1]
+    member = _mission_member(plan, mission)
+    receipt = submit_message(*scope, member, generation, identifier, text)
+    return (f"Tower message {identifier} · accepted for {mission} · generation {receipt['generation']}\n"
+            f"/tower messages {batch} {mission} --id {identifier}")
+
+
+def _message_report(tower, args):
+    from wairu.sessions.swarm_broadcast import format_broadcast, read_broadcast
+    from wairu.sessions.swarm_inbox import validate_message_id
+    from wairu.sessions.swarm_submissions import operator_parent
+    from wairu.sessions.tower_missions import batch_status, launch_record
+
+    if len(args) == 3 and args[1] == "--broadcast":
+        batch, _, identifier = args
+        plan = launch_record(tower, batch)
+        workspace = plan["workspace"]
+        receipt = read_broadcast(tower.journal, workspace, operator_parent(workspace), batch, identifier)
+        lines = [f"{format_broadcast(receipt)} · generation {receipt['generation']}"]
+        for row in receipt["recipients"]:
+            mission = plan["missions"][row["member"] - 1]["id"]
+            detail = f" · {row['reason']}" if row.get("reason") else f" · message {row['message_id']}"
+            lines.append(f"{mission} · {row['state'].replace('_', ' ')}{detail}")
+        return "\n".join(lines)
+    identifier = None
+    if len(args) >= 3 and args[-2] == "--id":
+        identifier = args[-1]
+        validate_message_id(identifier)
+        args = args[:-2]
+    if not 1 <= len(args) <= 2 or (len(args) == 2 and args[1].startswith("--")):
+        raise ValueError("Use /tower messages BATCH [MISSION] [--id ID] or /tower messages BATCH --broadcast ID")
+    plan, roster = batch_status(tower, args[0])
+    member = _mission_member(plan, args[1]) if len(args) == 2 else None
+    receipts = [(mission["id"], receipt) for mission, row in zip(plan["missions"], roster["members"], strict=True)
+                if member is None or row["ordinal"] == member for receipt in row.get("messages", [])
+                if identifier is None or receipt["message_id"] == identifier]
+    if identifier is not None and not receipts:
+        raise ValueError("No matching Tower message at this address")
+    if not receipts:
+        return "No Tower messages at this address."
+    receipts.sort(key=lambda entry: entry[1]["sequence"], reverse=True)
+    lines = [f"Tower messages · {len(receipts)} receipt(s)"]
+    for mission, row in receipts[:20]:
+        state = row["state"].replace("_", " ")
+        generation = row["generation"]
+        attempt = next((pin for pin in reversed(row["attempts"]) if pin["state"] == row["state"]), None)
+        detail = f" · attempt in generation {attempt['generation']}" if attempt and attempt["generation"] != generation else ""
+        lines.append(f"{mission} · {row['message_id']} · {state} · generation {generation}{detail}")
+    if len(receipts) > 20:
+        lines.append("Showing the 20 most recent. Use a mission name or --id ID to narrow the view.")
     return "\n".join(lines)
 
 

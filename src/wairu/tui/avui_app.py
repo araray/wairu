@@ -349,7 +349,10 @@ class WairuAvui:
             task = asyncio.create_task(self._run_tower(command.split(maxsplit=1)[1]))
             self.tower_runs[command] = task
             task.add_done_callback(lambda _: self.tower_runs.pop(command, None))
-        elif token == "tower" and (is_tower_inspection(command) or command.casefold().split()[1:2] in (["pause"], ["stop"])):
+        elif token == "tower" and (
+            is_tower_inspection(command)
+            or command.casefold().split(maxsplit=2)[1:2] in (["pause"], ["stop"], ["send"], ["broadcast"])
+        ):
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
                 return

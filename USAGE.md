@@ -4386,6 +4386,28 @@ the original directory after interruption. Add `--retry-unknown` if you accept
 another provider request for an unconfirmed attempt. `wairu swarm status BATCH`
 and `wairu swarm resume BATCH --generation G` also work from that directory.
 
+#### Send an instruction to running Tower missions
+
+Use the batch, mission name and generation shown by `/tower batch`. In AVUI,
+you can send an instruction while the workers are running.
+
+```text
+/tower send BATCH parser GENERATION -- Check whether escaping affects the result.
+/tower broadcast BATCH GENERATION -- Include reproducible examples in your report.
+/tower messages BATCH parser
+/tower messages BATCH --broadcast ID
+```
+
+An accepted instruction enters the worker's existing inbox. The worker receives
+queued instructions in order, one per model request, after any in-flight tool
+call finishes. The mission keeps its existing scope, provider route and budget.
+The receipts show queued,
+delivered, parked, unconfirmed or budget-denied messages. A broadcast also
+lists skipped missions, such as workers that have already finished.
+Reuse `--id ID` with the same address, generation and instruction to retry
+submission safely. `/tower messages BATCH --id ID` looks up a particular
+message. Receipt views omit the instruction text.
+
 #### Run a Tower mission graph
 
 For dependent missions, start with one JSON plan. Give each mission a worktree
