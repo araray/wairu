@@ -30,6 +30,7 @@ def spill_for(turn):
 def hold_staged_capture(journal_directory, workspace, turn_id, ready):
     artifacts.TURN_LIMIT = 8
     artifacts.WORKSPACE_LIMIT = 12
+    artifacts.ensure_output_reaper = lambda _root: None
     turn = CodingReceipts(SessionJournal(journal_directory), workspace, turn_id)
     with turn.claim(), spill_for(turn) as spill:
         assert spill.remaining == 8
@@ -42,6 +43,7 @@ def hold_staged_capture(journal_directory, workspace, turn_id, ready):
 def test_workspace_quota_counts_live_reservations_and_recovers_abandoned_bytes(tmp_path, monkeypatch):
     monkeypatch.setattr(artifacts, "TURN_LIMIT", 8)
     monkeypatch.setattr(artifacts, "WORKSPACE_LIMIT", 12)
+    monkeypatch.setattr(artifacts, "ensure_output_reaper", lambda _root: None)
     journal = SessionJournal(tmp_path / "journal")
     first = open_turn(journal, tmp_path / "workspace")
     second = open_turn(journal, first.workspace)

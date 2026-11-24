@@ -768,8 +768,13 @@ capture caps are 64 MiB per stream and 128 MiB per turn. The receipt reports
 the number of observed and retained bytes and any storage or quota gap.
 Artifact reads expire after 24 hours. A 512 MiB workspace limit includes
 retained files and active capture reservations. Wairu reclaims expired output
-and abandoned staging files before a new capture. To reclaim them from the
-original workspace without starting a turn, run `wairu turn clean-output`.
+and abandoned staging files before a new capture. On POSIX it also starts a
+detached cleanup worker for the private journal. The worker checks inactive
+workspaces, waits for live publishers to release their leases, and removes
+expired bytes while preserving the catalog and tool receipts. It exits when
+there is no pending cleanup. The next retained capture starts it again after
+a system restart. Run `wairu turn clean-output` for an immediate sweep in the
+current workspace.
 
 New recorded turns can also advertise `read_tool_output` to the model when its
 current persona allows both that reader and `run_command`. The reader accepts

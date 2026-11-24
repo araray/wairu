@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import os
 import re
 import sqlite3
@@ -16,6 +17,8 @@ from uuid import UUID, uuid4
 
 from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal
 
+logger = logging.getLogger(__name__)
+
 STREAM_LIMIT = 64 * 1024 * 1024
 TURN_LIMIT = 128 * 1024 * 1024
 WORKSPACE_LIMIT = 512 * 1024 * 1024
@@ -26,6 +29,7 @@ MODEL_SPILL_MINIMUM = 4 * 1024
 RETENTION_SECONDS = 24 * 60 * 60
 _PREVIEW_BYTES = 256
 _TURN_DIRECTORY = re.compile(r"[a-f0-9]{32}")
+OUTPUT_CATEGORIES = ("coding", "workflow", "research", "media")
 
 
 def _sync_directory(path: Path) -> None:
@@ -86,8 +90,23 @@ def _output_files(directory: Path) -> list[tuple[Path, os.stat_result]]:
     return files
 
 
+def output_expiry(name: str, info: os.stat_result) -> int:
+    return 0 if name.endswith(".part") else int(info.st_mtime) + RETENTION_SECONDS
+
+
 def _reclaimable(path: Path, info: os.stat_result, now: float) -> bool:
-    return path.suffix == ".part" or now >= int(info.st_mtime) + RETENTION_SECONDS
+    return now >= output_expiry(path.name, info)
+
+
+def ensure_output_reaper(root: Path) -> None:
+    if os.name != "posix":
+        return
+    from wairu.sessions.retention_reaper import ensure_reaper
+
+    try:
+        ensure_reaper(root, "output")
+    except (OSError, ValueError):
+        logger.debug("Could not start the retained output reaper", exc_info=True)
 
 
 class WorkspaceOutputQuota:
@@ -107,6 +126,7 @@ class WorkspaceOutputQuota:
     def reserve(self, directory: Path) -> int:
         _private_directory(self.root, create=True)
         _private_directory(directory, create=True)
+        ensure_output_reaper(self.root)
         with self.journal.transaction(write=True) as db:
             used, current, _, _ = self._inventory(db, owner=directory)
             granted = max(0, min(TURN_LIMIT - current, WORKSPACE_LIMIT - used))
@@ -139,8 +159,8 @@ class WorkspaceOutputQuota:
             scoped = db.execute(
                 "SELECT s.category, a.base_bytes, a.reserved_bytes FROM streams AS s "
                 "LEFT JOIN tool_output_allocations AS a ON a.turn=s.id "
-                "WHERE s.id=? AND s.workspace=? AND s.category IN ('coding', 'workflow', 'research', 'media')",
-                (directory.name, self.workspace),
+                "WHERE s.id=? AND s.workspace=? AND s.category IN (?, ?, ?, ?)",
+                (directory.name, self.workspace, *OUTPUT_CATEGORIES),
             ).fetchone()
             if scoped is None:
                 continue
