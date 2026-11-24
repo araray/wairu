@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 
 from wairu.sessions.journal import JournalConflict, UninitializedJournal, contract_digest
 from wairu.sessions.spending import BudgetLedger
+from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_peer_groups import (
     PENDING_LIMIT,
     SENDER_LIMIT,
@@ -15,6 +16,7 @@ from wairu.sessions.swarm_peer_groups import (
     _group,
     _sender_head,
     peer_tree,
+    require_link_scope,
 )
 from wairu.sessions.swarm_wake import (
     _initialize as initialize_wakes,
@@ -97,7 +99,10 @@ def next_peer_wake(journal, workspace, parent, group, *, guarded_transport):
                    FROM swarm_wakes w JOIN swarm_peer_wakes p ON p.wake=w.sequence
                    JOIN swarm_peer_wake_grants g ON g.id=p.grant_id
                    JOIN events e ON e.stream=w.source AND e.kind='batch.opened'
+                   JOIN events sender ON sender.stream=p.sender_batch AND sender.seq=1 AND sender.kind='batch.opened'
                    WHERE w.workspace=? AND w.parent=? AND g.group_id=? AND w.destination IS NULL AND w.detail IS NULL
+                   AND json_extract(sender.body,'$.nested_peer_group') IS NULL
+                   AND json_extract(sender.body,'$.wake_ancestry.native_group') IS NULL
                    AND (json_extract(e.body,'$.worker_transport') IS NULL
                         OR json_extract(e.body,'$.worker_transport') = ?)
                    ORDER BY w.sequence LIMIT 1""",
@@ -160,7 +165,7 @@ def grant_peer_wake(journal, workspace, parent, group, sender, recipient, activa
     with journal.transaction(write=True) as db:
         group = _group(db, workspace, parent, group, active=True)["id"]
         _require_wake_link(db, group, sender, recipient)
-        budget, _ = _wake_grant_basis(db, workspace, parent, group, sender, recipient)
+        budget, _ = _wake_grant_basis(db, journal, workspace, parent, group, sender, recipient)
         return _insert_wake_grant(db, group, sender, recipient, budget, activation_limit, ttl_seconds)
 
 
@@ -172,11 +177,23 @@ def _require_wake_link(db, group, sender, recipient):
         raise ValueError("Link these reviewers before granting wake authority")
 
 
-def _wake_grant_basis(db, workspace, parent, group, sender, recipient):
-    for worker in (sender, recipient):
-        enrolled, _, _ = _enrolled_head(db, workspace, parent, group, worker)
-        if peer_tree(db, enrolled, group) is not None:
-            raise ValueError("Peer links in a review tree grant observations only")
+def _require_wake_scope(db, journal, workspace, parent, group, sender_batch, recipient_batch, recipient):
+    require_link_scope(db, group, sender_batch, recipient_batch)
+    if root := peer_tree(db, sender_batch, group):
+        from wairu.sessions.swarm_nested import require_live_wake_root
+
+        if _source_manifest(db, sender_batch).get("peer_wake_tools") != GUARDED_WAKE_TOOLS:
+            raise ValueError("This sender's review admission did not grant peer wakes")
+        birth = _source_manifest(db, member_ref(recipient)[0])
+        if (birth.get("parent_effect") or {}).get("root_batch") != root:
+            raise ValueError("A review tree wake requires an originally delegated recipient")
+        require_live_wake_root(db, journal, workspace, parent, root)
+
+
+def _wake_grant_basis(db, journal, workspace, parent, group, sender, recipient):
+    sender_batch, _, _ = _enrolled_head(db, workspace, parent, group, sender)
+    recipient_batch, _, _ = _enrolled_head(db, workspace, parent, group, recipient)
+    _require_wake_scope(db, journal, workspace, parent, group, sender_batch, recipient_batch, recipient)
     batch, _, _, seal = _settled(db, workspace, parent, recipient)
     budget = _target_budget(db, workspace, batch)
     if _exists(db) and db.execute(
@@ -263,6 +280,7 @@ def discover_parked_peers(source, group, worker, *, guarded=None):
             try:
                 _enrolled_head(db, source.workspace, source.parent, group, recipient)
                 batch, member, generation, _ = _settled(db, source.workspace, source.parent, recipient)
+                _require_wake_scope(db, source.journal, source.workspace, source.parent, group, source.batch, batch, recipient)
                 if _target_budget(db, source.workspace, batch) != grant["budget"]:
                     continue
             except ValueError:
@@ -363,6 +381,7 @@ def queue_peer_wake(source, group, worker, request, wire_id, arguments, enabled,
         _check_grant(db, source.workspace, source.parent, grant, time.time())
         _enrolled_head(db, source.workspace, source.parent, group, recipient)
         observed = _observed_head(db, source.workspace, source.parent, recipient, target, generation)
+        _require_wake_scope(db, source.journal, source.workspace, source.parent, group, source.batch, observed[0], recipient)
         if _target_budget(db, source.workspace, observed[0]) != grant["budget"]:
             raise ValueError("The parked worker's budget differs from its wake grant")
         sent = db.execute(
@@ -415,6 +434,7 @@ def _guarded_wake_spend(db, sequence):
 def _check_pending_sender(db, journal, wake, actor, budget, now):
     from wairu.sessions.coding_pool import CodingPool
     from wairu.sessions.swarm_inbox import _stopped
+    from wairu.sessions.swarm_nested import require_nested_message_target
     from wairu.sessions.swarm_routes import read_member_route
 
     workspace, parent = wake["workspace"], wake["parent"]
@@ -425,6 +445,8 @@ def _check_pending_sender(db, journal, wake, actor, budget, now):
     generation = actor["sender_generation"]
     if (batch, member) != (actor["sender_batch"], actor["sender_member"]):
         raise ValueError("The native wake sender moved after queueing")
+    _require_wake_scope(db, journal, workspace, parent, actor["group_id"], batch, wake["source"], wake["worker"])
+    require_nested_message_target(db, journal, batch)
     admission = json.loads(_member_admission(db, batch, member)["body"])
     if _stopped(db, batch, member, admission["generation"]):
         raise ValueError("The native wake sender's admitted attempt changed or stopped")
@@ -456,12 +478,17 @@ def _check_pending_sender(db, journal, wake, actor, budget, now):
         raise ValueError("The native wake sender did not finish normally")
 
 
-def activation_cohort(db, journal, pending, selected, budget):
+def activation_cohort(db, journal, pending, selected, budget, *, tree=None):
     now = time.time()
     eligible = []
     for wake in pending:
         actor = _actor(db, wake["sequence"])
         if actor is not None:
+            root = peer_tree(db, actor["sender_batch"], actor["group_id"])
+            if root != (tree["root_batch"] if tree else None):
+                if wake["sequence"] == selected:
+                    raise ValueError("The wake activation differs from the sender's review tree")
+                continue
             try:
                 _check_pending_sender(db, journal, wake, actor, budget, now)
             except ValueError as exc:

@@ -72,6 +72,7 @@ class RecordedWorker:
     nested_compaction: int | None = None
     nested_peers: int | None = None
     nested_peer_group: str | None = None
+    nested_peer_wakes: int | None = None
 
     @property
     def review_depth(self) -> int:
@@ -168,6 +169,7 @@ class RecordedWorker:
             or manifest.get("nested_compaction") != self.nested_compaction
             or manifest.get("nested_peers") != self.nested_peers
             or manifest.get("nested_peer_group") != self.nested_peer_group
+            or manifest.get("nested_peer_wakes") != self.nested_peer_wakes
             or manifest.get("task_board") != self.task_board
             or ((manifest.get("parent_effect") or {}).get("root_batch") is not None
                 and manifest["parent_effect"] != self.nested_parent)
@@ -179,6 +181,10 @@ class RecordedWorker:
             from wairu.sessions.swarm_nested import fence_nested_owner
 
             fence_nested_owner(db, self)
+        if (ancestry := manifest.get("wake_ancestry")) and ancestry.get("native_group"):
+            from wairu.sessions.swarm_nested import require_live_wake_root
+
+            require_live_wake_root(db, self.journal, self.workspace, self.parent, ancestry["root_batch"])
         if worktree:
             require_active_assignment(db, worktree["assignment"])
             if not db.execute(
@@ -458,7 +464,7 @@ class RecordedWorkerTurn(CodingReceipts):
 
         logical = self._spend_keys[spend["attempt"]]
         proof = {**spend, "budget": self.budget_id, **({"completion_key": logical} if self.pool else {})}
-        return GuardedPeerInvocation(self._attempt_generations[logical], require_spend, proof)
+        return GuardedPeerInvocation(self._attempt_generations[logical], require_spend, proof, self.worker.retry_unknown)
 
     def _input_checkpoint(self, step, binding):
         return {"guarded_turn": self.id, "step": step, **binding}

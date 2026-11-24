@@ -134,10 +134,11 @@ def revoke_peer_group(journal, workspace, parent, group):
 
 def peer_tree(db, batch, group):
     row = db.execute(
-        """SELECT coalesce(json_extract(body,'$.parent_effect.root_batch'), stream)
+        """SELECT coalesce(json_extract(body,'$.parent_effect.root_batch'),
+                           json_extract(body,'$.wake_ancestry.root_batch'), stream)
            FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'
-           AND json_extract(body,'$.nested_peer_group')=?""",
-        (batch, group),
+           AND (json_extract(body,'$.nested_peer_group')=? OR json_extract(body,'$.wake_ancestry.native_group')=?)""",
+        (batch, group, group),
     ).fetchone()
     return row[0] if row else None
 

@@ -34,6 +34,7 @@ from wairu.sessions.swarm_nested import (
 from wairu.sessions.swarm_nested import (
     NESTED_COMPACTION_VERSION,
     NESTED_PEER_VERSION,
+    NESTED_WAKE_VERSION,
     nested_binding,
     validate_nested_depth,
     validate_nested_limit,
@@ -175,6 +176,7 @@ class LocalSwarm:
         self.nested_compaction: int | None = None
         self.nested_peers: int | None = None
         self.nested_peer_group: str | None = None
+        self.nested_peer_wakes: int | None = None
         self.role_grants: tuple[str, ...] = ()
         self.worker_preset: dict | None = None
         self._preset_routes: dict[str, WorkerRoute] = {}
@@ -350,6 +352,7 @@ class LocalSwarm:
         self.nested_peers = NESTED_PEER_VERSION if self.nested_reviewers and self.allow_peers else None
         self.peer_group = peer_group if enabled else None
         self.nested_peer_group = self.peer_group if self.nested_reviewers else None
+        self.nested_peer_wakes = NESTED_WAKE_VERSION if self.nested_peer_group else None
         self.task_board = task_board if enabled else None
         self.task_proposals = task_proposals if enabled else None
         self.accept_attached_retries = enabled and accept_attached_retries
@@ -638,6 +641,7 @@ class LocalSwarm:
             **({"nested_compaction": self.nested_compaction} if self.nested_compaction is not None else {}),
             **({"nested_peers": self.nested_peers} if self.nested_peers is not None else {}),
             **({"nested_peer_group": self.nested_peer_group} if self.nested_peer_group else {}),
+            **({"nested_peer_wakes": self.nested_peer_wakes} if self.nested_peer_wakes else {}),
             **({"task_board": self.task_board} if self.task_board else {}),
             **({"task_proposals": self.task_proposals} if self.task_proposals else {}),
         }
@@ -646,11 +650,12 @@ class LocalSwarm:
         validate_swarm_scope(scope, self.dispatcher.session_id)
         self.set_enabled(True, **{key: value for key, value in scope.items()
                                  if key not in {"history", "worker_compaction", "nested_compaction", "nested_peers",
-                                                "nested_peer_group"}})
+                                                "nested_peer_group", "nested_peer_wakes"}})
         self.worker_compaction = scope.get("worker_compaction")
         self.nested_compaction = scope.get("nested_compaction")
         self.nested_peers = scope.get("nested_peers")
         self.nested_peer_group = scope.get("nested_peer_group")
+        self.nested_peer_wakes = scope.get("nested_peer_wakes")
         if history := scope["history"]:
             self._history = ParentHistory(**{**history, "message_ids": tuple(history["message_ids"])})
         if self.recorded_scope() != scope:
@@ -950,6 +955,8 @@ class LocalSwarm:
             )
             if reason := self._unavailable():
                 return {"ok": False, "error": reason}
+            if wake_scope and wake_scope.get("native_group") and wake_scope["native_group"] != self.peer_group:
+                return {"ok": False, "error": "Enable this wake's original review peer group"}
         task_board = None if wake_scope else self.task_board
         nested_limit = None if wake_scope else self.nested_reviewers
         if task_board and (not _parent_effect or "turn" not in _parent_effect or workflow_review
@@ -1195,13 +1202,17 @@ class LocalSwarm:
                 steering = not (workflow_review or goal_round) and (guarded or self._can_steer())
                 ordinals = list(range(1, len(items) + 1))
                 peers = peer_grant(ordinals) if self.allow_peers and len(ordinals) > 1 else None
-                group = None if wake_scope else self.peer_group
+                group = wake_scope.get("native_group") if wake_scope else self.peer_group
                 nested_group = None
-                if group:
+                if group and not wake_scope:
                     nested_group = _delegating_worker.nested_peer_group if nested_parent else self.nested_peer_group
+                nested_wakes = None
+                if nested_group:
+                    nested_wakes = _delegating_worker.nested_peer_wakes if nested_parent else self.nested_peer_wakes
+                tree_wakes = bool(nested_wakes or (wake_scope and group))
                 guarded_peers = bool(guarded and (peers or group))
                 wake_tools = None
-                if group and not nested_group:
+                if group and (not nested_group or tree_wakes):
                     wake_tools = GUARDED_WAKE_TOOLS if guarded else BUFFERED_WAKE_TOOLS
                 if group and not steering:
                     raise ValueError("Peer group requires native steering")
@@ -1209,7 +1220,7 @@ class LocalSwarm:
                     raise ValueError("Worker wakes require native steering support")
                 inboxes = self._worker_inboxes(
                     receipt, ordinals, policy, routes, sources, history, budget_id, peers, group,
-                    wake=bool(_wake_request), native_wakes=bool(wake_tools), broadcast=bool(group),
+                    wake=bool(_wake_request), native_wakes=bool(wake_tools), broadcast=bool(group), tree_wakes=tree_wakes,
                 ) if steering else None
                 route_records = [route.record() if route else None for route in routes]
                 nested = {}
@@ -1232,8 +1243,11 @@ class LocalSwarm:
                         nested["nested_peers"] = peer_version
                     if nested_group:
                         nested["nested_peer_group"] = nested_group
+                    if nested_wakes:
+                        nested["nested_peer_wakes"] = nested_wakes
                     nested["nested_binding"] = nested_binding({
                         **nested, "parent_effect": _parent_effect, "worker_compaction": compaction, "peer_group": group,
+                        "peer_wake_tools": wake_tools,
                     })
                 preset_admission = {
                     "worker_preset": self.worker_preset,
@@ -1316,6 +1330,7 @@ class LocalSwarm:
                     nested_compaction=nested.get("nested_compaction"),
                     nested_peers=nested.get("nested_peers"),
                     nested_peer_group=nested_group,
+                    nested_peer_wakes=nested_wakes,
                     guarded_steering=guarded and steering,
                     guarded_peers=guarded_peers,
                     task_board=task_board,
@@ -1594,10 +1609,12 @@ class LocalSwarm:
                 wake = manifest.get("wake_request")
                 wake_tools = manifest.get("peer_wake_tools")
                 broadcast = manifest.get("peer_broadcast")
+                tree_wakes = bool(manifest.get("nested_peer_wakes") or (wake_scope and wake_scope.get("native_group")))
                 if steering:
-                    inboxes = self._worker_inboxes(receipt, ordinals, policy, routes, selected_sources,
-                                                  manifest.get("fork"), budget_id, peers, group,
-                                                  wake=bool(wake), native_wakes=bool(wake_tools), broadcast=bool(broadcast))
+                    inboxes = self._worker_inboxes(
+                        receipt, ordinals, policy, routes, selected_sources, manifest.get("fork"), budget_id, peers, group,
+                        wake=bool(wake), native_wakes=bool(wake_tools), broadcast=bool(broadcast), tree_wakes=tree_wakes,
+                    )
                     if not (guarded or checkpoint or attached):
                         for inbox in inboxes:
                             await self.plugin.prepare_steering_retry(inbox)
@@ -1671,6 +1688,7 @@ class LocalSwarm:
                     nested_compaction=manifest.get("nested_compaction"),
                     nested_peers=manifest.get("nested_peers"),
                     nested_peer_group=manifest.get("nested_peer_group"),
+                    nested_peer_wakes=manifest.get("nested_peer_wakes"),
                     checkouts=checkouts,
                     worktree_scope=worktree_scope,
                     worktree_system=manifest.get("worktree_system"),
@@ -1806,6 +1824,45 @@ class LocalSwarm:
             return {"ok": True, "wake": disposition}
         return {**result, "wake": disposition}
 
+    async def _complete_tree_wake(self, request_id, *, retry_unknown):
+        from wairu.sessions.coding_receipts import UnsettledTurn
+
+        workspace, parent = str(Path.cwd().resolve()), self.dispatcher.session_id
+        request = await asyncio.to_thread(read_wake, self.journal, workspace, parent, request_id)
+        if request["state"] == "blocked":
+            return request
+        ancestry = await asyncio.to_thread(wake_ancestry, self.journal, workspace, parent, request_id)
+        if not ancestry or ancestry.get("native_group") != self.peer_group:
+            raise ValueError("The wake is outside this review group's recorded scope")
+        coordinator = LocalSwarm(
+            self.dispatcher, self.plugin, journal=self.journal, runtime=self.runtime, worker_capture=self.worker_capture,
+        )
+        coordinator.set_enabled(
+            True, peer_group=self.peer_group, budget_id=ancestry["budget_id"], guarded_streams=True,
+            routes=[read_member_route(ancestry["route"]).grant],
+        )
+        destination = request["destination"]
+        recovering = destination is not None
+        if not recovering:
+            outcome = await coordinator.accept_wake(request_id)
+            request = outcome["wake"]
+            destination = request["destination"]
+            if destination is None:
+                return request
+        activation = SwarmReceipts(self.journal, workspace, parent, destination)
+        # A companion process can own this activation lease.
+        while await asyncio.to_thread(activation.claimed):  # noqa: ASYNC110
+            await asyncio.sleep(.05)
+        roster = await asyncio.to_thread(read_swarm, self.journal, workspace, destination)
+        if roster["state"] == "open" or (roster["members"][0].get("result") or {}).get("recovery_state"):
+            # An existing activation may be replayed with the sender's approved recovery.
+            if recovering:
+                await coordinator.resume(destination, members=[1], generation=roster["generation"], retry_unknown=retry_unknown)
+                roster = await asyncio.to_thread(read_swarm, self.journal, workspace, destination)
+            if roster["state"] == "open" or (roster["members"][0].get("result") or {}).get("recovery_state"):
+                raise UnsettledTurn("swarm_pending", f"Peer wake {destination} needs recovery through the original review root")
+        return await asyncio.to_thread(read_wake, self.journal, workspace, parent, request_id)
+
     async def accept_retry(self, request_id):
         if reason := self._unavailable():
             return {"ok": False, "error": reason}
@@ -1835,7 +1892,7 @@ class LocalSwarm:
 
     def _worker_inboxes(
         self, receipt, ordinals, policy, routes, sources, history, budget_id, peers=None, group=None,
-        *, wake=False, native_wakes=False, broadcast=False,
+        *, wake=False, native_wakes=False, broadcast=False, tree_wakes=False,
     ):
         def active():
             return (self.enabled and self.dispatcher.session_id == receipt.parent
@@ -1864,7 +1921,8 @@ class LocalSwarm:
                     inbox, peers, lambda: active() and self.allow_peers, group=group,
                     worker_id=source["agent_id"] if source else f"{receipt.id}/{ordinal}",
                     group_enabled=lambda: active() and self.peer_group == group,
-                    on_wake=self.start_peer_wakes if native_wakes else None,
+                    on_wake=self.start_peer_wakes if native_wakes and not tree_wakes else None,
+                    on_tree_wake=self._complete_tree_wake if tree_wakes else None,
                     broadcast=broadcast,
                 )
             inboxes.append(inbox)
@@ -1930,6 +1988,7 @@ class LocalSwarm:
         nested_compaction: int | None = None,
         nested_peers: int | None = None,
         nested_peer_group: str | None = None,
+        nested_peer_wakes: int | None = None,
         retry_unknown: bool = False,
         attached_retry: bool = False,
         recover_existing: bool = False,
@@ -2038,6 +2097,7 @@ class LocalSwarm:
                     nested_compaction=nested_compaction,
                     nested_peers=nested_peers,
                     nested_peer_group=nested_peer_group,
+                    nested_peer_wakes=nested_peer_wakes,
                 )
                 for ordinal, route, prefix in zip(
                     ordinals, routes or [None] * len(items), histories or [history] * len(items), strict=True,
@@ -2263,6 +2323,7 @@ class NestedReviewSource:
             allow_peers=worker.nested_peers is not None,
             peer_group=worker.nested_peer_group,
         )
+        swarm.nested_peer_wakes = worker.nested_peer_wakes
         if admitted:
             if result := await swarm.reconcile_recorded_parent(effect):
                 return result

@@ -627,6 +627,8 @@ def read_swarm(
         **({"nested_reviewers": opened["nested_reviewers"]} if "nested_reviewers" in opened else {}),
         **({"nested_depth": opened["nested_depth"]} if "nested_depth" in opened else {}),
         **({"peer_tree_root": effect.get("root_batch", batch)} if opened.get("nested_peer_group") else {}),
+        **({"peer_tree_root": opened["wake_ancestry"]["root_batch"]}
+           if (opened.get("wake_ancestry") or {}).get("native_group") else {}),
         **({"delegated_by": {key: opened["parent_effect"][key]
                             for key in ("root_batch", "parent_batch", "depth", "member", "origin")
                             if key in opened["parent_effect"]}}
@@ -635,6 +637,7 @@ def read_swarm(
         **({"guarded_peer_effects": guarded_peers} if guarded_peers else {}),
         **({"guarded_wake_inputs": guarded_wake} if guarded_wake else {}),
         **({"peer_broadcast": peer_broadcast} if peer_broadcast else {}),
+        **({"peer_wake_tools": native_wakes} if native_wakes else {}),
         **({"wake_request": opened["wake_request"]} if "wake_request" in opened else {}),
         **({"wake_ancestry": public_wake_ancestry(opened["wake_ancestry"])} if "wake_ancestry" in opened else {}),
         **({"peer_group": opened["peer_group"], "peer_group_revoked": not peer_group_active(

@@ -209,7 +209,7 @@ def read_wake(journal, workspace, parent, request):
 
 
 def list_wakes(journal, workspace, parent, *, pending=False, transport=None, budget=None):
-    from wairu.sessions.swarm_peer_wakes import actor_receipt
+    from wairu.sessions.swarm_peer_wakes import _exists, actor_receipt
 
     try:
         with journal.transaction() as db:
@@ -219,7 +219,13 @@ def list_wakes(journal, workspace, parent, *, pending=False, transport=None, bud
                 query = """SELECT w.* FROM swarm_wakes w JOIN events e ON e.stream=w.source AND e.kind='batch.opened'
                            WHERE workspace=? AND parent=? AND destination IS NULL AND detail IS NULL
                            AND json_extract(e.body,'$.worker_transport') IS ?
-                           AND json_extract(e.body,'$.budget_id') IS ? ORDER BY w.sequence LIMIT 1"""
+                           AND json_extract(e.body,'$.budget_id') IS ?"""
+                if _exists(db):
+                    query += """ AND NOT EXISTS (
+                        SELECT 1 FROM swarm_peer_wakes p JOIN events s ON s.stream=p.sender_batch AND s.seq=1
+                        WHERE p.wake=w.sequence AND (json_type(s.body,'$.nested_peer_group')='text'
+                            OR json_type(s.body,'$.wake_ancestry.native_group')='text'))"""
+                query += " ORDER BY w.sequence LIMIT 1"
                 args = (workspace, parent, transport, budget)
             else:
                 query = """SELECT * FROM swarm_wakes WHERE workspace=? AND parent=?
@@ -276,7 +282,20 @@ def wake_ancestry(journal, workspace, parent, request):
     with journal.transaction() as db:
         db.execute("BEGIN")
         row = _find(db, workspace, parent, request)
-        return _wake_ancestry(db, journal, workspace, parent, row["worker"])
+        return _request_ancestry(db, journal, workspace, parent, row)
+
+
+def _request_ancestry(db, journal, workspace, parent, row):
+    from wairu.sessions.swarm_peer_groups import peer_tree
+    from wairu.sessions.swarm_peer_wakes import _actor
+
+    ancestry = _wake_ancestry(db, journal, workspace, parent, row["worker"])
+    actor = _actor(db, row["sequence"])
+    if actor and (root := peer_tree(db, actor["sender_batch"], actor["group_id"])):
+        if not ancestry or ancestry["root_batch"] != root:
+            raise ValueError("The wake is outside the sender's original review tree")
+        return {**ancestry, "native_group": actor["group_id"]}
+    return ancestry
 
 
 def public_wake_ancestry(ancestry):
@@ -285,10 +304,14 @@ def public_wake_ancestry(ancestry):
 
 def require_wake_ancestry(db, receipt, opening):
     row = _find(db, receipt.workspace, receipt.parent, opening["wake_request"])
-    if (row["destination"] != receipt.id or opening["wake_ancestry"] != _wake_ancestry(
-        db, receipt.journal, receipt.workspace, receipt.parent, row["worker"],
+    if (row["destination"] != receipt.id or opening["wake_ancestry"] != _request_ancestry(
+        db, receipt.journal, receipt.workspace, receipt.parent, row,
     )):
         raise ValueError("The wake differs from its recorded review ancestry")
+    if opening["wake_ancestry"].get("native_group"):
+        from wairu.sessions.swarm_nested import require_live_wake_root
+
+        require_live_wake_root(db, receipt.journal, receipt.workspace, receipt.parent, opening["wake_ancestry"]["root_batch"])
 
 
 def wake_compaction(journal, workspace, parent, request):
@@ -299,6 +322,7 @@ def wake_compaction(journal, workspace, parent, request):
 
 def admit_wake(db, journal, workspace, parent, destination, request, source, opening):
     from wairu.sessions.swarm_peer_wakes import (
+        GUARDED_WAKE_TOOLS,
         activation_cohort,
         record_native_delivery,
     )
@@ -321,14 +345,16 @@ def admit_wake(db, journal, workspace, parent, destination, request, source, ope
         raise ValueError("Wake this reviewer with its original spending budget")
     if opened.get("worker_compaction") != opening.get("worker_compaction"):
         raise ValueError("Wake this reviewer using its original worker compaction")
-    ancestry = _wake_ancestry(db, journal, workspace, parent, row["worker"])
+    ancestry = _request_ancestry(db, journal, workspace, parent, row)
     if opening.get("wake_ancestry") != ancestry:
         raise ValueError("Wake this reviewer using its original review ancestry")
+    group = ancestry.get("native_group") if ancestry else None
     if ancestry and (
         opening.get("policy") != ancestry["policy"] or budget != ancestry["budget_id"]
         or opening.get("member_routes") != [ancestry["route"]]
         or source["history"].get("instruction_digest") != ancestry["instruction_digest"]
-        or {"worktree_binding", "member_worktrees", "parent_effect", "task_board", "peer_group", "peer_messages"}
+        or opening.get("peer_group") != group or opening.get("peer_wake_tools") != (GUARDED_WAKE_TOOLS if group else None)
+        or {"worktree_binding", "member_worktrees", "parent_effect", "task_board", "peer_messages"}
         & opening.keys()
     ):
         raise ValueError("A nested review wake requires its original read-only scope and route")
@@ -340,7 +366,7 @@ def admit_wake(db, journal, workspace, parent, destination, request, source, ope
            AND generation=? AND seal=? AND destination IS NULL ORDER BY sequence""",
         (workspace, parent, *observed),
     ).fetchall()
-    for message, actor in activation_cohort(db, journal, pending, row["sequence"], budget):
+    for message, actor in activation_cohort(db, journal, pending, row["sequence"], budget, tree=ancestry if group else None):
         inbox_id = "wake:" + contract_digest({"id": message["id"]})
         inbox = db.execute(
             "INSERT INTO swarm_messages(batch,member,origin,message_id,text) VALUES(?,1,1,?,?)",

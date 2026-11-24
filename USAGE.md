@@ -989,9 +989,10 @@ stable `agent_id` and `peer_tree_root`, then link the two addresses with
 allows one direction between batches under the same approved root. Reviewers
 can discover and send to active, linked recipients through
 `list_peer_workers`, `send_worker_observation`, and
-`broadcast_worker_observation`. The group grants observations only. Reusing a
-group ID in another review tree leaves the trees isolated. `wairu swarm
-revoke-peer-group GROUP --parent SESSION` revokes future sends in every batch
+`broadcast_worker_observation`. A linked direction can also get a separate
+`grant-peer-wake` approval for a parked nested reviewer while the original
+root is running. Reusing a group ID in another review tree leaves the trees
+isolated. `wairu swarm revoke-peer-group GROUP --parent SESSION` revokes future sends in every batch
 enrolled in that group.
 
 `wairu swarm tree BATCH --text` shows the whole review tree from any of its
@@ -1537,6 +1538,15 @@ budget. For a guarded sender, Wairu checks the settled sender charge when it
 queues the wake and again when it admits the recipient. Use
 `wairu swarm wake-status REQUEST --parent PARENT` to inspect its disposition
 and delivery attempts.
+
+For nested reviews, create the root with `--nested-reviewers` and
+`--peer-group`. Both reviewers must share that approved root. A sender can
+wake a completed nested reviewer after the recipient's delegating branch
+finishes, while the root is still running. The recipient rejoins the original
+peer group with its stable ID and frozen review scope. The sender's tool
+returns the wake receipt after activation settles. If the coordinator is
+interrupted, `/swarm recover ROOT --generation G` recovers the pending wake
+through the original sender.
 
 Use `wairu swarm revoke-peer-wake GROUP GRANT --parent PARENT` to revoke
 the grant. The attached AVUI graph shows usage and accepts

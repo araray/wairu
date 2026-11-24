@@ -29,6 +29,7 @@ class GuardedPeerInvocation:
     generation: int
     require_spend: Callable
     spend: dict
+    retry_unknown: bool = False
 
 
 def peer_grant(members):
@@ -112,7 +113,7 @@ class PeerMessenger:
     name = "swarm-peers"
 
     def __init__(self, inbox, grant, enabled, *, group=None, worker_id=None, group_enabled=None, on_wake=None,
-                 broadcast=False):
+                 on_tree_wake=None, broadcast=False):
         self.inbox = inbox
         self.grant = grant
         self.enabled = enabled
@@ -120,6 +121,7 @@ class PeerMessenger:
         self.worker_id = worker_id
         self.group_enabled = group_enabled
         self.on_wake = on_wake
+        self.on_tree_wake = on_tree_wake
         self.broadcast_enabled = broadcast
         self.last_receipt = None
         self.tool = ToolDefinition(
@@ -198,7 +200,7 @@ class PeerMessenger:
         tools = [self.discover_tool, self.cross_tool]
         if self.broadcast_enabled:
             tools.append(self.broadcast_tool)
-        if self.on_wake:
+        if self.on_wake or self.on_tree_wake:
             tools.extend((self.parked_tool, self.wake_tool))
         return tools
 
@@ -238,7 +240,7 @@ class PeerMessenger:
         elif broadcast or tool_name in {self.discover_tool.name, self.cross_tool.name, self.parked_tool.name, self.wake_tool.name}:
             if not self.group or not expected_request_id:
                 raise ValueError("Cross-batch peers require a bound group and native request")
-            if tool_name in {self.parked_tool.name, self.wake_tool.name} and not self.on_wake:
+            if tool_name in {self.parked_tool.name, self.wake_tool.name} and not (self.on_wake or self.on_tree_wake):
                 raise ValueError("This batch lacks native wake authority")
             if discovery:
                 if arguments:
@@ -288,6 +290,8 @@ class PeerMessenger:
                 **({"guarded": guarded} if guarded else {}),
             )
             self.last_receipt = f"wake request {receipt['id']}"
+            if self.on_tree_wake:
+                return await self.on_tree_wake(receipt["id"], retry_unknown=bool(guarded and guarded.retry_unknown))
             self.on_wake()
             return receipt
         if broadcast:

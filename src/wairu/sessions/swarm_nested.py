@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
 
@@ -14,6 +15,7 @@ MAX_NESTED_REVIEWERS = 16
 MAX_NESTED_DEPTH = 3
 NESTED_COMPACTION_VERSION = 1
 NESTED_PEER_VERSION = 1
+NESTED_WAKE_VERSION = 1
 
 
 def validate_nested_limit(value):
@@ -40,6 +42,8 @@ def nested_effect(turn, step, call):
 
 
 def nested_binding(opened):
+    from wairu.sessions.swarm_peer_wakes import GUARDED_WAKE_TOOLS
+
     readers = opened.get("nested_reader_catalog")
     effect = opened.get("parent_effect") or {}
     grant = {}
@@ -64,10 +68,17 @@ def nested_binding(opened):
     if "nested_peer_group" in opened:
         group = opened["nested_peer_group"]
         if (not isinstance(group, str) or not group or group != opened.get("peer_group")
-                or (not grant and "root_batch" not in effect)
-                or "peer_wake_tools" in opened or "wake_request" in opened):
+                or (not grant and "root_batch" not in effect) or "wake_request" in opened):
             raise ValueError("Invalid nested peer group policy")
         inherited["nested_peer_group"] = group
+        expected_wakes = GUARDED_WAKE_TOOLS if opened.get("nested_peer_wakes") == NESTED_WAKE_VERSION else None
+        if opened.get("peer_wake_tools") != expected_wakes:
+            raise ValueError("Nested review has the wrong peer wake catalog")
+    if "nested_peer_wakes" in opened:
+        version = opened["nested_peer_wakes"]
+        if type(version) is not int or version != NESTED_WAKE_VERSION or "nested_peer_group" not in inherited:
+            raise ValueError("Invalid nested peer wake policy")
+        inherited["nested_peer_wakes"] = version
     if "root_batch" in effect:
         explicit_depth = "depth" in effect
         if (explicit_depth != ("parent_batch" in effect) or explicit_depth != ("nested_depth" in grant)
@@ -84,6 +95,23 @@ def _batch_manifest(db, receipt, batch):
         (batch, receipt.workspace, receipt.parent),
     ).fetchone()
     return json.loads(row["body"]) if row else None
+
+
+def require_live_wake_root(db, journal, workspace, parent, root):
+    from wairu.sessions.swarm_inbox import _scope
+    from wairu.sessions.swarm_parent import require_parent_effect
+
+    receipt = SimpleNamespace(id=root, journal=journal, workspace=workspace, parent=parent)
+    opening = _batch_manifest(db, receipt, root)
+    if not opening or opening.get("nested_peer_wakes") != NESTED_WAKE_VERSION:
+        raise ValueError("The original review root did not admit peer wakes")
+    active = _scope(db, workspace, parent, root)
+    if time.time() >= active["generation_deadline"] or db.execute(
+        "SELECT 1 FROM events WHERE stream=? AND command=? AND kind='batch.closed'",
+        (root, f"{active['generation']}:close"),
+    ).fetchone():
+        raise ValueError("The original review root has closed")
+    require_parent_effect(db, receipt, opening["parent_effect"], opened=opening)
 
 
 def _worker(db, receipt, effect, *, current, retry_unknown=False):
@@ -108,6 +136,7 @@ def _worker(db, receipt, effect, *, current, retry_unknown=False):
     inherited_compaction = root_manifest.get("nested_compaction")
     inherited_peers = root_manifest.get("nested_peers")
     inherited_group = root_manifest.get("nested_peer_group")
+    inherited_wakes = root_manifest.get("nested_peer_wakes")
     if ({"nested_compaction", "nested_peers", "nested_peer_group"} & root_manifest.keys()
             and nested_binding(root_manifest) != root_manifest.get("nested_binding")):
         raise ValueError("The root's nested review binding changed")
@@ -131,6 +160,7 @@ def _worker(db, receipt, effect, *, current, retry_unknown=False):
             or manifest.get("nested_compaction") != inherited_compaction
             or manifest.get("nested_peers") != inherited_peers
             or manifest.get("nested_peer_group") != inherited_group
+            or manifest.get("nested_peer_wakes") != inherited_wakes
             or manifest.get("worker_compaction") != (root_manifest.get("worker_compaction") if inherited_compaction else None)
         ):
             raise ValueError("Nested review has no matching immediate parent")
@@ -163,6 +193,7 @@ def _worker(db, receipt, effect, *, current, retry_unknown=False):
         nested_compaction=inherited_compaction,
         nested_peers=inherited_peers,
         nested_peer_group=inherited_group,
+        nested_peer_wakes=inherited_wakes,
         task_board=manifest.get("task_board"),
     )
     if source.turn_id(iteration) != effect["turn"]:
@@ -180,6 +211,8 @@ def fence_nested_owner(db, worker):
         raise ValueError("The nested worker's compaction policy differs from its parent")
     if (worker.nested_peers, worker.nested_peer_group) != (source.nested_peers, source.nested_peer_group):
         raise ValueError("The nested worker's peer policy differs from its parent")
+    if worker.nested_peer_wakes != source.nested_peer_wakes:
+        raise ValueError("The nested worker's wake policy differs from its parent")
     _require_pending(db, worker.nested_parent)
 
 
@@ -188,12 +221,17 @@ def require_nested_message_target(db, journal, batch):
     from wairu.sessions.swarm_control import StopBeforeDispatch
 
     row = db.execute(
-        """SELECT s.workspace,s.parent,json_extract(e.body,'$.parent_effect') AS effect
+        """SELECT s.workspace,s.parent,json_extract(e.body,'$.parent_effect') AS effect,
+                  json_extract(e.body,'$.wake_ancestry.root_batch') AS wake_root
            FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1 AND e.kind='batch.opened'
-           WHERE s.id=? AND s.category='swarm' AND json_type(e.body,'$.parent_effect.root_batch') IS NOT NULL""",
+           WHERE s.id=? AND s.category='swarm' AND (json_type(e.body,'$.parent_effect.root_batch') IS NOT NULL
+             OR json_type(e.body,'$.wake_ancestry.native_group')='text')""",
         (batch,),
     ).fetchone()
     if row is None:
+        return
+    if row["wake_root"]:
+        require_live_wake_root(db, journal, row["workspace"], row["parent"], row["wake_root"])
         return
     receipt = SimpleNamespace(id=batch, journal=journal, workspace=row["workspace"], parent=row["parent"])
     try:
@@ -260,6 +298,7 @@ def nested_parent_start(db, receipt, effect, opened=None, *, current=False, retr
             or opened.get("worker_compaction") != (source.compaction if source.nested_compaction else None)
             or opened.get("nested_peers") != source.nested_peers
             or opened.get("nested_peer_group") != source.nested_peer_group
+            or opened.get("nested_peer_wakes") != source.nested_peer_wakes
             or opened.get("peer_group") != source.nested_peer_group
             or opened.get("peer_messages") != peers
             or any(name in opened for name in (

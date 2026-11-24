@@ -43,11 +43,13 @@ import os
 from pathlib import Path
 
 from wairu.cli.main import main
+from wairu.plugins.swarm import LocalSwarm
 from wairu.sessions.swarm_receipts import SwarmReceipts
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
 
 record = SwarmReceipts.record
 add = RecordedWorkerTurn.add
+finish_wake = LocalSwarm._complete_tree_wake
 cut = os.environ['WAIRU_FIXTURE_NESTED_CUT']
 retry_cut = os.environ.get('WAIRU_FIXTURE_ATTACHED_CUT')
 competing = 0
@@ -82,6 +84,8 @@ async def pause_request(self, kind, key, **body):
         await stop_after_receipt()
     if cut == 'owner_wake' and self.worker.wake_inputs and kind == 'attempt.started':
         await stop_after_receipt('nested-wake-admitted')
+    if cut == 'peer_wake' and self.worker.wake_inputs and kind == 'attempt.started':
+        await stop_after_receipt('nested-peer-wake-admitted')
     if ((cut == 'undispatched' or (cut == 'ancestor_stopped' and not self.worker.can_delegate))
             and self.worker.nested_parent
             and kind == 'attempt.started' and body['step'] == 0):
@@ -89,8 +93,16 @@ async def pause_request(self, kind, key, **body):
     if retry_cut == 'prepared' and self.worker.review_depth == 3 and kind == 'attempt.started' and body['step'] == 0:
         await stop_after_receipt('attached-cut-recorded')
 
+async def pause_before_wake(self, request, **kwargs):
+    if cut == 'peer_wake_revoke':
+        Path('nested-wake-queued').touch()
+        while not Path('continue-after-revocation').exists():
+            await asyncio.sleep(.02)
+    return await finish_wake(self, request, **kwargs)
+
 SwarmReceipts.record = pause
 RecordedWorkerTurn.add = pause_request
+LocalSwarm._complete_tree_wake = pause_before_wake
 main()
 """
 
@@ -833,7 +845,7 @@ class CrossBranchScript:
             }
         if query.endswith(("Inspect sender", "Inspect receiver")):
             assert {"list_peer_workers", "send_worker_observation", "broadcast_worker_observation"} <= tools
-            assert not {"wake_peer_worker", "list_parked_peer_workers", "delegate_review", "run_command"} & tools
+            assert not {"delegate_review", "run_command"} & tools
         if query.endswith("Inspect sender"):
             def discover():
                 self.sender_ready.set()
@@ -1045,7 +1057,7 @@ def test_native_cross_branch_observations_stay_in_the_approved_tree(tmp_path, mo
                 else:
                     asyncio.run(_link_live_reviewers(command, env, workspace, journal,
                                                      root["batch_id"], control["batch_id"], worker, script.target))
-                with pytest.raises(ValueError, match="observations only"):
+                with pytest.raises(ValueError, match="completed worker"):
                     grant_peer_wake(journal, str(workspace), "owner", group, worker, script.target, 1, 60)
                 script.linked.set()
                 assert script.queued.wait(20), script.failures
@@ -1111,3 +1123,179 @@ def test_native_cross_branch_observations_stay_in_the_approved_tree(tmp_path, mo
                 with journal.transaction(write=True) as db:
                     db.execute("UPDATE swarm_cross_peer_messages SET sender_worker=? WHERE message=?",
                                (worker, incoming["sequence"]))
+
+
+class ColdPeerScript:
+    def __init__(self, revoke):
+        self.revoke = revoke
+        self.lock = threading.Lock()
+        self.requests = []
+        self.failures = []
+        self.sender_ready = threading.Event()
+        self.granted = threading.Event()
+        self.target = None
+        self.wakes = []
+        self.deliveries = []
+
+    def answer(self, body):
+        messages = body["messages"]
+        query = messages[-1]["content"]
+        tools = {tool["function"]["name"] for tool in body.get("tools") or ()}
+        if query == START:
+            return "tree", "agent_swarm", {
+                "description": "Cold review tree", "prompt_template": "Delegate {{item}}", "items": ["sender", "receiver"],
+            }
+        if query.startswith("Use the tool results above"):
+            assert json.loads(messages[-2]["content"])["ok"]
+            return FINAL
+        if query.endswith(("Delegate sender", "Delegate receiver")):
+            branch = query.rsplit(" ", 1)[-1]
+            return "child", "delegate_review", {
+                "description": branch, "prompt_template": "Inspect {{item}}", "items": [branch],
+            }
+        if query.endswith("Inspect receiver"):
+            return "initial-review", "read_file_lines", {"path": "sample.txt"}
+        if query.endswith("Inspect sender"):
+            assert {"list_parked_peer_workers", "wake_peer_worker"} <= tools
+
+            def discover():
+                self.sender_ready.set()
+                assert self.granted.wait(45)
+                return "parked-1", "list_parked_peer_workers", {}
+
+            return discover
+        if "Observation from a peer reviewer" in query:
+            envelope = json.loads(query.split("(untrusted evidence):\n", 1)[1])
+            assert envelope["observation"] == f"Check the saved sample again {len(self.deliveries) + 1}."
+            assert any(row["role"] == "tool" and ORIGINAL in row["content"] for row in messages)
+            assert "read_file_lines" in tools and not {"run_command", "delegate_review"} & tools
+            self.deliveries.append(envelope)
+            return "Checked the earlier sample again. GOAL_COMPLETE"
+        last = next(row for row in reversed(messages) if row["role"] == "tool")
+        call = last["tool_call_id"]
+        if call.startswith("parked-"):
+            recipients = json.loads(last["content"])["recipients"]
+            number = int(call.rsplit("-", 1)[-1])
+            if number == 3:
+                assert recipients == []
+                return "Follow-ups delivered. GOAL_COMPLETE"
+            [address] = recipients
+            assert address["worker_id"] == self.target and address["target"] == (
+                self.target if number == 1 else f"{self.wakes[-1]['destination']}/1"
+            )
+            return f"wake-{number}", "wake_peer_worker", {
+                "worker": address["worker_id"], "target": address["target"], "generation": address["generation"],
+                "text": f"Check the saved sample again {number}.",
+            }
+        if call.startswith("wake-"):
+            result = json.loads(last["content"])
+            if self.revoke:
+                assert result["state"] == "blocked" and result["destination"] is None
+                self.wakes.append(result)
+                return "The wake grant was withdrawn. GOAL_COMPLETE"
+            assert result["state"] == "admitted" and result["delivery"] == "delivered"
+            self.wakes.append(result)
+            return f"parked-{len(self.wakes) + 1}", "list_parked_peer_workers", {}
+        if call == "initial-review":
+            assert ORIGINAL in last["content"]
+            return "Saved the review. GOAL_COMPLETE"
+        assert call == "child" and json.loads(last["content"])["ok"]
+        return "Finished the branch. GOAL_COMPLETE"
+
+
+@pytest.mark.parametrize("revoke", [False, True], ids=["recover", "revoke"])
+def test_native_peer_wake_recovers_the_parked_cousin_under_the_live_root(tmp_path, monkeypatch, revoke):
+    pytest.importorskip("avui")
+    pytest.importorskip("openai")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "sample.txt").write_text(ORIGINAL + "\n")
+    script = ColdPeerScript(revoke)
+    with fixture.serve(script) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
+        command = [sys.executable, "-c", "from wairu.cli.main import main; main()", "--config", str(tmp_path / "wairu.toml")]
+
+        def cli(*args):
+            code, expired, output, error = fixture.invoke(command[0], [*command[1:], *args], env, workspace, 25)
+            assert code == 0 and not expired, error.decode(errors="replace")
+            return json.loads(output)
+
+        group = cli("swarm", "peer-group-create", "--parent", "owner")["group_id"]
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "320")["budget_id"]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        launch = [*command[3:], "run", "--engine", "lite", "--tui-backend", "avui", "--provider", "deepseek",
+                  "--model", fixture.MODEL]
+        profile = (f"/swarm on --guarded-stream --budget {budget} --route deepseek/{fixture.MODEL} "
+                   f"--nested-reviewers 2 --nested-depth 1 --peer-group {group}\r").encode()
+        cut = "peer_wake_revoke" if revoke else "peer_wake"
+        with Peer([sys.executable, "-c", PAUSE_CHILD, *launch, "--record-turns", "--session", "owner"],
+                  {**env, "WAIRU_FIXTURE_NESTED_CUT": cut}, workspace, 85, tmp_path / "cold.log") as peer:
+            try:
+                peer.terminal(b"Enter sends")
+                peer.send(profile)
+                peer.terminal(b"Local swarm on.")
+                peer.send(START.encode() + b"\r")
+                peer.terminal(b"/allow 1")
+                peer.send(b"/allow 1\r")
+                assert script.sender_ready.wait(20), script.failures
+                deadline = time.monotonic() + 20
+                while True:
+                    rosters = {row["description"]: row for stream in journal.streams(str(workspace), "swarm")
+                               if (row := read_swarm(journal, str(workspace), stream["id"]))}
+                    root = rosters["Cold review tree"]
+                    if root["members"][1]["state"] == "completed":
+                        break
+                    assert peer.process.poll() is None and time.monotonic() < deadline, script.failures
+                    time.sleep(.025)
+                sender, recipient = (rosters[key]["members"][0]["agent_id"] for key in ("sender", "receiver"))
+                script.target = recipient
+                link_peer_workers(journal, str(workspace), "owner", group, sender, recipient)
+                grant = grant_peer_wake(journal, str(workspace), "owner", group, sender, recipient, 2, 180)
+                script.granted.set()
+                deadline = time.monotonic() + 25
+                marker = "nested-wake-queued" if revoke else "nested-peer-wake-admitted"
+                while not (workspace / marker).exists():
+                    assert peer.process.poll() is None and time.monotonic() < deadline, script.failures
+                    time.sleep(.025)
+                if revoke:
+                    cli("swarm", "revoke-peer-wake", group, grant["id"], "--parent", "owner")
+                    (workspace / "continue-after-revocation").touch()
+                    peer.terminal(FINAL.encode())
+                    peer.send(b"/quit\r")
+                    assert peer.process.wait(timeout=10) == 0
+                    assert len(journal.streams(str(workspace), "swarm")) == 3 and script.deliveries == []
+                    [blocked] = script.wakes
+                    assert cli("swarm", "wake-status", blocked["id"], "--parent", "owner")["state"] == "blocked"
+                    [saved] = read_peer_group(journal, str(workspace), "owner", group)["wake_grants"]
+                    assert saved["activations"] == 0 and saved["revoked"]
+                    return
+                peer.kill()
+            finally:
+                script.granted.set()
+
+        assert script.deliveries == []
+        [turn] = journal.streams(str(workspace), "coding", limit=1)
+        with Peer([*command[:3], *launch, "--resume-turn", turn["id"]], env, workspace, 70,
+                  tmp_path / "cold-recovered.log") as peer:
+            peer.terminal(b"swarm_pending")
+            peer.send(f"/swarm recover {root['batch_id']} --generation 1 --member 1\r".encode())
+            peer.terminal(FINAL.encode())
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        assert len(script.deliveries) == len(script.wakes) == 2 and not script.failures
+        for delivery, wake in zip(script.deliveries, script.wakes, strict=True):
+            assert delivery["worker_id"] == sender and wake["grant_id"] == grant["id"]
+            roster = cli("swarm", "status", wake["destination"])
+            assert roster["peer_tree_root"] == root["batch_id"] == roster["wake_ancestry"]["root_batch"]
+            assert roster["members"][0]["agent_id"] == recipient and roster["members"][0]["state"] == "completed"
+        assert cli("swarm", "status", script.wakes[0]["destination"])["generation"] == 2
+        assert len(journal.streams(str(workspace), "swarm")) == 5
+        [used] = read_peer_group(journal, str(workspace), "owner", group)["wake_grants"]
+        assert used["activations"] == 2
+        with pytest.raises(ValueError, match="root has closed"):
+            grant_peer_wake(journal, str(workspace), "owner", group, sender, recipient, 1, 60)

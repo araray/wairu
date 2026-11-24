@@ -9,6 +9,7 @@ from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_nested import (
     NESTED_COMPACTION_VERSION,
     NESTED_PEER_VERSION,
+    NESTED_WAKE_VERSION,
     nested_parent_start,
     validate_nested_depth,
     validate_nested_limit,
@@ -28,7 +29,7 @@ def validate_swarm_scope(scope, session):
     grants = {"routes", "roles"}
     selectors = {"peer_group", "budget_id"}
     optional = {"worktree_grants", "worker_compaction", "nested_reviewers", "nested_depth", "nested_compaction",
-                "nested_peers", "nested_peer_group", "task_board", "task_proposals",
+                "nested_peers", "nested_peer_group", "nested_peer_wakes", "task_board", "task_proposals",
                 "worker_preset", "worker_preset_routes", "worker_default"}
     if not isinstance(scope, dict) or set(scope) - optional != flags | grants | selectors | {"history"}:
         raise ValueError("Invalid recorded swarm scope")
@@ -99,6 +100,11 @@ def validate_swarm_scope(scope, session):
         "nested_reviewers" not in scope or not scope["peer_group"] or scope["nested_peer_group"] != scope["peer_group"]
     ):
         raise ValueError("Nested peer groups require a recorded nested review and matching group grant")
+    if "nested_peer_wakes" in scope and (
+        "nested_peer_group" not in scope or type(scope["nested_peer_wakes"]) is not int
+        or scope["nested_peer_wakes"] != NESTED_WAKE_VERSION
+    ):
+        raise ValueError("Nested peer wakes require a recorded review tree and peer group")
     if (history := scope["history"]) is not None:
         if (not scope["allow_fork"] or not isinstance(history, dict)
             or set(history) != {"session", "message_ids", "digest", "provider", "model"}
@@ -216,6 +222,8 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
             raise ValueError("Nested peer messaging differs from the recorded parent grant")
         if opened.get("nested_peer_group") != scope.get("nested_peer_group"):
             raise ValueError("Nested peer group differs from the recorded parent grant")
+        if opened.get("nested_peer_wakes") != scope.get("nested_peer_wakes"):
+            raise ValueError("Nested peer wakes differ from the recorded parent grant")
         if scope.get("nested_peers"):
             from wairu.sessions.swarm_peers import peer_grant
 

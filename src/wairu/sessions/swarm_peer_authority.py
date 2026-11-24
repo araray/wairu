@@ -90,9 +90,11 @@ def _live_candidates(db, journal, workspace, parent, group, root, after, exclude
              AND a.kind<>'batch.closed' AND json_extract(a.body,'$.steering')=1
              AND json_extract(o.body,'$.peer_group')=?
              AND (CASE WHEN json_extract(o.body,'$.nested_peer_group')=?
-                   THEN coalesce(json_extract(o.body,'$.parent_effect.root_batch'), s.id) END) IS ?
+                   THEN coalesce(json_extract(o.body,'$.parent_effect.root_batch'), s.id)
+                   WHEN json_extract(o.body,'$.wake_ancestry.native_group')=?
+                   THEN json_extract(o.body,'$.wake_ancestry.root_batch') END) IS ?
            ORDER BY s.id""",
-        (workspace, parent, after_batch, exclude_batch, group, group, root),
+        (workspace, parent, after_batch, exclude_batch, group, group, group, root),
     )
     for row in rows:
         batch = row["id"]
@@ -165,7 +167,7 @@ def _plan(db, journal, workspace, batch, anchor, request):
         require_link_scope(db, group, member_ref(plan["sender"]["target"])[0],
                            member_ref(plan["recipient"]["target"])[0], anchor=batch)
         if action == "wake":
-            plan["budget_id"], seal = _wake_grant_basis(db, workspace, parent, group, sender, recipient)
+            plan["budget_id"], seal = _wake_grant_basis(db, journal, workspace, parent, group, sender, recipient)
         else:
             if "heads" in request:
                 _require_observed_heads(db, journal, workspace, plan, request["heads"])

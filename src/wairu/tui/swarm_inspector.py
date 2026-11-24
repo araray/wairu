@@ -677,7 +677,7 @@ class SwarmInspector(AgentTaskActionService):
                 commands = "/peer-group-create"
                 if view.get("peer_group"):
                     commands += "\n/link-peers" if _PEER_CANDIDATES in optional else "\n/link-peers SENDER RECIPIENT"
-                    if not view.get("peer_tree_root"):
+                    if not view.get("peer_tree_root") or view.get("peer_wake_tools"):
                         commands += "\n/grant-peer-wake SENDER RECIPIENT COUNT TTL_SECONDS"
                 detail = detail + "\n\nPeer permissions in the composer\n" + commands
             log = "wake history" if is_root and _WAKE_HISTORY in optional else ""
