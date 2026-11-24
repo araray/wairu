@@ -82,6 +82,7 @@ from wairu.sessions.tool_outcomes import (
     REPEATED_TOOL_FAILURE_POLICY,
     TOOL_REJECTED,
     detached_shell_summary,
+    tool_error_summary,
 )
 from wairu.sessions.trace import TraceRecorder
 
@@ -1014,6 +1015,7 @@ def _summarize_tool_calls(turn: ToolTurnResult) -> list[dict[str, Any]]:
             "name": executed.get("tool_name"),
             "approved": True,
             "ok": tool_outcome_ok(executed["tool_name"], executed),
+            **tool_error_summary(executed),
             **detached_shell_summary(executed["tool_name"], executed),
             **({"recovery": executed["recovery"]} if "recovery" in executed else {}),
         }

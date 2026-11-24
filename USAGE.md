@@ -5736,6 +5736,12 @@ When Wairu's host detects the invalid group, it reports `host_validation`
 and stops before any approval or handler in the group. A recorded host
 rejection reopens with the same result after settlement.
 
+When a tool proposal reaches dispatch, Wairu checks known handler signatures
+before asking for approval. A signature mismatch reports `invalid_args`.
+An exception inside the handler reports `execution_failed`, or `timeout` when
+the handler times out. The recorded `tool.settled` JSONL event and trace timeline
+show the failure code along with whether the tool ran.
+
 ### Require a JSON Schema for the answer
 
 ```sh

@@ -524,6 +524,7 @@ class TestExecuteTool:
         result = await execute_tool(td, {"wrong_arg": "oops"})
 
         assert result["success"] is False
+        assert result["error_code"] == "invalid_args"
         assert "Invalid arguments" in result["error"]
 
     @pytest.mark.asyncio
@@ -533,7 +534,21 @@ class TestExecuteTool:
         result = await execute_tool(td, {"arg1": "x"})
 
         assert result["success"] is False
+        assert result["error_code"] == "execution_failed"
         assert "disk full" in result["error"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("failure", "code"), [(TypeError("inner error"), "execution_failed"), (TimeoutError(), "timeout")])
+    async def test_handler_exception_is_classified_after_invocation(self, failure, code):
+        attempts = []
+
+        async def handler(path):
+            attempts.append(path)
+            raise failure
+
+        result = await execute_tool(_make_tool(handler=handler), {"path": "fixture"})
+        assert result["success"] is False and result["error_code"] == code
+        assert attempts == ["fixture"]
 
     @pytest.mark.asyncio
     async def test_empty_arguments(self):

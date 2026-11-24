@@ -16,6 +16,21 @@ TOOL_STALL_SYNTHESIS = (
     "The last two tool rounds failed in the same way. Explain the blocker and any verified progress. "
     "Do not call tools or claim that the failed operations succeeded."
 )
+TOOL_ERROR_CODES = frozenset({
+    "invalid_args", "unknown_tool", "denied", "stale_target", "unavailable", "timeout", "execution_failed",
+})
+
+
+def tool_failure(code: str, message: str) -> dict:
+    return {"success": False, "result": None, "error": message, "error_code": code}
+
+
+def tool_error_summary(result: dict) -> dict[str, str]:
+    """Expose only the classified code, without including private error text."""
+    code = result.get("error_code")
+    if result.get("success") is False and isinstance(code, str) and code in TOOL_ERROR_CODES:
+        return {"error_code": code}
+    return {}
 
 
 def failed_tool_round(calls: list[dict], results: list[dict]) -> str | None:

@@ -761,6 +761,23 @@ async def test_strict_coding_keeps_idless_flat_calls_supported():
     assert result.tool_stop is None and result.tools_executed[0]["call_id"].startswith("call_")
 
 
+async def test_signature_mismatch_is_reported_before_approval():
+    attempts = []
+
+    async def handler(target):
+        attempts.append(target)
+
+    tool = _make_tool("inspect", handler)
+    tool.requires_approval = True
+    approval = AsyncMock(return_value=True)
+    llm = ToolRoleLLMCore(["", "Need different arguments."], [_openai_raw(("wrong", "inspect", {"path": "a"}))])
+    result = await ToolDispatcher(llm, "sid", tools=[tool], approval_callback=approval).run_turn("Inspect a.", "SYS")
+    feedback = llm.chat_calls[1]["extra_messages"][1]
+    assert feedback.tool_call_id == "wrong" and "Invalid arguments for inspect" in feedback.content
+    assert not attempts and not result.tools_executed and not result.pending_approvals
+    approval.assert_not_awaited()
+
+
 async def test_exclusive_tool_rejects_every_call_before_approval():
     handler = AsyncMock()
     exclusive = _make_tool("batch", handler)

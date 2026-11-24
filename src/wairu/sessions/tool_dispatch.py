@@ -156,6 +156,7 @@ from wairu.sessions.tool_outcomes import (
     failed_tool_round,
     shell_detached,
     tool_effect_ok,
+    tool_failure,
     tool_outcome_ok,
 )
 from wairu.sessions.tower_findings import (
@@ -978,12 +979,14 @@ async def execute_tool(
 
     Returns:
         Dict with ``success`` (bool), ``result`` (Any), and optionally
-        ``error`` (str) keys.
+        ``error`` and ``error_code`` keys.
     """
+    handler = tool_def.handler
+    if not _accepts_tool_arguments(handler, arguments):
+        return _invalid_handler_arguments(tool_def.name)
     return await _run_tool_invocation(
-        lambda: tool_def.handler(**arguments),
+        lambda: handler(**arguments),
         tool_def.name,
-        arguments,
         retry_policy=retry_policy,
     )
 
@@ -1011,20 +1014,34 @@ async def execute_source_tool(
 
     Returns:
         Dict with ``success`` (bool), ``result`` (Any), and optionally
-        ``error`` (str) keys.
+        ``error`` and ``error_code`` keys.
     """
     return await _run_tool_invocation(
         lambda: source.execute(tool_name, arguments),
         tool_name,
-        arguments,
         retry_policy=retry_policy,
     )
+
+
+def _accepts_tool_arguments(handler, arguments):
+    try:
+        signature = inspect.signature(handler)
+    except (TypeError, ValueError):
+        return True
+    try:
+        signature.bind(**arguments)
+    except TypeError:
+        return False
+    return True
+
+
+def _invalid_handler_arguments(name):
+    return tool_failure("invalid_args", f"Invalid arguments for {name}: the arguments do not match the handler signature.")
 
 
 async def _run_tool_invocation(
     invoke: Callable[[], Awaitable[Any]],
     tool_name: str,
-    arguments: dict[str, Any],
     *,
     retry_policy: Optional[RetryPolicy] = None,
 ) -> dict[str, Any]:
@@ -1038,23 +1055,12 @@ async def _run_tool_invocation(
             "success": True,
             "result": result,
         }
-    except TypeError as e:
-        # Argument mismatch — common with LLM-generated calls
-        logger.warning(
-            "Tool %s rejected its arguments (%s)", tool_name, type(e).__name__,
-        )
-        return {
-            "success": False,
-            "result": None,
-            "error": f"Invalid arguments for {tool_name}: {e}",
-        }
+    except TimeoutError:
+        logger.warning("Tool %s timed out", tool_name)
+        return tool_failure("timeout", f"Tool {tool_name} timed out while executing.")
     except Exception as e:
         logger.error("Tool %s raised %s", tool_name, type(e).__name__)
-        return {
-            "success": False,
-            "result": None,
-            "error": f"Tool {tool_name} failed: {e}",
-        }
+        return tool_failure("execution_failed", f"Tool {tool_name} failed while executing: {e}")
 
 
 def format_tool_results_as_message(
@@ -4130,9 +4136,7 @@ class ToolDispatcher:
                     {
                         "tool_name": call["name"],
                         "call_id": call["id"],
-                        "success": False,
-                        "result": None,
-                        "error": f"Unknown tool: {call['name']}",
+                        **tool_failure("unknown_tool", f"Unknown tool: {call['name']}"),
                     }
                 )
                 continue
@@ -4155,9 +4159,7 @@ class ToolDispatcher:
                     {
                         "tool_name": call["name"],
                         "call_id": call["id"],
-                        "success": False,
-                        "result": None,
-                        "error": TOOL_NOT_ALLOWED_ERROR.format(name=call["name"]),
+                        **tool_failure("denied", TOOL_NOT_ALLOWED_ERROR.format(name=call["name"])),
                     }
                 )
                 continue
@@ -4170,12 +4172,19 @@ class ToolDispatcher:
                         recorder.tool_event("call.blocked", ref)
                     await self._emit_tool_activity(call["name"], call["arguments"], "error")
                     round_results.append({
-                        "tool_name": call["name"], "call_id": call["id"], "success": False,
-                        "result": None, "error": str(exc),
+                        "tool_name": call["name"], "call_id": call["id"], **tool_failure("unavailable", str(exc)),
                     })
                     continue
 
             execution_arguments = call["arguments"]
+            if tool_source is None and not _accepts_tool_arguments(tool_def.handler, execution_arguments):
+                if recorder:
+                    recorder.tool_event("call.blocked", ref)
+                await self._emit_tool_activity(call["name"], call["arguments"], "error")
+                round_results.append({
+                    "tool_name": call["name"], "call_id": call["id"], **_invalid_handler_arguments(tool_def.name),
+                })
+                continue
             approved_arguments_sha256 = None
             expected_post = None
             preview = None
@@ -4259,8 +4268,8 @@ class ToolDispatcher:
                         if recorder:
                             recorder.tool_event("call.blocked", ref)
                         round_results.append({
-                            "tool_name": call["name"], "call_id": call["id"], "success": False,
-                            "result": None, "error": str(exc),
+                            "tool_name": call["name"], "call_id": call["id"],
+                            **tool_failure("stale_target", str(exc)),
                         })
                         continue
                     expected_post = preview.proposed_revision
@@ -4290,8 +4299,8 @@ class ToolDispatcher:
                     await self._emit_tool_activity(call["name"], call["arguments"], "denied")
                     if isinstance(receipts, RecordedWorkerTurn) and receipts.worker.checkout:
                         round_results.append({
-                            "tool_name": call["name"], "call_id": call["id"], "success": False,
-                            "result": None, "error": "Worktree edit denied by the assigned path or revision policy",
+                            "tool_name": call["name"], "call_id": call["id"],
+                            **tool_failure("denied", "Worktree edit denied by the assigned path or revision policy"),
                         })
                         continue
                     pending = {
@@ -4313,9 +4322,7 @@ class ToolDispatcher:
                         {
                             "tool_name": call["name"],
                             "call_id": call["id"],
-                            "success": False,
-                            "result": None,
-                            "error": "Tool execution denied — awaiting user approval",
+                            **tool_failure("denied", "Tool execution denied — awaiting user approval"),
                         }
                     )
                     continue
@@ -4358,8 +4365,8 @@ class ToolDispatcher:
                     recorder.tool_event("call.blocked", ref)
                 await self._emit_tool_activity(call["name"], call["arguments"], "error")
                 round_results.append({
-                    "tool_name": call["name"], "call_id": call["id"], "success": False,
-                    "result": None, "error": "Stale file revision: re-read the file and propose a new edit for review",
+                    "tool_name": call["name"], "call_id": call["id"],
+                    **tool_failure("stale_target", "Stale file revision: re-read the file and propose a new edit for review"),
                 })
                 continue
 
@@ -4492,9 +4499,7 @@ class ToolDispatcher:
                     {
                         "tool_name": call["name"],
                         "call_id": call["id"],
-                        "success": False,
-                        "result": None,
-                        "error": PRE_TOOL_BLOCKED_ERROR,
+                        **tool_failure("denied", PRE_TOOL_BLOCKED_ERROR),
                     }
                 )
                 continue
@@ -4504,8 +4509,8 @@ class ToolDispatcher:
                     recorder.tool_event("call.blocked", ref)
                 await self._emit_tool_activity(call["name"], call["arguments"], "error")
                 round_results.append({
-                    "tool_name": call["name"], "call_id": call["id"], "success": False,
-                    "result": None, "error": "Tool arguments changed after approval. Request a new approval.",
+                    "tool_name": call["name"], "call_id": call["id"],
+                    **tool_failure("denied", "Tool arguments changed after approval. Request a new approval."),
                 })
                 continue
 
@@ -4833,9 +4838,7 @@ class ToolDispatcher:
                 {
                     "tool_name": call["name"],
                     "call_id": call["id"],
-                    "success": False,
-                    "result": None,
-                    "error": f"blocked by moderation: {reason}",
+                    **tool_failure("denied", f"blocked by moderation: {reason}"),
                 }
             )
         return round_results

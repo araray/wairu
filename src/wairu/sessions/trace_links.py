@@ -11,7 +11,7 @@ from wairu.sessions.journal import SessionJournal, default_journal
 from wairu.sessions.managed_jobs import MANAGED_ADOPTED, START_MANAGED_JOB
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS
 from wairu.sessions.process_jobs import START_TERMINAL, TERMINAL_ADOPTED, WAIT_JOBS
-from wairu.sessions.tool_outcomes import shell_detached, tool_effect_ok
+from wairu.sessions.tool_outcomes import shell_detached, tool_effect_ok, tool_error_summary
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 
 _TITLES = {
@@ -201,7 +201,8 @@ def verify_effect_link(event, link):
     if result.get("tool_name") != name or tool_effect_ok(name, result) != (link["kind"] == "effect.succeeded"):
         raise ValueError("Tool link does not match the settled result")
     predecessors = _check_predecessors(event, link, wire)
-    detail = {**link, "disposition": "Succeeded" if link["kind"] == "effect.succeeded" else "Failed"}
+    detail = {**link, **tool_error_summary(result),
+              "disposition": "Succeeded" if link["kind"] == "effect.succeeded" else "Failed"}
     approval = predecessors.get("approval_sequence")
     if offer := _editor_handoff(name, predecessors.get("effect_sequence"), approval):
         confirmed = result.get("success")
@@ -285,6 +286,8 @@ def format_effect_link(detail):
     if "step" in detail:
         lines.append(f"Model step {detail['step']}")
     lines.append(f"{detail.get('tool', 'Approval')} · {detail['disposition']}")
+    if code := detail.get("error_code"):
+        lines.append(f"Failure code · {code}")
     if "proposal_sequence" in detail:
         lines.append(f"Model proposal · journal #{detail['proposal_sequence']}")
     if "approval_sequence" in detail:

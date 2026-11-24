@@ -8,7 +8,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from wairu.sessions.journal import SessionJournal, default_journal
-from wairu.sessions.tool_outcomes import HOST_TOOL_REJECTION, shell_detached, tool_outcome_ok
+from wairu.sessions.tool_outcomes import (
+    HOST_TOOL_REJECTION,
+    shell_detached,
+    tool_error_summary,
+    tool_outcome_ok,
+)
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 from wairu.sessions.trace_council_timeline import (
     COUNCIL_LABELS,
@@ -266,6 +271,7 @@ def _project_tool(entry, body, proposals, effect_starts, decisions):
         return
     tool = result.get("tool_name")
     entry.setdefault("tool", _tool_label(tool))
+    entry.update(tool_error_summary(result))
     if body.get("executed") is False:
         entry["outcome"] = "skipped"
     elif body.get("executed") is True and isinstance(tool, str):
@@ -479,7 +485,7 @@ def format_timeline_entry(entry):
     if entry["kind"] == "attempt.context_rejected" and entry.get("request_not_sent") is True:
         label = "Native image limit before send"
     title = f"Journal #{entry['sequence']} · {label}"
-    for key, label in (("step", "step "), ("invocation", "call "), ("tool", ""), ("outcome", "")):
+    for key, label in (("step", "step "), ("invocation", "call "), ("tool", ""), ("outcome", ""), ("error_code", "")):
         if key in entry:
             title += f" · {label}{entry[key]}"
     for key, label in (("round", "round "), ("brief_revision", "brief "), ("ordinal", "seat "),

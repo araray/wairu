@@ -192,6 +192,14 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     repeat_case = repeat.read_text() if repeat.exists() else None
     reject = workspace / "proposal-repair"
     reject_case = reject.read_text() if reject.exists() else None
+    handler_failure = (workspace / "handler-failure").exists()
+    if handler_failure:
+        from wairu.plugins.builtin.files import FilesPlugin
+
+        def broken_read(self, *args):
+            raise TypeError("private fixture implementation detail")
+
+        FilesPlugin._read_line_page = broken_read
     editor_handoff = workspace / "acp-edit-handoff"
     handoff_tool = (editor_handoff.read_text().strip() or "patch_file") if editor_handoff.exists() else None
     dispatcher = None
@@ -280,6 +288,16 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     }]
                 return {"message": reply}
         feedback = [m for m in context if m.role == "tool"]
+        if handler_failure:
+            if feedback:
+                assert [row.tool_call_id for row in feedback] == ["failing-read"]
+                assert "Tool read_file_lines failed while executing" in feedback[0].content
+                assert "Invalid arguments" not in feedback[0].content
+                return {"message": {"role": "assistant", "content": "The read failed inside the tool."}}
+            return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "failing-read", "type": "function",
+                "function": {"name": "read_file_lines", "arguments": '{"path":"answer.py"}'},
+            }]}}
         if (workspace / "host-proposal").exists():
             assert not feedback and tools
             return {"message": {"role": "assistant", "content": "Unverified proposal", "tool_calls": [
@@ -468,7 +486,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     saved_step = int(crash.split("/")[1]) if crash and crash.startswith("response-saved/") else None
     if load_race.exists() or feedback_race.exists() or crash in {
         "attempt.not_sent", "feedback.compacted", "shell-before-receipt", "shell-receipt-error", "attempt.reconciled",
-        "response.repair_requested", "attempt.settled",
+        "response.repair_requested", "attempt.settled", "tool.result",
         "tools.stalled",
         "before-tool-stall",
     } or saved_step is not None:
@@ -514,7 +532,7 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
         allowed += ",glob,grep"
     if (workspace / "patch-group.json").exists():
         allowed += ",patch_files"
-    if any((workspace / name).exists() for name in ("repeat-failure", "proposal-repair", "host-proposal")):
+    if any((workspace / name).exists() for name in ("repeat-failure", "proposal-repair", "host-proposal", "handler-failure")):
         allowed += ",read_file_lines"
     response = CliRunner().invoke(
         app,
@@ -697,6 +715,43 @@ def test_recorded_host_rejection_survives_restart_after_settlement(workspace):
     assert (workspace / "requests").read_text().splitlines() == ["request"]
     assert not (workspace / "handlers").exists()
     assert (workspace / "answer.py").read_text() == "value = 1\n"
+
+
+def test_handler_failure_reaches_feedback_jsonl_and_trace_after_restart(workspace):
+    (workspace / "handler-failure").touch()
+    turn = interrupted(workspace, "tool.result")
+    key = turn.call_key(0, "failing-read")
+    assert turn.results[key]["executed"] is True
+    assert turn.results[key]["result"]["error_code"] == "execution_failed"
+    capture = workspace / "handler-failure.jsonl"
+    entry = """
+from pathlib import Path
+from tests.integration.test_coding_recovery import install_coding_provider
+from wairu.cli.main import main
+install_coding_provider(Path.cwd(), None, None)
+main()
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", entry, "--config", "fixture.toml",
+         "--allowed-tools", "run_command,patch_file,read_file_lines", "--resume-turn", turn.id,
+         "--trace-file", str(capture), "--output-format", "jsonl"],
+        cwd=workspace, capture_output=True, check=True, timeout=35,
+    )
+    frames = [json.loads(line) for line in completed.stdout.splitlines()]
+    [settled] = [frame for frame in frames if frame["type"] == "tool.settled"]
+    assert settled["replayed"] is True and settled["executed"] is True and settled["ok"] is False
+    assert settled["error_code"] == "execution_failed" and settled["at"] == turn.result_sequences[key]
+    terminal = frames[-1]["result"]
+    assert terminal["response"] == "The read failed inside the tool."
+    assert terminal["tool_calls"] == [{"name": "read_file_lines", "approved": True, "ok": False,
+                                       "error_code": "execution_failed"}]
+    timeline = inspect_timeline([capture], journal=turn.journal, workspace=turn.workspace)
+    [outcome] = [row for row in timeline["events"] if row.get("error_code") == "execution_failed"]
+    assert outcome["sequence"] == settled["at"] and outcome["outcome"] == "failed"
+    assert b"private fixture implementation detail" not in completed.stdout
+    assert "private fixture implementation detail" not in format_timeline(timeline)
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
+    assert (workspace / "requests").read_text().splitlines() == ["request", "request"]
 
 
 def test_jsonl_resumes_an_edit_started_in_legacy_output_mode(workspace):

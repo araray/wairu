@@ -15,6 +15,7 @@ from wairu.sessions.tool_outcomes import (
     EXIT_TOOL_REJECTED,
     EXIT_TOOL_STALLED,
     detached_shell_summary,
+    tool_error_summary,
     tool_outcome_ok,
 )
 
@@ -157,6 +158,7 @@ class HeadlessJsonl:
             self.emit("tool.settled", step=self._step(body, result["call_id"]), call_id=result["call_id"],
                       name=result["tool_name"], executed=body["executed"],
                       ok=tool_outcome_ok(result["tool_name"], result), **origin,
+                      **tool_error_summary(result),
                       **detached_shell_summary(result["tool_name"], result))
 
     def _step(self, body, call_id):

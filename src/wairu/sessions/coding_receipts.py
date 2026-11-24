@@ -59,6 +59,7 @@ from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory,
 from wairu.sessions.tool_outcomes import (
     HOST_TOOL_REJECTION, HOST_TOOL_VALIDATION_POLICY,
     REPEATED_TOOL_FAILURE_POLICY, TOOL_REJECTED, TOOL_STALLED, TOOL_STALL_MESSAGE, failed_tool_round,
+    tool_error_summary,
 )
 
 CODING_RECEIPT_VERSION = 2
@@ -1131,6 +1132,8 @@ class CodingReceipts(JournalWriter):
         elif kind == "tool.result":
             result = body["result"]
             key = self.call_key(body.get("step"), result["call_id"])
+            if "error_code" in result and not tool_error_summary(result):
+                raise ValueError("Invalid recorded tool error code")
             if patch := (self.effects.get(key, {}).get("proof") or {}).get("patch_files"):
                 payload = result.get("result")
                 rows = payload.get("files") if isinstance(payload, dict) else None
