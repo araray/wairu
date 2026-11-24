@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from wairu.sessions.journal import JournalConflict, contract_digest
 from wairu.sessions.swarm_inbox import (
-    _active,
+    _operator_target,
     _scope,
     _store_operator_message,
     validate_message_id,
@@ -52,7 +52,7 @@ def broadcast_message(journal, workspace, parent, batch, generation, broadcast_i
         for member in sorted(members):
             message_id = uuid4().hex
             try:
-                sequence = _store_operator_message(db, batch, member, generation, message_id, text, admission)
+                sequence = _store_operator_message(db, journal, batch, member, generation, message_id, text, admission)
             except ValueError as exc:
                 recipients.append({"member": member, "state": "skipped", "reason": str(exc)})
             else:
@@ -94,7 +94,7 @@ def read_broadcast(journal, workspace, parent, batch, broadcast_id):
                     target = recipient.get("batch_id", batch)
                     generation = recipient.get("generation", receipt["generation"])
                     target_admission = admission if target == batch else _scope(db, workspace, parent, target)
-                    _active(db, target, recipient["member"], generation, target_admission)
+                    _operator_target(db, journal, target, recipient["member"], generation, target_admission)
                 except ValueError:
                     recipient["state"] = "parked"
         return receipt

@@ -5,7 +5,7 @@ from __future__ import annotations
 from wairu.sessions.journal import JournalConflict, contract_digest
 from wairu.sessions.swarm_continuations import member_ref, stable_worker_head
 from wairu.sessions.swarm_inbox import (
-    _active,
+    _operator_target,
     _scope,
     _store_operator_message,
     has_addressed_messages,
@@ -35,7 +35,7 @@ def inspect_worker_address(journal, workspace, parent, worker):
             reason = "This swarm generation does not support steering"
         else:
             try:
-                _active(db, address["batch_id"], address["member"], address["generation"], admission)
+                _operator_target(db, journal, address["batch_id"], address["member"], address["generation"], admission)
             except ValueError as exc:
                 reason = str(exc)
         return {
@@ -88,7 +88,7 @@ def submit_worker_message(journal, workspace, parent, worker, target, generation
             raise ValueError("This swarm generation does not support steering")
         batch, member = address["batch_id"], address["member"]
         sequence = _store_operator_message(
-            db, batch, member, generation, "worker:" + contract_digest(identity), text, admission,
+            db, journal, batch, member, generation, "worker:" + contract_digest(identity), text, admission,
         )
         db.execute("""CREATE TABLE IF NOT EXISTS swarm_addressed_messages (
             workspace TEXT NOT NULL, parent TEXT NOT NULL, worker TEXT NOT NULL,

@@ -1336,6 +1336,12 @@ while the batch runs. The receipt identifies the selected member and its generat
 The worker finishes its current request and any approved file reads before it sees
 your instruction. A queued worker gets its original assignment first.
 
+An instruction to a nested reviewer requires an open delegation chain. A stop
+on a delegating reviewer closes the child's inbox to new instructions even
+before the child records its own stop. Earlier receipts remain inspectable.
+An undelivered instruction is shown as parked. When compaction covers a
+delivered instruction, the child retains it in quoted history.
+
 In a second terminal in the same workspace, copy the parent session ID, batch ID,
 generation and member ordinal from the roster. Supply your own message ID to make
 resubmission safe if the terminal disconnects before printing the receipt.

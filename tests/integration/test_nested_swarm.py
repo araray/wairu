@@ -22,6 +22,13 @@ from wairu.host.protocol import HostError
 from wairu.sessions.handoff_summary import QUERY as SUMMARY_QUERY
 from wairu.sessions.handoff_summary import WORKER_EVIDENCE, WORKER_SYSTEM
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.swarm_addresses import (
+    inspect_worker_address,
+    read_worker_message,
+    submit_worker_message,
+)
+from wairu.sessions.swarm_broadcast import broadcast_message, read_broadcast
+from wairu.sessions.swarm_inbox import submit_message
 from wairu.sessions.swarm_nested import nested_parent_start
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_timeline import inspect_swarm_timeline
@@ -66,7 +73,9 @@ async def pause_request(self, kind, key, **body):
     if (cut == 'compacted' and self.worker.review_depth == 2 and self.iteration == 1
             and kind == 'context.pressure' and body.get('outcome') == 'compacted'):
         await stop_after_receipt()
-    if cut == 'undispatched' and self.worker.nested_parent and kind == 'attempt.started' and body['step'] == 0:
+    if ((cut == 'undispatched' or (cut == 'ancestor_stopped' and not self.worker.can_delegate))
+            and self.worker.nested_parent
+            and kind == 'attempt.started' and body['step'] == 0):
         await stop_after_receipt()
     if retry_cut == 'prepared' and self.worker.review_depth == 3 and kind == 'attempt.started' and body['step'] == 0:
         await stop_after_receipt('attached-cut-recorded')
@@ -79,6 +88,7 @@ main()
 START = "Cross-check the fixture with a lead and an independent reviewer."
 FINAL = "Q06_NESTED_REVIEW_END"
 ORIGINAL = "Original sample content."
+CORRECTION = "Keep the original calibration terms in scope."
 
 
 async def _stop_via_host(command, env, workspace, root, leaf):
@@ -158,6 +168,7 @@ class NestedScript:
         self.original_request = None
         self.summary_sources = []
         self.continued_handoff = None
+        self.correction = None
 
     def answer(self, body):
         messages = body["messages"]
@@ -168,6 +179,8 @@ class NestedScript:
             assert messages[0]["content"] == WORKER_SYSTEM and WORKER_EVIDENCE in query
             records = [json.loads(line) for line in query.splitlines() if line.startswith('{"source":')]
             [read] = [row for row in records if row["role"] == "tool" and ORIGINAL in row.get("head", row.get("text", ""))]
+            [correction] = [row for row in records if row["role"] == "user" and CORRECTION in row.get("text", "")]
+            assert json.loads(correction["text"].split("Operator instruction:\n", 1)[1]) == self.correction
             self.summary_sources.append(read["source"])
             return json.dumps({"entries": [{
                 "kind": "verification", "text": "The leaf read the original sample.",
@@ -210,6 +223,13 @@ class NestedScript:
             assert "read_file_lines" in tools and not {"delegate_review", "agent_swarm", "run_command"} & tools
             assert messages[0]["content"] == self.lead_system
             assert "Review lead" not in json.dumps(messages)
+            if self.cut == "compacted":
+                def read_after_correction():
+                    self.leaf_entered.set()
+                    assert self.release_leaf.wait(25)
+                    return "read-leaf", "read_file_lines", {"path": "sample.txt"}
+
+                return read_after_correction
             if self.cut in {"sent", "stop"}:
                 if self.child_sends == 1:
                     self.original_request = body
@@ -237,6 +257,7 @@ class NestedScript:
                 assert messages[0]["content"] == self.lead_system and WORKER_EVIDENCE in self.continued_handoff
                 assert ORIGINAL in self.continued_handoff and "Changed sample content." not in json.dumps(messages)
                 assert not feedback and "Review lead" not in json.dumps(messages)
+                assert CORRECTION not in query and self.continued_handoff.count(CORRECTION) == 1
                 self.child_sends += 1
                 return "Leaf confirmed original sample. GOAL_COMPLETE"
         last = feedback[-1]
@@ -244,6 +265,7 @@ class NestedScript:
             self.child_sends += 1
             assert ORIGINAL in last["content"]
             if self.cut == "compacted":
+                self.correction = json.loads(query.split("Operator instruction:\n", 1)[1])
                 return "Retain this evidence and check the assignment again."
             return "Leaf confirmed original sample. GOAL_COMPLETE"
         if last["tool_call_id"].startswith("branch-"):
@@ -276,7 +298,8 @@ class NestedScript:
     ("cut", "depth", "retry_cut"),
     [("sealed", None, None), ("undispatched", None, None), ("sent", None, None), ("stop", None, None),
      ("sent", 3, None), ("stop", 3, None), ("race", 1, None),
-     ("sent", 3, "admitted"), ("sent", 3, "prepared"), ("sent", 3, "sent"), ("compacted", 2, None)],
+     ("sent", 3, "admitted"), ("sent", 3, "prepared"), ("sent", 3, "sent"), ("compacted", 2, None),
+     ("ancestor_stopped", 2, None)],
 )
 def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut, depth, retry_cut):
     if retry_cut and not hasattr(socket, "SO_PEERCRED"):
@@ -330,6 +353,15 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
             peer.send(START.encode() + b"\r")
             peer.terminal(b"/allow 1")
             peer.send(b"/allow 1\r")
+            if cut == "compacted":
+                try:
+                    assert script.leaf_entered.wait(20), script.failures
+                    leaf = journal.streams(str(workspace), "swarm")[0]
+                    correction = submit_message(
+                        journal, str(workspace), "owner", leaf["id"], 1, 1, "leaf-correction", CORRECTION,
+                    )
+                finally:
+                    script.release_leaf.set()
             if cut == "race":
                 peer.terminal(FINAL.encode())
                 peer.send(b"/quit\r")
@@ -349,7 +381,8 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
                 assert len(status["attempts"]) == 6 and all(row["state"] == "settled" for row in status["attempts"])
                 return
             deadline = time.monotonic() + 25
-            while not ((workspace / "nested-cut-recorded").exists() or script.leaf_entered.is_set()):
+            while not ((workspace / "nested-cut-recorded").exists()
+                       or (cut in {"sent", "stop"} and script.leaf_entered.is_set())):
                 assert peer.process.poll() is None and time.monotonic() < deadline, script.failures
                 time.sleep(.025)
             nested, *intermediate, root = journal.streams(str(workspace), "swarm")
@@ -406,6 +439,35 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
             (level, row["id"]) for level, row in enumerate(chain)
         ]
         assert START not in json.dumps(tree) and ORIGINAL not in json.dumps(tree)
+        if cut == "ancestor_stopped":
+            assert original["state"] == "open" and script.child_sends == 0
+            target = f"{nested['id']}/1"
+            scope = (journal, str(workspace), "owner")
+            address = inspect_worker_address(*scope, target)
+            assert address["accepts_messages"]
+            earlier = submit_worker_message(*scope, target, target, 1, "earlier", CORRECTION)
+            direct = submit_message(*scope, nested["id"], 1, 1, "direct", CORRECTION)
+            broadcast = broadcast_message(*scope, nested["id"], 1, "broadcast", CORRECTION)
+            assert broadcast["recipients"][0]["state"] == "queued"
+            cli("swarm", "stop", root["id"], "--member", "1", "--generation", "1")
+            address = inspect_worker_address(*scope, target)
+            assert not address["accepts_messages"] and address["reason"] == "A delegating reviewer has stopped"
+            with pytest.raises(ValueError, match="delegating reviewer has stopped"):
+                submit_worker_message(*scope, target, target, 1, "late-addressed", CORRECTION)
+            with pytest.raises(ValueError, match="delegating reviewer has stopped"):
+                submit_message(*scope, nested["id"], 1, 1, "late-direct", CORRECTION)
+            refused = broadcast_message(*scope, nested["id"], 1, "late-broadcast", CORRECTION)
+            assert refused["recipients"] == [{"member": 1, "state": "skipped", "reason": address["reason"]}]
+            assert submit_worker_message(*scope, target, target, 1, "earlier", CORRECTION) == earlier
+            assert submit_message(*scope, nested["id"], 1, 1, "direct", CORRECTION) == direct
+            assert broadcast_message(*scope, nested["id"], 1, "broadcast", CORRECTION) == broadcast
+            assert read_worker_message(*scope, target, "earlier")["state"] == "parked"
+            assert read_broadcast(*scope, nested["id"], "broadcast")["recipients"][0]["state"] == "parked"
+            retired = read_swarm(journal, str(workspace), nested["id"])
+            assert retired["state"] == "open"
+            assert {message["state"] for message in retired["members"][0]["messages"]} == {"parked"}
+            assert len(retired["members"][0]["messages"]) == 3
+            return
         if cut == "stop":
             if depth == 3:
                 asyncio.run(_read_stopped_tree([*command, "host"], env, workspace, root["id"], nested["id"], cursor))
@@ -422,6 +484,9 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
         elif cut == "compacted":
             assert script.child_sends == 2 and len(script.summary_sources) == 1
             assert script.continued_handoff is None
+            assert script.correction == {"sequence": correction["sequence"], "generation": 1, "text": CORRECTION}
+            [delivered] = original["members"][0]["messages"]
+            assert delivered["state"] == "delivered" and delivered["sequence"] == correction["sequence"]
             [cut_history] = [
                 event["body"] for stream in journal.streams(str(workspace), "coding-context")
                 for event in journal.replay(str(workspace), "coding-context", stream["id"])
@@ -520,7 +585,8 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
                          if event["kind"] == "attempt.started" and event["iteration"] == pressure["iteration"]]
             assert pressure["summary_outcome"] == "validated" and pressure["after_tokens"] < pressure["before_tokens"]
             assert attempt["generation"] == 2 and attempt["pressure_sequence"] == pressure["sequence"]
-            assert ORIGINAL not in json.dumps(settled)
+            assert child["members"][0]["messages"] == [delivered]
+            assert ORIGINAL not in json.dumps(settled) and CORRECTION not in json.dumps(settled)
         else:
             assert child["generation"] == 3 + int(retry_cut in {"prepared", "sent"}) + additional_send
             assert sum(row["kind"] == "attempt.owner_retry" for row in settled["worker_events"]) == 1 + additional_send

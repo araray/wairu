@@ -160,6 +160,25 @@ def fence_nested_owner(db, worker):
     _require_pending(db, worker.nested_parent)
 
 
+def require_nested_message_target(db, journal, batch):
+    """Reject new instructions whose delegating invocation has lost authority."""
+    from wairu.sessions.swarm_control import StopBeforeDispatch
+
+    row = db.execute(
+        """SELECT s.workspace,s.parent,json_extract(e.body,'$.parent_effect') AS effect
+           FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1 AND e.kind='batch.opened'
+           WHERE s.id=? AND s.category='swarm' AND json_type(e.body,'$.parent_effect.root_batch') IS NOT NULL""",
+        (batch,),
+    ).fetchone()
+    if row is None:
+        return
+    receipt = SimpleNamespace(id=batch, journal=journal, workspace=row["workspace"], parent=row["parent"])
+    try:
+        nested_parent_start(db, receipt, json.loads(row["effect"]), current=True)
+    except StopBeforeDispatch:
+        raise ValueError("A delegating reviewer has stopped") from None
+
+
 def _require_pending(db, effect):
     key = f"{effect['step']}/{effect['call_id']}"
     if db.execute(

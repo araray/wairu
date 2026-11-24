@@ -17,6 +17,7 @@ from wairu.sessions.swarm_history import (
     fork_worker,
     verify_review_prefix,
 )
+from wairu.sessions.swarm_nested import require_nested_message_target
 from wairu.sessions.swarm_peer_groups import has_cross_peer_messages, has_peer_broadcast_links
 from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.swarm_wake import has_wakes
@@ -99,7 +100,12 @@ def validate_message_id(message_id):
         raise ValueError("Invalid message ID")
 
 
-def _store_operator_message(db, batch, member, generation, message_id, text, admission):
+def _operator_target(db, journal, batch, member, generation, admission):
+    _active(db, batch, member, generation, admission)
+    require_nested_message_target(db, journal, batch)
+
+
+def _store_operator_message(db, journal, batch, member, generation, message_id, text, admission):
     prior = db.execute(
         "SELECT * FROM swarm_messages WHERE batch=? AND message_id=?", (batch, message_id)
     ).fetchone()
@@ -107,7 +113,7 @@ def _store_operator_message(db, batch, member, generation, message_id, text, adm
         if (prior["member"], prior["origin"], prior["text"]) != (member, generation, text):
             raise ValueError("Message ID already used for a different submission")
         return prior["seq"]
-    _active(db, batch, member, generation, admission)
+    _operator_target(db, journal, batch, member, generation, admission)
     return db.execute(
         """INSERT INTO swarm_messages(batch,member,origin,message_id,text)
            VALUES(?,?,?,?,?)""",
@@ -131,7 +137,7 @@ def submit_message(
         raise ValueError("Member and generation must be positive integers")
     with journal.transaction(write=True) as db:
         admission = _scope(db, workspace, parent, batch)
-        seq = _store_operator_message(db, batch, member, generation, message_id, text, admission)
+        seq = _store_operator_message(db, journal, batch, member, generation, message_id, text, admission)
     return {
         "batch_id": batch,
         "member": member,

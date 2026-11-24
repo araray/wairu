@@ -12,7 +12,11 @@ from wairu.sessions.journal import JournalWriter, SessionJournal, contract_diges
 from wairu.sessions.swarm_continuations import claim_sources, continuation_records, successors
 from wairu.sessions.swarm_control import ensure_stop_table, member_stops
 from wairu.sessions.swarm_inbox import enable_inbox, message_receipts, outgoing_peer_receipts
-from wairu.sessions.swarm_nested import nested_binding, nested_parent_start
+from wairu.sessions.swarm_nested import (
+    nested_binding,
+    nested_parent_start,
+    require_nested_message_target,
+)
 from wairu.sessions.swarm_parent import require_parent_effect
 from wairu.sessions.swarm_peer_groups import (
     PEER_BROADCAST_VERSION,
@@ -562,11 +566,19 @@ def read_swarm(
         _mark_worker_pre_dispatch(journal, workspace, batch, opened, members, len(sources))
     if opened.get("steering") == 1:
         messages = message_receipts(journal, workspace, batch)
+        accepts_messages = state == "open"
+        if accepts_messages and "root_batch" in (opened.get("parent_effect") or {}) and messages:
+            try:
+                with journal.transaction() as db:
+                    db.execute("BEGIN")
+                    require_nested_message_target(db, journal, batch)
+            except ValueError:
+                accepts_messages = False
         for member in members:
             receipts = messages.get(member["ordinal"], [])
             if receipts:
                 member["messages"] = receipts
-                active = (state == "open" and member.get("generation", 1) == generation
+                active = (accepts_messages and member.get("generation", 1) == generation
                           and member["state"] in {"queued", "started"})
                 for receipt in receipts:
                     if receipt["state"] == "queued" and not active:
