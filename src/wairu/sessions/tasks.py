@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import time
 from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -14,9 +15,19 @@ from wairu.sessions.swarm_addresses import submit_worker_message
 from wairu.sessions.swarm_continuations import WorkerAddress
 from wairu.sessions.swarm_control import request_worker_stop
 from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.swarm_retry import request_retry
 from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
 
 _MAX_SWARMS = 16
+
+
+@dataclass(frozen=True)
+class WorkerRetry:
+    batch: str
+    ordinal: int
+    generation: int
+    cursor: int
+    unknown: bool
 
 
 def _label(text: str, limit: int = 150) -> str:
@@ -103,6 +114,11 @@ class ConversationTasks:
         }
         steering = roster.get("steering") == 1 and time.time() < roster.get("generation_deadline", 0)
         view["message_targets"] = active if steering else {}
+        view["retry_targets"] = {
+            position: WorkerRetry(batch, ordinal, generation, view["through_seq"], unknown)
+            for position, (ordinal, unknown) in view["retryable"].items()
+        }
+        view["retry_pending"] = any(request["state"] == "queued" for request in roster["retry_requests"])
         return view
 
     def stop_worker(self, target: WorkerAddress) -> dict:
@@ -112,6 +128,12 @@ class ConversationTasks:
         return submit_worker_message(
             self.journal, self.workspace, self.parent, target.worker_id, target.position, target.generation,
             message_id, text,
+        )
+
+    def retry_worker(self, target: WorkerRetry, request_id: str) -> dict:
+        return request_retry(
+            self.journal, self.workspace, self.parent, target.batch, target.generation, target.cursor,
+            [target.ordinal], target.unknown, request_id,
         )
 
 

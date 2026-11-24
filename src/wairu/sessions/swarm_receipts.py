@@ -470,6 +470,7 @@ def read_swarm(
         _pool_attempts(journal, opened["budget_id"], batch, members, routes)
     state = "open"
     generation = 1
+    coding_result_sealed = False
     controls = opened.get("member_control")
     deadline = opened.get("generation_deadline")
     for event in events[1:]:
@@ -506,6 +507,7 @@ def read_swarm(
                 member.update(state="queued", generation=generation)
         elif kind == "batch.closed":
             state = body["state"]
+            coding_result_sealed |= body.get("coding_result") is not None
         elif kind in {"member.started", "member.result"}:
             member = members[body["ordinal"] - 1]
             if kind == "member.started":
@@ -593,6 +595,7 @@ def read_swarm(
         **({"worker_preset": opened["worker_preset"]} if profiles else {}),
         **({"workflow": {"run": workflow, "step": opened["parent_effect"]["step"]}} if workflow else {}),
         **({"goal": {"id": effect["goal"], "round": effect["ordinal"], "at": effect["at"]}} if "goal" in effect else {}),
+        **({"coding_result_sealed": True} if coding_result_sealed else {}),
         **({"peer_messages": opened["peer_messages"], "peer_messages_revoked": peer_revoked(
             journal, workspace, opened["session_id"], batch, generation
         )} if "peer_messages" in opened else {}),

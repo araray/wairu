@@ -1572,12 +1572,21 @@ If an unstopped member still needs work, inspect the roster and use
 `/swarm recover` for that member. Its work can finish in the original parent
 turn while the stop remains in force.
 
-### Request a retry from an attached swarm terminal
+<a id="request-a-retry-from-an-attached-swarm-terminal"></a>
+
+### Request a retry for one swarm worker
 
 In the original lite AVUI conversation, enter `/swarm on --accept-retries` with
 the same route, fork, peer and budget options required by the batch. While
 that conversation is idle, it accepts queued retry requests. For a manual
 handoff in the original REPL or AVUI, use `/swarm accept REQUEST_ID`.
+
+In that conversation's AVUI, open `/tasks`, enter the swarm, and press `t`
+on an eligible worker. If the earlier provider request is unconfirmed,
+review its details and press Enter to authorize a resend or Esc to go back.
+The request pins the selected worker, generation and roster cursor. If the
+roster changed while you were reviewing, press `r` to inspect the current
+state before asking again. The roster shows the queued request and its ID.
 
 In `wairu swarm attach BATCH_ID`, move to an eligible member and press `r`.
 Use the Tab composer to select several members or explicitly retry an

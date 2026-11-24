@@ -216,7 +216,8 @@ def project_swarm_view(batch, roster):
     generation = roster["generation"]
     requests = roster.get("retry_requests", [])
     retry_available = (
-        roster.get("retry_available", False) and not roster.get("delegated_by")
+        roster.get("retry_available", False)
+        and not any(key in roster for key in ("delegated_by", "goal", "workflow", "coding_result_sealed"))
         and not any(r["state"] == "queued" and r["generation"] == generation for r in requests)
     )
     nodes = [_node(batch, f"Generation {generation} · {roster['description'][:140]}",

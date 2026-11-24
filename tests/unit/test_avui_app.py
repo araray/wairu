@@ -190,6 +190,110 @@ async def test_tasks_opens_worker_and_live_job_output_during_an_approval(tmp_pat
         await run
 
 
+async def test_tasks_retry_confirms_unknown_send_and_pins_the_reviewed_cursor(tmp_path, monkeypatch):
+    from avui.runtime import Event
+
+    from tests.integration.test_swarm_recovery import make_swarm
+    from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
+    from wairu.sessions.swarm_retry import batch_retries, decline_retry
+    from wairu.subagents import SubagentResult
+
+    monkeypatch.chdir(tmp_path)
+    swarm = await make_swarm(tmp_path)
+    swarm.accept_attached_retries = True
+    batch = SwarmReceipts(swarm.journal, str(tmp_path), "parent")
+    _, policy = swarm.plugin.review_scope()
+    await batch.record("open", "batch.opened", {
+        "version": 1, "session_id": batch.parent, "description": "Recover reviews",
+        "prompt_template": "Review {{item}}", "items": ["alpha", "beta", "gamma"], "policy": policy,
+    })
+    await batch.member_event(1, SubagentResult(ok=True, summary="Saved alpha"))
+    await batch.member_event(2, None)
+    holding, release = asyncio.Event(), asyncio.Event()
+
+    class Parent(ReviewSession):
+        session_id = "conversation"
+        llmcore_session_id = batch.parent
+        active_engine = "lite"
+        _swarm = swarm
+
+        async def _chat(self, prompt):
+            holding.set()
+            await release.wait()
+
+    backend = HeadlessBackend(HeadlessConfig(Size(80, 24)))
+    host = WairuAvui(Parent(), backend)
+    run = asyncio.create_task(host.run())
+    worker = f"{batch.id}/2"
+
+    def input_event(value, *, kind="key.pressed"):
+        payload = {"text" if kind == "text" else "key": value}
+        host.surface.tree.router.dispatch_input(Event(f"input.{kind}", source="test", payload=payload))
+
+    def requests():
+        return batch_retries(swarm.journal, str(tmp_path), batch.id)
+
+    try:
+        await wait_for(lambda: "Earlier message" in backend.plain_text())
+        host.composer.set_text("Wait here")
+        assert host.composer.submit()
+        await asyncio.wait_for(holding.wait(), 4)
+        await wait_for(lambda: not host.composer.submission_pending)
+        host.composer.set_text("/tasks")
+        assert host.composer.submit()
+        await wait_for(lambda: "Recover reviews" in backend.plain_text())
+        view = host.task_browser
+        input_event("Enter")
+        await wait_for(lambda: worker in view.retry_targets and "t retry" in backend.plain_text())
+        input_event("Down")
+        input_event("Down")
+        assert view.selection.cursor_key == worker
+        input_event("t", kind="text")
+        assert view.retry_review is not None, backend.plain_text()
+        await wait_for(lambda: "can incur another charge" in backend.plain_text())
+        reviewed = view.retry_review
+        assert reviewed.ordinal == 2 and reviewed.generation == 1 and reviewed.unknown
+        input_event("Esc")
+        assert view.retry_review is None and not requests()
+
+        input_event("t", kind="text")
+        assert view.retry_review == reviewed
+        await batch.member_event(3, SubagentResult(ok=True, summary="Saved gamma"))
+        await batch.record("close", "batch.closed", {"state": "partial"})
+        input_event("Enter")
+        await wait_for(lambda: "Stale swarm cursor" in backend.plain_text())
+        assert not requests()
+
+        input_event("r", kind="text")
+        await wait_for(lambda: view.retry_targets[worker].cursor > reviewed.cursor and view.operation.done())
+        input_event("t", kind="text")
+        input_event("Enter")
+        await wait_for(lambda: "Retry queued for worker 2" in backend.plain_text())
+        [receipt] = requests()
+        assert receipt["members"] == [2] and receipt["retry_unknown"] and receipt["state"] == "queued"
+        assert receipt["reviewed_at"] > reviewed.cursor
+        assert not (tmp_path / "invocations").exists()
+        await asyncio.to_thread(decline_retry, swarm.journal, receipt, "Original route grant required")
+        await wait_for(lambda: worker in view.retry_targets and view.operation.done())
+        input_event("t", kind="text")
+        input_event("Enter")
+        await wait_for(lambda: len(requests()) == 2)
+        queued, declined = requests()
+        assert queued["id"] != declined["id"] == receipt["id"]
+        assert queued["state"] == "queued" and declined["state"] == "declined"
+        release.set()
+        await wait_for(lambda: "Retry admitted" in view.nodes[batch.id]["detail"])
+        receipt, _ = requests()
+        assert receipt["state"] == "admitted" and receipt["admitted_generation"] == 2
+        roster = read_swarm(swarm.journal, str(tmp_path), batch.id)
+        assert [m["result"]["summary"] for m in roster["members"]] == ["Saved alpha", "reviewed beta", "Saved gamma"]
+        assert (tmp_path / "invocations").read_text().splitlines() == ["beta"]
+    finally:
+        release.set()
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_background_notices_preserve_stream_and_pending_approval(monkeypatch):
     from avui.runtime import Event
 
