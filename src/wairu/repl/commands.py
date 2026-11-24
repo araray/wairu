@@ -537,6 +537,42 @@ class REPLCommandHandler:
         await self._show_statistics("Session Status", status_rows, args)
         return True
 
+    @command(
+        "tower",
+        options=("assign", "base", "enroll", "off", "on", "status", "teardown"),
+        help=(
+            "Coordinate managed worktrees in this Git repository\n"
+            "/tower [status]                         Show base and assignments\n"
+            "/tower on | off                         Enable or disable Tower\n"
+            "/tower [base] LOCAL_BRANCH              Select an existing local base\n"
+            "/tower assign PATH [--owns PATH] [--require-verification | --verifier-profile FILE]\n"
+            "/tower enroll ASSIGNMENT                Include an existing managed worktree\n"
+            "/tower teardown [--apply DIGEST]        Preview or retire reviewed checkouts"
+        ),
+    )
+    async def _cmd_tower(self, args: str) -> bool:
+        from threading import Event
+
+        from wairu.repl.tower import is_tower_inspection, tower_report
+
+        try:
+            if is_tower_inspection(f"/tower {args}"):
+                report = await asyncio.to_thread(tower_report, args)
+            else:
+                stop = Event()
+                operation = asyncio.create_task(asyncio.to_thread(tower_report, args, stop=stop))
+                while not operation.done():
+                    try:
+                        await asyncio.shield(operation)
+                    except asyncio.CancelledError:
+                        stop.set()
+                report = operation.result()
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            console.print(Text(_escape_terminal_controls(str(exc)), style="yellow"))
+        else:
+            console.print(Text(_escape_terminal_controls(report)))
+        return True
+
     @command("clear", aliases=("cls",), help="Clear the screen")
     async def _cmd_clear(self, args: str) -> bool:
         """Clear the screen."""

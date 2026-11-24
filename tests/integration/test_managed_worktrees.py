@@ -402,14 +402,20 @@ def test_cancel_releases_a_reservation_and_journal_fences_do_not_assume_a_new_cl
     target = {"target": {"assignment": assignment}, "state": "active"}
     append(schedule, "worktree-handoff-schedule", "schedule.opened", target)
     with pytest.raises(ValueError, match="Pause the active"):
+        worktrees.retirement_candidate(assignment)
+    with pytest.raises(ValueError, match="Pause the active"):
         worktrees.retire(assignment, record["through_seq"], record["head"])
     append(schedule, "worktree-handoff-schedule", "schedule.paused", {**target, "state": "paused"}, tail=1)
     append(job, "worktree-handoff", "handoff.opened", {"due_utc": 100}, parent=assignment)
+    with pytest.raises(ValueError, match="pending worktree handoff"):
+        worktrees.retirement_candidate(assignment)
     with pytest.raises(ValueError, match="pending worktree handoff"):
         worktrees.retire(assignment, record["through_seq"], record["head"])
     append(job, "worktree-handoff", "handoff.disposition", {"state": "cancelled"}, parent=assignment, tail=1)
     append(batch, "swarm", "batch.opened", admitted,
            before_insert=lambda db: reserve_worktrees(db, batch, [None, binding], []))
+    with pytest.raises(ValueError, match="swarm batch is still open"):
+        worktrees.retirement_candidate(assignment)
     with pytest.raises(ValueError, match="swarm batch is still open"):
         worktrees.retire(assignment, record["through_seq"], record["head"])
     append(batch, "swarm", "member.result", {"generation": 1, "ordinal": 2, "result": {"ok": True}},

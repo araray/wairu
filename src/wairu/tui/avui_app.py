@@ -38,6 +38,7 @@ from wairu.repl.command_input import (
     credential_command_has_extra_input,
     is_credential_command,
 )
+from wairu.repl.tower import is_tower_inspection, tower_report
 from wairu.repl.usage_stats import TerminalActivity, status_rows, usage_rows, usage_turn_number
 from wairu.sessions.journal import default_journal
 from wairu.sessions.process_jobs import ProcessJobs
@@ -340,6 +341,12 @@ class WairuAvui:
             parts = command.split(maxsplit=1)
             args = parts[1] if len(parts) == 2 else ""
             self.inspection = asyncio.create_task(self._inspect_statistics(token, args))
+        elif token == "tower" and is_tower_inspection(command):
+            if self.inspection is not None and not self.inspection.done():
+                done(False, "Inspection in progress")
+                return
+            parts = command.split(maxsplit=1)
+            self.inspection = asyncio.create_task(self._inspect_tower(parts[1] if len(parts) == 2 else ""))
         elif command == "/questions":
             if problem := self._open_questions():
                 done(False, problem)
@@ -1100,6 +1107,14 @@ class WairuAvui:
             lines = [title, *(f"{name} · {value}" for name, value in rows)]
             report, report_status = "\n".join(lines), TranscriptStatus.COMPLETE
         self._show_report(report, report_status)
+
+    async def _inspect_tower(self, args: str) -> None:
+        try:
+            report = await asyncio.to_thread(tower_report, args)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            self._show_report(str(exc), TranscriptStatus.FAILED)
+        else:
+            self._show_report(report)
 
     def _show_report(self, report: str, status: TranscriptStatus = TranscriptStatus.COMPLETE) -> None:
         if self.streaming_block is None:

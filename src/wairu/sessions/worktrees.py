@@ -341,6 +341,21 @@ class Worktrees:
                 return _exact_oid(oid)
         return None
 
+    def target_branch(self, target: str | None = None) -> tuple[str, str]:
+        """Resolve an existing local branch without changing the checkout."""
+        if target is None:
+            result = _git(self.origin, "symbolic-ref", "--quiet", "HEAD", allowed=(0, 1))
+            if result.returncode:
+                raise ValueError("HEAD is detached. Choose an existing local branch.")
+            target = os.fsdecode(result.stdout.removesuffix(b"\n"))
+        target = target if target.startswith("refs/heads/") else f"refs/heads/{target}"
+        _git(self.origin, "check-ref-format", target)
+        base = self._ref(target)
+        if base is None:
+            raise ValueError("Choose an existing local target branch")
+        _git(self.origin, "cat-file", "-e", f"{base}^{{commit}}")
+        return target, base
+
     def _transaction(self, *commands: str) -> None:
         # Every ref and object ID passed here is either generated or Git-validated.
         updates = "".join(f"option no-deref\n{command}\n" for command in commands)
@@ -408,6 +423,7 @@ class Worktrees:
         self, path: Path, target: str, owned_paths: list[str], require_verification: bool = False,
         verification_profile: dict | None = None,
         reviewer_profile: dict | None = None,
+        *, tower_id: str | None = None,
     ) -> dict[str, Any]:
         version = 2 if require_verification else 1
         if verification_profile is not None:
@@ -418,18 +434,15 @@ class Worktrees:
             if verification_profile is None:
                 raise ValueError("A reviewer profile requires a pinned verifier profile")
             version = 5 if reviewer_profile["version"] == 2 else 4
-        target = target if target.startswith("refs/heads/") else f"refs/heads/{target}"
-        _git(self.origin, "check-ref-format", target)
+        if tower_id is not None and not _ASSIGNMENT_ID.fullmatch(tower_id):
+            raise ValueError("Invalid Tower identifier")
         owned = sorted({_owned_path(raw) for raw in owned_paths}) or ["."]
         if path.is_symlink():
             raise ValueError("Choose an unused worktree directory")
         path = path.resolve()
         with self.coordinator.claim():
             self._check_destination(path)
-            base = self._ref(target)
-            if base is None:
-                raise ValueError("Choose an existing local target branch")
-            _git(self.origin, "cat-file", "-e", f"{base}^{{commit}}")
+            target, base = self.target_branch(target)
             assignment = uuid.uuid4().hex
             baseline = _tree_status(self.origin)
             manifest = {
@@ -437,6 +450,7 @@ class Worktrees:
                 **({"require_verification": True} if require_verification else {}),
                 **({"verification_profile": verification_profile} if verification_profile is not None else {}),
                 **({"reviewer_profile": reviewer_profile} if reviewer_profile is not None else {}),
+                **({"tower_id": tower_id} if tower_id is not None else {}),
                 "assignment": assignment,
                 "origin": str(self.origin),
                 "path": str(path),
@@ -538,6 +552,46 @@ class Worktrees:
         for id_ in ids:
             stack.enter_context(JournalWriter(self.journal, self.workspace, "", _CATEGORY, id_).claim())
 
+    def _retirement_owner(self, manifest, events, request_seq):
+        assignment = manifest["assignment"]
+        published = {event["body"]["review_seq"] for event in events if event["kind"] == "worktree.prepared"}
+        for event in events:
+            seq = event["seq"]
+            if (event["kind"] == "worktree.reviewed" and event["body"]["decision"] == "approve"
+                and seq not in published and self._ref(f"refs/wairu/worktrees/{assignment}/prepared/{seq}") is not None):
+                if request_seq is not None:
+                    raise ValueError(f"Cancel retirement request {request_seq} before recovering the interrupted publication")
+                raise ValueError(f"Recover the interrupted publication with wairu worktree prepare {assignment} --review {seq}")
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            owner = worktree_owner(db, assignment)
+            require_idle(db, self.workspace, assignment, owner)
+        return owner
+
+    def retirement_candidate(self, assignment: str) -> dict[str, Any]:
+        """Read the exact retirement input, checking feasibility without reserving it."""
+        events = self._events(assignment)
+        manifest = events[0]["body"]
+        if len(events) == 1:
+            raise ValueError("Worktree provisioning is incomplete")
+        previous = retirement_state(events)
+        if previous and previous["state"] == "retired":
+            raise ValueError("The checkout is already retired")
+        if previous and previous["state"] == "retire_pending":
+            at, head = previous["at"], previous["head"]
+            request_seq, location = previous["request_seq"], previous["location"]
+            retained = self._ref(previous["ref"])
+            if retained is not None and retained != head:
+                raise ValueError("The retained worktree commit ref changed")
+        else:
+            state, head, _ = self._live_tree(manifest, status=False)
+            if state != "ready" or head is None:
+                raise ValueError(f"The worktree is {state}")
+            at, request_seq, location, retained = events[-1]["seq"], None, None, None
+        self._retirement_owner(manifest, events, request_seq)
+        self._retirement_checkout(manifest, head, location=location, allow_absent=retained == head)
+        return {"assignment": assignment, "at": at, "head": head, "path": manifest["path"]}
+
     def retire(self, assignment: str, at: int, head: str) -> dict[str, Any]:
         """Remove only the approved checkout and keep its commit and receipts."""
         if type(at) is not int or at < 1 or not _OID.fullmatch(head):
@@ -561,17 +615,7 @@ class Worktrees:
                 if tail != at or len(events) == 1:
                     raise ValueError("Retirement requires the current provisioned worktree sequence")
                 request_seq = None
-            published = {event["body"]["review_seq"] for event in events if event["kind"] == "worktree.prepared"}
-            for event in events:
-                seq = event["seq"]
-                if (event["kind"] == "worktree.reviewed" and event["body"]["decision"] == "approve"
-                    and seq not in published and self._ref(f"refs/wairu/worktrees/{assignment}/prepared/{seq}") is not None):
-                    if request_seq is not None:
-                        raise ValueError(f"Cancel retirement request {request_seq} before recovering the interrupted publication")
-                    raise ValueError(f"Recover the interrupted publication with wairu worktree prepare {assignment} --review {seq}")
-            with self.journal.transaction() as db:
-                owner = worktree_owner(db, assignment)
-                require_idle(db, self.workspace, assignment, owner)
+            owner = self._retirement_owner(manifest, events, request_seq)
             self._retirement_leases(stack, assignment, events, owner)
             if request_seq is None:
                 location = self._retirement_checkout(manifest, head)

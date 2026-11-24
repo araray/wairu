@@ -4312,6 +4312,40 @@ commits within the assignment's owned paths. Staged changes or a different
 file tree prevent the follow-up. The source roster links to the successor.
 For a crash after transfer, recover the new batch from the recorded parent.
 
+#### Coordinate managed worktrees with Tower
+
+`/tower` shows the repository's base, managed assignments, latest review and
+verification state, and any recorded swarm owner. In AVUI you can inspect it
+while the current turn runs or waits for approval.
+
+```text
+/tower on
+/tower base release
+/tower assign "../release docs" --owns docs --require-verification
+/tower enroll ASSIGNMENT
+/tower teardown
+/tower teardown --apply DIGEST
+/tower off
+```
+
+The first `/tower on` uses the current local branch. Later activations use the
+saved base. `/tower base BRANCH` or `/tower BRANCH` selects an existing local
+branch. The base and assignment list are shared across terminals in the same
+repository. Mode and base changes leave the checked-out branch and local edits
+in place. `/tower off` keeps assignments and running workers available.
+
+`/tower assign` creates a managed checkout from the base's committed tree.
+Pass `--verifier-profile FILE` to pin a verifier profile, or enroll an existing
+managed assignment that targets the current base. Use the assignment ID with
+`/swarm on --worktree ASSIGNMENT` or the `wairu worktree` review commands.
+
+`/tower teardown` previews the eligible enrolled checkouts for the selected
+base. Run its printed apply command to retire those exact revisions. Active
+workers, pending handoffs, active schedules, and dirty checkouts can block
+retirement. Branches, committed changes, and receipts stay available. In AVUI,
+`/cancel` stops teardown between checkouts. Retry the same digest after an
+interruption to finish the approved set.
+
 #### Retire a managed worktree
 
 From another checkout in the same repository, inspect the assignment. Use
