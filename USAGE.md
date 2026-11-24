@@ -4731,8 +4731,9 @@ later assignment tip separately.
 
 #### Rebase a Tower assignment after the target advances
 
-Commit the assignment's files after its worker batch settles. Preview the
-assignment commit and the exact target commit, then apply the digest.
+Commit the assignment's files after its worker finishes. Sibling missions can
+keep running. Preview the assignment commit and the exact target commit, then
+apply the digest.
 
 ```text
 /tower rebase ASSIGNMENT

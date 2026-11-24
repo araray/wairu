@@ -4,11 +4,11 @@ import json
 import os
 import re
 import tempfile
-from contextlib import nullcontext, suppress
+from contextlib import suppress
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
-from wairu.sessions.journal import JournalWriter, UninitializedJournal, contract_digest
+from wairu.sessions.journal import UninitializedJournal, contract_digest
 from wairu.sessions.swarm_worktrees import worker_settlement
 from wairu.sessions.tower_landing import (
     _abort_checkout,
@@ -19,7 +19,11 @@ from wairu.sessions.tower_landing import (
     _write_phase,
 )
 from wairu.sessions.tower_missions import batch_status
-from wairu.sessions.worktree_retirement import require_active_assignment, require_idle
+from wairu.sessions.worktree_retirement import (
+    install_rebase_fence,
+    require_active_assignment,
+    require_idle,
+)
 from wairu.sessions.worktrees import _check_committed_content, _checkout_content, _exact_oid, _git
 
 _CATEGORY = "tower-rebase"
@@ -92,11 +96,17 @@ def rebased_submission(tower, assignment, source):
     return None
 
 
+def _idle_writer(db, tower, assignment, owner):
+    generation = require_idle(db, tower.workspace, assignment, owner, operation="rebase")
+    return {"batch": owner[0], "member": owner[1], "generation": generation} if owner else None
+
+
 def _plan(tower, assignment, manifest, owner):
     worktrees = tower.worktrees
     with tower.journal.transaction() as db:
+        db.execute("BEGIN")
         require_active_assignment(db, assignment)
-        require_idle(db, tower.workspace, assignment, owner, operation="rebase")
+        writer = _idle_writer(db, tower, assignment, owner)
     checkout = Path(manifest["path"])
     status, head, _ = worktrees._live_tree(manifest, status=False)
     if status != "ready" or head is None or checkout.resolve() != checkout:
@@ -116,6 +126,8 @@ def _plan(tower, assignment, manifest, owner):
     paths, _ = worktrees._changed_paths(manifest, base, head, require_changes=False)
     source = _source(tower, owner)
     if source:
+        if source["generation"] != writer["generation"]:
+            raise ValueError("The Tower writer changed during the rebase preview")
         previous = rebased_submission(tower, assignment, source)
         checkpoint = previous["checkpoint"] if previous else source["checkpoint"]
         current = worktrees.worker_checkpoint({**manifest, "common": tower.workspace, "checkpoint": checkpoint},
@@ -126,7 +138,8 @@ def _plan(tower, assignment, manifest, owner):
     attempts = sum((item["before"], item["onto"]) == (head, onto) for item in _receipts(tower, assignment, _ABORTED))
     return {"version": 1, "tower": tower.coordinator.id, "assignment": assignment, "checkout": str(checkout),
             "location": [info.st_dev, info.st_ino], "branch": manifest["branch"], "target": target,
-            "base": base, "head": head, "onto": onto, "paths": paths, "source": source, "attempt": attempts + 1}
+            "base": base, "head": head, "onto": onto, "paths": paths, "source": source, "attempt": attempts + 1,
+            **({"writer": writer} if writer else {})}
 
 
 def _assignment(tower, assignment, *, existing=False):
@@ -196,88 +209,96 @@ def apply_rebase(tower, assignment, digest, *, abort=False, stop=None):
         if events and events[-1]["kind"] in {_SETTLED, _CONFLICT, _ABORTED}:
             return events[-1]["body"]
         manifest, owner = _assignment(tower, assignment, existing=bool(events))
-        lease = JournalWriter(tower.journal, tower.workspace, "", _CATEGORY, owner[0]).claim() if owner else nullcontext()
+        published = worktrees._ref(marker)
+
+        def require_writer(db):
+            writer = _idle_writer(db, tower, assignment, owner)
+            expected = proposal.get("writer")
+            if expected is None and (source := proposal.get("source")):
+                expected = {key: source[key] for key in ("batch", "member", "generation")}
+            if expected is not None and writer != expected:
+                raise ValueError("The original Tower writer changed after the rebase preview")
 
         def admit(db):
             require_active_assignment(db, assignment)
-            require_idle(db, tower.workspace, assignment, owner, operation="rebase")
+            require_writer(db)
+            install_rebase_fence(db)
 
-        with lease:
-            published = worktrees._ref(marker)
-            if events and not abort and published is None:
-                with tower.journal.transaction() as db:
-                    require_idle(db, tower.workspace, assignment, owner, operation="rebase")
-            if not events:
-                if abort:
-                    raise ValueError("There is no admitted rebase to abort")
-                proposal = _plan(tower, assignment, manifest, owner)
-                if contract_digest(proposal) != digest:
-                    raise ValueError("The Tower rebase preview changed. Preview the current assignment again.")
-                if stop is not None and stop.is_set():
-                    raise ValueError("Tower rebase cancelled before replay")
-                publication = _replay(tower, proposal, manifest)
-                if publication.get("state") == "conflict":
-                    result = {**publication, "proposal": proposal}
-                    record(0, _CONFLICT, result)
-                    return result
-                _check_committed_content(Path(proposal["checkout"]), proposal["head"])
-                tail = record(0, _ADMITTED, {"proposal": proposal, "publication": publication}, before_insert=admit)
+        if not events:
+            if abort:
+                raise ValueError("There is no admitted rebase to abort")
+            proposal = _plan(tower, assignment, manifest, owner)
+            if contract_digest(proposal) != digest:
+                raise ValueError("The Tower rebase preview changed. Preview the current assignment again.")
+            if stop is not None and stop.is_set():
+                raise ValueError("Tower rebase cancelled before replay")
+            publication = _replay(tower, proposal, manifest)
+            if publication.get("state") == "conflict":
+                result = {**publication, "proposal": proposal}
+                record(0, _CONFLICT, result, before_insert=admit)
+                return result
+            _check_committed_content(Path(proposal["checkout"]), proposal["head"])
+            tail = record(0, _ADMITTED, {"proposal": proposal, "publication": publication}, before_insert=admit)
+        else:
+            proposal = events[0]["body"]["proposal"]
+            publication = events[0]["body"]["publication"]
+            if not abort and published is None:
+                with tower.journal.transaction(write=True) as db:
+                    require_writer(db)
+                    install_rebase_fence(db)
+        checkout = Path(proposal["checkout"])
+        current = worktrees._ref(proposal["branch"])
+        started = any(event["kind"] == _STARTED for event in events)
+        checkpoint = next((event["body"]["checkpoint"] for event in events if event["kind"] == _STAGED), None)
+        before, onto, head = proposal["head"], proposal["onto"], publication["head"]
+        retained = f"{prefix}/rebase-input/{digest}"
+        candidate = f"{prefix}/rebase-candidate/{digest}"
+        if published is None:
+            location_problem = "The assignment checkout location changed"
+            try:
+                info = checkout.lstat()
+            except FileNotFoundError:
+                original_checkout = False
             else:
-                proposal = events[0]["body"]["proposal"]
-                publication = events[0]["body"]["publication"]
-            checkout = Path(proposal["checkout"])
-            current = worktrees._ref(proposal["branch"])
-            started = any(event["kind"] == _STARTED for event in events)
-            checkpoint = next((event["body"]["checkpoint"] for event in events if event["kind"] == _STAGED), None)
-            before, onto, head = proposal["head"], proposal["onto"], publication["head"]
-            retained = f"{prefix}/rebase-input/{digest}"
-            candidate = f"{prefix}/rebase-candidate/{digest}"
-            if published is None:
-                location_problem = "The assignment checkout location changed"
-                try:
-                    info = checkout.lstat()
-                except FileNotFoundError:
-                    original_checkout = False
-                else:
-                    original_checkout = checkout.resolve() == checkout and [info.st_dev, info.st_ino] == proposal["location"]
-                if abort:
-                    outcome = (_abort_checkout(checkout, publication, started=started, current=current)
-                               if original_checkout else {"reason": location_problem})
-                    if not outcome.get("reason") and worktrees._ref(candidate) == head:
-                        worktrees._transaction(f"delete {candidate} {head}")
-                    result = {"state": "aborted", "before": before, "onto": onto, **({"reason": outcome["reason"]}
-                              if outcome.get("reason") else {})}
-                    record(tail, _ABORTED, result)
-                    return result
-                if not original_checkout:
-                    raise ValueError(location_problem)
-                if current != before or worktrees._ref(proposal["target"]) != onto:
-                    raise ValueError("The assignment or target advanced. Abort the pending rebase and preview again.")
-                _require_idle_target(tower, proposal["target"])
+                original_checkout = checkout.resolve() == checkout and [info.st_dev, info.st_ino] == proposal["location"]
+            if abort:
+                outcome = (_abort_checkout(checkout, publication, started=started, current=current)
+                           if original_checkout else {"reason": location_problem})
+                if not outcome.get("reason") and worktrees._ref(candidate) == head:
+                    worktrees._transaction(f"delete {candidate} {head}")
+                result = {"state": "aborted", "before": before, "onto": onto, **({"reason": outcome["reason"]}
+                          if outcome.get("reason") else {})}
+                record(tail, _ABORTED, result)
+                return result
+            if not original_checkout:
+                raise ValueError(location_problem)
+            if current != before or worktrees._ref(proposal["target"]) != onto:
+                raise ValueError("The assignment or target advanced. Abort the pending rebase and preview again.")
+            _require_idle_target(tower, proposal["target"])
+            if stop is not None and stop.is_set():
+                raise ValueError("Tower rebase paused. Reuse the digest to resume.")
+            refs = ((retained, before), (candidate, head))
+            worktrees._transaction(*(f"verify {ref} {oid}" if worktrees._ref(ref) is not None
+                                     else f"create {ref} {oid}" for ref, oid in refs))
+            with _prepared_refs(checkout, proposal["branch"], before, head, (), marker, delete=((candidate, head),),
+                                expect=((proposal["target"], onto), (retained, before)), reason="rebase Tower assignment"):
+                if _checkout_phase(checkout, publication, started=started) == "base":
+                    if not started:
+                        tail = record(tail, _STARTED, {"proposal": proposal})
+                    if publication["entries"]:
+                        _write_phase(checkout, publication, "base", "head")
+                _check_committed_content(checkout, head)
+                sealed = {"version": 1, "head": head, "content_sha256": _checkout_content(checkout)}
+                if checkpoint is None:
+                    checkpoint = sealed
+                    tail = record(tail, _STAGED, {"proposal": proposal, "checkpoint": checkpoint})
+                elif sealed != checkpoint:
+                    raise ValueError("The staged replay no longer matches its receipt")
                 if stop is not None and stop.is_set():
-                    raise ValueError("Tower rebase paused. Reuse the digest to resume.")
-                refs = ((retained, before), (candidate, head))
-                worktrees._transaction(*(f"verify {ref} {oid}" if worktrees._ref(ref) is not None
-                                         else f"create {ref} {oid}" for ref, oid in refs))
-                with _prepared_refs(checkout, proposal["branch"], before, head, (), marker, delete=((candidate, head),),
-                                    expect=((proposal["target"], onto), (retained, before)), reason="rebase Tower assignment"):
-                    if _checkout_phase(checkout, publication, started=started) == "base":
-                        if not started:
-                            tail = record(tail, _STARTED, {"proposal": proposal})
-                        if publication["entries"]:
-                            _write_phase(checkout, publication, "base", "head")
-                    _check_committed_content(checkout, head)
-                    sealed = {"version": 1, "head": head, "content_sha256": _checkout_content(checkout)}
-                    if checkpoint is None:
-                        checkpoint = sealed
-                        tail = record(tail, _STAGED, {"proposal": proposal, "checkpoint": checkpoint})
-                    elif sealed != checkpoint:
-                        raise ValueError("The staged replay no longer matches its receipt")
-                    if stop is not None and stop.is_set():
-                        raise ValueError("Tower rebase paused before publication. Reuse the digest to resume.")
-            if worktrees._ref(marker) != head or worktrees._ref(retained) != before or checkpoint is None:
-                raise ValueError("The published rebase is missing its exact checkout or Git receipt")
-            result = {"state": "rebased", "proposal": proposal, "source": proposal["source"], "before": before,
-                      "onto": onto, "head": head, "ref": marker, "retained": retained, "checkpoint": checkpoint}
-            record(tail, _SETTLED, result)
-            return result
+                    raise ValueError("Tower rebase paused before publication. Reuse the digest to resume.")
+        if worktrees._ref(marker) != head or worktrees._ref(retained) != before or checkpoint is None:
+            raise ValueError("The published rebase is missing its exact checkout or Git receipt")
+        result = {"state": "rebased", "proposal": proposal, "source": proposal["source"], "before": before,
+                  "onto": onto, "head": head, "ref": marker, "retained": retained, "checkpoint": checkpoint}
+        record(tail, _SETTLED, result)
+        return result

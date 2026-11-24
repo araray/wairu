@@ -10,6 +10,10 @@ RETIREMENT_EVENTS = (REQUESTED, RETIRED, CANCELLED)
 _LATEST = """SELECT kind FROM events WHERE stream={}
     AND kind IN ('worktree.retire_requested', 'worktree.retired', 'worktree.retire_cancelled')
     ORDER BY seq DESC LIMIT 1"""
+_PENDING_REBASE = """SELECT 1 FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
+    WHERE s.workspace=(SELECT workspace FROM streams WHERE id={assignment})
+      AND s.category='tower-rebase' AND s.parent={assignment}
+      AND e.kind IN ('tower.rebase_admitted', 'tower.rebase_started', 'tower.rebase_staged') LIMIT 1"""
 
 
 def retirement_state(events):
@@ -35,10 +39,7 @@ def require_active_assignment(db, assignment):
 
 
 def _require_no_rebase(db, assignment):
-    if db.execute("""SELECT 1 FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
-        WHERE s.workspace=(SELECT workspace FROM streams WHERE id=?) AND s.category='tower-rebase' AND s.parent=?
-          AND e.kind IN ('tower.rebase_admitted', 'tower.rebase_started', 'tower.rebase_staged') LIMIT 1""",
-        (assignment, assignment)).fetchone():
+    if db.execute(_PENDING_REBASE.format(assignment="?"), (assignment, assignment)).fetchone():
         raise ValueError("Finish or abort the pending Tower rebase for this assignment")
 
 
@@ -50,14 +51,16 @@ def worktree_owner(db, assignment):
     return None
 
 
-def _require_settled_owner(db, batch, member):
+def _require_settled_owner(db, batch, member, *, require_closed_batch):
     admissions = db.execute("""SELECT kind, body FROM events WHERE stream=?
         AND kind IN ('batch.opened', 'batch.resumed') ORDER BY seq DESC""", (batch,)).fetchall()
     if not admissions:
         raise ValueError("Missing swarm admission for the worktree owner")
     generation = json.loads(admissions[0]["body"])["generation"]
-    if not db.execute("SELECT 1 FROM events WHERE stream=? AND command=? AND kind='batch.closed'",
-                      (batch, f"{generation}:close")).fetchone():
+    if require_closed_batch and not db.execute(
+        "SELECT 1 FROM events WHERE stream=? AND command=? AND kind='batch.closed'",
+        (batch, f"{generation}:close"),
+    ).fetchone():
         raise ValueError("The worktree owner's swarm batch is still open")
     for admission in admissions:
         body = json.loads(admission["body"])
@@ -69,7 +72,7 @@ def _require_settled_owner(db, batch, member):
                 result = receipt["result"]
                 if (receipt.get("generation"), receipt.get("ordinal")) == (body["generation"], member):
                     if not result.get("recovery_state") and (result.get("ok") is True or result.get("cancelled") is True):
-                        return
+                        return body["generation"]
             break
     raise ValueError("The worktree owner has no settled swarm result")
 
@@ -80,8 +83,8 @@ def require_idle(db, workspace, assignment, expected_owner, *, operation="retire
         _require_no_rebase(db, assignment)
     if worktree_owner(db, assignment) != expected_owner:
         raise ValueError(f"Worktree ownership changed during {operation}")
-    if expected_owner:
-        _require_settled_owner(db, *expected_owner)
+    generation = (_require_settled_owner(db, *expected_owner, require_closed_batch=operation != "rebase")
+                  if expected_owner else None)
     if db.execute("""SELECT 1 FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
         WHERE s.workspace=? AND s.category='tower-landing' AND s.parent=?
           AND e.kind IN ('tower.land_admitted', 'tower.land_checkout_started') LIMIT 1""",
@@ -99,6 +102,27 @@ def require_idle(db, workspace, assignment, expected_owner, *, operation="retire
               'reviewed', 'cancelled', 'candidate_stale', 'verification_failed', 'verification_unconfirmed'))
         LIMIT 1""", (workspace, assignment)).fetchone():
         raise ValueError(f"Finish or cancel the pending worktree handoff before {operation}")
+    return generation
+
+
+def install_rebase_fence(db):
+    """Keep a resumed or continued writer from reclaiming a pending rebase checkout."""
+    member = _PENDING_REBASE.format(assignment="json_extract(binding.value, '$.assignment')")
+    handoff = _PENDING_REBASE.format(assignment="(SELECT parent FROM streams WHERE id=NEW.stream)")
+    schedule = _PENDING_REBASE.format(assignment="json_extract(NEW.body, '$.target.assignment')")
+    db.execute(f"""CREATE TRIGGER IF NOT EXISTS fence_tower_rebase BEFORE INSERT ON events
+        WHEN CASE
+        WHEN NEW.kind IN ('batch.opened', 'batch.resumed') THEN EXISTS (
+          SELECT 1 FROM json_each(CASE WHEN NEW.kind='batch.opened' THEN NEW.body
+            ELSE (SELECT body FROM events WHERE stream=NEW.stream AND seq=1) END,
+            '$.member_worktrees') AS binding
+          WHERE (NEW.kind='batch.opened' OR CAST(binding.key AS INTEGER)+1 IN (
+            SELECT value FROM json_each(NEW.body, '$.ordinals')))
+            AND EXISTS ({member}))
+        WHEN NEW.kind IN ('handoff.opened', 'handoff.retried') THEN EXISTS ({handoff})
+        WHEN NEW.kind GLOB 'schedule.*' AND json_extract(NEW.body, '$.state')='active' THEN EXISTS ({schedule})
+        END
+        BEGIN SELECT RAISE(ABORT, 'Finish or abort the pending Tower rebase for this assignment'); END""")
 
 
 def install_fence(db):

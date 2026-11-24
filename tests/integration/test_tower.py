@@ -236,6 +236,7 @@ def test_installed_tower_reviews_a_completed_writer_and_recovers_its_running_sib
     import replacement as fixture
     from replacement_interactive import Peer
 
+    from wairu.sessions.tower_landing import preview_landing
     from wairu.sessions.tower_missions import batch_status, preview_launch
     from wairu.sessions.tower_rebase import preview_rebase
     from wairu.sessions.tower_reviews import admit_review, preview_review
@@ -404,6 +405,43 @@ def test_installed_tower_reviews_a_completed_writer_and_recovers_its_running_sib
                 assert handoff["state"] == "reviewed" and handoff["council"]["recommendation"] == "approve"
                 assert checked.read_text() == "checked\n" and model.counts["review"] == 2
                 assert batch_status(tower, submission.batch)[1]["members"][1]["state"] == "started"
+                assignment = assignments["left"]["assignment"]
+                before = git(left_path, "rev-parse", "HEAD")
+                (workspace / "release-note.txt").write_text("Another change landed while the worker ran.\n")
+                git(workspace, "add", "release-note.txt")
+                git(workspace, "commit", "-qm", "advance the target while preserving mission scope")
+                onto = git(workspace, "rev-parse", "HEAD")
+                with pytest.raises(ValueError, match="no settled swarm result"):
+                    preview_rebase(tower, assignments["right"]["assignment"])
+                with pytest.raises(ValueError, match="current target"):
+                    preview_review(tower, submission.batch, 1)
+                rebase, pending = preview_rebase(tower, assignment)
+                assert not pending and rebase["head"] == before
+                assert rebase["writer"] == {"batch": submission.batch, "member": 1, "generation": 1}
+                assert rebase["source"]["checkpoint"]["head"] == handoff["base"]
+                peer.send(f"/tower rebase {assignment}\r".encode())
+                peer.terminal(b"Tower rebase preview")
+                peer.send(f"/tower rebase {assignment} --apply {contract_digest(rebase)}\r".encode())
+                peer.terminal(b"Original commit retained")
+                after = git(left_path, "rev-parse", "HEAD")
+                assert after != before and git(left_path, "merge-base", after, onto) == onto
+
+                proposal, digest = preview_review(tower, submission.batch, 1)
+                assert proposal["rebase"]["before"] == before and proposal["pins"]["head"] == after
+                peer.send(f"{review}\r".encode())
+                peer.terminal(digest.encode())
+                peer.send(f"{review} --apply {digest}\r".encode())
+                peer.terminal(b"candidate \xc2\xb7 passed")
+                [rebased_handoff] = [row for row in WorktreeHandoffs(tower.worktrees).list() if row["head"] == after]
+                checks = tuple(check["seq"] for check in rebased_handoff["verification"]["checks"])
+                verdict = tower.worktrees.review(assignment, onto, after, "operator", "approve", [], checks,
+                                                 rebased_handoff["council"]["id"])
+                publication = tower.worktrees.prepare(assignment, verdict["seq"])
+                _, landing = preview_landing(tower, assignment, verdict["seq"])
+                peer.send(f"/tower land {assignment} {verdict['seq']} --apply {landing}\r".encode())
+                peer.terminal(b"Integrated")
+                assert git(workspace, "rev-parse", "HEAD") == after
+                assert batch_status(tower, submission.batch)[1]["members"][1]["state"] == "started"
                 peer.kill()
             finally:
                 model.release.set()
@@ -415,30 +453,6 @@ def test_installed_tower_reviews_a_completed_writer_and_recovers_its_running_sib
             peer.send(apply)
             peer.terminal("completed · generation 2".encode())
             peer.send(review_apply)
-            peer.terminal(b"candidate \xc2\xb7 passed")
-            assignment = assignments["left"]["assignment"]
-            before = git(left_path, "rev-parse", "HEAD")
-            (workspace / "release-note.txt").write_text("Another change landed while the worker ran.\n")
-            git(workspace, "add", "release-note.txt")
-            git(workspace, "commit", "-qm", "advance the target while preserving mission scope")
-            onto = git(workspace, "rev-parse", "HEAD")
-            with pytest.raises(ValueError, match="current target"):
-                preview_review(tower, submission.batch, 1)
-            rebase, pending = preview_rebase(tower, assignment)
-            assert not pending and rebase["head"] == before
-            assert rebase["source"]["checkpoint"]["head"] == handoff["base"]
-            peer.send(f"/tower rebase {assignment}\r".encode())
-            peer.terminal(b"Tower rebase preview")
-            peer.send(f"/tower rebase {assignment} --apply {contract_digest(rebase)}\r".encode())
-            peer.terminal(b"Original commit retained")
-            after = git(left_path, "rev-parse", "HEAD")
-            assert after != before and git(left_path, "merge-base", after, onto) == onto
-
-            proposal, digest = preview_review(tower, submission.batch, 1)
-            assert proposal["rebase"]["before"] == before and proposal["pins"]["head"] == after
-            peer.send(f"{review}\r".encode())
-            peer.terminal(digest.encode())
-            peer.send(f"{review} --apply {digest}\r".encode())
             peer.terminal(b"candidate \xc2\xb7 passed")
             peer.kill()
 
@@ -453,14 +467,11 @@ def test_installed_tower_reviews_a_completed_writer_and_recovers_its_running_sib
     assert handoff["state"] == "reviewed" and handoff["council"]["recommendation"] == "approve"
     assert model.counts == {"left": 2, "right": 3, "chat": 1, "review": 4} and not model.failures
     assert model.right_delivery[0] == model.right_delivery[1]
-    checks = tuple(check["seq"] for check in handoff["verification"]["checks"])
-    verdict = tower.worktrees.review(handoff["assignment"], handoff["base"], handoff["head"],
-                                     "operator", "approve", [], checks, handoff["council"]["id"])
-    publication = tower.worktrees.prepare(handoff["assignment"], verdict["seq"])
     assert git(workspace, "rev-parse", publication["branch"]) == handoff["head"]
-    assert git(workspace, "rev-parse", "HEAD") == handoff["base"]
+    assert git(workspace, "rev-parse", "HEAD") == handoff["head"]
     for name, row in assignments.items():
         sibling = "left" if name == "right" else "right"
-        assert (workspace / f"{name}.txt").read_text() == original[name]
+        expected = "Mission left updated this file.\n" if name == "left" else original[name]
+        assert (workspace / f"{name}.txt").read_text() == expected
         assert (Path(row["path"]) / f"{name}.txt").read_text() == f"Mission {name} updated this file.\n"
         assert (Path(row["path"]) / f"{sibling}.txt").read_text() == original[sibling]
