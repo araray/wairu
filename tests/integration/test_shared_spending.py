@@ -2026,7 +2026,8 @@ def test_pooled_council_counts_serving_models_and_keeps_dissent(pinned_routes):
     assert "insufficient distinct model identities" in format_memo(report)
 
 
-async def test_council_stream_occupies_a_swarm_route_until_cancelled(pinned_routes, monkeypatch):
+@pytest.mark.parametrize("share_account", [False, True], ids=["same-route", "shared-account"])
+async def test_council_stream_occupies_a_swarm_route_until_cancelled(pinned_routes, monkeypatch, share_account):
     from llmcore.api import LLMCore
 
     from wairu.cli.commands.council import consult_options
@@ -2036,8 +2037,16 @@ async def test_council_stream_occupies_a_swarm_route_until_cancelled(pinned_rout
 
     if not getattr(LLMCore, "supports_scheduled_guarded_streams", False):
         pytest.skip("requires llmcore scheduled guarded streams")
-    monkeypatch.setattr(swarm_scheduling, "MAX_ROUTE_CALLS", 1)
     config, calls = pinned_routes
+    worker_model = "kimi-fixture"
+    worker_options = {}
+    if share_account:
+        worker_model = "kimi-review-fixture"
+        worker_options["model"] = f"kimi/{worker_model}"
+        group = cli(["swarm", "capacity", "set", "team-kimi", "--limit", "1", "kimi", "moonshot-team"])
+        assert cli(["swarm", "capacity", "list"]) == [group]
+    else:
+        monkeypatch.setattr(swarm_scheduling, "MAX_ROUTE_CALLS", 1)
     journal = default_journal()
     ledger = BudgetLedger(journal, str(config.parent))
     budget = create("0.0001")
@@ -2047,6 +2056,8 @@ async def test_council_stream_occupies_a_swarm_route_until_cancelled(pinned_rout
     session = SimpleNamespace(_llmcore=client, llmcore_session_id="coordinator",
                               _require_grimoire_runtime=bundled_runtime)
     swarm = await make_guarded_swarm(config, client, journal, budget, "worker-parent", "kimi")
+    if share_account:
+        swarm.set_enabled(True, budget_id=budget, routes=[worker_options["model"]])
     vote = asyncio.create_task(consult_options(
         question_file=None, question="Hold a streamed vote", seat=[f"one={KIMI}", f"two={DEEP}"],
         option=["A", "B"], seat_seconds=15, rounds=1, record=False, facilitator=None,
@@ -2058,7 +2069,7 @@ async def test_council_stream_occupies_a_swarm_route_until_cancelled(pinned_rout
         async with asyncio.timeout(8):
             while len(calls) != 2 or ledger.status(budget)["settled"] == 0:
                 await asyncio.sleep(.02)
-        worker = asyncio.create_task(swarm.run("review", "Check {{item}}", ["one", "two"]))
+        worker = asyncio.create_task(swarm.run("review", "Check {{item}}", ["one", "two"], **worker_options))
         async with asyncio.timeout(8):
             while True:
                 with journal.transaction() as db:
@@ -2070,6 +2081,15 @@ async def test_council_stream_occupies_a_swarm_route_until_cancelled(pinned_rout
                 await asyncio.sleep(.02)
         assert len(calls) == 2 and not closed.is_set()
         assert ledger.status(budget)["held"] == 8217
+        if share_account:
+            [group] = cli(["swarm", "capacity", "list"])
+            assert (group["active"], group["queued"]) == (1, 1)
+            [batch] = journal.streams(str(config.parent), "swarm")
+            [route] = cli(["swarm", "status", batch["id"]])["routes"]
+            assert route["model"] == worker_model and route["capacity"] == 3
+            assert route["shared_capacity"] == {
+                "name": "team-kimi", "limit": 1, "active": 1, "queued": 1,
+            }
         vote.cancel()
         with pytest.raises(asyncio.CancelledError):
             await vote
@@ -2082,12 +2102,16 @@ async def test_council_stream_occupies_a_swarm_route_until_cancelled(pinned_rout
         await asyncio.gather(vote, *([worker] if worker is not None else []), return_exceptions=True)
         await client.close()
     assert len(calls) == 4 and [p["stream"] for _, p in calls] == [True, True, False, False]
+    assert [p["model"] for _, p in calls[-2:]] == [worker_model, worker_model]
     final = ledger.status(budget, attempts=True)
     assert final["held"] == 8217 and final["settled"] == 33
     assert sorted(row["state"] for row in final["attempts"]) == ["settled"] * 3 + ["unknown"]
     with journal.transaction() as db:
         states = db.execute("SELECT state FROM swarm_slots WHERE provider='kimi' ORDER BY seq").fetchall()
     assert [row["state"] for row in states] == ["cancelled", "completed", "completed"]
+    if share_account:
+        assert cli(["swarm", "capacity", "remove", "team-kimi"]) == {"removed": "team-kimi"}
+        assert cli(["swarm", "capacity", "list"]) == []
 
 
 def test_council_stream_429_defers_the_same_route_and_keeps_the_paid_hold(pinned_routes):

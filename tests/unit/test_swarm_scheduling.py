@@ -3,6 +3,7 @@
 import asyncio
 import multiprocessing as mp
 import signal
+import sqlite3
 import uuid
 from contextlib import ExitStack
 
@@ -66,6 +67,74 @@ def test_persisted_cooldown_and_gradual_successful_probes(tmp_path):
         assert restarted.snapshot(batch, 2)[0]["capacity"] == expected
 
 
+def test_shared_capacity_queues_models_and_instances_in_arrival_order(tmp_path):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
+    expected = {"name": "account", "limit": 1, "instances": ["main", "second"], "active": 0, "queued": 0}
+    assert scheduler.set_capacity("account", 1, ["second", "main"]) == expected
+    assert scheduler.capacities() == [expected]
+    with pytest.raises(ValueError, match="already belongs"):
+        scheduler.set_capacity("another", 1, ["second"])
+    assert scheduler.capacities() == [expected]
+    batch = JournalWriter(journal, "repo", "parent", "swarm")
+    other = JournalWriter(journal, "repo", "parent", "council")
+    with batch.claim(), other.claim():
+        scheduler.start_generation(batch.id, 1)
+        scheduler.start_generation(other.id, 1)
+        owner = scheduler.bind(batch.id, 1, 1, 2000)
+        contender = scheduler.bind(other.id, 1, 1, 2000)
+        assert scheduler.poll("first", owner, "main", "flash") == 0
+        assert scheduler.poll("second", contender, "second", "new-model") > 0
+        assert scheduler.poll("third", owner, "main", "pro") > 0
+        assert scheduler.poll("independent", owner, "unmapped", "pro") == 0
+        capacity = {**expected, "active": 1, "queued": 2}
+        assert scheduler.capacities() == [capacity]
+        flash = next(row for row in scheduler.snapshot(batch.id, 1) if row["model"] == "flash")
+        assert flash["capacity"] == 3 and flash["shared_capacity"]["active"] == 1
+        assert flash["shared_capacity"]["queued"] == 2
+        assert RouteScheduler(journal, "somewhere-else").capacities() == []
+
+        # An older scheduler would go straight from local route admission to this update.
+        with pytest.raises(sqlite3.IntegrityError, match="Shared provider capacity is full"):
+            with journal.transaction(write=True) as db:
+                db.execute("UPDATE swarm_slots SET state='active' WHERE id='second'")
+
+        scheduler.finish("first", "completed")
+        assert scheduler.poll("third", owner, "main", "pro") > 0
+        assert scheduler.poll("second", contender, "second", "new-model") == 0
+        scheduler.finish("second", "completed")
+        assert scheduler.poll("third", owner, "main", "pro") == 0
+        assert scheduler.remove_capacity("account")
+        assert scheduler.capacities() == []
+
+
+def test_shared_capacity_changes_drain_live_calls_and_skips_a_cooling_model(tmp_path):
+    journal = SessionJournal(tmp_path)
+    now = 1000.0
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: now)
+    batch = uuid.uuid4().hex
+    scheduler.start_generation(batch, 1)
+    owner = scheduler.bind(batch, 1, 1, 2000)
+    assert scheduler.poll("first", owner, "main", "flash") == 0
+    assert scheduler.poll("second", owner, "main", "pro") == 0
+    assert scheduler.set_capacity("account", 1, ["main"])["active"] == 2
+    assert scheduler.poll("third", owner, "main", "pro") > 0
+    scheduler.finish("first", "throttled", 90)
+    assert scheduler.poll("flash", owner, "main", "flash") == 90
+    assert scheduler.poll("third", owner, "main", "pro") > 0
+    scheduler.finish("second", "completed")
+    # Even a later healthy request can pass the older cooling model.
+    scheduler.finish("third", "cancelled")
+    assert scheduler.poll("fourth", owner, "main", "pro") == 0
+    scheduler.finish("fourth", "completed")
+    now = 1090
+    restarted = RouteScheduler(SessionJournal(tmp_path), "repo", clock=lambda: now)
+    assert restarted.capacities() == [
+        {"name": "account", "limit": 1, "instances": ["main"], "active": 0, "queued": 1}
+    ]
+    assert restarted.poll("flash", owner, "main", "flash") == 0
+
+
 def test_takeover_retires_only_abandoned_tickets_in_the_recovered_batch(tmp_path):
     journal = SessionJournal(tmp_path)
     scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
@@ -110,27 +179,31 @@ def hold_slots(path, batch, ready):
         signal.pause()
 
 
-def test_dead_host_slots_reclaimed_by_competing_batch(tmp_path):
+@pytest.mark.parametrize("share_account", [False, True], ids=["same-route", "shared-account"])
+def test_dead_host_slots_reclaimed_by_competing_batch(tmp_path, share_account):
     ctx = mp.get_context("spawn")
     dead = uuid.uuid4().hex
     ready = ctx.Event()
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
+    provider, model = ("alias", "other-model") if share_account else ("p", "m")
+    if share_account:
+        scheduler.set_capacity("account", 3, ["p", "alias"])
     process = ctx.Process(target=hold_slots, args=(tmp_path, dead, ready))
     process.start()
     try:
         assert ready.wait(15)
-        journal = SessionJournal(tmp_path)
         live = JournalWriter(journal, "repo", "other", "swarm")
         with live.claim():
-            scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
             scheduler.start_generation(live.id, 1)
             owner = scheduler.bind(live.id, 1, 1, 3000)
-            assert scheduler.poll("fresh", owner, "p", "m") > 0
+            assert scheduler.poll("fresh", owner, provider, model) > 0
             assert scheduler.snapshot(dead, 1)[0]["active"] == 3
             process.kill()
             process.join(8)
             assert not process.is_alive()
-            scheduler.poll("fresh", owner, "p", "m")  # clears the four dead tickets
-            assert scheduler.poll("fresh", owner, "p", "m") == 0
+            scheduler.poll("fresh", owner, provider, model)  # clears the four dead tickets
+            assert scheduler.poll("fresh", owner, provider, model) == 0
             assert scheduler.snapshot(dead, 1)[0]["abandoned"] == 4
     finally:
         if process.is_alive():

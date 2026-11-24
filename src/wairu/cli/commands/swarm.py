@@ -30,6 +30,7 @@ from wairu.sessions.swarm_peers import revoke_peers
 from wairu.sessions.swarm_reads import inspect_read_evidence, inspect_read_page
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import batch_retries, read_retry, request_retry
+from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.swarm_submissions import (
     OperatorSubmission,
     bootstrap_route,
@@ -44,6 +45,44 @@ from wairu.sessions.swarm_wake_history import MAX_SEQUENCE, format_batch_wakes, 
 
 app = typer.Typer(help="Run and inspect review swarms in the current workspace.")
 app.add_typer(board_app, name="board")
+capacity_app = typer.Typer(help="Limit concurrent scheduled calls across provider instances sharing a quota.")
+app.add_typer(capacity_app, name="capacity")
+
+
+@capacity_app.command("set")
+def set_capacity(
+    name: str,
+    instances: list[str] = typer.Argument(..., metavar="INSTANCE..."),
+    limit: int = typer.Option(..., "--limit", min=1),
+) -> None:
+    """Set or replace a shared quota's limit and complete instance list."""
+    try:
+        scheduler = RouteScheduler(default_journal(), str(Path.cwd().resolve()))
+        typer.echo(json.dumps(scheduler.set_capacity(name, limit, instances)))
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+@capacity_app.command("list")
+def list_capacity() -> None:
+    """Show the configured groups and their current ticket counts."""
+    try:
+        scheduler = RouteScheduler(default_journal(), str(Path.cwd().resolve()))
+        typer.echo(json.dumps(scheduler.capacities()))
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+@capacity_app.command("remove")
+def remove_capacity(name: str) -> None:
+    """Remove a shared quota from the workspace."""
+    try:
+        scheduler = RouteScheduler(default_journal(), str(Path.cwd().resolve()))
+        if not scheduler.remove_capacity(name):
+            raise ValueError("Unknown shared capacity group")
+        typer.echo(json.dumps({"removed": name}))
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 async def _coordinate_operator(

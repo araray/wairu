@@ -508,6 +508,8 @@ class LocalSwarm:
             for route in roster.get("routes", []):
                 wait = max(0, math.ceil(route["blocked_until"] - time.time()))
                 detail = f" · retry in {wait}s" if wait else ""
+                if group := route.get("shared_capacity"):
+                    detail += f" · {group['name']} shared {group['active']}/{group['limit']} active"
                 waiting = route["queued_members"]
                 if waiting:
                     detail += " · waiting members " + ", ".join(map(str, waiting[:5]))

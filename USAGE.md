@@ -1288,6 +1288,37 @@ can be recovered after process death. Any uncertain provider charge remains
 held under the separate spending ledger. Existing batches admitted without
 route scheduling retain their original concurrency policy.
 
+#### Share a concurrency limit across models and provider instances
+
+If several models or configured provider instances draw on one account quota,
+create a capacity group using their exact instance names. One instance name
+covers every model on that instance.
+
+```sh
+wairu swarm capacity set kimi-team --limit 2 kimi kimi-secondary
+wairu swarm capacity list
+wairu swarm capacity remove kimi-team
+```
+
+`set` replaces the complete group. An instance can belong to one group in
+this workspace. Wairu stores the public instance names, group name and limit
+in the local journal. Setting or inspecting a group works offline. Use instance
+names shown by `/provider` and use a group name such as `kimi-team`.
+
+Every scheduled request must have room under both its model's route limit and
+the shared limit. The oldest eligible request in the group goes first. A model
+waiting out a provider cooldown or using all its route slots leaves other
+models eligible. The rules apply across processes that use the same Wairu
+journal and workspace, including scheduled swarm workers, council seats, and
+workflow model steps. Queued work can be cancelled before dispatch. A running
+stream holds its slot until it closes. Lowering a limit lets active calls finish
+and defers new calls until usage drops below the new limit.
+
+`wairu swarm capacity list` shows active and waiting ticket counts across each
+group. `/swarm status`, the AVUI swarm view, and the JSON roster also show shared
+occupancy alongside the selected model's route limit. Keep using the spending
+budget to cap cost. Shared capacity limits concurrency for scheduled requests.
+
 ### Send an instruction to a running reviewer
 
 In the parent AVUI composer, enter `/swarm steer 2 Check the migration against the old schema.`

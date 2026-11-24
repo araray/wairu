@@ -13,6 +13,13 @@ from typing import Callable
 
 from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal
 from wairu.sessions.resilience import ErrorClass, classify, retry_after_hint
+from wairu.sessions.swarm_capacity import (
+    capacity_blockers,
+    enable_capacity,
+    list_capacity,
+    remove_capacity,
+    replace_capacity,
+)
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch, ensure_stop_table
 
 MAX_ROUTE_CALLS = 3
@@ -29,6 +36,24 @@ class SchedulePaused(ValueError):
     """The coordinator paused while this request was waiting for a route."""
 
 
+def _ensure_scheduling(db: Connection) -> None:
+    db.execute("""CREATE TABLE IF NOT EXISTS swarm_routes (
+        workspace TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+        capacity INTEGER NOT NULL, strikes INTEGER NOT NULL DEFAULT 0,
+        blocked_until REAL NOT NULL DEFAULT 0, last_shrink REAL,
+        probe_after REAL NOT NULL DEFAULT 0, PRIMARY KEY(workspace,provider,model))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS swarm_slots (
+        seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, workspace TEXT NOT NULL,
+        provider TEXT NOT NULL, model TEXT NOT NULL, batch TEXT NOT NULL, generation INTEGER NOT NULL,
+        member INTEGER NOT NULL, state TEXT NOT NULL, queued_at REAL NOT NULL,
+        started_at REAL, ended_at REAL)""")
+    db.execute("""CREATE INDEX IF NOT EXISTS swarm_slots_route
+        ON swarm_slots(workspace,provider,model,state,seq)""")
+    db.execute("""CREATE INDEX IF NOT EXISTS swarm_slots_batch
+        ON swarm_slots(workspace,batch,generation)""")
+    enable_capacity(db)
+
+
 class RouteScheduler:
     def __init__(self, journal: SessionJournal, workspace: str, *, clock: Callable = time.time):
         self.journal = journal
@@ -39,25 +64,30 @@ class RouteScheduler:
         """Retire abandoned tickets under the batch lease before enqueue."""
         with self.journal.transaction(write=True) as db:
             ensure_stop_table(db)
-            db.execute("""CREATE TABLE IF NOT EXISTS swarm_routes (
-                workspace TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
-                capacity INTEGER NOT NULL, strikes INTEGER NOT NULL DEFAULT 0,
-                blocked_until REAL NOT NULL DEFAULT 0, last_shrink REAL,
-                probe_after REAL NOT NULL DEFAULT 0, PRIMARY KEY(workspace,provider,model))""")
-            db.execute("""CREATE TABLE IF NOT EXISTS swarm_slots (
-                seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, workspace TEXT NOT NULL,
-                provider TEXT NOT NULL, model TEXT NOT NULL, batch TEXT NOT NULL, generation INTEGER NOT NULL,
-                member INTEGER NOT NULL, state TEXT NOT NULL, queued_at REAL NOT NULL,
-                started_at REAL, ended_at REAL)""")
-            db.execute("""CREATE INDEX IF NOT EXISTS swarm_slots_route
-                ON swarm_slots(workspace,provider,model,state,seq)""")
-            db.execute("""CREATE INDEX IF NOT EXISTS swarm_slots_batch
-                ON swarm_slots(workspace,batch,generation)""")
+            _ensure_scheduling(db)
             db.execute(
                 """UPDATE swarm_slots SET state='abandoned', ended_at=?
                 WHERE workspace=? AND batch=? AND generation<=? AND state IN ('queued','active')""",
                 (self.clock(), self.workspace, batch, generation if recover_existing else generation - 1),
             )
+
+    def set_capacity(self, name: str, limit: int, instances: list[str]) -> dict:
+        with self.journal.transaction(write=True) as db:
+            _ensure_scheduling(db)
+            return replace_capacity(db, self.workspace, name, limit, instances)
+
+    def capacities(self) -> list[dict]:
+        try:
+            with self.journal.transaction() as db:
+                return list_capacity(db, self.workspace)
+        except FileNotFoundError:
+            return []
+
+    def remove_capacity(self, name: str) -> bool:
+        if not self.journal.path.is_file():
+            return False
+        with self.journal.transaction(write=True) as db:
+            return remove_capacity(db, self.workspace, name)
 
     def bind(
         self, batch: str, generation: int, member: int, deadline: float, *,
@@ -122,6 +152,9 @@ class RouteScheduler:
             if any(r["state"] == "queued" for r in others) or len(others) >= route["capacity"]:
                 self._reap_dead(db, {r["batch"] for r in others if r["batch"] != owner.batch}, now)
                 # Recheck after releasing this write transaction; a live older ticket wins.
+                return min(POLL_SECONDS, owner.deadline - now)
+            if blockers := capacity_blockers(db, self.workspace, provider, ticket["seq"], now):
+                self._reap_dead(db, blockers - {owner.batch}, now)
                 return min(POLL_SECONDS, owner.deadline - now)
             # Compare the stop with the grant in the same write transaction.
             # A busy coordinator's polling interval cannot let a stopped waiter send.
@@ -194,6 +227,7 @@ class RouteScheduler:
 
     def snapshot(self, batch: str, generation: int) -> list[dict]:
         with self.journal.transaction() as db:
+            db.execute("BEGIN")
             if not db.execute(
                 "SELECT 1 FROM sqlite_master WHERE name='swarm_slots' AND type='table'"
             ).fetchone():
@@ -211,7 +245,13 @@ class RouteScheduler:
                 (self.workspace, batch, generation),
             ).fetchall()
             result = [dict(row) for row in rows]
+            capacity_by_instance = {
+                instance: {key: value for key, value in group.items() if key != "instances"}
+                for group in list_capacity(db, self.workspace) for instance in group["instances"]
+            }
             for route in result:
+                if capacity := capacity_by_instance.get(route["provider"]):
+                    route["shared_capacity"] = capacity
                 for field in ("active_members", "queued_members"):
                     csv = route[field]
                     route[field] = sorted(map(int, csv.split(","))) if csv else []
