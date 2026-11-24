@@ -500,6 +500,7 @@ def trace(
     )
     from wairu.sessions.trace_http import format_http, inspect_http
     from wairu.sessions.trace_links import format_effect_link, inspect_local_effect
+    from wairu.sessions.trace_tools import format_tool_surfaces, inspect_tool_surfaces
 
     try:
         if captures and action != "timeline":
@@ -537,6 +538,9 @@ def trace(
         elif action == "diff" and left is not None and right is not None:
             comparison = compare_contexts(inspect_trace(path, include_context=True), left, right)
             typer.echo(format_context_diff(comparison) if tree else json.dumps(comparison, indent=2))
+        elif action == "tools" and right is None:
+            surfaces = inspect_tool_surfaces(read_trace_report(path, include_context=True), left)
+            typer.echo(format_tool_surfaces(surfaces) if tree else json.dumps(surfaces, indent=2))
         elif action == "ancestry" and left is not None and right is None:
             ancestry = inspect_ancestry(inspect_trace(path, include_context=True), left)
             typer.echo(format_ancestry(ancestry) if tree else json.dumps(ancestry, indent=2))
@@ -556,7 +560,7 @@ def trace(
             timeline = inspect_local_timeline(paths)
             typer.echo(format_timeline(timeline) if tree else json.dumps(timeline, indent=2))
         else:
-            raise ValueError("Choose trace show, diff, ancestry, inputs, http, effect, timeline, or export.")
+            raise ValueError("Choose trace show, diff, tools, ancestry, inputs, http, effect, timeline, or export.")
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
 

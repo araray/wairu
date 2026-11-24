@@ -17,6 +17,7 @@ from wairu.sessions.trace_export import SHAREABLE_HTTP_SCHEMA, SHAREABLE_SCHEMA,
 from wairu.sessions.trace_follow import TraceFollower, TraceSourceChanged
 from wairu.sessions.trace_http import format_http, inspect_http
 from wairu.sessions.trace_links import describe_effect_link, format_effect_link, inspect_effect_link
+from wairu.sessions.trace_tools import format_attempt_tools
 
 _PAGE_SIZE = 256
 
@@ -250,6 +251,8 @@ class TraceBrowser(Stack):
         if context := item.get("context"):
             sections.append(f"Prepared context · {context['messages']['observed']} messages · "
                             f"{context['tools']['observed']} tool declarations")
+        if item.get("context_manifest"):
+            sections.append(format_attempt_tools(item))
         usage = [f"{item[key]} {label}" for key, label in (
             ("prompt_tokens", "input tokens"), ("cached_prompt_tokens", "cached input tokens"),
             ("completion_tokens", "output tokens"),

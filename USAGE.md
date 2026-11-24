@@ -2245,6 +2245,30 @@ and where history policy, context budgets, item limits or tool repairs changed
 the input. A native assistant request and its contiguous results are counted as
 separate messages in one budget unit.
 
+### Audit tool declarations across provider attempts
+
+Use the same private `--trace-context` capture to inspect which declarations
+were available at the normalized adapter boundary.
+
+```sh
+wairu trace tools compare.jsonl --tree
+wairu trace tools compare.jsonl 2
+```
+
+The first command shows the tool history across captured attempts. Give an
+attempt number or ID to inspect its full captured catalog and the changes
+from the preceding attempt in the same scope. In either composer, use
+`/trace tools FILE [ATTEMPT]`. The AVUI trace browser also lists the prepared
+tools under each attempt.
+
+Tool references and declaration revision numbers are local to one capture.
+Only allowlisted built-in names appear, and private declarations with observed
+identities use numbered references. A revised declaration can reflect a change
+to its description or parameters. An omitted position or unavailable identity limits
+what the audit can conclude about additions and removals. Council seats and
+rounds have separate comparison histories. The audit reads private capture
+metadata and omits raw schemas, extension names, and fingerprint values.
+
 ### Inspect a saved history handoff in a trace
 
 With `--trace-context` on a recorded interactive turn, use the attempt number

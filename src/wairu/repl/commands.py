@@ -1406,7 +1406,13 @@ class REPLCommandHandler:
         console.print(message, markup=False, highlight=False)
         return True
 
-    @command("trace", help="Inspect a trace with /trace FILE or compare attempts with /trace diff FILE LEFT RIGHT")
+    @command(
+        "trace", options=("ancestry", "body", "diff", "effect", "http", "inputs", "timeline", "tools"),
+        help=("Inspect private or shareable traces\n"
+              "/trace FILE                        Show the trace\n"
+              "/trace diff FILE LEFT RIGHT         Compare prepared inputs\n"
+              "/trace tools FILE [ATTEMPT]          Inspect tool declarations and changes"),
+    )
     async def _cmd_trace(self, args: str) -> bool:
         from wairu.sessions.trace import inspect_trace_command
 

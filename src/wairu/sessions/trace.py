@@ -908,6 +908,14 @@ def inspect_trace_command(args: str) -> str:
     if len(parts) == 4 and parts[0] == "diff":
         _, path, left, right = parts
         return format_context_diff(compare_contexts(inspect_trace(Path(path).expanduser(), include_context=True), left, right))
+    if parts[:1] == ["tools"]:
+        from wairu.sessions.trace_tools import format_tool_surfaces, inspect_tool_surfaces
+
+        if len(parts) not in (2, 3):
+            raise ValueError("Use /trace tools FILE [ATTEMPT]")
+        _, path, *selected = parts
+        report = read_trace_report(Path(path).expanduser(), include_context=True)
+        return format_tool_surfaces(inspect_tool_surfaces(report, selected[0] if selected else None))
     if len(parts) == 3 and parts[0] == "ancestry":
         _, path, attempt = parts
         return format_ancestry(inspect_ancestry(inspect_trace(Path(path).expanduser(), include_context=True), attempt))
@@ -929,7 +937,8 @@ def inspect_trace_command(args: str) -> str:
         size = f" · {result['retained']} retained bytes" if "retained" in result else ""
         return f"HTTP {direction} body · attempt {result['attempt']} · exchange {exchange} · {state}{size}"
     if len(parts) != 1:
-        raise ValueError("Usage: /trace FILE, /trace diff FILE LEFT RIGHT, /trace {ancestry,inputs,http} FILE ATTEMPT, "
+        raise ValueError("Usage: /trace FILE, /trace diff FILE LEFT RIGHT, /trace tools FILE [ATTEMPT], "
+                         "/trace {ancestry,inputs,http} FILE ATTEMPT, "
                          "/trace effect FILE JOURNAL_SEQUENCE, /trace timeline FILE [FILE ...], "
                          "or /trace body FILE ATTEMPT EXCHANGE DIRECTION")
     return format_trace_report(read_trace_report(Path(parts[0]).expanduser()))

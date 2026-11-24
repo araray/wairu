@@ -1109,9 +1109,9 @@ class WairuAvui:
                 return
             text = await asyncio.to_thread(inspect_trace_command, args)
         except (OSError, ValueError) as exc:
-            self._append(TranscriptRole.SYSTEM, str(exc), TranscriptStatus.FAILED)
+            self._show_report(str(exc), TranscriptStatus.FAILED)
         else:
-            self._append(TranscriptRole.SYSTEM, text)
+            self._show_report(text)
 
     async def _open_trace_browser(self, args: str) -> None:
         from wairu.sessions.trace_follow import start_trace_follow

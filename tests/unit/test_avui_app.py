@@ -481,9 +481,35 @@ async def test_trace_opens_from_the_avui_composer_during_an_approval(tmp_path, p
         await run
 
 
+async def test_tool_audit_during_stream_keeps_the_last_assistant_block(tmp_path):
+    from tests.unit.test_trace_context import write_context_trace
+
+    path = tmp_path / "tool trace.jsonl"
+    write_context_trace(path)
+    backend = HeadlessBackend(HeadlessConfig(Size(98, 24)))
+    host = WairuAvui(ReviewSession(), backend)
+    run = asyncio.create_task(host.run())
+    try:
+        await wait_for(lambda: "Earlier message" in backend.plain_text())
+        host.token("Before the audit. ")
+        block = host.streaming_block
+        host.composer.set_text(f'/trace tools "{path}" 2')
+        assert host.composer.submit()
+        await wait_for(lambda: "Declaration changed" in backend.plain_text())
+        host.token("After the audit.")
+        assert host.model.block(block).content == "Before the audit. After the audit."
+        host.assistant_message("Before the audit. After the audit.")
+        assert "Declaration changed" in host.model.blocks[-1].content
+        assert host.surface.tree.focused_widget is host.composer
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
 @pytest.mark.parametrize(("subcommand", "expected"), [
     ('"provider trace.jsonl"', "HTTP 429"),
     ('diff "provider trace.jsonl" 1 2', "schema changed"),
+    ('tools "provider trace.jsonl" 2', "Declaration changed"),
     ('diff "preparation trace.jsonl" 1 2', "Omitted by history budget"),
     ('"exported trace.jsonl"', "Shareable trace"),
 ])
@@ -498,7 +524,7 @@ def test_real_terminal_inspects_a_provider_trace(tmp_path, subcommand, expected)
     path = tmp_path / "provider trace.jsonl"
     if "preparation trace" in subcommand:
         write_context_trace(tmp_path / "preparation trace.jsonl", preparation=True)
-    elif subcommand.startswith("diff "):
+    elif subcommand.startswith(("diff ", "tools ")):
         write_context_trace(path)
     else:
         write_provider_trace(path)
