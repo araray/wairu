@@ -26,6 +26,7 @@ import inspect
 import logging
 import math
 import random
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Awaitable, Callable, Optional, TypeVar
@@ -56,6 +57,24 @@ _TRANSIENT_ERRNOS = frozenset(
 )
 
 _RATE_LIMIT_MARKERS = ("rate limit", "rate limited", "too many requests")
+
+
+class SingleModelAttempt:
+    """Admit one native dispatch to a pinned instance and model."""
+
+    def __init__(self, target, check_dispatch=None):
+        self.route = target.instance, target.model
+        self.used = False
+        self.check_dispatch = check_dispatch
+
+    @asynccontextmanager
+    async def slot(self, provider, model):
+        if self.used or (provider, model) != self.route:
+            raise ValueError("The model route changed or requested another attempt")
+        if self.check_dispatch is not None:
+            await asyncio.to_thread(self.check_dispatch)
+        self.used = True
+        yield
 
 
 class ErrorClass(Enum):

@@ -68,6 +68,12 @@ max_history = 1000
 # full: "wairu [session_id]> "
 prompt_style = "full"
 
+# Optional next-prompt suggestions in AVUI, after a completed local chat turn.
+[wairu.prompt_prediction]
+enabled = false
+# route = "deepseek:deepseek-chat"  # Configured instance and exact priced model
+# budget = "<separate workspace budget ID>"
+
 # -----------------------------------------------------------------------------
 # Autonomous Mode (wairu fly)
 # -----------------------------------------------------------------------------

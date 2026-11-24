@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-from contextlib import asynccontextmanager
 
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.resilience import SingleModelAttempt
 from wairu.sessions.spending import BudgetLedger, require_guarded_chat
 
 VERSION = 1
@@ -127,22 +127,6 @@ def resolve_summary_route(client, turn, route, budget):
     return target, cap, guard
 
 
-class _SingleAttempt:
-    def __init__(self, target, check_dispatch=None):
-        self.route = target.instance, target.model
-        self.used = False
-        self.check_dispatch = check_dispatch
-
-    @asynccontextmanager
-    async def slot(self, provider, model):
-        if self.used or (provider, model) != self.route:
-            raise ValueError("The summary route changed or requested another attempt")
-        if self.check_dispatch is not None:
-            await asyncio.to_thread(self.check_dispatch)
-        self.used = True
-        yield
-
-
 def summary_request(target, cap, evidence, budget, *, system=SYSTEM):
     return {
         "version": VERSION, "target": target.spec(), "budget": budget, "output_limit": cap,
@@ -161,7 +145,7 @@ async def ask_for_summary(
             client.chat_with_usage(
                 QUERY, system_message=system, request_guidance=evidence, target=target.spec(),
                 save_session=False, tools=None, enable_rag=False, max_tokens=cap,
-                request_schedule=_SingleAttempt(target, check_dispatch),
+                request_schedule=SingleModelAttempt(target, check_dispatch),
                 **({"spend_guard": guard} if guard else {}),
                 **({"expected_destinations": destinations} if destinations else {}),
             ),

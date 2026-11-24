@@ -5031,6 +5031,28 @@ active memory namespace. The receipt summarizes recall exclusion in MetaStore
 and exact-ID cleanup in the configured vector index. Repeat the command to
 retry incomplete cleanup. MetaStore audit records and session history are kept.
 
+### Suggest the next prompt in AVUI
+
+To opt in, create a separate budget in the current workspace with `wairu budget
+create --usd 0.25 --max-output-tokens 64` and put its ID in the Wairu profile.
+Use a configured instance and exact model with a pricing card and guarded
+transport.
+
+```toml
+[wairu.prompt_prediction]
+enabled = true
+route = "deepseek:deepseek-chat"
+budget = "<workspace budget ID>"
+```
+
+After a successful local reply, Wairu can send the last user and assistant
+messages, capped at 2 KiB each, to the configured prediction route. A suggestion
+appears for up to 30 seconds while the composer is empty. Tab inserts an editable
+draft, Esc dismisses it, and typing replaces the suggestion with your own input.
+Enter submits the draft. `/usage run` shows prediction tokens and budget
+separately from chat, including held spend when a cancelled request has an
+uncertain provider outcome. `/status` shows the configured prediction route.
+
 ## Headless / Scripting Mode
 
 Headless mode (`-p` / `--print`) runs ONE agentic turn — chat, tool calls, tool

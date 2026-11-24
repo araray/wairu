@@ -12,8 +12,8 @@ from pathlib import Path, PurePosixPath
 from uuid import UUID, uuid5
 
 from wairu.git_environment import GitOutputLimit, read_git_output
-from wairu.sessions.handoff_summary import _SingleAttempt
 from wairu.sessions.journal import JournalWriter, UninitializedJournal, contract_digest
+from wairu.sessions.resilience import SingleModelAttempt
 from wairu.sessions.response_schema import ResponseSchema
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_routes import MemberRoute, split_route
@@ -390,7 +390,7 @@ async def _drive(tower, identifier, config_path, notify, *, selection=None):
         if (model["instance"], model["model"]) != split_route(route) or model["budget"] != selection["budget"]:
             raise ValueError("The recorded Tower draft route or budget changed")
         admitted = MemberRoute(route, model["provider"], model["instance"], model["destination_revision"])
-        schedule = _SingleAttempt(admitted, partial(_require_current, tower, selection))
+        schedule = SingleModelAttempt(admitted, partial(_require_current, tower, selection))
         outcome = await run_model(factory, ledger, identifier, request, recovering=recovering,
                                   schedule=schedule, owner_scope="tower-draft")
         result = {key: value for key, value in outcome.items() if key != "value"}

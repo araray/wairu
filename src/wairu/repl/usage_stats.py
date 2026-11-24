@@ -57,7 +57,7 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
             rows.extend(_saved_usage_rows("Saved Darwin phases", darwin_calls, client))
     rows.extend(live)
     if budget:
-        rows.append(("Workspace spending · USD", await _budget_balance(budget)))
+        rows.append(("Workspace spending · USD", await budget_balance(budget)))
     if scope in {"", "session"}:
         rows.append(("Last context", await _last_context(client, saved_id)))
         rows.append(("Provider quota", "Unavailable in local usage"))
@@ -145,7 +145,7 @@ async def _read_session(client, session_id):
     return await _read(client, "get_session", session_id) if session_id else None
 
 
-async def _budget_balance(budget: str) -> str:
+async def budget_balance(budget: str) -> str:
     from wairu.sessions.journal import default_journal
     from wairu.sessions.spending import BudgetLedger, format_usd
 

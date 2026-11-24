@@ -40,8 +40,15 @@ from wairu.repl.command_input import (
     credential_command_has_extra_input,
     is_credential_command,
 )
+from wairu.repl.prompt_prediction import DEBOUNCE_SECONDS, VISIBLE_SECONDS, PromptPrediction
 from wairu.repl.tower import is_tower_inspection, is_tower_runner, run_tower, tower_report
-from wairu.repl.usage_stats import TerminalActivity, status_rows, usage_rows, usage_turn_number
+from wairu.repl.usage_stats import (
+    TerminalActivity,
+    budget_balance,
+    status_rows,
+    usage_rows,
+    usage_turn_number,
+)
 from wairu.sessions.journal import default_journal
 from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.swarm_broadcast import format_broadcast
@@ -136,6 +143,9 @@ class WairuAvui:
         self._stream_report: tuple[str, TranscriptStatus] | None = None
         self._tower_reports: deque[tuple[str, TranscriptStatus]] = deque(maxlen=64)
         self._tower_reports_omitted = 0
+        self.prediction = PromptPrediction(session)
+        self._prediction_task: asyncio.Task | None = None
+        self._prediction_hint = None
 
     def _append(
         self, role: TranscriptRole, text: str, status: TranscriptStatus = TranscriptStatus.COMPLETE
@@ -241,6 +251,7 @@ class WairuAvui:
     async def approve(self, tool_def: Any, arguments: dict, context: Any = None) -> bool:
         if self.pending is not None:
             return False
+        self._cancel_prediction()
         self._settle_stream(TranscriptStatus.COMPLETE)
         self.decision_id += 1
         future = self.pending = asyncio.get_running_loop().create_future()
@@ -272,6 +283,7 @@ class WairuAvui:
                 self.side_chat.attention.set_text("")
 
     async def prompt_question(self, question: dict) -> dict:
+        self._cancel_prediction()
         self._settle_stream(TranscriptStatus.COMPLETE)
         future = asyncio.get_running_loop().create_future()
         self.pending_question = (question, future)
@@ -309,6 +321,7 @@ class WairuAvui:
                 self.side_chat.attention.set_text("")
 
     def submit(self, draft: str, done: Callable[[bool, str], None]) -> None:
+        self._cancel_prediction()
         command = draft.strip()
         token = command_token(command)
         self._clear_slash_notice()
@@ -551,7 +564,7 @@ class WairuAvui:
             if command.startswith("/"):
                 self.turn = asyncio.create_task(self._process(draft))
             else:
-                self._start_foreground_chat(self._process, draft)
+                self._start_foreground_chat(self._process, draft, predict=True)
         done(True, "")
 
     def _queue_compaction(self, chat: _ForegroundChat, args: str) -> str | None:
@@ -578,11 +591,12 @@ class WairuAvui:
         self._show_report("Compaction queued for the end of this turn.")
         return None
 
-    def _start_foreground_chat(self, operation, *args):
+    def _start_foreground_chat(self, operation, *args, predict=False):
+        self._cancel_prediction()
         chat = self._foreground_chat = _ForegroundChat(usage_turn_number(self.session))
-        self.turn = asyncio.create_task(self._drive_foreground_chat(chat, operation, args))
+        self.turn = asyncio.create_task(self._drive_foreground_chat(chat, operation, args, predict=predict))
 
-    async def _drive_foreground_chat(self, chat, operation, args):
+    async def _drive_foreground_chat(self, chat, operation, args, *, predict=False):
         from wairu.repl.commands import format_compaction
 
         try:
@@ -597,6 +611,8 @@ class WairuAvui:
             chat.finished = True
             flags, chat.queued_compaction = chat.queued_compaction, None
             if flags is None or self._closing:
+                if flags is None and predict and result is True and not self._closing:
+                    self._start_prediction()
                 return
             if result is False or anchor is None:
                 self._append(TranscriptRole.SYSTEM, "Skipped queued compaction. No settled Lite conversation was available.")
@@ -615,6 +631,7 @@ class WairuAvui:
     def _mount_view(self, view, focus):
         if self._inspection_open():
             raise ValueError("Close the current inspection view first")
+        self._cancel_prediction()
         tree = self.surface.tree
         tree.mount(self.surface, view)
         self.surface.set_tracks([Length.cells(0), Length.cells(0), Length.fill()])
@@ -795,6 +812,8 @@ class WairuAvui:
         return handler.registry.complete(self.composer.value) if handler is not None else []
 
     def _composer_changed(self, _change):
+        if self.composer.value or self._prediction_hint is not None:
+            self._cancel_prediction()
         tree = self.composer.tree
         if tree is None or tree.focused_widget is not self.composer:
             return
@@ -816,8 +835,64 @@ class WairuAvui:
                 self.status.set_text(self._before_slash_notice)
             self._slash_notice = ""
 
+    def _start_prediction(self):
+        if self._prediction_task is not None and not self._prediction_task.done():
+            return
+        if request := self.prediction.capture():
+            self._prediction_task = asyncio.create_task(self._offer_prediction(request))
+
+    def _prediction_current(self, request):
+        tree = self.composer.tree
+        return (not self._closing and not self.composer.value and not self.composer.submission_pending
+                and tree is not None and tree.focused_widget is self.composer
+                and self.root.visibility is Visibility.VISIBLE and not self._inspection_open()
+                and not self.pending and not self.pending_question and not self.tower_runs
+                and (self.turn is None or self.turn.done()) and (self.inspection is None or self.inspection.done())
+                and self.prediction.current(request))
+
+    async def _offer_prediction(self, request):
+        try:
+            await asyncio.sleep(DEBOUNCE_SECONDS)
+            if self._prediction_current(request) and (text := await self.prediction.ask(request)):
+                if self._prediction_current(request) and not asyncio.current_task().cancelling():
+                    previous = self.status.text
+                    hint = f"Tab inserts · Esc dismisses · {text}"
+                    expires = asyncio.get_running_loop().time() + VISIBLE_SECONDS
+                    self._prediction_hint = (request, text, hint, previous, expires)
+                    self.status.set_text(hint)
+                    await asyncio.sleep(VISIBLE_SECONDS)
+        finally:
+            self._hide_prediction()
+
+    def _hide_prediction(self):
+        if self._prediction_hint is not None:
+            _, _, hint, previous, _ = self._prediction_hint
+            self._prediction_hint = None
+            if self.status.text == hint:
+                self.status.set_text(previous)
+
+    def _cancel_prediction(self):
+        task = self._prediction_task
+        if task is not None and not task.done() and not task.cancelling():
+            task.cancel()
+        self._hide_prediction()
+
     def _terminal_shortcut(self, context):
         key = context.event.payload.get("key")
+        if self._prediction_hint is not None and key in ("Tab", "Esc", "Escape"):
+            request, text, hint, _, expires = self._prediction_hint
+            offered = (asyncio.get_running_loop().time() < expires
+                       and self.status.text == hint and self._prediction_current(request))
+            self._cancel_prediction()
+            if offered:
+                if key == "Tab":
+                    self.composer.insert(text)
+                context.mark_handled()
+                context.prevent_default()
+                context.stop_propagation()
+                return
+        elif key in ("Tab", "Esc", "Escape"):
+            self._cancel_prediction()
         if key in ("Esc", "Escape") and self.side_chat is not None:
             context.mark_handled()
             context.prevent_default()
@@ -1188,6 +1263,16 @@ class WairuAvui:
         except Exception:
             report, report_status = "Could not read local statistics.", TranscriptStatus.FAILED
         else:
+            prediction = self.prediction
+            if prediction.enabled and token != "usage":
+                rows.append(("Prompt suggestions", prediction.unavailable or f"On · {prediction.route}"))
+            elif prediction.enabled and not prediction.unavailable and args.strip().lower() in ("", "run"):
+                tally = prediction.tally
+                observed = f"{tally.input_tokens:,} in / {tally.output_tokens:,} out · {tally.calls} metered"
+                if tally.unmetered_calls:
+                    observed += f" · {tally.unmetered_calls} unmetered"
+                rows.append(("Prompt prediction · this run", observed))
+                rows.append(("Prediction budget · USD", await budget_balance(prediction.budget)))
             lines = [title, *(f"{name} · {value}" for name, value in rows)]
             report, report_status = "\n".join(lines), TranscriptStatus.COMPLETE
         self._show_report(report, report_status)
@@ -1420,8 +1505,10 @@ class WairuAvui:
                 continue
             last_error = None
             if request and self._retry_owner() is swarm:
+                self._cancel_prediction()
                 self.turn = asyncio.create_task(self._accept_attached_retry(swarm, request))
             elif wake and self._retry_owner("accept_worker_wakes") is wake_owner:
+                self._cancel_prediction()
                 self.turn = asyncio.create_task(self._accept_worker_wake(wake_owner, wake))
 
     def goal_idle(self):
@@ -1554,6 +1641,9 @@ class WairuAvui:
             await self.app.run_until_stopped()
         finally:
             self._closing = True
+            self._cancel_prediction()
+            if self._prediction_task is not None:
+                await asyncio.gather(self._prediction_task, return_exceptions=True)
             self.composer.buffer.remove_observer(self._composer_observer)
             follow_retries.cancel()
             follow_prompts.cancel()
