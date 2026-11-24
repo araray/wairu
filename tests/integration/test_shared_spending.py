@@ -984,6 +984,7 @@ async def test_one_batch_spreads_workers_across_routes_and_reports_each_receipt(
                     "model": model,
                     "reported_model": model,
                     "configured_instance": provider,
+                    **({"adapter_provider": provider} if "adapter_provider" in tool["last_service"] else {}),
                 }
             )
         assert len(cli(["budget", "show", budget, "--attempts"])["attempts"]) == len(calls)
