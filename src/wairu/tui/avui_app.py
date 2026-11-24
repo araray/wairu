@@ -15,6 +15,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from avui import Application, LifecycleError
 from avui.core import Visibility
@@ -52,6 +53,7 @@ from wairu.repl.usage_stats import (
     usage_rows,
     usage_turn_number,
 )
+from wairu.sessions.followups import format_followups, parse_queue_command
 from wairu.sessions.journal import default_journal
 from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.swarm_broadcast import format_broadcast
@@ -61,6 +63,7 @@ from wairu.sessions.user_questions import (
     describe_question,
     parse_question_command,
 )
+from wairu.tui.followups import TerminalFollowups
 from wairu.tui.notices import ActivityNotices
 
 
@@ -110,8 +113,10 @@ class WairuAvui:
         )
         self.inline_view = TextView(WidgetConfig("inline-details", focusable=True, tab_index=2))
         self.inline_view.set_visibility(Visibility.HIDDEN)
-        self.root = Stack(self.transcript, self.inline_view, self.status, self.composer)
-        self.root.set_tracks([Length.fill(), Length.cells(0), Length.cells(1), Length.cells(3)])
+        self.followup_status = Label("")
+        self._inline_lines = 0
+        self.root = Stack(self.transcript, self.inline_view, self.followup_status, self.status, self.composer)
+        self._layout_chat()
         self._slash_notice = ""
         self._before_slash_notice = ""
         self.notices = ActivityNotices()
@@ -145,6 +150,12 @@ class WairuAvui:
         self.session_selection = None
         self.foreground_job_id = None
         self.turn: asyncio.Task | None = None
+        recorded_queue = getattr(session, "recorded_followup_queue", None)
+        self.followups = TerminalFollowups(recorded_queue() if callable(recorded_queue) else None)
+        self.followup_action: asyncio.Task | None = None
+        self.followup_attempt = None
+        self.followup_blocked = False
+        self._opening_followup = None
         self.tower_runs: dict[str, asyncio.Task] = {}
         self._foreground_chat: _ForegroundChat | None = None
         self.inspection: asyncio.Task | None = None
@@ -210,6 +221,9 @@ class WairuAvui:
 
     def attached_prompt(self, text: str) -> None:
         self._append(TranscriptRole.USER, text)
+        if self._opening_followup is not None:
+            self.followups.admitted(self._opening_followup)
+            self._show_followups()
 
     def recorded_steering(self, row: dict) -> None:
         self._append_transcript_row(row)
@@ -351,13 +365,15 @@ class WairuAvui:
                 self._close_picker(None)
             elif self.route_picker is not None:
                 self._close_route_picker(None)
-            elif self.turn is not None:
-                if (chat := self._foreground_chat) is not None:
-                    self._foreground_chat = None
-                    if chat.queued_compaction is not None:
-                        chat.queued_compaction = None
-                        self._append(TranscriptRole.SYSTEM, "Queued compaction cancelled with the turn.")
-                self.turn.cancel()
+            elif self.followups.entries:
+                self._start_queue_action(self._cancel_with_queue, done, self.turn)
+                return
+            else:
+                self._cancel_turn(self.turn)
+        elif token == "queue":
+            args = command.split(maxsplit=1)
+            self._start_queue_action(self._queue_command, done, args[1] if len(args) > 1 else "")
+            return
         elif token == "compact" and (chat := self._foreground_chat) is not None:
             parts = command.split(maxsplit=1)
             if problem := self._queue_compaction(chat, parts[1] if len(parts) == 2 else ""):
@@ -573,6 +589,11 @@ class WairuAvui:
             action = asyncio.create_task(self._report_member_stop(request))
             self.member_actions.add(action)
             action.add_done_callback(self.member_actions.discard)
+        elif command and not command.startswith("/") and (
+            self._foreground_chat is not None or self.followups.entries or self.followup_attempt is not None or self._queue_busy()
+        ):
+            self._start_queue_action(self._queue_prompt, done, draft)
+            return
         elif self.turn is not None and not self.turn.done():
             done(False, "Turn in progress")
             return
@@ -609,6 +630,82 @@ class WairuAvui:
             else:
                 self._start_foreground_chat(self._process, draft, predict=True)
         done(True, "")
+
+    def _cancel_turn(self, turn):
+        if turn is not None and not turn.done():
+            chat, self._foreground_chat = self._foreground_chat, None
+            if chat is not None and chat.queued_compaction is not None:
+                self._append(TranscriptRole.SYSTEM, "Queued compaction cancelled with the turn.")
+            turn.cancel()
+
+    def _queue_busy(self):
+        return self.followup_action is not None and not self.followup_action.done()
+
+    def _start_queue_action(self, action, done, *args):
+        if self._queue_busy():
+            done(False, "A queue action is still settling")
+            return
+        self.followup_action = asyncio.create_task(self._queue_action(action, done, *args))
+
+    async def _queue_action(self, action, done, *args):
+        try:
+            await action(*args)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self._show_report(str(exc), TranscriptStatus.FAILED)
+            done(False, str(exc))
+        else:
+            self._show_followups()
+            done(True, "")
+
+    async def _queue_prompt(self, draft):
+        if self.followup_attempt is None or self.followup_attempt[0] != draft:
+            self.followup_attempt = draft, uuid4().hex
+        await self.followups.add(self.followup_attempt[1], draft)
+        self.followup_attempt = None
+
+    async def _queue_command(self, args):
+        action, identifier = parse_queue_command(args)
+        await self.followups.update(action, identifier)
+        if action == "resume" or not self.followups.entries:
+            self.followup_blocked = False
+        self._show_report(format_followups(self.followups.entries))
+
+    async def _cancel_with_queue(self, turn):
+        self.followup_blocked = True
+        self._show_followups()
+        try:
+            await self.followups.update("pause")
+        finally:
+            self._cancel_turn(turn)
+
+    def _show_followups(self):
+        count = len(self.followups.entries)
+        state = "waiting" if self._ready_followup() else "paused"
+        self.followup_status.set_text(f"{count} {state} · /queue" if count else "")
+        self._layout_chat()
+
+    def _layout_chat(self):
+        self.root.set_tracks([Length.fill(), Length.cells(self._inline_lines),
+                              Length.cells(int(bool(self.followup_status.text))), Length.cells(1), Length.cells(3)])
+
+    def _ready_followup(self):
+        return None if self.followup_blocked else self.followups.ready
+
+    @property
+    def has_waiting_followups(self):
+        return bool(self.followups.entries)
+
+    async def _pause_followups_after_error(self):
+        if self._ready_followup() is None and not self._queue_busy():
+            return
+        self.followup_blocked = True
+        try:
+            await self.followups.update("pause")
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.error(f"Could not persist the paused queue: {exc}")
+        if not self.followups.entries:
+            self.followup_blocked = False
+        self._show_followups()
 
     def _queue_compaction(self, chat: _ForegroundChat, args: str) -> str | None:
         from wairu.repl.commands import parse_compaction
@@ -652,9 +749,11 @@ class WairuAvui:
                     pass  # A failed inspection leaves the foreground turn available.
             result = await operation(*args)
             chat.finished = True
+            if result is False:
+                await self._pause_followups_after_error()
             flags, chat.queued_compaction = chat.queued_compaction, None
             if flags is None or self._closing:
-                if flags is None and predict and result is True and not self._closing:
+                if flags is None and predict and result is True and not self._closing and not self._ready_followup():
                     self._start_prediction()
                 return
             if result is False or anchor is None:
@@ -668,6 +767,7 @@ class WairuAvui:
                 self._append(TranscriptRole.SYSTEM, format_compaction(result, flags))
         except Exception as exc:
             self.error(str(exc))
+            await self._pause_followups_after_error()
         finally:
             self._foreground_chat = None
 
@@ -1431,7 +1531,8 @@ class WairuAvui:
         self.inline_view.set_text(text)
         self.inline_view.scroll_to_line(0)
         self.inline_view.set_visibility(Visibility.VISIBLE)
-        self.root.set_tracks([Length.fill(), Length.cells(lines), Length.cells(1), Length.cells(3)])
+        self._inline_lines = lines
+        self._layout_chat()
 
     def _hide_inline(self) -> None:
         tree = self.inline_view.tree
@@ -1439,7 +1540,8 @@ class WairuAvui:
             tree.focus_manager.request_focus(self.composer, "close-inline-details")
         self.inline_view.set_text("")
         self.inline_view.set_visibility(Visibility.HIDDEN)
-        self.root.set_tracks([Length.fill(), Length.cells(0), Length.cells(1), Length.cells(3)])
+        self._inline_lines = 0
+        self._layout_chat()
 
     def _close_stream_report(self) -> None:
         self._stream_report = None
@@ -1628,6 +1730,8 @@ class WairuAvui:
             and self.route_picker is None
             and self.question_inbox is None
             and self.session_browser is None
+            and not self._ready_followup()
+            and not self._queue_busy()
             and (self.turn is None or self.turn.done())
         ):
             return swarm
@@ -1664,14 +1768,27 @@ class WairuAvui:
             and not self._inspection_open()
             and (self.inspection is None or self.inspection.done())
             and not self.composer.value.strip()
+            and not self._ready_followup()
+            and not self._queue_busy()
+        )
+
+    def _idle_for_prompt(self):
+        return (
+            not self._closing
+            and (self.turn is None or self.turn.done())
+            and not self._inspection_open()
+            and (self.inspection is None or self.inspection.done())
+            and (self.pending is None or self.pending.done())
+            and (self.pending_question is None or self.pending_question[1].done())
+            and not self.composer.submission_pending and not self._queue_busy()
         )
 
     def _can_accept_prompt(self):
         return (
             (getattr(self.session, "accepts_attached_prompts", False) is True
              or getattr(self.session, "accepts_background_replies", False) is True)
-            and (self.turn is None or self.turn.done())
-            and not self._inspection_open()
+            and self._idle_for_prompt()
+            and not self._ready_followup()
             and not self.composer.value.strip()
         )
 
@@ -1680,7 +1797,9 @@ class WairuAvui:
 
         attempted, attempted_at, last_error = None, 0.0, None
         while True:
-            if self._can_accept_prompt():
+            if self._idle_for_prompt() and (followup := self._ready_followup()) is not None:
+                self._start_foreground_chat(self._send_followup, followup, predict=True)
+            elif self._can_accept_prompt():
                 try:
                     request = await self.session.next_attached_prompt()
                 except Exception as exc:
@@ -1696,6 +1815,26 @@ class WairuAvui:
                         attempted, attempted_at = request.turn_id, now
                         self._start_foreground_chat(self._accept_attached_prompt, request)
             await asyncio.sleep(0.25)
+
+    async def _send_followup(self, request):
+        if self.followups.store is None:
+            if not await self.followups.take(request):
+                return None
+            self._show_followups()
+            self._append(TranscriptRole.USER, request.text)
+            return await self._process(request.text)
+        self._opening_followup = request.turn_id
+        try:
+            return await self.session.run_recorded_followup(request)
+        except asyncio.CancelledError:
+            self._settle_stream(TranscriptStatus.CANCELLED)
+            self.status.set_text("Turn cancelled")
+            raise
+        finally:
+            self._opening_followup = None
+            self._settle_stream(TranscriptStatus.COMPLETE)
+            await self.followups.update("list")
+            self._show_followups()
 
     async def _follow_question_offers(self):
         if not self._background_enabled():
@@ -1777,6 +1916,12 @@ class WairuAvui:
         for row in self.session.get_transcript():
             self._append_transcript_row(row)
         self.session.attach_ui(self)
+        if self.followups.store is not None:
+            try:
+                await self.followups.update("list")
+                self._show_followups()
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                self.error(f"Could not read the follow-up queue: {exc}")
         follow_retries = asyncio.create_task(self._follow_retry_requests())
         follow_prompts = asyncio.create_task(self._follow_attached_prompts())
         follow_questions = asyncio.create_task(self._follow_question_offers())
@@ -1796,6 +1941,8 @@ class WairuAvui:
             follow_questions.cancel()
             follow_jobs.cancel()
             await asyncio.gather(follow_retries, follow_prompts, follow_questions, follow_jobs, return_exceptions=True)
+            if self.followup_action is not None:
+                await asyncio.gather(self.followup_action, return_exceptions=True)
             if self.picker is not None:
                 self.picker.cancel()
             if self.route_picker is not None:

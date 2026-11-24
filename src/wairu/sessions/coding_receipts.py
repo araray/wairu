@@ -1477,6 +1477,7 @@ class CodingReceipts(JournalWriter):
     async def open_interactive(self, *, submission=None, **body) -> None:
         from wairu.sessions.background_questions import BackgroundFollowup, bind_background_followup
         from wairu.sessions.coding_handoff import handoff_pin
+        from wairu.sessions.followups import Followup, bind_followup
         from wairu.sessions.turn_steering import install_steering_inbox
         from wairu.sessions.turn_submissions import bind_submission
         from wairu.sessions.user_questions import protect_question_profile
@@ -1535,8 +1536,10 @@ class CodingReceipts(JournalWriter):
             version = TASK_TURN_VERSION
 
         followup = submission if isinstance(submission, BackgroundFollowup) else None
+        local_followup = submission if isinstance(submission, Followup) else None
         if followup is not None:
             body["background_reply"] = followup.provenance
+        if followup is not None or local_followup is not None:
             submission = None
 
         def require_idle(db):
@@ -1549,6 +1552,8 @@ class CodingReceipts(JournalWriter):
             if pin != handoff_pin(db, self.workspace, self.parent, current):
                 raise JournalConflict("A handoff changed during admission. Submit the turn again.")
             bind_submission(db, self.workspace, self.parent, self.id, body.get("display_prompt"), submission)
+            if local_followup is not None:
+                bind_followup(db, self.workspace, self.parent, self.id, body.get("display_prompt"), local_followup)
             if followup is not None:
                 bind_background_followup(db, self.workspace, self.parent, self.id, body.get("display_prompt"), followup)
             if body.get("attached_steering") is True:

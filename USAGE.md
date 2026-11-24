@@ -5326,10 +5326,33 @@ message to the agent.
 | `/persona [...]` | | Manage the active [persona](#personas--skills) |
 | `/resume [n\|id]` | | List recent llmcore sessions or re-attach to one |
 | `/tools` | `all`, `explain TOOL`, `search TERMS`, `sources [SOURCE]`, `saved [TURN [SEQUENCE]]` | Inspect live or recorded tool inventories and integration readiness |
+| `/queue [list\|pause\|resume\|remove ID]` | | Manage next-turn prompts in the AVUI terminal |
 | `/undo` | | Revert the most recent file mutation |
 | `/cost` | | Token usage and estimated cost for the session |
 | `/memory [...]` | | Inspect [long-term memory](#long-term-memory) (F6) |
 | `/skills [...]` | | List/inspect/run [Grimoire skills & recipes](#personas--skills) (F8) |
+
+### Queue follow-ups in AVUI
+
+Press Enter on a plain-text prompt while a chat turn is running, including
+while it waits for approval. Wairu shows how many prompts are waiting. Each
+prompt starts a separate turn in submission order, with the current session
+route and tool permissions. An unsent draft stays in the composer. The queue
+holds up to 16 prompts of at most 32 KiB of UTF-8 text each.
+
+- `/queue` lists the pending prompts and their short IDs.
+- `/queue remove ID` withdraws one pending prompt.
+- `/queue pause` holds the waiting prompts. `/queue resume` lets them run
+  again when chat is idle. `/cancel` interrupts the current turn and pauses
+  its waiting follow-ups. A failed turn also pauses the queue.
+
+With `--record-turns` on Lite, the queue belongs to the workspace and session.
+Reopen the original AVUI conversation to continue it. If the last turn was
+interrupted, reopen it using `--resume-turn TURN_ID` before the waiting prompts
+can run. Each queued ID becomes the native turn ID at admission, so recovery
+can resume an admitted prompt in place. In an unrecorded session the queue
+lives in the open AVUI conversation. Use `/sessions` to switch conversations
+while a recorded queue is waiting.
 
 In AVUI, including attached turns, job completions and requests for attention
 appear as brief alerts while you work. `/notices` opens their recent history

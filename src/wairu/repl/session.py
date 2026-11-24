@@ -856,6 +856,19 @@ class REPLSession:
             and self._wairu_config_section("protocol").get("accept_attached_prompts") is True
         )
 
+    def recorded_followup_queue(self):
+        from wairu.sessions.followups import ConversationFollowups
+
+        if self._record_coding_turns:
+            return ConversationFollowups(default_journal(), str(Path.cwd().resolve()), self.session_id)
+        return None
+
+    async def run_recorded_followup(self, request) -> bool:
+        if not self._record_coding_turns or self.active_engine != "lite" or self._tool_dispatcher is None:
+            self._recorded_notice("Reopen this queue in recorded Lite mode")
+            return False
+        return await self._chat(request.text, submission=request)
+
     @property
     def accepts_background_replies(self):
         return (
@@ -3219,6 +3232,12 @@ class REPLSession:
         """
         from wairu.sessions.session_forks import validate_session_fork
 
+        if llmcore_session_id != self.llmcore_session_id:
+            queue = self.recorded_followup_queue()
+            if getattr(self._ui, "has_waiting_followups", False) is True or (
+                queue is not None and await asyncio.to_thread(queue.entries)
+            ):
+                raise ValueError("Queued follow-ups belong to this conversation. Open another conversation with /sessions.")
         if llmcore_session_id != self.session_id and await validate_session_fork(
             default_journal(), str(Path.cwd().resolve()), llmcore_session_id, self._llmcore,
         ):

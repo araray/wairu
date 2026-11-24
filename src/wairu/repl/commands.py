@@ -1506,6 +1506,22 @@ class REPLCommandHandler:
         console.print(message, markup=False, highlight=False)
         return True
 
+    @command("queue", options=("list", "pause", "resume", "remove"),
+             help="Inspect, pause, resume, or remove a pending AVUI follow-up. /queue [list|pause|resume|remove ID]")
+    async def _cmd_queue(self, args: str) -> bool:
+        from wairu.sessions.followups import format_followups, parse_queue_command
+
+        try:
+            action, identifier = parse_queue_command(args)
+            queue = self.session.recorded_followup_queue()
+            if queue is None:
+                raise ValueError("Follow-ups run in AVUI. Reopen the same recorded Lite session to run saved prompts.")
+            message = format_followups(await asyncio.to_thread(queue.update, action, identifier))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            message = str(exc)
+        console.print(message, markup=False, highlight=False)
+        return True
+
     @command(
         "swarm",
         help=(

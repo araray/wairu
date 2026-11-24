@@ -1,0 +1,53 @@
+"""AVUI queue state shared by the live composer and the next-turn runner."""
+
+import asyncio
+from dataclasses import replace
+
+from wairu.sessions.followups import MAX_FOLLOWUPS, Followup, select_followup, validate_prompt
+
+
+class TerminalFollowups:
+    def __init__(self, store):
+        self.store = store
+        self.entries: list[Followup] = []
+        self._admitted = None
+        self._lock = asyncio.Lock()
+
+    @property
+    def ready(self):
+        return self.entries[0] if self.entries and self.entries[0].state == "queued" else None
+
+    def _refresh(self, entries):
+        self.entries = [entry for entry in entries if entry.turn_id != self._admitted]
+
+    def admitted(self, turn_id):
+        self._admitted = turn_id
+        self._refresh(self.entries)
+
+    async def add(self, turn_id, text):
+        validate_prompt(text)
+        async with self._lock:
+            if self.store is not None:
+                self._refresh(await asyncio.to_thread(self.store.add, turn_id, text))
+            elif len(self.entries) >= MAX_FOLLOWUPS:
+                raise ValueError(f"The queue holds at most {MAX_FOLLOWUPS} follow-ups")
+            else:
+                state = self.entries[0].state if self.entries else "queued"
+                self.entries.append(Followup(turn_id, text, state))
+
+    async def update(self, action, identifier=""):
+        async with self._lock:
+            if self.store is not None:
+                self._refresh(await asyncio.to_thread(self.store.update, action, identifier))
+            elif action == "remove":
+                self.entries.remove(select_followup(self.entries, identifier))
+            elif action in ("pause", "resume"):
+                state = "paused" if action == "pause" else "queued"
+                self.entries = [replace(entry, state=state) for entry in self.entries]
+
+    async def take(self, selected):
+        async with self._lock:
+            if self.ready != selected:
+                return False
+            self.entries.pop(0)
+            return True

@@ -70,6 +70,97 @@ async def test_composer_can_submit_review_and_decide_exact_pending_request():
     assert list(b.content for b in host.model.blocks).count("Checking.") == 2
 
 
+async def test_composer_queues_only_submitted_prompts_and_can_remove_and_resume_them():
+    active = asyncio.Event()
+    sent = []
+
+    class Session(ReviewSession):
+        async def _chat(self, prompt):
+            sent.append(prompt)
+            if prompt == "First turn":
+                active.set()
+                await self.ui.approve(SimpleNamespace(name="patch_file"), {"path": "parser.py"})
+            self.ui.assistant_message(f"Finished {prompt}")
+            return True
+
+    backend = HeadlessBackend(HeadlessConfig(Size(80, 24)))
+    host = WairuAvui(Session(), backend)
+    run = asyncio.create_task(host.run())
+
+    async def submit(text):
+        host.composer.set_text(text)
+        assert host.composer.submit()
+        await wait_for(lambda: not host.composer.submission_pending)
+
+    try:
+        await wait_for(lambda: "Earlier message" in backend.plain_text())
+        await submit("First turn")
+        await asyncio.wait_for(active.wait(), 4)
+        await wait_for(lambda: "/allow 1" in backend.plain_text())
+        await submit("Keep this follow-up")
+        await submit("Remove this follow-up")
+        await submit("Keep this later follow-up")
+        await wait_for(lambda: "3 waiting" in backend.plain_text())
+        removed = host.followups.entries[1]
+        await submit(f"/queue remove {removed.turn_id[:8]}")
+        await submit("/queue pause")
+        await wait_for(lambda: "2 paused" in backend.plain_text())
+        await submit("/allow 1")
+        await wait_for(lambda: host.turn.done())
+        assert sent == ["First turn"]
+        await submit("/queue resume")
+        host.composer.set_text("An unsent draft")
+        await wait_for(lambda: "Finished Keep this later follow-up" in backend.plain_text())
+        assert sent == ["First turn", "Keep this follow-up", "Keep this later follow-up"]
+        assert host.composer.value == "An unsent draft"
+        assert len(host.followups.entries) == 0 and host.followup_status.text == ""
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
+@pytest.mark.parametrize("interrupt", [False, True], ids=["failed", "cancelled"])
+async def test_incomplete_foreground_turn_pauses_waiting_followup(interrupt):
+    started, finish = asyncio.Event(), asyncio.Event()
+    sent = []
+
+    class Session(ReviewSession):
+        async def _chat(self, prompt):
+            sent.append(prompt)
+            if prompt == "First turn":
+                started.set()
+                await finish.wait()
+                return False
+            return True
+
+    backend = HeadlessBackend(HeadlessConfig(Size(80, 24)))
+    host = WairuAvui(Session(), backend)
+    run = asyncio.create_task(host.run())
+
+    async def submit(text):
+        host.composer.set_text(text)
+        assert host.composer.submit()
+        await wait_for(lambda: not host.composer.submission_pending)
+
+    try:
+        await wait_for(lambda: "Earlier message" in backend.plain_text())
+        await submit("First turn")
+        await asyncio.wait_for(started.wait(), 4)
+        await submit("Waiting turn")
+        if interrupt:
+            await submit("/cancel")
+        else:
+            finish.set()
+        await wait_for(lambda: "1 paused" in backend.plain_text() and host.turn.done())
+        assert sent == ["First turn"]
+        await submit("/queue resume")
+        await wait_for(lambda: sent == ["First turn", "Waiting turn"] and host.turn.done())
+    finally:
+        finish.set()
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_tasks_opens_worker_and_live_job_output_during_an_approval(tmp_path, monkeypatch):
     import sys
     import time

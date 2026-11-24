@@ -4,6 +4,7 @@ import asyncio
 import json
 import multiprocessing
 import os
+import signal
 import socket
 import sys
 import time
@@ -238,6 +239,15 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
                 await asyncio.Event().wait()
 
         CodingReceipts.add = cut_admission
+    if crash == "local-followup-admitted":
+        original_add = CodingReceipts.add
+
+        async def cut_local_followup(self, kind, key, **body):
+            await original_add(self, kind, key, **body)
+            if kind == "turn.opened" and body.get("display_prompt") == LOCAL_DRAFT:
+                os.kill(os.getpid(), signal.SIGKILL)
+
+        CodingReceipts.add = cut_local_followup
     if crash == "steer-pinned":
         original_add = CodingReceipts.add
 
@@ -2175,6 +2185,70 @@ def test_background_answer_waits_for_a_real_owner_avui_draft(workspace):
     assert (workspace / "owner-prompts").read_text().splitlines() == [LOCAL_DRAFT]
     assert (workspace / "requests").read_text().splitlines() == ["ask", "answer feedback", "background follow-up"]
     assert len(origin.journal.streams(str(workspace), "coding")) == 3
+
+
+def test_avui_local_followups_survive_process_death_before_and_after_native_admission(workspace, monkeypatch):
+    pytest.importorskip("avui")
+    repo = Path(__file__).resolve().parents[2]
+    monkeypatch.syspath_prepend(str(repo / "benchmarks"))
+    from replacement_interactive import Peer
+
+    from wairu.sessions.followups import ConversationFollowups
+
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    queue = ConversationFollowups(journal, str(workspace), "owner")
+    env = {**os.environ, "TERM": "xterm-256color", "HOME": str(workspace),
+           "XDG_DATA_HOME": str(workspace / ".local/share"),
+           "PYTHONPATH": os.pathsep.join(filter(None, (str(repo), os.environ.get("PYTHONPATH"))))}
+    program = (
+        "import sys; from pathlib import Path;"
+        "from tests.integration.test_interactive_coding import _interactive_host;"
+        "_interactive_host(Path.cwd(), sys.argv[2:], sys.argv[1], None, None, False, terminal=True)"
+    )
+
+    def terminal(log, *session, fault=""):
+        command = [sys.executable, "-B", "-c", program, fault, "run", "--engine", "lite", "--tui-backend", "avui", *session]
+        return Peer(command, env, workspace, 40, workspace / log)
+
+    with terminal("queue-first.log", "--record-turns", "--session", "owner") as peer:
+        peer.terminal(b"Enter sends")
+        peer.send(PROMPT.encode() + b"\r")
+        peer.terminal(b"/allow 1")
+        peer.send(LOCAL_DRAFT.encode() + b"\r")
+        peer.terminal(b"1 waiting")
+        peer.send(FRESH_ATTACHED.encode() + b"\r")
+        while len(queue.entries()) < 2:
+            assert peer.process.poll() is None and time.monotonic() < peer.deadline
+            time.sleep(0.02)
+        first, second = queue.entries()
+        assert (first.text, second.text) == (LOCAL_DRAFT, FRESH_ATTACHED)
+        assert not (workspace / "owner-prompts").exists()
+        origin = pending_interactive(journal, str(workspace), "owner")
+        assert origin is not None
+        peer.kill()
+
+    with terminal("queue-admission.log", "--resume-turn", origin, fault="local-followup-admitted") as peer:
+        peer.terminal(b"/allow 1")
+        peer.send(b"/allow 1\r")
+        peer.terminal(b"/allow 2")
+        peer.send(b"/allow 2\r")
+        assert peer.process.wait(timeout=30) == -signal.SIGKILL
+    assert queue.entries() == [second]
+    assert pending_interactive(journal, str(workspace), "owner") == first.turn_id
+    assert not (workspace / "owner-prompts").exists()
+
+    with terminal("queue-recovered.log", "--resume-turn", first.turn_id) as peer:
+        peer.terminal(b"Local draft completed.")
+        peer.terminal(b"Fresh attached prompt completed.")
+        peer.send(b"/quit\r")
+        assert peer.process.wait(timeout=10) == 0
+
+    assert queue.entries() == []
+    assert (workspace / "owner-prompts").read_text().splitlines() == [LOCAL_DRAFT, FRESH_ATTACHED]
+    for entry, response in ((first, "Local draft completed."), (second, "Fresh attached prompt completed.")):
+        turn = CodingReceipts(journal, str(workspace), entry.turn_id, parent="owner")
+        turn.load()
+        assert turn.opened["display_prompt"] == entry.text and turn.closed["response"] == response
 
 
 def test_owner_avui_answers_in_a_separate_composer_and_keeps_its_local_draft(workspace):
