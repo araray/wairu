@@ -110,6 +110,7 @@ class WairuAvui:
         self.route_picker_cleanup: asyncio.Task | None = None
         self.evidence = None
         self.trace_browser = None
+        self.tower_batches = None
         self.question_inbox = None
         self.swarm_board = None
         self.job_output = None
@@ -355,6 +356,12 @@ class WairuAvui:
                 return
             _, _, *args = command.split(maxsplit=2)
             self.inspection = asyncio.create_task(self._open_swarm_timeline("tower", args[0] if args else ""))
+        elif token == "tower" and command.casefold().split(maxsplit=2)[1:2] == ["batches"]:
+            if self.inspection is not None and not self.inspection.done():
+                done(False, "Inspection in progress")
+                return
+            _, _, *args = command.split(maxsplit=2)
+            self.inspection = asyncio.create_task(self._open_tower_batches(args[0] if args else ""))
         elif token == "tower" and (
             is_tower_inspection(command)
             or command.casefold().split(maxsplit=2)[1:2] in (["pause"], ["stop"], ["send"], ["broadcast"], ["revoke-peers"])
@@ -604,7 +611,7 @@ class WairuAvui:
     def _inspection_open(self):
         return any(view is not None for view in (self.picker, self.evidence, self.trace_browser, self.question_inbox,
                                                 self.swarm_board, self.job_output, self.managed_jobs, self.session_browser,
-                                                self.route_picker, self.side_chat))
+                                                self.route_picker, self.side_chat, self.tower_batches))
 
     def _open_side_chat(self, question):
         from wairu.repl.side_chat import SideConversation, validate_question
@@ -1081,6 +1088,46 @@ class WairuAvui:
         if browser is not None and self.trace_browser is browser and self.surface.tree is not None:
             self.trace_browser = None
             self._unmount_view(browser)
+
+    async def _open_tower_batches(self, args):
+        from wairu.repl.commands import _escape_terminal_controls
+        from wairu.sessions.tower_dashboard import batch_history_args, local_batch_page
+        from wairu.tui.tower_batches import TowerBatches
+
+        try:
+            before = batch_history_args(shlex.split(args))
+            page = await asyncio.to_thread(local_batch_page, before)
+            view = TowerBatches(page, before, self._close_tower_batches, self._select_tower_timeline)
+            if not self._closing:
+                self._mount_view(view, view.selection)
+                self.tower_batches = view
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self._show_report(_escape_terminal_controls(str(exc)), TranscriptStatus.FAILED)
+
+    def _close_tower_batches(self, view):
+        asyncio.get_running_loop().call_soon(self._finish_tower_batches, view)
+
+    def _finish_tower_batches(self, view):
+        if self.tower_batches is view and self.surface.tree is not None:
+            self.tower_batches = None
+            self._unmount_view(view)
+
+    def _select_tower_timeline(self, view, batch):
+        if self.inspection is None or self.inspection.done():
+            self.inspection = asyncio.create_task(self._tower_batch_timeline(view, batch))
+
+    async def _tower_batch_timeline(self, view, batch):
+        from wairu.sessions.tower_timeline import inspect_tower_timeline_command
+
+        try:
+            report = await asyncio.to_thread(inspect_tower_timeline_command, batch)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            if self.tower_batches is view:
+                view.show_error(exc)
+        else:
+            if not self._closing and self.tower_batches is view:
+                self._finish_tower_batches(view)
+                self._mount_timeline(report, selected=len(report["batch_events"]))
 
     async def _inspect_swarm(self) -> None:
         # Read receipts directly. Capturing the shared REPL console during a

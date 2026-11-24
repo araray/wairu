@@ -4314,13 +4314,17 @@ For a crash after transfer, recover the new batch from the recorded parent.
 
 #### Coordinate managed worktrees with Tower
 
-`/tower` shows the repository's base, managed assignments, latest review and
-verification state, and any recorded swarm owner. In AVUI you can inspect it
-while the current turn runs or waits for approval.
+`/tower` shows the current base, assignments, review and verification state,
+and recent batches. Open batches appear first, including surveys without
+worktrees. A batch with an open journal and an unclaimed coordinator lease
+appears as interrupted. Each row shows the current generation, member states,
+inbox counts, and the shared budget's available, held, and settled amounts.
+In AVUI you can inspect it while the current turn runs or waits for approval.
 
 ```text
 /tower on
 /tower base release
+/tower batches
 /tower assign "../release docs" --owns docs --require-verification
 /tower enroll ASSIGNMENT
 /tower teardown
@@ -4333,6 +4337,15 @@ saved base. `/tower base BRANCH` or `/tower BRANCH` selects an existing local
 branch. The base and assignment list are shared across terminals in the same
 repository. Mode and base changes leave the checked-out branch and local edits
 in place. `/tower off` keeps assignments and running workers available.
+
+`/tower batches` finds earlier batches across all bases from any checkout of
+the same repository. In AVUI, choose a batch and press Enter for its roster,
+launch directory, and commands for that generation. Press `T` for its receipt
+timeline, `R` to refresh, or choose **Older batches** or **Newer batches** to
+move between pages. In the classic terminal use `/tower batches --before BATCH`
+as shown at the bottom of the page. Use the original launch directory for
+worker recovery. The dashboard reads existing records and performs no provider
+requests.
 
 `/tower assign` creates a managed checkout from the base's committed tree.
 Pass `--verifier-profile FILE` to pin a verifier profile, or enroll an existing

@@ -25,6 +25,8 @@ def is_tower_inspection(command: str) -> bool:
         return len(parts) == 3 or parts[3] in {"--manifest", "--show"}
     if parts and parts[0].casefold() in {"messages", "timeline"}:
         return True
+    if parts and parts[0].casefold() == "batches":
+        return True
     draft = [part.casefold() for part in parts[:2]]
     if (len(parts) == 3 and draft == ["draft", "show"]) or (len(parts) == 2 and draft == ["draft", "list"]):
         return True
@@ -68,7 +70,11 @@ def tower_report(args: str, *, stop=None) -> str:
     action, *rest = parts or ["status"]
     tower = Tower(Worktrees(default_journal(), Path.cwd()))
     if action.lower() == "status" and not rest:
-        return _status(tower.status())
+        from wairu.sessions.tower_dashboard import batch_page
+
+        state = tower.status()
+        batches = batch_page(tower, dashboard_base=state["base"])
+        return f"{_status(state)}\n\n{_batch_overview(batches, dashboard=True)}"
     if action.lower() in {"on", "off"} and not rest:
         return _status(tower.set_mode(action.lower() == "on"))
     if action.lower() == "base" and len(rest) == 1:
@@ -85,6 +91,10 @@ def tower_report(args: str, *, stop=None) -> str:
         from wairu.sessions.tower_missions import batch_status
 
         return _batch(*batch_status(tower, rest[0]))
+    if action.lower() == "batches":
+        from wairu.sessions.tower_dashboard import batch_history_args, batch_page
+
+        return _batch_overview(batch_page(tower, before=batch_history_args(rest)))
     if action.lower() == "messages":
         return _message_report(tower, rest)
     if action.lower() == "review" and len(rest) == 2:
@@ -249,6 +259,25 @@ def _batch(plan, roster):
     if plan.get("findings"):
         lines.extend(("", f"/tower findings list --batch {roster['batch_id']}"))
     lines.append(f"/tower timeline {roster['batch_id']}")
+    return "\n".join(lines)
+
+
+def _batch_overview(page, *, dashboard=False):
+    from wairu.sessions.tower_dashboard import batch_heading, batch_totals
+
+    if not page["batches"]:
+        return "No Tower batches on this base." if dashboard else "No Tower batches on this page."
+    lines = ["Tower activity" if dashboard else "Tower batch history"]
+    for batch in page["batches"]:
+        lines.extend(("", batch_heading(batch), *batch_totals(batch), f"/tower batch {batch['id']}"))
+        resumes = [member["action"] for member in batch["members"]
+                   if (member["action"] or "").startswith("/tower resume ")]
+        if resumes:
+            lines.extend((f"Resume from {batch['workspace']}", *resumes))
+    if dashboard:
+        lines.extend(("", "/tower batches · Browse all bases and earlier batches"))
+    elif page["next"]:
+        lines.extend(("", f"/tower batches --before {page['next']}"))
     return "\n".join(lines)
 
 

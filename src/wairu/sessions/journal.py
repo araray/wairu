@@ -256,6 +256,20 @@ class JournalWriter:
         self.tail = 0
         self._lock = asyncio.Lock()
 
+    def claimed(self) -> bool:
+        """Observe an exclusive coordinator lease without creating or claiming it."""
+        path = self.journal.path.parent / f"{self.id}.lease"
+        if not path.is_file():
+            return False
+        with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", timeout=0, isolation_level=None)) as lock:
+            try:
+                lock.execute("SELECT name FROM sqlite_schema LIMIT 1").fetchone()
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+                    return True
+                raise
+        return False
+
     @contextmanager
     def claim(self, *, wait_seconds: float = 0, shared: bool = False) -> Iterator[None]:
         """Hold a cross-process lease until close or process death."""
