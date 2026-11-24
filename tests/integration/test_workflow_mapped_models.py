@@ -48,8 +48,12 @@ main()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises recovery in new processes")
-@pytest.mark.parametrize("operation", ["model.ask", "council.review"])
-def test_mapped_model_effects_preserve_exact_item_admissions(tmp_path, monkeypatch, operation):
+@pytest.mark.parametrize(
+    ("operation", "jobs"),
+    [("model.ask", 2), ("council.review", 2), ("model.ask", 1)],
+    ids=["parallel-model", "parallel-council", "serial-shared-model"],
+)
+def test_mapped_model_effects_preserve_exact_item_admissions(tmp_path, monkeypatch, operation, jobs):
     pytest.importorskip("openai")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     import replacement as fixture
@@ -128,7 +132,9 @@ def test_mapped_model_effects_preserve_exact_item_admissions(tmp_path, monkeypat
 
         budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "200")["budget_id"]
         enrolled = ("--council-preset", "release") if council else ("--model-route", f"deepseek/{fixture.MODEL}")
-        options = ("team/inspect", *enrolled, "--budget", budget, "--jobs", "2")
+        options = ("team/inspect", *enrolled, "--budget", budget, "--jobs", str(jobs))
+        if jobs == 1:
+            cli("swarm", "capacity", "set", "team", "--limit", "1", "deepseek")
 
         def open_items(limit):
             run = cli("workflow", "open", *options)["id"]
@@ -162,6 +168,13 @@ def test_mapped_model_effects_preserve_exact_item_admissions(tmp_path, monkeypat
         assert len(attempts) == len(script.requests) and {r["state"] for r in attempts} == {"settled"}
 
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        if jobs == 1:
+            with journal.transaction() as db:
+                tickets = db.execute(
+                    "SELECT member,state FROM swarm_slots WHERE batch=? ORDER BY seq", (run,),
+                ).fetchall()
+            assert len({ticket["member"] for ticket in tickets}) == 2
+            assert [ticket["state"] for ticket in tickets] == ["completed", "completed"]
         store = Workflows(journal, workspace)
         graph = workflow_graph(store, run, shared=True)
         assert graph["steps"]["assess:1"]["item_budget_nusd"] == cap
