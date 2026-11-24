@@ -1407,18 +1407,23 @@ class REPLCommandHandler:
         return True
 
     @command(
-        "trace", options=("ancestry", "body", "diff", "effect", "http", "inputs", "timeline", "tools"),
+        "trace", options=("ancestry", "body", "checkpoint", "diff", "effect", "http", "inputs", "note", "notes",
+                          "timeline", "tools"),
         help=("Inspect private or shareable traces\n"
               "/trace FILE                        Show the trace\n"
               "/trace diff FILE LEFT RIGHT         Compare prepared inputs\n"
-              "/trace tools FILE [ATTEMPT]          Inspect tool declarations and changes"),
+              "/trace tools FILE [ATTEMPT]          Inspect tool declarations and changes\n"
+              "/trace note FILE ATTEMPT CLAIM       Save a private note\n"
+              "  --claim-file PATH  --subject TEXT  --hypothesis  --counterexample TEXT  --evidence ATTEMPT\n"
+              "/trace notes FILE [ATTEMPT]          List verified notes\n"
+              "/trace checkpoint FILE NOTE          Inspect a note's saved attempt"),
     )
     async def _cmd_trace(self, args: str) -> bool:
         from wairu.sessions.trace import inspect_trace_command
 
         try:
             console.print(await asyncio.to_thread(inspect_trace_command, args), markup=False, highlight=False)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, sqlite3.Error) as exc:
             console.print(str(exc), markup=False, highlight=False)
         return True
 

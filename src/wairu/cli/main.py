@@ -476,7 +476,7 @@ def trace(
     action: str,
     path: Path | None = typer.Argument(None, exists=True, dir_okay=False),
     left: str | None = typer.Argument(None, help="Attempt selector, effect journal sequence, or second timeline capture."),
-    right: str | None = typer.Argument(None, help="Second comparison attempt or third timeline capture."),
+    right: str | None = typer.Argument(None, help="Second comparison attempt, third timeline capture, or note claim."),
     tree: bool = typer.Option(False, "--tree", help="Render the trace or comparison as text."),
     profile: str | None = typer.Option(None, "--profile", help="Export profile. Defaults to shareable."),
     output: Path | None = typer.Option(None, "--output", "-o", dir_okay=False, help="New local report or body range file."),
@@ -484,9 +484,15 @@ def trace(
     offset: int | None = typer.Option(None, "--offset", min=0, help="Zero-based byte offset for a body range."),
     limit: int | None = typer.Option(None, "--limit", min=1, max=16384, help="Maximum bytes to write from a retained body."),
     captures: list[Path] = typer.Option(None, "--capture", help="Additional private timeline capture. Repeat to add more."),
+    claim_file: Path | None = typer.Option(None, "--claim-file", help="Read a trace note's claim from a local text file."),
+    subject: str | None = typer.Option(None, "--subject", help="Short subject for a trace note."),
+    hypothesis: bool = typer.Option(False, "--hypothesis", help="Label a trace note as a hypothesis."),
+    counterexample: str | None = typer.Option(None, "--counterexample", help="Counterexample or test for a trace note."),
+    evidence: list[str] = typer.Option(None, "--evidence", help="Additional attempt cited by a trace note. Repeat as needed."),
 ) -> None:
     """Inspect a trace, join captures of a recorded turn or council, or export shareable evidence."""
     import json
+    import sqlite3
 
     from wairu.sessions.trace import inspect_trace
     from wairu.sessions.trace_ancestry import format_ancestry, inspect_ancestry
@@ -500,11 +506,20 @@ def trace(
     )
     from wairu.sessions.trace_http import format_http, inspect_http
     from wairu.sessions.trace_links import format_effect_link, inspect_local_effect
+    from wairu.sessions.trace_notes import (
+        add_trace_note,
+        format_note_checkpoint,
+        format_trace_notes,
+        inspect_note_checkpoint,
+        list_trace_notes,
+    )
     from wairu.sessions.trace_tools import format_tool_surfaces, inspect_tool_surfaces
 
     try:
         if captures and action != "timeline":
             raise ValueError("--capture applies to trace timeline.")
+        if action != "note" and (hypothesis or evidence or any(x is not None for x in (claim_file, subject, counterexample))):
+            raise ValueError("Note options apply to trace note.")
         if action == "prune-bodies" and all(value is None for value in (
             path, left, right, output, profile, direction, offset, limit,
         )) and not tree:
@@ -541,6 +556,16 @@ def trace(
         elif action == "tools" and right is None:
             surfaces = inspect_tool_surfaces(read_trace_report(path, include_context=True), left)
             typer.echo(format_tool_surfaces(surfaces) if tree else json.dumps(surfaces, indent=2))
+        elif action == "note" and left is not None:
+            note = add_trace_note(path, left, right, claim_file=claim_file, subject=subject,
+                                  hypothesis=hypothesis, counterexample=counterexample, evidence=evidence or ())
+            typer.echo(f"Saved {note['kind']} · note {note['id']}" if tree else json.dumps(note, indent=2))
+        elif action == "notes" and right is None:
+            notes = list_trace_notes(path, left)
+            typer.echo(format_trace_notes(notes) if tree else json.dumps(notes, indent=2))
+        elif action == "checkpoint" and left is not None and right is None:
+            checkpoint = inspect_note_checkpoint(path, left)
+            typer.echo(format_note_checkpoint(checkpoint) if tree else json.dumps(checkpoint, indent=2))
         elif action == "ancestry" and left is not None and right is None:
             ancestry = inspect_ancestry(inspect_trace(path, include_context=True), left)
             typer.echo(format_ancestry(ancestry) if tree else json.dumps(ancestry, indent=2))
@@ -560,8 +585,8 @@ def trace(
             timeline = inspect_local_timeline(paths)
             typer.echo(format_timeline(timeline) if tree else json.dumps(timeline, indent=2))
         else:
-            raise ValueError("Choose trace show, diff, tools, ancestry, inputs, http, effect, timeline, or export.")
-    except (OSError, ValueError) as exc:
+            raise ValueError("Choose trace show, diff, tools, note, notes, checkpoint, ancestry, inputs, http, effect, timeline, or export.")
+    except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
 

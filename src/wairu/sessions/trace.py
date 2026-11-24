@@ -901,6 +901,10 @@ def inspect_trace_command(args: str) -> str:
     from wairu.sessions.trace_export import format_trace_report, read_trace_report
 
     parts = shlex.split(args)
+    if parts and parts[0] in ("note", "notes", "checkpoint"):
+        from wairu.sessions.trace_notes import trace_note_command
+
+        return trace_note_command(parts)
     if len(parts) >= 2 and parts[0] == "timeline":
         from wairu.sessions.trace_timeline import format_timeline, inspect_local_timeline
 

@@ -2269,6 +2269,33 @@ what the audit can conclude about additions and removals. Council seats and
 rounds have separate comparison histories. The audit reads private capture
 metadata and omits raw schemas, extension names, and fingerprint values.
 
+### Save private notes and reopen their trace checkpoint
+
+Use a native capture in the workspace where you want to keep the notes.
+An attempt number or provider attempt ID identifies the subject. Use
+`--hypothesis` for an explanation you still want to test, and repeat
+`--evidence ATTEMPT` to cite additional attempts in the same capture.
+
+```sh
+wairu trace note compare.jsonl 2 "A tighter context limit may explain the missing tool result." \
+  --subject context --hypothesis --evidence 1 \
+  --counterexample "The same omission on the larger route would weaken this explanation."
+wairu trace notes compare.jsonl --tree
+wairu trace checkpoint compare.jsonl NOTE_ID --tree
+```
+
+Use `--claim-file FILE` in place of the claim argument to keep the claim text
+out of command history. In the REPL or AVUI, use `/trace note`, `/trace notes`,
+and `/trace checkpoint` with the same arguments and omit `--tree`.
+
+Notes live in the local workspace journal. Each note preserves the operator,
+claim, optional counterexample, and verified byte boundary of every cited
+attempt. `trace checkpoint` replays the original attempt up to the boundary
+saved in the note, even when the trace later records a different outcome.
+An exact copy of the capture can verify the notes in the same workspace.
+If the capture prefix changes, the note list counts unverifiable evidence
+and withholds the affected notes. Shareable trace exports omit notes.
+
 ### Inspect a saved history handoff in a trace
 
 With `--trace-context` on a recorded interactive turn, use the attempt number

@@ -1108,7 +1108,7 @@ class WairuAvui:
                 await self._open_trace_timeline(args)
                 return
             text = await asyncio.to_thread(inspect_trace_command, args)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, sqlite3.Error) as exc:
             self._show_report(str(exc), TranscriptStatus.FAILED)
         else:
             self._show_report(text)
