@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import json
 import re
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from pathlib import PurePosixPath
 from uuid import NAMESPACE_URL, uuid5
 
@@ -26,6 +26,7 @@ _KINDS = ("bug", "improve", "idea")
 _SEVERITIES = ("low", "medium", "high", "critical")
 _ID = re.compile(r"[0-9a-f]{32}")
 _OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
 async def _only_tower_worker(**_arguments):
@@ -409,6 +410,30 @@ def _resolution(tower, finding, commit):
     return {"commit": commit, "target_head": head}
 
 
+def _plan_resolution(tower, finding, plan):
+    from wairu.sessions.tower_plans import finding_completion
+
+    commit, head, completion = finding_completion(tower, plan, finding)
+    proof = _resolution(tower, finding, commit)
+    if proof["target_head"] != head:
+        raise ValueError("The target advanced during the resolution preview. Try again.")
+    return {**proof, "plan": completion}
+
+
+def _resolution_digest(finding, proof):
+    return contract_digest({"finding": finding["id"], "revision": finding["revision"], **proof})
+
+
+def preview_plan_resolution(tower, identifier, plan):
+    with tower.coordinator.claim():
+        finding = show_finding(tower, identifier)
+        if finding["state"] in {"resolved", "dismissed"}:
+            raise ValueError("This Tower finding is already closed")
+        proof = _plan_resolution(tower, finding, plan)
+        return {"finding": identifier, "revision": finding["revision"], **proof,
+                "sha256": _resolution_digest(finding, proof)}
+
+
 def _checked_decision(db, tower, identifier, expected, request):
     finding = _view(_row(db, tower, identifier))
     if expected != finding["revision"]:
@@ -422,32 +447,53 @@ def _checked_decision(db, tower, identifier, expected, request):
     return finding, False
 
 
-def triage_finding(tower, identifier, expected, action, *, target=None, reason=None, stop=None):
+def triage_finding(tower, identifier, expected, action, *, target=None, reason=None, plan=None, apply=None, stop=None):
     if type(expected) is not int or expected < 1 or expected >= 2**63 - 1:
         raise ValueError("Use the revision from /tower findings show ID")
+    if plan is not None or apply is not None:
+        if (action != "resolve" or target is not None or not isinstance(plan, str) or not _ID.fullmatch(plan)
+                or not isinstance(apply, str) or not _DIGEST.fullmatch(apply)):
+            raise ValueError("Use --plan PLAN --apply DIGEST from a finding resolution preview")
     if action == "route":
         if not isinstance(target, str) or not _ID.fullmatch(target):
             raise ValueError("Choose a managed worktree assignment ID")
     elif action == "resolve":
-        if not isinstance(target, str) or not _OID.fullmatch(target):
+        if plan is None and (not isinstance(target, str) or not _OID.fullmatch(target)):
             raise ValueError("Use a complete Git commit ID for the resolution")
     elif action != "dismiss" or target is not None:
         raise ValueError("Choose route, resolve, or dismiss")
     if action != "route" or reason is not None:
         reason = _text(reason, "a triage reason", 1000)
     request = {"action": action, "target": target, "reason": reason}
+    if plan is not None:
+        request.update(plan=plan, sha256=apply)
+    with tower.coordinator.claim() if plan is not None else nullcontext():
+        return _triage(tower, identifier, expected, request, stop)
+
+
+def _triage(tower, identifier, expected, request, stop):
+    action, target, reason = (request[key] for key in ("action", "target", "reason"))
     with tower.journal.transaction() as db:
         db.execute("BEGIN")
         finding, replay = _checked_decision(db, tower, identifier, expected, request)
     if replay:
         return finding
-    proof = _resolution(tower, finding, target) if action == "resolve" else None
+    proof = None
+    if plan := request.get("plan"):
+        proof = _plan_resolution(tower, finding, plan)
+        if _resolution_digest(finding, proof) != request["sha256"]:
+            raise ValueError("The finding resolution preview changed. Preview it again with --plan.")
+        proof["sha256"] = request["sha256"]
+    elif action == "resolve":
+        proof = _resolution(tower, finding, target)
     with tower.journal.transaction(write=True) as db:
         finding, replay = _checked_decision(db, tower, identifier, expected, request)
         if replay:
             return finding
         if stop is not None and stop.is_set():
             raise ValueError("Tower finding triage cancelled")
+        if plan and tower.worktrees._ref(finding["source"]["target"]) != proof["target_head"]:
+            raise ValueError("The target advanced during the resolution. Preview it again with --plan.")
         assignment = finding["assignment"]
         if action == "route":
             _route(db, tower, finding, target)

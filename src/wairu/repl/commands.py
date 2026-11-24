@@ -558,6 +558,7 @@ class REPLCommandHandler:
             "/tower findings council ID --preset PRESET [--budget ID] [--apply DIGEST]\n"
             "/tower findings route ID ASSIGNMENT --at REV [--reason TEXT]\n"
             "/tower findings resolve ID COMMIT --at REV --reason TEXT\n"
+            "/tower findings resolve ID --plan PLAN [--at REV --apply DIGEST --reason TEXT]\n"
             "/tower findings dismiss ID --at REV --reason TEXT\n"
             "/tower graph [PLAN]                     Inspect planned missions and dependencies\n"
             "/tower run PLAN [--watch]               Launch ready missions and optionally watch for landings\n"

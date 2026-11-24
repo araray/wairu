@@ -4578,7 +4578,25 @@ The preview identifies the finding revisions and their linked missions. A
 triage change before approval calls for a fresh draft. Once approved, linked
 workers can read the pinned revision with `tower_plan_findings`. Open the
 finding to see which published plans refer to it and which revision they use.
-Resolution is an explicit triage decision after you verify the outcome.
+
+##### Resolve a finding from a landed follow-up
+
+After the finding's linked missions finish, preview their evidence and record
+your decision with a reason.
+
+```text
+/tower findings resolve FINDING --plan PLAN
+/tower findings resolve FINDING --plan PLAN --at REV --apply DIGEST --reason "Verified stable ordering after landing"
+```
+
+Each linked build or artifact must have an integrated Tower landing. Linked
+surveys must have a completed report from a commit still on the original
+target. At least one linked build or artifact is required. Missions linked to
+other findings can still be in progress. The preview identifies the selected
+finding revision, each linked result, and the latest linked landing commit.
+If the target tip or evidence changes before applying, request a fresh preview.
+The finding keeps the plan and result receipts with the recorded decision.
+You can also resolve with a specific integrated commit, as shown below.
 
 #### Track findings across Tower missions
 

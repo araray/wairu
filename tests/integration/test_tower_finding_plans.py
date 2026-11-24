@@ -12,7 +12,13 @@ from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.tower import Tower
 from wairu.sessions.tower_drafts import draft_status, list_drafts
-from wairu.sessions.tower_findings import list_findings, show_finding
+from wairu.sessions.tower_findings import (
+    list_findings,
+    preview_plan_resolution,
+    show_finding,
+    triage_finding,
+)
+from wairu.sessions.tower_landing import preview_artifact
 from wairu.sessions.tower_missions import launch_record, preview_launch
 from wairu.sessions.tower_plans import list_plans, plan_status, plans_for_finding
 from wairu.sessions.worktrees import Worktrees
@@ -149,6 +155,8 @@ def test_installed_avui_only_gives_linked_workers_the_reviewed_finding(tmp_path,
             assert plans_for_finding(tower, identifier) == [{"id": plan, "revision": 2, "missions": ["investigate"]}]
             peer.send(f"/tower findings show {identifier}\r".encode())
             peer.terminal(f"Plan {plan} · finding revision 2 · investigate".encode())
+            peer.send(f"/tower findings resolve {identifier} --plan {plan}\r".encode())
+            peer.terminal(b"at least one linked build or artifact")
             peer.send(f"/tower findings dismiss {identifier} --at 2 --reason 'Superseded after planning'\r".encode())
             peer.terminal("dismissed · revision 3".encode())
             peer.send(f"/tower run {plan}\r".encode())
@@ -165,3 +173,137 @@ def test_installed_avui_only_gives_linked_workers_the_reviewed_finding(tmp_path,
     assert marker["finding_inputs"] == {"investigate": {identifier: model.received}}
     assert len(list_plans(tower)) == 1
     assert len(ledger.status(budget, attempts=True)["attempts"]) == len(model.requests)
+
+
+def test_installed_avui_resolves_a_finding_from_its_exact_linked_landings_and_survey(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    pytest.importorskip("openai")
+    executable = Path(sys.executable).with_name("wairu")
+    if not executable.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    root = repo(tmp_path / "source")
+    monkeypatch.chdir(root)
+    manifest = root / "mission.json"
+
+    class Model:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+            self.finding = None
+
+        def answer(self, body):
+            messages = body["messages"]
+            user = next(row["content"] for row in messages if row["role"] == "user")
+            if "Mission reporter\n" in user:
+                if receipt := fixture.native_feedback(messages, "report"):
+                    self.finding = json.loads(receipt[-1][1])["id"]
+                    return "Finding recorded. GOAL_COMPLETE"
+                return "report", "tower_finding", {
+                    "kind": "bug", "title": "Unexpected placeholder", "details": "The text is still a placeholder.",
+                    "path": "right.txt", "line": 1,
+                }
+            if "Mission replace\n" in user:
+                if fixture.native_feedback(messages, "patch"):
+                    return "Replacement prepared. GOAL_COMPLETE"
+                return "patch", "patch_file", {"path": "right.txt", "old_string": "base", "new_string": "complete"}
+            if "Mission inspect\n" in user:
+                if receipt := fixture.native_feedback(messages, "read"):
+                    assert json.loads(receipt[-1][1])["lines"][0]["text"] == "complete"
+                    return "Verified the integrated replacement. GOAL_COMPLETE"
+                return "read", "tower_survey_read", {"path": "right.txt"}
+            brief = json.loads(user.partition("\n\n")[0])
+            assert set(brief["evidence"]["findings"]) == {self.finding}
+            return json.dumps({"missions": [
+                {"id": "replace", "kind": "artifact", "objective": "Replace the placeholder text.",
+                 "owns": ["right.txt"], "deliverables": ["right.txt"], "findings": [self.finding]},
+                {"id": "inspect", "kind": "survey", "objective": "Verify the integrated replacement.",
+                 "scope": ["right.txt"], "depends": ["replace"], "findings": [self.finding]},
+                {"id": "separate", "kind": "survey", "objective": "Check the other file independently.",
+                 "scope": ["left.txt"], "depends": ["inspect"]},
+            ]})
+
+    model = Model()
+    with fixture.serve(model) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+        tower = Tower(Worktrees(journal, root))
+        tower.set_mode(True)
+        reporter = tower.assign(tmp_path / "reporter", ["left.txt"])["assignment"]
+        ledger = BudgetLedger(journal, str(root))
+        budget = ledger.create(1_000_000_000, 1800)
+        route = f"deepseek:{fixture.MODEL}"
+        manifest.write_text(json.dumps({"budget": budget, "missions": [
+            {"id": "reporter", "assignment": reporter, "route": route, "objective": "Report an issue you observe."},
+        ]}))
+        launch = preview_launch(tower, manifest)
+        options = ["--config", str(tmp_path / "wairu.toml"), "run", "--engine", "lite", "--provider", "deepseek",
+                   "--model", fixture.MODEL, "--tui-backend", "avui"]
+        with Peer([str(executable), *options], env, root, 100, tmp_path / "finding-resolution.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(f"/tower launch mission.json --apply {launch.sha256}\r".encode())
+            peer.terminal(b"Finding recorded.")
+            [finding], _ = list_findings(tower)
+            identifier = finding["id"]
+            peer.send((f"/tower draft --route {route} --budget {budget} --kind artifact --kind survey "
+                       f"--owns right.txt --reads right.txt --reads left.txt --finding {identifier} "
+                       "-- Replace the placeholder text and verify it.\r").encode())
+            peer.terminal(b"Key deliverables right.txt")
+            [draft] = list_drafts(tower)
+            proposal = draft_status(tower, draft["id"])
+            plan = proposal["plan_id"]
+            resolve = f"/tower findings resolve {identifier} --plan {plan}"
+            peer.send(f"/tower draft apply {draft['id']} {proposal['sha256']}\r".encode())
+            peer.terminal("replace · ready".encode())
+            peer.send(f"{resolve}\r".encode())
+            peer.terminal(b"Complete it before resolving.")
+
+            peer.send(f"/tower run {plan}\r".encode())
+            peer.terminal("replace · awaiting acceptance".encode())
+            writer, _, _ = plan_status(tower, plan)["missions"]
+            candidate = Path(writer["path"])
+            git(candidate, "add", "right.txt")
+            git(candidate, "commit", "-qm", "replace placeholder")
+            commit = git(candidate, "rev-parse", "HEAD")
+            _, digest = preview_artifact(tower, writer["assignment"])
+            peer.send(f"/tower artifact {writer['batch']} 1 --accept {digest}\r".encode())
+            peer.terminal(f"Accepted and integrated {commit}".encode())
+            with pytest.raises(ValueError, match="Follow-up mission inspect is ready"):
+                preview_plan_resolution(tower, identifier, plan)
+
+            peer.send(f"/tower run {plan}\r".encode())
+            peer.terminal("inspect · survey complete".encode())
+            peer.send(f"/tower findings route {identifier} {writer['assignment']} --at 1\r".encode())
+            peer.terminal("routed · revision 2".encode())
+            git(candidate, "commit", "--allow-empty", "-qm", "advance the assignment after landing")
+
+            peer.send(f"{resolve}\r".encode())
+            peer.terminal(f"Resolve finding {identifier}".encode())
+            first = preview_plan_resolution(tower, identifier, plan)
+            assert first["revision"] == 2 and first["plan"]["finding_revision"] == 1
+            assert first["commit"] == first["target_head"] == commit
+            assert [row["id"] for row in first["plan"]["missions"]] == ["replace", "inspect"]
+            assert plan_status(tower, plan)["missions"][-1]["state"] == "ready"
+            git(root, "commit", "--allow-empty", "-qm", "unrelated target change")
+            peer.send(f'{resolve} --at 2 --apply {first["sha256"]} --reason "Confirmed result"\r'.encode())
+            peer.terminal(b"resolution preview changed")
+            assert show_finding(tower, identifier)["state"] == "routed"
+            fresh = preview_plan_resolution(tower, identifier, plan)
+            assert fresh["sha256"] != first["sha256"] and fresh["commit"] == commit
+            peer.send(f'{resolve} --at 2 --apply {fresh["sha256"]} --reason "Confirmed result"\r'.encode())
+            peer.terminal("resolved · revision 3".encode())
+            peer.terminal(f"Resolution plan {plan}".encode())
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    git(root, "commit", "--allow-empty", "-qm", "advance target after decision")
+    result = show_finding(tower, identifier)
+    assert result["revision"] == 3 and result["reason"] == "Confirmed result"
+    assert result["resolution"] == {key: fresh[key] for key in ("commit", "target_head", "plan", "sha256")}
+    assert triage_finding(tower, identifier, 2, "resolve", plan=plan, apply=fresh["sha256"],
+                          reason="Confirmed result") == result
+    assert not model.failures

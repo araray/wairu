@@ -233,17 +233,17 @@ def _ancestor(tower, older, newer):
                                allowed=(0, 1)).returncode == 0)
 
 
-def _landed(tower, assignment, progress, head):
+def _landed(tower, assignment, progress, head, *, historical=False):
     row = progress.get(assignment)
     if row and row["state"] == "integrated":
         ref = f"refs/wairu/worktrees/{assignment}/landed/{row['digest']}"
         if (tower.worktrees._ref(ref) == row["head"] and _ancestor(tower, row["head"], head)
-                and tower.worktrees._ref(f"refs/heads/wairu/assignments/{assignment}") == row["head"]):
+                and (historical or tower.worktrees._ref(f"refs/heads/wairu/assignments/{assignment}") == row["head"])):
             return {"head": row["head"], "ref": ref}
     return None
 
 
-def _view(tower, identifier, events):
+def _view(tower, identifier, events, *, historical_landings=False):
     plan = events[0]["body"]
     state, _ = tower._snapshot()
     head = tower.worktrees._ref(plan["target"])
@@ -281,7 +281,7 @@ def _view(tower, identifier, events):
     for row in rows.values():
         assignment = row.get("assignment")
         if row["state"] in {"awaiting review", "awaiting acceptance"}:
-            if proof := _landed(tower, assignment, progress, head):
+            if proof := _landed(tower, assignment, progress, head, historical=historical_landings):
                 row.update(state="landed", proof=proof)
             elif progress.get(assignment, {}).get("state") == "integrated":
                 row["state"] = "landing changed"
@@ -302,6 +302,34 @@ def _view(tower, identifier, events):
 
 def plan_status(tower, identifier):
     return _view(tower, identifier, _events(tower, identifier))
+
+
+def finding_completion(tower, identifier, finding):
+    events = _events(tower, identifier)
+    plan = events[0]["body"]
+    snapshot = plan.get("findings", {}).get(finding["id"])
+    if (not snapshot or plan["target"] != finding["source"]["target"]
+            or snapshot["report"]["source"] != finding["source"]):
+        raise ValueError("Choose a Tower plan that selected this finding on its original target")
+    view = _view(tower, identifier, events, historical_landings=True)
+    linked = [mission for mission in view["missions"] if finding["id"] in mission.get("findings", [])]
+    writers = [mission for mission in linked if mission.get("kind") != "survey"]
+    if not writers:
+        raise ValueError("A follow-up needs at least one linked build or artifact to resolve a finding")
+    for mission in linked:
+        if "proof" not in mission:
+            raise ValueError(f"Follow-up mission {mission['id']} is {mission['state']}. Complete it before resolving.")
+    # Tower landings fast-forward the original target. Select the linked commit that contains the rest.
+    heads = {mission["proof"]["head"] for mission in writers}
+    commit = next((head for head in sorted(heads) if all(_ancestor(tower, other, head) for other in heads)), None)
+    if commit is None:
+        raise ValueError("The linked landings do not share a final commit")
+    return commit, view["head"], {
+        "id": identifier, "finding_revision": snapshot["report"]["revision"], "finding_sha256": snapshot["sha256"],
+        "missions": [{"id": row["id"], "kind": row.get("kind", "build"), "batch": row["batch"],
+                      "member": row["member"], **({"assignment": row["assignment"]} if "assignment" in row else {}),
+                      "proof": row["proof"]} for row in linked],
+    }
 
 
 def list_plans(tower):

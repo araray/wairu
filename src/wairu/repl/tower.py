@@ -26,7 +26,8 @@ def is_tower_inspection(command: str) -> bool:
     if (len(parts) == 3 and draft == ["draft", "show"]) or (len(parts) == 2 and draft == ["draft", "list"]):
         return True
     if draft[:1] == ["findings"]:
-        return len(parts) == 1 or (len(parts) > 1 and parts[1] in {"list", "show"})
+        return (len(parts) == 1 or draft[1] in {"list", "show"}
+                or (draft[1] == "resolve" and len(parts) == 5 and parts[3] == "--plan"))
     return not parts or (len(parts) == 1 and parts[0].casefold() in {"graph", "status", "teardown"})
 
 
@@ -254,6 +255,7 @@ def _findings_command(tower, args, stop):
     from wairu.sessions.tower_findings import (
         FINDING_STATES,
         list_findings,
+        preview_plan_resolution,
         show_finding,
         triage_finding,
     )
@@ -274,10 +276,14 @@ def _findings_command(tower, args, stop):
         sub = actions.add_parser(action, add_help=False, allow_abbrev=False)
         sub.add_argument("id")
         if action != "show":
-            if action in {"route", "resolve"}:
-                sub.add_argument("target", metavar="ASSIGNMENT" if action == "route" else "COMMIT")
-            sub.add_argument("--at", type=int, required=True)
-            sub.add_argument("--reason", required=action != "route")
+            if action == "route":
+                sub.add_argument("target", metavar="ASSIGNMENT")
+            if action == "resolve":
+                sub.add_argument("target", metavar="COMMIT", nargs="?")
+                sub.add_argument("--plan")
+                sub.add_argument("--apply")
+            sub.add_argument("--at", type=int, required=action != "resolve")
+            sub.add_argument("--reason", required=action == "dismiss")
     options = vars(parser.parse_args(args or ["list"]))
     action = options.pop("action")
     if action == "list":
@@ -302,6 +308,10 @@ def _findings_command(tower, args, stop):
             display.append(f"Council {council['council']} · finding revision {council['revision']} · {advice['freshness']}")
         return "\n".join(display)
     revision = options.pop("at")
+    if action == "resolve" and (plan := options.get("plan")) is not None and revision is None and all(
+        options[key] is None for key in ("target", "apply", "reason")
+    ):
+        return _finding_resolution_preview(preview_plan_resolution(tower, identifier, plan))
     return _finding(triage_finding(tower, identifier, revision, action, stop=stop, **options))
 
 
@@ -327,8 +337,25 @@ def _finding(row):
         lines.append(f"Routed assignment {assignment}")
     if proof := row.get("resolution"):
         lines.append(f"Resolution commit {proof['commit']} · target at decision {proof['target_head']}")
+        if plan := proof.get("plan"):
+            missions = ", ".join(mission["id"] for mission in plan["missions"])
+            lines.append(f"Resolution plan {plan['id']} · finding revision {plan['finding_revision']} · {missions}")
     if reason := row.get("reason"):
         lines.extend(("", "Triage reason", reason))
+    return "\n".join(lines)
+
+
+def _finding_resolution_preview(view):
+    plan = view["plan"]
+    lines = [f"Resolve finding {view['finding']} · revision {view['revision']}",
+             f"Plan {plan['id']} · selected finding revision {plan['finding_revision']}",
+             f"Resolution commit {view['commit']} · current target {view['target_head']}"]
+    for mission in plan["missions"]:
+        proof = mission["proof"]
+        state = "survey complete" if mission["kind"] == "survey" else "landed"
+        lines.append(f"{mission['id']} · {state} · {proof['head']} · {proof.get('ref', proof.get('sha256'))}")
+    lines.append(f"\n/tower findings resolve {view['finding']} --plan {plan['id']} --at {view['revision']} "
+                 f'--apply {view["sha256"]} --reason "YOUR REASON"')
     return "\n".join(lines)
 
 
