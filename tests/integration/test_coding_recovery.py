@@ -214,8 +214,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         if (spill_fixture or reader_case == "compact") and actions.exists() and "run_command" in actions.read_text():
             if reject_compact:
                 return 512
-            # Keep the current catalog and one compact page within the window.
-            return 5120 if reader_case == "compact" else 4096
+            # Fit the current tool catalog and compact page, while rejecting the raw output.
+            return 5120
         if (workspace / "feedback-small").exists() and actions.exists() and "patch_file" in actions.read_text():
             return 512
         return await get_context_window(self, adapter, model)
@@ -1073,8 +1073,8 @@ def test_spilled_feedback_reduces_once_and_reuses_settled_command(workspace, cut
         assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
         sentinel.unlink()
         flags = ["--resume-turn", stopped["turn_id"]]
-    code, completed, _ = run_host(workspace, [*flags, "--trace-file", "compact.jsonl"])
-    assert code == 0 and completed["response"] == "Verified the edit."
+    code, completed, stderr = run_host(workspace, [*flags, "--trace-file", "compact.jsonl"])
+    assert code == 0 and completed["response"] == "Verified the edit.", (completed, stderr)
     turn = CodingReceipts(SessionJournal(workspace / ".local/share/wairu/journal"), str(workspace), completed["turn_id"])
     turn.load()
     assert turn.rejections == {3: 2 if cut == "reject" else 1}
