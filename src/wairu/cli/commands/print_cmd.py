@@ -66,7 +66,7 @@ from wairu.sessions.coding_receipts import (
 from wairu.sessions.deferred_tools import tool_schema_budget_from_config
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE, ResponseSchema
-from wairu.sessions.spending import BudgetLedger, bind_coding_spend
+from wairu.sessions.spending import BudgetLedger, bind_coding_spend, guarded_turn_schedule
 from wairu.sessions.tool_dispatch import (
     ApprovalCallback,
     ToolDispatcher,
@@ -543,12 +543,14 @@ async def _run_headless(
         enrollment = {}
         if receipts and receipts.pool_name:
             guard, pool = await bind_coding_pool(llmcore, receipts)
-            enrollment = {"spend_guard": guard, "coding_pool": pool}
+            schedule = await guarded_turn_schedule(llmcore, receipts, pool)
+            enrollment = {"spend_guard": guard, "coding_pool": pool, "request_schedule": schedule}
         elif receipts and receipts.budget_id:
             guard, route = await bind_coding_spend(
                 llmcore, receipts, receipts.budget_id, provider=provider, model=model,
             )
-            enrollment = {"spend_guard": guard, "member_route": route}
+            schedule = await guarded_turn_schedule(llmcore, receipts, route)
+            enrollment = {"spend_guard": guard, "member_route": route, "request_schedule": schedule}
         if hooks is not None and (receipts is None or receipts.session_hook is None):
             if receipts:
                 await receipts.add("session_hook.started", "")

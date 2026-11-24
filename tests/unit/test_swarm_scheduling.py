@@ -135,6 +135,26 @@ def test_shared_capacity_changes_drain_live_calls_and_skips_a_cooling_model(tmp_
     assert restarted.poll("flash", owner, "main", "flash") == 0
 
 
+def test_group_only_schedule_releases_waiter_when_instance_leaves_group(tmp_path):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
+    batch = uuid.uuid4().hex
+    scheduler.set_capacity("team", 1, ["a", "b"])
+    scheduler.start_generation(batch, 1)
+    turn = scheduler.bind(batch, 1, 1, 2000, shared_only=True)
+    assert scheduler.poll("ungrouped", turn, "other", "model") == 0
+    scheduler.finish("ungrouped", "completed")
+    assert scheduler.snapshot(batch, 1) == []
+    assert scheduler.poll("holder", turn, "a", "model") == 0
+    assert scheduler.poll("waiting", turn, "b", "model") > 0
+    scheduler.set_capacity("team", 1, ["a"])
+    assert scheduler.poll("waiting", turn, "b", "model") == 0
+    scheduler.finish("waiting", "completed")
+    assert scheduler.capacities()[0]["queued"] == 0
+    with journal.transaction() as db:
+        assert db.execute("SELECT state FROM swarm_slots WHERE id='waiting'").fetchone()[0] == "released"
+
+
 def test_takeover_retires_only_abandoned_tickets_in_the_recovered_batch(tmp_path):
     journal = SessionJournal(tmp_path)
     scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)

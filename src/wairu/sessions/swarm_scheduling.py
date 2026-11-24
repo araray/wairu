@@ -15,6 +15,7 @@ from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJourna
 from wairu.sessions.resilience import ErrorClass, classify, retry_after_hint
 from wairu.sessions.swarm_capacity import (
     capacity_blockers,
+    capacity_limit,
     enable_capacity,
     list_capacity,
     remove_capacity,
@@ -33,7 +34,7 @@ class ScheduleDeadline(ValueError):
 
 
 class SchedulePaused(ValueError):
-    """The coordinator paused while this request was waiting for a route."""
+    """The coordinator fenced this request before dispatch."""
 
 
 def _ensure_scheduling(db: Connection) -> None:
@@ -92,8 +93,11 @@ class RouteScheduler:
     def bind(
         self, batch: str, generation: int, member: int, deadline: float, *,
         check_admission: Callable[[Connection], None] | None = None,
+        shared_only: bool = False,
     ) -> MemberSchedule:
-        return MemberSchedule(self, batch, generation, member, deadline, check_admission=check_admission)
+        return MemberSchedule(
+            self, batch, generation, member, deadline, check_admission=check_admission, shared_only=shared_only,
+        )
 
     def _reap_dead(self, db, batches, now):
         """Probe the same OS-released lease as resume, never infer death from elapsed time."""
@@ -117,8 +121,17 @@ class RouteScheduler:
             if now >= owner.deadline:
                 raise ScheduleDeadline("Request reached its scheduling deadline")
             if owner.check_admission is not None:
-                # Check the workflow fence in the same transaction as the grant.
+                # Check the owner's fence in the same transaction as the grant.
                 owner.check_admission(db)
+            capacity = capacity_limit(db, self.workspace, provider)
+            if owner.shared_only and capacity is None:
+                # A pool can select an instance outside the configured groups.
+                # Retire a queued ticket when its instance leaves a group.
+                db.execute(
+                    "UPDATE swarm_slots SET state='released',ended_at=? WHERE id=? AND state='queued'",
+                    (now, token),
+                )
+                return 0.0
             db.execute(
                 """INSERT INTO swarm_routes(workspace,provider,model,capacity)
                 VALUES(?,?,?,?) ON CONFLICT DO NOTHING""",
@@ -153,7 +166,7 @@ class RouteScheduler:
                 self._reap_dead(db, {r["batch"] for r in others if r["batch"] != owner.batch}, now)
                 # Recheck after releasing this write transaction; a live older ticket wins.
                 return min(POLL_SECONDS, owner.deadline - now)
-            if blockers := capacity_blockers(db, self.workspace, provider, ticket["seq"], now):
+            if capacity and (blockers := capacity_blockers(db, self.workspace, *capacity, ticket["seq"], now)):
                 self._reap_dead(db, blockers - {owner.batch}, now)
                 return min(POLL_SECONDS, owner.deadline - now)
             # Compare the stop with the grant in the same write transaction.
@@ -276,6 +289,7 @@ class MemberSchedule:
     member: int
     deadline: float
     check_admission: Callable[[Connection], None] | None = None
+    shared_only: bool = False
 
     _throttled_error: Exception | None = None
 

@@ -8,9 +8,15 @@ import json
 import uuid
 from dataclasses import asdict
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from wairu.sessions.journal import SessionJournal
+
+if TYPE_CHECKING:
+    from wairu.sessions.coding_pool import CodingPool
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.swarm_routes import MemberRoute
+    from wairu.sessions.swarm_scheduling import MemberSchedule
 
 _MAX = 2**63 - 1
 
@@ -70,6 +76,43 @@ async def bind_coding_spend(client, receipts, budget_id: str, *, provider=None, 
     if not selected.instance:
         raise UnsettledTurn("contract_changed", "The budgeted model has no configured instance")
     return guard, MemberRoute(f"{selected.instance}/{selected.model}", selected.provider, selected.instance)
+
+
+async def guarded_turn_schedule(
+    client: Any, receipts: CodingReceipts, route: MemberRoute | CodingPool,
+) -> MemberSchedule | None:
+    """Queue grouped attempts while the recorded turn holds its existing lease."""
+    from wairu.sessions.coding_pool import CodingPool
+    from wairu.sessions.coding_receipts import UnsettledTurn
+    from wairu.sessions.swarm_scheduling import RouteScheduler, SchedulePaused
+    from wairu.sessions.turn_cancellation import cancellation_requested_in
+
+    scheduler = RouteScheduler(receipts.journal, receipts.workspace)
+    instances = {offer["instance"] for offer in route.offers} if isinstance(route, CodingPool) else {route.instance}
+    groups = await asyncio.to_thread(scheduler.capacities)
+    scheduled = any(instances.intersection(group["instances"]) for group in groups)
+    if scheduled:
+        try:
+            require_guarded_chat(client, stream=True, scheduled=True)
+        except ValueError as exc:
+            raise UnsettledTurn("contract_changed", str(exc)) from exc
+    generation = receipts.tail
+    if scheduled or receipts.provider_attempt:
+        # A resumed turn may have lost its previous slot while the coordinator
+        # was down, even if the owner removed the relevant group since then.
+        await asyncio.to_thread(scheduler.start_generation, receipts.id, generation, recover_existing=True)
+    if not scheduled:
+        return None
+
+    def check_admission(db):
+        if cancellation_requested_in(db, receipts.workspace, receipts.id):
+            raise SchedulePaused("Cancellation is queued for this turn")
+
+    # An approval may remain open between requests. The turn's cancellation
+    # and the provider's own timeouts govern its lifetime.
+    return scheduler.bind(
+        receipts.id, generation, 1, float("inf"), check_admission=check_admission, shared_only=True,
+    )
 
 
 class BudgetLedger:

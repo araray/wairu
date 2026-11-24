@@ -160,6 +160,8 @@ def test_structured_repair_is_charged_to_the_same_guarded_turn(tmp_path, use_poo
     provider, model = ("kimi", "moonshot-v1-8k") if use_pool else ("deepseek", "deepseek-chat")
     with guarded_coding(tmp_path, provider, model, pool=use_pool, structured=True) as harness:
         budget = harness.cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        if use_pool:
+            harness.cli("swarm", "capacity", "set", "kimi-team", "--limit", "1", "kimi")
         route = ["--pool", "review"] if use_pool else ["--provider", provider, "--model", model]
         schema = tmp_path / "response.json"
         schema.write_text('{"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}}')
@@ -179,14 +181,26 @@ def test_structured_repair_is_charged_to_the_same_guarded_turn(tmp_path, use_poo
         assert all(entry["quote"]["configured_instance"] == "deepseek-primary" for entry in unknown)
         assert spending["held"] == sum(entry["ceiling"] for entry in unknown)
         assert {entry["owner"] for entry in spending["attempts"]} == {f"coding/{result['turn_id']}"}
+        if use_pool:
+            from wairu.sessions.journal import SessionJournal
+
+            journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+            with journal.transaction() as db:
+                tickets = db.execute("SELECT provider,state FROM swarm_slots WHERE batch=?", (result["turn_id"],))
+                assert [tuple(ticket) for ticket in tickets] == [("kimi", "completed")] * 3
 
 
 def test_jsonl_projects_live_guarded_text_and_replays_the_committed_turn(tmp_path):
-    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.journal import JournalWriter, SessionJournal
+    from wairu.sessions.swarm_scheduling import RouteScheduler
 
     release = threading.Event()
     with guarded_coding(tmp_path, "deepseek", "deepseek-chat", preview_release=release) as harness:
         budget = harness.cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        harness.cli("swarm", "capacity", "set", "team", "--limit", "1", "deepseek", "review-alias")
+        journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+        scheduler = RouteScheduler(journal, str(tmp_path))
+        peer = JournalWriter(journal, str(tmp_path), "peer", "swarm")
         args = [
             "--engine", "lite", "--provider", "deepseek", "--model", "deepseek-chat",
             "--allowed-tools", "edit_file", "--output-format", "jsonl",
@@ -206,24 +220,37 @@ main()
 """
         exe = [*harness.exe[:2], entry, *harness.exe[3:]]
         command = [*exe, *args, "--record-turn", "--budget", budget, "-p", "Set the fixture answer to one."]
-        with subprocess.Popen(command, cwd=tmp_path, env=harness.env, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE) as child:
-            prefix = bytearray()
-            try:
-                with selectors.DefaultSelector() as ready:
-                    ready.register(child.stdout, selectors.EVENT_READ)
+        with peer.claim():
+            scheduler.start_generation(peer.id, 1)
+            member = scheduler.bind(peer.id, 1, 1, time.time() + 30)
+            assert scheduler.poll("peer-slot", member, "review-alias", "other-model") == 0
+            with subprocess.Popen(command, cwd=tmp_path, env=harness.env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as child:
+                prefix = bytearray()
+                try:
                     deadline = time.monotonic() + 20
-                    while b"Preparing the edit." not in prefix:
-                        assert ready.select(max(0, deadline - time.monotonic())), bytes(prefix)
-                        fragment = os.read(child.stdout.fileno(), 8192)
-                        if not fragment:
-                            break
-                        prefix.extend(fragment)
-                observed_calls = len(harness.calls)
-                observed_file = harness.source.read_text()
-            finally:
-                release.set()
-                rest, stderr = child.communicate(timeout=30)
+                    while scheduler.capacities()[0]["queued"] != 1:
+                        assert child.poll() is None and time.monotonic() < deadline
+                        time.sleep(.025)
+                    assert harness.calls == []
+                    assert harness.cli("budget", "show", budget, "--attempts")["attempts"] == []
+                    scheduler.finish("peer-slot", "completed")
+                    with selectors.DefaultSelector() as ready:
+                        ready.register(child.stdout, selectors.EVENT_READ)
+                        deadline = time.monotonic() + 20
+                        while b"Preparing the edit." not in prefix:
+                            assert ready.select(max(0, deadline - time.monotonic())), bytes(prefix)
+                            fragment = os.read(child.stdout.fileno(), 8192)
+                            if not fragment:
+                                break
+                            prefix.extend(fragment)
+                    assert scheduler.capacities()[0]["active"] == 1
+                    observed_calls = len(harness.calls)
+                    observed_file = harness.source.read_text()
+                finally:
+                    scheduler.finish("peer-slot", "completed")
+                    release.set()
+                    rest, stderr = child.communicate(timeout=30)
         assert child.returncode == 0, (prefix, rest, stderr)
         assert b"Preparing the edit." in prefix
         assert observed_calls == 1 and observed_file == harness.original
@@ -237,7 +264,6 @@ main()
         assert terminal["result"]["response"] == "Updated the fixture."
         assert terminal["exit_code"] == 0 and terminal["replayed"] is False
         turn = terminal["turn_id"]
-        journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
         saved = {event["seq"]: event for event in journal.replay(str(tmp_path), "coding", turn)}
         [proposed] = [frame for frame in frames if frame["type"] == "tool.proposed"]
         [settled] = [frame for frame in frames if frame["type"] == "tool.settled"]
@@ -257,6 +283,58 @@ main()
             (frame["type"], frame["at"]) for frame in frames if "at" in frame
         ]
         assert len(harness.calls) == 2 and harness.source.read_text() == harness.updated
+        with journal.transaction() as db:
+            states = [row[0] for row in db.execute("SELECT state FROM swarm_slots WHERE batch=? ORDER BY seq", (turn,))]
+        assert states == ["completed", "completed"]
+
+
+def test_avui_cancels_a_guarded_turn_while_another_model_holds_the_shared_slot(tmp_path):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import JournalWriter, SessionJournal
+    from wairu.sessions.swarm_scheduling import RouteScheduler
+
+    with guarded_coding(tmp_path, "deepseek", "deepseek-chat") as harness:
+        cli = harness.cli
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        cli("swarm", "capacity", "set", "team", "--limit", "1", "deepseek", "other-alias")
+        workspace = str(tmp_path)
+        journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+        scheduler = RouteScheduler(journal, workspace)
+        peer = JournalWriter(journal, workspace, "peer", "swarm")
+
+        def cancel_queued():
+            assert harness.calls == []
+            assert cli("budget", "show", budget, "--attempts")["attempts"] == []
+            return b"/cancel\r"
+
+        with peer.claim():
+            scheduler.start_generation(peer.id, 1)
+            member = scheduler.bind(peer.id, 1, 1, time.time() + 30)
+            assert scheduler.poll("occupied", member, "other-alias", "other-model") == 0
+            run_terminal_case(
+                [*harness.exe, "run", "--engine", "lite", "--tui-backend", "avui",
+                 "--provider", "deepseek", "--model", "deepseek-chat",
+                 "--record-turns", "--budget", budget, "--session", "owner"],
+                harness.env,
+                [(b"Enter sends", b"Set the fixture answer to one.\r"),
+                 (lambda: scheduler.capacities()[0]["queued"] == 1, cancel_queued),
+                 (b"Turn cancelled and archived", b"/quit\r")],
+                cwd=tmp_path, dimensions=(28, 115), line_input=False,
+            )
+            [group] = scheduler.capacities()
+            assert (group["active"], group["queued"]) == (1, 0)
+            scheduler.finish("occupied", "completed")
+        [entry] = journal.streams(workspace, "coding")
+        receipts = CodingReceipts(journal, workspace, entry["id"], parent="owner")
+        receipts.load()
+        assert receipts.cancelled and receipts.archived
+        assert harness.calls == [] and harness.source.read_text() == harness.original
+        assert cli("budget", "show", budget, "--attempts")["attempts"] == []
+        with journal.transaction() as db:
+            [state] = db.execute("SELECT state FROM swarm_slots WHERE batch=?", (receipts.id,))
+        assert state[0] == "cancelled"
 
 
 CUT_SCRIPT = """

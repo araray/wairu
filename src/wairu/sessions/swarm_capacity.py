@@ -100,14 +100,16 @@ def remove_capacity(db: Connection, workspace: str, name: str) -> bool:
     ).rowcount == 1
 
 
-def capacity_blockers(db: Connection, workspace: str, provider: str, seq: int, now: float) -> set[str]:
-    group = db.execute(
+def capacity_limit(db: Connection, workspace: str, provider: str) -> tuple[str, int] | None:
+    row = db.execute(
         """SELECT g.name,g.max_active FROM swarm_capacity_instances i
         JOIN swarm_capacity_groups g USING(workspace,name) WHERE i.workspace=? AND i.provider=?""",
         (workspace, provider),
     ).fetchone()
-    if group is None:
-        return set()
+    return (row["name"], row["max_active"]) if row else None
+
+
+def capacity_blockers(db: Connection, workspace: str, group: str, limit: int, seq: int, now: float) -> set[str]:
     # Cooldowns and full model slots should not put an unrelated, otherwise
     # eligible model behind a waiter that could not use the shared slot.
     contenders = db.execute(
@@ -122,8 +124,8 @@ def capacity_blockers(db: Connection, workspace: str, provider: str, seq: int, n
                 )
             )
         )""",
-        (workspace, group["name"], seq, now),
+        (workspace, group, seq, now),
     ).fetchall()
-    if any(row["state"] == "queued" for row in contenders) or len(contenders) >= group["max_active"]:
+    if any(row["state"] == "queued" for row in contenders) or len(contenders) >= limit:
         return {row["batch"] for row in contenders}
     return set()

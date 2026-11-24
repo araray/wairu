@@ -1586,10 +1586,15 @@ class ToolDispatcher:
             self._recorder = previous
 
     @contextmanager
-    def recorded_spending(self, guard: BudgetGuard, route: MemberRoute | CodingPool):
+    def recorded_spending(
+        self, guard: BudgetGuard, route: MemberRoute | CodingPool, *, schedule: MemberSchedule | None = None,
+    ):
         """Scope financial and route authority to the leased recorded turn."""
         if self._spend_guard is not None or self._member_route is not None or self._coding_pool is not None:
             raise UnsettledTurn("contract_changed", "The dispatcher already has a bound model route")
+        previous_schedule = self._request_schedule
+        if schedule is not None:
+            self._request_schedule = schedule
         self._spend_guard = guard
         if isinstance(route, CodingPool):
             self._coding_pool = route
@@ -1599,6 +1604,7 @@ class ToolDispatcher:
             yield
         finally:
             self._spend_guard = self._member_route = self._coding_pool = None
+            self._request_schedule = previous_schedule
 
     def attach_session(self, session_id: str) -> None:
         """Re-attach the dispatcher to a different llmcore session (F2 /resume).

@@ -57,7 +57,7 @@ from wairu.sessions.correlation import correlation_scope
 from wairu.sessions.deferred_tools import tool_schema_budget_from_config
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.session_plans import format_plan, plan_command, plan_document, plan_pin, planning_instruction, read_plan
-from wairu.sessions.spending import bind_coding_spend
+from wairu.sessions.spending import bind_coding_spend, guarded_turn_schedule
 from wairu.sessions.tool_dispatch import (
     ToolDispatcher,
     coding_loop_from_config,
@@ -1401,9 +1401,10 @@ class REPLSession:
                 )
             if spending[1].record() != opened["budget_route"]:
                 raise UnsettledTurn("contract_changed", "The configured budgeted route changed")
+        schedule = await guarded_turn_schedule(self._llmcore, receipts, spending[1]) if spending is not None else None
         with (
             dispatcher.capture(recorder) if recorder else nullcontext(),
-            dispatcher.recorded_spending(*spending) if spending is not None else nullcontext(),
+            dispatcher.recorded_spending(*spending, schedule=schedule) if spending is not None else nullcontext(),
         ):
             while True:
                 turn = await dispatcher.run_turn(

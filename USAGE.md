@@ -1309,10 +1309,14 @@ Every scheduled request must have room under both its model's route limit and
 the shared limit. The oldest eligible request in the group goes first. A model
 waiting out a provider cooldown or using all its route slots leaves other
 models eligible. The rules apply across processes that use the same Wairu
-journal and workspace, including scheduled swarm workers, council seats, and
-workflow model steps. Queued work can be cancelled before dispatch. A running
-stream holds its slot until it closes. Lowering a limit lets active calls finish
-and defers new calls until usage drops below the new limit.
+journal and workspace, including scheduled swarm workers, council seats,
+workflow model steps, and guarded recorded Lite turns. For recorded turns, the
+CLI and interactive host check groups when a turn starts or resumes. Each
+grouped model request waits before sending or reserving spend. Tool execution
+and approvals take place between slots. Queued work can be cancelled before
+dispatch. A running stream holds its slot until it closes. Lowering a limit
+lets active calls finish and defers new calls until usage drops below the new
+limit.
 
 `wairu swarm capacity list` shows active and waiting ticket counts across each
 group. `/swarm status`, the AVUI swarm view, and the JSON roster also show shared
