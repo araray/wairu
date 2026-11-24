@@ -601,7 +601,8 @@ def test_budgeted_avui_recovery_checks_ledger_before_requesting_and_committing_a
         [identity] = journal.streams(workspace, "coding")
         turn = CodingReceipts(journal, workspace, identity["id"], parent="owner")
         turn.load()
-        assert turn.interactive and turn.opened["version"] == (13 if pool else 11)
+        assert turn.interactive
+        assert turn.opened.get("task_profile_version", turn.opened["version"]) == (13 if pool else 11)
         assert turn.budget_id == budget
         assert turn.opened["profile_version"] == 7 and turn.tracks_file_instructions
         assert turn.opened["compaction"]["summary_budget"] == budget
