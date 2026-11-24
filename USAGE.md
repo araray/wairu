@@ -6004,6 +6004,12 @@ Check for effects from the interrupted turn before retrying. Headless Darwin
 reports exit code 1 and includes `terminal_mode: "interrupted"`, the
 termination reason if available, and known tool outcomes in JSON or JSONL.
 
+Darwin's interactive approval for the built-in `patch_file`, `edit_file`, and
+`write_file` tools requires an exact preview. It binds the displayed diff to
+the resolved file and its byte revision.
+If the target or its contents change while the prompt is open, Wairu rejects
+the edit and asks the model to read the current file before proposing another.
+
 ## Plugin & Tool Catalog
 
 Built-in plugins are loaded automatically; toggle them with `wairu plugin` and

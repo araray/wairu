@@ -131,6 +131,16 @@ def compute_mutation_preview(
         return MutationPreview(path=target, error=f"preview unavailable: {e}")
 
 
+def bind_mutation_revision(arguments: dict[str, Any], preview: MutationPreview) -> dict[str, Any]:
+    """Use the reviewed canonical path and pre-image at the write boundary."""
+    if preview.revision is None:
+        raise ValueError("The file preview has no revision")
+    requested = arguments.get("expected_revision")
+    if requested and requested != preview.revision:
+        raise ValueError("Stale file revision: re-read the file before editing")
+    return {**arguments, "path": preview.path, "expected_revision": preview.revision}
+
+
 def mutation_preview_is_current(tool_name: str, arguments: dict, definition: Any, preview: MutationPreview) -> bool:
     """Verify the reviewed target and its bounded pre-image before dispatch."""
     if mutation_target_path(tool_name, arguments, definition=definition) != preview.path:
@@ -310,6 +320,7 @@ def _ensure_newline(line: str) -> str:
 __all__ = [
     "MUTATING_FILE_TOOLS",
     "MutationPreview",
+    "bind_mutation_revision",
     "compute_mutation_preview",
     "mutation_target_path",
     "unified_diff_text",

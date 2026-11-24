@@ -1057,6 +1057,120 @@ class TestReplDarwinRouting:
         assert result == "tool output"
         assert executed == [{"path": "x"}]
 
+    @pytest.mark.parametrize(
+        ("name", "change"),
+        [
+            ("write_file", {"content": "reviewed\n"}),
+            ("patch_file", {"old_string": "original", "new_string": "reviewed"}),
+            ("edit_file", {"edits": [{"old": "original", "new": "reviewed"}]}),
+        ],
+    )
+    @pytest.mark.parametrize("file_changed", [False, True])
+    async def test_repl_darwin_binds_native_edit_to_reviewed_revision(
+        self, tmp_path, monkeypatch, name, change, file_changed
+    ):
+        from wairu.plugins.builtin.files import FilesPlugin
+        from wairu.plugins.builtin.shell import ShellPlugin
+        from wairu.plugins.text_edits import byte_revision
+
+        config = {"allowed_dirs": [str(tmp_path)]}
+        plugin = ShellPlugin(config) if name == "write_file" else FilesPlugin(config)
+        await plugin.initialize()
+        tool = next(item for item in plugin.get_tools() if item.name == name)
+        target = tmp_path / "document.txt"
+        target.write_text("original\n")
+        session = make_repl_session(repl_routing=True)
+
+        async def approve(definition, arguments, context):
+            assert "-original" in context.preview.diff
+            assert "+reviewed" in context.preview.diff
+            assert context.preview.revision == byte_revision(b"original\n")
+            if file_changed:
+                target.write_text("original\nuser addition\n")
+            return True
+
+        monkeypatch.setattr(session, "_repl_approve_tool", approve)
+        invoke = session._make_repl_darwin_tool_handler(tool)
+        if file_changed:
+            with pytest.raises(PermissionError, match="Stale file revision"):
+                await invoke(path=str(target), **change)
+            assert target.read_text() == "original\nuser addition\n"
+        else:
+            result = await invoke(path=str(target), **change)
+            assert result["revision"] == byte_revision(b"reviewed\n")
+            assert target.read_text() == "reviewed\n"
+
+    async def test_repl_darwin_rejects_approval_after_target_is_repointed(self, tmp_path):
+        from wairu.plugins.builtin.shell import ShellPlugin
+
+        plugin = ShellPlugin({"allowed_dirs": [str(tmp_path)]})
+        await plugin.initialize()
+        tool = next(item for item in plugin.get_tools() if item.name == "write_file")
+        original, alternate, alias = (tmp_path / name for name in ("first", "second", "alias"))
+        for path in (original, alternate):
+            path.write_text("same bytes\n")
+        alias.symlink_to(original)
+        session = make_repl_session(repl_routing=True)
+
+        async def approve(definition, arguments, context):
+            assert context.preview.path == str(original)
+            alias.unlink()
+            alias.symlink_to(alternate)
+            return True
+
+        session._repl_approve_tool = approve
+        with pytest.raises(PermissionError, match="Stale file revision"):
+            await session._make_repl_darwin_tool_handler(tool)(path=str(alias), content="replacement\n")
+        assert original.read_text() == alternate.read_text() == "same bytes\n"
+
+    @pytest.mark.parametrize("initially_exists", [False, True])
+    async def test_repl_darwin_checks_file_revision_again_at_write(
+        self, monkeypatch, tmp_path, initially_exists
+    ):
+        from wairu.plugins.builtin.shell import ShellPlugin
+        from wairu.sessions import mutation_preview
+
+        plugin = ShellPlugin({"allowed_dirs": [str(tmp_path)]})
+        await plugin.initialize()
+        tool = next(item for item in plugin.get_tools() if item.name == "write_file")
+        target = tmp_path / "document.txt"
+        if initially_exists:
+            target.write_text("original\n")
+        verify = mutation_preview.mutation_preview_is_current
+
+        def change_after_verification(*args):
+            assert verify(*args)
+            target.write_text("newest content\n")
+            return True
+
+        monkeypatch.setattr(mutation_preview, "mutation_preview_is_current", change_after_verification)
+        session = make_repl_session(repl_routing=True)
+        session._repl_approve_tool = AsyncMock(return_value=True)
+        result = await session._make_repl_darwin_tool_handler(tool)(path=str(target), content="approved\n")
+        assert "Stale file revision" in result["error"]
+        assert target.read_text() == "newest content\n"
+
+    async def test_repl_darwin_rejects_changes_to_nested_approval_arguments(self, tmp_path):
+        from wairu.plugins.builtin.files import FilesPlugin
+
+        plugin = FilesPlugin({"allowed_dirs": [str(tmp_path)]})
+        await plugin.initialize()
+        tool = next(item for item in plugin.get_tools() if item.name == "edit_file")
+        target = tmp_path / "document.txt"
+        target.write_text("original\n")
+        session = make_repl_session(repl_routing=True)
+
+        async def approve(definition, arguments, context):
+            arguments["edits"][0]["new"] = "different"
+            return True
+
+        session._repl_approve_tool = approve
+        with pytest.raises(PermissionError, match="arguments changed during review"):
+            await session._make_repl_darwin_tool_handler(tool)(
+                path=str(target), edits=[{"old": "original", "new": "reviewed"}],
+            )
+        assert target.read_text() == "original\n"
+
     async def test_repl_tool_handler_pre_tool_hook_veto(self):
         from wairu.plugins.base import ToolDefinition
 

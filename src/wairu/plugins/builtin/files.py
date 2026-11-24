@@ -58,7 +58,7 @@ from wairu.plugins.line_reader import MAX_TAIL_LINES, read_line_page
 from wairu.plugins.text_edits import (
     apply_text_edits,
     byte_revision,
-    decode_editable,
+    read_editable,
     replace_unique_text,
     write_revision,
 )
@@ -556,7 +556,7 @@ class FilesPlugin(WairuPlugin):
             return {"error": f"Not a file: {path}"}
 
         try:
-            content = decode_editable(resolved.read_bytes())
+            content = read_editable(resolved, expected_revision)
         except (OSError, ValueError) as exc:
             return {"error": f"Could not read file: {exc}"}
 
@@ -637,7 +637,7 @@ class FilesPlugin(WairuPlugin):
             return {"error": f"File not found or not a file: {path}"}
 
         try:
-            content = decode_editable(resolved.read_bytes())
+            content = read_editable(resolved, expected_revision)
         except (OSError, ValueError) as exc:
             return {"error": f"Could not read file: {exc}"}
 

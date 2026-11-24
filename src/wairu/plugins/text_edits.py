@@ -5,6 +5,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from wairu.plugins.workspace import open_canonical_file
+
 _NEWLINE = re.compile(r"\r\n|\r|\n")
 
 
@@ -44,6 +46,17 @@ def decode_editable(data: bytes) -> str:
         return data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError("Cannot make a lossless UTF-8 text edit") from exc
+
+
+def read_editable(path: Path, expected: str = "") -> str:
+    """Compute an edit only from the bytes that match its pinned revision."""
+    if not expected:
+        return decode_editable(path.read_bytes())
+    with open_canonical_file(path) as source:
+        data = source.read()
+    if byte_revision(data) != expected:
+        raise ValueError("Stale file revision: re-read the file before editing")
+    return decode_editable(data)
 
 
 def replace_unique_text(text: str, old: str, new: str) -> tuple[str, int]:

@@ -58,7 +58,7 @@ logger = logging.getLogger(__name__)
 #:   a "no" raises ("denied by user").
 #: * headless: the declarative approval policy decides; a denial raises
 #:   ("denied by approval policy").
-ApprovalStrategy = Callable[[Any, dict[str, Any]], Awaitable[None]]
+ApprovalStrategy = Callable[[Any, dict[str, Any]], Awaitable[dict[str, Any] | None]]
 
 DARWIN_INTERRUPTED_MESSAGE = (
     "Darwin stopped before returning an answer. Check for effects from this turn before retrying."
@@ -501,8 +501,9 @@ def build_darwin_tool_handler(
             ``RuntimeError('blocked by moderation: ...')``.
         approval: The per-surface :data:`ApprovalStrategy`; consulted only
             when ``tool_def.requires_approval`` and expected to RAISE
-            ``PermissionError`` to deny.  ``None`` skips the gate (caller
-            guarantees the surface has no approval concept).
+            ``PermissionError`` to deny. It can return revision-bound
+            arguments for the writer. Without a strategy, the builder skips
+            approval (the caller guarantees the surface has no approval concept).
         recorder: Optional F9 raw-result sink ``(tool_name, structured)`` —
             called on success BEFORE ``post_tool`` so records carry the dict
             shape source-extraction needs (fly passes
@@ -561,9 +562,12 @@ def build_darwin_tool_handler(
                 raise RuntimeError(f"blocked by moderation: {decision.reason}")
 
         # 4. Approval — the final gate on the EXACT call about to execute.
+        execution_arguments = arguments
         if getattr(tool_def, "requires_approval", False) and approval is not None:
             try:
-                await approval(tool_def, arguments)
+                bound = await approval(tool_def, arguments)
+                if bound is not None:
+                    execution_arguments = bound
             except PermissionError:
                 _emit_outcome(on_outcome, name, False, False)
                 raise
@@ -571,7 +575,7 @@ def build_darwin_tool_handler(
         # 5. Execute.
         from wairu.sessions.tool_dispatch import execute_tool
 
-        result = await execute_tool(tool_def, arguments)
+        result = await execute_tool(tool_def, execution_arguments)
         ok = bool(result.get("success"))
         structured = result.get("result")
 

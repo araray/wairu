@@ -109,6 +109,7 @@ from wairu.sessions.managed_jobs import (
 from wairu.sessions.mutation_preview import (
     MUTATING_FILE_TOOLS,
     MutationPreview,
+    bind_mutation_revision,
     compute_mutation_preview,
     mutation_preview_is_current,
     mutation_target_path,
@@ -4196,17 +4197,16 @@ class ToolDispatcher:
                     context.review_arguments = review_arguments(managed_review)
                 if (preview and preview.revision is not None and tool_source is None
                         and "expected_revision" in (getattr(tool_def, "parameters", {}) or {})):
-                    requested = execution_arguments.get("expected_revision")
-                    if requested and requested != preview.revision:
+                    try:
+                        execution_arguments = bind_mutation_revision(execution_arguments, preview)
+                    except ValueError as exc:
                         if recorder:
                             recorder.tool_event("call.blocked", ref)
                         round_results.append({
                             "tool_name": call["name"], "call_id": call["id"], "success": False,
-                            "result": None, "error": "Stale file revision: re-read the file before editing",
+                            "result": None, "error": str(exc),
                         })
                         continue
-                    execution_arguments = {**execution_arguments, "path": preview.path,
-                                           "expected_revision": preview.revision}
                     expected_post = preview.proposed_revision
                 if recorder:
                     recorder.tool_event("approval.requested", ref)
