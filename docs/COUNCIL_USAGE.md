@@ -1,0 +1,42 @@
+# Council spending and usage
+
+`wairu council usage ID` reads a recorded council in the current workspace.
+`/council usage ID` opens the same view in AVUI and the REPL. `--round N`
+selects one round. `--attempts` includes individual request receipts or
+observed replies. All of these reads are local.
+
+## Metered councils
+
+Attempt ownership in the shared ledger binds the council, brief revision,
+round, voting seat or facilitator, and host retry. Wairu groups those
+receipts by participant and sums the council's own amounts in nanoUSD.
+
+| Field | Meaning |
+|---|---|
+| `settled` | Sum calculated from reported token usage at the quote's pinned tariff. Includes an overrun when a usage receipt exceeds its quote. |
+| `held` | Reserved, started and unknown attempt ceilings still held in the ledger. |
+| `unconfirmed_hold` | Portion of `held` attributable to started or unknown attempts. |
+| `input_tokens`, `output_tokens`, `usage_samples` | Tokens and sample count from the usage receipts available for the selected scope. |
+| `states` | Counts by current ledger state. A released reservation has no remaining hold. |
+
+An interrupted request can still have a hold after a retry settles. The retry
+occupies its own receipt, while both receipts remain linked to the same seat
+and round. Provider invoices and discounts may use their own accounting.
+
+Every new metered memo includes `spend` as observed when its closing round
+sealed or when an operator ended a paused run. The existing `budget` field
+shows the shared budget at the same observation. `council usage` projects the
+current receipts and the journal cursor, so a later settlement can appear in
+the usage view while the sealed memo still records the original liability.
+
+## Councils without a budget
+
+The usage view counts token quantities from recorded replies, including a
+facilitator reply when present. A ballot carried forward references its
+original response. Currency fields are `null` for an unmetered council.
+`--attempts` shows the recorded reply sequences and states in this case.
+
+Qualification includes two councils sharing a real local ledger, a killed
+synthesis, an authorized retry, a later settlement, an older unmetered
+journal and the AVUI inspection command. Provider responses in these cases
+come from local fixtures.

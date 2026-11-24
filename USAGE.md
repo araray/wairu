@@ -2665,6 +2665,17 @@ wairu council run --method paired \
 Use `--preview-roster` to inspect the method's planned calls and pricing.
 Use the same flags with `/council run` in AVUI. [Decision methods](docs/COUNCIL_DECISION_METHODS.md)
 
+### Inspect a council's spend
+
+```sh
+wairu council usage ID
+wairu council usage ID --round 2 --attempts
+```
+
+Use `/council usage ID` in AVUI or the classic REPL. The report shows this
+council's settled charges, holds and known tokens. Add `--attempts` to see
+the routes and states of individual requests. [Spending contract](docs/COUNCIL_USAGE.md)
+
 ### Open a named follow-up poll
 
 Use a closed council as the parent. A poll freezes one question, the options,

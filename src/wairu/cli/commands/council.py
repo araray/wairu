@@ -56,6 +56,12 @@ from wairu.sessions.council_sources import (
     select_claim_pair,
     source_origin,
 )
+from wairu.sessions.council_usage import (
+    council_budget_snapshot,
+    format_council_usage,
+    read_council_usage,
+    spend_line,
+)
 from wairu.sessions.council_workgroups import prepare_workgroup, read_workgroups, save_workgroup
 from wairu.sessions.journal import (
     CoordinatorBusy,
@@ -180,6 +186,23 @@ def show(council_id: str) -> None:
     """Read a completed memo or partial seat receipts without consulting a model."""
     try:
         typer.echo(json.dumps(recorded_memo(council_id), ensure_ascii=False, indent=2))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+def _workspace_usage(council_id: str, number: int | None, details: bool) -> dict:
+    return read_council_usage(default_journal(), str(Path.cwd().resolve()), council_id, number=number, details=details)
+
+
+@app.command("usage")
+def usage(
+    council_id: str,
+    number: int | None = typer.Option(None, "--round", min=1),
+    details: bool = typer.Option(False, "--attempts", help="Include individual metered attempts or observed replies."),
+) -> None:
+    """Inspect local spend and known token usage for one recorded council."""
+    try:
+        typer.echo(json.dumps(_workspace_usage(council_id, number, details), ensure_ascii=False, indent=2))
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
@@ -921,7 +944,7 @@ async def _continue_council(
                             from wairu.sessions.spending import BudgetLedger
 
                             ledger = BudgetLedger(writer.journal, writer.workspace)
-                            replay["budget"] = await asyncio.to_thread(ledger.status, budget)
+                            replay.update(await asyncio.to_thread(council_budget_snapshot, ledger, budget, writer.id))
                         return await _close_council(
                             writer, replay, trace_file,
                             trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
@@ -1658,6 +1681,8 @@ def format_memo(report: dict) -> str:
             if support.get("diversity_shortfall"):
                 lines.append(f"{option} has a seat majority with insufficient distinct model identities.")
     lines.append(f"Recommendation · {report['recommendation'] or 'unresolved'}")
+    if spend := report.get("spend"):
+        lines.append(spend_line(spend))
     prefix = "workspace" if report.get("source_workspace") else "git"
     if identifier := report.get("council_id"):
         lines.append(f"Council ID · {identifier}")
@@ -1702,7 +1727,7 @@ def _council_context(tokens):
     verb, *values = tokens
     cmd = get_command(app).commands.get(verb)
     if cmd is None:
-        raise ValueError("Use /council run, poll, polls, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list or show")
+        raise ValueError("Use /council run, poll, polls, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list, show or usage")
     try:
         context = cmd.make_context(f"/council {verb}", values, help_option_names=[])
     except Exception as exc:
@@ -1764,6 +1789,7 @@ async def council_command(
             "Use /council show ID to get the active round and its pause command. "
             "Use /council poll PARENT NAME --question TEXT --option A --option B --preview for a named follow-up. "
             "Use --method single, self-critique, paired or facilitated to select a fixed decision method. "
+            "Use /council usage ID to inspect spend and token usage for one council. "
             "Add --evidence-requests to a run and use /council requests ID to reopen its sealed requests. "
             "Use /council workgroup PARENT NAME --member SEAT --invite NAME=PROVIDER/MODEL to appoint future voters. "
             "/council workgroups PARENT lists them. Use --workgroup NAME when opening a poll. "
@@ -1865,6 +1891,8 @@ async def council_command(
             return "\n".join(lines)
         if verb == "show":
             return format_memo(await asyncio.to_thread(recorded_memo, context.params["council_id"]))
+        if verb == "usage":
+            return format_council_usage(await asyncio.to_thread(_workspace_usage, **context.params))
         if verb == "pause":
             receipt = await pause_options(session=session, **context.params)
             return f"Round {receipt['round']} paused at #{receipt['pause_seq']} · {receipt['council_id']}"

@@ -52,6 +52,7 @@ from wairu.sessions.council_sources import (
     MIXED_SCHEMA, WORKSPACE_SCHEMA, WORKSPACE_SOURCE_PROTOCOL, bind_citations, granted_references,
     mixed_sources, passage_type, scoped_ballots, scoped_material, source_origin,
 )
+from wairu.sessions.council_usage import council_budget_snapshot, council_owner_prefix
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest, default_journal
 from wairu.sessions.spending import BudgetGuard, BudgetLedger, require_guarded_chat
 from wairu.sessions.swarm_routes import pool_grant
@@ -704,7 +705,7 @@ async def deliberate(
         ledger = BudgetLedger(
             writer.journal if writer else default_journal(),
             writer.workspace if writer else str(Path.cwd().resolve()),
-            owner_limit=(f"council/{council_id}/", item_budget_nusd) if item_budget_nusd is not None else None,
+            owner_limit=(council_owner_prefix(council_id), item_budget_nusd) if item_budget_nusd is not None else None,
         )
         balance = await asyncio.to_thread(ledger.status, budget_id)
         output_limit = min(1200, balance["output_token_limit"])
@@ -1083,7 +1084,7 @@ async def deliberate(
     async def guard_for(owner: str) -> BudgetGuard | None:
         if budget_id:
             return await asyncio.to_thread(
-                ledger.bind, budget_id, f"council/{council_id}/{owner_prefix}{owner}"
+                ledger.bind, budget_id, f"{council_owner_prefix(council_id)}{owner_prefix}{owner}"
             )
         return None
 
@@ -1369,7 +1370,7 @@ async def deliberate(
                 decision["owner_decision"] = intent
             seal["decision"] = decision
             if budget_id:
-                seal["budget"] = await asyncio.to_thread(ledger.status, budget_id)
+                seal.update(await asyncio.to_thread(council_budget_snapshot, ledger, budget_id, council_id))
         if writer or trace:
             accepted = await publish(
                 f"seal-{number}",
@@ -1409,7 +1410,7 @@ async def deliberate(
     if len(history) > 1:
         report["rounds"] = history
     if budget_id:
-        report["budget"] = await asyncio.to_thread(ledger.status, budget_id)
+        report.update(await asyncio.to_thread(council_budget_snapshot, ledger, budget_id, council_id))
         report["council_id"] = council_id
     if evidence:
         report["review_evidence"] = evidence

@@ -34,6 +34,11 @@ and pricing when available. `--expect-roster` pins that plan and
 has the authority of its final assessment. Ordinary council votes and the
 facilitated method use the quorum and model-diversity rules.
 
+The memo shows the council's locally settled spend and remaining holds
+alongside the workspace budget. `wairu council usage ID --attempts` shows
+the settled and unconfirmed attempts. Use `--round N` to isolate a
+single stage for comparison. [Spending and usage contract](COUNCIL_USAGE.md)
+
 ## Recovery and comparison
 
 `wairu council show ID` reopens the memo and every sealed earlier stage.

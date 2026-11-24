@@ -134,37 +134,44 @@ class BudgetLedger:
                 breached |= state == "overrun"
         return held, spent, breached
 
-    def status(self, budget: str, *, attempts: bool = False) -> dict:
+    def status(self, budget: str, *, attempts: bool = False, owner_prefix: str | None = None) -> dict:
         with self.journal.transaction() as db:
             db.execute("BEGIN")
-            row = self._budget(db, budget)
-            held, spent, breached = self._totals(db, budget)
-            summary = {
-                "budget_id": budget,
-                "unit": "nanoUSD",
-                "limit": row["cap"],
-                "held": held,
-                "settled": spent,
-                "available": 0 if breached else max(0, row["cap"] - held - spent),
-                "output_token_limit": row["output_limit"],
-                "quote_breached": breached,
-            }
-            if attempts:
-                summary["attempts"] = [
-                    {
-                        "id": r["attempt"],
-                        "owner": r["owner"],
-                        "state": r["state"],
-                        "ceiling": r["ceiling"],
-                        "quote": json.loads(r["quote"]),
-                        "receipt": json.loads(r["receipt"]) if r["receipt"] else None,
-                        "settled": int(r["amount"]) if r["amount"] is not None else None,
-                    }
-                    for r in db.execute(
-                        "SELECT * FROM spend_attempts WHERE budget=? ORDER BY rowid", (budget,)
-                    )
-                ]
-            return summary
+            return self.status_in(db, budget, attempts=attempts, owner_prefix=owner_prefix)
+
+    def status_in(self, db, budget: str, *, attempts: bool = False, owner_prefix: str | None = None) -> dict:
+        """Read the shared balance and optionally project operation-scoped attempt receipts."""
+        row = self._budget(db, budget)
+        held, spent, breached = self._totals(db, budget)
+        summary = {
+            "budget_id": budget,
+            "unit": "nanoUSD",
+            "limit": row["cap"],
+            "held": held,
+            "settled": spent,
+            "available": 0 if breached else max(0, row["cap"] - held - spent),
+            "output_token_limit": row["output_limit"],
+            "quote_breached": breached,
+        }
+        if attempts:
+            query = "SELECT * FROM spend_attempts WHERE budget=?"
+            params = (budget,)
+            if owner_prefix is not None:
+                query += " AND substr(owner,1,?)=?"
+                params += (len(owner_prefix), owner_prefix)
+            summary["attempts"] = [
+                {
+                    "id": r["attempt"],
+                    "owner": r["owner"],
+                    "state": r["state"],
+                    "ceiling": r["ceiling"],
+                    "quote": json.loads(r["quote"]),
+                    "receipt": json.loads(r["receipt"]) if r["receipt"] else None,
+                    "settled": int(r["amount"]) if r["amount"] is not None else None,
+                }
+                for r in db.execute(query + " ORDER BY rowid", params)
+            ]
+        return summary
 
     def bind(self, budget: str, owner: str, *, attempt_limit: int | None = None) -> BudgetGuard:
         with self.journal.transaction() as db:

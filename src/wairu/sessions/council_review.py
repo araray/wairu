@@ -15,6 +15,7 @@ from wairu.sessions.council_decision import (
 )
 from wairu.sessions.council_evidence_requests import REQUEST_PROTOCOL, sealed_requests
 from wairu.sessions.council_sources import WORKSPACE_SOURCE_PROTOCOL, packet_at
+from wairu.sessions.council_usage import council_owner_prefix
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
 
 
@@ -530,8 +531,9 @@ class CouncilReview:
                     "workflow", "finding_review", "poll", "decision_method"):
             if key in self.opened:
                 result[key] = self.opened[key]
-        if "budget" in last["body"]:
-            result["budget"] = last["body"]["budget"]
+        for key in ("budget", "spend"):
+            if key in last["body"]:
+                result[key] = last["body"][key]
         if awaiting:
             result.update(
                 status="awaiting_owner",
@@ -594,7 +596,9 @@ class CouncilReview:
         if not owners or self.writer is None:
             return []
         ledger = BudgetLedger(self.writer.journal, self.writer.workspace)
-        attempts = ledger.status(self.opened["budget_id"], attempts=True)["attempts"]
+        attempts = ledger.status(
+            self.opened["budget_id"], attempts=True, owner_prefix=council_owner_prefix(self.council_id),
+        )["attempts"]
         return [row for row in attempts if row["owner"] in owners]
 
     def command_event(self, operation: str) -> dict | None:

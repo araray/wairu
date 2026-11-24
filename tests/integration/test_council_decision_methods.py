@@ -162,6 +162,9 @@ def test_matched_decision_methods_on_the_same_migration_evidence(comparison, met
     ledger = cli("budget", "show", budget, "--attempts")
     assert ledger["held"] == 0 and ledger["settled"] > 0 and len(ledger["attempts"]) == calls
     assert all(row["state"] == "settled" for row in ledger["attempts"])
+    spend = memo["spend"]
+    assert (spend["settled"], spend["held"], spend["states"]) == (ledger["settled"], 0, {"settled": calls})
+    assert spend["input_tokens"] == sum(row["receipt"]["usage"]["prompt_tokens"] for row in ledger["attempts"])
     assert cli("council", "show", memo["council_id"]) == memo
     assert len(script.phases) == calls
 
@@ -187,7 +190,8 @@ def test_incomplete_facilitation_closes_without_followup_ballots(comparison):
 
 
 def test_synthesis_recovers_only_the_authorized_call_with_identical_inputs(comparison):
-    script, cli, args, start, _, _ = comparison
+    script, cli, args, start, budget, _ = comparison
+    other = cli(*args("single"))
     stopped, release = script.cut = Event(), Event()
     with start(*args("paired")) as process:
         try:
@@ -197,14 +201,24 @@ def test_synthesis_recovers_only_the_authorized_call_with_identical_inputs(compa
                 os.killpg(process.pid, signal.SIGKILL)
             process.communicate(timeout=10)
             release.set()
-    [row] = cli("council", "list")
+    [row] = [row for row in cli("council", "list") if row["id"] != other["council_id"]]
     identifier = row["id"]
     pending = cli("council", "show", identifier)
     assert pending["decision_method"] == "paired"
+    live = cli("council", "usage", identifier, "--attempts")
+    assert not live["closed"] and live["through_seq"] == pending["through_seq"]
+    assert live["held"] > 0 and live["unconfirmed_hold"] == live["held"] and live["usage_samples"] == 2
+    assert [row["round"] for row in live["attempts"]] == [1, 1, 2]
+    assert live["settled"] + other["spend"]["settled"] == cli("budget", "show", budget)["settled"]
     assert "unconfirmed outcome" in cli("council", "resume", identifier, expect=2)
     memo = cli("council", "resume", identifier, "--retry-unknown-at", str(pending["through_seq"]))
     assert memo["recommendation"] == "replay-writes" and len(memo["rounds"]) == 2
-    assert script.phases == [("independent_drafts", PRIMARY), ("independent_drafts", CRITIC),
+    assert memo["spend"]["held"] == live["held"] and memo["spend"]["usage_samples"] == 3
+    usage = cli("council", "usage", identifier, "--round", "2", "--attempts")
+    assert usage["closed"] and [row["request_attempt"] for row in usage["attempts"]] == [1, 2]
+    assert usage["settled"] + live["settled"] == memo["spend"]["settled"]
+    assert memo["budget"]["settled"] == other["spend"]["settled"] + memo["spend"]["settled"]
+    assert script.phases == [("assessment", PRIMARY), ("independent_drafts", PRIMARY), ("independent_drafts", CRITIC),
                              ("synthesis", PRIMARY), ("synthesis", PRIMARY)]
     assert script.syntheses[0] == script.syntheses[1]
 
@@ -221,6 +235,11 @@ def test_avui_stages_a_pinned_self_critique_before_dispatch(comparison):
         peer.send(b"\r")
         peer.terminal(b"Recommendation")
         peer.terminal(b"replay-writes")
+        peer.terminal(b"Council ID")
+        [row] = cli("council", "list")
+        peer.send(f"/council usage {row['id']} --round 2 --attempts\r".encode())
+        peer.terminal(b"Council usage")
+        peer.terminal(b"Known tokens")
         peer.send(b"/quit\r")
         assert peer.process.wait(timeout=15) == 0
     [row] = cli("council", "list")
