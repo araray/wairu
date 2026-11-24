@@ -3429,6 +3429,15 @@ coverage. `/status` shows the selected and last observed routes, engine,
 workspace, context and session state. `/help` lists commands alphabetically
 and `/help model` shows the complete model command syntax.
 
+`/usage account [INSTANCE]` explicitly queries an account balance through
+the named DeepSeek, Moonshot API or Poe provider. Omit the instance on a direct
+route to use the selected provider. The report shows provider-reported
+currency amounts or points and the observation time. Plain `/usage` and
+`/status` still work offline. Kimi Code plan quotas need their own sign-in
+integration. [DeepSeek balance](https://api-docs.deepseek.com/api/get-user-balance/) ·
+[Moonshot balance](https://platform.kimi.ai/docs/api/balance) ·
+[Poe points](https://creator.poe.com/api-reference/getCurrentBalance)
+
 In AVUI, you can run `/status` or `/usage` while a response streams or a
 tool waits for approval. `/usage last` shows the current turn's settled calls
 so far. `/usage run` also shows available, held and settled amounts when the

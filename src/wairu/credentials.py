@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from ipaddress import ip_address
 from typing import Any
@@ -301,6 +302,23 @@ def llmcore_credential_options(create: Any, *, session_keys: SessionProviderKeys
             return None
 
     return {"provider_api_key_resolver": resolve}
+
+
+@asynccontextmanager
+async def open_provider_instance(name: str, settings: dict, *, session_keys: SessionProviderKeys | None = None):
+    """Construct one configured provider for inspection without changing the live client."""
+    from llmcore.api import LLMCore
+    from llmcore.providers.manager import ProviderManager
+
+    resolver = llmcore_credential_options(LLMCore.create, session_keys=session_keys).get("provider_api_key_resolver")
+    manager = ProviderManager(
+        {"providers": {name: settings}, "llmcore.default_provider": name},
+        **({"api_key_resolver": resolver} if resolver else {}),
+    )
+    try:
+        yield manager.get_provider(name)
+    finally:
+        await manager.close_providers()
 
 
 def _load_provider_config(session: Any) -> Any:

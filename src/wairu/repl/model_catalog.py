@@ -133,27 +133,17 @@ def _text_models(details, namespaces):
 
 
 async def _fetch(name, settings, *, session_keys=None):
-    from llmcore.api import LLMCore
     from llmcore.providers.base import adapter_name
-    from llmcore.providers.manager import ProviderManager
 
-    from wairu.credentials import llmcore_credential_options, require_compatible_provider_key
+    from wairu.credentials import open_provider_instance, require_compatible_provider_key
 
     adapter = _adapter(name, settings)
-    resolver = llmcore_credential_options(LLMCore.create, session_keys=session_keys).get("provider_api_key_resolver")
-    manager = ProviderManager(
-        {"providers": {name: settings}, "llmcore.default_provider": name},
-        **({"api_key_resolver": resolver} if resolver else {}),
-    )
-    try:
-        instance = manager.get_provider(name)
+    async with open_provider_instance(name, settings, session_keys=session_keys) as instance:
         require_compatible_provider_key(instance)
         async with asyncio.timeout(_DISCOVERY_TIMEOUT):
             details = await _list_models(instance, adapter, settings)
         namespaces = dict.fromkeys((adapter, adapter_name(instance), name))
         return _text_models(details, namespaces)
-    finally:
-        await manager.close_providers()
 
 
 def _listing_problem(exc):

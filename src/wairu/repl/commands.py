@@ -1859,10 +1859,11 @@ class REPLCommandHandler:
 
     @command(
         "usage",
-        options=("session", "run", "last"),
+        options=("session", "run", "last", "account"),
         help=(
             "Show token, caching, context and cost coverage\n"
-            "/usage [session|run|last]    Saved conversation, process, or latest turn"
+            "/usage [session|run|last]    Saved conversation, process, or latest turn\n"
+            "/usage account [INSTANCE]  Query the provider for an account balance"
         ),
     )
     async def _cmd_usage(self, args: str) -> bool:

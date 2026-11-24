@@ -267,6 +267,15 @@ async def test_live_statistics_leave_the_active_stream_and_task_intact():
     session = ReviewSession()
     session.active_engine = "lite"
     session.get_session_info = lambda: {"session_id": "owner", "provider": "fixture", "model": "text"}
+
+    async def get_balance():
+        return {"is_available": True, "balance_infos": [{"currency": "USD", "total_balance": "14.00"}]}
+
+    session._llmcore = SimpleNamespace(
+        config={"providers": {"fixture": {"type": "deepseek"}}},
+        get_available_providers=lambda: ["fixture"],
+        get_provider=lambda name: SimpleNamespace(get_balance=get_balance),
+    )
     session._tool_dispatcher = SimpleNamespace(
         usage_tally=tally, session_id="owner", inspect_tool_catalog=lambda: ([{
             "name": "read_file_lines", "source": "files", "exposure": "persona blocked",
@@ -313,6 +322,9 @@ async def test_live_statistics_leave_the_active_stream_and_task_intact():
         block = host.streaming_block
         await inspect("/status", "Activity · Receiving a response")
         emitter = EventEmitter(lambda: 1, VirtualClock(), "statistics-test")
+        backend.push_event(emitter.emit("input.key.pressed", {"key": "Escape", "repeat": False}))
+        await wait_for(lambda: host._stream_report is None)
+        await inspect("/usage account", "Available balance · USD · 14.00")
         backend.push_event(emitter.emit("input.key.pressed", {"key": "Escape", "repeat": False}))
         await wait_for(lambda: host._stream_report is None)
         await inspect("/tools explain read_file_lines", "Catalog · persona blocked")

@@ -1,4 +1,4 @@
-"""Read-only, locally sourced usage and runtime state for interactive clients."""
+"""Usage and runtime state for interactive clients."""
 
 from __future__ import annotations
 
@@ -30,9 +30,14 @@ class TerminalActivity:
 
 async def usage_rows(session, args: str = "", *, activity: TerminalActivity | None = None) -> Rows:
     """Load independent saved-history and live dispatch counters."""
+    fields = args.split()
+    if fields and fields[0].lower() == "account" and len(fields) <= 2:
+        from wairu.repl.account_balance import account_balance_rows
+
+        return await account_balance_rows(session, fields[1] if len(fields) == 2 else None)
     scope = args.strip().lower()
     if scope not in {"", "session", "run", "last"}:
-        raise ValueError("Usage: /usage [session|run|last]")
+        raise ValueError("Usage: /usage [session|run|last] or /usage account [INSTANCE].")
 
     current_turn_meter = activity.current_turn_meter if activity else None
     live = _live_usage_rows(session, scope, current_turn_meter) if scope in {"", "run", "last"} else []
@@ -61,6 +66,7 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
     if scope in {"", "session"}:
         rows.append(("Last context", await _last_context(client, saved_id)))
         rows.append(("Provider quota", "Unavailable in local usage"))
+        rows.append(("Provider balance lookup", "/usage account [INSTANCE]"))
     return rows
 
 
