@@ -94,11 +94,31 @@ def validate_plan_criteria(criteria):
             raise ValueError("Each plan criterion needs one to eight distinct verifier check names")
 
 
+def _validate_council_source(source):
+    hashes = ("memo_sha256", "seal_sha256")
+    if (
+        not isinstance(source, dict)
+        or set(source) != {"id", "memo_seq", "memo_sha256", "seal_seq", "seal_sha256", "status", "recommendation", "option"}
+        or not isinstance(source["id"], str) or not re.fullmatch(r"[a-f0-9]{32}", source["id"])
+        or any(not isinstance(source[key], str) or not re.fullmatch(r"[a-f0-9]{64}", source[key]) for key in hashes)
+        or any(type(source[key]) is not int for key in ("seal_seq", "memo_seq"))
+        or not 1 <= source["seal_seq"] < source["memo_seq"]
+        or source["status"] not in ("advisory", "unresolved")
+        or not isinstance(source["option"], str) or not source["option"]
+        or (source["recommendation"] is not None and not isinstance(source["recommendation"], str))
+        or (source["status"] == "advisory") != (source["recommendation"] is not None)
+    ):
+        raise ValueError("Invalid council plan provenance")
+
+
 def _proposal_payload(view):
     payload = {"markdown": view["markdown"]}
     if "criteria" in view:
         validate_plan_criteria(view["criteria"])
         payload["criteria"] = view["criteria"]
+    if "council" in view:
+        _validate_council_source(view["council"])
+        payload["council"] = view["council"]
     return payload
 
 
@@ -151,14 +171,13 @@ def read_plan_in(db, workspace, session):
         proposal = json.loads(candidate["body"])
         if proposal["digest"] != view["digest"]:
             raise JournalConflict("The reviewed plan differs from its proposal")
-        view.update({key: proposal[key] for key in ("markdown", "turn", "step", "call_id")})
-        if "criteria" in proposal:
-            view["criteria"] = proposal["criteria"]
+        view.update({key: proposal[key] for key in ("markdown", "turn", "step", "call_id", "criteria", "council")
+                     if key in proposal})
     if revision:
         try:
             digest = contract_digest(_proposal_payload(view))
         except ValueError as exc:
-            raise JournalConflict("The recorded plan criteria are invalid") from exc
+            raise JournalConflict("The recorded plan proposal is invalid") from exc
         if digest != view["digest"]:
             raise JournalConflict("The recorded plan content differs from its digest")
     return view
@@ -327,6 +346,27 @@ def _submitted_proposal(args, *, criteria_allowed):
     raise ValueError("Submit up to 16 KiB of Markdown beginning with a level-one heading")
 
 
+def publish_council_plan_in(journal, db, workspace, session, view, *, markdown, source, plan_at):
+    """Publish a memo-derived proposal under the same read-only plan fence."""
+    from wairu.sessions.coding_receipts import pending_interactive_in
+
+    payload = _submitted_proposal({"markdown": markdown}, criteria_allowed=False)
+    payload = _proposal_payload({**payload, "council": source})
+    digest = contract_digest(payload)
+    if view.get("digest") == digest:
+        return view
+    if plan_at is None and view.get("revision"):
+        raise JournalConflict("The session already has a plan. Inspect it before replacing it with --plan-at CURSOR.")
+    if plan_at is not None and plan_at != view["at"]:
+        raise JournalConflict("The session plan changed. Use /plan show to inspect the current plan.")
+    if pending := pending_interactive_in(db, workspace, session):
+        raise JournalConflict(f"Resume recorded turn {pending} before changing the plan")
+    _protect_plan_mode(db)
+    body = {"state": "review", "revision": view["at"] + 1, "digest": digest, **payload}
+    _append(journal, db, workspace, session, view, "plan.proposed", body)
+    return read_plan_in(db, workspace, session)
+
+
 async def record_plan_proposal(receipts, step, call):
     from wairu.sessions.coding_receipts import pending_interactive_in
     from wairu.sessions.turn_cancellation import require_no_cancel
@@ -338,6 +378,8 @@ async def record_plan_proposal(receipts, step, call):
         raise ValueError("This turn already published its plan. The operator can request changes.")
     if plan_pin(view) != receipts.opened.get("plan_policy"):
         raise JournalConflict("Plan mode changed before proposal publication")
+    if "council" in view:
+        payload["council"] = view["council"]
     revision = view["at"] + 1
     address = {"revision": revision, "digest": contract_digest(payload)}
     body = {
@@ -397,4 +439,4 @@ def format_plan(view):
 
 
 def plan_address(view):
-    return {key: view[key] for key in ("id", "at", "state", "revision", "digest", "criteria") if key in view}
+    return {key: view[key] for key in ("id", "at", "state", "revision", "digest", "criteria", "council") if key in view}

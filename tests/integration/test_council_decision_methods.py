@@ -124,11 +124,11 @@ def comparison(tmp_path, monkeypatch):
             return subprocess.Popen([str(entry), *root, *values], env=env, cwd=workspace, start_new_session=True,
                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
-        def terminal():
+        def terminal(*extra):
             from replacement_interactive import Peer
 
             launch = [str(entry), *root, "run", "--engine", "lite", "--tui-backend", "avui", "--session", "method-owner",
-                      "--provider", "deepseek", "--model", PRIMARY]
+                      "--provider", "deepseek", "--model", PRIMARY, *extra]
             return Peer(launch, {**env, "TERM": "xterm-256color"}, workspace, 55, tmp_path / "method.log")
 
         yield script, cli, args, start, budget, terminal
@@ -226,7 +226,7 @@ def test_synthesis_recovers_only_the_authorized_call_with_identical_inputs(compa
 def test_avui_stages_a_pinned_self_critique_before_dispatch(comparison):
     pytest.importorskip("avui")
     script, cli, args, _, _, terminal = comparison
-    with terminal() as peer:
+    with terminal("--record-turns") as peer:
         peer.terminal(b"Enter sends")
         command = shlex.join(["/council", *args("self-critique")[1:], "--preview-roster"])
         peer.send((command + "\r").encode())
@@ -240,6 +240,13 @@ def test_avui_stages_a_pinned_self_critique_before_dispatch(comparison):
         peer.send(f"/council usage {row['id']} --round 2 --attempts\r".encode())
         peer.terminal(b"Council usage")
         peer.terminal(b"Known tokens")
+        preview = cli("council", "plan", row["id"], "--session", "method-owner")
+        peer.send(f"/council plan {row['id']}\r".encode())
+        peer.terminal(b"Stage for plan review")
+        peer.send(f"/council plan {row['id']} --at {preview['council']['memo_seq']}\r".encode())
+        peer.terminal(b"Plan ready for review.")
+        persisted = cli("council", "plan", row["id"], "--session", "method-owner")
+        assert persisted["plan_at"] == 1 and persisted["council"] == preview["council"]
         peer.send(b"/quit\r")
         assert peer.process.wait(timeout=15) == 0
     [row] = cli("council", "list")

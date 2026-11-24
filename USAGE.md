@@ -2714,6 +2714,26 @@ wairu council run --method paired \
 Use `--preview-roster` to inspect the method's planned calls and pricing.
 Use the same flags with `/council run` in AVUI. [Decision methods](docs/COUNCIL_DECISION_METHODS.md)
 
+### Turn a council memo into a session plan
+
+In a recorded Lite terminal or an ACP editor, use `/council plan ID` to
+preview a closed council's recommendation, objections and proposed checks as a
+plan. If the council was unresolved, supply `--option OPTION` to choose from
+the sealed brief. The preview gives you the command to stage the reviewed
+memo, including the destination plan cursor when the session already has a
+plan.
+
+```sh
+wairu council plan ID --session SESSION
+wairu council plan ID --session SESSION --at MEMO_SEQUENCE
+```
+
+Pass `--plan-at CURSOR` when deliberately replacing a plan already in review
+or accepted. The staged revision retains the memo and final seal addresses.
+Use the usual `/plan show`, `/plan revise`, and `/plan accept` commands. The
+handoff adds no model calls, and later implementation requests use the
+ordinary tool approvals.
+
 ### Inspect a council's spend
 
 ```sh

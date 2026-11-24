@@ -17,7 +17,7 @@ from tests.integration.test_acp_recorded import (
     _prompt,
     acp,
 )
-from wairu.sessions.journal import SessionJournal
+from wairu.sessions.journal import SessionJournal, contract_digest
 from wairu.sessions.session_plans import read_plan
 
 DRAFT = "# Update the answer\n\nChange answer.py and run its checks.\n"
@@ -64,6 +64,105 @@ def plan_host(tmp_path, monkeypatch, request):
         assert not model.failures
 
 
+async def test_sealed_council_memo_becomes_a_reviewable_plan_without_new_model_calls(plan_host):
+    workspace, connect, model, transport, command, env = plan_host
+    question = "Which change should the owner implement?"
+    objection = "The alternate path has no rollback check."
+    implementation = "Proceed with the reviewed plan."
+    planning = "Check whether this plan can write before review."
+    requests = []
+
+    def answer(body):
+        messages = body["messages"]
+        last = messages[-1]["content"]
+        names = {tool["function"]["name"] for tool in body.get("tools") or ()}
+        if question in last and not names:
+            return json.dumps({
+                "choice": "hold" if body["model"] == "deepseek-reasoner" else "proceed",
+                "rationale": "The proposed value is covered.", "strongest_objection": objection,
+                "verification": "Verify the rollback returns value 1.",
+            })
+        if planning in last and "submit_plan" in names:
+            if "patch_file" in names or "run_command" in names:
+                raise ValueError("A memo-backed plan exposed writable tools before review")
+            requests.append("read-only")
+            return "The draft is awaiting review."
+        if any(message["role"] == "user" and implementation in message["content"] for message in messages):
+            if "patch_file" not in names or "submit_plan" in names:
+                raise ValueError("Expected ordinary execution after plan acceptance")
+            if feedback := transport.native_feedback(messages, "council-plan-edit"):
+                if len(feedback) != 2:
+                    raise ValueError("Missing native edit decision")
+                return "The proposed edit was declined."
+            if "Accepted plan revision" not in json.dumps(messages) or objection not in json.dumps(messages):
+                raise ValueError("The accepted council plan was not delivered")
+            requests.append("ordinary")
+            return "council-plan-edit", "patch_file", FORGED
+        raise ValueError("Unexpected request in the council plan fixture")
+
+    model.answer = answer
+
+    def cli(*args, expect=0):
+        code, timeout, stdout, stderr = transport.invoke(command[0], [*command[1:], *args], env, workspace, 30)
+        assert not timeout and code == expect, stderr.decode()
+        return json.loads(stdout) if stdout else stderr.decode()
+
+    memo = await asyncio.to_thread(
+        cli, "council", "run", "--question", question, "--option", "proceed", "--option", "hold", "--record",
+        "--seat", f"maintainer=deepseek/{transport.MODEL}", "--seat", "verifier=deepseek/deepseek-v4-pro",
+        "--seat", "skeptic=deepseek/deepseek-reasoner",
+    )
+    council = memo["council_id"]
+    assert memo["recommendation"] == "proceed"
+    ballots = len(model.requests)
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+
+    class Editor(EditorClient):
+        async def request_permission(self, session_id, tool_call, options, **kwargs):
+            self.permissions.append(tool_call)
+            return {"outcome": {"outcome": "selected", "optionId": "reject-once"}}
+
+    editor = Editor(workspace)
+    async with connect(editor) as (connection, _):
+        owner = await _new(connection, workspace)
+        preview = await asyncio.to_thread(cli, "council", "plan", council, "--session", owner)
+        assert preview["state"] == "preview" and preview["plan_at"] == 0
+        source = preview["council"]
+        assert source["option"] == "proceed" and source["seal_seq"] < source["memo_seq"]
+        assert source["memo_sha256"] == contract_digest(memo)
+        [seal, closed] = await asyncio.to_thread(
+            journal.events, str(workspace), "council", council, after=source["seal_seq"] - 1,
+        )
+        assert seal["kind"] == "round.sealed" and contract_digest(seal["body"]) == source["seal_sha256"]
+        assert closed["kind"] == "council.closed" and closed["seq"] == source["memo_seq"]
+        assert "skeptic · hold" in preview["markdown"] and objection in preview["markdown"]
+        assert "Verify the rollback returns value 1." in preview["markdown"]
+        assert (await asyncio.to_thread(read_plan, journal, str(workspace), owner))["state"] == "inactive"
+        preview_acp = await _prompt(connection, owner, f"/council plan {council}")
+        assert preview_acp.field_meta["wairu.dev/councilPlan"]["council"] == source
+        stale = await asyncio.to_thread(
+            cli, "council", "plan", council, "--session", owner, "--at", str(source["memo_seq"] + 1), expect=2,
+        )
+        assert "Council memo changed" in stale
+        stage = f"/council plan {council} --at {source['memo_seq']}"
+        staged = (await _prompt(connection, owner, stage)).field_meta["wairu.dev/plan"]
+        assert staged["state"] == "review" and staged["council"] == source
+        assert (await _prompt(connection, owner, stage)).field_meta["wairu.dev/plan"] == staged
+        assert len(model.requests) == ballots and not editor.permissions
+        assert (await _prompt(connection, owner, planning)).field_meta["wairu.dev/plan"] == staged
+        accepted = (await _prompt(connection, owner, f"/plan accept {staged['revision']} {staged['digest']}")).field_meta[
+            "wairu.dev/plan"
+        ]
+        assert accepted["state"] == "accepted" and accepted["council"] == source
+        assert (await _prompt(connection, owner, stage)).field_meta["wairu.dev/plan"] == accepted
+        assert requests == ["read-only"] and not editor.permissions
+        assert not await asyncio.to_thread((workspace / "startup").exists)
+        await _prompt(connection, owner, implementation)
+        assert [approval.title for approval in editor.permissions] == ["patch_file"]
+    assert requests == ["read-only", "ordinary"] and (workspace / "answer.py").read_text() == "value = 1\n"
+    assert await asyncio.to_thread(cli, "council", "show", council) == memo
+
+
 async def test_reviewed_plan_survives_editor_restart_and_fences_native_effects(plan_host):
     workspace, connect, model, transport, _, _ = plan_host
     target = workspace / "answer.py"
@@ -83,7 +182,7 @@ async def test_reviewed_plan_survives_editor_restart_and_fences_native_effects(p
             if len(exchange) != 2 or expected not in exchange[1][1]:
                 raise ValueError(f"Expected native feedback for {call_id}: {exchange}")
 
-        if attempt <= 6:
+        if attempt <= 8:
             if not {"submit_plan", "read_file_lines"}.issubset(names) or names - {
                 "list_dir", "glob", "grep", "read_file_lines", "submit_plan",
             }:
@@ -91,28 +190,32 @@ async def test_reviewed_plan_survives_editor_restart_and_fences_native_effects(p
             if attempt == 1:
                 return "forged-patch", "patch_file", FORGED
             if attempt == 2:
-                return "read-answer", "read_file_lines", {"path": "answer.py"}
+                return "The edit must wait for plan review."
             if attempt == 3:
+                return "read-answer", "read_file_lines", {"path": "answer.py"}
+            if attempt == 4:
                 require_feedback("read-answer", "value = 1")
                 return "first-plan", "submit_plan", {"markdown": DRAFT}
-            if attempt == 4:
+            if attempt == 5:
                 require_feedback("first-plan", "revision")
                 return "forged-shell", "run_command", {"command": "touch unauthorized"}
-            if attempt == 5:
+            if attempt == 6:
+                return "The initial plan is ready."
+            if attempt == 7:
                 if "Verify the exact value" not in json.dumps(messages):
                     raise ValueError("The operator's review feedback was omitted")
                 return "revised-plan", "submit_plan", {"markdown": REVISED}
-            if attempt == 6:
+            if attempt == 8:
                 require_feedback("revised-plan", "revision")
                 return "The revised plan is ready."
         if "patch_file" not in names or "submit_plan" in names:
             raise ValueError("Expected ordinary execution after exact acceptance")
         assert catalog["todo_write"]["required"] == ["todos"]
-        if attempt == 7:
+        if attempt == 9:
             if "Accepted plan revision" not in json.dumps(messages) or "exactly 2" not in json.dumps(messages):
                 raise ValueError("Execution did not receive the exact accepted plan")
             return "approved-patch", "patch_file", FORGED
-        if attempt == 8:
+        if attempt == 10:
             require_feedback("approved-patch", "revision")
             return "Implemented the reviewed plan."
         raise ValueError("Unexpected model request")
@@ -131,12 +234,18 @@ async def test_reviewed_plan_survives_editor_restart_and_fences_native_effects(p
         await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
         blocked = await _prompt(connection, session_id, "Attempt to write while planning.")
         assert blocked.field_meta["wairu.dev/plan"]["state"] == "drafting"
-        assert "outside the advertised catalog" in _messages(reviewer, "agent_message_chunk")
+        assert "The edit must wait for plan review." in _messages(reviewer, "agent_message_chunk")
         result = await _prompt(connection, session_id, "Plan an update to the answer.")
         first = result.field_meta["wairu.dev/plan"]
         assert first["state"] == "review" and not reviewer.permissions
-        assert _messages(reviewer, "agent_message_chunk").count("outside the advertised catalog") == 2
     journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    for response in (blocked, result):
+        rejected = [
+            event["body"] for event in journal.replay(str(workspace), "coding", response.field_meta["wairu.dev/turnId"])
+            if event["kind"] == "attempt.settled" and event["body"].get("tool_round_rejected")
+        ]
+        [attempt] = rejected
+        assert attempt["tool_rejection"] == {"reason": "rejected", "repair": True} and not attempt["calls"]
     plan = read_plan(journal, str(workspace), session_id)
     assert plan["markdown"] == DRAFT and plan["turn"] == result.field_meta["wairu.dev/turnId"]
     assert target.read_text() == "value = 1\n"
@@ -160,7 +269,7 @@ async def test_reviewed_plan_survives_editor_restart_and_fences_native_effects(p
             await _prompt(connection, session_id, f"/plan accept {first['revision']} {first['digest']}")
         result = await _prompt(connection, session_id, f"/plan accept {second['revision']} {second['digest']}")
         assert result.field_meta["wairu.dev/plan"]["state"] == "accepted"
-        assert len(primary) == 6 and not reviser.permissions and target.read_text() == "value = 1\n"
+        assert len(primary) == 8 and not reviser.permissions and target.read_text() == "value = 1\n"
 
     implementer = EditorClient(workspace)
     async with connect(implementer) as (connection, _):
@@ -169,7 +278,7 @@ async def test_reviewed_plan_survives_editor_restart_and_fences_native_effects(p
         result = await _prompt(connection, session_id, "Implement the accepted plan.")
         assert result.stop_reason == "end_turn"
     assert [request.title for request in implementer.permissions] == ["patch_file"]
-    assert target.read_text() == "value = 2\n" and len(primary) == 8
+    assert target.read_text() == "value = 2\n" and len(primary) == 10
 
 
 async def test_planning_checks_native_feedback_before_recording_a_turn(plan_host):

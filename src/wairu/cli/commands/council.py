@@ -26,6 +26,7 @@ from wairu.sessions.council import (
 )
 from wairu.sessions.council_decision import method_rounds, terminal_seal, validate_method_inputs
 from wairu.sessions.council_evidence_requests import read_requests
+from wairu.sessions.council_plan import council_plan
 from wairu.sessions.council_polls import list_polls, poll_id, prepare_poll, read_poll_question
 from wairu.sessions.council_presets import preset_names, resolve_preset, restore_preset
 from wairu.sessions.council_review import (
@@ -188,6 +189,53 @@ def show(council_id: str) -> None:
         typer.echo(json.dumps(recorded_memo(council_id), ensure_ascii=False, indent=2))
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
+
+
+def _workspace_plan(council_id, session, option, at, plan_at, *, owning_session=None):
+    if owning_session is not None and session not in (None, owning_session):
+        raise ValueError("Use the current session as the destination for a council plan")
+    return council_plan(default_journal(), str(Path.cwd().resolve()), owning_session or session, council_id,
+                        option=option, at=at, plan_at=plan_at)
+
+
+@app.command("plan")
+def plan_from_memo(
+    council_id: str,
+    session: str | None = typer.Option(None, "--session", help="Destination Wairu session."),
+    option: str | None = typer.Option(None, "--option", help="Choose an option from the sealed brief."),
+    at: int | None = typer.Option(None, "--at", min=1, help="Publish using the reviewed council memo sequence."),
+    plan_at: int | None = typer.Option(None, "--plan-at", min=0, help="Compare the destination plan cursor before replacing it."),
+) -> None:
+    """Preview a closed council memo as a plan, or publish it for operator review."""
+    try:
+        result = _workspace_plan(council_id, session, option, at, plan_at)
+        typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+def format_council_plan(result):
+    from wairu.sessions.session_plans import format_plan
+
+    if result["state"] == "review":
+        return result["markdown"] + "\n" + format_plan({**result, "markdown": ""})
+    if result["state"] != "preview":
+        return format_plan(result)
+    source = result["council"]
+    command = ["/council", "plan", source["id"], "--at", str(source["memo_seq"])]
+    if source["option"] != source["recommendation"]:
+        command.extend(("--option", source["option"]))
+    if result["plan_at"]:
+        command.extend(("--plan-at", str(result["plan_at"])))
+    if all(arg.isprintable() for arg in command):
+        return result["markdown"] + "\nStage for plan review · " + shlex.join(command)
+    return result["markdown"] + "\nPlan review arguments (JSON) · " + json.dumps(command, ensure_ascii=True)
+
+
+async def council_plan_command(args, session_id):
+    _, context = _council_context(["plan", *shlex.split(args)])
+    with context:
+        return await asyncio.to_thread(_workspace_plan, **context.params, owning_session=session_id)
 
 
 def _workspace_usage(council_id: str, number: int | None, details: bool) -> dict:
@@ -1727,7 +1775,7 @@ def _council_context(tokens):
     verb, *values = tokens
     cmd = get_command(app).commands.get(verb)
     if cmd is None:
-        raise ValueError("Use /council run, poll, polls, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list, show or usage")
+        raise ValueError("Use /council run, poll, polls, plan, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list, show or usage")
     try:
         context = cmd.make_context(f"/council {verb}", values, help_option_names=[])
     except Exception as exc:
@@ -1790,6 +1838,7 @@ async def council_command(
             "Use /council poll PARENT NAME --question TEXT --option A --option B --preview for a named follow-up. "
             "Use --method single, self-critique, paired or facilitated to select a fixed decision method. "
             "Use /council usage ID to inspect spend and token usage for one council. "
+            "Use /council plan ID to preview a sealed decision as a reviewable session plan. "
             "Add --evidence-requests to a run and use /council requests ID to reopen its sealed requests. "
             "Use /council workgroup PARENT NAME --member SEAT --invite NAME=PROVIDER/MODEL to appoint future voters. "
             "/council workgroups PARENT lists them. Use --workgroup NAME when opening a poll. "
@@ -1803,6 +1852,11 @@ async def council_command(
         return json.dumps(snapshot, ensure_ascii=True, indent=2)
     verb, context = _council_context(tokens)
     with context:
+        if verb == "plan":
+            if context.params["at"] is not None and (not session._record_coding_turns or session.active_engine != "lite"):
+                raise ValueError("Planning requires --engine lite --record-turns")
+            result = await asyncio.to_thread(_workspace_plan, **context.params, owning_session=session.session_id)
+            return format_council_plan(result)
         if verb == "index-search":
             report = await search_index(**context.params, session=session)
             return json.dumps(report, ensure_ascii=True, indent=2)

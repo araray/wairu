@@ -690,6 +690,7 @@ class WairuAcp:
             AvailableCommand(name="resume", description="Resume a pending turn or run a queued answer or prompt"),
             AvailableCommand(name="status", description="Show offline provider diagnostics (/status providers [INSTANCE])"),
             AvailableCommand(name="swarm", description="Launch, inspect, stop, steer, or recover recorded swarm workers"),
+            AvailableCommand(name="council", description="Stage a sealed council decision with /council plan"),
             AvailableCommand(name="recovery", description="Inspect an unsettled model request"),
             AvailableCommand(name="retry-provider", description="Authorize a resend at the reviewed turn and cursor"),
             AvailableCommand(name="archive-review", description="Inspect the verified-prefix archive and uncertain effects"),
@@ -1251,6 +1252,18 @@ class WairuAcp:
                     raise _invalid(str(exc)) from exc
                 await bridge.send_text(format_plan(view))
                 return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/plan": plan_address(view)})
+            if parts[:2] == ["/council", "plan"]:
+                from wairu.cli.commands.council import council_plan_command, format_council_plan
+
+                try:
+                    view = await council_plan_command(parts[2] if len(parts) > 2 else "", session_id)
+                except (ValueError, OSError, sqlite3.Error) as exc:
+                    raise _invalid(str(exc)) from exc
+                await bridge.send_text(format_council_plan(view))
+                meta = {"wairu.dev/councilPlan": {"council": view["council"], "state": view["state"]}}
+                if view["state"] != "preview":
+                    meta["wairu.dev/plan"] = plan_address(view)
+                return PromptResponse(stop_reason="end_turn", field_meta=meta)
             if command == "/goal":
                 action = parts[1] if len(parts) > 1 else "status"
                 driver = None

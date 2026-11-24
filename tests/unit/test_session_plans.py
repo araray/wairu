@@ -7,6 +7,7 @@ import pytest
 
 from wairu.sessions import coding_receipts
 from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.council_plan import council_plan
 from wairu.sessions.journal import JournalConflict, SessionJournal
 from wairu.sessions.session_plans import (
     CRITERIA_PLAN_TURN_VERSION,
@@ -19,6 +20,53 @@ from wairu.sessions.session_plans import (
     validate_plan_criteria,
 )
 from wairu.sessions.verified_goals import _bind_criteria
+
+
+async def test_council_plan_requires_an_explicit_choice_and_current_replacement_cursor(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    workspace, session, council = str(tmp_path), "owner", uuid4().hex
+    earlier = {"choice": "hold", "rationale": "More evidence needed.", "strongest_objection": "Rollback missing.",
+               "verification": "Force an interruption."}
+    memo = {
+        "council_id": council, "status": "unresolved", "recommendation": None, "question": "Proceed or hold?",
+        "options": ["proceed", "hold"], "seats": [{"seat": "owner", "status": "timed_out"}],
+        "rounds": [{"seats": [{"seat": "critic", "status": "voted", "ballot": earlier}]}, {"seats": []}],
+    }
+
+    def append(at, kind, body):
+        return journal.append(stream=council, workspace=workspace, parent="source", category="council",
+                              expected_tail=at, command=kind, kind=kind, body=body)
+
+    append(0, "council.opened", {"question": memo["question"]})
+    append(1, "round.sealed", {"round": 2})
+    with pytest.raises(ValueError, match="closed council memo"):
+        council_plan(journal, workspace, session, council, option="proceed")
+    at = append(2, "council.closed", memo)
+    with pytest.raises(ValueError, match="Choose an option explicitly"):
+        council_plan(journal, workspace, session, council)
+    with pytest.raises(ValueError, match="sealed council brief"):
+        council_plan(journal, workspace, session, council, option="unknown")
+    preview = council_plan(journal, workspace, session, council, option="proceed")
+    assert "Round 1 · critic · hold · Rollback missing." in preview["markdown"]
+    assert "owner · timed_out" in preview["markdown"]
+    first = council_plan(journal, workspace, session, council, option="proceed", at=at)
+    changed = change_plan(journal, workspace, session, "revise",
+                          revision=first["revision"], digest=first["digest"], feedback="Check recovery.")
+    assert changed["council"] == first["council"]
+    with pytest.raises(JournalConflict, match="already has a plan"):
+        council_plan(journal, workspace, session, council, option="hold", at=at)
+    with pytest.raises(JournalConflict, match="plan changed"):
+        council_plan(journal, workspace, session, council, option="hold", at=at, plan_at=first["at"])
+    replacement = council_plan(journal, workspace, session, council, option="hold", at=at, plan_at=changed["at"])
+    assert replacement["revision"] > first["revision"] and replacement["council"]["option"] == "hold"
+    turn = CodingReceipts(journal, workspace, parent=session)
+    await turn.open_interactive(llmcore_session_id=session, plan_policy=plan_pin(replacement))
+    with pytest.raises(JournalConflict, match="Resume recorded turn"):
+        council_plan(journal, workspace, session, council, option="proceed", at=at, plan_at=replacement["at"])
+    assert read_plan(journal, workspace, session) == replacement
+    revised_call = {"id": "revision", "name": "submit_plan", "arguments": {"markdown": "# Verify recovery\n"}}
+    await record_plan_proposal(turn, 0, revised_call)
+    assert read_plan(journal, workspace, session)["council"] == replacement["council"]
 
 
 async def test_plan_admission_fences_old_openings_effects_and_concurrent_review(tmp_path):
