@@ -465,6 +465,8 @@ class WairuAvui:
             asyncio.get_running_loop().call_soon(self._open_route_picker)
         elif command.casefold().split() in (["/provider"], ["/providers"], ["/provider", "pick"]):
             asyncio.get_running_loop().call_soon(self._open_route_picker, True)
+        elif command.casefold().split() in (["/secondary-model"], ["/secondary-model", "pick"]):
+            asyncio.get_running_loop().call_soon(self._open_route_picker, False, True)
         elif command.split(maxsplit=1)[:1] == ["/context"]:
             self.turn = asyncio.create_task(self._process(draft))
         elif command:
@@ -555,14 +557,14 @@ class WairuAvui:
                                                 self.swarm_board, self.job_output, self.managed_jobs, self.session_browser,
                                                 self.route_picker))
 
-    def _open_route_picker(self, provider_only=False):
+    def _open_route_picker(self, provider_only=False, worker=False):
         from wairu.tui.route_picker import RoutePicker
 
-        if pool := getattr(self.session, "recorded_pool_name", None):
+        if not worker and (pool := getattr(self.session, "recorded_pool_name", None)):
             self.system(f"Guarded model pool · {pool}")
             return
         try:
-            picker = RoutePicker(self.session, self._close_route_picker, provider_only=provider_only)
+            picker = RoutePicker(self.session, self._close_route_picker, provider_only=provider_only, worker=worker)
             self._mount_view(picker.root, picker.list)
         except ValueError as exc:
             self.error(str(exc))
@@ -576,7 +578,10 @@ class WairuAvui:
         self.route_picker = None
         self._unmount_view(picker.root)
         if route:
-            self._append(TranscriptRole.SYSTEM, f"Route selected · {route}")
+            from wairu.repl.route_picker import worker_route_text
+
+            selected = worker_route_text(self.session) if picker.worker else f"Route selected · {route}"
+            self._append(TranscriptRole.SYSTEM, selected)
         self.route_picker_cleanup = asyncio.create_task(picker.shutdown())
 
     async def _open_session_browser(self, query):

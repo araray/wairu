@@ -343,6 +343,7 @@ async def _run_interactive(
         if fresh is not None:
             repl_session.manual_route = fresh.manual_route
             repl_session.reasoning_effort = fresh.effort
+            repl_session.worker_route = fresh.worker_route
             if fresh.persona is None and repl_session.active_persona is not None:
                 repl_session.clear_persona()
 

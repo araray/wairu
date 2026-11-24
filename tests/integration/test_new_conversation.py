@@ -60,6 +60,11 @@ def test_new_conversation_keeps_the_route_and_leaves_history_reopenable(tmp_path
             peer.terminal(b"Route selected")
             if backend == "classic":
                 peer.terminal(prompt)
+            worker = "Default worker route · deepseek:deepseek-v4-pro".encode()
+            peer.send(b"/secondary-model deepseek:deepseek-v4-pro\r")
+            peer.terminal(worker)
+            if backend == "classic":
+                peer.terminal(prompt)
             peer.send(b"Remember the original marker.\r")
             peer.terminal(b"ORIGINAL-REPLY")
             peer.terminal(b"turn 1" if backend == "avui" else prompt)
@@ -75,6 +80,10 @@ def test_new_conversation_keeps_the_route_and_leaves_history_reopenable(tmp_path
             if backend == "avui":
                 peer.terminal(b"Started a fresh conversation")
             else:
+                peer.terminal(b"wairu [")
+            peer.send(b"/secondary-model show\r")
+            peer.terminal(worker)
+            if backend == "classic":
                 peer.terminal(b"wairu [")
             peer.send(b"Report on the fresh marker.\r")
             peer.terminal(b"FRESH-REPLY")

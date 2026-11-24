@@ -12,6 +12,7 @@ from wairu.sessions.swarm_nested import (
     validate_nested_limit,
 )
 from wairu.sessions.swarm_presets import preset_grants, preset_route_bindings, worker_profiles
+from wairu.sessions.swarm_routes import MemberRoute, pinned_route, read_member_route
 from wairu.sessions.swarm_worktrees import ASSIGNMENT_ID
 from wairu.sessions.workflow_parent import (
     require_workflow_effect,
@@ -25,7 +26,7 @@ def validate_swarm_scope(scope, session):
     grants = {"routes", "roles"}
     selectors = {"peer_group", "budget_id"}
     optional = {"worktree_grants", "worker_compaction", "nested_reviewers", "nested_depth", "task_board", "task_proposals",
-                "worker_preset", "worker_preset_routes"}
+                "worker_preset", "worker_preset_routes", "worker_default"}
     if not isinstance(scope, dict) or set(scope) - optional != flags | grants | selectors | {"history"}:
         raise ValueError("Invalid recorded swarm scope")
     if "worker_compaction" in scope:
@@ -65,6 +66,12 @@ def validate_swarm_scope(scope, session):
             raise ValueError("Recorded swarm grants differ from the admitted preset")
     elif "worker_preset_routes" in scope:
         raise ValueError("Recorded worker routes have no swarm preset")
+    if "worker_default" in scope:
+        default = read_member_route(scope["worker_default"])
+        if (not isinstance(default, MemberRoute) or not pinned_route(default) or "worker_preset" in scope
+                or (scope["routes"] and default.grant not in scope["routes"])
+                or bool(default.destination_revision) != scope["guarded_streams"]):
+            raise ValueError("Invalid recorded default worker route")
     if any(scope[key] is not None and (not isinstance(scope[key], str) or not scope[key]) for key in selectors):
         raise ValueError("Invalid recorded swarm group or budget")
     if "nested_reviewers" in scope:

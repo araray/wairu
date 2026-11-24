@@ -321,6 +321,24 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         assert host.route_picker.list.activate_cursor()
         await until(lambda: host.route_picker is None)
         assert session.model == "thinkingmachines/inkling-2-mini"
+
+        from wairu.sessions.swarm_routes import MemberRoute
+
+        session._swarm = SimpleNamespace(
+            enabled=False, prepare_worker_default=lambda route: MemberRoute(route, "openrouter", "openrouter"),
+        )
+        session.reasoning_effort = "high"
+        host.composer.set_text("/secondary-model")
+        assert host.composer.submit()
+        await until(lambda: "Choose a worker provider" in backend.plain_text() and not host.route_picker.pending)
+        assert host.route_picker.list.activate_cursor()
+        await until(lambda: "Choose a model on openrouter" in backend.plain_text())
+        search = host.route_picker.search
+        search.set_text("=other-team/second-model")
+        assert search.submit()
+        await until(lambda: host.route_picker is None)
+        assert session.worker_route == "openrouter/other-team/second-model"
+        assert session.model == "thinkingmachines/inkling-2-mini" and session.reasoning_effort == "high"
     finally:
         host.app.stop(reason="test complete")
         await run

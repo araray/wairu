@@ -775,6 +775,38 @@ class REPLCommandHandler:
         return True
 
     @command(
+        "secondary-model",
+        options=("default", "pick", "show"),
+        help=(
+            "Choose the model for fresh independent swarm workers\n"
+            "/secondary-model [pick]             Open the worker model picker\n"
+            "/secondary-model INSTANCE:MODEL     Select an exact worker route\n"
+            "/secondary-model show|default       Show or clear the selection"
+        ),
+    )
+    async def _cmd_secondary_model(self, args: str) -> bool:
+        from wairu.repl.route_picker import apply_worker_route, choose_route, parse_model_reference, worker_route_text
+
+        try:
+            parts = shlex.split(args)
+            if not parts or parts == ["pick"]:
+                if getattr(self.session, "_ui", None) is None and getattr(self.session, "_prompt_session", None):
+                    from prompt_toolkit import PromptSession
+
+                    if await choose_route(self.session, PromptSession().prompt_async, worker=True) is None:
+                        return True
+            elif parts == ["default"]:
+                await apply_worker_route(self.session, None, None)
+            elif parts != ["show"]:
+                if len(parts) != 1:
+                    raise ValueError("Use /secondary-model INSTANCE:MODEL.")
+                await apply_worker_route(self.session, *parse_model_reference(self.session, parts[0]))
+            console.print(Text(worker_route_text(self.session)))
+        except ValueError as exc:
+            console.print(Text(str(exc), style="yellow"))
+        return True
+
+    @command(
         "provider",
         aliases=("providers",),
         options=("list",),
@@ -1543,8 +1575,12 @@ class REPLCommandHandler:
                     from wairu.sessions.swarm_task_proposals import PROTOCOL as PROPOSAL_PROTOCOL
                     from wairu.sessions.swarm_tasks import PROTOCOL as BOARD_PROTOCOL
 
+                    secondary = getattr(self.session, "worker_route", None)
+                    if preset or (routes and secondary not in routes):
+                        secondary = None
                     await asyncio.to_thread(
                         swarm.set_enabled, True, allow_fork=allow_fork, budget_id=budget_id,
+                        **({"worker_default": secondary} if secondary else {}),
                         **({"routes": routes} if routes else {}),
                         **({"roles": roles} if roles else {}),
                         **({"worktree_grants": worktrees} if worktrees else {}),

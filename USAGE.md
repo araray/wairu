@@ -796,9 +796,10 @@ of the observed post-image, suspension or replay. Use a fresh trace file per pro
 
 In a Lite conversation, `/swarm Review the parser and formatter independently`
 enables swarm for that turn. The batch still goes through the usual approval
-policy. A temporary grant uses the same route or pool and workspace budget as
-a budgeted recorded turn, and expires when the turn finishes. With `--record-turns`,
-`--resume-turn` can restore the original grant and any pending approval.
+policy. A budgeted recorded turn shares its workspace budget with the temporary
+swarm. The swarm inherits the parent route or pool when there is no separate
+worker selection. Its grant expires when the turn finishes. With `--record-turns`,
+`--resume-turn` restores the admitted grant and any pending approval.
 
 Use `/swarm on` for a grant that stays active across turns. A one-turn task
 reuses an existing grant, including its roles and routes. Use `/swarm task TEXT`
@@ -875,6 +876,23 @@ Wairu checks every selection before starting the next generation. A stale genera
 completed member or ineligible entry rejects the whole request. Previous summaries
 and unselected work keep their original positions. Add `--retry-unknown` only when you
 intend to send a selected member whose previous dispatch has no confirmed result.
+
+### Choose a separate model for fresh swarm workers
+
+Use `/secondary-model` to pick a configured provider and model, or enter an
+exact route. For example, `/secondary-model openrouter:thinkingmachines/inkling-2-mini`
+keeps the namespace as part of the model ID. The parent keeps its selected model
+and reasoning effort. The worker uses its selected route's default effort.
+
+`/secondary-model show` displays the session preference and `/secondary-model default`
+clears it. The preference carries into `/new`. A plain `/swarm on` or one-turn
+`/swarm TASK` uses it for fresh independent workers with no explicit model choice.
+A swarm preset supplies its own default. An explicit route allowlist takes precedence
+when it excludes the session preference. `/swarm status` shows the active grant.
+
+Forked workers inherit the parent route. Continued workers keep their admitted route
+under the current grants. The recorded turn saves the worker selection before approval,
+and a guarded turn also binds the destination and uses the original workspace budget.
 
 ### Let a reviewer delegate a nested review
 

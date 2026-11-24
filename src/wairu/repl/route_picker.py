@@ -267,6 +267,39 @@ async def apply_route(session, *, provider: str | None = None, model: str | None
     return choice
 
 
+def worker_route_text(session) -> str:
+    grant = getattr(session, "worker_route", None)
+    if grant is None:
+        return "Default worker route · inherited routing"
+    provider, model = grant.split("/", 1)
+    return f"Default worker route · {provider}:{model}"
+
+
+async def apply_worker_route(session, provider: str | None, model: str | None) -> RouteChoice | None:
+    """Choose an independent worker route without switching the parent client."""
+    swarm = getattr(session, "_swarm", None)
+    llm = getattr(session, "_llmcore", None)
+    if getattr(session, "_record_coding_turns", False) and await session._pending_recorded_turn():
+        raise ValueError("Settle the pending recorded turn before changing the worker default.")
+    if provider is None and model is None:
+        if swarm is not None:
+            swarm.worker_default = None
+        session.worker_route = None
+        return None
+    if getattr(session, "active_engine", None) != "lite" or swarm is None or llm is None:
+        raise ValueError("Select a working Lite parent route with /model before setting the worker default.")
+    if provider is None or model is None or not _INSTANCE.fullmatch(provider) or not _MODEL.fullmatch(model):
+        raise ValueError("Use /secondary-model INSTANCE:MODEL with a configured provider instance.")
+    await prepare_provider_selection(session, provider)
+    route = _validate_route(session, llm, RouteChoice(provider, model), provider, model, "default")
+    grant = f"{route.provider}/{route.model}"
+    pinned = await asyncio.to_thread(swarm.prepare_worker_default, grant)
+    if swarm.enabled:
+        swarm.worker_default = pinned
+    session.worker_route = grant
+    return route
+
+
 def _validate_route(session, llm, previous, provider, model, effort) -> RouteChoice:
     _, instance = _provider(llm, provider)
     model = model if model is not None else instance.default_model
@@ -306,9 +339,10 @@ def route_request(llm, provider: str, model: str, effort: str | None = None) -> 
     return options
 
 
-async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, provider_only: bool = False) -> RouteChoice | None:
+async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, provider_only: bool = False,
+                       worker: bool = False) -> RouteChoice | None:
     """Select a route with a numbered picker on a prompt-toolkit terminal."""
-    if getattr(session, "recorded_pool_name", None):
+    if not worker and getattr(session, "recorded_pool_name", None):
         raise ValueError("Start a new run to change the route of a guarded model pool.")
     providers = {row.name: str(row) for row in await provider_choices(session)}
     if not providers:
@@ -336,7 +370,7 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
 
     draft_client = None
     try:
-        provider = await choose("Choose a provider", list(providers), labels=providers)
+        provider = await choose("Choose a worker provider" if worker else "Choose a provider", list(providers), labels=providers)
         if provider is None:
             return None
         if provider_only:
@@ -347,6 +381,8 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
         )
         if model is None:
             return None
+        if worker:
+            return await apply_worker_route(session, provider, model)
         choices = effort_choices(session, provider, model, draft_client=draft_client)
         effort = await choose("Choose reasoning effort", list(choices)) if len(choices) > 1 else "default"
         if effort is None:

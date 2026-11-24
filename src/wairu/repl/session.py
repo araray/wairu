@@ -91,6 +91,7 @@ class FreshConversation:
     router_enabled: bool | None
     manual_route: bool
     effort: str | None
+    worker_route: str | None
     record_turns: bool
     budget: str | None
     pool: str | None
@@ -272,6 +273,7 @@ class REPLSession:
         self._plugin_registry: Optional[Any] = None
         self._tool_dispatcher: Optional[ToolDispatcher] = None
         self._swarm = None
+        self.worker_route: str | None = None
         self._goal_driver = None
         self._processing_input = False
         self._config_reload_lock = asyncio.Lock()
@@ -744,6 +746,7 @@ class REPLSession:
             router_enabled=self._router.enabled if self._router is not None else None,
             manual_route=self.manual_route,
             effort=self.reasoning_effort,
+            worker_route=self.worker_route,
             record_turns=self._record_coding_turns,
             budget=self._recorded_budget,
             pool=self.recorded_pool_name,
@@ -1052,10 +1055,14 @@ class REPLSession:
         if swarm.enabled:
             yield
             return
+        options = {"worker_default": self.worker_route} if self.worker_route else {}
         if spending:
-            swarm.set_enabled(True, budget_id=self._recorded_budget, routes=[spending[1].grant], guarded_streams=True)
+            swarm.set_enabled(
+                True, budget_id=self._recorded_budget, guarded_streams=True,
+                routes=[spending[1].grant] if not options else None, **options,
+            )
         else:
-            swarm.set_enabled(True)
+            swarm.set_enabled(True, **options)
         try:
             yield
         finally:

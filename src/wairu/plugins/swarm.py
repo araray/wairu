@@ -184,6 +184,7 @@ class LocalSwarm:
         self._wake_parent: LocalSwarm | None = None
         self._active_peers = False
         self.route_grants: tuple[str, ...] = ()
+        self.worker_default: MemberRoute | None = None
         self.budget_id: str | None = None
         self.guarded_streams = False
         self._history: ParentHistory | None = None
@@ -223,6 +224,7 @@ class LocalSwarm:
             and (parent is None or (
                 parent.enabled and parent.peer_group == self.peer_group
                 and parent.route_grants == self.route_grants and parent.allow_fork == self.allow_fork
+                and (parent.worker_default and parent.worker_default.grant) == (self.worker_default and self.worker_default.grant)
             ))
         )
 
@@ -246,6 +248,7 @@ class LocalSwarm:
         nested_depth: int | None = None,
         worker_preset: dict | None = None,
         worker_preset_routes: list[dict] | None = None,
+        worker_default: str | dict | None = None,
     ) -> None:
         from wairu.sessions.swarm_compaction import worker_compaction_policy
 
@@ -259,6 +262,13 @@ class LocalSwarm:
             routes, roles = preset_routes, preset_roles
         elif worker_preset_routes is not None:
             raise ValueError("Saved worker routes require a swarm preset")
+        default_route = None
+        if enabled and worker_default is not None:
+            saved = read_member_route(worker_default) if isinstance(worker_default, dict) else None
+            grant = saved.grant if saved is not None else worker_default
+            default_route = self._bind_worker_default(grant, routes or (), worker_preset, budget_id, guarded_streams)
+            if saved is not None and default_route != saved:
+                raise ValueError("The recorded default worker route changed after admission")
         if enabled and nested_reviewers is not None:
             validate_nested_limit(nested_reviewers)
             if not guarded_streams or not budget_id or worktree_grants:
@@ -331,6 +341,7 @@ class LocalSwarm:
         self.accept_attached_retries = enabled and accept_attached_retries
         self.accept_worker_wakes = enabled and accept_worker_wakes
         self.route_grants = tuple(dict.fromkeys(routes or [])) if enabled else ()
+        self.worker_default = default_route
         self.worker_preset = deepcopy(worker_preset)
         self._preset_routes = preset_pins
         self.budget_id = budget_id if enabled else None
@@ -433,6 +444,8 @@ class LocalSwarm:
         lines = ["Local swarm on."]
         if self.worker_preset:
             lines.append(f"Worker preset {self.worker_preset['name']} (default {self.worker_preset['default']}).")
+        if self.worker_default:
+            lines.append(f"Default worker route · {self.worker_default.instance}:{self.worker_default.model}")
         if self.role_grants:
             lines.append("Granted roles: " + ", ".join(self.role_grants))
         if self.allow_peers:
@@ -601,6 +614,7 @@ class LocalSwarm:
             "guarded_streams": self.guarded_streams, "history": history,
             **({"worker_preset": deepcopy(self.worker_preset),
                 "worker_preset_routes": [route.record() for route in self._preset_routes.values()]} if self.worker_preset else {}),
+            **({"worker_default": self.worker_default.record()} if self.worker_default else {}),
             **({"worktree_grants": list(self.worktree_grants)} if self.worktree_grants else {}),
             **({"worker_compaction": self.worker_compaction} if self.worker_compaction else {}),
             **({"nested_reviewers": self.nested_reviewers} if self.nested_reviewers else {}),
@@ -639,8 +653,11 @@ class LocalSwarm:
         self, choices: list, budget_id: str | None, *, inherited: bool = False, guarded_stream: bool = False,
         output_cap: int | None = None,
     ) -> list[WorkerRoute]:
+        default = self.worker_default
         for grant in choices:
-            if not isinstance(grant, str) or (not inherited and grant not in self.route_grants):
+            if not isinstance(grant, str) or (
+                not inherited and grant not in self.route_grants and (default is None or grant != default.grant)
+            ):
                 raise ValueError(f"Swarm route is not granted: {grant!r}")
         limit = None
         if budget_id:
@@ -651,12 +668,12 @@ class LocalSwarm:
                 limit = min(limit, output_cap)
         resolved = {}
         for grant in dict.fromkeys(choices):
-            expected = self._preset_routes.get(grant)
+            expected = default if not inherited and default and grant == default.grant else self._preset_routes.get(grant)
             route = self._preview_route(grant, limit, guarded_stream, pin_destination=bool(
                 isinstance(expected, MemberRoute) and expected.destination_revision,
             ))
             if expected is not None and route != expected:
-                raise ValueError(f"The swarm preset's configured route changed for {grant}")
+                raise ValueError(f"The admitted worker route changed for {grant}")
             resolved[grant] = route
         return [resolved[grant] for grant in choices]
 
@@ -665,6 +682,26 @@ class LocalSwarm:
         if pin_destination and isinstance(route, MemberRoute):
             return replace(route, destination_revision=checked_destination(self.dispatcher._llmcore, route.target))
         return route
+
+    def _bind_worker_default(self, grant, routes, preset, budget, guarded) -> MemberRoute:
+        instance, _ = split_route(grant)
+        if preset:
+            raise ValueError("This swarm uses the default profile from its preset. Set /swarm off to change it.")
+        if routes and grant not in routes:
+            raise ValueError("The current swarm grants exclude this route. Re-enable the swarm with a matching --route.")
+        limit = BudgetLedger(self.journal, str(Path.cwd().resolve())).status(budget)["output_token_limit"] if budget else None
+        route = self._preview_route(grant, limit, guarded, pin_destination=guarded)
+        if not isinstance(route, MemberRoute) or route.instance != instance:
+            raise ValueError("The worker requires an exact configured model instance")
+        return route
+
+    def prepare_worker_default(self, grant: str) -> MemberRoute:
+        """Inspect an operator selection under the current swarm grant."""
+        enabled = self.enabled
+        return self._bind_worker_default(
+            grant, self.route_grants if enabled else (), self.worker_preset if enabled else None,
+            self.budget_id if enabled else None, self.guarded_streams if enabled else False,
+        )
 
     def _check_source_route(
         self, route: WorkerRoute, authority: str, budget_id: str | None, *, guarded_stream: bool = False,
@@ -938,6 +975,8 @@ class LocalSwarm:
             return {"ok": False, "error": self._history_error}
         budget_id = self.budget_id
         guarded = self.guarded_streams
+        if self.worker_default and items and not fork and not choices:
+            choices = [self.worker_default.grant] * len(items)
         if guarded and items and not fork and not choices:
             if len(self.route_grants) != 1:
                 return {"ok": False, "error": "Choose a granted route for every fresh guarded worker"}
@@ -1632,6 +1671,7 @@ class LocalSwarm:
                     True, allow_fork=self.allow_fork, peer_group=group,
                     budget_id=request["budget"], routes=list(self.route_grants),
                     guarded_streams=request["transport"] == GUARDED_WORKER_TRANSPORT,
+                    worker_default=self.worker_default.grant if self.worker_default else None,
                 )
                 await coordinator.accept_wake(request["id"])
         except (ValueError, OSError, sqlite3.Error) as exc:

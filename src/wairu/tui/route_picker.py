@@ -13,12 +13,14 @@ from avui.widgets import AgentComposer, AgentComposerConfig, Label, ListView, St
 
 from wairu.repl.route_picker import (
     apply_route,
+    apply_worker_route,
     close_provider_draft,
     current_route,
     effort_choices,
     prepare_provider_selection,
     provider_choices,
     route_candidates,
+    worker_route_text,
 )
 
 
@@ -62,10 +64,11 @@ class _DimRows:
 
 
 class RoutePicker:
-    def __init__(self, session, close, *, provider_only=False):
+    def __init__(self, session, close, *, provider_only=False, worker=False):
         self.session = session
         self.close = close
         self.provider_only = provider_only
+        self.worker = worker
         self.pending = None
         self.draft_client = None
         self.title = Label("")
@@ -116,13 +119,14 @@ class RoutePicker:
         self.pending = asyncio.create_task(self._show_providers())
 
     async def _show_providers(self):
-        current = current_route(self.session)
+        current = worker_route_text(self.session) if self.worker else current_route(self.session)
+        target = "worker provider" if self.worker else "provider"
         try:
             await self.close_draft()
             rows = await provider_choices(self.session)
             choices = [(str(row), partial(self.select_provider, row.name)) for row in rows]
             subdued = {i for i, row in enumerate(rows) if row.needs_key or row.credential == "external setup"}
-            self._menu(f"Choose a provider · {current}" if choices else "No configured providers · Check /auth",
+            self._menu(f"Choose a {target} · {current}" if choices else "No configured providers · Check /auth",
                        choices, subdued=subdued)
         except ValueError as exc:
             self.hint.set_text(str(exc))
@@ -155,17 +159,20 @@ class RoutePicker:
             asyncio.get_running_loop().call_soon(self._model_query, provider, models, value)
             done(True, "")
 
-        choices = [(model, partial(self.efforts, provider, model)) for model in models if query.casefold() in model.casefold()]
+        choices = [(model, partial(self.select_model, provider, model)) for model in models if query.casefold() in model.casefold()]
         suffix = f" · {len(choices)} matches for {query}" if query else f" · {len(choices)} local models"
         self._menu(f"Choose a model on {provider}{suffix}", choices, search=search, back=self.providers)
 
     def _model_query(self, provider, models, query):
         if query.startswith("="):
-            self._activate(partial(self.efforts, provider, query[1:].strip()))
+            self._activate(partial(self.select_model, provider, query[1:].strip()))
         else:
             self._show_models(provider, models, query)
 
-    def efforts(self, provider, model):
+    def select_model(self, provider, model):
+        if self.worker:
+            self.apply(provider, model, "default")
+            return
         choices = effort_choices(self.session, provider, model, draft_client=self.draft_client)
         self._menu(
             f"{provider}:{model} · Choose effort",
@@ -181,10 +188,13 @@ class RoutePicker:
 
     async def _apply(self, provider, model, effort):
         try:
-            route = await apply_route(
-                self.session, provider=provider, model=model, effort=effort, default_model=self.provider_only,
-                draft_client=self.draft_client,
-            )
+            if self.worker:
+                route = await apply_worker_route(self.session, provider, model)
+            else:
+                route = await apply_route(
+                    self.session, provider=provider, model=model, effort=effort, default_model=self.provider_only,
+                    draft_client=self.draft_client,
+                )
         except ValueError as exc:
             self.hint.set_text(str(exc))
         else:
