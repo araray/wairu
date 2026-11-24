@@ -105,7 +105,7 @@ def swarm_effect(turn, step, call, batch=None):
 def coding_swarm_effects(turn, *, pending=False):
     """Original swarm calls bound to this recorded coding turn."""
     return [
-        swarm for key, effect in turn.effects.items()
+        swarm for key, effect in turn.effects.copy().items()
         if (not pending or key not in turn.results) and (swarm := (effect.get("proof") or {}).get("swarm"))
     ]
 
@@ -200,18 +200,35 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
     return started["seq"]
 
 
+def _recorded_swarm_tail(db, workspace, parent, effect, after=None):
+    batch = effect["batch"]
+    stream = db.execute("SELECT workspace,parent,category,tail FROM streams WHERE id=?", (batch,)).fetchone()
+    if stream is None:
+        return None
+    if (stream["workspace"], stream["parent"], stream["category"]) != (workspace, parent, "swarm"):
+        raise ValueError("Recorded swarm points outside the parent workspace or session")
+    if stream["tail"] == after:
+        return None
+    record = db.execute("SELECT body FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'", (batch,)).fetchone()
+    if record is None or json.loads(record["body"]).get("parent_effect") != effect:
+        raise ValueError("Recorded swarm belongs to a different parent invocation")
+    return stream["tail"]
+
+
+def recorded_swarm_tail(journal, workspace, parent, effect, *, after=None):
+    """Read the admitted batch cursor if it has advanced since the prior observation."""
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        return _recorded_swarm_tail(db, workspace, parent, effect, after)
+
+
 def recorded_swarm_result(journal, workspace, parent, effect):
     """Return an exact sealed result, an open batch, or an unused admission slot."""
     batch = effect["batch"]
     with journal.transaction() as db:
-        stream = db.execute("SELECT workspace,parent,category FROM streams WHERE id=?", (batch,)).fetchone()
-        if stream is None:
+        db.execute("BEGIN")
+        if _recorded_swarm_tail(db, workspace, parent, effect) is None:
             return False, None
-        if tuple(stream) != (workspace, parent, "swarm"):
-            raise ValueError("Recorded swarm points outside the parent workspace or session")
-        record = db.execute("SELECT body FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'", (batch,)).fetchone()
-        if record is None or json.loads(record["body"]).get("parent_effect") != effect:
-            raise ValueError("Recorded swarm belongs to a different parent invocation")
         close = db.execute(
             """SELECT body FROM events WHERE stream=? AND kind='batch.closed'
                AND json_type(body,'$.coding_result') IS NOT NULL ORDER BY seq LIMIT 1""", (batch,),

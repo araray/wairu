@@ -3,7 +3,8 @@
 from collections import Counter
 
 from wairu.sessions.coding_receipts import CodingReceipts
-from wairu.sessions.swarm_parent import coding_swarm_effects, recorded_swarm_result
+from wairu.sessions.journal import JournalWriter
+from wairu.sessions.swarm_parent import coding_swarm_effects, recorded_swarm_tail
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import needs_replay_authority, retry_candidate
 
@@ -14,30 +15,41 @@ TERMINAL_SWARM_ACTIONS = {
 }
 
 
-def inspect_turn_swarms(receipts, *, batch=None, pending=False):
-    view = {"turn_id": receipts.id, "batches": []}
-    for effect in coding_swarm_effects(receipts, pending=pending):
-        batch_id = effect["batch"]
-        if batch is not None and batch_id != batch:
-            continue
-        admitted, _ = recorded_swarm_result(
-            receipts.journal, receipts.workspace, receipts.opened["llmcore_session_id"], effect,
-        )
-        if not admitted:
-            continue
-        roster = read_swarm(receipts.journal, receipts.workspace, batch_id)
-        members = [
+def read_swarm_progress(journal, workspace, parent, effect, *, after=None):
+    """Project only admitted batches, and skip unchanged journals during live reads."""
+    if recorded_swarm_tail(journal, workspace, parent, effect, after=after) is None:
+        return None
+    roster = read_swarm(journal, workspace, effect["batch"])
+    return {
+        **{key: roster[key] for key in ("batch_id", "generation", "state", "through_seq")},
+        "members": [
             {
                 "ordinal": member["ordinal"], "state": member["state"],
+                "generation": member.get("generation", 1),
                 "item": "".join(char if char.isprintable() else " " for char in member["item"][:160]),
                 "dispatch_unconfirmed": retry_candidate(member) and needs_replay_authority(member),
             }
             for member in roster["members"]
-        ]
-        view["batches"].append({
-            **{key: roster[key] for key in ("batch_id", "generation", "state", "through_seq")},
-            "members": members,
-        })
+        ],
+    }
+
+
+def swarm_coordinator_present(journal, workspace, parent, batch):
+    return batch["state"] == "open" and JournalWriter(
+        journal, workspace, parent, "swarm", batch["batch_id"],
+    ).claimed()
+
+
+def inspect_turn_swarms(receipts, *, batch=None, pending=False):
+    view = {"turn_id": receipts.id, "batches": []}
+    for effect in coding_swarm_effects(receipts, pending=pending):
+        if batch is not None and effect["batch"] != batch:
+            continue
+        snapshot = read_swarm_progress(
+            receipts.journal, receipts.workspace, receipts.opened["llmcore_session_id"], effect,
+        )
+        if snapshot is not None:
+            view["batches"].append(snapshot)
     if batch is not None and not view["batches"]:
         raise ValueError("No matching swarm admitted by this recorded turn")
     return view

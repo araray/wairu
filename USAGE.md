@@ -821,6 +821,11 @@ when the task starts with a swarm subcommand such as `status`.
 
 In an ACP editor, send `/swarm task TEXT` or `/swarm TEXT` and review the batch
 through the editor's permission prompt. The grant lasts one recorded turn.
+The editor receives a tool row for each worker after admission and updates it
+as committed states change. The row keeps its ID on retry and reconnect. An
+unconfirmed dispatch appears as awaiting recovery after a process loss.
+Worker updates carry the parent tool call, worker ID, ordinal, and generation
+under `wairu.dev/swarmWorker`.
 `/swarm status` shows the latest turn's swarm. Add a batch ID to inspect one
 admitted by an older turn in the same session. The response includes the
 recorded turn ID, batch generation, and worker states under `wairu.dev/swarm`.

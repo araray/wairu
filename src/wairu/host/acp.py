@@ -54,6 +54,8 @@ from wairu.host.acp_swarm import (
     format_swarm_status,
     inspect_session_swarms,
     inspect_turn_swarms,
+    read_swarm_progress,
+    swarm_coordinator_present,
 )
 from wairu.host.protocol import HostError
 from wairu.host.service import HostService
@@ -70,6 +72,7 @@ from wairu.sessions.live_response import VisibleResponse
 from wairu.sessions.managed_jobs import START_MANAGED_JOB
 from wairu.sessions.process_jobs import START_TERMINAL, TERMINAL_CONTROL_TOOLS, ProcessJobs
 from wairu.sessions.session_plans import format_plan, plan_address, plan_command, read_plan
+from wairu.sessions.swarm_parent import coding_swarm_effects
 from wairu.sessions.tool_outcomes import tool_effect_ok
 from wairu.sessions.turn_cancellation import queue_cancel
 from wairu.sessions.turn_submissions import (
@@ -88,6 +91,7 @@ _CHUNK_CHARS = 16 * 1024
 _BACKGROUND_PAGE_SIZE = 8
 _TURN_ID = re.compile(r"[a-f0-9]{32}")
 _EDITOR_APPROVAL_PENDING = "awaiting_editor_approval"
+_SWARM_REFRESH_SECONDS = 0.25
 
 
 def _invalid(message):
@@ -174,11 +178,14 @@ class EditorTurn:
         self.question_command = None
         self.background_form = None
         self.followup = None
+        self.swarm_observer = None
 
     async def recorded_turn_started(self, receipts):
         self.receipts = receipts
         if self.cancel_id:
             await self.cancel()
+        if receipts.opened.get("swarm_scope") and self.swarm_observer is None:
+            self.swarm_observer = asyncio.create_task(self._observe_swarms(receipts))
         if self.followup:
             if self.question_command:
                 self.question_command = {**self.question_command, "state": "admitted"}
@@ -186,6 +193,74 @@ class EditorTurn:
             if "background_reply" in receipts.opened:
                 text = background_answer_text(text)
             await self.send_text(text, user=True, message_id=f"{receipts.id}/turn.opened")
+
+    async def _observe_swarms(self, receipts):
+        cursors = {}
+        finished = set()
+        parent = receipts.opened["llmcore_session_id"]
+        while True:
+            for effect in coding_swarm_effects(receipts):
+                batch_id = effect["batch"]
+                identifier = _tool_id(receipts.id, effect["step"], effect["call_id"])
+                if batch_id in finished or identifier not in self.tools:
+                    continue
+                try:
+                    batch = await asyncio.to_thread(
+                        read_swarm_progress, receipts.journal, receipts.workspace, parent,
+                        effect, after=cursors.get(batch_id),
+                    )
+                    if batch is None:
+                        continue
+                    running = await asyncio.to_thread(
+                        swarm_coordinator_present, receipts.journal, receipts.workspace, parent, batch,
+                    )
+                    await self.publish_swarm_members(batch, identifier, running=running)
+                    cursors[batch_id] = batch["through_seq"]
+                    if batch["state"] != "open":
+                        finished.add(batch_id)
+                except (ValueError, OSError, sqlite3.Error, RequestError):
+                    # Progress is a read-only view. A slow or lost editor must
+                    # never prevent the coordinator from settling worker work.
+                    continue
+            await asyncio.sleep(_SWARM_REFRESH_SECONDS)
+
+    async def stop_swarm_observer(self):
+        observer, self.swarm_observer = self.swarm_observer, None
+        if observer is not None:
+            observer.cancel()
+            await asyncio.gather(observer, return_exceptions=True)
+
+    async def publish_swarm_members(self, batch, parent, *, running=False):
+        for member in batch["members"]:
+            ordinal, state = member["ordinal"], member["state"]
+            if state == "started" and running:
+                status = "in_progress"
+            else:
+                status = {"completed": "completed", "cancelled": "failed", "failed": "failed",
+                          "stop_unconfirmed": "failed"}.get(state, "pending")
+            unconfirmed = member["dispatch_unconfirmed"] and not running
+            identity = f"{batch['batch_id']}/{ordinal}"
+            identifier = contract_digest({"swarm_worker": identity})
+            signature = (status, state, member["generation"], unconfirmed)
+            previous = self.tools.get(identifier)
+            if previous == signature:
+                continue
+            meta = {"wairu.dev/swarmWorker": {
+                "batchId": batch["batch_id"], "memberId": identity, "ordinal": ordinal,
+                "parentToolCallId": parent, "generation": member["generation"], "state": state,
+                "dispatchUnconfirmed": unconfirmed,
+            }}
+            detail = ("Provider outcome unconfirmed." if unconfirmed else state.replace("_", " ").capitalize())
+            if status == "pending" and state == "started" and not unconfirmed:
+                detail = "Awaiting recovery."
+            fields = {"status": status, "content": _text_content(detail), "field_meta": meta}
+            if previous is None:
+                title = f"Swarm worker {ordinal} · {member['item']}"
+                update = ToolCallStart(tool_call_id=identifier, title=title, name="swarm_worker", kind="other", **fields)
+            else:
+                update = ToolCallProgress(tool_call_id=identifier, **fields)
+            await self.connection.session_update(self.session_id, update)
+            self.tools[identifier] = signature
 
     def recorded_trace_opened(self, path):
         self.trace = {"file": path.name} if path is not None else {"state": "unavailable"}
@@ -696,6 +771,8 @@ class WairuAcp:
         bridge = EditorTurn(self.connection, session_id, self.workspace, self.read_buffer)
         args = {"anchor_turn_id": anchor, "limit": 80}
         projected, latest = set(), {}
+        swarm_turn = None
+        swarm_calls = {}
         while True:
             page = await asyncio.to_thread(self.host.call, "conversation.transcript", args)
             for row in page["records"]:
@@ -720,12 +797,40 @@ class WairuAcp:
                     if turn == anchor:
                         latest[identifier] = status
                     await self.connection.session_update(session_id, update)
+                    if row["tool"] == "agent_swarm":
+                        if turn != swarm_turn:
+                            swarm_turn = turn
+                            bridge.tools.clear()
+                            swarm_calls = await asyncio.to_thread(self._replay_swarm_calls, session_id, turn)
+                        if snapshot := swarm_calls.pop((row["step"], row["call_id"]), None):
+                            batch, running = snapshot
+                            await bridge.publish_swarm_members(batch, identifier, running=running)
+                            if turn == anchor:
+                                latest.update(bridge.tools)
                 elif kind == "turn.archived":
                     await bridge.send_text("\n\nTurn archived. Subsequent prompts use its verified pre-turn conversation.",
                                            message_id=f"{turn}/turn.archived")
             if not page["has_more"]:
                 return latest
             args.update(after_position=page["next_after"], through_position=page["through_position"])
+
+    def _replay_swarm_calls(self, session_id, turn_id):
+        receipts = CodingReceipts(self.journal, self.workspace, turn_id, parent=session_id)
+        try:
+            receipts.load()
+            if receipts.opened.get("parent_session") != session_id:
+                return {}
+            parent = receipts.opened["llmcore_session_id"]
+            batches = {
+                batch["batch_id"]: (batch, swarm_coordinator_present(self.journal, self.workspace, parent, batch))
+                for batch in inspect_turn_swarms(receipts)["batches"]
+            }
+            return {
+                (effect["step"], effect["call_id"]): batches[effect["batch"]]
+                for effect in coding_swarm_effects(receipts) if effect["batch"] in batches
+            }
+        except (ValueError, OSError, sqlite3.Error):
+            return {}
 
     async def _full_text(self, turn, seq):
         content, offset = bytearray(), 0
@@ -1250,6 +1355,7 @@ class WairuAcp:
             return await self._finish_prompt(bridge)
         finally:
             try:
+                await bridge.stop_swarm_observer()
                 if session is not None:
                     session.attach_ui(None)
                     await session.cleanup()
@@ -1293,6 +1399,7 @@ class WairuAcp:
             return {"turn_id": receipts.id, "batches": [], "unavailable": True}
 
     async def _finish_prompt(self, bridge):
+        await bridge.stop_swarm_observer()
         receipts = bridge.receipts
         if receipts is None:
             if bridge.cancel_id:
@@ -1304,7 +1411,14 @@ class WairuAcp:
         blocked = receipts.blocked or {}
         swarm_pending = not receipts.closed and blocked.get("state") == "swarm_pending"
         if swarm_pending or receipts.opened.get("swarm_scope"):
-            view = await self._swarm_view(receipts, pending=swarm_pending)
+            view = await self._swarm_view(receipts)
+            parents = {effect["batch"]: _tool_id(receipts.id, effect["step"], effect["call_id"])
+                       for effect in coding_swarm_effects(receipts)}
+            for batch in view["batches"]:
+                await bridge.publish_swarm_members(batch, parents[batch["batch_id"]])
+            if swarm_pending:
+                pending_batches = {effect["batch"] for effect in coding_swarm_effects(receipts, pending=True)}
+                view["batches"] = [batch for batch in view["batches"] if batch["batch_id"] in pending_batches]
             if view["batches"] or swarm_pending:
                 meta["wairu.dev/swarm"] = view
         if receipts.opened.get("task_policy"):

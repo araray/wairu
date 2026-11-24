@@ -22,6 +22,14 @@ from wairu.sessions.swarm_receipts import read_swarm
 _BENCHMARKS = Path(__file__).resolve().parents[2] / "benchmarks"
 
 
+def _worker_updates(client):
+    return [
+        (update.tool_call_id, update.status, worker)
+        for _, update in client.updates
+        if (worker := (getattr(update, "field_meta", None) or {}).get("wairu.dev/swarmWorker"))
+    ]
+
+
 async def test_editor_recovers_only_unconfirmed_swarm_members(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(_BENCHMARKS))
     import replacement as transport
@@ -77,6 +85,7 @@ async def test_editor_recovers_only_unconfirmed_swarm_members(tmp_path, monkeypa
                 await asyncio.wait_for(client.patch_ready.wait(), 15)
                 assert len(script.requests) == 1
                 assert not await asyncio.to_thread(journal.streams, str(workspace), "swarm")
+                assert not _worker_updates(client)
                 client.allow.set()
                 assert await asyncio.to_thread(script.ready.wait, 15)
                 [row] = await asyncio.to_thread(journal.streams, str(workspace), "swarm")
@@ -84,9 +93,22 @@ async def test_editor_recovers_only_unconfirmed_swarm_members(tmp_path, monkeypa
                 async with asyncio.timeout(10):
                     while True:
                         before = await asyncio.to_thread(read_swarm, journal, str(workspace), batch)
-                        if before["members"][0]["state"] == "completed":
+                        live_workers = {meta["ordinal"]: (call_id, status, meta)
+                                        for call_id, status, meta in _worker_updates(client)}
+                        if (before["members"][0]["state"] == "completed"
+                                and {ordinal: status for ordinal, (_, status, _) in live_workers.items()}
+                                == {1: "completed", 2: "in_progress", 3: "in_progress"}):
                             break
                         await asyncio.sleep(0.05)
+                assert all(meta["parentToolCallId"] == client.permissions[0].tool_call_id
+                           and meta["generation"] == 1 and not meta["dispatchUnconfirmed"]
+                           for _, _, meta in live_workers.values())
+                observer = EditorClient(workspace)
+                async with connect(observer) as (peer, _):
+                    await _initialize(peer)
+                    await peer.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+                    assert _worker_updates(observer) == [live_workers[ordinal] for ordinal in (1, 2, 3)]
+                    assert len(script.requests) == 7 and not observer.permissions
                 process.kill()
                 await process.wait()
             finally:
@@ -102,6 +124,11 @@ async def test_editor_recovers_only_unconfirmed_swarm_members(tmp_path, monkeypa
         async with connect(resumed) as (connection, _):
             await _initialize(connection)
             loaded = await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+            replayed = _worker_updates(resumed)
+            assert [(meta["ordinal"], status, meta["dispatchUnconfirmed"]) for _, status, meta in replayed] == [
+                (1, "completed", False), (2, "pending", True), (3, "pending", True),
+            ]
+            assert [call_id for call_id, _, _ in replayed] == [live_workers[ordinal][0] for ordinal in (1, 2, 3)]
             other = (await connection.new_session(cwd=str(workspace), mcp_servers=[])).session_id
             with pytest.raises(acp.RequestError) as foreign:
                 await _prompt(connection, other, f"/swarm status {batch}")
@@ -117,19 +144,31 @@ async def test_editor_recovers_only_unconfirmed_swarm_members(tmp_path, monkeypa
             with pytest.raises(acp.RequestError) as stale:
                 await _prompt(connection, session, f"/swarm recover {batch} --generation 2 --retry-unknown")
             assert stale.value.code == -32602 and "swarm is on generation 1" in stale.value.data["message"]
-            command = f"/swarm recover {batch} --generation 1 --member 2 --member 3"
-            refused = await _prompt(connection, session, command)
+            recovery = f"/swarm recover {batch} --generation 1 --member 2 --member 3"
+            refused = await _prompt(connection, session, recovery)
             assert refused.field_meta["wairu.dev/swarm"]["batches"] == [snapshot]
             assert len(script.requests) == cut_count
-            recovered = await _prompt(connection, session, f"{command} --retry-unknown")
+            recovered = await _prompt(connection, session, f"{recovery} --retry-unknown")
             assert recovered.stop_reason == "end_turn"
             [settled] = recovered.field_meta["wairu.dev/swarm"]["batches"]
             assert settled["batch_id"] == batch and settled["generation"] == 2 and settled["state"] == "completed"
             assert [row["state"] for row in settled["members"]] == ["completed"] * 3
+            updates = _worker_updates(resumed)[len(replayed):]
+            assert {meta["ordinal"] for _, _, meta in updates} == {2, 3}
+            final = {meta["ordinal"]: (call_id, status, meta["generation"]) for call_id, status, meta in updates}
+            assert final == {ordinal: (live_workers[ordinal][0], "completed", 2) for ordinal in (2, 3)}
             assert recovered.field_meta["wairu.dev/turnId"] == paused.field_meta["wairu.dev/turnId"]
             await _prompt(connection, session, ordinary)
             historical = await _prompt(connection, session, f"/swarm status {batch}")
             assert historical.field_meta["wairu.dev/swarm"]["batches"] == [settled]
+
+        reopened = EditorClient(workspace)
+        async with connect(reopened) as (connection, _):
+            await _initialize(connection)
+            await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+            assert [(call_id, status, meta["generation"]) for call_id, status, meta in _worker_updates(reopened)] == [
+                (live_workers[n][0], "completed", 1 if n == 1 else 2) for n in (1, 2, 3)
+            ]
 
         assert FINAL in _messages(resumed, "agent_message_chunk")
         assert "An ordinary turn followed the swarm." in _messages(resumed, "agent_message_chunk")
