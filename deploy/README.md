@@ -13,8 +13,8 @@ dependencies and builds missing wheels. The qualified target is Linux x86-64.
 ```sh
 preview_root=$(mktemp -d /tmp/wairu-preview-XXXXXXXX)
 python deploy/preview.py build "$preview_root/bundle" --repos /av/repos --python 3.12
-python "$preview_root/bundle/preview.py" install "$preview_root/bundle" "$preview_root/env" --python 3.12
-"$preview_root/env/bin/wairu-preview-check"
+python "$preview_root/bundle/preview.py" use "$preview_root/bundle"
+"$HOME/.local/opt/wairu-next/current/bin/wairu" run --engine lite --tui-backend avui --record-turns
 ```
 
 The bundle contains the installer, source commit manifest, SHA-256 lock,
@@ -24,11 +24,18 @@ select a specific committed Wairu revision. Copy the whole bundle to install
 on a compatible host with `uv` and its own Python 3.12. To check the wheel
 bytes before installing, run `python BUNDLE/preview.py verify BUNDLE`.
 
-Installation uses a new environment and a local wheelhouse. The preview check
+The `use` command installs and checks the bundle offline, then switches the
+profile's `current` link. Choose another profile with `use BUNDLE PROFILE`.
+Selecting an earlier bundle reuses its qualified environment when available.
+The launcher path stays stable. Existing commands on PATH and your Wairu
+configuration stay in place. `install BUNDLE ENV` remains available for an
+individual environment at a path you choose.
+
+The preview check
 can bind the bundled council verifier role, check guarded llmcore APIs and
-construct the AVUI workflow client. It also checks the indexed evidence and
-MCP dependencies. Configure a provider separately for interactive use, then
-launch `ENV/bin/wairu run --tui-backend avui` in a workspace.
+native tool-call validation, and construct the AVUI workflow client. It also
+checks the indexed evidence and MCP dependencies. Configure a provider for
+interactive use and launch the profile from your workspace.
 
 ## Quick Start
 
@@ -53,7 +60,7 @@ sudo systemctl enable --now wairu
 |------|-------------|
 | `wairu.service` | systemd unit file (production-hardened) |
 | `install.sh` | Automated installation script |
-| `preview.py` | Local preview bundle builder, verifier and offline installer |
+| `preview.py` | Local preview bundle builder, verifier, offline installer and profile selector |
 
 ## Service Management
 

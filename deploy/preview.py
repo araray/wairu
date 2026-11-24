@@ -1,4 +1,4 @@
-"""Build, verify, or install a wheel bundle for the local Wairu preview."""
+"""Build, verify, install, or select a wheel bundle for the local Wairu preview."""
 
 from __future__ import annotations
 
@@ -13,10 +13,11 @@ import sys
 from dataclasses import dataclass
 from email.parser import BytesParser
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 from zipfile import BadZipFile, ZipFile
 
 SCHEMA = "wairu.preview.bundle.v1"
+PROFILE_SCHEMA = "wairu.preview.profile.v1"
 UNICODE_SOURCE = {
     "requirement": "unicodedataplus==15.1.0",
     "sha256": "df075018c0d901eac0153e54401ec4d72d44c2fec3543aae73ab203627307b04",
@@ -144,8 +145,39 @@ def verify(bundle: Path) -> dict:
     return manifest
 
 
+def _qualify(destination: Path, manifest: dict, clean: Path) -> dict:
+    target = _python(destination)
+    _uv("pip", "check", "--python", target, cwd=clean)
+    probe_env = {
+        "PATH": os.defpath,
+        "HOME": str(clean),
+        "USERPROFILE": str(clean),
+        "XDG_CONFIG_HOME": str(clean / "config"),
+        "XDG_DATA_HOME": str(clean / "data"),
+    }
+    report = subprocess.run(
+        [target, "-I", "-m", "wairu.preview_check"],
+        cwd=clean,
+        env=probe_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if report.returncode:
+        raise ValueError(f"Installed Wairu preview contracts failed\n{report.stdout.strip()}")
+    checked = json.loads(report.stdout)
+    if (checked.get("ready") is not True or checked["packages"] != {
+        wheel["name"]: wheel["version"] for wheel in manifest["wheels"] if wheel["name"] in SOURCES
+    }):
+        raise ValueError("Installed packages do not match the preview report")
+    return checked
+
+
 def install(bundle: Path, destination: Path, python: str) -> dict:
-    manifest = verify(bundle)
+    return _install(bundle, destination, python, verify(bundle))
+
+
+def _install(bundle: Path, destination: Path, python: str, manifest: dict) -> dict:
     if destination.exists() or destination.is_symlink():
         raise ValueError("Choose a new environment path")
     with TemporaryDirectory(prefix="wairu-preview-check-") as directory:
@@ -194,37 +226,72 @@ def install(bundle: Path, destination: Path, python: str) -> dict:
                 bundle / "requirements.txt",
                 cwd=clean,
             )
-            _uv("pip", "check", "--python", target, cwd=clean)
-            probe_env = {
-                "PATH": os.defpath,
-                "HOME": str(clean),
-                "USERPROFILE": str(clean),
-                "XDG_CONFIG_HOME": str(clean / "config"),
-                "XDG_DATA_HOME": str(clean / "data"),
-            }
-            report = subprocess.run(
-                [target, "-I", "-m", "wairu.preview_check"],
-                cwd=clean,
-                env=probe_env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if report.returncode:
-                raise ValueError(
-                    f"Installed Wairu preview contracts failed\n{report.stdout.strip()}"
-                )
-            checked = json.loads(report.stdout)
-            if checked.get("ready") is not True or checked["packages"] != {
-                wheel["name"]: wheel["version"]
-                for wheel in manifest["wheels"]
-                if wheel["name"] in SOURCES
-            }:
-                raise ValueError("Installed packages do not match the preview report")
+            checked = _qualify(destination, manifest, clean)
         except BaseException:
             shutil.rmtree(destination)
             raise
     return checked
+
+
+def _cached_release(releases: Path, identity: str, manifest: dict, clean: Path) -> Path | None:
+    for release in sorted(releases.glob(f"{identity[:16]}-*")):
+        if release.is_symlink() or not release.is_dir() or (release / "env").is_symlink():
+            continue
+        try:
+            receipt = json.loads((release / "ready.json").read_text(encoding="utf-8"))
+            if receipt != {"schema": PROFILE_SCHEMA, "bundle_sha256": identity}:
+                continue
+            _qualify(release / "env", manifest, clean)
+        except (OSError, ValueError, KeyError, subprocess.CalledProcessError):
+            continue
+        return release
+    return None
+
+
+def use(bundle: Path, profile: Path, python: str) -> dict:
+    """Select a verified release at a stable path after it passes its installed checks."""
+    try:
+        from fcntl import LOCK_EX, flock
+    except ImportError as exc:
+        raise ValueError("Preview profiles require a POSIX host") from exc
+
+    manifest = verify(bundle)
+    identity = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+    profile.mkdir(parents=True, exist_ok=True)
+    current, releases = profile / "current", profile / "releases"
+    if releases.is_symlink():
+        raise ValueError("The profile's releases directory must be local to the profile")
+    releases.mkdir(exist_ok=True)
+    with (profile / ".lock").open("a") as lock, TemporaryDirectory(prefix="wairu-profile-check-") as clean:
+        flock(lock, LOCK_EX)
+        if os.path.lexists(current) and (
+            not current.is_symlink()
+            or not re.fullmatch(r"releases/[0-9a-f]{16}-[a-zA-Z0-9_-]+/env", current.readlink().as_posix())
+        ):
+            raise ValueError("The profile's current path belongs to another installation")
+        release = _cached_release(releases, identity, manifest, Path(clean))
+        reused = release is not None
+        if release is None:
+            release = Path(mkdtemp(dir=releases, prefix=f"{identity[:16]}-"))
+            try:
+                _install(bundle, release / "env", python, manifest)
+                (release / "ready.json").write_text(
+                    json.dumps({"schema": PROFILE_SCHEMA, "bundle_sha256": identity}) + "\n", encoding="utf-8",
+                )
+            except BaseException:
+                shutil.rmtree(release)
+                raise
+        target = release.relative_to(profile) / "env"
+        if not current.is_symlink() or current.readlink() != target:
+            with TemporaryDirectory(dir=profile, prefix=".select-") as selection:
+                link = Path(selection) / "current"
+                link.symlink_to(target, target_is_directory=True)
+                link.replace(current)
+    return {
+        "launcher": str(current / "bin/wairu"), "environment": str(release / "env"),
+        "bundle_sha256": identity, "reused": reused,
+        "sources": {name: entry["commit"] for name, entry in manifest["sources"].items()},
+    }
 
 
 def _source_tree(repository: Path, source: Source, output: Path) -> str:
@@ -364,6 +431,10 @@ def main() -> int:
     installer.add_argument("bundle", type=Path)
     installer.add_argument("destination", type=Path)
     installer.add_argument("--python", default="3.12")
+    selector = commands.add_parser("use", help="Select an offline preview at a stable local launch path")
+    selector.add_argument("bundle", type=Path)
+    selector.add_argument("profile", type=Path, nargs="?", default=Path.home() / ".local/opt/wairu-next")
+    selector.add_argument("--python", default="3.12")
     args = parser.parse_args()
     bundle = args.bundle.resolve()
     try:
@@ -371,6 +442,8 @@ def main() -> int:
             result = build(args.repos.resolve(), bundle, args.python, args.wairu_ref)
         elif args.action == "install":
             result = install(bundle, args.destination.absolute(), args.python)
+        elif args.action == "use":
+            result = use(bundle, args.profile.absolute(), args.python)
         else:
             result = verify(bundle)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
