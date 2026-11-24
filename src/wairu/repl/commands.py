@@ -1407,7 +1407,12 @@ class REPLCommandHandler:
         )
         return True
 
-    @command("council", help="Consult selected models and inspect recorded decisions. Use /council for options.")
+    @command(
+        "council",
+        options=("index-search", "index-search-revoke", "inspect", "list", "pause", "poll", "polls", "presets",
+                 "reads", "resume", "review", "roles", "run", "show", "sources"),
+        help="Consult selected models and inspect recorded decisions. Use /council for options.",
+    )
     async def _cmd_council(self, args: str) -> bool:
         from wairu.cli.commands.council import council_command
 

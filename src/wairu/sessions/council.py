@@ -566,7 +566,11 @@ async def deliberate(
     item_budget_nusd: int | None = None,
     order: str = "concurrent",
     knowledge: str = "previous-round",
+    poll: dict | None = None,
 ) -> dict:
+    from wairu.sessions.council_polls import require_poll_parent, require_poll_voters
+
+    poll = previous.opened.get("poll") if previous else poll
     order = previous.opened.get("order", "concurrent") if previous else order
     ordered = council_order(order, facilitator, rounds) != "concurrent"
     choose_order = order == "facilitator"
@@ -582,6 +586,9 @@ async def deliberate(
     profiled = bool(evidence and evidence.get("reviewer_profile_sha256"))
     workflow_owned = workflow_effect is not None
     finding_owned = previous.finding_owned if previous else finding_review is not None
+    if poll and (writer is None or order != "fixed" or rounds != 1 or latest or facilitator
+                 or workflow_owned or profiled or finding_owned):
+        raise ValueError("A named poll requires one recorded independent round with its frozen voters")
     if finding_owned and not previous and (
         not guarded_stream or writer is None or expected_roster is None
         or workflow_owned or profiled or review_between_rounds or latest
@@ -633,6 +640,7 @@ async def deliberate(
         raise ValueError("Guarded council streaming requires a shared budget")
     if scheduled and writer is None:
         raise ValueError("Scheduled council streaming requires a coordination journal")
+    bind_poll_destinations = bool(poll and budget_id)
     # SQLite canonicalizes journal keys. Bind the wire encoding so a restored challenge
     # or swarm packet produces the same bytes as its first delivery.
     sort_brief_keys = (
@@ -673,7 +681,7 @@ async def deliberate(
                 seats, facilitator, preview = council_roster(
                     llm, seats, facilitator, rounds, budget_id, output_limit, roles=roles,
                     order=order, knowledge=knowledge, guarded_stream=guarded_stream,
-                    bind_destinations=workflow_owned or finding_owned or bool(
+                    bind_destinations=bind_poll_destinations or workflow_owned or finding_owned or bool(
                         evidence and evidence.get("reviewer_profile_version") == 2
                     ),
                 )
@@ -689,7 +697,8 @@ async def deliberate(
                 )
         elif preset or owner_review or roles:
             pinned = [
-                seat.pin(llm, output_limit, guarded_stream=guarded_stream) if seat.name in review_seats else seat
+                seat.pin(llm, output_limit, guarded_stream=guarded_stream, bind_destinations=bind_poll_destinations)
+                if seat.name in review_seats else seat
                 for seat in seats
             ]
             moderator = (
@@ -812,6 +821,9 @@ async def deliberate(
         except ValueError as exc:
             raise CouncilChargeChanged(str(exc)) from exc
 
+    if poll:
+        require_poll_voters(poll, seats)
+
     async def publish(command: str, kind: str, body: dict) -> int | bool:
         nonlocal pause_seq
         sequence = None
@@ -878,11 +890,15 @@ async def deliberate(
                         else:
                             body = stored
                             break
-            elif kind == "council.opened" and source_packet and source_packet.get("search_hits"):
+            elif kind == "council.opened" and (poll or (source_packet and source_packet.get("search_hits"))):
+                def check_opening(db):
+                    if poll:
+                        require_poll_parent(db, writer=writer, opened=body)
+                    if source_packet and source_packet.get("search_hits"):
+                        check_search_grants(db, workspace=writer.workspace, packet=source_packet)
+
                 sequence = await writer.record(
-                    command, kind, body,
-                    before_insert=partial(check_search_grants, workspace=writer.workspace,
-                                          packet=source_packet),
+                    command, kind, body, before_insert=check_opening,
                 )
             else:
                 sequence = await writer.record(
@@ -943,6 +959,7 @@ async def deliberate(
             "council.opened",
             {
                 "version": opening_version,
+                **({"poll": poll} if poll else {}),
                 **({"order": order, "base_version": base_version} if ordered and owner_review else {}),
                 **({"knowledge": knowledge} if latest else {}),
                 **({"workflow": workflow_effect} if workflow_owned else {}),

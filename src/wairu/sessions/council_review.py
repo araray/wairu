@@ -151,6 +151,10 @@ class CouncilReview:
             or self.opened.get("version") not in OWNER_VERSIONS
         ):
             raise ValueError("This council was not opened for owner review")
+        if "poll" in self.opened:
+            from wairu.sessions.council_polls import validate_poll_opening
+
+            validate_poll_opening(self.council_id, self.opened)
         if self.ordered:
             opened, roster = self.opened, self.opened.get("roster_preview")
             base = self.base_version
@@ -395,6 +399,8 @@ class CouncilReview:
             raise ValueError("The pinned worktree review question and round policy are fixed")
         if self.finding_owned and request["action"] == "redirect":
             raise ValueError("The Tower finding council's reviewed question is fixed")
+        if "poll" in self.opened and request["action"] == "redirect":
+            raise ValueError("The named poll's question is fixed. Open a new poll for a different question.")
         if event := self.resolved_pause(request):
             if event["kind"] == "council.closed":
                 return event["body"]
@@ -422,6 +428,7 @@ class CouncilReview:
                 **({"order": self.opened["order"]} if self.ordered else {}),
                 **({"knowledge": self.knowledge} if self.knowledge == "latest" else {}),
                 **({"voter_roles": self.opened["voter_roles"]} if "voter_roles" in self.opened else {}),
+                **({"poll": self.opened["poll"]} if "poll" in self.opened else {}),
                 "ended_by_pause": request,
                 "interrupted_round": {
                     **boundary, "unconfirmed": pending, "through_seq": writer.tail,
@@ -481,7 +488,7 @@ class CouncilReview:
         history = [e["body"]["decision"] for e in seals]
         result = {**history[-1], "council_id": self.council_id, "rounds": history}
         for key in ("preset", "roster_preview", "review_evidence", "voter_roles", "ballot_instructions", "transport",
-                    "workflow", "finding_review"):
+                    "workflow", "finding_review", "poll"):
             if key in self.opened:
                 result[key] = self.opened[key]
         if "budget" in last["body"]:
@@ -508,6 +515,7 @@ class CouncilReview:
         active = self.active_boundary()
         report = {
             "council_id": self.council_id,
+            **({"poll": self.opened["poll"]} if "poll" in self.opened else {}),
             "status": "paused" if pause else "incomplete",
             "through_seq": last["seq"],
             "owner_decision": next(
@@ -572,6 +580,8 @@ class CouncilReview:
             raise ValueError("The pinned worktree review question and round policy are fixed")
         if self.finding_owned and intent is not None:
             raise ValueError("The Tower finding council's reviewed question and round policy are fixed")
+        if "poll" in self.opened and intent is not None:
+            raise ValueError("A named poll has one frozen round. Use resume or open a new poll.")
         if intent is None:
             if self.automatic or (self.pooled and self.seals and self.seals[-1]["body"]["round"] == self.opened["round_limit"]):
                 return None

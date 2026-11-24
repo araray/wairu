@@ -2648,6 +2648,27 @@ scheduled call. An unknown card price is shown as unknown. Actual charges depend
 on usage, retries and the provider’s receipts. A shared budget checks capacity
 at each enrolled send. Its displayed available balance can change after preview.
 
+### Open a named follow-up poll
+
+Use a closed council as the parent. A poll freezes one question, the options,
+and the selected voting seats in their original roster order.
+
+```sh
+wairu council poll PARENT verify-first --question "Which check should run first?" \
+  --option integration --option unit --voter reviewer --voter verifier --preview
+```
+
+Remove `--preview` to open the poll. Add `--expect-plan SHA256` to require
+the previewed plan. Include `--reuse-evidence` in both commands to carry each
+selected seat's original passage grants. The poll uses the parent's budget when available.
+Use `--budget ID` to choose a different budget.
+
+`wairu council polls PARENT` lists the child IDs. For an interrupted poll,
+reopen it with `wairu council show CHILD`, then use `wairu council resume CHILD`
+under its original owner context. The memo includes the parent and its sealed
+round. The same commands are available as `/council poll`, `/council polls`,
+and `/council resume` in AVUI and the classic REPL. [Poll design](docs/COUNCIL_POLLS.md)
+
 ### Preview what evidence a council will receive
 
 When `--preview-roster` includes `--swarm-evidence`, `--cite`, `--cite-read`,

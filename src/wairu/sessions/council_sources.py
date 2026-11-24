@@ -513,6 +513,23 @@ def packet_at(events, through):
     return packet
 
 
+def select_packet_voters(packet: dict, voters: list[str]) -> dict:
+    """Carry a sealed packet to a new vote using only each retained seat's grants."""
+    if packet.get("sha256") != contract_digest({key: value for key, value in packet.items() if key != "sha256"}):
+        raise ValueError("The source packet failed digest verification")
+    seats = {name: packet["seats"][name] for name in voters}
+    retained = {entry for ids in seats.values() for entry in ids}
+    if not retained:
+        raise ValueError("The selected voters have no source passages to reuse")
+    ordered = [key for key in packet["order"] if key in retained]
+    origins = {name: packet["worker_reads"][name] for name in voters if name in packet.get("worker_reads", {})}
+    searches = {name: packet["search_hits"][name] for name in voters if name in packet.get("search_hits", {})}
+    return _packet(
+        packet["commit"], ordered, {key: packet["entries"][key] for key in ordered}, seats, origins,
+        schema=packet["schema"], index=packet.get("index"), search_hits=searches,
+    )
+
+
 def granted_references(packet, passages):
     """Expose each revision only to recipients with a grant from that origin."""
     origins = {source_origin(row) for row in passages}

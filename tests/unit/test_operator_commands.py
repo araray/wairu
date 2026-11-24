@@ -21,6 +21,9 @@ async def test_registry_drives_help_and_alias_completion(capsys):
     assert [entry.text for entry in completer.get_completions(Document("/skills p"), None)] == [
         "/skills packs", "/skills publish",
     ]
+    assert [entry.text for entry in completer.get_completions(Document("/council po"), None)] == [
+        "/council poll", "/council polls",
+    ]
     assert not list(completer.get_completions(Document("/usage l", 4), None))
     assert [entry.text for entry in completer.get_completions(Document("/model default sa"), None)] == [
         "/model default save",

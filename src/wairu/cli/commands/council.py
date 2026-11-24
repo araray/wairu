@@ -17,6 +17,7 @@ import typer
 
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.sessions.council import Seat, council_knowledge, council_order, deliberate, parse_seats
+from wairu.sessions.council_polls import list_polls, poll_id, prepare_poll, read_poll_question
 from wairu.sessions.council_presets import preset_names, resolve_preset, restore_preset
 from wairu.sessions.council_review import (
     OWNER_VERSIONS,
@@ -171,6 +172,84 @@ def show(council_id: str) -> None:
         typer.echo(json.dumps(recorded_memo(council_id), ensure_ascii=False, indent=2))
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
+
+
+def _workspace_polls(parent: str) -> list[dict]:
+    return list_polls(default_journal(), str(Path.cwd().resolve()), parent)
+
+
+@app.command("polls")
+def polls(parent: str) -> None:
+    """List named follow-up polls linked to a recorded parent council."""
+    try:
+        typer.echo(json.dumps(_workspace_polls(parent), ensure_ascii=False, indent=2))
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+async def poll_options(
+    *, parent, name, question, question_file, option, voter, reuse_evidence=False, budget=None,
+    preview_only=False, expected_plan=None, trace_file=None, config=None, grimoire=None, session=None,
+):
+    if (question_file is None) == (question is None):
+        raise ValueError("Supply one of --question or --question-file")
+    if question_file is not None:
+        question = await asyncio.to_thread(read_poll_question, question_file)
+    question, options = question.strip(), [value.strip() for value in option]
+    journal, workspace = default_journal(), str(Path.cwd().resolve())
+    plan, seats, packet = await asyncio.to_thread(
+        prepare_poll, journal, workspace, parent, name, question, options, voter,
+        reuse_evidence=reuse_evidence, budget=budget,
+    )
+    if expected_plan is not None and expected_plan != plan["sha256"]:
+        raise ValueError("The named poll differs from its preview. Run --preview again.")
+    child = poll_id(plan["parent"], plan["name"])
+    if preview_only:
+        return {"council_id": child, "poll": plan, "question": question, "options": options,
+                "source_grants": packet["seats"] if packet else {}}
+    owner = review_owner(session)
+    writer = JournalWriter(journal, workspace, owner, "council", child)
+    with writer.claim():
+        if await asyncio.to_thread(_has_council, writer):
+            saved = await asyncio.to_thread(CouncilReview.read, writer)
+            if saved.opened.get("poll") != plan:
+                raise ValueError("This poll name already has a different frozen question, electorate, or evidence")
+            return saved.inspect()
+        return await _drive(
+            session, config, grimoire, seats, writer, trace_file,
+            question=question, options=options, seat_seconds=plan["seat_seconds"], rounds=1, evidence=None,
+            source_packet=packet, budget_id=plan["budget"], role_selectors=plan["roles"],
+            guarded_stream=plan["guarded_stream"], order="fixed", poll=plan,
+        )
+
+
+@app.command("poll")
+def poll(
+    ctx: typer.Context,
+    parent: str,
+    name: str,
+    question: str | None = typer.Option(None, "--question"),
+    question_file: Path | None = typer.Option(None, "--question-file", exists=True, dir_okay=False),
+    option: list[str] = typer.Option(..., "--option", help="Decision option. Repeat for each choice."),
+    voter: list[str] = typer.Option([], "--voter", help="One seat from the parent roster. Defaults to all voting seats."),
+    reuse_evidence: bool = typer.Option(False, "--reuse-evidence", help="Keep the selected seats' original passage grants."),
+    budget: str | None = typer.Option(None, "--budget", help="Use this budget. Defaults to the parent's shared budget."),
+    preview_only: bool = typer.Option(False, "--preview", help="Display the frozen plan without opening a poll."),
+    expected_plan: str | None = typer.Option(None, "--expect-plan", help="Require the plan digest from preview."),
+    trace_file: Path | None = typer.Option(None, "--trace-file", help="Record a metadata-only trace for a new poll."),
+) -> None:
+    """Open a named, independent follow-up vote with frozen eligibility."""
+    config = ctx.obj or {}
+    try:
+        report = asyncio.run(poll_options(
+            **ctx.params, config=config.get("config_path"),
+            grimoire=config.get("early_config", {}).get("wairu", {}).get("grimoire", {}),
+        ))
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+    if report.get("status") in {"advisory", "unresolved"}:
+        raise typer.Exit(council_exit_code(report))
 
 
 def _preset_rows(section: dict, selector: str | None) -> list[dict]:
@@ -1185,10 +1264,32 @@ def _format_voting_order(plan: dict) -> str:
     return f"  Voting sequence · {', '.join(plan['seats'])} · {plan['source']} · {reason}"
 
 
+def _format_poll_preview(report: dict) -> str:
+    plan = report["poll"]
+    lines = [
+        f"Poll plan · {plan['name']}",
+        f"Parent · {plan['parent']} · seal #{plan['seal']}",
+        report["question"],
+        "Options · " + " · ".join(report["options"]),
+        "Voters · independent ballots in roster order",
+    ]
+    for voter in plan["voters"]:
+        name = voter["name"]
+        count = len(report["source_grants"].get(name, ()))
+        lines.append(f"  {name} · {voter['target']} · source passages {count}")
+    if plan["budget"]:
+        lines.append(f"Budget · {plan['budget']}")
+    lines.extend([f"Poll ID · {report['council_id']}", f"Plan · {plan['sha256']}"])
+    return "\n".join(lines)
+
+
 def format_memo(report: dict) -> str:
     """Render the council's evidence and explicit stances in the parent terminal."""
+    heading = []
+    if followup := report.get("poll"):
+        heading = [f"Poll · {followup['name']} · parent {followup['parent']} · seal #{followup['seal']}"]
     if report["status"] in {"incomplete", "running", "paused"}:
-        lines = [f"Council {report['council_id']} · {report['status']}"]
+        lines = [*heading, f"Council {report['council_id']} · {report['status']}"]
         if report.get("order") == "fixed":
             lines.append("Voting order · fixed roster order")
         elif report.get("order") == "facilitator":
@@ -1267,7 +1368,7 @@ def format_memo(report: dict) -> str:
                 lines.append("Another attempt for each unconfirmed request requires owner consent.")
             lines.append(shlex.join(command))
         return "\n".join(lines)
-    lines = [report["question"]]
+    lines = [*heading, report["question"]]
     if report.get("order") == "fixed":
         lines.append("Voting order · fixed roster order")
     elif report.get("order") == "facilitator":
@@ -1397,7 +1498,7 @@ def _council_context(tokens):
     verb, *values = tokens
     cmd = get_command(app).commands.get(verb)
     if cmd is None:
-        raise ValueError("Use /council run, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list or show")
+        raise ValueError("Use /council run, poll, polls, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list or show")
     try:
         context = cmd.make_context(f"/council {verb}", values, help_option_names=[])
     except Exception as exc:
@@ -1457,6 +1558,7 @@ async def council_command(
             "Use --order fixed for roster order or --order facilitator for a facilitator-chosen follow-up. Add --knowledge latest to share eligible earlier ballots. Use --review-between-rounds for owner decisions or --record to reopen the memo. --question-file, --seat-timeout, --budget, "
             "and --guarded-stream for supported budgeted seats are available. "
             "Use /council show ID to get the active round and its pause command. "
+            "Use /council poll PARENT NAME --question TEXT --option A --option B --preview for a named follow-up. "
             "Use --worktree ID --base SHA --head SHA --verification SEQ for a pinned patch review. "
             "--swarm-evidence and --member also work. --trace-file FILE captures timing and outcomes. Use --cite SEAT=PATH:FIRST-LAST for a source passage. /council reads BATCH lists worker reads for --cite-read SEAT=BATCH/#SEQUENCE or SEAT=BATCH/READ_ID. /council index-search INDEX_ID --allow-source PATH --vector-file FILE records hits for --cite-search SEAT=SEARCH_ID/RANK. /council index-search-revoke SEARCH_ID withdraws future admission. /council sources ID --allow-source PATH checks it against HEAD. /council inspect ID --allow-source PATH opens the evidence view in AVUI. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
         )
@@ -1478,6 +1580,12 @@ async def council_command(
         if verb == "list":
             rows = await asyncio.to_thread(recorded_councils)
             return "\n".join(row["id"] for row in rows) or "No recorded councils in this workspace."
+        if verb == "polls":
+            rows = await asyncio.to_thread(_workspace_polls, **context.params)
+            return "\n".join(f"{row['poll']['name']} · {row['state']} · {row['council_id']}" for row in rows) or "No follow-up polls."
+        if verb == "poll":
+            report = await poll_options(session=session, **context.params)
+            return _format_poll_preview(report) if context.params["preview_only"] else format_memo(report)
         if verb == "reads":
             rows = await asyncio.to_thread(_workspace_reads, **context.params)
             return "\n".join(
