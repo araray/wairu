@@ -2,6 +2,7 @@
 
 import hashlib
 from collections.abc import Iterable
+from pathlib import Path
 from typing import Any
 
 from wairu.sessions.background_questions import background_answer_text
@@ -25,6 +26,22 @@ def steering_row(message: dict, turn_id: str) -> dict:
 
 def count_prompts(rows) -> int:
     return sum(row["role"] == "user" and row.get("kind") != "steering" for row in rows)
+
+
+def export_markdown(rows: list[dict], path: Path) -> int:
+    """Write only the user-visible conversation to a new owner-only file."""
+    from wairu.plugins.workspace import write_new_private_file
+
+    parts = ["# Wairu conversation"]
+    for row in rows:
+        role, text = row.get("role"), row.get("content")
+        if role in {"user", "assistant"} and isinstance(text, str) and text:
+            label = "User steering" if row.get("kind") == "steering" else role.capitalize()
+            parts.append(f"## {label}\n\n{text}")
+    if len(parts) == 1:
+        raise ValueError("There are no conversation messages to export.")
+    write_new_private_file(path, ("\n\n".join(parts) + "\n").encode("utf-8"))
+    return len(parts) - 1
 
 
 def _visible_messages(messages: Iterable, continuations: set[str]):

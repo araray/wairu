@@ -16,14 +16,16 @@ This is the core of Wairu's interactive mode.
 import asyncio
 import json
 import logging
+import os
 import re
 import shlex
 import sqlite3
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any, Optional
 
 from prompt_toolkit import PromptSession
@@ -76,6 +78,24 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 console = Console()
+
+
+@dataclass(frozen=True)
+class FreshConversation:
+    """Interactive settings to carry into a new, empty conversation."""
+
+    provider: str | None
+    model: str | None
+    engine: str
+    persona: str | None
+    router_enabled: bool | None
+    manual_route: bool
+    effort: str | None
+    record_turns: bool
+    budget: str | None
+    pool: str | None
+    previous_session: str
+    pending_turn: str | None
 
 # Display cleanup for model output shown in the REPL.  Reasoning models
 # (e.g. qwen3) emit <think>…</think> blocks, and the tool-results feedback
@@ -311,6 +331,7 @@ class REPLSession:
         # Session state
         self._initialized = False
         self._running = False
+        self.fresh_conversation: FreshConversation | None = None
         self._turn_count = 0
         self._turn_sequence = 0
         self._tokens_used = 0
@@ -700,6 +721,27 @@ class REPLSession:
         return await asyncio.to_thread(
             pending_interactive, default_journal(), str(Path.cwd().resolve()), self.session_id,
         )
+
+    async def start_fresh_conversation(self) -> str | None:
+        """Save this conversation and request a new one from the local terminal launcher."""
+        pending = await self._pending_recorded_turn() if self._record_coding_turns else None
+        if not await self._save_session():
+            raise ValueError("Could not save the current conversation. It is still open.")
+        self.fresh_conversation = FreshConversation(
+            provider=self.provider,
+            model=self.model,
+            engine=self.active_engine,
+            persona=self._active_persona.name if self._active_persona else None,
+            router_enabled=self._router.enabled if self._router is not None else None,
+            manual_route=self.manual_route,
+            effort=self.reasoning_effort,
+            record_turns=self._record_coding_turns,
+            budget=self._recorded_budget,
+            pool=self.recorded_pool_name,
+            previous_session=self.session_id,
+            pending_turn=pending,
+        )
+        return pending
 
     async def _session_plan(self, *, execution=False):
         return await asyncio.to_thread(
@@ -2866,6 +2908,25 @@ class REPLSession:
         """
         return list(self._transcript)
 
+    async def conversation_title(self) -> str | None:
+        """Show the title from the current workspace, then the displayed opening message."""
+        from wairu.sessions.session_history import read_session_title, show_session
+
+        journal, workspace = default_journal(), str(Path.cwd().resolve())
+        if title := await asyncio.to_thread(read_session_title, journal, workspace, self.session_id):
+            return title
+        if self._record_coding_turns:
+            try:
+                view = await asyncio.to_thread(show_session, journal, workspace, self.session_id, limit=0)
+            except ValueError:
+                pass
+            else:
+                return view["title"]
+        for row in self._transcript:
+            if row.get("role") == "user" and row.get("kind") != "steering":
+                return " ".join(row["content"].split())[:100]
+        return None
+
     def _record_turn(self, role: str, content: str) -> None:
         """Append a conversation turn to the in-memory transcript."""
         self._transcript.append(
@@ -3147,7 +3208,7 @@ class REPLSession:
                 self.llmcore_session_id,
             )
 
-    async def _save_session(self) -> None:
+    async def _save_session(self) -> bool:
         """Save session state.
 
         The model history and recorded turns live in llmcore's store and the
@@ -3169,16 +3230,28 @@ class REPLSession:
         }
 
         def _write_json(path: Path) -> None:
-            with open(path, "w") as f:
-                json.dump(data, f, indent=2)
+            temporary = None
+            try:
+                with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                        prefix=".session-", delete=False) as stream:
+                    temporary = Path(stream.name)
+                    json.dump(data, stream, indent=2)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                temporary.replace(path)
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
 
         try:
             await asyncio.to_thread(_write_json, session_file)
 
             logger.info(f"Saved session: {self.session_id}")
+            return True
 
         except Exception as e:
             logger.warning(f"Failed to save session: {e}")
+            return False
 
 
 __all__ = ["VALID_ENGINES", "REPLSession", "normalize_engine"]

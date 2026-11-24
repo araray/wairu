@@ -3096,6 +3096,18 @@ coverage. `/status` shows the selected and last observed routes, engine,
 workspace, context and session state. `/help` lists commands alphabetically
 and `/help model` shows the complete model command syntax.
 
+#### Start, name, and export conversations
+
+- `/new` opens an empty conversation in the same terminal. It keeps the
+  current provider, model, effort, engine and persona. The previous
+  conversation and any parked turn can still be reopened.
+- `/title [TEXT]` shows or sets the workspace-local title. `/rename TEXT`
+  also sets it. Recorded session browsing and search use the current title.
+- `/export-md [PATH]` writes the visible conversation to a new private
+  Markdown file. Quote a path containing spaces. With no path, Wairu uses
+  `wairu-SESSION.md` in the workspace. `/export` is an alias, and
+  `/session export PATH` writes a portable conversation archive.
+
 ### fly — autonomous mode
 
 ```bash

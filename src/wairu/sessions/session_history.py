@@ -8,6 +8,7 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import date
+from uuid import uuid4
 
 from wairu.sessions.conversation_index import INTERACTIVE_TURN
 from wairu.sessions.journal import UninitializedJournal, contract_digest
@@ -15,6 +16,9 @@ from wairu.sessions.session_forks import FORK_CATEGORY
 from wairu.sessions.turn_steering import delivered_steering
 
 _VISIBLE = "'turn.opened','turn.closed','turn.archived'"
+_TITLE_CATEGORY = "session-title"
+_CATALOG_EVENTS = f"""((s.category='{FORK_CATEGORY}' AND e.kind='fork.completed')
+                  OR (s.category='{_TITLE_CATEGORY}' AND e.kind='session.title'))"""
 _SCOPED = f"""
     FROM streams s
     JOIN events opening ON opening.stream=s.id AND opening.seq=1
@@ -26,8 +30,8 @@ _SNAPSHOT = f"""
         JOIN events e ON e.stream=scoped.id AND e.kind IN ({_VISIBLE})
         UNION ALL
         SELECT e.rowid AS position,e.stream,e.seq,e.digest FROM streams s
-        JOIN events e ON e.stream=s.id AND e.kind='fork.completed'
-        WHERE s.workspace=:workspace AND s.category='{FORK_CATEGORY}'
+        JOIN events e ON e.stream=s.id
+        WHERE s.workspace=:workspace AND {_CATALOG_EVENTS}
     )
 """
 _TURNS = f"""
@@ -57,21 +61,32 @@ _TURNS = f"""
         FROM streams s JOIN events e ON e.stream=s.id AND e.kind='fork.completed'
         WHERE s.workspace=:workspace AND s.category='{FORK_CATEGORY}' AND e.rowid<=:through
           AND (:parent IS NULL OR s.parent=:parent)
+    ), titles AS MATERIALIZED (
+        SELECT s.parent,e.rowid AS position,e.at,json_extract(e.body,'$.title') AS title
+        FROM streams s JOIN events e ON e.stream=s.id AND e.kind='session.title'
+        WHERE s.workspace=:workspace AND s.category='{_TITLE_CATEGORY}'
+          AND (:parent IS NULL OR s.parent=:parent)
+          AND e.rowid=(SELECT max(revision.rowid) FROM events revision
+                       WHERE revision.stream=s.id AND revision.kind='session.title' AND revision.rowid<=:through)
     ), summaries AS (
         SELECT parents.parent AS session_id,head.stream AS latest_turn_id,head.rowid AS position,head.at AS updated_at,
                coalesce(pending.stream,head.stream) AS resume_turn_id,
                CASE WHEN pending.stream IS NOT NULL THEN 'pending'
                     WHEN head.kind='turn.closed' THEN 'settled' ELSE 'archived' END AS state,
-               parents.settled_turns,coalesce(forks.name,substr(json_extract(first.body,'$.display_prompt'),1,500)) AS title,
+               parents.settled_turns,
+               coalesce(titles.title,forks.name,substr(json_extract(first.body,'$.display_prompt'),1,500)) AS title,
                CASE WHEN head.kind='turn.closed' THEN substr(json_extract(head.body,'$.response'),1,900) END AS preview,
                forks.source_parent,forks.source_turn_id
         FROM parents JOIN events head ON head.rowid=parents.latest
         LEFT JOIN events pending ON pending.rowid=parents.pending
         LEFT JOIN events first ON first.rowid=parents.first_settled
         LEFT JOIN forks ON forks.parent=parents.parent
+        LEFT JOIN titles ON titles.parent=parents.parent
         UNION ALL
-        SELECT forks.parent,NULL,forks.position,forks.at,NULL,'forked',0,forks.name,NULL,forks.source_parent,forks.source_turn_id
-        FROM forks WHERE NOT EXISTS (SELECT 1 FROM parents WHERE parents.parent=forks.parent)
+        SELECT forks.parent,NULL,forks.position,forks.at,NULL,'forked',0,coalesce(titles.title,forks.name),
+               NULL,forks.source_parent,forks.source_turn_id
+        FROM forks LEFT JOIN titles ON titles.parent=forks.parent
+        WHERE NOT EXISTS (SELECT 1 FROM parents WHERE parents.parent=forks.parent)
     )
 """
 _SEARCH = """
@@ -86,6 +101,10 @@ _SEARCH = """
         UNION ALL
         SELECT NULL,parent,position,at,NULL,NULL,history_match(name,:query)
         FROM forks WHERE :role='any' AND at>=:since AND at<:before
+          AND NOT EXISTS (SELECT 1 FROM titles WHERE titles.parent=forks.parent)
+        UNION ALL
+        SELECT NULL,parent,position,at,NULL,NULL,history_match(title,:query)
+        FROM titles WHERE :role='any' AND at>=:since AND at<:before
     ), matches AS (
         SELECT *,row_number() OVER (PARTITION BY parent ORDER BY position DESC) AS rank
         FROM excerpts WHERE coalesce(user_match,assistant_match,title_match) IS NOT NULL
@@ -108,8 +127,8 @@ _PARENT_SNAPSHOT = f"""
         JOIN events e ON e.stream=scoped.id AND e.kind IN ({_VISIBLE})
         UNION ALL
         SELECT e.rowid AS position,e.stream,e.seq,e.digest FROM streams s
-        JOIN events e ON e.stream=s.id AND e.kind='fork.completed'
-        WHERE s.workspace=:workspace AND s.parent=:parent AND s.category='{FORK_CATEGORY}'
+        JOIN events e ON e.stream=s.id
+        WHERE s.workspace=:workspace AND s.parent=:parent AND {_CATALOG_EVENTS}
     )
 """
 _CURSOR_FIELDS = {"version", "scope", "through", "digest", "after"}
@@ -120,6 +139,44 @@ _CONTROL = re.compile(r"[\x00-\x08\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]"
 class SessionSelection:
     session_id: str
     turn_id: str | None
+
+
+def _title_stream(workspace: str, parent: str) -> str:
+    return "session-title:" + contract_digest({"workspace": workspace, "parent": parent})
+
+
+def read_session_title(journal, workspace: str, parent: str) -> str | None:
+    """Read the operator's current title for this workspace and conversation."""
+    try:
+        with journal.transaction() as db:
+            row = db.execute(
+                """SELECT json_extract(body,'$.title') AS title FROM events
+                   WHERE stream=? AND kind='session.title' ORDER BY seq DESC LIMIT 1""",
+                (_title_stream(workspace, parent),),
+            ).fetchone()
+            return row["title"] if row is not None else None
+    except (FileNotFoundError, UninitializedJournal):
+        return None
+
+
+def set_session_title(journal, workspace: str, parent: str, title: str) -> str:
+    """Save a title revision alongside history without changing the saved model context."""
+    title = title.strip()
+    if not 1 <= len(title) <= 200 or _CONTROL.search(title) or any(c in title for c in "\t\r\n\u2028\u2029"):
+        raise ValueError("A title must be a single line of 1 to 200 characters.")
+    stream = _title_stream(workspace, parent)
+    with journal.transaction(write=True) as db:
+        latest = db.execute(
+            """SELECT seq,json_extract(body,'$.title') AS title FROM events
+               WHERE stream=? ORDER BY seq DESC LIMIT 1""", (stream,),
+        ).fetchone()
+        if latest is None or latest["title"] != title:
+            journal.append_in_transaction(
+                db, stream=stream, workspace=workspace, parent=parent, category=_TITLE_CATEGORY,
+                expected_tail=latest["seq"] if latest is not None else 0,
+                command=uuid4().hex, kind="session.title", body={"title": title},
+            )
+    return title
 
 
 def _compact(value: str | None, size: int) -> str:

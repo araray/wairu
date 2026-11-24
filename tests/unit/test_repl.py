@@ -356,10 +356,10 @@ class TestCommandRegistry:
             assert spec.name == canonical
 
     def test_registry_preserves_definition_order(self, handler):
-        """/help lists commands in their historical order."""
+        """The core command registration order stays stable."""
         names = [spec.name for spec in handler.registry.specs()]
         prefix = ["help", "quit", "goal", "status", "clear", "history", "session", "save", "model"]
-        assert names[: len(prefix)] == prefix
+        assert [name for name in names if name in prefix] == prefix
 
     def test_collision_first_registration_wins(self, handler):
         """Registering a colliding name is refused with the original intact."""

@@ -3,7 +3,7 @@ from uuid import uuid4
 import pytest
 
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.session_history import browse_sessions, show_session
+from wairu.sessions.session_history import browse_sessions, read_session_title, set_session_title, show_session
 from wairu.sessions.turn_steering import bind_steering, queue_steering
 
 
@@ -59,6 +59,31 @@ def test_pagination_holds_the_same_heads_after_a_new_turn_settles(tmp_path):
     for workspace, query in (("/repo", "other"), ("/other", "kiwi")):
         with pytest.raises(ValueError, match="Invalid history cursor"):
             browse_sessions(journal, workspace, query=query, cursor=cursor)
+
+
+def test_titles_are_workspace_scoped_and_follow_the_browsing_snapshot(tmp_path):
+    journal = SessionJournal(tmp_path)
+    assert read_session_title(journal, "/repo", "first") is None
+    assert not journal.path.exists()
+    set_session_title(journal, "/repo", "first", "Review alpha")
+    add_turn(journal, "first", "Inspect this fixture", "First response")
+    add_turn(journal, "second", "Check the other fixture", "Second response")
+    set_session_title(journal, "/foreign", "first", "Private other workspace title")
+    pinned = browse_sessions(journal, "/repo", limit=1)
+
+    set_session_title(journal, "/repo", "first", "Review omega")
+    assert read_session_title(journal, "/repo", "first") == "Review omega"
+    assert read_session_title(journal, "/foreign", "first") == "Private other workspace title"
+    [old] = browse_sessions(journal, "/repo", cursor=pinned["next_cursor"])["sessions"]
+    assert old["session_id"] == "first" and old["title"] == "Review alpha"
+    [found] = browse_sessions(journal, "/repo", query="OMEGA")["sessions"]
+    assert found["session_id"] == "first" and found["role"] == "title"
+    assert not browse_sessions(journal, "/repo", query="alpha")["sessions"]
+    assert not browse_sessions(journal, "/repo", query="other workspace")["sessions"]
+    assert show_session(journal, "/repo", "first")["title"] == "Review omega"
+    for invalid in ("a\nb", "a\x1bb", "x" * 201):
+        with pytest.raises(ValueError, match="1 to 200"):
+            set_session_title(journal, "/repo", "first", invalid)
 
 
 def test_transcript_pages_preserve_the_original_parent_head_and_order(tmp_path):

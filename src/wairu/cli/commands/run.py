@@ -25,7 +25,7 @@ from rich.console import Console
 from rich.markup import escape
 
 from wairu.exceptions import ConfigurationError, SessionError
-from wairu.repl.session import REPLSession
+from wairu.repl.session import FreshConversation, REPLSession
 from wairu.sessions.session_history import SessionSelection
 from wairu.tui.components import display_error, display_welcome
 
@@ -178,8 +178,12 @@ async def _run_conversations(**options) -> None:
     launch_route = {key: options.get(key) for key in ("provider", "model", "persona")}
     while True:
         selection = await _run_interactive(**options)
+        if isinstance(selection, FreshConversation):
+            options.update(session_id=None, resume_turn=None, fresh=selection)
+            continue
         if not isinstance(selection, SessionSelection):
             return
+        options.pop("fresh", None)
         options.update(session_id=selection.session_id, resume_turn=selection.turn_id, record_turns=True,
                        engine="lite", provider=None, model=None, persona=None, budget=None, pool=None)
         if selection.turn_id is None:
@@ -207,7 +211,8 @@ async def _run_interactive(
     trace_http: bool = False,
     trace_http_bodies: int | None = None,
     trace_worker_http_bodies: int | None = None,
-) -> SessionSelection | None:
+    fresh: FreshConversation | None = None,
+) -> SessionSelection | FreshConversation | None:
     """
     Run the interactive session.
 
@@ -219,6 +224,10 @@ async def _run_interactive(
     from wairu import __version__
     from wairu.repl.session import VALID_ENGINES, normalize_engine
     from wairu.router import is_auto_model
+
+    if fresh is not None:
+        provider, model, persona, engine = fresh.provider, fresh.model, fresh.persona, fresh.engine
+        record_turns, budget, pool = fresh.record_turns, fresh.budget, fresh.pool
 
     receipts = None
     if resume_turn:
@@ -267,7 +276,7 @@ async def _run_interactive(
     # F5 smart router: an explicit CLI --provider or --model pins the session
     # (never routed — same rule as `wairu fly`); the special value
     # `--model auto` instead opts in to routing for this session.
-    router_enabled: Optional[bool] = None
+    router_enabled = fresh.router_enabled if fresh is not None else None
     explicit_model = model is not None or provider is not None
     if is_auto_model(model):
         model = None
@@ -331,11 +340,23 @@ async def _run_interactive(
     try:
         # Initialize session (loads config, creates agent)
         await repl_session.initialize()
+        if fresh is not None:
+            repl_session.manual_route = fresh.manual_route
+            repl_session.reasoning_effort = fresh.effort
+            if fresh.persona is None and repl_session.active_persona is not None:
+                repl_session.clear_persona()
 
+        selection = None
         if launch_avui:
             from wairu.tui.avui_app import WairuAvui
 
-            return await WairuAvui(repl_session).run()
+            av = WairuAvui(repl_session)
+            if fresh is not None:
+                report = f"Started a fresh conversation. Previous session {fresh.previous_session} is saved."
+                if fresh.pending_turn is not None:
+                    report += f" Pending turn {fresh.pending_turn} remains with that session."
+                av.system(escape(report))
+            selection = await av.run()
         elif launch_textual:
             # F2 "Full": hand the initialized session to the Textual app.
             # Imported here (not at module top) so textual stays optional.
@@ -345,6 +366,7 @@ async def _run_interactive(
         else:
             # Run the main REPL loop
             await repl_session.run()
+        return repl_session.fresh_conversation or selection
 
     except ConfigurationError as e:
         display_error(f"Configuration error: {e}")

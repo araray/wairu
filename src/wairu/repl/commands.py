@@ -503,6 +503,57 @@ class REPLCommandHandler:
         console.clear()
         return True
 
+    @command("new", help="Start a fresh conversation and keep the previous one")
+    async def _cmd_new(self, args: str) -> bool:
+        if args.strip():
+            console.print("Usage: /new")
+            return True
+        try:
+            pending = await self.session.start_fresh_conversation()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            console.print(Text(str(exc), style="yellow"))
+            return True
+        if pending:
+            console.print(f"Pending turn {pending} remains with the saved conversation.", markup=False)
+        console.print(f"Saved conversation {self.session.session_id}. Starting a fresh one.", markup=False)
+        return False
+
+    @command("title", aliases=("rename",), help="Show or change the conversation title. /title [TEXT]")
+    async def _cmd_title(self, args: str) -> bool:
+        from wairu.sessions.journal import default_journal
+        from wairu.sessions.session_history import set_session_title
+
+        try:
+            if args:
+                title = await asyncio.to_thread(
+                    set_session_title, default_journal(), str(Path.cwd().resolve()), self.session.session_id, args,
+                )
+            else:
+                title = await self.session.conversation_title()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            console.print(Text(str(exc), style="yellow"))
+        else:
+            console.print(Text(f"Title set · {title}" if args else title or "Untitled conversation"))
+        return True
+
+    @command("export-md", aliases=("export",), help="Export the visible conversation. /export-md [PATH]")
+    async def _cmd_export_md(self, args: str) -> bool:
+        from wairu.repl.transcript import export_markdown
+
+        try:
+            paths = shlex.split(args)
+            if len(paths) > 1:
+                raise ValueError("Usage: /export-md [PATH]")
+            path = Path(paths[0]).expanduser() if paths else Path(f"wairu-{self.session.session_id}.md")
+            count = await asyncio.to_thread(export_markdown, self.session.get_transcript(), path)
+        except FileExistsError:
+            console.print("The export destination already exists. Choose a new path.", style="yellow")
+        except (OSError, ValueError) as exc:
+            console.print(Text(str(exc), style="yellow"))
+        else:
+            console.print(f"Exported {count} messages to {path}.", markup=False, highlight=False)
+        return True
+
     @command("history", help="Show conversation history")
     async def _cmd_history(self, args: str) -> bool:
         """Show conversation history (transcript), falling back to command history.
