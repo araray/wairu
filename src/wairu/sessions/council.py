@@ -19,6 +19,8 @@ from typing import Any
 from wairu.sessions.coding_pool import CodingPool, checked_destination
 from wairu.sessions.council_review import (
     FACILITATOR_ORDER_VERSION,
+    FINDING_COUNCIL_VERSION,
+    FINDING_POOL_COUNCIL_VERSION,
     LATEST_KNOWLEDGE_VERSION,
     LIVE_VERSION,
     ORDERED_VERSION,
@@ -560,6 +562,7 @@ async def deliberate(
     guarded_stream: bool = False,
     reviewer_prompts_sha256: str | None = None,
     workflow_effect: dict | None = None,
+    finding_review: dict | None = None,
     item_budget_nusd: int | None = None,
     order: str = "concurrent",
     knowledge: str = "previous-round",
@@ -578,6 +581,12 @@ async def deliberate(
         raise ValueError("Council pools require --budget, --guarded-stream and a journal")
     profiled = bool(evidence and evidence.get("reviewer_profile_sha256"))
     workflow_owned = workflow_effect is not None
+    finding_owned = previous.finding_owned if previous else finding_review is not None
+    if finding_owned and not previous and (
+        not guarded_stream or writer is None or expected_roster is None
+        or workflow_owned or profiled or review_between_rounds or latest
+    ):
+        raise ValueError("A Tower finding council requires its reviewed independent roster and budget")
     if item_budget_nusd is not None and not (workflow_owned and writer and budget_id):
         raise ValueError("Item spending limits require a recorded workflow council and shared budget")
     if workflow_owned and (
@@ -585,9 +594,11 @@ async def deliberate(
         or review_between_rounds or intent or source_packet
     ):
         raise ValueError("A workflow council requires its original guarded roster and brief")
-    owner_review = review_between_rounds or pooled or profiled or workflow_owned or (ordered and writer is not None)
+    owner_review = review_between_rounds or pooled or profiled or workflow_owned or finding_owned or (
+        ordered and writer is not None
+    )
     pause_between_rounds = (
-        False if profiled or workflow_owned
+        False if profiled or workflow_owned or finding_owned
         else previous.opened["pause_between_rounds"] if previous and (previous.pooled or previous.ordered)
         else review_between_rounds
     )
@@ -613,10 +624,10 @@ async def deliberate(
         facilitator_system = render_facilitator_system(runtime, order) if facilitator else None
         if workflow_owned and facilitator_system is not None:
             facilitator_system += WORKFLOW_EVIDENCE_GUIDANCE
-        if (profiled or workflow_owned) and (
+        if (profiled or workflow_owned or finding_owned) and (
             reviewer_prompts_digest(system, facilitator_system) != reviewer_prompts_sha256
         ):
-            profile = "workflow" if workflow_owned else "worktree"
+            profile = "workflow" if workflow_owned else "finding" if finding_owned else "worktree"
             raise CouncilRosterChanged(f"The pinned {profile} review instructions changed")
     if guarded_stream and not budget_id:
         raise ValueError("Guarded council streaming requires a shared budget")
@@ -662,7 +673,7 @@ async def deliberate(
                 seats, facilitator, preview = council_roster(
                     llm, seats, facilitator, rounds, budget_id, output_limit, roles=roles,
                     order=order, knowledge=knowledge, guarded_stream=guarded_stream,
-                    bind_destinations=workflow_owned or bool(
+                    bind_destinations=workflow_owned or finding_owned or bool(
                         evidence and evidence.get("reviewer_profile_version") == 2
                     ),
                 )
@@ -819,6 +830,10 @@ async def deliberate(
                 before_insert = partial(require_council_open, writer=writer, effect=workflow_effect, opened=body)
             elif workflow_effect and kind == "council.closed":
                 before_insert = partial(require_parent, child=writer, effect=workflow_effect)
+            elif finding_owned and kind == "council.opened":
+                from wairu.sessions.tower_finding_councils import require_opening
+
+                before_insert = partial(require_opening, writer=writer, opened=body)
             if pooled and kind in {"seat.returned", "facilitator.returned"}:
                 record = body.get("record", body)
                 pool = voting_pools.get(record.get("seat")) if kind == "seat.returned" else facilitator.pool
@@ -910,6 +925,8 @@ async def deliberate(
             review_version = WORKSPACE_SOURCE_PROTOCOL
         if workflow_owned:
             base_version = WORKFLOW_POOL_COUNCIL_VERSION if pooled else WORKFLOW_COUNCIL_VERSION
+        elif finding_owned:
+            base_version = FINDING_POOL_COUNCIL_VERSION if pooled else FINDING_COUNCIL_VERSION
         elif profiled:
             base_version = PROFILED_POOL_WORKTREE_VERSION if pooled else PROFILED_WORKTREE_VERSION
         elif owner_review:
@@ -929,6 +946,7 @@ async def deliberate(
                 **({"order": order, "base_version": base_version} if ordered and owner_review else {}),
                 **({"knowledge": knowledge} if latest else {}),
                 **({"workflow": workflow_effect} if workflow_owned else {}),
+                **({"finding_review": finding_review} if finding_owned else {}),
                 **({"transport": transport} if transport else {}),
                 **(
                     {

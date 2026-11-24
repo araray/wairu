@@ -555,6 +555,7 @@ class REPLCommandHandler:
             "/tower draft list | show DRAFT | resume DRAFT | apply DRAFT DIGEST\n"
             "/tower findings [list [--state STATE] [--assignment ID] [--batch BATCH] [--before ID]]\n"
             "/tower findings show ID                 Inspect the finding and its Git evidence\n"
+            "/tower findings council ID --preset PRESET [--budget ID] [--apply DIGEST]\n"
             "/tower findings route ID ASSIGNMENT --at REV [--reason TEXT]\n"
             "/tower findings resolve ID COMMIT --at REV --reason TEXT\n"
             "/tower findings dismiss ID --at REV --reason TEXT\n"

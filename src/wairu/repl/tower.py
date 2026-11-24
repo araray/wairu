@@ -37,6 +37,8 @@ def is_tower_runner(command: str) -> bool:
     if parts[1] == "draft":
         subcommand = parts[2].split(maxsplit=1)[0] if len(parts) == 3 else ""
         return subcommand not in {"show", "list", "apply"}
+    if parts[1] == "findings" and len(parts) == 3:
+        return parts[2].split(maxsplit=1)[0] == "council"
     if parts[1] == "assign" and len(parts) == 3:
         try:
             return any(word.partition("=")[0] in {"--reviewer-preset", "--review-budget"}
@@ -123,6 +125,8 @@ async def run_tower(args: str, config_path, notify) -> str:
     if leading.casefold() == "draft":
         return await _run_draft(tower, payload[0] if payload else "", config_path, notify)
     action, *rest = shlex.split(args)
+    if action.casefold() == "findings" and rest and rest[0].casefold() == "council":
+        return await _run_finding_council(tower, rest[1:], config_path, notify)
     if action.casefold() == "run":
         from wairu.sessions.tower_plans import run_plan
 
@@ -286,11 +290,16 @@ def _findings_command(tower, args, stop):
         return "\n".join(lines) or "No matching Tower findings."
     identifier = options.pop("id")
     if action == "show":
+        from wairu.sessions.tower_finding_councils import finding_councils
         from wairu.sessions.tower_plans import plans_for_finding
 
-        display = [_finding(show_finding(tower, identifier))]
+        current = show_finding(tower, identifier)
+        display = [_finding(current)]
         for plan in plans_for_finding(tower, identifier):
             display.append(f"Plan {plan['id']} · finding revision {plan['revision']} · {', '.join(plan['missions'])}")
+        for advice in finding_councils(tower, identifier, revision=current["revision"]):
+            council = advice["binding"]
+            display.append(f"Council {council['council']} · finding revision {council['revision']} · {advice['freshness']}")
         return "\n".join(display)
     revision = options.pop("at")
     return _finding(triage_finding(tower, identifier, revision, action, stop=stop, **options))
@@ -320,6 +329,68 @@ def _finding(row):
         lines.append(f"Resolution commit {proof['commit']} · target at decision {proof['target_head']}")
     if reason := row.get("reason"):
         lines.extend(("", "Triage reason", reason))
+    return "\n".join(lines)
+
+
+async def _run_finding_council(tower, args, config_path, notify):
+    from llmcore.exceptions import LLMCoreError
+
+    from wairu.cli.commands.council import format_memo
+    from wairu.cli.main import _load_toml_config
+    from wairu.sessions.tower_finding_councils import preview_council, run_council
+
+    parser = argparse.ArgumentParser(prog="/tower findings council", add_help=False, allow_abbrev=False,
+                                     exit_on_error=False)
+    parser.add_argument("finding", nargs="?")
+    for flag in ("preset", "budget", "apply"):
+        parser.add_argument(f"--{flag}")
+    parser.add_argument("--retry-unknown-at", type=int)
+    try:
+        opts, unknown = parser.parse_known_args(args)
+    except argparse.ArgumentError as exc:
+        raise ValueError(str(exc)) from exc
+    retry = opts.retry_unknown_at
+    if unknown or not opts.finding or not opts.preset or (retry is not None and (not opts.apply or retry < 1)):
+        raise ValueError("Use /tower findings council FINDING --preset PRESET [--budget ID] [--apply DIGEST]")
+    settings = (await asyncio.to_thread(_load_toml_config, config_path)).get("wairu", {})
+    try:
+        if opts.apply:
+            result = await run_council(tower, opts.finding, opts.preset, opts.budget, opts.apply,
+                                       config_path, settings, notify, retry=retry)
+            return format_memo(result)
+        view = await preview_council(tower, opts.finding, opts.preset, opts.budget, config_path, settings)
+    except LLMCoreError as exc:
+        raise ValueError("The finding council's model client could not be initialized or recovered") from exc
+    return _finding_council_preview(view)
+
+
+def _finding_council_preview(view):
+    from wairu.sessions.council import Seat
+
+    plan, binding = view["plan"], view["binding"]
+    evidence, roster = plan["evidence"], plan["roster"]
+    original, comparison = evidence["original"], evidence["comparison"]
+    lines = [
+        f"Finding council preview · revision {binding['revision']}",
+        evidence["finding"]["title"],
+        f"Original {original['commit']}",
+        f"Comparison {comparison['commit']} · {comparison['status']}",
+        f"Preset {plan['selector']} · {roster['rounds']} rounds · budget {roster['budget_id']}",
+        f"First-round seats receive independent briefs · one-attempt ceiling {roster['one_attempt_total_nusd']} nUSD",
+    ]
+    for row in roster["seats"]:
+        fields = Seat.__dataclass_fields__
+        seat = Seat.from_record({key: value for key, value in row.items() if key in fields})
+        lines.append(f"  {seat.name} · {seat.route_spec}")
+    if original.get("path"):
+        position = f"{original['path']}:{original['line']}" if "line" in original else original["path"]
+        lines.append(f"Git evidence {position} · blob {original['blob']}")
+        if excerpt := comparison.get("line_at_same_position"):
+            lines.append(f"Comparison line {excerpt['line']} · {excerpt['text']}")
+    command = f"/tower findings council {binding['finding']} --preset {shlex.quote(plan['selector'])}"
+    if plan["budget_option"]:
+        command += f" --budget {shlex.quote(plan['budget_option'])}"
+    lines.extend(("", f"Digest {binding['sha256']}", f"{command} --apply {binding['sha256']}"))
     return "\n".join(lines)
 
 

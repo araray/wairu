@@ -4611,6 +4611,33 @@ original target. Dismissing records your reason and closes the finding. Both kee
 the original evidence. Findings stay available after worker restart and checkout
 retirement. Use the displayed next command to page through a long list.
 
+##### Ask a council to assess a disputed finding
+
+Choose an open or routed finding on the current Tower target and a council
+preset with independent first-round ballots. Tower previews the finding
+revision, original Git evidence, current comparison commit, routes and
+budget. The finding's original budget is the default. Use `--budget ID` to
+choose another budget in that workspace.
+
+```text
+/tower findings council FINDING --preset PRESET
+/tower findings council FINDING --preset PRESET --apply DIGEST
+/council show COUNCIL
+```
+
+Short committed lines use Semantiscan's Git passage support for native
+citations. Longer lines are shown as bounded excerpts. Seats receive the
+same-position comparison line when available. The ballots state whether
+the evidence supports the finding, contradicts it, or needs more evidence.
+The memo keeps individual rationales, objections and citation receipts.
+Tower links it from the finding. Use the usual finding triage command to
+record your decision. The finding view flags a newer finding revision or
+a change to the file the council compared.
+
+Repeat the apply command to reopen the same review. If a provider outcome
+is unconfirmed, inspect the council and use `--retry-unknown-at CURSOR` with
+the same apply command to authorize a retry.
+
 #### Review a finished Tower mission
 
 To enroll a mission for verification and independent council review, pin

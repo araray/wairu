@@ -207,7 +207,7 @@ def roles(ctx: typer.Context, role_id: str | None = typer.Argument(None)) -> Non
 
 async def preview_roster(
     llm, seats, moderator, rounds, budget, *, runtime=None, selectors=None, guarded_stream=False, workspace=None,
-    bind_destinations=False, order="concurrent", knowledge="previous-round",
+    bind_destinations=False, order="concurrent", knowledge="previous-round", journal=None,
 ):
     from wairu.sessions.council import council_roster
     from wairu.sessions.spending import BudgetLedger, require_guarded_chat
@@ -217,7 +217,7 @@ async def preview_roster(
         raise ValueError("Guarded council streaming requires --budget")
     if budget:
         require_guarded_chat(llm, stream=guarded_stream, scheduled=guarded_stream)
-        ledger = BudgetLedger(default_journal(), workspace or str(Path.cwd().resolve()))
+        ledger = BudgetLedger(journal or default_journal(), workspace or str(Path.cwd().resolve()))
         balance = await asyncio.to_thread(ledger.status, budget)
         limit, available = min(1200, balance["output_token_limit"]), balance["available"]
     base = voter_system(runtime, knowledge) if selectors else None
@@ -661,7 +661,7 @@ async def _continue_council(
     )
     # Read and validate the stream before creating a lease for this identifier.
     initial = await asyncio.to_thread(CouncilReview.read, writer)
-    if initial.profiled_worktree and writer.parent != "local-cli":
+    if (initial.profiled_worktree or initial.finding_owned) and writer.parent != "local-cli":
         parent = "local-cli"
         writer = JournalWriter(writer.journal, writer.workspace, parent, "council", council_id)
     initial.require_owner(parent)
@@ -726,7 +726,7 @@ async def _continue_council(
                     "A council request has an unconfirmed outcome. Inspect it and use "
                     "--retry-unknown-at to authorize another attempt."
                 )
-                if saved.profiled_worktree:
+                if saved.profiled_worktree or saved.finding_owned:
                     detail += f" Council ID {writer.id}."
                 raise ValueError(detail)
             if saved.profiled_worktree:
@@ -797,7 +797,7 @@ async def _continue_council(
                 previous=saved,
                 intent=intent,
                 retry_unknown_at=retry_unknown_at,
-                expected_roster=opened["roster_preview"]["sha256"] if saved.profiled_worktree else None,
+                expected_roster=opened["roster_preview"]["sha256"] if saved.profiled_worktree or saved.finding_owned else None,
             )
     except CoordinatorBusy:
         if control:

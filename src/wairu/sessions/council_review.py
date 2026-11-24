@@ -72,6 +72,9 @@ WORKFLOW_POOL_COUNCIL_VERSION = 17
 ORDERED_VERSION = 18
 LATEST_KNOWLEDGE_VERSION = 19
 FACILITATOR_ORDER_VERSION = 20
+FINDING_COUNCIL_VERSION = 21
+FINDING_POOL_COUNCIL_VERSION = 22
+_FINDING_VERSIONS = {FINDING_COUNCIL_VERSION, FINDING_POOL_COUNCIL_VERSION}
 _STREAM_TRANSPORTS = {
     11: "guarded-text-stream-v1", SCHEDULED_STREAM_VERSION: SCHEDULED_STREAM_TRANSPORT,
     POOLED_STREAM_VERSION: POOLED_STREAM_TRANSPORT,
@@ -79,8 +82,10 @@ _STREAM_TRANSPORTS = {
     PROFILED_POOL_WORKTREE_VERSION: POOLED_STREAM_TRANSPORT,
     WORKFLOW_COUNCIL_VERSION: SCHEDULED_STREAM_TRANSPORT,
     WORKFLOW_POOL_COUNCIL_VERSION: POOLED_STREAM_TRANSPORT,
+    FINDING_COUNCIL_VERSION: SCHEDULED_STREAM_TRANSPORT,
+    FINDING_POOL_COUNCIL_VERSION: POOLED_STREAM_TRANSPORT,
 }
-OWNER_VERSIONS = frozenset(range(3, FACILITATOR_ORDER_VERSION + 1))
+OWNER_VERSIONS = frozenset(range(3, FINDING_POOL_COUNCIL_VERSION + 1))
 
 
 def pause_council(writer, number, revision, seal, after=0, operation=None):
@@ -157,7 +162,8 @@ class CouncilReview:
             preset = opened.get("preset")
             if (
                 type(base) is not int
-                or (base != LIVE_VERSION and not SCHEDULED_STREAM_VERSION <= base <= WORKFLOW_POOL_COUNCIL_VERSION)
+                or (base != LIVE_VERSION and not SCHEDULED_STREAM_VERSION <= base <= WORKFLOW_POOL_COUNCIL_VERSION
+                    and base not in _FINDING_VERSIONS)
                 or opened.get("order") != order or type(opened.get("pause_between_rounds")) is not bool
                 or opened.get("knowledge") != knowledge or knowledge not in (None, "latest")
                 or (by_facilitator and (not opened.get("pinned_facilitator") or opened["round_limit"] < 2))
@@ -212,6 +218,12 @@ class CouncilReview:
                 or self.opened.get("owner_parent") != f"workflow-{effect['workflow']}"
             ):
                 raise ValueError("Recorded council has an invalid workflow admission")
+        if self.finding_owned:
+            from wairu.sessions.tower_finding_councils import validate_opening
+
+            validate_opening(self.council_id, self.opened)
+        elif "finding_review" in self.opened:
+            raise ValueError("Recorded council uses an unsupported Tower finding protocol")
         if self.pooled:
             from wairu.sessions.council import Seat
 
@@ -292,8 +304,12 @@ class CouncilReview:
         return self.base_version in {WORKFLOW_COUNCIL_VERSION, WORKFLOW_POOL_COUNCIL_VERSION}
 
     @property
+    def finding_owned(self) -> bool:
+        return self.base_version in _FINDING_VERSIONS
+
+    @property
     def automatic(self) -> bool:
-        return self.workflow_owned or self.profiled_worktree or (
+        return self.workflow_owned or self.profiled_worktree or self.finding_owned or (
             (self.pooled or self.ordered) and not self.opened["pause_between_rounds"]
         )
 
@@ -377,6 +393,8 @@ class CouncilReview:
         self.require_owner(writer.parent)
         if self.profiled_worktree and request["action"] == "redirect":
             raise ValueError("The pinned worktree review question and round policy are fixed")
+        if self.finding_owned and request["action"] == "redirect":
+            raise ValueError("The Tower finding council's reviewed question is fixed")
         if event := self.resolved_pause(request):
             if event["kind"] == "council.closed":
                 return event["body"]
@@ -462,7 +480,8 @@ class CouncilReview:
         last = seals[-1]
         history = [e["body"]["decision"] for e in seals]
         result = {**history[-1], "council_id": self.council_id, "rounds": history}
-        for key in ("preset", "roster_preview", "review_evidence", "voter_roles", "ballot_instructions", "transport", "workflow"):
+        for key in ("preset", "roster_preview", "review_evidence", "voter_roles", "ballot_instructions", "transport",
+                    "workflow", "finding_review"):
             if key in self.opened:
                 result[key] = self.opened[key]
         if "budget" in last["body"]:
@@ -551,6 +570,8 @@ class CouncilReview:
         self.require_owner(parent)
         if self.profiled_worktree and intent is not None:
             raise ValueError("The pinned worktree review question and round policy are fixed")
+        if self.finding_owned and intent is not None:
+            raise ValueError("The Tower finding council's reviewed question and round policy are fixed")
         if intent is None:
             if self.automatic or (self.pooled and self.seals and self.seals[-1]["body"]["round"] == self.opened["round_limit"]):
                 return None
