@@ -1717,6 +1717,7 @@ class REPLSession:
                 tool_schema_budget=tool_schema_budget_from_config(self._wairu_config_section("protocol")),
                 local_skills=True,
                 skilldocs=self._require_grimoire_runtime().skilldocs,
+                tool_inventory_sources=self._tool_inventory_sources,
                 stream_tools=self._wairu_config_section("protocol").get("stream_tools") is True,
                 program_config=self._config if self._wairu_config_section("protocol").get("program_tools") is True else None,
                 # SF-1: [wairu.moderation] guard (None = disabled, the default).
@@ -1871,6 +1872,11 @@ class REPLSession:
             logger.warning(f"MCP tool sources skipped: {e}")
             self._mcp_sources = []
         return list(self._mcp_sources)
+
+    def _tool_inventory_sources(self, tools: list[dict]) -> list[dict]:
+        from wairu.repl.tool_inventory import inspect_sources
+
+        return [asdict(row) for row in inspect_sources(self, tools)]
 
     def _build_grimoire_sources(self) -> list[Any]:
         """Construct Grimoire rune tool sources from ``[wairu.grimoire.skills]`` (F8).

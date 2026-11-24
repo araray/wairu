@@ -73,6 +73,32 @@ def show_turn(turn_id: str, events: bool = False) -> None:
         raise typer.BadParameter(str(exc)) from exc
 
 
+@app.command("tools")
+def turn_tools(
+    turn_id: str,
+    attempt: int | None = typer.Option(None, "--attempt", min=1, help="Model-attempt receipt sequence."),
+    socket_path: ArtifactSocket = None,
+) -> None:
+    """Read the saved tool inventory for a recorded model attempt."""
+    from wairu.host.client import attach_host
+    from wairu.host.protocol import HostError
+    from wairu.sessions.tool_inventory_receipts import read_tool_inventory
+
+    try:
+        workspace = str(Path.cwd().resolve())
+        if socket_path is None:
+            result = read_tool_inventory(default_journal(), workspace, turn_id, attempt)
+        else:
+            async def read_attached():
+                async with attach_host(socket_path, workspace=workspace) as client:
+                    return await client.turn_tools(turn_id, attempt=attempt)
+
+            result = asyncio.run(read_attached())
+    except (HostError, OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(result, ensure_ascii=False))
+
+
 @app.command("output")
 def tool_output(
     turn_id: str,

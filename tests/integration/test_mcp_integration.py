@@ -303,11 +303,38 @@ class TestMCPEndToEnd:
             code, timed_out, output, error = fixture.invoke(entry, [*root, "turn", "list"], env, workspace, 30)
             assert not timed_out and code == 0, error.decode()
             [turn] = json.loads(output)
+            code, timed_out, output, error = fixture.invoke(entry, [*root, "turn", "tools", turn["id"]], env, workspace, 30)
+            assert not timed_out and code == 0, error.decode()
+            opening = json.loads(output)
+            assert opening["state"] == "captured" and opening["outcome"] == "reply recorded"
+            initial = opening["inventory"]
+            original_tool = "dynamic__record_message"
+            known = {row["name"]: row for row in initial["catalog"]}
+            advertised = {row["name"] for row in initial["requested"]}
+            assert known[original_tool]["exposure"] == ("on demand" if deferred else "prepared")
+            assert (original_tool in advertised) is not deferred
+            assert any(row["name"] == "mcp:dynamic" and row["backend"].startswith("catalog ready")
+                       for row in initial["sources"])
+            last = opening["attempts"][-1]["sequence"]
+
+            async def read_attached():
+                from wairu.host.client import connect_host
+
+                async with connect_host(workspace, command=(str(entry), *root, "host"), env=env, read_only=True) as client:
+                    assert "turn.tools" in client.hello["capabilities"]
+                    assert await client.turn_tools(turn["id"]) == opening
+                    selected = await client.turn_tools(turn["id"], attempt=last)
+                    assert original_tool in {row["name"] for row in selected["inventory"]["requested"]}
+                    assert "original proposal" not in json.dumps(selected)
+
+            asyncio.run(read_attached())
             run = [*launch, "--resume-turn", turn["id"]]
             calls.with_suffix(".descriptor").touch()
             with Peer(run, env, workspace, 45, tmp_path / "changed.log") as peer:
                 peer.terminal(b"contract_changed")
                 assert not calls.exists()
+                peer.send(f"/tools saved {turn['id']} {last}\r".encode())
+                peer.terminal(b"Source readiness")
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=15) == 0
             calls.with_suffix(".descriptor").unlink()

@@ -64,6 +64,7 @@ from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
 from wairu.sessions.swarm_wake import read_wake, request_wake
 from wairu.sessions.swarm_wake_history import read_batch_wakes
 from wairu.sessions.tool_artifacts import RANGE_LIMIT, artifact_directory
+from wairu.sessions.tool_inventory_receipts import read_tool_inventory
 from wairu.sessions.turn_cancellation import cancel_status, cancel_target, queue_cancel
 from wairu.sessions.turn_steering import queue_steering, steering_status, validate_steer_text
 from wairu.sessions.turn_submissions import queue_submission, submission_status, validate_prompt
@@ -75,6 +76,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "workflow.approval.read", "workflow.approval.status", "workflow.timeline",
          "conversation.transcript", "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
          "turn.steer.status", "turn.provider_retry.inspect", "turn.archive.inspect", "interaction.read",
+         "turn.tools", "turn.tools.page",
          "question.pending", "question.read",
          "question.form.pending", "question.form.read",
          "question.background.list", "question.background.page", "question.background.read",
@@ -204,6 +206,16 @@ class HostService:
             case "session.load":
                 require_fields(params, ("turn_id",))
                 return self._load(params["turn_id"])
+            case "turn.tools":
+                require_fields(params, ("turn_id",), ("attempt",))
+                turn = _stream_id(params["turn_id"], "turn_id")
+                attempt = _number(params["attempt"], "attempt", 1) if "attempt" in params else None
+                self._scope("coding", turn)
+                return self._open_view("turn tools", read_tool_inventory(self.journal, self.workspace, turn, attempt))
+            case "turn.tools.page":
+                require_fields(params, ("snapshot_id", "offset"))
+                snapshot = _stream_id(params["snapshot_id"], "snapshot_id")
+                return self._view_page("turn tools", snapshot, _number(params["offset"], "offset", 0, MAX_VIEW_BYTES))
             case "session.read" | "swarm.read":
                 category, field = ("coding", "turn_id") if method == "session.read" else ("swarm", "batch_id")
                 require_fields(params, (field,), ("after_seq", "limit"))

@@ -719,6 +719,13 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Invalid saved completion binding")
             elif self.budget_id:
                 raise ValueError("Budgeted coding requires a pinned stream completion")
+            if "tool_inventory" in body:
+                from wairu.sessions.tool_inventory_receipts import valid_tool_inventory
+
+                inventory = body["tool_inventory"]
+                if (not valid_tool_inventory(inventory)
+                        or inventory["runtime"] != body.get("completion", {}).get("runtime", inventory["runtime"])):
+                    raise ValueError("Invalid saved tool inventory")
             if self.opened.get("compaction") and (
                 not self.context_pressure or body.get("pressure_sequence") != self.context_pressure["sequence"]
             ):

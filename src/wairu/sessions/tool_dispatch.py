@@ -1376,6 +1376,7 @@ class ToolDispatcher:
         program_config: dict | None = None,
         local_skills: bool = False,
         skilldocs: Callable[[], list[tuple[SkillDoc, str]]] | None = None,
+        tool_inventory_sources: Callable[[list[dict]], list[dict]] | None = None,
     ) -> None:
         self._spend_guard = spend_guard
         self._request_schedule = request_schedule
@@ -1384,6 +1385,7 @@ class ToolDispatcher:
         self._program_config = program_config
         self._local_skills = local_skills
         self._skilldocs = skilldocs
+        self._tool_inventory_sources = tool_inventory_sources
         self._observe_result_ids: tuple[str, ...] = ()
         self._suppress_model_text = False
         self._tool_proposal_validator = None
@@ -1626,20 +1628,23 @@ class ToolDispatcher:
 
     def inspect_tool_catalog(self):
         """Project known tools and their current policy without activating sources."""
+        omissions = []
+        entries = self._aggregate_tools(preview_omissions=omissions, cached_only=True)
+        deferred = {tool.name for tool in self._deferred_candidates(entries, 5, schema_budget=self.tool_schema_budget)}
+        return self._tool_inventory_rows(entries, deferred, inspect_policy=True), omissions
+
+    def _tool_inventory_rows(self, entries, deferred, *, inspect_policy=False):
         from wairu.plugins.base import WairuPlugin
         from wairu.plugins.swarm import LocalSwarm
 
-        omissions = []
-        entries = self._aggregate_tools(preview_omissions=omissions, cached_only=True)
         direct = self._rune_catalog.entries if self._rune_catalog is not None else {}
-        deferred = {tool.name for tool in self._deferred_candidates(entries, 5, schema_budget=self.tool_schema_budget)}
         tools = []
         observed = set()
         for definition, source in entries:
             if definition.name in observed:
                 continue
             observed.add(definition.name)
-            if self._rune_catalog is not None:
+            if inspect_policy and self._rune_catalog is not None:
                 definition = self._rune_catalog.inspect_policy(definition)
             if type(source) is LocalSwarm:
                 origin = "swarm"
@@ -1658,7 +1663,7 @@ class ToolDispatcher:
                 "rune": definition.rune_id, "permissions": tuple(definition.permissions),
                 "description": definition.description, "execution_target": definition.execution_target,
             })
-        return sorted(tools, key=lambda row: row["name"]), omissions
+        return sorted(tools, key=lambda row: row["name"])
 
     def local_tool_snapshot(self) -> list[Any]:
         """Copy the permitted direct tools without listing or changing live sources."""
@@ -2256,6 +2261,10 @@ class ToolDispatcher:
             return convert_tools_to_llmcore(definitions) or None
 
         llmcore_tools = active_catalog(advertised)
+        tool_inventory = (
+            self._tool_inventory_rows(tool_entries, deferred.definitions if deferred else ())
+            if receipts and receipts.stream_category == "coding" else None
+        )
         if llmcore_tools:
             logger.debug("Passing %d native tools to LLMCore", len(llmcore_tools))
 
@@ -2569,7 +2578,7 @@ class ToolDispatcher:
                     if receipts:
                         response = await self._chat_recorded(
                             receipts, _round, request_text, system_prompt, chat_options,
-                            runtime_digest=runtime_digest,
+                            runtime_digest=runtime_digest, tool_inventory=tool_inventory,
                             **({"peer_input": peer_input} if peer_input is not None else {}),
                             output_reader=bool(output_reader and output_reader.allowed() and any(
                                 tool.name == OUTPUT_READER_TOOL for tool in llmcore_tools or []
@@ -2962,6 +2971,7 @@ class ToolDispatcher:
     async def _chat_recorded(
         self, receipts: CodingReceipts, step: int, request_text: str, system_prompt: str, options: dict[str, Any],
         *, output_reader: bool, file_reader: bool, runtime_digest: str, peer_input: dict | None = None,
+        tool_inventory: list[dict] | None = None,
     ) -> Any:
         """Admit an exact request, using a smaller projection after a proved no-send."""
         projection = receipts.compact_feedback.get(step)
@@ -3060,6 +3070,20 @@ class ToolDispatcher:
                 from wairu.sessions.trace_worker_inputs import worker_input_probe
 
                 traced_inputs = worker_input_probe(receipts, step, system_prompt, attempt_text, prepared_options)
+            inventory_receipt = None
+            if tool_inventory is not None:
+                from wairu.sessions.tool_inventory_receipts import capture_tool_inventory
+
+                sources = None
+                if self._tool_inventory_sources is not None:
+                    try:
+                        sources = await asyncio.to_thread(self._tool_inventory_sources, tool_inventory)
+                    except Exception as exc:
+                        logger.debug("Local tool readiness unavailable (%s)", type(exc).__name__)
+                inventory_receipt = capture_tool_inventory(
+                    runtime_digest, prepared_options.get("provider") or self._provider,
+                    prepared_options.get("model") or self._model, prepared_options.get("tools"), tool_inventory, sources,
+                )
             try:
                 await receipts.add(
                     "attempt.started", attempt, step=step,
@@ -3069,6 +3093,7 @@ class ToolDispatcher:
                     **({"replay_pin": replay_pin} if replay_pin else {}),
                     **({"initial_input": initial} if initial is not None else {}),
                     **({"completion": completion} if completion is not None else {}),
+                    **({"tool_inventory": inventory_receipt} if inventory_receipt is not None else {}),
                     **({"observe_results": list(self._observe_result_ids)} if isinstance(receipts, RecordedWorkerTurn) else {}),
                     **({"guarded_input": guarded_input} if guarded_input is not None else {}),
                     **({"peer_input": peer_input} if peer_input is not None else {}),

@@ -197,6 +197,32 @@ class HostClient:
         """Read an immutable committed prefix, optionally following later commits."""
         return self._transcript_pages(UUID(turn_id).hex, after_seq, limit, follow, conversation=False)
 
+    async def turn_tools(self, turn_id: str, *, attempt: int | None = None) -> dict[str, Any]:
+        """Read prepared tool definitions and source readiness for a saved model attempt."""
+        from wairu.sessions.tool_inventory_receipts import valid_tool_inventory
+
+        turn = UUID(turn_id).hex
+        scope = {"turn_id": turn, **({"attempt": attempt} if attempt is not None else {})}
+        view = await self._read_view("turn.tools", "turn.tools.page", **scope)
+        tail, sequence = view.get("through_seq"), view.get("selected_attempt")
+        state, inventory = view.get("state"), view.get("inventory")
+        outcome, result_sequence = view.get("outcome"), view.get("outcome_sequence")
+        if (
+            view.get("turn_id") != turn or type(tail) is not int or tail < 1
+            or (attempt is not None and sequence != attempt)
+            or (sequence is not None and (type(sequence) is not int or not 1 < sequence <= tail))
+            or state not in ("captured", "unobserved") or (state == "captured" and sequence is None)
+            or (state == "captured" and not valid_tool_inventory(inventory))
+            or (state == "unobserved" and inventory is not None)
+            or outcome not in ("unconfirmed", "not sent", "reply recorded", "context rejected")
+            or (outcome == "unconfirmed" and result_sequence is not None)
+            or (outcome != "unconfirmed" and (
+                sequence is None or type(result_sequence) is not int or not sequence < result_sequence <= tail
+            ))
+        ):
+            raise HostConnectionError("Invalid tool-inventory view")
+        return view
+
     def conversation_pages(
         self, anchor_turn_id: str, *, after_position: int = 0, limit: int = 50, follow: bool = False,
     ) -> AsyncIterator[dict[str, Any]]:

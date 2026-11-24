@@ -1,0 +1,182 @@
+"""Bounded tool-catalog evidence captured at recorded model-attempt admission."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from uuid import UUID
+
+from wairu.sessions.journal import contract_digest
+
+_VERSION = 1
+_ROW_LIMIT = 128
+_ATTEMPT_LIMIT = 64
+_LABEL_LIMIT = 160
+_DIGEST = re.compile(r"[0-9a-f]{64}")
+_SOURCE_FIELDS = ("name", "build", "profile", "platform", "backend", "authentication", "owner_grant")
+_POLICY_FIELDS = ("name", "source", "exposure", "risk", "approval")
+_COUNTS = ("requested", "catalog", "sources")
+_NOT_SENT = ("attempt.not_sent", "attempt.input_changed", "attempt.feedback_input_changed")
+_REPLY = ("attempt.settled", "attempt.reconciled")
+
+
+def _label(value: str) -> str:
+    if not isinstance(value, str):
+        return "unknown"
+    if len(value) > _LABEL_LIMIT or any(not char.isprintable() for char in value):
+        return "label-sha256:" + hashlib.sha256(value.encode("utf-8", errors="replace")).hexdigest()
+    return value
+
+
+def capture_tool_inventory(runtime: str, provider, model, requested, catalog, sources) -> dict:
+    """Keep ordered definition digests and allowlisted metadata from this boundary."""
+    requested = list(requested or ())
+    names = {tool.name for tool in requested}
+    offer = [
+        {"name": _label(tool.name), "definition_sha256": contract_digest({
+            "name": tool.name, "description": tool.description, "parameters": tool.parameters,
+        })}
+        for tool in requested
+    ]
+    rows = []
+    for tool in catalog[:_ROW_LIMIT]:
+        row = {key: _label(tool[key]) for key in _POLICY_FIELDS}
+        if tool["name"] in names:
+            row["exposure"] = "prepared"
+        elif row["exposure"] == "eligible":
+            row["exposure"] = "withheld"
+        rows.append(row)
+    source_rows = [
+        {key: _label(row[key]) for key in _SOURCE_FIELDS} for row in (sources or ())[:_ROW_LIMIT]
+    ]
+    body = {
+        "version": _VERSION, "runtime": runtime,
+        "route": {"provider": _label(provider), "model": _label(model)},
+        "requested": offer[:_ROW_LIMIT], "request_sha256": contract_digest({"tools": offer}),
+        "catalog": rows, "sources": source_rows,
+        "sources_observed": sources is not None,
+        "counts": {"requested": len(requested), "catalog": len(catalog), "sources": len(sources or ())},
+    }
+    return {**body, "sha256": contract_digest(body)}
+
+
+def _valid_label(value) -> bool:
+    return isinstance(value, str) and len(value) <= _LABEL_LIMIT and all(char.isprintable() for char in value)
+
+
+def _valid_digest(value) -> bool:
+    return isinstance(value, str) and _DIGEST.fullmatch(value) is not None
+
+
+def _labels(row, fields) -> bool:
+    return isinstance(row, dict) and row.keys() == set(fields) and all(_valid_label(value) for value in row.values())
+
+
+def valid_tool_inventory(inventory) -> bool:
+    if not isinstance(inventory, dict) or inventory.keys() != {
+        "version", "runtime", "route", "requested", "request_sha256", "catalog", "sources", "sources_observed",
+        "counts", "sha256",
+    }:
+        return False
+    counts = inventory["counts"]
+    if (type(inventory["version"]) is not int or inventory["version"] != _VERSION
+            or type(inventory["sources_observed"]) is not bool
+            or not _valid_digest(inventory["runtime"]) or not _valid_digest(inventory["sha256"])
+            or not _valid_digest(inventory["request_sha256"])
+            or not _labels(inventory["route"], ("provider", "model"))
+            or not isinstance(counts, dict) or counts.keys() != set(_COUNTS)):
+        return False
+    for key in _COUNTS:
+        total, rows = counts[key], inventory[key]
+        if type(total) is not int or total < 0 or not isinstance(rows, list) or len(rows) != min(total, _ROW_LIMIT):
+            return False
+    if not inventory["sources_observed"] and counts["sources"]:
+        return False
+    if any(
+        not isinstance(row, dict) or row.keys() != {"name", "definition_sha256"}
+        or not _valid_label(row["name"]) or not _valid_digest(row["definition_sha256"])
+        for row in inventory["requested"]
+    ):
+        return False
+    if counts["requested"] <= _ROW_LIMIT and inventory["request_sha256"] != contract_digest({"tools": inventory["requested"]}):
+        return False
+    if any(not _labels(row, _POLICY_FIELDS) or row["exposure"] not in {
+        "prepared", "withheld", "on demand", "persona blocked",
+    } for row in inventory["catalog"]) or any(not _labels(row, _SOURCE_FIELDS) for row in inventory["sources"]):
+        return False
+    return inventory["sha256"] == contract_digest({key: value for key, value in inventory.items() if key != "sha256"})
+
+
+def _event_body(event) -> dict:
+    payload = event["body"]
+    if hashlib.sha256((event["kind"] + "\0" + payload).encode()).hexdigest() != event["digest"]:
+        raise ValueError("The model-attempt receipt failed verification.")
+    return json.loads(payload)
+
+
+def _selected_outcome(db, turn: str, selected: int, step: int) -> dict:
+    related = (*_NOT_SENT, *_REPLY, "attempt.context_rejected")
+    kinds = ",".join("?" for _ in related)
+    event = db.execute(
+        f"SELECT seq, kind, digest, body FROM events WHERE stream=? AND seq>? AND kind IN ({kinds}) "
+        "AND json_extract(body,'$.step')=? AND seq < COALESCE((SELECT MIN(seq) FROM events "
+        "WHERE stream=? AND seq>? AND kind='attempt.started'), 9223372036854775807) ORDER BY seq LIMIT 1",
+        (turn, selected, *related, step, turn, selected),
+    ).fetchone()
+    if event is None:
+        return {"outcome": "unconfirmed", "outcome_sequence": None}
+    body = _event_body(event)
+    if event["kind"] in _REPLY:
+        outcome = "reply recorded"
+    elif event["kind"] in _NOT_SENT or body.get("request_not_sent") is True:
+        outcome = "not sent"
+    else:
+        outcome = "context rejected"
+    return {"outcome": outcome, "outcome_sequence": event["seq"]}
+
+
+def read_tool_inventory(journal, workspace: str, turn_id: str, attempt: int | None = None) -> dict:
+    turn = UUID(turn_id).hex
+    if attempt is not None and (type(attempt) is not int or not 1 <= attempt <= 2**63 - 1):
+        raise ValueError("Use a positive model-attempt receipt sequence.")
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        stream = db.execute(
+            "SELECT tail FROM streams WHERE workspace=? AND id=? AND category='coding'", (workspace, turn),
+        ).fetchone()
+        if stream is None:
+            raise ValueError("Unknown coding turn in this workspace.")
+        rows = list(db.execute(
+            "SELECT seq, json_extract(body,'$.step') AS step, json_type(body,'$.tool_inventory') AS inventory "
+            "FROM events WHERE stream=? AND kind='attempt.started' ORDER BY seq LIMIT ?", (turn, _ATTEMPT_LIMIT + 1),
+        ))
+        selected = attempt if attempt is not None else rows[0]["seq"] if rows else None
+        view = {
+            "turn_id": turn, "through_seq": stream["tail"], "selected_attempt": selected,
+            "attempts": [
+                {"sequence": row["seq"], "step": row["step"], "captured": row["inventory"] == "object"}
+                for row in rows[:_ATTEMPT_LIMIT]
+            ],
+            "more_attempts": len(rows) > _ATTEMPT_LIMIT,
+            "state": "unobserved", "inventory": None, "outcome": "unconfirmed", "outcome_sequence": None,
+        }
+        if selected is None:
+            return view
+        event = db.execute(
+            "SELECT kind, digest, body FROM events WHERE stream=? AND kind='attempt.started' AND seq=?", (turn, selected),
+        ).fetchone()
+        if event is None:
+            raise ValueError("The sequence does not identify an attempt in this turn.")
+        body = _event_body(event)
+        if type(body.get("step")) is not int or body["step"] < 0:
+            raise ValueError("Invalid recorded model-attempt step.")
+        if "tool_inventory" in body:
+            inventory = body["tool_inventory"]
+            if not valid_tool_inventory(inventory) or inventory["runtime"] != body.get("completion", {}).get(
+                "runtime", inventory["runtime"],
+            ):
+                raise ValueError("The tool-inventory receipt failed verification.")
+            view.update(state="captured", inventory=inventory)
+        view.update(_selected_outcome(db, turn, selected, body["step"]))
+        return view

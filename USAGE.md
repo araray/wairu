@@ -5085,7 +5085,7 @@ message to the agent.
 | `/image <path> [msg]` | `/img` | Attach a local image to your next turn (vision models) |
 | `/persona [...]` | | Manage the active [persona](#personas--skills) |
 | `/resume [n\|id]` | | List recent llmcore sessions or re-attach to one |
-| `/tools` | `all`, `explain TOOL`, `search TERMS`, `sources [SOURCE]` | Inspect known tools, policy, and integration readiness |
+| `/tools` | `all`, `explain TOOL`, `search TERMS`, `sources [SOURCE]`, `saved [TURN [SEQUENCE]]` | Inspect live or recorded tool inventories and integration readiness |
 | `/undo` | | Revert the most recent file mutation |
 | `/cost` | | Token usage and estimated cost for the session |
 | `/memory [...]` | | Inspect [long-term memory](#long-term-memory) (F6) |
@@ -5845,6 +5845,22 @@ Inspection reads the current local catalog and its cached source metadata.
 In AVUI it works while a response is streaming. Use `/context DRAFT` to preview
 the opening request, or the recorded trace to inspect what a previous attempt
 actually received. [Tool inventory design](docs/TOOL_INVENTORY.md)
+
+### Reopen a recorded tool inventory
+
+`/tools saved` opens the first model attempt in this conversation's latest
+recorded turn. Supply a turn ID to pick another recorded turn. The report
+lists the attempt receipt sequences, including retries of the same step. Use
+`/tools saved TURN SEQUENCE` to inspect one attempt. For JSON, use
+`wairu turn tools TURN --attempt SEQUENCE`. The local host SDK exposes the same
+view with `await client.turn_tools(turn_id, attempt=sequence)`.
+
+Each receipt records the ordered tool names prepared for llmcore, definition
+digests, and the catalog policy at that attempt. A later step can show a
+previously deferred tool in the prepared request. The outcome identifies a
+recorded reply, a known no-send, a context rejection, or an unconfirmed attempt.
+Recorded REPL and ACP turns also include locally observed source readiness.
+For schemas observed at the provider boundary, use the optional native trace.
 
 ### Bundled tool sources
 

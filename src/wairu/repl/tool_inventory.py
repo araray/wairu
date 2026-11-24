@@ -7,8 +7,11 @@ import shutil
 from collections import Counter
 from dataclasses import dataclass
 from importlib.util import find_spec
+from pathlib import Path
 
 from wairu.plugins.mcp_bridge import load_mcp_config, load_mcp_server_configs
+from wairu.sessions.journal import default_journal
+from wairu.sessions.tool_inventory_receipts import read_tool_inventory
 
 
 @dataclass(frozen=True)
@@ -154,10 +157,62 @@ def inspect_sources(session, tools: list[dict]) -> list[SourceStatus]:
     return sorted(rows, key=lambda row: row.name)
 
 
+def _saved_report(session, query: str) -> str:
+    fields = query.split()
+    if len(fields) > 2:
+        raise ValueError("Usage: /tools saved [TURN [ATTEMPT_SEQUENCE]]")
+    journal, workspace = default_journal(), str(Path.cwd().resolve())
+    attempt = int(fields[1]) if len(fields) == 2 else None
+    if fields:
+        turn = fields[0]
+    else:
+        with journal.transaction() as db:
+            row = db.execute(
+                "SELECT id FROM streams WHERE workspace=? AND category='coding' AND parent=? "
+                "ORDER BY rowid DESC LIMIT 1", (workspace, session.session_id),
+            ).fetchone()
+        if row is None:
+            return "No recorded turns in this conversation. Supply a turn ID to inspect another recorded turn."
+        turn = row["id"]
+    view = read_tool_inventory(journal, workspace, turn, attempt)
+    lines = [f"Saved tool inventory · {view['turn_id']}"]
+    if view["attempts"]:
+        attempts = " · ".join(f"{row['sequence']} (step {row['step']})" for row in view["attempts"])
+        lines.append(f"Attempt receipts · {attempts}{' · …' if view['more_attempts'] else ''}")
+    if view["state"] == "unobserved":
+        return "\n".join([*lines, "No tool inventory was captured for this attempt."])
+    inventory = view["inventory"]
+    route = inventory["route"]
+    lines.extend([
+        f"Attempt receipt · {view['selected_attempt']}",
+        f"Attempt outcome · {view['outcome']}",
+        f"Prepared route · {route['provider']}:{route['model']}",
+        f"Prepared tools · {inventory['counts']['requested']}",
+    ])
+    lines.extend(f"  {tool['name']}" for tool in inventory["requested"])
+    if extra := inventory["counts"]["requested"] - len(inventory["requested"]):
+        lines.append(f"  … {extra} additional prepared tools")
+    lines.append("Catalog policy")
+    for row in inventory["catalog"]:
+        lines.append(f"  {row['name']} · {row['source']} · {row['exposure']} · {row['risk']} risk · {row['approval']}")
+    if extra := inventory["counts"]["catalog"] - len(inventory["catalog"]):
+        lines.append(f"  … {extra} additional catalog entries")
+    if inventory["sources_observed"]:
+        lines.append("Source readiness")
+        lines.extend(f"  {row['name']} · {row['profile']} · {row['backend']}" for row in inventory["sources"])
+        if extra := inventory["counts"]["sources"] - len(inventory["sources"]):
+            lines.append(f"  … {extra} additional sources")
+    else:
+        lines.append("Source readiness was unavailable at capture.")
+    return "\n".join(lines)
+
+
 def inventory_report(session, arguments: str) -> str:
     parts = arguments.split(maxsplit=1)
     action = parts[0].lower() if parts else "list"
     query = parts[1].strip() if len(parts) > 1 else ""
+    if action == "saved":
+        return _saved_report(session, query)
     if (action not in {"list", "all", "search", "explain", "sources"}
             or (action in {"search", "explain"} and not query) or (action in {"list", "all"} and query)):
         raise ValueError("Usage: /tools [all | sources [SOURCE] | search TERMS | explain TOOL]")
