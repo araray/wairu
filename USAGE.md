@@ -5732,6 +5732,9 @@ With a compatible llmcore, Lite rejects a malformed native tool group and
 can ask for one corrected proposal within the turn's remaining tool rounds.
 Recorded JSONL shows `tools.rejected` and whether a correction is scheduled.
 An unrepaired proposal reports `invalid_tool_proposal` and exits with code 7.
+When Wairu's host detects the invalid group, it reports `host_validation`
+and stops before any approval or handler in the group. A recorded host
+rejection reopens with the same result after settlement.
 
 ### Require a JSON Schema for the answer
 

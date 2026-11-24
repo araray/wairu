@@ -146,6 +146,8 @@ from wairu.sessions.tool_artifacts import (
     read_artifact,
 )
 from wairu.sessions.tool_outcomes import (
+    HOST_TOOL_REJECTION,
+    HOST_TOOL_VALIDATION_POLICY,
     REPEATED_TOOL_FAILURE_POLICY,
     TOOL_REJECTED,
     TOOL_STALLED,
@@ -855,25 +857,29 @@ def extract_tool_calls(
 
     # Ollama / flat format: tool_calls in top-level "message"
     message = raw_response.get("message", {})
+    choices_envelope = False
 
     # OpenAI / choices format: tool_calls in choices[0].message
     if not isinstance(message, dict) or not message:
         choices = raw_response.get("choices")
         if isinstance(choices, list) and choices:
+            choices_envelope = True
             message = choices[0].get("message", {}) if isinstance(choices[0], dict) else {}
 
     if isinstance(message, dict):
-        tool_calls_raw = message.get("tool_calls", [])
+        tool_calls_raw = message.get("tool_calls")
     else:
         return []
 
-    if not tool_calls_raw:
+    if tool_calls_raw is None:
         return []
 
     if not isinstance(tool_calls_raw, list):
         if strict:
             raise ValueError("tool_calls must be an array")
         return []
+    if strict and tool_calls_raw and message.get("role", "assistant") != "assistant":
+        raise ValueError("only an assistant message may propose tool calls")
     calls: list[dict[str, Any]] = []
     for i, tc in enumerate(tool_calls_raw):
         # Normalise from different formats
@@ -882,9 +888,11 @@ def extract_tool_calls(
             if strict:
                 raise ValueError("invalid tool call envelope")
             continue
+        if strict and (tc.get("type", "function") != "function" or (choices_envelope and "function" not in tc)):
+            raise ValueError("a tool call requires a native function envelope")
 
         name = func.get("name", "")
-        arguments = func.get("arguments", {})
+        arguments = func.get("arguments", None if strict else {})
 
         # OpenAI sometimes returns arguments as a JSON string
         if isinstance(arguments, str):
@@ -892,15 +900,16 @@ def extract_tool_calls(
                 arguments = json.loads(
                     arguments, object_pairs_hook=_unique_json_fields if strict else None
                 )
-            except (json.JSONDecodeError, TypeError):
+            except (ValueError, TypeError, RecursionError):
                 if strict:
                     raise ValueError("invalid tool argument JSON") from None
                 arguments = {"raw": arguments}
 
-        # Providers that omit ids (Ollama) get a GENERATED id that is unique
-        # across rounds and turns. This also keeps feedback pairs distinct in
-        # older llmcore stores that treated wire IDs as unique across a session.
-        call_id = tc.get("id") or f"call_{uuid.uuid4().hex[:12]}_{i}"
+        # The flat Ollama envelope can omit IDs. A choices envelope must
+        # supply its wire ID when the host is validating a coding proposal.
+        call_id = tc.get("id")
+        if not call_id and (not strict or (not choices_envelope and call_id is None)):
+            call_id = f"call_{uuid.uuid4().hex[:12]}_{i}"
 
         if strict and (
             not isinstance(name, str) or not name.strip() or not isinstance(arguments, dict)
@@ -2373,6 +2382,7 @@ class ToolDispatcher:
             self.coding_loop and self._context_window is None and self._retains_tool_requests()
             and getattr(self._llmcore, "supports_tool_proposal_validation", False) is True
         )
+        host_tool_validation = receipts is None or receipts.opened.get("host_tool_validation") == HOST_TOOL_VALIDATION_POLICY
         start = 0
         if receipts:
             if receipts.compact_feedback and not self._supports_required_feedback():
@@ -2410,6 +2420,8 @@ class ToolDispatcher:
                 runtime["response_repair_request"] = response_repair_instruction
             if policy := receipts.opened.get("repeated_tool_failure"):
                 runtime["repeated_tool_failure"] = policy
+            if host_tool_validation:
+                runtime["host_tool_validation"] = HOST_TOOL_VALIDATION_POLICY
             if repair_tools:
                 runtime["tool_proposal_repair"] = 1
             legacy_digest = contract_digest(runtime)
@@ -2730,6 +2742,8 @@ class ToolDispatcher:
                     response_text = f"Tool round rejected: {exc}."
                     tool_calls = []
                     rejected_round = True
+                    if strict and host_tool_validation:
+                        tool_rejection = {"reason": HOST_TOOL_REJECTION, "repair": False}
             if receipts and not cached:
                 binding = {}
                 history = None
@@ -2757,7 +2771,7 @@ class ToolDispatcher:
                     binding["worker_usage"] = worker_turn.usage_record(reply.usage)
                 if saved:
                     binding.update(attempt_sequence=recovered[0]["sequence"], assistant_id=saved.assistant.id)
-                elif (tool_calls or steering_enabled or response_schema) and reply is None:
+                elif (tool_calls or tool_rejection or steering_enabled or response_schema) and reply is None:
                     history = await self._history_digest()
                 if receipts.interactive and not tool_calls and not rejected_round:
                     from wairu.sessions.session_forks import capture_fork_boundary

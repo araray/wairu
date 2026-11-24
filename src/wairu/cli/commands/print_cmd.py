@@ -78,6 +78,7 @@ from wairu.sessions.tool_dispatch import (
 from wairu.sessions.tool_outcomes import (
     EXIT_TOOL_REJECTED,
     EXIT_TOOL_STALLED,
+    HOST_TOOL_VALIDATION_POLICY,
     REPEATED_TOOL_FAILURE_POLICY,
     TOOL_REJECTED,
     detached_shell_summary,
@@ -403,6 +404,7 @@ def print_command(
                             "",
                             version=version,
                             repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
+                            host_tool_validation=HOST_TOOL_VALIDATION_POLICY,
                             **({"program_profile_version": profile_version} if program_opt_in else {}),
                             **({"budget_id": budget} if budget is not None else {}),
                             **({"pool_name": pool} if pool is not None else {}),

@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from wairu.sessions.journal import SessionJournal, default_journal
-from wairu.sessions.tool_outcomes import shell_detached, tool_outcome_ok
+from wairu.sessions.tool_outcomes import HOST_TOOL_REJECTION, shell_detached, tool_outcome_ok
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 from wairu.sessions.trace_council_timeline import (
     COUNCIL_LABELS,
@@ -189,7 +189,7 @@ def project_coding_timeline(rows, needed=()):
                 proposals[step] = (tail, identifiers)
                 entry["proposed_tools"] = len(calls)
             rejected = body.get("tool_rejection")
-            if (isinstance(rejected, dict) and rejected.get("reason") in ("malformed", "rejected")
+            if (isinstance(rejected, dict) and rejected.get("reason") in ("malformed", "rejected", HOST_TOOL_REJECTION)
                     and type(rejected.get("repair")) is bool):
                 entry["tool_rejection"] = {"reason": rejected["reason"], "repair": rejected["repair"]}
         elif kind in ("approval.requested", "approval.decided", "effect.started", "tool.result"):
@@ -472,7 +472,10 @@ def format_timeline_capture(capture):
 def format_timeline_entry(entry):
     label = _LABELS[entry["kind"]]
     if rejected := entry.get("tool_rejection"):
-        label = "Tool proposal rejected · correction scheduled" if rejected["repair"] else "Tool proposal rejected · turn stopped"
+        if rejected["reason"] == HOST_TOOL_REJECTION:
+            label = "Host rejected tool proposal · turn stopped"
+        else:
+            label = "Tool proposal rejected · correction scheduled" if rejected["repair"] else "Tool proposal rejected · turn stopped"
     if entry["kind"] == "attempt.context_rejected" and entry.get("request_not_sent") is True:
         label = "Native image limit before send"
     title = f"Journal #{entry['sequence']} · {label}"

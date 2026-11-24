@@ -57,6 +57,7 @@ from wairu.sessions.swarm_parent import swarm_effect, validate_swarm_scope
 from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, read_artifact
 from wairu.sessions.tool_outcomes import (
+    HOST_TOOL_REJECTION, HOST_TOOL_VALIDATION_POLICY,
     REPEATED_TOOL_FAILURE_POLICY, TOOL_REJECTED, TOOL_STALLED, TOOL_STALL_MESSAGE, failed_tool_round,
 )
 
@@ -389,6 +390,10 @@ class CodingReceipts(JournalWriter):
                 type(body["repeated_tool_failure"]) is not int or body["repeated_tool_failure"] != REPEATED_TOOL_FAILURE_POLICY
             ):
                 raise ValueError("Unsupported repeated tool failure policy")
+            if "host_tool_validation" in body and (
+                type(body["host_tool_validation"]) is not int or body["host_tool_validation"] != HOST_TOOL_VALIDATION_POLICY
+            ):
+                raise ValueError("Unsupported host tool validation policy")
             version = body.get("version")
             if version == TASK_TURN_VERSION:
                 version = body.get("task_profile_version")
@@ -909,7 +914,11 @@ class CodingReceipts(JournalWriter):
                 rejected = body["tool_rejection"]
                 prior = any(step.get("tool_rejection", {}).get("repair") for step in self.steps.values())
                 if (not isinstance(rejected, dict) or set(rejected) != {"reason", "repair"}
-                        or rejected["reason"] not in ("malformed", "rejected") or type(rejected["repair"]) is not bool
+                        or rejected["reason"] not in ("malformed", "rejected", HOST_TOOL_REJECTION)
+                        or type(rejected["repair"]) is not bool
+                        or (rejected["reason"] == HOST_TOOL_REJECTION and (
+                            not self.opened.get("host_tool_validation") or rejected["repair"]
+                        ))
                         or (prior and rejected["repair"]) or body["calls"] or not _valid_digest(body.get("history"))
                         or body.get("tool_round_rejected") is not True
                         or body["step"] != self.inflight):
@@ -1606,6 +1615,7 @@ class CodingReceipts(JournalWriter):
         await self.add(
             "turn.opened", "", version=version,
             repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
+            host_tool_validation=HOST_TOOL_VALIDATION_POLICY,
             parent_session=self.parent, before_insert=require_idle,
             output_reader=(HANDOFF_OUTPUT_READER_VERSION if (pin or body.get("compaction")) and "plan_policy" not in body
                            else OUTPUT_READER_VERSION),

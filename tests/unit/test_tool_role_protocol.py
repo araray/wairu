@@ -715,7 +715,50 @@ async def test_invalid_coding_batch_runs_no_handlers(invalid):
     result = await ToolDispatcher(llm, "sid", tools=[_make_tool("read", handler)],
                                   coding_loop=True).run_turn("inspect", "system")
     assert "round rejected" in result.response_text
+    assert result.tool_stop == "invalid_tool_proposal"
     handler.assert_not_awaited()
+
+
+@pytest.mark.parametrize("case", ["false-group", "wrong-role", "wrong-type", "missing-id", "zero-id", "missing-arguments", "deep-json"])
+async def test_invalid_host_envelope_never_admits_a_partial_tool_group(case):
+    handler = AsyncMock()
+    tool = _make_tool("read", handler)
+    tool.requires_approval = True
+    approve = AsyncMock(return_value=True)
+    raw = _openai_raw(("first", "read", {}), ("second", "read", {}))
+    message = raw["choices"][0]["message"]
+    second = message["tool_calls"][1]
+    if case == "false-group":
+        message["tool_calls"] = {}
+    elif case == "wrong-role":
+        message["role"] = "tool"
+    elif case == "wrong-type":
+        second["type"] = "custom"
+    elif case == "missing-id":
+        del second["id"]
+    elif case == "zero-id":
+        second["id"] = 0
+    elif case == "missing-arguments":
+        del second["function"]["arguments"]
+    else:
+        second["function"]["arguments"] = '[' * 2000 + ']' * 2000
+    llm = LegacyLLMCore(["No actions yet."], [raw])
+    dispatcher = ToolDispatcher(llm, "sid", tools=[tool], coding_loop=True, approval_callback=approve)
+    result = await dispatcher.run_turn("Inspect the tool response.", "SYS")
+    assert result.tool_stop == "invalid_tool_proposal" and result.response_text.startswith("Tool round rejected:")
+    assert len(llm.chat_calls) == 1 and result.tools_executed == []
+    handler.assert_not_awaited()
+    approve.assert_not_awaited()
+
+
+async def test_strict_coding_keeps_idless_flat_calls_supported():
+    handler = AsyncMock(return_value="complete")
+    raw = {"message": {"role": "assistant", "tool_calls": [{"function": {"name": "read", "arguments": {}}}]}}
+    llm = LegacyLLMCore(["", "Read complete."], [raw])
+    dispatcher = ToolDispatcher(llm, "sid", tools=[_make_tool("read", handler)], coding_loop=True)
+    result = await dispatcher.run_turn("Read the fixture.", "SYS")
+    handler.assert_awaited_once()
+    assert result.tool_stop is None and result.tools_executed[0]["call_id"].startswith("call_")
 
 
 async def test_exclusive_tool_rejects_every_call_before_approval():

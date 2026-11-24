@@ -29,7 +29,7 @@ from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads
 from wairu.sessions.swarm_retry import attached_retry_admission
 from wairu.sessions.swarm_routes import WorkerRoute
 from wairu.sessions.swarm_worktrees import WorkerCheckout
-from wairu.sessions.tool_outcomes import REPEATED_TOOL_FAILURE_POLICY
+from wairu.sessions.tool_outcomes import HOST_TOOL_VALIDATION_POLICY, REPEATED_TOOL_FAILURE_POLICY
 from wairu.sessions.worktree_retirement import require_active_assignment
 
 if TYPE_CHECKING:
@@ -364,6 +364,7 @@ class RecordedWorkerTurn(CodingReceipts):
         await self.add(
             "turn.opened", "", version=self._receipt_version(),
             repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
+            host_tool_validation=HOST_TOOL_VALIDATION_POLICY,
             **({"budget_id": self.worker.budget} if self.worker.guarded else {}),
             llmcore_session_id=self.worker.session, worker=self._identity(),
             **({"pool_name": pool.name} if pool else {}),

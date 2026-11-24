@@ -280,6 +280,16 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     }]
                 return {"message": reply}
         feedback = [m for m in context if m.role == "tool"]
+        if (workspace / "host-proposal").exists():
+            assert not feedback and tools
+            return {"message": {"role": "assistant", "content": "Unverified proposal", "tool_calls": [
+                {"id": "edit", "type": "function", "function": {
+                    "name": "patch_file", "arguments": '{"path":"answer.py","old_string":"1","new_string":"2"}',
+                }},
+                {"id": "wrong-kind", "type": "custom", "function": {
+                    "name": "read_file_lines", "arguments": '{"path":"answer.py"}',
+                }},
+            ]}}
         if reject_case is not None:
             if feedback:
                 assert [row.tool_call_id for row in feedback] == ["fixed"]
@@ -458,7 +468,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     saved_step = int(crash.split("/")[1]) if crash and crash.startswith("response-saved/") else None
     if load_race.exists() or feedback_race.exists() or crash in {
         "attempt.not_sent", "feedback.compacted", "shell-before-receipt", "shell-receipt-error", "attempt.reconciled",
-        "response.repair_requested",
+        "response.repair_requested", "attempt.settled",
         "tools.stalled",
         "before-tool-stall",
     } or saved_step is not None:
@@ -504,7 +514,7 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
         allowed += ",glob,grep"
     if (workspace / "patch-group.json").exists():
         allowed += ",patch_files"
-    if (workspace / "repeat-failure").exists() or (workspace / "proposal-repair").exists():
+    if any((workspace / name).exists() for name in ("repeat-failure", "proposal-repair", "host-proposal")):
         allowed += ",read_file_lines"
     response = CliRunner().invoke(
         app,
@@ -666,6 +676,27 @@ def test_unrecorded_lite_also_repairs_a_rejected_group(workspace):
     code, result, stderr = run_host(workspace, ["-p", PROMPT])
     assert code == 0 and result["response"] == "Read the corrected target.", (result, stderr)
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
+
+
+def test_recorded_host_rejection_survives_restart_after_settlement(workspace):
+    (workspace / "host-proposal").touch()
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write('\n[wairu.protocol]\ntool_role="off"\n')
+    turn = interrupted(workspace, "attempt.settled")
+    assert turn.steps[0]["tool_rejection"] == {"reason": "host_validation", "repair": False}
+    assert turn.steps[0]["calls"] == [] and not turn.approvals and not turn.effects
+    capture = workspace / "host-rejection.jsonl"
+    code, payload, _ = run_host(workspace, ["--resume-turn", turn.id, "--trace-file", str(capture)])
+    assert code == 7 and payload["tool_stop"] == "invalid_tool_proposal"
+    assert payload["response"].startswith("Tool round rejected:") and "Unverified proposal" not in payload["response"]
+    timeline = inspect_timeline([capture], journal=turn.journal, workspace=turn.workspace)
+    [rejection] = [row["tool_rejection"] for row in timeline["events"] if "tool_rejection" in row]
+    assert rejection == {"reason": "host_validation", "repair": False}
+    assert "Host rejected tool proposal" in format_timeline(timeline)
+    assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (7, payload)
+    assert (workspace / "requests").read_text().splitlines() == ["request"]
+    assert not (workspace / "handlers").exists()
+    assert (workspace / "answer.py").read_text() == "value = 1\n"
 
 
 def test_jsonl_resumes_an_edit_started_in_legacy_output_mode(workspace):

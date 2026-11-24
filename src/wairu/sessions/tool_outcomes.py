@@ -5,6 +5,8 @@ from typing import Any
 from wairu.sessions.journal import contract_digest
 
 REPEATED_TOOL_FAILURE_POLICY = 1
+HOST_TOOL_VALIDATION_POLICY = 1
+HOST_TOOL_REJECTION = "host_validation"
 EXIT_TOOL_STALLED = 6
 EXIT_TOOL_REJECTED = 7
 TOOL_STALLED = "repeated_tool_failure"
