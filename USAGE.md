@@ -5124,7 +5124,7 @@ Sub-forms:
 /skills                   List local skills, Grimoire knowledge, and recipes
 /skills show <name>       Show skill instructions, a document, or a rune contract
 /skills use <name> <request>  Apply a skill to this turn
-/skills run <ritual>      Run a recipe step-by-step, with confirmation
+/skills run <ritual>      Review a recipe and render its prompt text
 ```
 
 > MCP servers are managed with the `wairu mcp` **CLI** command, not a slash
@@ -5904,11 +5904,19 @@ The model can use the same IDs with `skill`.
 
 ### Grimoire skills & recipes (F8, opt-in)
 
-With `[wairu.grimoire]` and `[wairu.grimoire.skills]` enabled and a Grimoire
-`repo_path`, wairu reads that repo's typed contracts: **runes** become read-only
+Set `enabled = true` under `[wairu.grimoire.skills]`. Set
+`user_repo_path` under `[wairu.grimoire]` to include your local Grimoire repo.
+Wairu reads typed **runes** as read-only
 skill descriptions (surfaced via the `skill_describe` tool and `/skills`), and
-**rituals** become recipes you can run step-by-step (`/skills run <ritual>`).
-Runes are contract-only — they are never executed as blind per-command tools.
+**rituals** become prompt recipes (`/skills run <ritual>`). Review the spell,
+condition, and capture for each step. In AVUI, use Tab to select **Render** and
+press Enter, or press Esc to dismiss. The classic prompt asks for `y` to
+continue. Missing spells block rendering and are listed in the plan.
+
+The recipe renders prompt text locally. The report shows rendered, skipped,
+and no-spell steps, with previews of up to eight lines per spell. Use `/cancel`
+during rendering to stop waiting and discard the result. To apply a
+skill to a model turn, use `/skills use <name> <request>`.
 
 ## Long-Term Memory
 

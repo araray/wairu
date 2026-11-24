@@ -25,10 +25,12 @@ from avui.widgets import (
     AgentComposerConfig,
     AgentTranscript,
     AgentTranscriptModel,
+    Dialog,
     Label,
     NotificationSeverity,
     Stack,
     TextView,
+    TextWrap,
     TranscriptRole,
     TranscriptStatus,
 )
@@ -41,6 +43,7 @@ from wairu.repl.command_input import (
     is_credential_command,
 )
 from wairu.repl.prompt_prediction import DEBOUNCE_SECONDS, VISIBLE_SECONDS, PromptPrediction
+from wairu.repl.skill_actions import RecipeError, prepare_recipe, recipe_text, select_skill
 from wairu.repl.tower import is_tower_inspection, is_tower_runner, run_tower, tower_report
 from wairu.repl.usage_stats import (
     TerminalActivity,
@@ -62,8 +65,8 @@ from wairu.tui.notices import ActivityNotices
 
 
 class _WorkspaceSurface(Stack):
-    def __init__(self, root, notices, shortcut):
-        super().__init__(root, notices, id="wairu-workspace")
+    def __init__(self, root, notices, recipe_review, shortcut):
+        super().__init__(root, notices, recipe_review, id="wairu-workspace")
         self._shortcut = shortcut
         self._key_handler = None
 
@@ -112,9 +115,19 @@ class WairuAvui:
         self._slash_notice = ""
         self._before_slash_notice = ""
         self.notices = ActivityNotices()
-        self.surface = _WorkspaceSurface(self.root, self.notices, self._terminal_shortcut)
+        self.recipe_review = Dialog(WidgetConfig("recipe-review"))
+        self.recipe_review.set_auto_open(False)
+        self.recipe_review.set_dismiss_policy("dismiss")
+        self.recipe_plan = TextView(WidgetConfig("recipe-plan", focusable=True))
+        self.recipe_plan.set_wrap(TextWrap.CHAR)
+        self.recipe_review.set_body_widget(self.recipe_plan)
+        self.recipe_review.set_actions([
+            {"label": "Cancel", "role": "cancel"},
+            {"label": "Render", "variant": "primary"},
+        ])
+        self.surface = _WorkspaceSurface(self.root, self.notices, self.recipe_review, self._terminal_shortcut)
         self._composer_observer = self.composer.buffer.add_observer(self._composer_changed)
-        self.surface.set_tracks([Length.fill(), Length.cells(0)])
+        self.surface.set_tracks([Length.fill(), Length.cells(0), Length.cells(0)])
         self.app.set_root(self.surface)
         self.picker = None
         self.route_picker = None
@@ -558,6 +571,14 @@ class WairuAvui:
             asyncio.get_running_loop().call_soon(self._open_route_picker, False, True)
         elif command.split(maxsplit=1)[:1] == ["/context"]:
             self.turn = asyncio.create_task(self._process(draft))
+        elif token == "skills" and len(parts := command.split(maxsplit=2)) > 1 and parts[1].lower() in {"run", "use"}:
+            _, action, *args = parts
+            arguments = args[0] if args else ""
+            self._append(TranscriptRole.USER, draft)
+            if action.lower() == "run":
+                self.turn = asyncio.create_task(self._run_prompt_recipe(arguments))
+            else:
+                self._start_foreground_chat(self._process, draft, arguments)
         elif command:
             if not is_credential_command(draft):
                 self._append(TranscriptRole.USER, draft)
@@ -634,7 +655,7 @@ class WairuAvui:
         self._cancel_prediction()
         tree = self.surface.tree
         tree.mount(self.surface, view)
-        self.surface.set_tracks([Length.cells(0), Length.cells(0), Length.fill()])
+        self.surface.set_tracks([Length.cells(0), Length.cells(0), Length.cells(0), Length.fill()])
         tree.focus_manager.request_focus(focus, "open-view")
         self.root.set_visibility(Visibility.HIDDEN)
 
@@ -643,7 +664,7 @@ class WairuAvui:
         self.root.set_visibility(Visibility.VISIBLE)
         tree.focus_manager.request_focus(self.composer, "close-view")
         tree.unmount(view.identifier)
-        self.surface.set_tracks([Length.fill(), Length.cells(0)])
+        self.surface.set_tracks([Length.fill(), Length.cells(0), Length.cells(0)])
 
     def _inspection_open(self):
         return any(view is not None for view in (self.picker, self.evidence, self.trace_browser, self.question_inbox,
@@ -878,6 +899,8 @@ class WairuAvui:
         self._hide_prediction()
 
     def _terminal_shortcut(self, context):
+        if self.recipe_review.is_open:
+            return
         key = context.event.payload.get("key")
         if self._prediction_hint is not None and key in ("Tab", "Esc", "Escape"):
             request, text, hint, _, expires = self._prediction_hint
@@ -1444,8 +1467,63 @@ class WairuAvui:
         except Exception as exc:
             self._append(TranscriptRole.SYSTEM, f"Council command failed. {exc}", TranscriptStatus.FAILED)
 
-    async def _process(self, draft: str) -> bool | None:
+    async def _run_prompt_recipe(self, ritual_id: str) -> None:
+        prior_status = self.status.text
+        status = "Inspecting recipe · /cancel"
+        self.status.set_text(status)
         try:
+            recipe = await asyncio.to_thread(prepare_recipe, self.session, ritual_id)
+            plan = recipe.describe()
+            if not recipe.plan.ok:
+                self.error(f"{recipe.heading}\n{plan}\nCannot run this recipe with missing spells.")
+                return
+            if self._inspection_open():
+                raise RecipeError("Close the current view to review the recipe.")
+            status = "Review recipe · Tab selects · Esc cancels"
+            self.status.set_text(status)
+            if not await self._review_prompt_recipe(recipe.heading, plan):
+                self._append(TranscriptRole.SYSTEM, "Recipe run cancelled", TranscriptStatus.CANCELLED)
+                return
+            status = "Rendering recipe · /cancel"
+            self.status.set_text(status)
+            self._show_report(await asyncio.to_thread(recipe.render))
+        except asyncio.CancelledError:
+            if not self._closing:
+                self._append(TranscriptRole.SYSTEM, "Recipe run cancelled", TranscriptStatus.CANCELLED)
+            raise
+        except RecipeError as exc:
+            self.error(recipe_text(str(exc)))
+        finally:
+            if self.status.text == status:
+                self.status.set_text(prior_status)
+
+    async def _review_prompt_recipe(self, heading: str, plan: str) -> bool:
+        decision = asyncio.get_running_loop().create_future()
+
+        def closed(result):
+            if not decision.done():
+                decision.set_result(result.action_index == 1)
+
+        self.recipe_review.set_title(heading)
+        self.recipe_review.set_body(plan[:256])
+        self.recipe_plan.set_text(plan)
+        self.recipe_plan.scroll_to_line(0)
+        self.recipe_review.set_close_callback(closed)
+        try:
+            if not self.recipe_review.open():
+                raise RecipeError("Could not open the recipe review.")
+            return await decision
+        finally:
+            self.recipe_review.set_close_callback(None)
+            if self.recipe_review.is_open:
+                self.recipe_review.cancel()
+            self.recipe_plan.set_text("")
+
+    async def _process(self, draft: str, skill_args: str | None = None) -> bool | None:
+        try:
+            if skill_args is not None:
+                request, selected = await select_skill(self.session, skill_args)
+                return await self.session._chat(request, selected_skill=selected)
             if draft.split(maxsplit=1)[:1] == ["/council"]:
                 await self._council(draft)
             elif draft.lstrip().startswith("/"):

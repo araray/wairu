@@ -31,6 +31,15 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from wairu.repl.skill_actions import (
+    RecipeError,
+    grimoire_skill_source,
+    prepare_recipe,
+    recipe_text,
+    select_skill,
+    skill_catalog,
+)
+
 if TYPE_CHECKING:
     from wairu.repl.session import REPLSession
 
@@ -2081,7 +2090,7 @@ class REPLCommandHandler:
             "/skills               List available skills and recipes\n"
             "/skills show <name>   Show a skill, knowledge document, or rune contract\n"
             "/skills use <name> <request>   Apply a skill to this turn\n"
-            "/skills run <ritual>  Run a recipe (per-step, with confirmation)"
+            "/skills run <ritual>  Review a recipe and render its prompt text"
         ),
     )
     async def _cmd_skills(self, args: str) -> bool:
@@ -2089,14 +2098,22 @@ class REPLCommandHandler:
         parts = args.strip().split(maxsplit=1)
         action = parts[0].lower() if parts else ""
         rest = parts[1].strip() if len(parts) > 1 else ""
-        local = ()
-        if action in ("", "show", "use"):
-            from wairu.agent_skills import AgentSkills, GrimoireSkill
+        if action == "run":
+            return await self._skills_run(rest)
+        if action == "use":
+            try:
+                request, selected = await select_skill(self.session, rest)
+            except ValueError as exc:
+                console.print(Text(recipe_text(str(exc))))
+            else:
+                await self.session._chat(request, selected_skill=selected)
+            return True
 
-            runtime = getattr(self.session, "_grimoire_runtime", None)
-            catalog = await asyncio.to_thread(
-                AgentSkills.discover, Path.cwd(), skilldocs=runtime.skilldocs if runtime else None,
-            )
+        local = ()
+        if action in ("", "show"):
+            from wairu.agent_skills import GrimoireSkill
+
+            catalog = await skill_catalog(self.session)
             local = catalog.visible(model=False)
             if not action and local:
                 table = Table(title="Skills", box=None)
@@ -2105,16 +2122,13 @@ class REPLCommandHandler:
                 for entry in local:
                     table.add_row(Text(entry.id), Text(entry.description))
                 console.print(table)
-            if action in ("show", "use"):
+            if action == "show":
                 targets = rest.split(maxsplit=1)
                 name = targets[0] if targets else ""
                 selection = catalog.select(name, model=False)
-                if action == "use" and (not selection or len(targets) < 2):
-                    console.print("[dim]Usage: /skills use <skill> <request>[/dim]")
-                    return True
                 if selection:
                     entry, section = selection
-                    if action == "show" and isinstance(entry, GrimoireSkill) and not section:
+                    if isinstance(entry, GrimoireSkill) and not section:
                         summary = entry.summary()
                         if summary["sections"]:
                             table = Table(title=f"Sections of {entry.id}", box=None)
@@ -2128,21 +2142,16 @@ class REPLCommandHandler:
                     except ValueError as exc:
                         console.print(Text(str(exc)))
                         return True
-                    if action == "show":
-                        console.print(Panel(Text(selected["instructions"]), title=Text(name)))
-                    else:
-                        await self.session._chat(targets[1], selected_skill=selected)
+                    console.print(Panel(Text(selected["instructions"]), title=Text(name)))
                     return True
 
-        source = self._grimoire_skill_source()
+        source = grimoire_skill_source(self.session)
         if source is None:
             if local and not action:
                 return True
             console.print(
                 "[yellow]Grimoire skills are disabled.[/yellow] Enable them with "
-                "[cyan]enabled = true[/cyan] under "
-                "[cyan]\\[wairu.grimoire.skills][/cyan] (needs "
-                "[cyan]\\[wairu.grimoire][/cyan] enabled + a repo_path)."
+                "[cyan]enabled = true[/cyan] under [cyan]\\[wairu.grimoire.skills][/cyan]."
             )
             return True
 
@@ -2157,20 +2166,10 @@ class REPLCommandHandler:
             return self._skills_list(source)
         if action == "show":
             return self._skills_show(source, rest)
-        if action == "run":
-            return await self._skills_run(source, rest)
         console.print(
             "[dim]Usage: /skills | /skills show <name> | /skills use <name> <request> | /skills run <ritual>[/dim]"
         )
         return True
-
-    def _grimoire_skill_source(self) -> Any:
-        """The session's grimoire rune source, or ``None`` when unavailable."""
-        sources = getattr(self.session, "_grimoire_sources", None) or []
-        for source in sources:
-            if getattr(source, "name", "") == "grimoire-skills":
-                return source
-        return None
 
     def _skills_list(self, source: Any) -> bool:
         """Render the runes + rituals catalog for ``/skills`` with no args."""
@@ -2300,98 +2299,19 @@ class REPLCommandHandler:
         )
         return True
 
-    async def _skills_run(self, source: Any, ritual_id: str) -> bool:
-        """Run a ritual recipe step-by-step for ``/skills run`` (F8).
-
-        Rituals *conjure* spells (they produce prompt text) — no ritual step
-        maps to a tool execution, so there is nothing here to approval-gate at
-        the tool level.  A single confirmation gates the whole run; each step's
-        conjured output is then displayed.
-        """
-        if not ritual_id:
-            console.print("[dim]Usage: /skills run <ritual>[/dim]")
-            return True
-        ritual = source.get_ritual(ritual_id)
-        if ritual is None:
-            available = ", ".join(str(r.id) for r in source.list_rituals()) or "(none)"
-            console.print(f"[red]Unknown recipe '{ritual_id}'[/red]")
-            console.print(f"[dim]Available: {available}[/dim]")
-            return True
-        evaluator = source.ritual_evaluator()
-        if evaluator is None:
-            console.print("[red]Ritual evaluator unavailable[/red]")
-            return True
-
+    async def _skills_run(self, ritual_id: str) -> bool:
         try:
-            plan = await asyncio.to_thread(evaluator.dry_run, ritual)
-        except Exception as e:
-            console.print(f"[red]Failed to inspect recipe: {e}[/red]")
-            return True
-
-        table = Table(title=f"Recipe plan — {ritual.name} ({len(plan.steps)} steps)", box=None)
-        table.add_column("#", style="cyan", justify="right")
-        table.add_column("Step")
-        table.add_column("Spell")
-        table.add_column("When", style="dim")
-        table.add_column("Capture", style="dim")
-        for i, step in enumerate(plan.steps, 1):
-            spell = step.spell_id or "[dim](none)[/dim]"
-            if step.spell_id and not step.spell_found:
-                spell = f"[red]{step.spell_id} (missing)[/red]"
-            table.add_row(
-                str(i),
-                str(step.step_id),
-                spell,
-                str(step.condition or ""),
-                str(step.output_capture or ""),
-            )
-        console.print()
-        console.print(table)
-
-        if not plan.ok:
-            console.print(
-                f"[red]Cannot run: missing spell(s) {', '.join(plan.missing_spells)}[/red]\n"
-            )
-            return True
-
-        if not await self._confirm(f"Run recipe '{ritual.id}' ({len(plan.steps)} steps)?"):
-            console.print("[dim]Recipe run cancelled[/dim]\n")
-            return True
-
-        defaults: dict[str, Any] = {}
-        repo = getattr(source, "repo", None)
-        if repo is not None:
-            try:
-                defaults = dict(repo.default_vars())
-            except Exception:
-                defaults = {}
-        try:
-            results = await asyncio.to_thread(evaluator.evaluate, ritual, {}, defaults)
-        except Exception as e:
-            console.print(f"[red]Recipe run failed: {e}[/red]\n")
-            return True
-
-        console.print()
-        for step in results:
-            if step.skipped:
-                console.print(
-                    f"[dim]• {step.step_id}: skipped ({step.skip_reason})[/dim]"
-                )
-                continue
-            if step.conjured is None:
-                console.print(f"[dim]• {step.step_id}: no spell (no-op)[/dim]")
-                continue
-            console.print(f"[green]• {step.step_id}[/green] → spell [cyan]{step.spell_id}[/cyan]")
-            try:
-                text = step.conjured.to_text()
-            except Exception:
-                text = ""
-            preview = "\n".join(text.splitlines()[:8])
-            if preview.strip():
-                console.print(Panel(preview, border_style="dim", expand=False))
-        console.print(
-            "[dim]Recipe conjured prompt text only (no tools ran).[/dim]\n"
-        )
+            recipe = await asyncio.to_thread(prepare_recipe, self.session, ritual_id)
+            console.print(Text(f"{recipe.heading}\n{recipe.describe()}"))
+            if not recipe.plan.ok:
+                console.print(Text("Cannot run this recipe with missing spells.", style="red"))
+            elif not await self._confirm(f"Render recipe {recipe.ritual.id!r}?"):
+                console.print(Text("Recipe run cancelled", style="dim"))
+            else:
+                report = await asyncio.to_thread(recipe.render)
+                console.print(Text(report))
+        except RecipeError as exc:
+            console.print(Text(recipe_text(str(exc)), style="red"))
         return True
 
     async def _confirm(self, question: str) -> bool:
