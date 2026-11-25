@@ -12,6 +12,7 @@ PHASES = ("request", "headers", "progress", "end", "exchange_limit")
 END_STATES = ("eof", "closed", "cancelled", "failed", "unavailable")
 _MODE = ("raw_stream", "buffered", "unavailable")
 _ENCODINGS = ("identity", "gzip", "deflate", "br", "zstd", "other")
+_ENDPOINTS = {"chat_completions": "Chat Completions", "responses": "Responses"}
 _IDENTITY = re.compile(r"[0-9a-f]{32}")
 MAX_EXCHANGES = 8
 _MAX_PROGRESS = 24
@@ -20,13 +21,13 @@ _NAMES = {
     "http_dropped_before": "dropped_before", "http_elapsed_ns": "elapsed_ns",
     "http_phase": "phase", **{name: name for name in (
         "exchange", "byte_count", "fragments", "fingerprint", "status_code", "response_mode", "outcome",
-        "content_encoding", "reservation_id",
+        "content_encoding", "reservation_id", "endpoint",
     )},
 }
 _BASE = frozenset({"provider_request", "provider_attempt", "http_sequence", "http_dropped_before",
                    "http_elapsed_ns", "exchange", "http_phase", "reservation_id"})
 _OPTIONAL = {
-    "request": {"byte_count", "fragments", "fingerprint"},
+    "request": {"byte_count", "fragments", "fingerprint", "endpoint"},
     "headers": {"status_code", "response_mode", "content_encoding"},
     "end": {"byte_count", "fragments", "fingerprint", "outcome"}, "progress": {"byte_count", "fragments"},
     "exchange_limit": set(),
@@ -66,6 +67,8 @@ def validate_http_fields(row):
         raise ValueError("Invalid HTTP body fingerprint")
     if phase == "request" and count is not None and fragments != 1:
         raise ValueError("Invalid buffered HTTP request")
+    if "endpoint" in row and (not isinstance(row["endpoint"], str) or row["endpoint"] not in _ENDPOINTS):
+        raise ValueError("Invalid HTTP endpoint category")
     if phase == "headers" and (row.get("response_mode") not in _MODE
                               or not _integer(row.get("status_code"), 100) or row["status_code"] > 599):
         raise ValueError("Invalid HTTP response metadata")
@@ -190,9 +193,11 @@ def format_http(report):
     for row in report["exchanges"]:
         response = row["response"]
         status = f" · HTTP {response['status_code']}" if "status_code" in response else ""
+        endpoint = _ENDPOINTS.get(row["request"].get("endpoint"))
+        route = f" · {endpoint}" if endpoint else ""
         coding = response.get("content_encoding")
         encoding = f" · {coding} content encoding" if coding not in (None, "identity") else ""
-        lines.append(f"Exchange {row['exchange']}{status}{encoding}")
+        lines.append(f"Exchange {row['exchange']}{status}{encoding}{route}")
         for direction in ("request", "response"):
             part = row[direction]
             size = f" · {part['byte_count']} bytes" if "byte_count" in part else ""

@@ -294,7 +294,7 @@ def main_callback(
     trace_context: bool = typer.Option(
         False, "--trace-context", help="Include private context and tool comparison evidence."
     ),
-    trace_http: bool = typer.Option(False, "--trace-http", help="Record DeepSeek and Kimi chat HTTP exchanges."),
+    trace_http: bool = typer.Option(False, "--trace-http", help="Record supported model HTTP exchanges."),
     trace_http_bodies: int | None = typer.Option(
         None, "--trace-http-bodies", min=1, max=1440, metavar="MINUTES",
         help="Retain private HTTP bodies from supported providers for this many minutes.",
@@ -658,7 +658,7 @@ def acp_command(
     ),
     trace_context: bool = typer.Option(False, "--trace-context", help="Include private context and tool comparison evidence."),
     trace_workers: bool = typer.Option(False, "--trace-workers", help="Capture each recorded swarm worker turn."),
-    trace_http: bool = typer.Option(False, "--trace-http", help="Record DeepSeek and Kimi chat HTTP exchanges."),
+    trace_http: bool = typer.Option(False, "--trace-http", help="Record supported model HTTP exchanges."),
     trace_http_bodies: int | None = typer.Option(
         None, "--trace-http-bodies", min=1, max=1440, metavar="MINUTES",
         help="Retain private HTTP bodies from supported providers for this many minutes per recorded turn.",
@@ -750,7 +750,7 @@ def run(
         False, "--trace-context", help="Include private context and tool comparison evidence in these traces.",
     ),
     trace_workers: bool = typer.Option(False, "--trace-workers", help="Capture each recorded swarm worker turn."),
-    trace_http: bool = typer.Option(False, "--trace-http", help="Record DeepSeek and Kimi chat HTTP exchanges."),
+    trace_http: bool = typer.Option(False, "--trace-http", help="Record supported model HTTP exchanges."),
     trace_http_bodies: int | None = typer.Option(
         None, "--trace-http-bodies", min=1, max=1440, metavar="MINUTES",
         help="Retain private HTTP bodies from supported providers for this many minutes per recorded turn.",

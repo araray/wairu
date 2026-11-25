@@ -108,7 +108,7 @@ def test_real_llmcore_preserves_tool_evidence_and_metering(tmp_path, monkeypatch
 @pytest.mark.parametrize(("backend", "transport"), [
     ("classic", "unrecorded"), ("avui", "unrecorded"), ("avui", "default-stream"),
     ("avui", "buffered-profile"), ("avui", "buffered-adapter"), ("avui", "profile-stream"),
-    ("avui", "streamed-adapter"), ("avui", "streamed-http"),
+    ("avui", "streamed-adapter"), ("avui", "buffered-http"), ("avui", "streamed-http"),
 ])
 def test_installed_lite_uses_dependent_steps_with_the_shipped_profile(tmp_path, monkeypatch, backend, transport):
     if backend == "avui":
@@ -121,9 +121,10 @@ def test_installed_lite_uses_dependent_steps_with_the_shipped_profile(tmp_path, 
     from replacement_interactive import Peer
 
     from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.trace import inspect_trace
 
     recorded = transport != "unrecorded"
-    provider = "openai" if transport in ("buffered-adapter", "streamed-adapter", "streamed-http") else "deepseek"
+    provider = "openai" if transport in ("buffered-adapter", "streamed-adapter", "buffered-http", "streamed-http") else "deepseek"
     if provider == "openai":
         monkeypatch.setattr(fixture, "MODEL", "gpt-4.1-mini")
     workspace = tmp_path / "workspace"
@@ -140,11 +141,11 @@ def test_installed_lite_uses_dependent_steps_with_the_shipped_profile(tmp_path, 
         if transport == "buffered-profile":
             config += '\n[wairu.protocol]\nstream_tools=false\n'
         if provider == "openai":
-            policy = "never" if transport == "buffered-adapter" else "auto"
+            policy = "never" if transport.startswith("buffered") else "auto"
             config = config.replace('default_provider="deepseek"', 'default_provider="openai"').replace(
                 '[providers.deepseek]', '[providers.openai]',
             ).replace('thinking="disabled"', f'responses_api="{policy}"')
-            if transport == "streamed-http":
+            if transport.endswith("-http"):
                 config = config.replace('[providers.openai]', '[providers.openai]\ntransport="httpx"')
         command = [str(entry), "--config", str(profile)]
         if transport == "profile-stream":
@@ -181,6 +182,10 @@ def test_installed_lite_uses_dependent_steps_with_the_shipped_profile(tmp_path, 
             captures = tmp_path / "private traces"
             captures.mkdir()
             launch = [*command, "run", "--trace-dir", str(captures)]
+        elif provider == "openai":
+            captures = tmp_path / "private traces"
+            captures.mkdir()
+            launch = [*command, "--trace-dir", str(captures), "--trace-http"]
         with Peer(launch, env, workspace, 90, tmp_path / "terminal.log") as peer:
             peer.terminal(b"wairu [owner]" if backend == "classic" else b"Enter sends")
             peer.send(b"/status\r")
@@ -224,6 +229,16 @@ def test_installed_lite_uses_dependent_steps_with_the_shipped_profile(tmp_path, 
     assert not script.failures and script.checks == list(fixture.MAIN_STEPS)
     assert executions.read_text().splitlines() == ["verified"]
     assert (workspace / "legacy.py").read_text() == fixture.ORIGINAL.replace("def quote(", "def legacy_quote(")
+    if provider == "openai":
+        [capture] = captures.glob("*.jsonl")
+        report = inspect_trace(capture)
+        assert len(report["provider_attempts"]) == 4
+        for attempt in report["provider_attempts"]:
+            [exchange] = attempt["http"]["exchanges"]
+            assert exchange["request"]["endpoint"] == "chat_completions"
+            assert exchange["response"]["status_code"] == 200
+            assert exchange["response"]["byte_count"] > 0
+        assert fixture.KEY.encode() not in capture.read_bytes()
     if recorded:
         streamed = transport in ("default-stream", "profile-stream", "streamed-adapter", "streamed-http")
         assert len(script.requests) == 4

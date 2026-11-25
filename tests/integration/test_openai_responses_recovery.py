@@ -10,6 +10,9 @@ import pytest
 
 from benchmarks import replacement
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.trace import inspect_trace
+from wairu.sessions.trace_export import export_shareable_trace
+from wairu.sessions.trace_http import format_http, inspect_http
 
 MODEL = "gpt-6-luna"
 
@@ -172,7 +175,8 @@ def test_responses_stream_binds_interleaved_arguments_to_their_output_items(cros
 
 
 @pytest.mark.parametrize(("transport", "stream", "effort"), [
-    ("sdk", False, None), ("sdk", True, None), ("sdk", True, "high"), ("httpx", True, "low"),
+    ("sdk", False, None), ("sdk", True, None), ("sdk", True, "high"),
+    ("httpx", False, None), ("httpx", True, "low"),
 ])
 def test_installed_responses_replays_native_feedback_after_a_pending_approval_restart(
     tmp_path, monkeypatch, transport, stream, effort,
@@ -199,7 +203,7 @@ def test_installed_responses_replays_native_feedback_after_a_pending_approval_re
                 config.write('\n[routing]\nenabled=true\ndefault_pool="other"\n'
                              '[routing.pools.other]\ntargets=["openai:gpt-4.1-mini#openai"]\n')
         command = [str(entry), "--config", str(profile)]
-        with Peer([*command, "run", "--session", "owner", "--trace-dir", str(captures)],
+        with Peer([*command, "run", "--session", "owner", "--trace-dir", str(captures), "--trace-http"],
                   env, workspace, 90, tmp_path / "before.log") as peer:
             peer.terminal(b"Enter sends")
             selection = f"/model openai:{MODEL}" + (f" --effort {effort}" if effort else "")
@@ -232,7 +236,23 @@ def test_installed_responses_replays_native_feedback_after_a_pending_approval_re
     assert result["scoped_exact_edit"] and result["held_out_pass"], result["changed"]
     assert all(b"fixture-opaque-" not in log.read_bytes() for log in tmp_path.glob("*.log"))
     [capture] = captures.glob("*.jsonl")
-    assert b"fixture-opaque-" not in capture.read_bytes()
+    private = capture.read_bytes()
+    assert all(value not in private for value in (b"fixture-opaque-", replacement.KEY.encode(), b"/v1/responses"))
+    report = inspect_trace(capture)
+    assert len(report["provider_attempts"]) == 2
+    for number in ("1", "2"):
+        observed = inspect_http(report, number)
+        assert observed["status"] == "observed"
+        [exchange] = observed["exchanges"]
+        assert exchange["request"]["endpoint"] == "responses"
+        assert exchange["request"]["byte_count"] > 0
+        assert exchange["response"]["status_code"] == 200
+        assert exchange["response"]["state"] == "eof"
+        assert exchange["response"]["byte_count"] > 0
+        assert "HTTP 200 · Responses" in format_http(observed)
+    portable = tmp_path / "shareable.json"
+    export_shareable_trace(capture, portable)
+    assert all(value not in portable.read_bytes() for value in (b'"endpoint"', b'"byte_count"', b'"fingerprint"'))
     journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
     [turn] = journal.streams(str(workspace), "coding")
     events = journal.events(str(workspace), "coding", turn["id"])
@@ -293,10 +313,13 @@ def test_streamed_responses_keep_an_unverified_edit_pending(tmp_path, monkeypatc
     script = ResponsesCodingScript(workspace, stream=True, effort="high" if reject_effort else None,
                                    reject_effort=reject_effort)
     responder = partial(responses_completion, truncate_edit=fault == "output-cap", stream_fault=fault)
+    captures = tmp_path / "traces"
+    captures.mkdir()
     with replacement.serve(script, responses=responder) as endpoint:
         env, profile = configure_responses(tmp_path, endpoint, stream=True)
         command = [str(entry), "--config", str(profile)]
-        with Peer([*command, "run", "--session", "owner", "--provider", "openai", "--model", MODEL],
+        with Peer([*command, "run", "--session", "owner", "--provider", "openai", "--model", MODEL,
+                   "--trace-dir", str(captures), "--trace-http"],
                   env, workspace, 60, tmp_path / "first.log") as peer:
             peer.terminal(b"Enter sends")
             if reject_effort:
@@ -313,6 +336,13 @@ def test_streamed_responses_keep_an_unverified_edit_pending(tmp_path, monkeypatc
 
     assert not script.failures and script.checks == list(replacement.MAIN_STEPS[:2])
     assert len(script.requests) == 2 and (workspace / "quote.py").read_text() == replacement.ORIGINAL
+    [capture] = captures.glob("*.jsonl")
+    [exchange] = inspect_http(inspect_trace(capture), "2")["exchanges"]
+    assert exchange["request"]["endpoint"] == "responses"
+    assert exchange["response"]["status_code"] == (400 if reject_effort else 200)
+    assert exchange["response"]["byte_count"] > 0
+    if reject_effort:
+        assert exchange["response"]["state"] == "eof"
     journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
     [turn] = journal.streams(str(workspace), "coding")
     events = journal.events(str(workspace), "coding", turn["id"])

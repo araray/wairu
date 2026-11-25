@@ -2662,14 +2662,16 @@ the buffered request size before transport, the HTTP status, observed response
 bytes and whether the HTTP reader reached end of body. It keeps a captured
 prefix visible when an interrupted attempt has no terminal observation.
 
-This option measures the DeepSeek and Kimi native chat-completions HTTP paths.
-Kimi parameter negotiation also appears as separate HTTP exchanges under the
-same provider attempt. Other adapters and both Responses API paths retain
-their semantic traces and report HTTP observation unavailable. The private file
-contains byte counts, timings, bounded keyed equality, and a fixed response
-content coding category when observed. A new run uses a new key, so equality
-is confined to that recording. Shareable reports keep anonymous exchange phases
-and outcomes, with private measurements withheld.
+The OpenAI adapter records both Chat Completions and Responses over the SDK and
+direct HTTP transports. DeepSeek and Kimi record native Chat Completions. Kimi
+parameter negotiation appears as separate HTTP exchanges under the same provider
+attempt. Other paths still provide semantic traces with their HTTP coverage
+marked unavailable or unsupported.
+
+The private trace shows the endpoint family, byte counts, timings, keyed body
+fingerprints, and a fixed response content coding category when observed. A new
+run uses a new key, so fingerprint comparisons are confined to that recording.
+Shareable reports keep anonymous exchange phases and outcomes.
 
 <a id="retain-private-deepseek-http-bodies"></a>
 
