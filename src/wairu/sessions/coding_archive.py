@@ -218,7 +218,7 @@ async def complete_archive(turn, cursor, client):
         raise
 
 
-async def archive_turn(turn, cursor, config_path):
+async def archive_turn(turn, cursor, config_path, *, client=None, session_keys=None):
     from llmcore.api import LLMCore
     from llmcore.exceptions import LLMCoreError
 
@@ -237,9 +237,11 @@ async def archive_turn(turn, cursor, config_path):
             return turn.archived
 
         try:
+            if client is not None:
+                return await complete_archive(turn, cursor, client)
             client = await LLMCore.create(
                 config_file_path=str(config_path) if config_path else None,
-                **llmcore_credential_options(LLMCore.create),
+                **llmcore_credential_options(LLMCore.create, session_keys=session_keys),
                 config_overrides={
                     f"llmcore.default_{key}": turn.opened[key]
                     for key in ("provider", "model") if turn.opened.get(key)

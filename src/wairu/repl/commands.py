@@ -1371,6 +1371,37 @@ class REPLCommandHandler:
             return await self._list_resume_sessions(llmcore)
         return await self._pick_resume_session(llmcore, args.strip())
 
+    @command("recovery", help="Inspect the pending recorded turn and its resend eligibility")
+    async def _cmd_recovery(self, args: str) -> bool:
+        return await self._run_recovery_command("recovery", args)
+
+    @command("retry-provider", help="Authorize one resend with /retry-provider CURSOR from /recovery")
+    async def _cmd_retry_provider(self, args: str) -> bool:
+        return await self._run_recovery_command("retry-provider", args)
+
+    @command("resume-turn", help="Reopen the pending recorded turn in this terminal")
+    async def _cmd_resume_turn(self, args: str) -> bool:
+        return await self._run_recovery_command("resume-turn", args)
+
+    @command("archive-review", help="Review the verified prefix and effects of an interrupted turn")
+    async def _cmd_archive_review(self, args: str) -> bool:
+        return await self._run_recovery_command("archive-review", args)
+
+    @command("archive", help="Continue from the verified prefix with /archive CURSOR from /archive-review")
+    async def _cmd_archive(self, args: str) -> bool:
+        return await self._run_recovery_command("archive", args)
+
+    async def _run_recovery_command(self, name: str, args: str) -> bool:
+        try:
+            report = await self.session.turn_recovery.command(name, args)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            console.print(Text(str(exc), style="yellow"))
+            return True
+        if report is None:
+            return False
+        console.print(Text(report))
+        return True
+
     async def _fetch_recent_sessions(self, llmcore: Any, limit: int = 20) -> Optional[list[Any]]:
         """Fetch and cache the most recently updated llmcore sessions."""
         try:

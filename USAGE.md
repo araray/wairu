@@ -746,6 +746,18 @@ resend also loses its response, inspect the new cursor before deciding again.
 An older reply or a session change without matching completion evidence stops
 with `history_changed` and leaves the session intact.
 
+From the owner terminal, `/recovery` shows the pending turn, request and cursor.
+Use `/resume-turn` to reopen it in the same terminal and check for a saved
+reply. If a resend is eligible, `/retry-provider CURSOR` saves one
+authorization for the reviewed request. The next `/resume-turn` can use that
+authorization. The earlier request may already have incurred charges.
+
+To continue from the verified pre-turn conversation, use `/archive-review`
+and then `/archive CURSOR`. The review lists unconfirmed model work and tool
+effects. The archive keeps the original turn and workspace effects available
+for inspection. If Wairu already reserved the archive, use the original cursor
+shown in the review to finish it.
+
 **Budget a recorded headless turn.** Add `--budget BUDGET_ID` to a new
 `--record-turn` invocation. Choose a priced Kimi or DeepSeek Chat Completions
 route with native tool feedback. Every model round uses a guarded stream and

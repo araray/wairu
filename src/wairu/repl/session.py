@@ -234,7 +234,10 @@ class REPLSession:
         provider_keys: SessionProviderKeys | None = None,
         restore_session_route: bool = False,
     ):
+        from wairu.repl.recovery import TurnRecovery
+
         self.config_path = config_path
+        self.turn_recovery = TurnRecovery(self)
         self._owns_provider_keys = provider_keys is None
         self._session_provider_keys = provider_keys if provider_keys is not None else SessionProviderKeys()
         self.provider = provider
@@ -716,7 +719,7 @@ class REPLSession:
             self._recorded_notice("Local review workers require /engine lite.")
             return False
         if pending := await self._pending_recorded_turn():
-            self._recorded_notice(f"Resume the pending turn with wairu run --resume-turn {pending}")
+            self._recorded_notice(f"Turn {pending} is pending. Use /recovery to inspect it or /resume-turn to continue.")
             return False
         try:
             await self._follow_archive_binding()
@@ -1041,9 +1044,12 @@ class REPLSession:
 
     def _recorded_error(self, error: UnsettledTurn, *, attempt: ProviderAttempt | None = None) -> None:
         detail = str(error)
-        if (error.state == "provider_outcome_unknown" and attempt
-                and attempt.status_code is not None and attempt.status_code >= 400):
-            detail = self._format_llm_error(error, attempt) + " Inspect the pending turn before retrying."
+        if error.state == "provider_outcome_unknown":
+            if attempt and attempt.status_code is not None and attempt.status_code >= 400:
+                detail = self._format_llm_error(error, attempt)
+            detail += " Use /recovery to inspect the saved request."
+        elif error.state == "outcome_unknown":
+            detail += " Use /archive-review to inspect the verified prefix and outstanding effects."
         message = f"{error.state}: {detail}"
         if self._ui is not None and error.state in {
             "provider_outcome_unknown", "budget_denied", "budget_unconfirmed", "planning_unavailable",

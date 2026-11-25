@@ -1910,7 +1910,10 @@ class CodingReceipts(JournalWriter):
         """Retire an unanswered attempt under the coordinator lease."""
         with self.claim():
             self.load()
-            self.parent = self.opened.get("parent_session", "")
+            parent = self.opened.get("parent_session", "")
+            if self.parent and self.parent != parent:
+                raise ValueError("This turn belongs to a different interactive session")
+            self.parent = parent
             if observed_sequence not in self.provider_retries:
                 if self.tail != observed_sequence:
                     raise JournalConflict("Turn changed. Inspect its current through_seq.")

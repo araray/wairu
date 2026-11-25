@@ -1144,7 +1144,7 @@ def test_interactive_pending_preview_survives_death_and_rejects_changed_file(wor
     # Until the interrupted turn settles, the same parent cannot send new chat.
     plain = ["run", "--engine", "lite", "--no-tui", "--session", "owner"]
     output = _complete(workspace, plain, initial=True)
-    assert f"Resume the pending turn with wairu run --resume-turn {turn.id}" in " ".join(output.split())
+    assert f"Turn {turn.id} is pending. Use /recovery to inspect it or /resume-turn to continue." in " ".join(output.split())
     edited = workspace / "answer.py"
     edited.write_text("value = 1\n# externally updated\n")
     resume = ["run", "--engine", "lite", "--no-tui", "--resume-turn", turn.id]

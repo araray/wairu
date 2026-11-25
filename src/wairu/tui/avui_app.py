@@ -511,6 +511,12 @@ class WairuAvui:
                 done(False, "Inspection in progress")
                 return
             self.inspection = asyncio.create_task(self._inspect_context_recovery(command.split(maxsplit=1)[1]))
+        elif token in {"recovery", "archive-review"}:
+            if self.inspection is not None and not self.inspection.done():
+                done(False, "Inspection in progress")
+                return
+            parts = command.split(maxsplit=1)
+            self.inspection = asyncio.create_task(self._inspect_turn_recovery(token, parts[1] if len(parts) == 2 else ""))
         elif token == "tools":
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
@@ -709,6 +715,9 @@ class WairuAvui:
             return
         elif self.turn is not None and not self.turn.done():
             done(False, "Turn in progress")
+            return
+        elif token == "resume-turn" and self._staged_images():
+            done(False, "Clear staged images with /image clear before reopening this turn.")
             return
         elif token == "sessions" or command.casefold() == "/resume":
             if self.inspection is not None and not self.inspection.done():
@@ -1976,6 +1985,14 @@ class WairuAvui:
     async def _inspect_context_recovery(self, args: str) -> None:
         try:
             report = await self.session.inspect_context(args)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            self._show_report(str(exc), TranscriptStatus.FAILED)
+        else:
+            self._show_report(report)
+
+    async def _inspect_turn_recovery(self, token: str, args: str) -> None:
+        try:
+            report = await self.session.turn_recovery.command(token, args)
         except (ValueError, OSError, sqlite3.Error) as exc:
             self._show_report(str(exc), TranscriptStatus.FAILED)
         else:
