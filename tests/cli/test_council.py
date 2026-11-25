@@ -917,10 +917,10 @@ async def test_parent_event_loop_remains_responsive_while_loading_council_inputs
 
     def evidence(*args, **kwargs):
         await_ui("swarm")
-        return {"members": [], "through_seq": 4}
+        return {"members": [], "through_seq": 4}, None
 
     monkeypatch.setattr(Path, "read_text", read)
-    monkeypatch.setattr(council, "swarm_evidence", evidence)
+    monkeypatch.setattr(council, "read_swarm_evidence", evidence)
     provider = Provider({"p:a": ("A", "a"), "q:b": ("B", "b")})
     session = SimpleNamespace(_llmcore=provider, _require_grimoire_runtime=bundled_runtime)
     text = await council.council_command(session, f'run --question-file "{question}" --swarm-evidence batch '

@@ -21,6 +21,17 @@ def completed_finding(row):
     return row["state"] == "completed" and isinstance(row.get("summary"), str) and bool(row["summary"].strip())
 
 
+def bind_swarm_budget(requested: str | None, source: str | None) -> str | None:
+    """Carry a bound source swarm's spending limit into its blind council."""
+    if source is None:
+        return requested
+    if not isinstance(source, str) or not source:
+        raise ValueError("The source swarm has an invalid spending limit.")
+    if requested not in (None, source):
+        raise ValueError(f"The source swarm uses budget {source}. Omit --budget or use that budget.")
+    return source
+
+
 def swarm_finding(member):
     """Project the exact member fields used by the council evidence packet."""
     result = member.get("result") or {}

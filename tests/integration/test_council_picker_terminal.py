@@ -174,7 +174,7 @@ def require_metered_streams():
 
 @pytest.mark.parametrize(("source", "drift"), [
     ("picker", "none"), ("picker", "before-preview"), ("picker", "after-preview"),
-    ("tasks", "none"), ("tasks", "before-preview"), ("tasks", "sibling-after-preview"),
+    ("tasks", "none"), ("tasks", "before-preview"), ("tasks", "sibling-after-preview"), ("tasks", "budget"),
 ])
 def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp_path, council_http, source, drift):
     pytest.importorskip("avui")
@@ -185,6 +185,10 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
         profile.write('\n[wairu.council.presets.pair]\nrevision=1\n'
                       'seats=["reader=aa-kimi/moonshot-v1-8k","critic=ab-deep/deepseek-chat"]\n')
     batch = "b" * 32
+    budget = (
+        council_http.cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        if drift == "budget" else None
+    )
     journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
     scope = {"stream": batch, "category": "swarm", "workspace": str(tmp_path), "parent": "worker-parent"}
     tail = 0
@@ -202,7 +206,7 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
 
     append("batch.opened", {"version": 1, "session_id": "worker-parent", "description": "Check records",
                             "items": ["private task Alpha", "private task Beta", "private task Gamma"],
-                            "prompt_template": "Review {{item}}"})
+                            "prompt_template": "Review {{item}}", **({"budget_id": budget} if budget else {})})
     complete(1, "Original rollback finding.")
     complete(2, "Compatibility finding.")
     if drift != "sibling-after-preview":
@@ -218,7 +222,7 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
     def preview():
         if drift == "before-preview":
             move_worker()
-        return down * 5 + enter
+        return down * (6 if budget else 5) + enter
 
     def vote():
         assert not council_http.calls and not council_http.estimates and council_http.cli("council", "list") == []
@@ -248,9 +252,9 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
             (b"Worker 1", down + enter), (b"Compatibility finding.", enter), (b"Remove", down * 2 + enter),
         ])
     selected_count = b"1 selected" if source == "tasks" else b"2 selected"
-    actions.append((selected_count, preview))
+    actions.append((f"Budget · swarm {budget}".encode() if budget else selected_count, preview))
     if drift != "before-preview":
-        actions.append((b"Start recorded vote", vote))
+        actions.append((f"Swarm budget {budget}".encode() if budget else b"Start recorded vote", vote))
     if drift in {"before-preview", "after-preview"}:
         staged_error = (b"A selected swarm finding changed" if drift == "before-preview" else b"Council evidence changed")
 
@@ -283,6 +287,12 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
     assert memo["blind_swarm"]["through_seq"] == max(result_sequences[i] for i in range(1, len(generations) + 1))
     assert [row["generation"] for row in memo["blind_swarm"]["members"]] == generations
     assert len(council_http.calls) == 2
+    if budget:
+        assert memo["budget"]["budget_id"] == memo["roster_preview"]["budget_id"] == budget
+        balance = council_http.cli("budget", "show", budget, "--attempts")
+        assert len(balance["attempts"]) == 2 and balance["held"] == 0 and balance["settled"] > 0
+        assert all(row["owner"].startswith(f"council/{record['id']}/") for row in balance["attempts"])
+        assert all(wire.get("max_tokens", wire.get("max_completion_tokens")) == 100 for _, wire in council_http.calls)
     hidden = (batch, "private task", "private-review-route", "Unselected finding.")
     assert all(value not in json.dumps(council_http.estimates) for value in hidden)
     for _, wire in council_http.calls:

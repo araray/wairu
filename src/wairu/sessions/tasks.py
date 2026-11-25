@@ -168,7 +168,7 @@ class ConversationTasks:
             and not member.get("stop_requested_at") and all(m["state"] == "delivered" for m in member.get("messages", []))
         }
         view["council_targets"] = {
-            row["id"]: (member["ordinal"], contract_digest(row))
+            row["id"]: (member["ordinal"], contract_digest(row), roster.get("budget_id"))
             for member in roster["members"] if completed_finding(row := swarm_finding(member))
         }
         return view

@@ -1379,7 +1379,7 @@ class WairuAvui:
             self.task_browser = None
             self._unmount_view(browser)
 
-    def _tasks_council(self, browser, batch, ordinal, digest):
+    def _tasks_council(self, browser, batch, ordinal, digest, budget):
         if self._closing or self.task_browser is not browser:
             return
         if ((self.turn is not None and not self.turn.done()) or (self.pending is not None and not self.pending.done())
@@ -1389,7 +1389,9 @@ class WairuAvui:
         if getattr(self.session, "_llmcore", None) is None:
             browser.hint.set_text("Choose a model in chat before opening a council.")
             return
-        self.turn = asyncio.create_task(self._open_picker(read_args=batch, findings={ordinal: digest}, from_tasks=browser))
+        self.turn = asyncio.create_task(self._open_picker(
+            read_args=batch, findings={ordinal: digest}, finding_budget=budget, from_tasks=browser,
+        ))
 
     async def _job_command(self, args):
         from wairu.tui.job_output import open_job_output
@@ -1742,7 +1744,9 @@ class WairuAvui:
         if arguments:
             self.composer.set_text(shlex.join(["/council", *arguments]))
 
-    async def _open_picker(self, prior=None, reason=None, *, read_args="", findings=None, from_tasks=None) -> None:
+    async def _open_picker(
+        self, prior=None, reason=None, *, read_args="", findings=None, finding_budget=None, from_tasks=None,
+    ) -> None:
         from wairu.cli.main import _load_toml_config
         from wairu.tui.council_picker import CouncilPicker
 
@@ -1769,8 +1773,10 @@ class WairuAvui:
                         raise ValueError("Use /council pick [BATCH] [--source-ref COMMIT | --source-workspace]")
             config = await asyncio.to_thread(_load_toml_config, self.session.config_path)
             section = config.get("wairu", {}).get("council", {})
-            picker = CouncilPicker(self.session, section, self._close_picker, read_batch=batch, source_ref=source_ref,
-                                   source_workspace=source_workspace, findings=findings)
+            picker = CouncilPicker(
+                self.session, section, self._close_picker, read_batch=batch, source_ref=source_ref,
+                source_workspace=source_workspace, findings=findings, finding_budget=finding_budget,
+            )
             if prior is not None:
                 picker.restore(prior, reason)
             if from_tasks is not None:

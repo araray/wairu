@@ -400,7 +400,19 @@ def test_same_budget_survives_swarm_retry_and_denies_council(routes):
     assert batch["members"][1]["usage"]["metered_calls"] == 0
     assert "budget_denied" in retry["members"][0]["error"], retry
     assert [m["ordinal"] for m in retry["members"]] == [2]
-    report = council(config, budget, expected=1)
+    args = ["--config", str(config), "council", "run", "--question", "Which change?",
+            "--option", "A", "--option", "B", "--seat", f"reader={KIMI}", "--seat", f"reviewer={DEEP}",
+            "--max-rounds", "2", "--swarm-evidence", batch["batch_id"], "--member", "1", "--blind-swarm"]
+    preview = cli([*args, "--preview-roster"])
+    assert preview["roster_preview"]["budget_id"] == budget
+    assert preview["roster_preview"]["available_nusd"] == 8206
+    other = create("0.001")
+    rejected = CliRunner().invoke(app, [*args, "--budget", other])
+    assert rejected.exit_code != 0 and "The source swarm uses budget" in rejected.output and budget in rejected.output
+    assert cli(["council", "list"]) == [] and len(calls) == 2
+    report = cli([*args, "--expect-roster", preview["roster_preview"]["sha256"],
+                  "--expect-evidence", preview["evidence_preview"]["sha256"]], expected=1)
+    assert report["budget"]["budget_id"] == budget
     assert all(s["status"] == "budget_denied" for r in report["rounds"] for s in r["seats"]), report
     saved = cli(["budget", "show", budget, "--attempts"])
     assert saved["available"] == 8206 and saved["held"] == 8217 and saved["settled"] == 11

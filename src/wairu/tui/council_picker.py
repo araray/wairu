@@ -29,12 +29,12 @@ from wairu.cli.commands.council import (
     CouncilEvidenceChanged,
     preview_evidence,
     preview_roster,
-    swarm_evidence,
+    read_swarm_evidence,
     swarm_evidence_rows,
 )
 from wairu.host.job_access import plain_output
 from wairu.sessions.council import TEXT_COUNCIL_TYPES, Seat, parse_seats
-from wairu.sessions.council_blind import completed_finding, freeze_blind_swarm
+from wairu.sessions.council_blind import bind_swarm_budget, completed_finding, freeze_blind_swarm
 from wairu.sessions.council_presets import preset_names, resolve_preset
 from wairu.sessions.council_roles import bind_voter, role_catalog, voter_system
 from wairu.sessions.council_sources import freeze_evidence, scan_evidence_in_thread
@@ -63,7 +63,8 @@ class _Menu(ListView):
 
 
 class CouncilPicker:
-    def __init__(self, session, section, close, *, read_batch=None, source_ref=None, source_workspace=False, findings=None):
+    def __init__(self, session, section, close, *, read_batch=None, source_ref=None, source_workspace=False,
+                 findings=None, finding_budget=None):
         self.session = session
         self.llm = session._llmcore
         self.section = section
@@ -84,6 +85,7 @@ class CouncilPicker:
         self.source_workspace = source_workspace
         self.cite_reads = []
         self.finding_batch = read_batch
+        self.finding_budget = finding_budget
         self.finding_rows = {}
         self.findings = dict(findings or {})
         self.pending = None
@@ -114,6 +116,7 @@ class CouncilPicker:
         self.seats, self.rounds, self.moderator = list(prior.seats), prior.rounds, prior.moderator
         self.cite_reads = list(prior.cite_reads)
         self.finding_batch, self.findings = prior.finding_batch, dict(prior.findings)
+        self.finding_budget = prior.finding_budget
         if isinstance(reason, CouncilEvidenceChanged):
             self.selected = prior.selected
             self.brief()
@@ -389,6 +392,10 @@ class CouncilPicker:
                 back,
             )
 
+    @property
+    def source_budget(self):
+        return self.finding_budget if self.findings else None
+
     def brief(self):
         choices = [("Question · " + (self.question or "enter question"), self.edit_question)]
         choices.extend(
@@ -396,8 +403,10 @@ class CouncilPicker:
             for i, v in enumerate(self.options)
         )
         choices.append(("Add decision option", partial(self.edit_option, None)))
-        choices.append(("Budget · " + (self.budget or "none"), self.edit_budget))
-        if self.budget:
+        source_budget = self.source_budget
+        budget_label = f"Budget · swarm {source_budget}" if source_budget else "Budget · " + (self.budget or "none")
+        choices.append((budget_label, self.edit_budget))
+        if source_budget or self.budget:
             transport = "guarded text stream" if self.guarded_stream else "buffered"
             choices.append((f"Transport · {transport}", self.toggle_transport))
         if (self.selected.rounds if self.selected else self.rounds) > 1:
@@ -517,12 +526,13 @@ class CouncilPicker:
     def select_finding_batch(self, batch):
         if batch != self.finding_batch:
             self.findings.clear()
+            self.finding_budget = None
         self.finding_batch = batch
         self.choose_findings()
 
     async def load_findings(self):
         try:
-            _, self.finding_rows = await asyncio.to_thread(swarm_evidence_rows, self.finding_batch)
+            self.finding_rows, self.finding_budget = await asyncio.to_thread(swarm_evidence_rows, self.finding_batch)
             self.findings_menu()
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.menu("Swarm findings unavailable", [
@@ -627,6 +637,10 @@ class CouncilPicker:
             )
 
     def edit_budget(self):
+        if self.source_budget:
+            self.hint.set_text("Voting uses the source swarm's spending limit.")
+            return
+
         def save(value):
             self.budget = value or None
             if self.budget is None:
@@ -679,11 +693,9 @@ class CouncilPicker:
                     args.extend(("--seat-role", f"{name}={role_id}"))
             if rounds > 1 and self.pause_rounds:
                 args.append("--review-between-rounds")
-            if self.budget:
-                args.extend(("--budget", self.budget))
-            if self.guarded_stream:
-                args.append("--guarded-stream")
             packet = swarm = blind = None
+            source_budget = None
+            budget = self.source_budget or self.budget
             if self.cite_reads:
                 packet = await scan_evidence_in_thread(
                     freeze_evidence, None, self.cite_reads, None, [seat.name for seat in seats],
@@ -697,13 +709,21 @@ class CouncilPicker:
                     args.extend(("--source-ref", self.source_ref))
             if self.findings:
                 ordinals = sorted(self.findings)
-                selected = await asyncio.to_thread(swarm_evidence, self.finding_batch, ordinals, blind=True)
+                selected, source_budget = await asyncio.to_thread(
+                    read_swarm_evidence, self.finding_batch, ordinals, blind=True,
+                )
                 if [contract_digest(row) for row in selected["members"]] != [self.findings[i] for i in ordinals]:
                     raise CouncilEvidenceChanged("A selected swarm finding changed. Review it again under Blind swarm findings.")
                 swarm, blind = freeze_blind_swarm(selected)
                 args.extend(("--swarm-evidence", self.finding_batch, "--blind-swarm"))
                 for i in ordinals:
                     args.extend(("--member", str(i)))
+            budget = bind_swarm_budget(budget, source_budget)
+            guarded_stream = self.guarded_stream and budget is not None
+            if budget:
+                args.extend(("--budget", budget))
+            if guarded_stream:
+                args.append("--guarded-stream")
             if swarm or packet:
                 args.extend(("--expect-evidence", preview_evidence(swarm, packet, blind_swarm=blind)["sha256"]))
             report = await preview_roster(
@@ -711,10 +731,10 @@ class CouncilPicker:
                 seats,
                 moderator,
                 rounds,
-                self.budget,
+                budget,
                 selectors=selectors,
                 runtime=self.session._require_grimoire_runtime() if selectors else None,
-                guarded_stream=self.guarded_stream,
+                guarded_stream=guarded_stream,
                 order=order,
                 knowledge=knowledge,
             )
@@ -758,12 +778,10 @@ class CouncilPicker:
                 lines.append(f"Full-context price with all fallbacks · {format_usd(total)}")
             for overlap in report.get("overlapping_voters", []):
                 lines.append(f"Shared candidate {overlap['adapter']}/{overlap['model']} · {', '.join(overlap['seats'])}")
-            lines.append(
-                f"Shared budget {self.budget} · {format_usd(report['available_nusd'])} available"
-                if self.budget
-                else "No shared spending limit"
-            )
-            if self.guarded_stream:
+            budget_label = "Swarm budget" if source_budget else "Shared budget"
+            lines.append(f"{budget_label} {budget} · {format_usd(report['available_nusd'])} available"
+                         if budget else "No shared spending limit")
+            if guarded_stream:
                 lines.append("Transport · guarded text stream · shared route queue")
             if rounds > 1 and self.pause_rounds:
                 lines.append("Return to owner after each nonfinal round")

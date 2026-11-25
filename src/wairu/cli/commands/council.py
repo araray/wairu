@@ -25,7 +25,12 @@ from wairu.sessions.council import (
     deliberate,
     parse_seats,
 )
-from wairu.sessions.council_blind import completed_finding, freeze_blind_swarm, swarm_finding
+from wairu.sessions.council_blind import (
+    bind_swarm_budget,
+    completed_finding,
+    freeze_blind_swarm,
+    swarm_finding,
+)
 from wairu.sessions.council_decision import method_rounds, terminal_seal, validate_method_inputs
 from wairu.sessions.council_evidence_requests import read_requests
 from wairu.sessions.council_history import read_council_history
@@ -104,12 +109,13 @@ def _evidence_roster(batch: str, *, include_result_sequences: bool = False) -> d
                       include_result_sequences=include_result_sequences)
 
 
-def swarm_evidence_rows(batch: str) -> tuple[int, dict[int, dict]]:
+def swarm_evidence_rows(batch: str) -> tuple[dict[int, dict], str | None]:
     roster = _evidence_roster(batch)
-    return roster["through_seq"], {member["ordinal"]: swarm_finding(member) for member in roster["members"]}
+    return {member["ordinal"]: swarm_finding(member) for member in roster["members"]}, roster.get("budget_id")
 
 
-def swarm_evidence(batch: str, ordinals: list[int], *, blind: bool = False) -> dict:
+def read_swarm_evidence(batch: str, ordinals: list[int], *, blind: bool = False) -> tuple[dict, str | None]:
+    """Read the selected evidence and its budget from the same swarm snapshot."""
     roster = _evidence_roster(batch, include_result_sequences=blind)
     members = {m["ordinal"]: m for m in roster["members"]}
     selected = set(ordinals)
@@ -131,7 +137,12 @@ def swarm_evidence(batch: str, ordinals: list[int], *, blind: bool = False) -> d
     encoded = json.dumps(packet, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
     if len(encoded) > SWARM_EVIDENCE_BYTES:
         raise ValueError("Review evidence exceeds 64 KiB. Select fewer ordinals with --member.")
-    return {**packet, "sha256": hashlib.sha256(encoded).hexdigest()}
+    return {**packet, "sha256": hashlib.sha256(encoded).hexdigest()}, roster.get("budget_id")
+
+
+def swarm_evidence(batch: str, ordinals: list[int], *, blind: bool = False) -> dict:
+    packet, _ = read_swarm_evidence(batch, ordinals, blind=blind)
+    return packet
 
 
 def preview_evidence(evidence: dict | None, packet: dict | None, *, blind_swarm: dict | None = None) -> dict:
@@ -675,8 +686,6 @@ async def consult_options(
             question = WORKTREE_REVIEW_QUESTION
     elif worktree_base is not None or worktree_head is not None or verification:
         raise ValueError("--base, --head and --verification require --worktree")
-    if guarded_stream and not budget:
-        raise ValueError("--guarded-stream requires --budget")
     if (question_file is None) == (question is None):
         raise ValueError("Supply one of --question or --question-file.")
     if question_file is not None:
@@ -718,8 +727,6 @@ async def consult_options(
     )
     selectors = selected.roles if selected else seat_roles(seat_role or [], seats)
     pooled = any(s.pool_name for s in seats) or bool(moderator and moderator.pool_name)
-    if pooled and not (budget and guarded_stream):
-        raise ValueError("Council pools require --budget and --guarded-stream")
     if review_between_rounds and rounds < 2:
         raise ValueError("Review between rounds requires two or three rounds")
     if source_ref is not None and not (cite or cite_read or cite_json):
@@ -727,14 +734,22 @@ async def consult_options(
     if source_workspace and (source_ref is not None or not (cite or cite_read or cite_json)):
         raise ValueError("Use --source-workspace with --cite, --cite-read or --cite-json and without --source-ref")
     anonymous_sources = None
+    evidence, source_budget = None, None
     try:
-        evidence = await asyncio.to_thread(swarm_evidence, swarm, member, blind=blind_swarm) if swarm else None
+        if swarm:
+            evidence, source_budget = await asyncio.to_thread(read_swarm_evidence, swarm, member, blind=blind_swarm)
         if blind_swarm:
             evidence, anonymous_sources = freeze_blind_swarm(evidence)
     except ValueError as exc:
         if expected_evidence is not None and blind_swarm:
             raise CouncilEvidenceChanged(f"Council evidence changed since preview. {exc}") from exc
         raise
+    if blind_swarm:
+        budget = bind_swarm_budget(budget, source_budget)
+    if guarded_stream and not budget:
+        raise ValueError("--guarded-stream requires --budget")
+    if pooled and not (budget and guarded_stream):
+        raise ValueError("Council pools require --budget and --guarded-stream")
     source_packet = (
         await scan_evidence_in_thread(
             freeze_evidence, cite, cite_read, cite_index, [s.name for s in seats], source_ref or "HEAD",
@@ -758,13 +773,13 @@ async def consult_options(
             # Earlier approvals bound the entire batch cursor. Reuse their
             # original wire IDs if the full preview still matches exactly.
             try:
-                legacy = await asyncio.to_thread(swarm_evidence, swarm, member)
+                legacy, legacy_budget = await asyncio.to_thread(read_swarm_evidence, swarm, member)
                 legacy_evidence, legacy_sources = freeze_blind_swarm(legacy)
             except ValueError:
                 pass
             else:
                 approved = preview_evidence(legacy_evidence, source_packet, blind_swarm=legacy_sources)
-                if approved["sha256"] == expected_evidence:
+                if approved["sha256"] == expected_evidence and legacy_budget == source_budget:
                     evidence, anonymous_sources, evidence_preview = legacy_evidence, legacy_sources, approved
         if evidence_preview["sha256"] != expected_evidence:
             raise CouncilEvidenceChanged("Council evidence changed since preview. Run --preview-roster again.")
@@ -1506,7 +1521,7 @@ def run(
     budget: str | None = typer.Option(
         None,
         "--budget",
-        help="Share an existing workspace spending limit across every seat and round.",
+        help="Share a workspace spending limit across all seats and rounds. Blind findings inherit the source budget.",
     ),
     guarded_stream: bool = typer.Option(
         False, "--guarded-stream",
@@ -1908,6 +1923,9 @@ def _preview_run_draft(context, report: dict, section: dict) -> str:
     if selector := context.params["preset"]:
         preset = resolve_preset(section, selector).snapshot()
         args.append(f"--preset={preset['name']}@{preset['sha256']}")
+    inherited = context.params["blind_swarm"] and context.params["budget"] is None
+    if inherited and (budget := report["roster_preview"]["budget_id"]):
+        args.append(f"--budget={budget}")
     args.extend(("--expect-roster", report["roster_preview"]["sha256"],
                  "--expect-evidence", report["evidence_preview"]["sha256"]))
     return shlex.join(args)

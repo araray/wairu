@@ -3568,6 +3568,13 @@ selection before dispatch. The receipt cursor identifies the last result
 among the selected findings. Other workers can finish without changing the
 reviewed packet. The same flags work with `/council run` in AVUI.
 
+A blind council from a budgeted swarm uses that swarm's spending limit.
+The AVUI brief and CLI roster preview show the inherited budget. You can
+omit `--budget` or pass the source budget explicitly. Council seats and the
+facilitator reserve against the balance left by the workers, including any
+unconfirmed holds. A source swarm without a budget lets you choose a council
+budget as usual.
+
 In the AVUI `/council` picker, select **Blind swarm findings** in the brief.
 Choose a batch, open a worker's completed summary, and select **Add finding**.
 Repeat for the findings the voters should see. The final preview shows their
