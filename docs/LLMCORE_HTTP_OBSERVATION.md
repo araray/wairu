@@ -195,3 +195,37 @@ p95 from 629 ms to 706 ms. The recorder keeps a dedicated writer per file.
 Awaiting closure directly cut out the executor dependency in the saturation
 test. Its paired latency results varied, with median-trial p95 rising from
 701 ms to 722 ms, so this change addresses executor contention.
+
+### Use reported stream totals
+
+When the provider reports valid usage on a completed ordinary stream, llmcore
+uses those totals for live counters and saved messages. Missing or
+inconsistent totals still trigger local counting. See the
+[streamed usage contract](LLMCORE_BUFFERED_NATIVE_REPLIES.md#provider-reported-usage-on-saved-replies).
+
+A paired comparison kept metadata tracing and the Wairu recorder fixed and
+varied only the llmcore usage path. Each variant ran three trials of 120
+measured turns with 12 concurrent streams on the same four physical cores.
+All 720 traces had the expected records and response byte counts.
+
+| Usage path | Closed-turn median | Closed-turn p95 | Turns/s |
+| --- | ---: | ---: | ---: |
+| Recount reply locally | 446.3 ms | 627.1 ms | 25.75 |
+| Use reported totals | 182.2 ms | 263.2 ms | 63.24 |
+
+Using provider totals reduced median-trial p95 by 58.0% on this long-stream
+fixture. The full run used Wairu at `978c7ac` and llmcore 0.53.0 with all
+nine preview patches. It verified 1,080 identical replies, 720 complete
+traces and 720 retained body directions, with zero record gaps.
+
+| Trial | Disabled closed-turn p95 | Metadata closed-turn p95 | Metadata overhead | Private-body closed-turn p95 |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 222.8 ms | 339.4 ms | 52.3% | 485.6 ms |
+| 2 | 191.5 ms | 265.3 ms | 38.5% | 514.1 ms |
+| 3 | 220.4 ms | 279.0 ms | 26.6% | 457.7 ms |
+
+Absolute latency fell in all three modes. Metadata still exceeded the
+5% overhead target in every trial against the faster disabled baseline.
+Median throughput was 81.19 turns/s with capture disabled, 60.96 with
+metadata and 32.95 with private body retention. Peak client RSS was
+275 MiB for disabled and metadata modes and 280 MiB with body retention.
