@@ -32,6 +32,8 @@ OPERATIONS = {
     "diagnostics": ("diagnosticProvider", "textDocument/diagnostic"),
 }
 _POSITIONAL = frozenset({"definition", "references", "implementation", "hover"})
+_LOCATION_QUERIES = _POSITIONAL - {"hover"}
+_EDITOR_TARGETS = 8
 _TEXT_BYTES = 1024 * 1024
 _NEWLINE = re.compile(r"\r\n|\r|\n")
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
@@ -154,6 +156,32 @@ def _range(raw, document, encoding):
     if (out["end"]["line"], out["end"]["character"]) < (out["start"]["line"], out["start"]["character"]):
         raise ValueError("Location range is reversed")
     return out
+
+
+def _location_parts(row):
+    if "targetUri" in row:
+        return row.get("targetUri"), row.get("targetSelectionRange")
+    return row.get("uri"), row.get("range")
+
+
+def _location_key(uri, bounds):
+    if isinstance(uri, str) and isinstance(bounds, dict):
+        values = []
+        for side in ("start", "end"):
+            position = bounds.get(side)
+            if not isinstance(position, dict) or any(type(position.get(key)) is not int for key in ("line", "character")):
+                return None
+            values.extend((position["line"], position["character"]))
+        return uri, *values
+    return None
+
+
+def _span_text(document, bounds):
+    start, end = bounds["start"], bounds["end"]
+    lines = document.lines[start["line"] - 1:end["line"]]
+    lines[-1] = lines[-1][:end["column_offset"]]
+    lines[0] = lines[0][start["column_offset"]:]
+    return "\n".join(lines)
 
 
 def _bounded_text(text, limit):
@@ -439,7 +467,7 @@ class WorkspaceNavigator:
                     character = _units(document.lines[line - 1][:character], "utf-16") + 1
                 if operation in _POSITIONAL:
                     _position(document, line, character, "utf-16")
-                result = await self._query(profile, operation, path, document, line, character, symbol_lookup)
+                result = await self._query(profile, operation, path, document, line, character, symbol_lookup, read_buffer)
                 try:
                     same = (self._resolve(file_path) == path
                             and (await self._read(source, path, read_buffer)).revision == document.revision)
@@ -461,7 +489,57 @@ class WorkspaceNavigator:
         finally:
             self.lock.release()
 
-    async def _query(self, profile, operation, path, document, line, character, symbol_lookup):
+    def _editor_target_paths(self, raw, profile, source_path):
+        if isinstance(raw, dict):
+            raw = [raw]
+        if not isinstance(raw, list):
+            return []
+        targets = {}
+        for row in raw[:self.limit * 4]:
+            if not isinstance(row, dict):
+                continue
+            with suppress(ValueError, OSError):
+                uri, _ = _location_parts(row)
+                path = self._uri(uri, canonical=True)
+                if (path != source_path and uri == path.as_uri()
+                        and self.profiles.get(path.suffix.lower()) == profile):
+                    targets[path] = None
+                    if len(targets) == _EDITOR_TARGETS:
+                        break
+        return list(targets)
+
+    def _initial_locations(self, raw, targets):
+        rows = [raw] if isinstance(raw, dict) else raw or []
+        uris = {path.as_uri(): path for path in targets}
+        snapshot = lru_cache(maxsize=_EDITOR_TARGETS)(_disk_document)
+        initial = {}
+        for row in rows[:self.limit * 4]:
+            if isinstance(row, dict) and (key := _location_key(*_location_parts(row))) and key[0] in uris:
+                with suppress(LspError):
+                    initial[key] = snapshot(uris[key[0]])
+        return initial
+
+    async def _editor_snapshots(self, paths, read_buffer):
+        async def snapshot(path):
+            with suppress(LspError):
+                if await asyncio.to_thread(self._resolve, str(path)) == path:
+                    return await self._read("editor", path, read_buffer)
+            return None
+
+        documents = await asyncio.gather(*(snapshot(path) for path in paths))
+        return dict(zip(paths, documents, strict=True))
+
+    async def _open_document(self, server, path, text, profile, opened):
+        self.version += 1
+        version = self.version
+        uri = path.as_uri()
+        opened.append(uri)
+        await server.notify("textDocument/didOpen", {"textDocument": {
+            "uri": uri, "languageId": profile.language, "version": version, "text": text,
+        }})
+        return version
+
+    async def _query(self, profile, operation, path, document, line, character, symbol_lookup, read_buffer):
         server, caps, encoding = await self._server(profile)
         sync = caps.get("textDocumentSync")
         if not ((type(sync) is int and sync in (1, 2)) or (isinstance(sync, dict) and sync.get("openClose") is True)):
@@ -471,8 +549,6 @@ class WorkspaceNavigator:
         if not pull and operation != "diagnostics":
             raise LspError("unsupported", f"The language server does not offer {operation}")
         uri = path.as_uri()
-        self.version += 1
-        version = self.version
         params = {"textDocument": {"uri": uri}}
         if operation in _POSITIONAL:
             params["position"] = _position(document, line, character, encoding)
@@ -483,28 +559,49 @@ class WorkspaceNavigator:
         notice = None
         if not pull:
             notice = asyncio.get_running_loop().create_future()
-            server.diagnostics = uri, version, notice
+            server.diagnostics = uri, self.version + 1, notice
+        opened = []
+        targets = {}
+        initial = {}
         try:
-            await server.notify("textDocument/didOpen", {"textDocument": {
-                "uri": uri, "languageId": profile.language, "version": version, "text": document.text,
-            }})
+            version = await self._open_document(server, path, document.text, profile, opened)
             raw = await notice if notice is not None else await server.request(method, params)
+            if document.source == "editor" and operation in _LOCATION_QUERIES:
+                paths = await asyncio.to_thread(self._editor_target_paths, raw, profile, path)
+                snapshots = await self._editor_snapshots(paths, read_buffer)
+                for target_path, target in snapshots.items():
+                    if target is not None:
+                        await self._open_document(server, target_path, target.text, profile, opened)
+                        targets[target_path] = target
+                if targets:
+                    initial = await asyncio.to_thread(self._initial_locations, raw, targets)
+                    # Reparse the source with the related documents already open.
+                    await server.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+                    opened.remove(uri)
+                    version = await self._open_document(server, path, document.text, profile, opened)
+                    raw = await server.request(method, params)
+                    current = await self._editor_snapshots(list(targets), read_buffer)
+                    targets = {p: target if current[p] and current[p].revision == target.revision else None
+                               for p, target in targets.items()}
         finally:
             server.diagnostics = None
             if notice is not None and not notice.done():
                 notice.cancel()
             elif notice is not None and not notice.cancelled():
                 notice.exception()
-            with suppress(LspError):
-                async with asyncio.timeout(0.2):
-                    await server.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
-        report = await asyncio.to_thread(self._result, operation, raw, path, document, encoding, symbol_lookup)
+            for opened_uri in reversed(opened):
+                with suppress(LspError):
+                    async with asyncio.timeout(0.2):
+                        await server.notify("textDocument/didClose", {"textDocument": {"uri": opened_uri}})
+        report = await asyncio.to_thread(self._result, operation, raw, path, document, encoding, symbol_lookup, targets, initial)
+        if changed := sum(snapshot is None for snapshot in targets.values()):
+            report["changed_editor_targets"] = changed
         return {"operation": operation, "server": profile.name, "position_encoding": encoding, "document": {
             "path": path.relative_to(self.root).as_posix(), "revision": document.revision,
             "source": document.source, "version": version,
         }, **report}
 
-    def _result(self, operation, raw, source_path, document, encoding, symbol_lookup=None):
+    def _result(self, operation, raw, source_path, document, encoding, symbol_lookup=None, targets=None, initial=None):
         if operation == "hover":
             if raw is None:
                 return {"hover": None}
@@ -526,17 +623,43 @@ class WorkspaceNavigator:
                 "range": _range(row.get("range"), document, encoding),
             })
         target_snapshot = lru_cache(maxsize=8)(_disk_document)
+        targets = targets or {}
+        initial = initial or {}
+        synchronized_uris = {p.as_uri(): p for p in targets}
 
         def location(row):
-            link = "targetUri" in row
-            path = self._uri(row.get("targetUri" if link else "uri"), canonical=symbol_lookup is not None)
+            uri, raw_range = _location_parts(row)
+            path = self._uri(uri, canonical=symbol_lookup is not None)
             if symbol_lookup is not None and not symbol_lookup[1](path):
                 raise ValueError("Definition is outside the search scope")
-            current = document if path == source_path else target_snapshot(path)
-            bounds = _range(row.get("targetSelectionRange" if link else "range"), current, encoding)
+            if path in targets or uri in synchronized_uris:
+                current = targets.get(path)
+                if current is None or synchronized_uris.get(uri) != path:
+                    raise ValueError("The returned editor target no longer matches its synchronized snapshot")
+            else:
+                current = document if path == source_path else target_snapshot(path)
+            conflict = False
+            if (saved := initial.get(_location_key(uri, raw_range))) and saved.revision != current.revision:
+                # Some servers still return the disk range for a synchronized
+                # dependency. Check the selected text before attributing it to the editor.
+                saved_bounds = None
+                with suppress(ValueError):
+                    saved_bounds = _range(raw_range, saved, encoding)
+                if saved_bounds is not None:
+                    conflict = True
+                    with suppress(ValueError):
+                        editor_bounds = _range(raw_range, current, encoding)
+                        conflict = _span_text(saved, saved_bounds) != _span_text(current, editor_bounds)
+                if conflict:
+                    current = target_snapshot(path)
+                    if current.revision != saved.revision:
+                        raise ValueError("The saved target changed after the initial query")
+            bounds = _range(raw_range, current, encoding)
             if symbol_lookup is not None:
                 return _symbol_match(path, current, bounds, symbol_lookup[0])
-            return {"path": path.relative_to(self.root).as_posix(), "range": bounds, "observed_revision": current.revision}
+            return {"path": path.relative_to(self.root).as_posix(), "range": bounds,
+                    "observed_revision": current.revision, "observed_source": current.source,
+                    **({"editor_range_conflict": True} if conflict else {})}
 
         if operation == "symbols":
             def symbols(rows, depth=0):

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -242,6 +243,137 @@ async def test_timeout_discards_server_and_releases_query_slot(tmp_path):
         assert navigator.version == 1
     finally:
         await navigator.close()
+
+
+@pytest.mark.parametrize(("operation", "target_state"), [
+    ("definition", "editor"), ("references", "changed"), ("implementation", "unavailable"),
+    ("definition", "retargeted"), ("definition", "saved_coordinates"), ("definition", "saved_changed"),
+])
+async def test_cross_file_navigation_checks_the_editor_targets(tmp_path, operation, target_state):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    source, target = workspace / "answer.py", workspace / "target.py"
+    saved = "def answer():\n    return 42\n"
+    buffer = "def decoys(): return 0\n\n" + saved
+    source.write_text("result = answer()\n")
+    target.write_text(saved)
+    (tmp_path / "outside.py").write_text(saved)
+    alternate = workspace / "alternate.py"
+    alternate.write_text(saved)
+    requested = []
+
+    async def read(path):
+        requested.append(path)
+        assert path in {source, target}
+        if path == source:
+            return await asyncio.to_thread(source.read_text)
+        if target_state == "unavailable":
+            raise ValueError("Editor declined the target")
+        if requested.count(target) == 2:
+            if target_state == "changed":
+                return "\n" + buffer
+            if target_state == "retargeted":
+                await asyncio.to_thread(target.unlink)
+                await asyncio.to_thread(target.symlink_to, alternate)
+            if target_state == "saved_changed":
+                await asyncio.to_thread(target.write_text, saved + "# A new saved revision.\n")
+        return buffer
+
+    server = "related-stale" if target_state in {"saved_coordinates", "saved_changed"} else "related"
+    navigator = WorkspaceNavigator(workspace, settings(server))
+    try:
+        report = await navigator.query(operation, "answer.py", 1, 10, read_buffer=read)
+        assert requested.count(source) == 2
+        assert requested.count(target) == (1 if target_state == "unavailable" else 2)
+        assert report["document"]["source"] == "editor"
+        if target_state in {"changed", "retargeted", "saved_changed"}:
+            assert not report["locations"] and report["omitted"] == 2
+            if target_state == "changed":
+                assert report["changed_editor_targets"] == 1
+        else:
+            [location] = report["locations"]
+            editor = target_state == "editor"
+            assert location["path"] == "target.py" and report["omitted"] == 1
+            assert location["observed_source"] == ("editor" if editor else "disk")
+            assert location["observed_revision"] == byte_revision((buffer if editor else saved).encode())
+            assert location["range"]["start"] == {"line": 3 if editor else 1, "character": 5, "column_offset": 4}
+            assert location.get("editor_range_conflict", False) == (target_state == "saved_coordinates")
+        # A subsequent disk request on the same server must use the saved text.
+        disk = await navigator.query(operation, "answer.py", 1, 10, source="disk")
+        [location] = disk["locations"]
+        assert location["observed_source"] == "disk" and location["range"]["start"]["line"] == 1
+        assert "editor_range_conflict" not in location
+        assert location["observed_revision"] == byte_revision(target.read_bytes())
+        connection = navigator.active["fixture"][0]
+    finally:
+        await navigator.close()
+    assert connection.process.returncode == 0
+
+
+@pytest.mark.parametrize("language_server", ["pyright", "clangd"])
+async def test_acp_cross_file_lookup_on_an_installed_language_server(plan_host, language_server):
+    workspace, connect, model, transport, command, _ = plan_host
+    executable = os.environ.get(f"WAIRU_TEST_{language_server.upper()}_SERVER")
+    if not executable:
+        pytest.skip(f"Set WAIRU_TEST_{language_server.upper()}_SERVER to an installed server entry point")
+    if language_server == "pyright":
+        node = shutil.which("node")
+        assert node is not None
+        language, argv, extensions, source, target = "python", [node, executable, "--stdio"], [".py"], "caller.py", "target.py"
+        code, column = "from target import locate\nvalue = locate()\n", 9
+        saved = "def locate():\n    return 42\n"
+        shifted = "def decoys(): return 0\n\n" + saved
+    else:
+        language, argv = "cpp", [executable, "--background-index=0", "--clang-tidy=0"]
+        extensions, source, target = [".cc", ".h"], "caller.cc", "target.h"
+        code, column = '#include "target.h"\nint value = locate();\n', 13
+        saved = "inline int locate() { return 42; }\n"
+        shifted = "inline int decoys() { return 0; }\n\n" + saved
+    buffer = code + ("#" if language == "python" else "//") + " Unsaved caller note.\n"
+    await asyncio.to_thread((workspace / source).write_text, code)
+    await asyncio.to_thread((workspace / target).write_text, saved)
+    profile = Path(command[-1])
+    configured = await asyncio.to_thread(profile.read_text)
+    await asyncio.to_thread(profile.write_text, configured + (
+        "\n[wairu.plugins.lsp]\ntimeout = 18\n[wairu.plugins.lsp.servers.live]\n"
+        f"command={json.dumps(argv)}\nlanguage={json.dumps(language)}\nextensions={json.dumps(extensions)}\n"
+    ))
+    reports = []
+
+    def answer(body):
+        messages = body["messages"]
+        if transport.TITLE in json.dumps(messages) and not body.get("tools"):
+            return "Cross-file navigation"
+        if feedback := transport.native_feedback(messages, "locate"):
+            assert feedback[0] == ("call", "lsp")
+            reports.append(json.loads(feedback[1][1]))
+            return "Navigation checked."
+        return "locate", "lsp", {"operation": "definition", "file_path": source, "line": 2, "character": column}
+
+    class UnsavedEditor(EditorClient):
+        async def read_text_file(self, session_id, path, **kwargs):
+            self.buffer_reads.append(path)
+            assert path in {str(workspace / source), str(workspace / target)}
+            return {"content": buffer if path == str(workspace / source) else shifted}
+
+    model.answer = answer
+    editor = UnsavedEditor(workspace)
+    async with connect(editor) as (connection, _):
+        turn = await _prompt(connection, await _new(connection, workspace), "Find the definition across my open files.")
+        assert turn.stop_reason == "end_turn"
+    [report] = reports
+    assert report["document"]["revision"] == byte_revision(buffer.encode())
+    [location] = report["locations"]
+    assert location["path"] == target
+    if language_server == "pyright" or location["observed_source"] == "editor":
+        assert location["observed_source"] == "editor" and location["range"]["start"]["line"] == 3
+        assert location["observed_revision"] == byte_revision(shifted.encode())
+        assert "editor_range_conflict" not in location
+    else:
+        assert location["observed_source"] == "disk" and location["range"]["start"]["line"] == 1
+        assert location["observed_revision"] == byte_revision(saved.encode()) and location["editor_range_conflict"]
+    assert editor.buffer_reads.count(str(workspace / source)) == editor.buffer_reads.count(str(workspace / target)) == 2
+    assert not editor.permissions and (workspace / target).read_bytes() == saved.encode()
 
 
 def test_cli_shares_workspace_policy_and_configuration(tmp_path):

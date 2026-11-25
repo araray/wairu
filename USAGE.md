@@ -2213,6 +2213,14 @@ A change observed during the query returns `stale_document`. When a server or
 operation is unavailable, use `grep` for literal matches or `search_code`
 with a Semantiscan index for related code.
 
+For definitions, references and implementations queried from an ACP buffer,
+Wairu can open up to eight returned cross-file targets from the same server's
+workspace and repeat the query with their editor text. Each location carries
+`observed_source` and `observed_revision`. Changed target buffers are omitted.
+If a server repeats saved coordinates that select different text in the editor,
+Wairu marks the saved location with `editor_range_conflict`. This helps identify
+which revision to reopen before acting on a location.
+
 Wairu starts the configured program on first use and keeps it warm for the
 session. Use an executable you trust with the workspace. Available operations
 depend on the server. Diagnostics require a full pull response or a push

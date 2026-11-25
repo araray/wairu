@@ -26,6 +26,7 @@ mode = sys.argv[1]
 encoding = "utf-32" if mode.endswith("utf-32") else "utf-8"
 version = 0
 document = None
+related = {}
 while (message := receive()) is not None:
     method, params = message["method"], message.get("params", {})
     if method == "initialize":
@@ -69,10 +70,15 @@ while (message := receive()) is not None:
         if result:
             result.append(result[-1])
     elif method == "textDocument/didOpen":
+        opened = params["textDocument"]
+        assert opened["version"] > version
+        version = opened["version"]
+        if mode.startswith("related") and opened["uri"] == (Path.cwd() / "target.py").as_uri():
+            assert opened["uri"] not in related
+            related[opened["uri"]] = opened["text"]
+            continue
         assert document is None
-        document = params["textDocument"]
-        assert document["version"] > version
-        version = document["version"]
+        document = opened
         uri, line = document["uri"], document["text"].splitlines()[0]
         start = (4 if encoding == "utf-8" else 1) if line.startswith("😀") else 0
         extent = {"start": {"line": 0, "character": start},
@@ -86,11 +92,14 @@ while (message := receive()) is not None:
                  params={"uri": uri, "version": version, "diagnostics": [diagnostic]})
         continue
     elif method == "textDocument/didClose":
+        if params["textDocument"]["uri"] in related:
+            del related[params["textDocument"]["uri"]]
+            continue
         assert params["textDocument"]["uri"] == uri
         document = None
         continue
     elif method == "shutdown":
-        assert document is None
+        assert document is None and not related
         result = None
     elif method == "exit":
         break
@@ -98,6 +107,19 @@ while (message := receive()) is not None:
         assert document is not None and params["textDocument"]["uri"] == uri
         if mode == "hang":
             time.sleep(60)
+        if mode.startswith("related"):
+            assert method in {"textDocument/definition", "textDocument/implementation", "textDocument/references"}
+            target = Path.cwd() / "target.py"
+            target_uri = target.as_uri()
+            contents = related.get(target_uri) if mode == "related" else None
+            contents = contents or target.read_text()
+            row, = [i for i, text in enumerate(contents.splitlines()) if text.startswith("def answer")]
+            bounds = {"start": {"line": row, "character": 4}, "end": {"line": row, "character": 10}}
+            send(id=message["id"], result=[
+                {"targetUri": target_uri, "targetRange": bounds, "targetSelectionRange": bounds},
+                {"uri": (Path.cwd().parent / "outside.py").as_uri(), "range": bounds},
+            ])
+            continue
         if mode == "definition-only" and method == "textDocument/definition":
             assert params["position"] == {"line": 0, "character": 9}
             path = Path.cwd() / "src/z_def.py"
