@@ -64,6 +64,7 @@ async def test_latest_provider_attempt_explains_a_rejected_route(tmp_path, monke
             assert len(script.requests) == 2 and not script.failures
             if record:
                 assert await session._pending_recorded_turn()
+                assert rows["Provider recovery"] == "Reply unconfirmed · /recovery"
                 captured = [json.loads(line) for path in trace_dir.glob("*.jsonl")
                             for line in path.read_text().splitlines()]
                 assert any(row.get("phase") == "finished" and row.get("status_code") == 401 for row in captured)

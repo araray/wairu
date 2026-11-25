@@ -106,6 +106,37 @@ class RouteScheduler:
         with self.journal.transaction(write=True) as db:
             return remove_capacity(db, ACCOUNT_SCOPE if account else self.workspace, name)
 
+    def live_turn_capacity(self, db: Connection, turn: str) -> dict | None:
+        """Read a recorded turn's current slot and counts from one journal snapshot."""
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='swarm_slots' AND type='table'").fetchone():
+            return None
+        ticket = db.execute(
+            """SELECT s.provider,s.model,s.state,s.queued_at,s.started_at,r.capacity,r.blocked_until
+            FROM swarm_slots s JOIN swarm_routes r USING(workspace,provider,model)
+            WHERE s.workspace=? AND s.batch=? AND s.state IN ('queued','active') ORDER BY s.seq DESC LIMIT 1""",
+            (self.workspace, turn),
+        ).fetchone()
+        if ticket is None:
+            return None
+        provider, model, state = ticket["provider"], ticket["model"], ticket["state"]
+        counts = dict(db.execute(
+            """SELECT state,count(*) FROM swarm_slots WHERE workspace=? AND provider=? AND model=?
+            AND state IN ('queued','active') GROUP BY state""",
+            (self.workspace, provider, model),
+        ))
+        now = self.clock()
+        return {
+            "provider": provider, "model": model, "state": state,
+            "seconds": max(0.0, now - ticket["started_at" if state == "active" else "queued_at"]),
+            "cooldown": max(0.0, ticket["blocked_until"] - now) if state == "queued" else 0.0,
+            "limit": ticket["capacity"], "active": counts.get("active", 0), "queued": counts.get("queued", 0),
+            "groups": [
+                {key: value for key, value in group.items() if key != "instances"}
+                for scope in (self.workspace, ACCOUNT_SCOPE) for group in list_capacity(db, scope)
+                if provider in group["instances"]
+            ],
+        }
+
     def bind(
         self, batch: str, generation: int, member: int, deadline: float, *,
         check_admission: Callable[[Connection], None] | None = None,

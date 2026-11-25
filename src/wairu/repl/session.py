@@ -1830,25 +1830,19 @@ class REPLSession:
                         self._llmcore, self.provider, self.model, self.reasoning_effort, listed_effort=listed_effort,
                     )
                 chat = self._llmcore.chat
-                response = await chat(
-                    message=task,
-                    session_id=self.llmcore_session_id,
-                    provider_name=provider,
-                    model_name=route.model if route is not None else self.model,
-                    enable_rag=False,  # Disable RAG for simple chat
-                    **manual_options,
-                    **handoff_options,
-                    **self._provider_attempts.options(chat),
-                )
-
-                # Handle streaming vs non-streaming
-                if hasattr(response, "__aiter__"):
-                    # Streaming response - collect chunks
-                    chunks = []
-                    async for chunk in response:
-                        chunks.append(chunk)
-                    return clean_assistant_text("".join(chunks))
-                else:
+                with self._provider_attempts.tracking():
+                    response = await chat(
+                        message=task,
+                        session_id=self.llmcore_session_id,
+                        provider_name=provider,
+                        model_name=route.model if route is not None else self.model,
+                        enable_rag=False,  # Disable RAG for simple chat
+                        **manual_options,
+                        **handoff_options,
+                        **self._provider_attempts.options(chat),
+                    )
+                    if hasattr(response, "__aiter__"):
+                        return clean_assistant_text("".join([chunk async for chunk in response]))
                     return clean_assistant_text(str(response))
 
             except Exception as e:

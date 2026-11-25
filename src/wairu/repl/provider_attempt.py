@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import inspect
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 from wairu.credentials import provider_instance_name
@@ -19,6 +22,19 @@ _OUTCOME_LABELS = {
     "budget_denied": "budget denied",
     "unconfirmed": "outcome unconfirmed",
 }
+_PROGRESS_LABELS = {
+    "resolved": "Preparing request",
+    "adapter_entered": "Provider adapter running",
+    "budget_denied": "Budget denied",
+    "sdk_entered": "Spending admitted",
+    "sdk_returned": "Provider response received",
+    "stream_opened": "Opening response stream",
+    "stream_consumed": "Reading response stream",
+}
+
+
+def _route_label(instance: str | None, model: str | None) -> str:
+    return f"{instance}:{model}" if instance and model else instance or model or "route unavailable"
 
 
 @dataclass(frozen=True)
@@ -31,9 +47,7 @@ class ProviderAttempt:
 
     @property
     def route(self) -> str:
-        if self.instance and self.model:
-            return f"{self.instance}:{self.model}"
-        return self.instance or self.model or "route unavailable"
+        return _route_label(self.instance, self.model)
 
     def summary(self) -> str:
         parts = [self.route, _OUTCOME_LABELS[self.outcome]]
@@ -44,11 +58,45 @@ class ProviderAttempt:
         return " · ".join(parts)
 
 
+@dataclass(frozen=True)
+class ProviderProgress:
+    instance: str | None
+    model: str | None
+    phase: str
+    resolved_ns: int
+
+    def summary(self) -> str:
+        elapsed = (time.monotonic_ns() - self.resolved_ns) / 1_000_000_000
+        return f"{_route_label(self.instance, self.model)} · {_PROGRESS_LABELS[self.phase]} · {elapsed:.1f}s"
+
+
+@dataclass(eq=False)
+class _ProviderCall:
+    progress: ProviderProgress | None = None
+
+
 class LastProviderAttempt:
     """Keep one terminal observation and compose with optional trace capture."""
 
     def __init__(self) -> None:
         self.latest: ProviderAttempt | None = None
+        self._call: ContextVar[_ProviderCall | None] = ContextVar("foreground_provider_call", default=None)
+        self._active: list[_ProviderCall] = []
+
+    @contextmanager
+    def tracking(self):
+        call = _ProviderCall()
+        token = self._call.set(call)
+        self._active.append(call)
+        try:
+            yield
+        finally:
+            self._active.remove(call)
+            self._call.reset(token)
+
+    @property
+    def current(self) -> ProviderProgress | None:
+        return self._active[-1].progress if self._active else None
 
     def options(self, method, trace_options: dict | None = None) -> dict:
         options = trace_options or {}
@@ -60,10 +108,13 @@ class LastProviderAttempt:
             except (TypeError, ValueError):
                 return options
         resolved = None
+        call = self._call.get()
+        if call is not None:
+            call.progress = None
 
         def observe(event):
             nonlocal resolved
-            if getattr(event, "phase", None) in ("resolved", "finished"):
+            if call is not None or getattr(event, "phase", None) in ("resolved", "finished"):
                 try:
                     fields = provider_fields(event)
                 except ValueError:
@@ -71,13 +122,19 @@ class LastProviderAttempt:
                 else:
                     identity = fields["provider_attempt"]
                     at = fields["observed_ns"]
-                    if fields["phase"] == "resolved":
-                        resolved = identity, at
-                    else:
+                    phase = fields["phase"]
+                    instance = fields.get("configured_instance") or fields.get("provider")
+                    model = fields.get("model")
+                    if phase == "resolved":
+                        resolved = identity, at, time.monotonic_ns()
+                    if phase == "finished":
                         elapsed = at - resolved[1] if resolved and resolved[0] == identity and resolved[1] <= at else None
                         self.latest = ProviderAttempt(
-                            fields.get("configured_instance") or fields.get("provider"),
-                            fields.get("model"), fields["outcome"], fields.get("status_code"), elapsed,
+                            instance, model, fields["outcome"], fields.get("status_code"), elapsed,
+                        )
+                    if call is not None and resolved and resolved[0] == identity:
+                        call.progress = (
+                            ProviderProgress(instance, model, phase, resolved[2]) if phase != "finished" else None
                         )
             return trace(event) if trace is not None else None
 
@@ -92,6 +149,16 @@ def last_attempt_row(session, instance: str | None = None) -> tuple[str, str] | 
     if isinstance(state, LastProviderAttempt) and (attempt := state.latest):
         if instance is None or attempt.instance == provider_instance_name(instance):
             return "Last provider attempt · this session", attempt.summary()
+    return None
+
+
+def current_attempt_row(session, instance: str | None = None, *, model: str | None = None) -> tuple[str, str] | None:
+    state = getattr(session, "_provider_attempts", None)
+    if isinstance(state, LastProviderAttempt) and (attempt := state.current):
+        if (instance is None or attempt.instance == provider_instance_name(instance)) and (
+            model is None or attempt.model == model
+        ):
+            return "Current provider attempt", attempt.summary()
     return None
 
 

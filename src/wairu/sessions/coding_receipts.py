@@ -2110,7 +2110,7 @@ class CodingReceipts(JournalWriter):
             replay_pin=attempt["replay_pin"], observed_sequence=self.tail, before_insert=verify_no_send,
         )
 
-    def provider_recovery_status(self) -> dict[str, Any]:
+    def provider_recovery_status(self, db=None) -> dict[str, Any]:
         """Project a journal observation without exposing the pinned provider request."""
         recovery = None
         if not (self.closed or self.cancelled or self.archive_request or self.archived):
@@ -2119,7 +2119,7 @@ class CodingReceipts(JournalWriter):
                             "authorization_sequence": retry["sequence"], "retry_eligible": False,
                             **({"source": retry["source"]} if "source" in retry else {})}
             elif self.inflight is not None and self.provider_attempt is not None:
-                source = self._provider_no_send_source()
+                source = self._provider_no_send_source(db)
                 state = {"capacity_queue": "capacity_queued", "spend_ledger": "unadmitted"}.get(source, "unsettled")
                 recovery = {"state": state, "step": self.inflight,
                             "attempt_sequence": self.provider_attempt["sequence"],

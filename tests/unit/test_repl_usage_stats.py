@@ -45,6 +45,44 @@ def session(client=None, *, tally=None, intent=None, **state):
 
 
 @pytest.mark.asyncio
+async def test_status_tracks_native_attempts_through_failover_and_clears_when_scope_exits():
+    from wairu.repl.provider_attempt import LastProviderAttempt
+
+    attempts = LastProviderAttempt()
+    current = session(_provider_attempts=attempts)
+
+    def chat(*, attempt_observer=None):
+        pass
+
+    with attempts.tracking():
+        observe = attempts.options(chat)["attempt_observer"]
+
+        def emit(instance, ordinal, sequence, phase, **detail):
+            observe(SimpleNamespace(
+                request_id="a" * 32, attempt_id=str(ordinal) * 32, ordinal=ordinal, sequence=sequence,
+                elapsed_ns=sequence * 100, phase=phase, provider="adapter", configured_instance=instance,
+                model="model", streaming=True, dropped_before=0, private_body="fixture-private-body", **detail,
+            ))
+
+        emit("first", 1, 1, "resolved")
+        emit("first", 1, 2, "adapter_entered")
+        assert dict(await status_rows(current))["Current provider attempt"].startswith(
+            "first:model · Provider adapter running · "
+        )
+        emit("first", 1, 3, "finished", outcome="failed", status_code=429)
+        assert "Current provider attempt" not in dict(await status_rows(current))
+        emit("backup", 2, 4, "resolved")
+        emit("backup", 2, 5, "stream_consumed")
+        report = dict(await status_rows(current))
+        assert report["Current provider attempt"].startswith("backup:model · Reading response stream · ")
+        assert report["Last provider attempt · this session"].startswith("first:model · failed · HTTP 429")
+        assert "fixture-private-body" not in str(report)
+
+    assert "Current provider attempt" not in dict(await status_rows(current))
+    assert attempts.latest.instance == "first"
+
+
+@pytest.mark.asyncio
 async def test_saved_usage_prices_each_serving_route_and_reports_cache_coverage_after_resume():
     chat = SimpleNamespace(messages=[
         assistant("2026-08-01T12:00:00Z", provider="alpha", configured_instance="office", model="same",

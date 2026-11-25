@@ -5630,10 +5630,11 @@ class ToolDispatcher:
                 kwargs["validate_tool_proposal"] = self._tool_proposal_validator
 
         stream_options = {"recorded_transport": recorded_transport} if recorded_transport is not None else {}
-        if self._recorder is not None:
-            with self._recorder.attempt(len(tools or []), len(extra_messages or []), len(staged or [])):
-                return await self._send_chat_request(kwargs, **stream_options)
-        return await self._send_chat_request(kwargs, **stream_options)
+        with self._provider_attempts.tracking() if self._provider_attempts is not None else nullcontext():
+            if self._recorder is not None:
+                with self._recorder.attempt(len(tools or []), len(extra_messages or []), len(staged or [])):
+                    return await self._send_chat_request(kwargs, **stream_options)
+            return await self._send_chat_request(kwargs, **stream_options)
 
     async def _send_chat_request(
         self, kwargs: dict[str, Any], *, recorded_transport: Literal["buffered", "text", "tools"] | None = None,

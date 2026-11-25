@@ -3941,6 +3941,13 @@ and see the observation when that instance served the latest attempt. Status
 reads local metadata. Authentication failures give route-specific recovery
 guidance, and the native tool loop keeps control of its own retry policy.
 
+During a Lite request, `/status` shows the resolved instance and model, the
+latest adapter or stream phase, and elapsed time. A recorded turn waiting
+for a slot shows its time in the queue, route cooldown when present, and
+the active and queued counts under each applicable Wairu limit. When a turn
+is interrupted, `/status` instead shows whether resume can proceed directly
+or whether `/recovery` can review an unconfirmed reply.
+
 `/help` lists commands alphabetically and `/help model` shows the complete
 model command syntax.
 

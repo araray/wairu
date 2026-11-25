@@ -489,6 +489,9 @@ def test_recorded_avui_stream_and_headless_turns_share_one_account_slot(tmp_path
                 peer.terminal(b"Enter sends")
                 peer.send(b"Review live capacity.\r")
                 before_restart = expect_queued(second)
+                peer.send(b"/status\r")
+                peer.terminal("Provider capacity · deepseek:deepseek-chat · Queued".encode())
+                peer.terminal("Account group · team · 1/1 active · 1 queued".encode())
                 assert len(harness.calls) == 1, "Opening a lazy stream spent a provider request while queued"
                 peer.kill()
             [batch] = journal.streams(str(second), "coding")
@@ -499,6 +502,11 @@ def test_recorded_avui_stream_and_headless_turns_share_one_account_slot(tmp_path
                 release_buffer.set()
                 finish(holder)
                 peer.terminal(prefix.encode())
+                peer.send(b"/status\r")
+                peer.terminal("Provider capacity · deepseek:deepseek-chat · Slot held".encode())
+                peer.terminal("Current provider attempt · deepseek:deepseek-chat · Reading response stream".encode())
+                assert len(harness.calls) == 2
+                peer.send(b"\x1b")
                 waiter = launch("Finish after the stream")
                 expect_queued(first)
                 assert len(harness.calls) == 2 and harness.calls[1]["stream"] is True

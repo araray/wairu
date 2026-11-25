@@ -83,7 +83,7 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
 
 async def status_rows(session, args: str = "", *, activity: TerminalActivity | None = None) -> Rows:
     """Show effective runtime state without preparing context or sending a request."""
-    from wairu.repl.provider_attempt import last_attempt_row
+    from wairu.repl.provider_attempt import current_attempt_row, last_attempt_row
 
     if args.strip():
         from wairu.provider_status import (
@@ -95,10 +95,13 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
         instance = provider_status_args(args)
         view = await asyncio.to_thread(provider_status, session=session, instance=instance)
         rows = provider_status_rows(view)
+        if attempt := current_attempt_row(session, instance):
+            rows.append(attempt)
         if attempt := last_attempt_row(session, instance):
             rows.append(attempt)
         return rows
     info = session.get_session_info()
+    workspace, parent = str(Path.cwd().resolve()), _text(info.get("session_id"))
     saved_id = _saved_session_id(session)
     client = getattr(session, "_llmcore", None)
     dispatcher = getattr(session, "_tool_dispatcher", None)
@@ -161,6 +164,7 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     if budget := _text(getattr(session, "_recorded_budget", None)):
         rows.append(("Spending budget", _display(budget)))
         rows.extend(await _workspace_budget_rows(budget))
+    capacity, recovery = None, None
     if recorded:
         plan, pending = await asyncio.gather(
             _read(session, "_session_plan"), _read(session, "_pending_recorded_turn"),
@@ -169,15 +173,77 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
             rows.append(("Plan", _display(plan["state"])))
         if _text(pending):
             rows.append(("Pending recorded turn", _display(pending)))
+            if parent:
+                try:
+                    capacity, recovery = await asyncio.to_thread(_recorded_provider_state, workspace, parent, pending)
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    logger.debug("Recorded provider state unavailable (%s)", type(exc).__name__)
         if getattr(session, "accepts_attached_prompts", False) is True:
             rows.append(("Attached steering", "Enabled"))
         if getattr(session, "accepts_background_replies", False) is True:
             rows.append(("Background replies", "Enabled"))
-    context = await _last_context(client, saved_id, str(Path.cwd().resolve()), _text(info.get("session_id")))
+    provider_rows = _capacity_rows(capacity) if capacity else []
+    if recovery:
+        state = recovery["state"]
+        value = {
+            "capacity_queued": "Request never sent · /resume-turn rejoins the queue",
+            "unadmitted": "No spending admission · /resume-turn",
+            "unsettled": "Reply unconfirmed · /recovery",
+            "authorized": "Resend authorized · /resume-turn",
+        }[state]
+        if recovery.get("source") in {"capacity_queue", "spend_ledger"}:
+            value = "Unsent request verified · /resume-turn"
+        provider_rows.append(("Provider recovery", value))
+    if not capacity or capacity["state"] != "queued":
+        # A pool may have moved on while the journal was read off-thread.
+        attempt = current_attempt_row(
+            session, capacity["provider"] if capacity else None, model=capacity["model"] if capacity else None,
+        )
+        if attempt:
+            provider_rows.append(attempt)
+    position = 1 if activity else 0
+    rows[position:position] = provider_rows
+    context = await _last_context(client, saved_id, workspace, parent)
     rows.append(("Last context", context))
     rows.extend(usage)
     rows.append(("Provider details", "/status providers"))
     rows.append(("Usage details", "/usage"))
+    return rows
+
+
+def _recorded_provider_state(workspace, parent, turn_id):
+    """Observe the live coordinator or the pending turn's recovery evidence."""
+    from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.swarm_scheduling import RouteScheduler
+
+    journal = default_journal()
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        if pending_interactive_in(db, workspace, parent) != turn_id:
+            return None, None
+        turn = CodingReceipts(journal, workspace, turn_id, parent=parent)
+        if turn.claimed():
+            return RouteScheduler(journal, workspace).live_turn_capacity(db, turn_id), None
+        turn.load_in(db)
+        return None, turn.provider_recovery_status(db)["recovery"]
+
+
+def _capacity_rows(capacity: dict) -> Rows:
+    def occupancy(value):
+        return f"{value['active']:,}/{value['limit']:,} active · {value['queued']:,} queued"
+
+    route = f"{_display(capacity['provider'])}:{_display(capacity['model'])}"
+    state = "Queued" if capacity["state"] == "queued" else "Slot held"
+    rows = [
+        ("Provider capacity", f"{route} · {state} {_duration(capacity['seconds'])}"),
+        ("Model route slots", occupancy(capacity)),
+    ]
+    for group in capacity["groups"]:
+        scope = "Account" if group.get("scope") == "account" else "Workspace"
+        rows.append((f"{scope} group · {_display(group['name'])}", occupancy(group)))
+    if capacity["cooldown"]:
+        rows.append(("Model route cooldown", f"{_duration(math.ceil(capacity['cooldown']))} remaining"))
     return rows
 
 

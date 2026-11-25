@@ -127,6 +127,9 @@ def test_shared_capacity_changes_drain_live_calls_and_skips_a_cooling_model(tmp_
     assert scheduler.poll("third", owner, "main", "pro") > 0
     scheduler.finish("first", "throttled", 90)
     assert scheduler.poll("flash", owner, "main", "flash") == 90
+    with journal.transaction() as db:
+        current = scheduler.live_turn_capacity(db, batch)
+        assert current["state"] == "queued" and current["cooldown"] == 90
     assert scheduler.poll("third", owner, "main", "pro") > 0
     scheduler.finish("second", "completed")
     # Even a later healthy request can pass the older cooling model.
@@ -166,6 +169,13 @@ def test_account_capacity_is_fifo_across_workspaces_and_fences_older_writers(tmp
         assert route["active"] == 0 and route["queued"] == 1
         assert route["account_capacity"] == {"name": "team", "limit": 1, "active": 1, "queued": 2}
         assert "shared_capacity" not in route
+        with journal.transaction() as db:
+            assert second.live_turn_capacity(db, b.id) == {
+                "provider": "alternate", "model": "pro", "state": "queued", "seconds": 0,
+                "cooldown": 0, "limit": 3, "active": 0, "queued": 1,
+                "groups": [{"name": "team", "limit": 1, "active": 1, "queued": 2, "scope": "account"}],
+            }
+            assert first.live_turn_capacity(db, b.id) is None
         first.finish("holder", "completed")
         assert first.poll("later", left, "main", "another") > 0
         assert second.poll("older", right, "alternate", "pro") == 0
