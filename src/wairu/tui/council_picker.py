@@ -697,7 +697,7 @@ class CouncilPicker:
                     args.extend(("--source-ref", self.source_ref))
             if self.findings:
                 ordinals = sorted(self.findings)
-                selected = await asyncio.to_thread(swarm_evidence, self.finding_batch, ordinals)
+                selected = await asyncio.to_thread(swarm_evidence, self.finding_batch, ordinals, blind=True)
                 if [contract_digest(row) for row in selected["members"]] != [self.findings[i] for i in ordinals]:
                     raise CouncilEvidenceChanged("A selected swarm finding changed. Review it again under Blind swarm findings.")
                 swarm, blind = freeze_blind_swarm(selected)

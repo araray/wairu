@@ -25,8 +25,8 @@ from wairu.sessions.council import (
     deliberate,
     parse_seats,
 )
+from wairu.sessions.council_blind import completed_finding, freeze_blind_swarm, swarm_finding
 from wairu.sessions.council_decision import method_rounds, terminal_seal, validate_method_inputs
-from wairu.sessions.council_blind import swarm_finding
 from wairu.sessions.council_evidence_requests import read_requests
 from wairu.sessions.council_history import read_council_history
 from wairu.sessions.council_memo import format_council_memo, read_council_memo
@@ -99,20 +99,33 @@ class CouncilEvidenceChanged(ValueError):
     """The operator's evidence preview no longer matches the current inputs."""
 
 
+def _evidence_roster(batch: str, *, include_result_sequences: bool = False) -> dict:
+    return read_swarm(default_journal(), str(Path.cwd().resolve()), batch,
+                      include_result_sequences=include_result_sequences)
+
+
 def swarm_evidence_rows(batch: str) -> tuple[int, dict[int, dict]]:
-    roster = read_swarm(default_journal(), str(Path.cwd().resolve()), batch)
+    roster = _evidence_roster(batch)
     return roster["through_seq"], {member["ordinal"]: swarm_finding(member) for member in roster["members"]}
 
 
-def swarm_evidence(batch: str, ordinals: list[int]) -> dict:
-    through, members = swarm_evidence_rows(batch)
+def swarm_evidence(batch: str, ordinals: list[int], *, blind: bool = False) -> dict:
+    roster = _evidence_roster(batch, include_result_sequences=blind)
+    members = {m["ordinal"]: m for m in roster["members"]}
     selected = set(ordinals)
     if len(selected) != len(ordinals) or selected - members.keys():
         raise ValueError("Select each existing swarm ordinal at most once.")
+    positions = [members[ordinal] for ordinal in sorted(selected or members)]
+    findings = [swarm_finding(m) for m in positions]
+    through = roster["through_seq"]
+    if blind and findings and all(map(completed_finding, findings)):
+        # Bind the results the owner reviewed. Later events belonging to other
+        # members can advance the batch without changing these findings.
+        through = max(m["result_sequence"] for m in positions)
     packet = {
         "batch_id": batch,
         "through_seq": through,
-        "members": [row for ordinal, row in members.items() if not selected or ordinal in selected],
+        "members": findings,
         "provenance": "worker-reported; source freshness unverified",
     }
     encoded = json.dumps(packet, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
@@ -715,10 +728,8 @@ async def consult_options(
         raise ValueError("Use --source-workspace with --cite, --cite-read or --cite-json and without --source-ref")
     anonymous_sources = None
     try:
-        evidence = await asyncio.to_thread(swarm_evidence, swarm, member) if swarm else None
+        evidence = await asyncio.to_thread(swarm_evidence, swarm, member, blind=blind_swarm) if swarm else None
         if blind_swarm:
-            from wairu.sessions.council_blind import freeze_blind_swarm
-
             evidence, anonymous_sources = freeze_blind_swarm(evidence)
     except ValueError as exc:
         if expected_evidence is not None and blind_swarm:
@@ -743,6 +754,18 @@ async def consult_options(
     if expected_evidence is not None:
         if evidence_preview is None:
             raise ValueError("--expect-evidence requires swarm summaries or cited passages")
+        if blind_swarm and evidence_preview["sha256"] != expected_evidence:
+            # Earlier approvals bound the entire batch cursor. Reuse their
+            # original wire IDs if the full preview still matches exactly.
+            try:
+                legacy = await asyncio.to_thread(swarm_evidence, swarm, member)
+                legacy_evidence, legacy_sources = freeze_blind_swarm(legacy)
+            except ValueError:
+                pass
+            else:
+                approved = preview_evidence(legacy_evidence, source_packet, blind_swarm=legacy_sources)
+                if approved["sha256"] == expected_evidence:
+                    evidence, anonymous_sources, evidence_preview = legacy_evidence, legacy_sources, approved
         if evidence_preview["sha256"] != expected_evidence:
             raise CouncilEvidenceChanged("Council evidence changed since preview. Run --preview-roster again.")
     if preview_only:

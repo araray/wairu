@@ -504,7 +504,8 @@ def test_council_uses_selected_swarm_evidence_and_sealed_previous_round(tmp_path
     import asyncio
     import shlex
 
-    from wairu.cli.commands.council import council_command
+    from wairu.cli.commands.council import council_command, preview_evidence, swarm_evidence
+    from wairu.sessions.council_blind import freeze_blind_swarm
     from wairu.sessions.journal import default_journal
 
     monkeypatch.chdir(tmp_path)
@@ -580,6 +581,16 @@ def test_council_uses_selected_swarm_evidence_and_sealed_previous_round(tmp_path
     assert json.loads(cli.invoke(app, ["council", "list"]).stdout)[0]["id"] == report["council_id"]
     reopened = cli.invoke(app, ["council", "show", report["council_id"]])
     assert json.loads(reopened.stdout) == report
+    approved, attribution = freeze_blind_swarm(swarm_evidence(batch, [1]))
+    legacy = preview_evidence(approved, None, blind_swarm=attribution)["sha256"]
+    pinned = {"p:a#p": outcomes["p:a"], "q:b#q": outcomes["q:b"]}
+    recorded, provider = run_council(
+        tmp_path, monkeypatch, seats, pinned, *args, "--blind-swarm", "--expect-evidence", legacy,
+    )
+    assert recorded.exit_code == 0, (recorded.output, recorded.exception)
+    approved_report = json.loads(recorded.stdout)
+    assert approved_report["blind_swarm"] == attribution
+    assert all(json.loads(call[0])["review_evidence"] == approved for call in provider.calls)
     elsewhere = tmp_path / "other"
     elsewhere.mkdir()
     monkeypatch.chdir(elsewhere)
@@ -904,7 +915,7 @@ async def test_parent_event_loop_remains_responsive_while_loading_council_inputs
             await_ui("brief")
         return read_text(path, *args, **kwargs)
 
-    def evidence(*args):
+    def evidence(*args, **kwargs):
         await_ui("swarm")
         return {"members": [], "through_seq": 4}
 

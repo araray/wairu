@@ -420,6 +420,7 @@ def _pool_attempts(journal, budget, batch, members, routes):
 
 def read_swarm(
     journal: SessionJournal, workspace: str, batch: str, *, reconcile_stops: bool = False,
+    include_result_sequences: bool = False,
 ) -> dict[str, Any]:
     """Project persisted evidence. A started member can still have an unknown outcome."""
     events = list(journal.replay(workspace, "swarm", batch))
@@ -515,6 +516,8 @@ def read_swarm(
                     member["stream_origin"] = generation
                 if "result" in member:
                     prior["result"] = member.pop("result")
+                if include_result_sequences:
+                    member.pop("result_sequence", None)
                 member.setdefault("history", []).append(prior)
                 member.update(state="queued", generation=generation)
         elif kind == "batch.closed":
@@ -543,6 +546,8 @@ def read_swarm(
                     else "failed"
                 )
                 member["result"] = body["result"]
+                if include_result_sequences:
+                    member["result_sequence"] = event["seq"]
         else:
             raise ValueError("Unknown swarm state transition")
     if controls:

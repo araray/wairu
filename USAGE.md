@@ -3564,7 +3564,9 @@ IDs, assignments, routes, and roles in the private record. The recorded
 request can replay the same order after a restart. The private memo maps
 finding IDs back to worker positions. `council memo --shareable` omits that
 mapping. Use `--preview-roster` and `--expect-evidence` to pin the reviewed
-selection before dispatch. The same flags work with `/council run` in AVUI.
+selection before dispatch. The receipt cursor identifies the last result
+among the selected findings. Other workers can finish without changing the
+reviewed packet. The same flags work with `/council run` in AVUI.
 
 In the AVUI `/council` picker, select **Blind swarm findings** in the brief.
 Choose a batch, open a worker's completed summary, and select **Add finding**.

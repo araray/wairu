@@ -174,7 +174,7 @@ def require_metered_streams():
 
 @pytest.mark.parametrize(("source", "drift"), [
     ("picker", "none"), ("picker", "before-preview"), ("picker", "after-preview"),
-    ("tasks", "none"), ("tasks", "before-preview"),
+    ("tasks", "none"), ("tasks", "before-preview"), ("tasks", "sibling-after-preview"),
 ])
 def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp_path, council_http, source, drift):
     pytest.importorskip("avui")
@@ -188,6 +188,7 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
     journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
     scope = {"stream": batch, "category": "swarm", "workspace": str(tmp_path), "parent": "worker-parent"}
     tail = 0
+    result_sequences = {}
 
     def append(kind, body):
         nonlocal tail
@@ -197,14 +198,16 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
         append("member.started", {"ordinal": ordinal})
         append("member.result", {"ordinal": ordinal, "result": {"ok": True, "summary": summary,
                "last_service": {"configured_instance": "private-review-route", "model": "private-review-model"}}})
+        result_sequences[ordinal] = tail
 
     append("batch.opened", {"version": 1, "session_id": "worker-parent", "description": "Check records",
                             "items": ["private task Alpha", "private task Beta", "private task Gamma"],
                             "prompt_template": "Review {{item}}"})
     complete(1, "Original rollback finding.")
     complete(2, "Compatibility finding.")
-    complete(3, "Unselected finding.")
-    append("batch.closed", {"state": "completed"})
+    if drift != "sibling-after-preview":
+        complete(3, "Unselected finding.")
+        append("batch.closed", {"state": "completed"})
     down, enter = b"\x1b[B", b"\r"
 
     def move_worker():
@@ -221,6 +224,9 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
         assert not council_http.calls and not council_http.estimates and council_http.cli("council", "list") == []
         if drift == "after-preview":
             move_worker()
+        elif drift == "sibling-after-preview":
+            complete(3, "Unselected finding.")
+            append("batch.closed", {"state": "completed"})
         return down + enter
 
     if source == "tasks":
@@ -245,7 +251,7 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
     actions.append((selected_count, preview))
     if drift != "before-preview":
         actions.append((b"Start recorded vote", vote))
-    if drift != "none":
+    if drift in {"before-preview", "after-preview"}:
         staged_error = (b"A selected swarm finding changed" if drift == "before-preview" else b"Council evidence changed")
 
         def review_changed():
@@ -268,11 +274,13 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
     memo = council_http.cli("council", "show", record["id"])
     assert memo["options"] == ["A", "B"] and memo["question"] == "Which path should we pick?"
     assert memo["blind_swarm"]["batch_id"] == batch
-    generations = [1 if drift == "none" else 2]
-    expected_findings = {"Original rollback finding." if drift == "none" else "Updated rollback finding."}
+    changed = drift in {"before-preview", "after-preview"}
+    generations = [2 if changed else 1]
+    expected_findings = {"Updated rollback finding." if changed else "Original rollback finding."}
     if source == "picker":
         generations.append(1)
         expected_findings.add("Compatibility finding.")
+    assert memo["blind_swarm"]["through_seq"] == max(result_sequences[i] for i in range(1, len(generations) + 1))
     assert [row["generation"] for row in memo["blind_swarm"]["members"]] == generations
     assert len(council_http.calls) == 2
     hidden = (batch, "private task", "private-review-route", "Unselected finding.")
