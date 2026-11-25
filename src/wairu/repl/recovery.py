@@ -79,7 +79,7 @@ class TurnRecovery:
 
     async def inspect_archive(self, observed=None):
         turn = await self._pending(observed)
-        if turn is None or (review := inspect_archive(turn)) is None:
+        if turn is None or (review := await asyncio.to_thread(inspect_archive, turn)) is None:
             return "No pending recorded turn to archive in this conversation.", None
         detail = f"Turn {turn.id} · review through #{review['reviewed_at']}\n{describe_archive(review)}"
         if await asyncio.to_thread(turn.claimed):
@@ -107,7 +107,7 @@ class TurnRecovery:
             turn, review.cursor, llmcore_config_path(session.config_path),
             client=session._llmcore, session_keys=session._session_provider_keys,
         )
-        report = describe_archive(inspect_archive(turn))
+        report = describe_archive(await asyncio.to_thread(inspect_archive, turn))
         if session._llmcore is None:
             return report + "\nReopen the conversation with the original profile to attach the saved prefix."
         try:

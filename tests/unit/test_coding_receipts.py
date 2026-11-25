@@ -8,7 +8,7 @@ import pytest
 from wairu.plugins.builtin.files import FilesPlugin
 from wairu.plugins.builtin.shell import ShellPlugin
 from wairu.plugins.text_edits import byte_revision
-from wairu.sessions.coding_archive import _prefix, _unconfirmed
+from wairu.sessions.coding_archive import _archive_outcomes, _prefix
 from wairu.sessions.coding_receipts import (
     CodingReceipts,
     UnsettledTurn,
@@ -22,13 +22,21 @@ from wairu.sessions.mutation_preview import compute_mutation_preview
 from wairu.sessions.tool_dispatch import tool_outcome_ok
 
 
-@pytest.mark.parametrize(("source", "unknown_step"), [
-    (None, 2), ("capacity_queue", None), ("spend_ledger", None), ("rate_limit", None),
+@pytest.mark.parametrize(("source", "older_unknown", "unknown_step"), [
+    (None, False, 2), ("capacity_queue", False, None), ("spend_ledger", False, None),
+    ("rate_limit", False, None), ("capacity_queue", True, 2), ("spend_ledger", True, 2),
 ])
-def test_archive_counts_only_unconfirmed_provider_retries(source, unknown_step):
-    pending = {"step": 2, **({"source": source} if source else {})}
-    turn = SimpleNamespace(inflight=None, pending_provider_retry=pending, effects={}, session_hook=None)
-    assert _unconfirmed(turn) == {"model_step": unknown_step, "effects": [], "session_hook": False}
+def test_archive_preserves_earlier_uncertainty_when_the_latest_request_was_unsent(source, older_unknown, unknown_step):
+    pending = {"step": 2, "attempt_sequence": 7, **({"source": source} if source else {})}
+    retries = {7: pending, **({4: {"step": 2}} if older_unknown else {})}
+    turn = SimpleNamespace(inflight=None, pending_provider_retry=pending, provider_retries=retries,
+                           effects={}, session_hook=None)
+    outcomes = _archive_outcomes(turn)
+    assert outcomes["unconfirmed"] == {"model_step": unknown_step, "effects": [], "session_hook": False}
+    if source in ("capacity_queue", "spend_ledger"):
+        assert outcomes["provider_not_sent"] == {"step": 2, "attempt_sequence": 7, "source": source}
+    else:
+        assert "provider_not_sent" not in outcomes
 
 
 def test_versioned_editor_offer_matches_the_approved_postimage(tmp_path):

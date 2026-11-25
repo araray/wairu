@@ -62,7 +62,7 @@ def queued_before_dispatch(db: Connection, workspace: str, turn: str, attempt: i
         return False
     row = db.execute(
         """SELECT count(started_at) AS admitted,
-        SUM(state IN ('queued','abandoned')) AS waited FROM swarm_slots
+        SUM(state IN ('queued','abandoned','cancelled')) AS waited FROM swarm_slots
         WHERE workspace=? AND batch=? AND generation=?""",
         (workspace, turn, attempt),
     ).fetchone()

@@ -825,7 +825,10 @@ already have incurred charges.
 
 To continue from the verified pre-turn conversation, use `/archive-review`
 and then `/archive CURSOR`. The review lists unconfirmed model work and tool
-effects. The archive keeps the original turn and workspace effects available
+effects. If the scheduler or spending ledger proves a request stopped before
+dispatch, the archive records why. Earlier attempts with an unknown outcome
+stay visible. `wairu turn recovery TURN_ID` shows the archived outcome.
+The archive keeps the original turn and workspace effects available
 for inspection. If Wairu already reserved the archive, use the original cursor
 shown in the review to finish it.
 

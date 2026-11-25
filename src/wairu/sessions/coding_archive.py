@@ -6,7 +6,7 @@ import asyncio
 import inspect
 from uuid import uuid4
 
-from wairu.sessions.coding_receipts import history_receipt
+from wairu.sessions.coding_receipts import PROVIDER_NO_SEND_SOURCES, history_receipt
 from wairu.sessions.journal import JournalConflict, contract_digest
 from wairu.sessions.process_jobs import TERMINAL_CONTROL_TOOLS
 from wairu.sessions.swarm_history import content_digest
@@ -14,6 +14,7 @@ from wairu.sessions.trace_context import PUBLIC_TOOLS
 from wairu.sessions.turn_cancellation import cancellation_requested_in
 
 _EFFECT_PREVIEW = 12
+_PROVED_PROVIDER_OUTCOMES = (*PROVIDER_NO_SEND_SOURCES, "rate_limit")
 
 
 def storage_binding(client):
@@ -75,20 +76,36 @@ def _legacy_prefix_matches(prefix, expected):
     return False
 
 
-def _unconfirmed(turn):
-    model_step = turn.inflight
+def _archive_outcomes(turn, db=None):
     pending = turn.pending_provider_retry
-    # An owner-authorized resend can still leave the earlier outcome unknown.
-    # A proved no-send or HTTP rejection has no unknown model outcome.
-    if pending and pending.get("source") not in {"capacity_queue", "spend_ledger", "rate_limit"}:
-        model_step = pending["step"]
+    step = pending["step"] if pending else turn.inflight
+    source = None
+    if pending:
+        source = pending.get("source")
+    elif step is not None:
+        source = turn.provider_no_send_source(db)
+    model_step = step
+    # A newer request can stop before dispatch while an earlier one at the
+    # same step still lacks an outcome.
+    if source in _PROVED_PROVIDER_OUTCOMES and not any(
+        retry["step"] == step and retry.get("source") not in _PROVED_PROVIDER_OUTCOMES
+        for retry in turn.provider_retries.values()
+    ):
+        model_step = None
+    not_sent = None
+    if source in PROVIDER_NO_SEND_SOURCES:
+        sequence = pending["attempt_sequence"] if pending else turn.provider_attempt["sequence"]
+        not_sent = {"step": step, "attempt_sequence": sequence, "source": source}
     return {
-        "model_step": model_step,
-        "effects": [
-            {"step": effect["step"], "call_id": effect["call_id"], "digest": contract_digest(effect)}
-            for key, effect in turn.effects.items() if key not in turn.results
-        ],
-        "session_hook": turn.session_hook == "session_hook.started",
+        "unconfirmed": {
+            "model_step": model_step,
+            "effects": [
+                {"step": effect["step"], "call_id": effect["call_id"], "digest": contract_digest(effect)}
+                for key, effect in turn.effects.items() if key not in turn.results
+            ],
+            "session_hook": turn.session_hook == "session_hook.started",
+        },
+        **({"provider_not_sent": not_sent} if not_sent is not None else {}),
     }
 
 
@@ -97,7 +114,8 @@ def inspect_archive(turn):
     if not turn.interactive or turn.closed is not None:
         return None
     reservation = turn.archive_request
-    unknown = reservation["unconfirmed"] if reservation else _unconfirmed(turn)
+    outcomes = reservation or _archive_outcomes(turn)
+    unknown = outcomes["unconfirmed"]
     effects = []
     for effect in unknown["effects"][:_EFFECT_PREVIEW]:
         step, call_id = effect["step"], effect["call_id"]
@@ -111,7 +129,19 @@ def inspect_archive(turn):
         "message_count": reservation["message_count"] if reservation else turn.opened["history"]["count"],
         "unconfirmed": {"model_step": unknown["model_step"], "session_hook": unknown["session_hook"],
                         "effect_count": len(unknown["effects"]), "effects": effects},
+        **({"provider_not_sent": outcomes["provider_not_sent"]} if "provider_not_sent" in outcomes else {}),
     }
+
+
+def archive_provider_lines(proof, unconfirmed_step):
+    if proof:
+        boundary = "waiting for capacity" if proof["source"] == "capacity_queue" else "before spending admission"
+        yield f"Model step {proof['step'] + 1} · request #{proof['attempt_sequence']} · unsent · {boundary}"
+    if unconfirmed_step is not None:
+        if proof and proof["step"] == unconfirmed_step:
+            yield f"An earlier request for model step {unconfirmed_step + 1} remains unconfirmed."
+        else:
+            yield f"Unconfirmed model step {unconfirmed_step + 1}."
 
 
 def describe_archive(review):
@@ -123,8 +153,7 @@ def describe_archive(review):
     else:
         lines = [f"Archive review · {count} recorded pre-turn messages. Workspace effects stay in place."]
     unknown = review["unconfirmed"]
-    if unknown["model_step"] is not None:
-        lines.append(f"Unconfirmed model step {unknown['model_step'] + 1}.")
+    lines.extend(archive_provider_lines(review.get("provider_not_sent"), unknown["model_step"]))
     if unknown["session_hook"]:
         lines.append("Unconfirmed session hook.")
     for effect in unknown["effects"]:
@@ -179,18 +208,21 @@ async def _archive(turn, cursor, client):
         if expected_store is not None and store != expected_store:
             raise ValueError("Archive this turn with its original llmcore session store")
         prefix = await _prefix(client, turn.opened)
+        outcomes = await asyncio.to_thread(_archive_outcomes, turn)
 
-        def check_cancellation(db):
+        def check_archive(db):
             if not turn.cancelled and cancellation_requested_in(db, turn.workspace, turn.id):
                 raise JournalConflict("A stop is queued. Resume the turn to complete cancellation.")
+            if _archive_outcomes(turn, db) != outcomes:
+                raise JournalConflict("Provider admission changed. Inspect the turn before archiving.")
 
         await turn.add(
             "archive.requested", "",
-            before_insert=check_cancellation,
+            before_insert=check_archive,
             turn_id=turn.id, parent_session=turn.parent, reviewed_at=cursor,
             source_session=turn.opened["llmcore_session_id"], destination_session=str(uuid4()),
             message_count=len(prefix), prefix_digest=content_digest(prefix), storage=store,
-            unconfirmed=_unconfirmed(turn),
+            **outcomes,
         )
     archive = turn.archive_request
     if archive["storage"] != store:

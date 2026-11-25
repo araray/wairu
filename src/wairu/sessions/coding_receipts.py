@@ -343,6 +343,9 @@ def matches_editor_handoff_result(result, tool, request, offer):
     return result == editor_handoff_result(result["call_id"], tool, request, offer, confirmed, conflict=conflict)
 
 
+PROVIDER_NO_SEND_SOURCES = ("capacity_queue", "spend_ledger")
+
+
 class CodingReceipts(JournalWriter):
     """Project the last model step and ordered tool receipts while holding a writer lease."""
 
@@ -1538,6 +1541,19 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Invalid turn cancellation receipt")
             self.cancelled = {**body, "sequence": sequence}
         elif kind == "archive.requested" and self.interactive:
+            if "provider_not_sent" in body:
+                proof = body["provider_not_sent"]
+                attempt = self.provider_attempt or {}
+                pending = self.pending_provider_retry
+                step = pending["step"] if pending else self.inflight
+                if (
+                    not isinstance(proof, dict) or proof.keys() != {"step", "attempt_sequence", "source"}
+                    or type(proof["step"]) is not int or proof["step"] != step or proof["step"] != attempt.get("step")
+                    or type(proof["attempt_sequence"]) is not int or proof["attempt_sequence"] != attempt.get("sequence")
+                    or proof["source"] not in PROVIDER_NO_SEND_SOURCES
+                    or (pending is not None and proof["source"] != pending.get("source"))
+                ):
+                    raise ValueError("Invalid archive provider dispatch proof")
             self.archive_request = body
             self.pending_provider_retry = None
         elif kind == "turn.archived" and self.interactive:
@@ -2180,9 +2196,10 @@ class CodingReceipts(JournalWriter):
     def throttle_retry_used(self, step: int) -> bool:
         return any(retry.get("source") == "rate_limit" and retry["step"] == step for retry in self.provider_retries.values())
 
-    def _provider_no_send_source(self, db=None) -> str | None:
+    def provider_no_send_source(self, db=None) -> str | None:
+        """Check dispatch evidence for the current attempt, including after cancellation."""
         attempt = self.provider_attempt
-        if not self.provider_retry_eligible or self.category != "coding":
+        if self.category != "coding" or not attempt or self.inflight is None or attempt["step"] != self.inflight:
             return None
         completion = attempt.get("completion") or {}
         budget = self.budget_id if completion.get("spend") else None
@@ -2216,12 +2233,12 @@ class CodingReceipts(JournalWriter):
 
     async def recover_unsent_provider_attempt(self) -> None:
         """Retire a proved no-send under the recovered turn's coordinator lease."""
-        if not (source := await asyncio.to_thread(self._provider_no_send_source)):
+        if not self.provider_retry_eligible or not (source := await asyncio.to_thread(self.provider_no_send_source)):
             return
         attempt = self.provider_attempt
 
         def verify_no_send(db):
-            if self._provider_no_send_source(db) != source:
+            if self.provider_no_send_source(db) != source:
                 raise JournalConflict("The provider attempt's no-send proof changed")
 
         kind = "attempt.undispatched_retry" if source == "spend_ledger" else "attempt.capacity_retry"
@@ -2240,7 +2257,7 @@ class CodingReceipts(JournalWriter):
                             **({"source": retry["source"]} if "source" in retry else {}),
                             **({"retry_at_ms": retry["retry_at_ms"]} if retry.get("source") == "rate_limit" else {})}
             elif self.inflight is not None and self.provider_attempt is not None:
-                source = self._provider_no_send_source(db)
+                source = self.provider_no_send_source(db) if self.provider_retry_eligible else None
                 state = {"capacity_queue": "capacity_queued", "spend_ledger": "unadmitted"}.get(source, "unsettled")
                 recovery = {"state": state, "step": self.inflight,
                             "attempt_sequence": self.provider_attempt["sequence"],
@@ -2342,7 +2359,7 @@ class CodingReceipts(JournalWriter):
             }
             for event in self.instruction_activations.values()
         ]
-        no_send = self._provider_no_send_source()
+        no_send = self.provider_no_send_source() if self.provider_retry_eligible else None
         return {
             "turn_id": self.id,
             "through_seq": self.tail,

@@ -822,7 +822,7 @@ class WairuAcp:
                     if snapshot["recovery"]:
                         await bridge.send_text("\n\n" + _provider_recovery_hint(snapshot))
                         meta["wairu.dev/providerRecovery"] = snapshot
-                    review = inspect_archive(turn)
+                    review = await asyncio.to_thread(inspect_archive, turn)
                     if review and (review["state"] == "reserved" or review["unconfirmed"]["effect_count"]
                                    or review["unconfirmed"]["session_hook"]):
                         await bridge.send_text("\n\n" + _archive_hint(review))
@@ -1607,7 +1607,7 @@ class WairuAcp:
         if receipts.cancelled:
             return PromptResponse(stop_reason="cancelled", field_meta=meta)
         if not receipts.closed:
-            review = inspect_archive(receipts)
+            review = await asyncio.to_thread(inspect_archive, receipts)
             if review and (review["state"] == "reserved" or blocked.get("state") == "outcome_unknown"):
                 self.replayed_tools[bridge.session_id] = bridge.tools
                 await bridge.send_text("\n\n" + _archive_hint(review))

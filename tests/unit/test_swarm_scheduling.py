@@ -246,7 +246,8 @@ def test_group_only_schedule_releases_waiter_when_instance_leaves_group(tmp_path
 
 
 @pytest.mark.parametrize("first_route", [None, "primary", "unmapped"])
-def test_recorded_wait_proof_accounts_for_earlier_dispatch_on_any_route(tmp_path, first_route):
+@pytest.mark.parametrize("release", ["takeover", "cancelled"])
+def test_recorded_wait_proof_accounts_for_earlier_dispatch_on_any_route(tmp_path, first_route, release):
     journal = SessionJournal(tmp_path)
     scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
     scheduler.set_capacity("team", 1, ["primary", "secondary"], account=True)
@@ -261,8 +262,10 @@ def test_recorded_wait_proof_accounts_for_earlier_dispatch_on_any_route(tmp_path
         occupant = scheduler.bind(peer.id, 1, 1, 2000, shared_only=True)
         assert scheduler.poll("peer", occupant, "primary", "model") == 0
         assert scheduler.poll("waiting", attempt, "secondary", "other-model") > 0
-        # A successor can retire tickets before checking the original attempt.
-        scheduler.start_generation(turn.id, 2, recover_existing=True)
+        if release == "cancelled":
+            scheduler.finish("waiting", "cancelled")
+        else:
+            scheduler.start_generation(turn.id, 2, recover_existing=True)
         with journal.transaction() as db:
             assert not queued_before_dispatch(db, "repo", turn.id, 1)
             assert queued_before_dispatch(db, "repo", turn.id, 2) == (first_route is None)

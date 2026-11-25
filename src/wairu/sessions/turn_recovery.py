@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from contextlib import suppress
 
+from wairu.sessions.coding_archive import archive_provider_lines
 from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
 from wairu.sessions.journal import UninitializedJournal
 from wairu.sessions.recorded_provider import provider_outcome_lines, provider_outcomes_in
@@ -105,6 +106,11 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
     if attempt := turn.provider_attempt:
         if outcome := provider_outcomes_in(db, turn.id, attempt_sequence=attempt["sequence"], step=attempt["step"]):
             snapshot["provider_outcome"] = outcome
+    if archive := turn.archive_request:
+        if proof := archive.get("provider_not_sent"):
+            snapshot["provider_not_sent"] = proof
+        if (step := (archive.get("unconfirmed") or {}).get("model_step")) is not None:
+            snapshot["unconfirmed_model_step"] = step
     if include_spending and turn.budget_id:
         balance = None
         with suppress(ValueError):
@@ -176,6 +182,7 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
                 lines.append("The provider reply is unconfirmed.")
     if observed := snapshot.get("provider_outcome"):
         lines.extend(provider_outcome_lines(observed))
+    lines.extend(archive_provider_lines(snapshot.get("provider_not_sent"), snapshot.get("unconfirmed_model_step")))
     for row in snapshot.get("approvals", [])[:4]:
         lines.append(f"Approval #{row['sequence']} · step {row['step'] + 1} · {_tool_text(row['tool'])}")
     for row in snapshot.get("approved", [])[:4]:

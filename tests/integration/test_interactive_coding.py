@@ -1727,6 +1727,7 @@ def test_attached_cancel_reuses_receipt_after_lost_reply_during_live_model(works
             stopped = _turn(workspace)
             assert stopped.cancelled and stopped.archived
             assert stopped.closed is None and stopped.archived["unconfirmed"]["model_step"] == 0
+            assert "provider_not_sent" not in stopped.archived
 
             async def receipt():
                 async with ready_socket(successor, endpoint, workspace) as client:

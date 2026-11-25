@@ -345,6 +345,13 @@ def test_avui_cancels_a_recorded_turn_while_another_model_holds_the_shared_slot(
         receipts = CodingReceipts(journal, workspace, entry["id"], parent="owner")
         receipts.load()
         assert receipts.cancelled and receipts.archived
+        assert receipts.archived["unconfirmed"]["model_step"] is None
+        proof = {"source": "spend_ledger" if budgeted else "capacity_queue",
+                 "step": 0, "attempt_sequence": receipts.provider_attempt["sequence"]}
+        assert receipts.archived["provider_not_sent"] == proof
+        recovery = cli("turn", "recovery", receipts.id, "--json")
+        assert recovery["phase"] == "archived" and recovery["provider_not_sent"] == proof
+        assert "unconfirmed_model_step" not in recovery
         assert harness.calls == [] and harness.source.read_text() == harness.original
         if budgeted:
             assert cli("budget", "show", budget, "--attempts")["attempts"] == []
