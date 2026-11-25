@@ -83,6 +83,8 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
 
 async def status_rows(session, args: str = "", *, activity: TerminalActivity | None = None) -> Rows:
     """Show effective runtime state without preparing context or sending a request."""
+    from wairu.repl.provider_attempt import last_attempt_row
+
     if args.strip():
         from wairu.provider_status import (
             provider_status,
@@ -92,7 +94,10 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
 
         instance = provider_status_args(args)
         view = await asyncio.to_thread(provider_status, session=session, instance=instance)
-        return provider_status_rows(view)
+        rows = provider_status_rows(view)
+        if attempt := last_attempt_row(session, instance):
+            rows.append(attempt)
+        return rows
     info = session.get_session_info()
     saved_id = _saved_session_id(session)
     client = getattr(session, "_llmcore", None)
@@ -139,6 +144,8 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
         if reported and reported != last_service["model"]:
             served += f" · reported as {_display(reported)}"
         rows.append((last_route_title, served))
+    if attempt := last_attempt_row(session):
+        rows.append(attempt)
     if started := _timestamp(getattr(session, "_started_at", None)):
         rows.append(("Session age", _duration((datetime.now(timezone.utc) - started).total_seconds())))
     if dispatcher is not None:

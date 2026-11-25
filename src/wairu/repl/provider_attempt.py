@@ -1,0 +1,140 @@
+"""Content-free provider attempt diagnostics for the current terminal session."""
+
+from __future__ import annotations
+
+import inspect
+from dataclasses import dataclass
+
+from wairu.credentials import provider_instance_name
+from wairu.sessions.trace_provider import provider_fields
+
+
+_OUTCOME_LABELS = {
+    "returned": "returned",
+    "failed": "failed",
+    "cancelled": "cancelled",
+    "closed": "stream closed",
+    "schedule_denied": "scheduling denied",
+    "schedule_release_failed": "scheduler release failed",
+    "budget_denied": "budget denied",
+    "unconfirmed": "outcome unconfirmed",
+}
+
+
+@dataclass(frozen=True)
+class ProviderAttempt:
+    instance: str | None
+    model: str | None
+    outcome: str
+    status_code: int | None
+    elapsed_ns: int | None
+
+    @property
+    def route(self) -> str:
+        if self.instance and self.model:
+            return f"{self.instance}:{self.model}"
+        return self.instance or self.model or "route unavailable"
+
+    def summary(self) -> str:
+        parts = [self.route, _OUTCOME_LABELS[self.outcome]]
+        if self.status_code is not None:
+            parts.append(f"HTTP {self.status_code}")
+        if self.elapsed_ns is not None:
+            parts.append(f"{self.elapsed_ns / 1_000_000_000:.2f}s")
+        return " · ".join(parts)
+
+
+class LastProviderAttempt:
+    """Keep one terminal observation and compose with optional trace capture."""
+
+    def __init__(self) -> None:
+        self.latest: ProviderAttempt | None = None
+
+    def options(self, method, trace_options: dict | None = None) -> dict:
+        options = trace_options or {}
+        trace = options.get("attempt_observer")
+        if trace is None:
+            try:
+                if "attempt_observer" not in inspect.signature(method).parameters:
+                    return options
+            except (TypeError, ValueError):
+                return options
+        resolved = None
+
+        def observe(event):
+            nonlocal resolved
+            if getattr(event, "phase", None) in ("resolved", "finished"):
+                try:
+                    fields = provider_fields(event)
+                except ValueError:
+                    pass
+                else:
+                    identity = fields["provider_attempt"]
+                    at = fields["observed_ns"]
+                    if fields["phase"] == "resolved":
+                        resolved = identity, at
+                    else:
+                        elapsed = at - resolved[1] if resolved and resolved[0] == identity and resolved[1] <= at else None
+                        self.latest = ProviderAttempt(
+                            fields.get("configured_instance") or fields.get("provider"),
+                            fields.get("model"), fields["outcome"], fields.get("status_code"), elapsed,
+                        )
+            return trace(event) if trace is not None else None
+
+        return {**options, "attempt_observer": observe}
+
+    def since(self, previous: ProviderAttempt | None) -> ProviderAttempt | None:
+        return self.latest if self.latest is not previous else None
+
+
+def last_attempt_row(session, instance: str | None = None) -> tuple[str, str] | None:
+    state = getattr(session, "_provider_attempts", None)
+    if isinstance(state, LastProviderAttempt) and (attempt := state.latest):
+        if instance is None or attempt.instance == provider_instance_name(instance):
+            return "Last provider attempt · this session", attempt.summary()
+    return None
+
+
+def provider_failure(error: Exception, attempt: ProviderAttempt | None, provider: str | None = None) -> str | None:
+    """Project error metadata and fixed guidance, keeping remote exception text private."""
+    from llmcore.exceptions import ContextLengthError, NoTargetAvailableError, ProviderError
+
+    status = attempt.status_code if attempt and (attempt.status_code or 0) >= 400 else None
+    known = status is not None or (attempt is not None and attempt.outcome == "failed")
+    context_limit = isinstance(error, ContextLengthError)
+    pool_exhausted = isinstance(error, NoTargetAvailableError)
+    current: BaseException | None = error
+    for _ in range(4):
+        if not isinstance(current, BaseException):
+            break
+        if isinstance(current, ProviderError):
+            known = True
+            if status is None and type(code := current.status_code) is int and 400 <= code <= 599:
+                status = code
+        current = (getattr(current, "last_error", None) or getattr(current, "original_exception", None)
+                   or current.__cause__)
+    if not (known or context_limit or pool_exhausted or isinstance(error, (TimeoutError, ConnectionError))):
+        return None
+    instance = provider_instance_name(attempt.instance if attempt else provider)
+    if status == 401:
+        login = f"/login {instance}" if instance else "/login"
+        hint = f"The provider rejected authentication. Check /auth and update the active credential with {login} or its configured source."
+    elif status == 403:
+        hint = "The provider denied access. Check the credential's account permissions and model access."
+    elif status == 404:
+        hint = "The provider could not find the model or endpoint. Check the configured endpoint and exact ID with /model."
+    elif status == 429:
+        hint = "The provider rate-limited the request. Check the account quota and rate limits before retrying."
+    elif status is not None and status >= 500:
+        hint = "The provider returned a service error. Check its availability."
+    elif context_limit:
+        hint = "The request exceeded the model context limit. Inspect /context and select a larger model or reduce the input."
+    elif pool_exhausted:
+        hint = "No route in the pool was usable. Check its configured routes and /status providers."
+    elif isinstance(error, TimeoutError):
+        hint = "The request timed out. Check provider reachability."
+    else:
+        hint = "Check the selected route and credential source with /status providers."
+    status_label = f" (HTTP {status})" if status is not None else ""
+    route = f" · {attempt.route}" if attempt else f" · {instance}" if instance else ""
+    return f"The request to the model failed{status_label}{route}. {hint}"

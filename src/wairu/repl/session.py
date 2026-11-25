@@ -38,6 +38,7 @@ from wairu.credentials import SessionProviderKeys
 from wairu.exceptions import SessionError
 from wairu.repl.command_input import OperatorHistory, SlashCompleter, is_credential_command
 from wairu.repl.commands import REPLCommandHandler
+from wairu.repl.provider_attempt import LastProviderAttempt, ProviderAttempt, provider_failure
 
 # W1: token detectors come from the single source of truth in
 # wairu.sessions.signals (the same constants the wairu-core spells receive
@@ -238,6 +239,7 @@ class REPLSession:
         self._session_provider_keys = provider_keys if provider_keys is not None else SessionProviderKeys()
         self.provider = provider
         self.model = model
+        self._provider_attempts = LastProviderAttempt()
         opening = resume_turn.opened if resume_turn is not None else {}
         same_route = (provider in (None, opening.get("provider")) and model in (None, opening.get("model")))
         saved_route = (opening.get("options") or {}) if same_route else {}
@@ -756,6 +758,7 @@ class REPLSession:
             self._stream_renderer = renderer
             renderer.start()
 
+        previous_attempt = self._provider_attempts.latest
         try:
             # S-3: scope this turn under ONE correlation id so events and
             # cost records emitted anywhere inside it (llmcore, semantiscan,
@@ -795,11 +798,15 @@ class REPLSession:
         except UnsettledTurn as e:
             if renderer is not None:
                 renderer.stop()
-            self._recorded_error(e)
+            self._recorded_error(e, attempt=self._provider_attempts.since(previous_attempt))
             return False
         except Exception as e:
             if renderer is not None:
                 renderer.stop()
+            if detail := provider_failure(e, self._provider_attempts.since(previous_attempt), self.provider):
+                self._recorded_notice(detail)
+                logger.warning("%s", detail)
+                return False
             if self._ui is not None:
                 self._ui.error(f"Agent error: {e}")
             else:
@@ -1032,8 +1039,12 @@ class REPLSession:
         else:
             self._ui.system(message)
 
-    def _recorded_error(self, error: UnsettledTurn) -> None:
-        message = f"{error.state}: {error}"
+    def _recorded_error(self, error: UnsettledTurn, *, attempt: ProviderAttempt | None = None) -> None:
+        detail = str(error)
+        if (error.state == "provider_outcome_unknown" and attempt
+                and attempt.status_code is not None and attempt.status_code >= 400):
+            detail = self._format_llm_error(error, attempt) + " Inspect the pending turn before retrying."
+        message = f"{error.state}: {detail}"
         if self._ui is not None and error.state in {
             "provider_outcome_unknown", "budget_denied", "budget_unconfirmed", "planning_unavailable",
         }:
@@ -1542,6 +1553,7 @@ class REPLSession:
         await self._resume_recorded_turn(receipts, swarm_retry=(batch, options))
 
     async def _resume_recorded_turn(self, receipts: CodingReceipts, *, swarm_retry=None) -> bool:
+        previous_attempt = self._provider_attempts.latest
         try:
             self._recorded_notice(f"Reopening recorded turn {receipts.id}")
             async with AsyncExitStack() as capture, receipts.coordinate_interactive():
@@ -1599,9 +1611,15 @@ class REPLSession:
             self._show_usage_footer()
             return True
         except UnsettledTurn as exc:
-            self._recorded_error(exc)
+            self._recorded_error(exc, attempt=self._provider_attempts.since(previous_attempt))
         except ValueError as exc:
             self._recorded_notice(str(exc))
+        except Exception as exc:
+            detail = provider_failure(exc, self._provider_attempts.since(previous_attempt), self.provider)
+            if detail is None:
+                raise
+            self._recorded_notice(detail)
+            logger.warning("%s", detail)
         return False
 
     async def _run_cognitive_cycle(
@@ -1657,10 +1675,8 @@ class REPLSession:
 
             listed_effort = await check_selected_effort(self) if route is None else False
 
-        # Track the last real provider/chat error so a genuine failure
-        # (bad/missing API key, unknown model, network) is surfaced to the
-        # user instead of being masked by the dev-only stub reply.
-        last_error: Optional[Exception] = None
+        previous_attempt = self._provider_attempts.latest
+        provider = route.provider if route is not None else self.provider
 
         # Preferred path: ToolDispatcher — LLMCore.chat() with native tool
         # calling.  The dispatcher runs the chat → tool-call → execute →
@@ -1746,10 +1762,11 @@ class REPLSession:
             except Exception as e:
                 if self._record_coding_turns or swarm_task or handoff_options or draft_images:
                     raise
-                last_error = e
-                logger.warning(f"Tool dispatcher chat failed, trying plain chat: {e}")
+                detail = self._format_llm_error(e, self._provider_attempts.since(previous_attempt), provider=provider)
+                logger.warning("%s", detail)
+                return _UnavailableReply(detail)
 
-        # Fallback: plain LLMCore.chat() without tools.
+        # Plain chat is used when the session has no dispatcher.
         if self._llmcore is not None:
             try:
                 from wairu.repl.route_picker import route_request
@@ -1759,14 +1776,16 @@ class REPLSession:
                     manual_options = route_request(
                         self._llmcore, self.provider, self.model, self.reasoning_effort, listed_effort=listed_effort,
                     )
-                response = await self._llmcore.chat(
+                chat = self._llmcore.chat
+                response = await chat(
                     message=task,
                     session_id=self.llmcore_session_id,
-                    provider_name=route.provider if route is not None else self.provider,
+                    provider_name=provider,
                     model_name=route.model if route is not None else self.model,
                     enable_rag=False,  # Disable RAG for simple chat
                     **manual_options,
                     **handoff_options,
+                    **self._provider_attempts.options(chat),
                 )
 
                 # Handle streaming vs non-streaming
@@ -1780,14 +1799,9 @@ class REPLSession:
                     return clean_assistant_text(str(response))
 
             except Exception as e:
-                last_error = e
-                logger.warning(f"LLMCore chat failed: {e}")
-
-        # An LLM was configured but every attempt errored — surface the real
-        # cause instead of masking it behind a canned reply (the historical
-        # bug where a 401 / unknown model looked like a normal answer).
-        if self._tool_dispatcher is not None or self._llmcore is not None:
-            return _UnavailableReply(self._format_llm_error(last_error))
+                detail = self._format_llm_error(e, self._provider_attempts.since(previous_attempt), provider=provider)
+                logger.warning("%s", detail)
+                return _UnavailableReply(detail)
 
         # No LLM configured at all (llmcore missing or failed to build): the
         # dev/test stub, clearly labelled as such.
@@ -1911,6 +1925,7 @@ class REPLSession:
                 # surface one-line tool-activity entries as tools execute.
                 on_token=self._on_stream_token if self.enable_tui else None,
                 on_tool_activity=self._on_tool_activity,
+                provider_attempts=self._provider_attempts,
                 undo_manager=self._undo_manager,
                 # F3: [wairu.hooks] pre/post-tool commands (None = disabled).
                 hooks=self._hook_runner,
@@ -3025,25 +3040,11 @@ class REPLSession:
                 logger.debug(f"REPL tool-prompt build failed: {e}")
         return prompt
 
-    def _format_llm_error(self, err: Optional[Exception]) -> str:
-        """User-facing message when a *configured* model call failed.
-
-        Surfaces the real cause instead of the dev stub — a missing/invalid
-        API key, an unknown model id, or a network error must never look like
-        a normal reply.
-        """
-        if err is None:
-            return (
-                "⚠  The model returned no response and no error was captured. "
-                "Re-run with `--debug` for the full trace."
-            )
-        detail = str(err).strip() or err.__class__.__name__
-        return (
-            f"⚠  The request to the model failed: {detail}\n\n"
-            "No answer was produced. Common causes: a missing or invalid API "
-            "key for the selected provider, an unknown model id, or a network "
-            "or permission error. Re-run with `--debug` to see the full trace."
-        )
+    def _format_llm_error(
+        self, err: Exception, attempt: ProviderAttempt | None, *, provider: str | None = None,
+    ) -> str:
+        detail = provider_failure(err, attempt, provider or self.provider)
+        return detail or "The request to the model failed. Use /status to inspect the current route and provider attempt."
 
     async def _simple_response(self, message: str) -> str:
         """

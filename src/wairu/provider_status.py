@@ -167,5 +167,5 @@ def provider_status_rows(view: dict) -> list[tuple[str, str]]:
             else:
                 details.append("model card unavailable")
         rows.append((row["instance"], " · ".join(details)))
-    rows.append(("Backend", "Authentication and reachability untested"))
+    rows.append(("Backend", "Authentication and reachability untested by this command"))
     return rows

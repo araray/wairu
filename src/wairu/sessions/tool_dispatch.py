@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     from grimoire.models import SkillDoc
 
     from wairu.plugins.sources import ToolSource
+    from wairu.repl.provider_attempt import LastProviderAttempt
     from wairu.sessions.hooks import HookRunner
     from wairu.sessions.moderation import ModerationGuard
     from wairu.sessions.trace import TraceRecorder
@@ -1389,6 +1390,7 @@ class ToolDispatcher:
         stream_tools: bool = False,
         tool_schema_budget: int = 0,
         recorder: Optional["TraceRecorder"] = None,
+        provider_attempts: LastProviderAttempt | None = None,
         moderation: Optional["ModerationGuard"] = None,
         tool_allow: Optional[Iterable[str]] = None,
         continuation_instruction: Optional[str] = None,
@@ -1421,6 +1423,7 @@ class ToolDispatcher:
         self.coding_loop = coding_loop
         self.tool_schema_budget = tool_schema_budget
         self._recorder = recorder
+        self._provider_attempts = provider_attempts
         self._llmcore = llmcore
         # W3: optional RuneCatalog — the single tool-registration path.
         # When set, _aggregate_tools stamps catalog policy (rune_id +
@@ -5566,7 +5569,10 @@ class ToolDispatcher:
         return result
 
     def _provider_trace_options(self, method):
-        return self._recorder.provider_options(method) if self._recorder else {}
+        options = self._recorder.provider_options(method) if self._recorder else {}
+        if self._provider_attempts is not None:
+            return self._provider_attempts.options(method, options)
+        return options
 
     def _record_usage(self, usage: Any, *, trace_usage: bool = True, provider_tool: str | None = None) -> None:
         """Fold one ``ChatUsage``-shaped object into the tally (F12).

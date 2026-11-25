@@ -3752,8 +3752,16 @@ or the recorded adapter's card when the instance has no card. Provider-reported
 fees are shown separately from estimates. OpenRouter's reported fee is the
 gateway charge in USD-denominated credits. Reasoning counts appear within
 the recorded output total when reported by the provider. `/status` shows
-the selected and last observed routes, engine, workspace, context and session
-state. `/help` lists commands alphabetically and `/help model` shows the complete
+the selected and last saved routes, engine, workspace, context and session
+state. The last provider attempt shows the instance and model llmcore resolved,
+the outcome, elapsed time when observed, and any reported HTTP status. It
+tracks the latest foreground Lite attempt in this session, including a failure
+after a successful chat. Use `/status providers INSTANCE` to inspect a provider
+and see the observation when that instance served the latest attempt. Status
+reads local metadata. Authentication failures give route-specific recovery
+guidance, and the native tool loop keeps control of its own retry policy.
+
+`/help` lists commands alphabetically and `/help model` shows the complete
 model command syntax.
 
 With an active workspace budget, `/status` and `/usage run` show available,

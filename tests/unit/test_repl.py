@@ -91,20 +91,22 @@ class TestREPLSession:
         """Regression: a configured-but-failing LLM must show the real error,
         never the dev echo. A 401/unknown-model/network failure used to be
         swallowed and replaced with 'I received your message: ...'."""
+        from llmcore.exceptions import ProviderError
+
         session._plugin_registry = None
         session._tool_dispatcher = MagicMock()
         session._tool_dispatcher.run_turn = AsyncMock(
-            side_effect=RuntimeError("API Error (401): Missing Authentication header")
+            side_effect=ProviderError("openai", "private response payload", status_code=401)
         )
         session._llmcore = MagicMock()
-        session._llmcore.chat = AsyncMock(
-            side_effect=RuntimeError("API Error (401): Missing Authentication header")
-        )
+        session._llmcore.chat = AsyncMock()
 
         out = await session._run_cognitive_cycle("write a powershell script")
 
         assert "401" in out and "failed" in out.lower()
+        assert "/login" in out and "private response payload" not in out
         assert "I received your message" not in out
+        session._llmcore.chat.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_no_llm_configured_says_so(self, session):
