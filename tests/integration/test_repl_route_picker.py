@@ -610,6 +610,21 @@ def test_provider_key_storage_and_hidden_input_in_terminal(tmp_path, monkeypatch
                 assert len(authorization) == 2
                 peer.send(b"Check the reopened conversation.\r")
                 peer.terminal(b"turn 2")
+                peer.send(b"/logout openai\r")
+                peer.terminal(b"Removed the session key")
+                peer.terminal(b"Reopen Wairu")
+                peer.send(b"/new\r")
+                peer.terminal(b"Started a fresh conversation.")
+                peer.send(b"/auth\r")
+                peer.terminal(b"openai \xc2\xb7 missing")
+                peer.send(b"/provider openai\r")
+                peer.terminal(b"Keyring")
+                peer.send(b"\x1b")
+                peer.terminal(b"Credential setup cancelled")
+            else:
+                peer.send(b"/logout openai\r")
+                peer.terminal(b"Removed the saved credential")
+                peer.terminal(b"Reopen Wairu")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
         if backend == "avui":

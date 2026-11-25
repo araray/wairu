@@ -31,6 +31,7 @@ class FakeKeyring:
         self.keys[binding.fingerprint] = key
 
     def remove(self, binding):
+        self.persistent_collection()
         return self.keys.pop(binding.fingerprint, None) is not None
 
 
@@ -188,6 +189,51 @@ async def test_session_key_is_destination_bound_and_visible_without_vault_access
     monkeypatch.delenv("MOONSHOT_API_KEY")
     session._session_provider_keys.clear()
     assert resolve("kimi", "kimi", {}) is None
+
+
+async def test_remove_forgets_launch_key_when_the_keyring_is_unavailable(vault, session, monkeypatch):
+    binding = credentials._binding("openai", "openai", {})
+    keys = session._session_provider_keys = credentials.SessionProviderKeys()
+    keys.put(binding, "sample-temporary-secret")
+    vault.unavailable = True
+    session._model_catalogs = {"openai": object(), "kimi": object()}
+
+    message = await credentials.handle_credentials(session, "remove OPENAI")
+    assert "Removed the session key for openai" in message and "Vault removal could not be confirmed" in message
+    assert "Reopen Wairu" in message and "sample-temporary-secret" not in message
+    assert not keys.has(binding) and list(session._model_catalogs) == ["kimi"]
+    assert credentials.credential_states(session)["openai"] == "missing"
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-external-key")
+    assert credentials.credential_states(session)["openai"] == "environment"
+
+
+async def test_remove_clears_launch_key_and_only_the_current_vault_destination(vault, session, monkeypatch):
+    current = {"type": "openai", "base_url": "https://current.example/v1"}
+    monkeypatch.setattr(credentials, "_provider_settings", lambda _: {"openai": current})
+    old = credentials._binding("openai", "openai", {})
+    new = credentials._binding("openai", "openai", current)
+    keys = session._session_provider_keys = credentials.SessionProviderKeys()
+    keys.put(old, "previous-destination-memory-key")
+    vault.put(old, "previous-destination-vault-key")
+    vault.put(new, "current-destination-vault-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-external-key")
+
+    message = await credentials.handle_credentials(session, "remove openai")
+    assert "Removed the session key" in message and "Removed the saved credential" in message
+    assert "The environment credential remains available" in message
+    assert not keys.has(old)
+    assert vault.status(old) == "saved" and vault.status(new) == "missing"
+
+
+async def test_saving_a_vault_key_supersedes_a_matching_launch_key(vault, session):
+    binding = credentials._binding("openai", "openai", {})
+    keys = session._session_provider_keys = credentials.SessionProviderKeys()
+    keys.put(binding, "previous-session-secret")
+
+    message = await credentials.handle_credentials(session, "add openai")
+    assert "Saved the credential" in message and "Reopen Wairu" in message
+    assert not keys.has(binding) and vault.lookup(binding) == "sample-keyring-value"
+    assert credentials.credential_states(session)["openai"] == "saved"
 
 
 @pytest.mark.parametrize("storage", ["session", "vault", None])

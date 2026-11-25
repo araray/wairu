@@ -996,7 +996,7 @@ class REPLCommandHandler:
             "Manage provider keys\n"
             "/auth [list]\n/auth add INSTANCE       Save in the system keyring\n"
             "/auth session INSTANCE   Use a key in this interactive session\n"
-            "/auth remove INSTANCE    Remove a stored key\n"
+            "/auth remove INSTANCE    Clear the session and vault keys\n"
             "Enter the key only at the hidden prompt."
         ),
     )
@@ -1010,7 +1010,7 @@ class REPLCommandHandler:
     async def _cmd_login(self, args: str) -> bool:
         return await self._key_command("add", args)
 
-    @command("logout", help="Remove a key from the OS keyring. /logout [INSTANCE]")
+    @command("logout", help="Clear the session and vault keys for a provider. /logout [INSTANCE]")
     async def _cmd_logout(self, args: str) -> bool:
         return await self._key_command("remove", args)
 

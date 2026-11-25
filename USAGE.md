@@ -3653,8 +3653,11 @@ until this Wairu launch exits, including across `/new` and `/resume`. It is
 bound to the configured provider and destination. Exported or configured keys
 take precedence. Wairu passes the in-memory key directly to the provider client.
 
-`/logout openai` removes the vault entry. Reopen Wairu to replace a key
-already held by an authenticated client.
+`/logout openai` and `/auth remove openai` forget the launch's session key
+and remove the vault entry for the current destination. Environment and
+configuration keys retain their own precedence. If a client is already
+loaded, reopen Wairu to release its current key. Saving a new vault key
+replaces the session key for that destination when Wairu next opens the client.
 
 `/usage [session|run|last]` separates saved conversation usage, process
 usage and the latest observed turn. It labels estimates and incomplete

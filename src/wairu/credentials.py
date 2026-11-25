@@ -98,6 +98,9 @@ class SessionProviderKeys:
         entry = self._keys.get(binding.instance)
         return entry is not None and entry[0] == binding.fingerprint
 
+    def remove(self, instance: str) -> bool:
+        return self._keys.pop(instance, None) is not None
+
     def clear(self) -> None:
         self._keys.clear()
 
@@ -495,7 +498,7 @@ def _list_credentials(providers: dict[str, dict], vault: SecretServiceKeyring, s
     if keyring_message:
         lines.append(keyring_message)
     lines.append("/auth add PROVIDER saves to the keyring. /auth session PROVIDER keeps the key for this run.")
-    lines.append("/auth remove PROVIDER removes the current destination's saved key.")
+    lines.append("/auth remove PROVIDER clears the session key and the current destination's vault entry.")
     return "\n".join(lines)
 
 
@@ -646,11 +649,42 @@ async def register_provider_credential(
         await asyncio.to_thread(vault.put, binding, key)
         from wairu.repl.model_catalog import invalidate_catalog
 
+        keys = getattr(session, "_session_provider_keys", None)
+        if keys is not None and keys.has(binding):
+            keys.remove(binding.instance)
         invalidate_catalog(session, binding.instance)
         suffix = " The configured credential source still takes precedence." if _existing_source(current, current_settings) else ""
         return True, f"Saved the credential for {binding.instance} in the system keyring.{suffix}"
     except CredentialError as exc:
         return False, str(exc)
+
+
+async def _remove_provider_credentials(session: Any, instance: str) -> str:
+    from wairu.repl.model_catalog import invalidate_catalog
+
+    instance = instance.lower()
+    keys = getattr(session, "_session_provider_keys", None)
+    messages = []
+    if keys is not None and keys.remove(instance):
+        invalidate_catalog(session, instance)
+        messages.append(f"Removed the session key for {instance}.")
+    try:
+        binding, settings = _require_binding(await asyncio.to_thread(_provider_settings, session), instance)
+        if await asyncio.to_thread(SecretServiceKeyring().remove, binding):
+            invalidate_catalog(session, instance)
+            messages.append(f"Removed the saved credential for {instance}.")
+    except CredentialError as exc:
+        if not messages:
+            return str(exc)
+        messages.append(f"Vault removal could not be confirmed. {exc}")
+    else:
+        if not messages:
+            return f"No Wairu-managed credential for {instance} at the current destination."
+        if source := _existing_source(binding, settings):
+            messages.append(f"The {source} credential remains available.")
+    if _has_authenticated_client(session, instance):
+        messages.append("Reopen Wairu to stop using the current provider client.")
+    return " ".join(messages)
 
 
 async def handle_credentials(session: Any, args: str) -> str:
@@ -678,17 +712,11 @@ async def handle_credentials(session: Any, args: str) -> str:
         if await session._ensure_provider_ready(instance):
             return message + " You can select this provider with /provider now."
         return message + " The provider could not be loaded in this session."
+    if not listing:
+        return await _remove_provider_credentials(session, fields[1])
     try:
         providers = await asyncio.to_thread(_provider_settings, session)
-        vault = SecretServiceKeyring()
-        if listing:
-            return await asyncio.to_thread(_list_credentials, providers, vault, getattr(session, "_session_provider_keys", None))
-        binding, _ = _require_binding(providers, fields[1])
-        if await asyncio.to_thread(vault.remove, binding):
-            from wairu.repl.model_catalog import invalidate_catalog
-
-            invalidate_catalog(session, binding.instance)
-            return f"Removed the saved credential for {binding.instance}. Reopen Wairu to stop using the current client."
-        return f"No saved credential for {binding.instance} at the current destination."
+        keys = getattr(session, "_session_provider_keys", None)
+        return await asyncio.to_thread(_list_credentials, providers, SecretServiceKeyring(), keys)
     except CredentialError as exc:
         return str(exc)
