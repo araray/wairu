@@ -14,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from avui import Application, LifecycleError
@@ -350,6 +350,12 @@ class WairuAvui:
                     if isinstance(item, dict)
                 ),
             )
+
+    async def prompt_provider_key_storage(self, instance: str) -> Literal["session", "vault"] | None:
+        """Hand the terminal to the key storage dialog before hidden input."""
+        from wairu.credentials import read_provider_key_storage
+
+        return await self.app.suspend_for(lambda: read_provider_key_storage(instance))
 
     async def prompt_provider_secret(self, prompt: str) -> str | None:
         """Suspend AVUI input before reading a key in a separate terminal prompt."""

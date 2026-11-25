@@ -433,6 +433,73 @@ def test_installed_repl_switches_from_offline_startup_with_exported_key(
     assert key.encode() not in transcript.read_bytes()
 
 
+@pytest.mark.parametrize("backend", ["classic", "avui"])
+def test_provider_key_storage_and_hidden_input_in_terminal(tmp_path, monkeypatch, backend):
+    if backend == "avui":
+        pytest.importorskip("avui")
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.syspath_prepend(str(root / "benchmarks"))
+    from replacement_interactive import Peer
+
+    fake = Script()
+    authorization = []
+
+    class Handler(replacement.BaseHTTPRequestHandler):
+        def parse_request(self):
+            parsed = super().parse_request()
+            if parsed and self.command == "POST":
+                authorization.append(self.headers.get("Authorization"))
+            return parsed
+
+    monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
+    profile = tmp_path / "profile.toml"
+    command = [sys.executable, "-B", "-c", (
+        "from tests.unit.test_provider_credentials import FakeKeyring; "
+        "from wairu import credentials; from wairu.cli.main import main; "
+        "vault = FakeKeyring(); credentials.SecretServiceKeyring = lambda: vault; main()"
+    ), "--config", str(profile), "run", "--engine", "lite", "--provider", "offline-startup"]
+    if backend == "avui":
+        command.extend(["--tui-backend", "avui"])
+    ready = b"wairu [" if backend == "classic" else b"Enter sends"
+    key = b"fixture-terminal-private-key"
+    transcript = tmp_path / "terminal.log"
+    with replacement.serve(fake) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        pythonpath = os.pathsep.join(filter(None, (str(root / "src"), str(root), os.environ.get("PYTHONPATH"))))
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", PYTHONPATH=pythonpath)
+        profile.write_text(
+            f'[providers.openai]\nbase_url="{base}/v1"\ndefault_model="gpt-4.1-mini"\n'
+            '[storage.vector]\ntype=""\n[storage.session]\ntype="json"\n'
+            f'path={json.dumps(str(tmp_path / "sessions"))}\n[embedding]\nenabled=false\n'
+        )
+        with Peer(command, env, tmp_path, 45, transcript) as peer:
+            peer.terminal(ready)
+            peer.send(b"/provider openai\r")
+            peer.terminal(b"Keyring")
+            peer.send(b"\x1b")
+            peer.terminal(b"Credential setup cancelled")
+            peer.send(b"/provider openai\r")
+            peer.terminal(b"Keyring")
+            if backend == "classic":
+                peer.send(b"\t\r")
+                peer.terminal(b"Enter key for openai")
+            else:
+                peer.send(b"\r")
+                peer.terminal(b"Enter session-only key for openai")
+            peer.send(key + b"\r")
+            peer.terminal(b"Route selected")
+            peer.send(b"/auth\r")
+            peer.terminal(b"openai \xc2\xb7 saved" if backend == "classic" else b"openai \xc2\xb7 session key")
+            peer.send(b"Check the private provider route.\r")
+            peer.terminal(b"Wairu route verified.")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    assert authorization == ["Bearer " + key.decode()]
+    assert not fake.failures
+    assert all(key not in path.read_bytes() for path in (*tmp_path.rglob("*.toml"), transcript))
+
+
 @pytest.mark.parametrize("record", [False, True])
 async def test_reasoning_effort_reaches_each_tool_round(tmp_path, monkeypatch, record):
     original_completion = replacement.completion

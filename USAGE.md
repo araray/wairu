@@ -3539,8 +3539,9 @@ When present, the CLI uses the tokenizer files in the virtual environment’s
 
 Type `/provider` to choose a configured provider and switch to its default
 model. Ready entries appear first. Choose an entry marked as missing to
-enter a key in a hidden prompt. Type `/provider list` to inspect the same
-entries, or `/provider openai` to select one directly.
+enter a key in a hidden prompt. If a keyring is available, the picker first
+lets you choose session-only or keyring storage. Type `/provider list` to
+inspect the same entries, or `/provider openai` to select one directly.
 
 Add an OpenAI-compatible endpoint to the active TOML profile with
 `/provider add NAME BASE_URL MODEL`. Supply an HTTPS address or an HTTP
@@ -3593,8 +3594,8 @@ opens hidden key input. On Linux, Wairu saves it in the OS Secret Service
 vault. When the picker needs a key and the vault is unavailable or the saved
 key is locked, it offers hidden input for this interactive session. Use
 `/auth session openai` to choose that option directly. Wairu keeps that key
-in memory, bound to the configured provider and destination. Exported or
-configured keys retain precedence.
+in memory, bound to the configured provider and destination. Commands Wairu
+launches do not inherit the key. Exported or configured keys retain precedence.
 
 `/logout openai` removes the vault entry. Reopen Wairu to replace a key
 already held by an authenticated client.

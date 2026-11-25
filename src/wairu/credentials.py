@@ -15,7 +15,7 @@ from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from ipaddress import ip_address
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 
@@ -407,6 +407,34 @@ async def read_provider_secret(prompt: str) -> str | None:
         raise CredentialError("The hidden terminal prompt is unavailable.") from None
 
 
+async def read_provider_key_storage(instance: str) -> Literal["session", "vault"] | None:
+    """Choose a storage destination without an editable input field."""
+    from prompt_toolkit.key_binding import KeyBindings, merge_key_bindings
+    from prompt_toolkit.shortcuts import button_dialog
+
+    if not sys.stdin.isatty():
+        raise CredentialError("Adding a key requires an interactive terminal with hidden input.")
+    try:
+        dialog = button_dialog(
+            title=f"API key for {instance}",
+            text="Use the key for this session or save it in the system keyring.\nTab moves between choices.",
+            buttons=[("Session", "session"), ("Keyring", "vault"), ("Cancel", None)],
+        )
+        bindings = KeyBindings()
+
+        @bindings.add("escape", eager=True)
+        @bindings.add("c-c", eager=True)
+        def cancel(event):
+            event.app.exit(result=None)
+
+        dialog.key_bindings = merge_key_bindings([dialog.key_bindings, bindings])
+        return await dialog.run_async()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    except (OSError, RuntimeError):
+        raise CredentialError("The terminal key storage selector is unavailable.") from None
+
+
 def _credential_rows(
     providers: dict[str, dict], vault: SecretServiceKeyring, session_keys: SessionProviderKeys | None = None,
 ):
@@ -598,13 +626,28 @@ async def register_provider_credential(
             raise
         if temporary and mode == "locked":
             return await _register_session_key(session, binding, settings)
+        if temporary:
+            ui = getattr(session, "_ui", None)
+            choose = getattr(ui, "prompt_provider_key_storage", None) if ui is not None else read_provider_key_storage
+            if not callable(choose):
+                raise CredentialError("Use the local terminal REPL or AVUI to choose key storage.")
+            storage = await choose(binding.instance)
+            if storage == "session":
+                return await _register_session_key(session, binding, settings)
+            if storage != "vault":
+                raise CredentialError("Credential setup cancelled.")
         verb = "Replace" if mode in {"saved", "locked"} else "Enter"
         key = await _read_key(session, f"{verb} key for {binding.instance} ({binding.destination}): ")
+        if binding.provider_type == "vllm" and key == "EMPTY":
+            raise CredentialError("Enter the API key required by this endpoint.")
+        current, current_settings = _require_binding(await asyncio.to_thread(_provider_settings, session), binding.instance)
+        if current.fingerprint != binding.fingerprint:
+            raise CredentialError("Provider settings changed while entering the key. Select the provider again.")
         await asyncio.to_thread(vault.put, binding, key)
         from wairu.repl.model_catalog import invalidate_catalog
 
         invalidate_catalog(session, binding.instance)
-        suffix = " The configured credential source still takes precedence." if _existing_source(binding, settings) else ""
+        suffix = " The configured credential source still takes precedence." if _existing_source(current, current_settings) else ""
         return True, f"Saved the credential for {binding.instance} in the system keyring.{suffix}"
     except CredentialError as exc:
         return False, str(exc)

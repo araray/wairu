@@ -162,6 +162,38 @@ async def test_session_key_is_destination_bound_and_visible_without_vault_access
     assert resolve("kimi", "kimi", {}) is None
 
 
+@pytest.mark.parametrize("storage", ["session", "vault", None])
+async def test_picker_can_choose_storage_or_cancel_with_keyring_available(vault, session, storage):
+    session._session_provider_keys = credentials.SessionProviderKeys()
+    choose = session._ui.prompt_provider_key_storage = AsyncMock(return_value=storage)
+    saved, message = await credentials.register_provider_credential(session, "kimi", allow_session=True)
+    choose.assert_awaited_once_with("kimi")
+    if storage is None:
+        assert not saved and message == "Credential setup cancelled."
+        session._ui.prompt_provider_secret.assert_not_awaited()
+    else:
+        assert saved
+        session._ui.prompt_provider_secret.assert_awaited_once()
+    assert bool(vault.keys) is (storage == "vault")
+    source = {"session": "session key", "vault": "saved", None: "missing"}
+    assert credentials.credential_states(session)["kimi"] == source[storage]
+    assert "sample-keyring-value" not in message
+
+
+async def test_keyring_write_rejects_a_destination_change_during_entry(vault, session, monkeypatch):
+    settings = {"kimi": {"type": "kimi"}}
+    monkeypatch.setattr(credentials, "_provider_settings", lambda _: settings)
+
+    async def read(_prompt):
+        settings["kimi"]["base_url"] = "https://different.example/v1"
+        return "sample-keyring-value"
+
+    session._ui.prompt_provider_secret = read
+    saved, message = await credentials.register_provider_credential(session, "kimi")
+    assert not saved and "Provider settings changed" in message
+    assert not vault.keys
+
+
 def test_secret_tool_uses_only_stdin_for_key(monkeypatch):
     from subprocess import CompletedProcess
 
