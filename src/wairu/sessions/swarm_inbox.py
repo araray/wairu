@@ -148,17 +148,24 @@ def submit_message(
 
 
 def read_message(
-    journal: SessionJournal, workspace: str, parent: str, batch: str, message_id: str
+    journal: SessionJournal, workspace: str, parent: str, batch: str,
+    message_id: str | None = None, *, sequence: int | None = None,
 ) -> dict:
     """Read the original message and its provenance within the owning parent session."""
+    if (message_id is None) == (sequence is None):
+        raise ValueError("Provide a message ID or use --sequence")
+    if sequence is not None and (type(sequence) is not int or not 1 <= sequence <= 2**63 - 1):
+        raise ValueError("Invalid inbox receipt sequence")
+    selector = "m.seq" if sequence is not None else "m.message_id"
+    value = sequence if sequence is not None else message_id
     with journal.transaction() as db:
         _scope(db, workspace, parent, batch)
         fields, join = _cross_peer_fields(db)
         broadcast_fields, broadcast_join = _broadcast_fields(db)
         row = db.execute(
             f"SELECT m.*{fields}{broadcast_fields} FROM swarm_messages m {join} {broadcast_join} "
-            "WHERE m.batch=? AND m.message_id=?",
-            (batch, message_id),
+            f"WHERE m.batch=? AND {selector}=?",
+            (batch, value),
         ).fetchone()
         if row is None:
             raise ValueError("Unknown message in this swarm")

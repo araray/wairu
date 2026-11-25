@@ -89,6 +89,27 @@ async def test_atomic_close_and_submission_have_one_winner(tmp_path):
         assert sent["sequence"] and not inbox.close_if_empty()
 
 
+async def test_lookup_by_receipt_sequence_preserves_message_scope(tmp_path):
+    journal, batch = await open_inbox(tmp_path)
+    _, other_batch = await open_inbox(tmp_path)
+    scope = (journal, "tree", "parent", batch.id)
+    saved = submit_message(*scope, 1, 1, "2", "Saved observation")
+    sent_elsewhere = submit_message(journal, "tree", "parent", other_batch.id, 1, 1, "other", "Other text")
+    assert read_message(*scope, sequence=saved["sequence"]) == read_message(*scope, "2")
+    with pytest.raises(ValueError, match="Unknown message"):
+        read_message(*scope, sequence=sent_elsewhere["sequence"])
+    for wrong_scope in ((journal, "elsewhere", "parent", batch.id), (journal, "tree", "other", batch.id)):
+        with pytest.raises(ValueError, match="Unknown swarm"):
+            read_message(*wrong_scope, sequence=saved["sequence"])
+    with pytest.raises(ValueError, match="Provide a message ID or use --sequence"):
+        read_message(*scope)
+    with pytest.raises(ValueError, match="Provide a message ID or use --sequence"):
+        read_message(*scope, "2", sequence=saved["sequence"])
+    for invalid in (0, -1, True, 2**63):
+        with pytest.raises(ValueError, match="Invalid inbox receipt sequence"):
+            read_message(*scope, sequence=invalid)
+
+
 async def test_broadcast_deduplicates_across_a_close_and_generation_change(tmp_path):
     journal, swarm = await open_inbox(tmp_path)
     scope = (journal, "tree", "parent", swarm.id)

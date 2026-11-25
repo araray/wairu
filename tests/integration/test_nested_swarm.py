@@ -1111,8 +1111,12 @@ def test_native_cross_branch_observations_stay_in_the_approved_tree(tmp_path, mo
             assert archived["sequence"] == incoming["sequence"]
             assert archived["source"] == {key: incoming["source"][key]
                                           for key in ("kind", "batch_id", "worker_id", "member", "generation")}
+            assert cli("swarm", "message", archived["batch_id"], "--sequence", str(archived["sequence"]),
+                       "--parent", "owner") == message
             assert PEER_NOTE not in json.dumps(timeline)
-            assert f"Archived peer {worker} g1 receipt #{incoming['sequence']}" in format_swarm_timeline(timeline)
+            rendered = format_swarm_timeline(timeline)
+            assert f"Archived peer {worker} g1 receipt #{incoming['sequence']}" in rendered
+            assert f"Recipient batch {recipient['batch_id']}" in rendered and PEER_NOTE not in rendered
             with journal.transaction(write=True) as db:
                 db.execute("UPDATE swarm_cross_peer_messages SET sender_worker=? WHERE message=?",
                            (foreign, incoming["sequence"]))

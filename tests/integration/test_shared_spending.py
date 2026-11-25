@@ -1594,7 +1594,7 @@ async def test_guarded_cross_batch_discovery_and_observation_share_a_budget(pinn
     from wairu.sessions.swarm_lineage import inspect_swarm_lineage
     from wairu.sessions.swarm_peer_groups import create_peer_group, link_peer_workers, revoke_peer_group
     from wairu.sessions.swarm_peers import PeerMessenger
-    from wairu.sessions.swarm_timeline import inspect_swarm_timeline
+    from wairu.sessions.swarm_timeline import format_swarm_timeline, inspect_swarm_timeline
     from wairu.sessions.trace_capture import WorkerCapture
 
     if not getattr(LLMCore, "supports_saved_stream_tool_results", False):
@@ -1682,22 +1682,32 @@ async def test_guarded_cross_batch_discovery_and_observation_share_a_budget(pinn
             accepted.append(json.loads(feedback["content"]))
         return default
 
-    calls.scripted_reply = respond
-    pending = [asyncio.create_task(swarm.run(description, "Review {{item}}", [description, "sibling"]))
-               for swarm, description in ((recipient, "recipient"), (sender, "sender"))]
+    pending = []
     try:
+        sender_origin = None
+        if compaction:
+            original = await sender.run("Initial sender roster", "Review {{item}}", ["other", "source"])
+            assert original["ok"], original
+            sender_origin = original["members"][1]["agent_id"]
+        calls.scripted_reply = respond
+        pending.append(asyncio.create_task(recipient.run("recipient", "Review {{item}}", ["recipient", "sibling"])))
+        assignment = (
+            sender.run("sender", resume_agent_ids={sender_origin: "Review sender"}) if sender_origin else
+            sender.run("sender", "Review {{item}}", ["sender", "sibling"])
+        )
+        pending.append(asyncio.create_task(assignment))
         async with asyncio.timeout(15):
             await receiver_inflight.wait()
             await sender_inflight.wait()
             rosters = [read_swarm(journal, workspace, row["id"]) for row in journal.streams(workspace, "swarm")]
             ids = {roster["description"]: roster["batch_id"] for roster in rosters}
             target = f"{ids['recipient']}/1"
-            worker = f"{ids['sender']}/1"
+            worker = sender_origin or f"{ids['sender']}/1"
             link_peer_workers(journal, workspace, "owner", group, worker, target)
             link_ready.set()
             result = await pending[1]
             assert result["ok"] is (not interrupt), result
-            sender_before, sibling_before = read_swarm(journal, workspace, ids["sender"])["members"]
+            sender_before, *siblings_before = read_swarm(journal, workspace, ids["sender"])["members"]
             [sent] = sender_before["sent_messages"]
             assert sent["state"] == "queued"
             revoke_peer_group(journal, workspace, "owner", group)
@@ -1713,9 +1723,9 @@ async def test_guarded_cross_batch_discovery_and_observation_share_a_budget(pinn
                 assert resumed["ok"], resumed
                 restored = read_swarm(journal, workspace, ids["sender"])
                 assert restored["generation"] == 2
-                first, sibling = restored["members"]
+                first, *siblings = restored["members"]
                 [restored_send] = first["sent_messages"]
-                assert restored_send["sequence"] == sent["sequence"] and sibling == sibling_before
+                assert restored_send["sequence"] == sent["sequence"] and siblings == siblings_before
             [accepted_receipt] = accepted
             assert accepted_receipt["sequence"] == sent["sequence"]
             assert delivered == [{
@@ -1725,16 +1735,18 @@ async def test_guarded_cross_batch_discovery_and_observation_share_a_budget(pinn
             }]
             paths = sorted(captures.glob(f"swarm-{ids['recipient']}-1-*.jsonl"))
             timeline = inspect_swarm_timeline(journal, workspace, ids["recipient"], 1, captures=paths)
-            [observed] = [observation["input_basis"]["inbox_delivery"] for event in timeline["worker_events"]
-                          for observation in event.get("observed_in", ())
-                          if observation.get("input_basis", {}).get("inbox_delivery")]
+            [(delivery_event, observed)] = [
+                (event, capture["input_basis"]["inbox_delivery"]) for event in timeline["worker_events"]
+                for capture in event.get("observed_in", ()) if "inbox_delivery" in capture.get("input_basis", {})
+            ]
             assert observed == {"status": "verified", "entries": [{
                 "sequence": sent["sequence"], "queued_generation": 1, "attempt_generation": 1, "state": "delivered",
                 "source": {"kind": "peer", "batch_id": ids["sender"], "worker_id": worker, "member": 1, "generation": 1},
             }]}
             assert "Cross-batch finding" not in json.dumps(timeline)
             ledger = cli(["budget", "show", budget, "--attempts"])
-            assert len(calls) == len(ledger["attempts"]) == 7
+            calls_before = 8 if sender_origin else 7
+            assert len(calls) == len(ledger["attempts"]) == calls_before
             assert all(attempt["state"] == "settled" for attempt in ledger["attempts"])
             if compaction is None:
                 return
@@ -1802,11 +1814,29 @@ async def test_guarded_cross_batch_discovery_and_observation_share_a_budget(pinn
             history = route["prepared_inputs"]["history"]
             assert len(history) > 1
             assert [entry["status"] for entry in history] == ["replaced"] * (len(history) - 1) + ["matched"]
-            assert "Cross-batch finding" not in json.dumps(lineage)
+            report = inspect_swarm_timeline(journal, workspace, continued["batch_id"], 1)
+            [archived] = [event["archived_inputs"] for event in report["worker_events"] if "archived_inputs" in event]
+            [receipt] = archived["entries"]
+            assert not archived["unavailable"] and not archived["truncated"]
+            assert receipt == {
+                **observed["entries"][0], "batch_id": ids["recipient"], "member": 1,
+                "turn_id": delivery_event["turn_id"], "attempt_sequence": delivery_event["sequence"],
+            }
+            [lineage_archive] = [event["archived_inputs"] for event in current["worker_events"]
+                                 if "archived_inputs" in event]
+            assert lineage_archive == archived
+            rendered = format_swarm_timeline(report)
+            assert f"Archived peer {ids['sender']}/1 g1 receipt #{receipt['sequence']}" in rendered
+            assert f"Stable sender {worker}" in rendered and f"Recipient batch {ids['recipient']}" in rendered
+            assert observation.splitlines()[0] not in rendered + json.dumps(lineage)
+            assert group not in rendered + json.dumps(archived)
+            opened = cli(["swarm", "message", receipt["batch_id"], "--sequence", str(receipt["sequence"]),
+                          "--parent", "owner"])
+            assert opened["text"] == observation and opened["source"] == {**receipt["source"], "group_id": group}
 
             after = cli(["budget", "show", budget, "--attempts"])
-            assert after["attempts"][:7] == ledger["attempts"]
-            assert len(after["attempts"]) == len(calls) == 7 + len(continuation_calls)
+            assert after["attempts"][:calls_before] == ledger["attempts"]
+            assert len(after["attempts"]) == len(calls) == calls_before + len(continuation_calls)
             assert after["held"] == 0 and all(attempt["state"] == "settled" for attempt in after["attempts"])
     finally:
         for task in pending:

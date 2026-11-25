@@ -1791,6 +1791,17 @@ operator instructions and observations from other branches. Continued workers
 retain the link through the verified copy of their earlier messages. The view
 keeps message text private and works without a context capture.
 
+To read a saved observation, use its **Recipient batch** and the receipt number
+shown on the archived event, with the original parent session.
+
+```sh
+wairu swarm message RECIPIENT_BATCH --sequence RECEIPT_NUMBER --parent SESSION_ID
+```
+
+For cross-batch observations the event also shows the original sending position
+and the sender's stable worker ID. These can differ after a sender continues in
+a new batch. The receipt still points to the batch that received the observation.
+
 Waking a parked worker inherits the compaction admission from its settled
 batch, including the summary destination and budget in model mode. The
 worker's first request carries the live wake messages. The summary receives

@@ -392,13 +392,20 @@ def format_swarm_worker_entry(entry):
     if evidence := entry.get("archived_inputs"):
         lines = []
         for item in evidence["entries"]:
-            if source := item.get("source"):
-                sender = source.get("worker_id") or f"{item['batch_id']}/{source['member']}"
+            source = item.get("source")
+            if source:
+                sender_batch = source.get("batch_id", item["batch_id"])
+                sender = f"{sender_batch}/{source['member']}"
                 actor = f"peer {sender} g{source['generation']}"
             else:
                 actor = "operator"
-            lines.append(f"  Archived {actor} receipt #{item['sequence']} · received in {item['turn_id']} "
-                         f"at request #{item['attempt_sequence']} · generation {item['attempt_generation']}")
+            lines.append(f"  Archived {actor} receipt #{item['sequence']}")
+            if source and "worker_id" in source:
+                lines.append(f"    Stable sender {source['worker_id']}")
+            lines.extend((
+                f"    Recipient batch {item['batch_id']} · member {item['member']}",
+                f"    Turn {item['turn_id']} · request #{item['attempt_sequence']} · g{item['attempt_generation']}",
+            ))
         if evidence["unavailable"]:
             lines.append("  Some archived inbox receipts could not be verified")
         if evidence.get("truncated"):

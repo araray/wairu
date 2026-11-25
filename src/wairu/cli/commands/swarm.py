@@ -693,11 +693,16 @@ def revoke_wake(group: str, grant: str, parent: str = typer.Option(...)) -> None
 
 
 @app.command("message")
-def message(batch_id: str, message_id: str, parent: str = typer.Option(...)) -> None:
+def message(
+    batch_id: str,
+    message_id: str | None = typer.Argument(None),
+    parent: str = typer.Option(...),
+    sequence: int | None = typer.Option(None, help="Read the inbox receipt number shown in the worker timeline."),
+) -> None:
     """Read a peer observation or operator instruction from its parent session."""
     try:
         record = read_message(
-            default_journal(), str(Path.cwd().resolve()), parent, batch_id, message_id
+            default_journal(), str(Path.cwd().resolve()), parent, batch_id, message_id, sequence=sequence,
         )
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
