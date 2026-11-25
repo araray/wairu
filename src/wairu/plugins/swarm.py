@@ -461,6 +461,8 @@ class LocalSwarm:
 
     async def status_text(self) -> str:
         """Snapshot the active batch and workspace ledger without taking the coordinator lease."""
+        from wairu.sessions.swarm_view import format_route_capacity
+
         if not self.enabled:
             return "Local swarm off."
         lines = ["Local swarm on."]
@@ -524,8 +526,7 @@ class LocalSwarm:
             for route in roster.get("routes", []):
                 wait = max(0, math.ceil(route["blocked_until"] - time.time()))
                 detail = f" · retry in {wait}s" if wait else ""
-                if group := route.get("shared_capacity"):
-                    detail += f" · {group['name']} shared {group['active']}/{group['limit']} active"
+                detail += format_route_capacity(route)
                 waiting = route["queued_members"]
                 if waiting:
                     detail += " · waiting members " + ", ".join(map(str, waiting[:5]))

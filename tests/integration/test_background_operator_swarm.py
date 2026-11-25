@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import time
+from inspect import signature
 from pathlib import Path
 from uuid import uuid4
 
@@ -187,6 +188,100 @@ def test_supervised_swarm_refuses_changed_manifest_before_admission(tmp_path):
         assert result.returncode == 2 and "manifest changed after launch" in " ".join(result.stderr.split())
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         assert not journal.path.exists() and not script.requests
+
+
+def test_account_capacity_holds_across_real_workspaces_and_survives_host_death(tmp_path):
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    from llmcore.api import LLMCore
+
+    from wairu.sessions.swarm_view import format_route_capacity
+
+    if "request_schedule" not in signature(LLMCore.chat).parameters:
+        pytest.skip("Requires llmcore route scheduling")
+    held, release = threading.Event(), threading.Event()
+
+    class AccountReviews(Script):
+        def answer(self, body):
+            text = body["messages"][-1]["content"]
+            if "first-checkout" in text:
+                def hold():
+                    held.set()
+                    if not release.wait(85):
+                        raise ValueError("The first fixture request was never released")
+                    return "First review finished. GOAL_COMPLETE"
+
+                return hold
+            if "second-checkout" in text:
+                return "Second review finished. GOAL_COMPLETE"
+            raise ValueError("Unexpected request to the account fixture")
+
+    with replacement.serve(script := AccountReviews()) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env["TIKTOKEN_CACHE_DIR"] = str(Path(sys.prefix) / "share/tiktoken")
+        profile = tmp_path / "wairu.toml"
+        with profile.open("a") as config:
+            config.write(f'\n[providers.deepseek-secondary]\ntype="deepseek"\napi_key="{replacement.KEY}"\n'
+                         f'base_url="{base}/secondary/v1"\ndefault_model="{replacement.MODEL}"\nthinking="disabled"\n')
+        first, second = (tmp_path / name for name in ("first-checkout", "second-checkout"))
+        for checkout, instance in ((first, "deepseek"), (second, "deepseek-secondary")):
+            checkout.mkdir()
+            (checkout / "review.json").write_text(json.dumps({
+                "description": "Compare a shared quota", "prompt_template": "Inspect {{item}}.",
+                "items": [checkout.name + "-a", checkout.name + "-b"], "model": f"{instance}:{replacement.MODEL}",
+            }))
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        command = [str(entry), "--config", str(profile), "swarm"]
+
+        def capacity(checkout, *args):
+            result = subprocess.run([*command, "capacity", *args], cwd=checkout, env=env, capture_output=True,
+                                    text=True, timeout=25, check=True)
+            return json.loads(result.stdout)
+
+        def launch(checkout):
+            return subprocess.Popen([*command, "run", "--manifest", "review.json"], cwd=checkout, env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+        group = capacity(first, "set", "shared", "--account", "--limit", "1", "deepseek", "deepseek-secondary")
+        assert capacity(second, "list", "--account") == [group]
+        processes = [launch(first)]
+        try:
+            assert held.wait(25)
+            processes.append(launch(second))
+            deadline = time.monotonic() + 25
+            with journal.transaction() as db:
+                while not db.execute(
+                    "SELECT 1 FROM swarm_slots WHERE workspace=? AND state='queued'", (str(second),),
+                ).fetchone():
+                    assert processes[1].poll() is None and time.monotonic() < deadline
+                    time.sleep(.025)
+            [first_batch] = journal.streams(str(first), "swarm")
+            [second_batch] = journal.streams(str(second), "swarm")
+            [route] = read_swarm(journal, str(second), second_batch["id"])["routes"]
+            assert route["active"] == 0 and route["account_capacity"]["active"] == 1
+            assert "shared account 1/1 active" in format_route_capacity(route)
+            assert len(script.requests) == 1
+            processes[0].kill()
+            processes[0].communicate(timeout=10)
+            assert processes[0].returncode < 0
+            release.set()
+            stdout, stderr = processes[1].communicate(timeout=35)
+            assert processes[1].returncode == 0, stderr
+            report = json.loads(stdout)
+            assert all(member["state"] == "completed" for member in report["members"])
+            [abandoned] = read_swarm(journal, str(first), first_batch["id"])["routes"]
+            assert abandoned["abandoned"] >= 1 and abandoned["active"] == abandoned["queued"] == 0
+        finally:
+            release.set()
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+                process.communicate(timeout=10)
+        assert capacity(second, "list", "--account") == [group]
+        assert capacity(second, "remove", "shared", "--account") == {"removed": "shared", "scope": "account"}
+    assert [row["path"] for row in script.requests] == ["/v1/chat/completions"] + ["/secondary/v1/chat/completions"] * 2
+    assert not script.failures
 
 
 @pytest.mark.parametrize("override", [None, "explicit-budget"])

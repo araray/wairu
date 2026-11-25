@@ -1509,6 +1509,26 @@ group. `/swarm status`, the AVUI swarm view, and the JSON roster also show share
 occupancy alongside the selected model's route limit. Keep using the spending
 budget to cap cost. Shared capacity limits concurrency for scheduled requests.
 
+#### Share provider capacity across workspaces
+
+Use `--account` when multiple checkouts use the same provider account. Name
+each configured instance that draws on that quota. All workspaces using the
+same private Wairu journal share the limit for those names.
+
+```sh
+wairu swarm capacity set kimi-account --account --limit 2 kimi kimi-secondary
+wairu swarm capacity list --account
+wairu swarm capacity remove kimi-account --account
+```
+
+Requests must have capacity under their route, workspace group and account
+group when each applies. A request waiting for a workspace slot or a model
+cooldown can be passed by an eligible request from another checkout. The
+account view reports aggregate ticket counts. Routes, cooldowns, worker
+results and spending ledgers keep their workspace scopes. Use distinct
+provider instance names for separate accounts. Wairu stores names and limits
+for this feature. Provider credentials remain in their existing sources.
+
 ### Send an instruction to a running reviewer
 
 In the parent AVUI composer, enter `/swarm steer 2 Check the migration against the old schema.`

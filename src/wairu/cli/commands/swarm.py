@@ -56,33 +56,37 @@ def set_capacity(
     name: str,
     instances: list[str] = typer.Argument(..., metavar="INSTANCE..."),
     limit: int = typer.Option(..., "--limit", min=1),
+    account: bool = typer.Option(False, "--account", help="Share this limit across workspaces in the local journal."),
 ) -> None:
     """Set or replace a shared quota's limit and complete instance list."""
     try:
         scheduler = RouteScheduler(default_journal(), str(Path.cwd().resolve()))
-        typer.echo(json.dumps(scheduler.set_capacity(name, limit, instances)))
+        typer.echo(json.dumps(scheduler.set_capacity(name, limit, instances, account=account)))
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
 
 @capacity_app.command("list")
-def list_capacity() -> None:
+def list_capacity(account: bool = typer.Option(False, "--account", help="Show account groups only.")) -> None:
     """Show the configured groups and their current ticket counts."""
     try:
         scheduler = RouteScheduler(default_journal(), str(Path.cwd().resolve()))
-        typer.echo(json.dumps(scheduler.capacities()))
+        typer.echo(json.dumps(scheduler.capacities(account_only=account)))
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
 
 @capacity_app.command("remove")
-def remove_capacity(name: str) -> None:
-    """Remove a shared quota from the workspace."""
+def remove_capacity(
+    name: str,
+    account: bool = typer.Option(False, "--account", help="Remove the limit shared across workspaces."),
+) -> None:
+    """Remove a shared quota from the selected scope."""
     try:
         scheduler = RouteScheduler(default_journal(), str(Path.cwd().resolve()))
-        if not scheduler.remove_capacity(name):
+        if not scheduler.remove_capacity(name, account=account):
             raise ValueError("Unknown shared capacity group")
-        typer.echo(json.dumps({"removed": name}))
+        typer.echo(json.dumps({"removed": name, **({"scope": "account"} if account else {})}))
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 

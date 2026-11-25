@@ -135,6 +135,62 @@ def test_shared_capacity_changes_drain_live_calls_and_skips_a_cooling_model(tmp_
     assert restarted.poll("flash", owner, "main", "flash") == 0
 
 
+def test_account_capacity_is_fifo_across_workspaces_and_fences_older_writers(tmp_path):
+    journal = SessionJournal(tmp_path)
+    first, second = (RouteScheduler(journal, name, clock=lambda: 1000) for name in ("repo-a", "repo-b"))
+    first.set_capacity("team", 2, ["main"])
+    group = second.set_capacity("team", 1, ["main", "alternate"], account=True)
+    assert group == {"name": "team", "limit": 1, "instances": ["alternate", "main"],
+                     "active": 0, "queued": 0, "scope": "account"}
+    assert second.capacities() == [group] and first.capacities(account_only=True) == [group]
+    a, b = (JournalWriter(journal, s.workspace, "parent", "swarm") for s in (first, second))
+    with a.claim(), b.claim():
+        first.start_generation(a.id, 1)
+        second.start_generation(b.id, 1)
+        left = first.bind(a.id, 1, 1, 2000)
+        right = second.bind(b.id, 1, 1, 2000, shared_only=True)
+        assert first.poll("holder", left, "main", "fast") == 0
+        assert second.poll("older", right, "alternate", "pro") > 0
+        assert first.poll("later", left, "main", "another") > 0
+        assert first.poll("unrelated", left, "other", "model") == 0
+        with pytest.raises(sqlite3.IntegrityError, match="Account provider capacity is full"):
+            with journal.transaction(write=True) as db:
+                db.execute("UPDATE swarm_slots SET state='active' WHERE id='older'")
+        [route] = second.snapshot(b.id, 1)
+        assert route["active"] == 0 and route["queued"] == 1
+        assert route["account_capacity"] == {"name": "team", "limit": 1, "active": 1, "queued": 2}
+        assert "shared_capacity" not in route
+        first.finish("holder", "completed")
+        assert first.poll("later", left, "main", "another") > 0
+        assert second.poll("older", right, "alternate", "pro") == 0
+        second.finish("older", "completed")
+        assert first.poll("later", left, "main", "another") == 0
+        assert second.remove_capacity("team", account=True)
+        assert first.capacities() == [{"name": "team", "limit": 2, "instances": ["main"], "active": 1, "queued": 0}]
+
+
+@pytest.mark.parametrize("occupied", ("workspace", "account"))
+def test_a_waiter_blocked_by_one_quota_can_be_passed_in_the_other(tmp_path, occupied):
+    journal = SessionJournal(tmp_path)
+    first, second = (RouteScheduler(journal, name, clock=lambda: 1000) for name in ("repo-a", "repo-b"))
+    first.set_capacity("workspace", 1, ["overlap", "local-only"])
+    first.set_capacity("account", 1, ["overlap", "account-only"], account=True)
+    a, b = (JournalWriter(journal, s.workspace, "parent", "swarm") for s in (first, second))
+    with a.claim(), b.claim():
+        first.start_generation(a.id, 1)
+        second.start_generation(b.id, 1)
+        left, right = first.bind(a.id, 1, 1, 2000), second.bind(b.id, 1, 1, 2000)
+        hold, owner, provider = (first, left, "local-only") if occupied == "workspace" else (second, right, "account-only")
+        assert hold.poll("holder", owner, provider, "model") == 0
+        assert first.poll("older", left, "overlap", "model") > 0
+        other, other_owner, alias = (second, right, "account-only") if occupied == "workspace" else (first, left, "local-only")
+        assert other.poll("later", other_owner, alias, "model") == 0
+        hold.finish("holder", "completed")
+        assert first.poll("older", left, "overlap", "model") > 0
+        other.finish("later", "completed")
+        assert first.poll("older", left, "overlap", "model") == 0
+
+
 def test_group_only_schedule_releases_waiter_when_instance_leaves_group(tmp_path):
     journal = SessionJournal(tmp_path)
     scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)

@@ -258,13 +258,19 @@ def _batch_detail(batch, roster, requests):
         if request["detail"]:
             lines.append(request["detail"])
     for route in roster.get("routes", []):
-        group = route.get("shared_capacity")
-        shared = f" · {group['name']} shared {group['active']}/{group['limit']} active" if group else ""
         lines.append(
             f"{route['provider']}/{route['model']} · {route['active']} active · "
-            f"{route['queued']} waiting · limit {route['capacity']}{shared}"
+            f"{route['queued']} waiting · limit {route['capacity']}{format_route_capacity(route)}"
         )
     return "\n".join(lines)
+
+
+def format_route_capacity(route):
+    return "".join(
+        f" · {group['name']} {label} {group['active']}/{group['limit']} active"
+        for field, label in (("shared_capacity", "shared"), ("account_capacity", "account"))
+        if (group := route.get(field))
+    )
 
 
 def project_swarm_view(batch, roster):

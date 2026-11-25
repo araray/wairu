@@ -1,9 +1,11 @@
-"""Workspace limits for configured provider instances that share one quota."""
+"""Workspace and account limits for instances that share provider capacity."""
 
 from __future__ import annotations
 
 import re
 from sqlite3 import Connection
+
+ACCOUNT_SCOPE = ""  # A canonical workspace is never empty.
 
 
 def enable_capacity(db: Connection) -> None:
@@ -18,6 +20,8 @@ def enable_capacity(db: Connection) -> None:
         ON swarm_capacity_instances(workspace,name)""")
     db.execute("""CREATE INDEX IF NOT EXISTS swarm_slots_live
         ON swarm_slots(workspace,provider,state,seq) WHERE state='active' OR state='queued'""")
+    db.execute("""CREATE INDEX IF NOT EXISTS swarm_slots_account_live
+        ON swarm_slots(provider,state,workspace,seq) WHERE state='active' OR state='queued'""")
     # Older coordinators still write these slots. Deny an over-cap claim even
     # if the caller has not learned to wait in a shared capacity queue.
     db.execute("""CREATE TRIGGER IF NOT EXISTS enforce_swarm_capacity
@@ -32,6 +36,18 @@ def enable_capacity(db: Connection) -> None:
                   WHERE m.workspace=i.workspace AND m.name=i.name AND s.state='active'
               )
         ) BEGIN SELECT RAISE(ABORT,'Shared provider capacity is full'); END""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS enforce_swarm_account_capacity
+        BEFORE UPDATE OF state ON swarm_slots WHEN OLD.state!='active' AND NEW.state='active'
+        AND EXISTS (
+            SELECT 1 FROM swarm_capacity_instances i
+            JOIN swarm_capacity_groups g USING(workspace,name)
+            WHERE i.workspace='' AND i.provider=NEW.provider
+              AND g.max_active <= (
+                  SELECT count(*) FROM swarm_capacity_instances m
+                  JOIN swarm_slots s ON s.provider=m.provider
+                  WHERE m.workspace='' AND m.name=i.name AND s.state='active'
+              )
+        ) BEGIN SELECT RAISE(ABORT,'Account provider capacity is full'); END""")
 
 
 def _capacity_exists(db: Connection) -> bool:
@@ -40,21 +56,23 @@ def _capacity_exists(db: Connection) -> bool:
     ).fetchone() is not None
 
 
-def list_capacity(db: Connection, workspace: str) -> list[dict]:
+def list_capacity(db: Connection, scope: str) -> list[dict]:
     if not _capacity_exists(db):
         return []
+    workspace_join = "AND s.workspace=m.workspace" if scope else ""
     rows = db.execute(
-        """SELECT g.name,g.max_active,GROUP_CONCAT(DISTINCT m.provider) AS instances,
+        f"""SELECT g.name,g.max_active,GROUP_CONCAT(DISTINCT m.provider) AS instances,
             SUM(s.state='active') AS active,SUM(s.state='queued') AS queued
         FROM swarm_capacity_groups g JOIN swarm_capacity_instances m USING(workspace,name)
-        LEFT JOIN swarm_slots s ON s.workspace=m.workspace AND s.provider=m.provider
+        LEFT JOIN swarm_slots s ON s.provider=m.provider {workspace_join}
           AND (s.state='active' OR s.state='queued')
         WHERE g.workspace=? GROUP BY g.name ORDER BY g.name""",
-        (workspace,),
+        (scope,),
     )
     return [
         {"name": row["name"], "limit": row["max_active"], "instances": sorted(row["instances"].split(",")),
-         "active": row["active"] or 0, "queued": row["queued"] or 0}
+         "active": row["active"] or 0, "queued": row["queued"] or 0,
+         **({"scope": "account"} if scope == ACCOUNT_SCOPE else {})}
         for row in rows
     ]
 
@@ -100,21 +118,21 @@ def remove_capacity(db: Connection, workspace: str, name: str) -> bool:
     ).rowcount == 1
 
 
-def capacity_limit(db: Connection, workspace: str, provider: str) -> tuple[str, int] | None:
-    row = db.execute(
-        """SELECT g.name,g.max_active FROM swarm_capacity_instances i
-        JOIN swarm_capacity_groups g USING(workspace,name) WHERE i.workspace=? AND i.provider=?""",
+def capacity_limits(db: Connection, workspace: str, provider: str) -> list[tuple[str, str, int]]:
+    rows = db.execute(
+        """SELECT i.workspace,g.name,g.max_active FROM swarm_capacity_instances i
+        JOIN swarm_capacity_groups g USING(workspace,name) WHERE i.workspace IN (?,'') AND i.provider=?""",
         (workspace, provider),
-    ).fetchone()
-    return (row["name"], row["max_active"]) if row else None
+    )
+    return [(row["workspace"], row["name"], row["max_active"]) for row in rows]
 
 
-def capacity_blockers(db: Connection, workspace: str, group: str, limit: int, seq: int, now: float) -> set[str]:
-    # Cooldowns and full model slots should not put an unrelated, otherwise
-    # eligible model behind a waiter that could not use the shared slot.
+def capacity_blockers(db: Connection, scope: str, group: str, limit: int, seq: int, now: float) -> set[tuple[str, str]]:
+    # A queued request competes only when its route and its other applicable quota have room.
+    workspace_join = "AND s.workspace=m.workspace" if scope else ""
     contenders = db.execute(
-        """SELECT s.batch,s.state FROM swarm_capacity_instances m
-        JOIN swarm_slots s ON s.workspace=m.workspace AND s.provider=m.provider
+        f"""SELECT s.workspace,s.batch,s.state FROM swarm_capacity_instances m
+        JOIN swarm_slots s ON s.provider=m.provider {workspace_join}
         JOIN swarm_routes r ON r.workspace=s.workspace AND r.provider=s.provider AND r.model=s.model
         WHERE m.workspace=? AND m.name=? AND (s.state='active' OR s.state='queued') AND (
             s.state='active' OR (
@@ -122,10 +140,22 @@ def capacity_blockers(db: Connection, workspace: str, group: str, limit: int, se
                     SELECT count(*) FROM swarm_slots a WHERE a.workspace=s.workspace
                       AND a.provider=s.provider AND a.model=s.model AND a.state='active'
                 )
+                AND NOT EXISTS (
+                    SELECT 1 FROM swarm_capacity_instances peer
+                    JOIN swarm_capacity_groups quota USING(workspace,name)
+                    WHERE peer.provider=s.provider
+                      AND peer.workspace=CASE WHEN m.workspace='' THEN s.workspace ELSE '' END
+                      AND quota.max_active <= (
+                          SELECT count(*) FROM swarm_capacity_instances member
+                          JOIN swarm_slots busy ON busy.provider=member.provider
+                            AND (member.workspace='' OR busy.workspace=member.workspace)
+                          WHERE member.workspace=peer.workspace AND member.name=peer.name AND busy.state='active'
+                      )
+                )
             )
         )""",
-        (workspace, group, seq, now),
+        (scope, group, seq, now),
     ).fetchall()
     if any(row["state"] == "queued" for row in contenders) or len(contenders) >= limit:
-        return {row["batch"] for row in contenders}
+        return {(row["workspace"], row["batch"]) for row in contenders}
     return set()

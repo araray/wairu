@@ -1,4 +1,4 @@
-"""Workspace-scoped FIFO admission and adaptive concurrency for model calls."""
+"""FIFO admission and adaptive concurrency for model calls."""
 
 from __future__ import annotations
 
@@ -14,8 +14,9 @@ from typing import Callable
 from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal
 from wairu.sessions.resilience import ErrorClass, classify, retry_after_hint
 from wairu.sessions.swarm_capacity import (
+    ACCOUNT_SCOPE,
     capacity_blockers,
-    capacity_limit,
+    capacity_limits,
     enable_capacity,
     list_capacity,
     remove_capacity,
@@ -72,23 +73,25 @@ class RouteScheduler:
                 (self.clock(), self.workspace, batch, generation if recover_existing else generation - 1),
             )
 
-    def set_capacity(self, name: str, limit: int, instances: list[str]) -> dict:
+    def set_capacity(self, name: str, limit: int, instances: list[str], *, account: bool = False) -> dict:
         with self.journal.transaction(write=True) as db:
             _ensure_scheduling(db)
-            return replace_capacity(db, self.workspace, name, limit, instances)
+            return replace_capacity(db, ACCOUNT_SCOPE if account else self.workspace, name, limit, instances)
 
-    def capacities(self) -> list[dict]:
+    def capacities(self, *, account_only: bool = False) -> list[dict]:
         try:
             with self.journal.transaction() as db:
-                return list_capacity(db, self.workspace)
+                db.execute("BEGIN")
+                local = [] if account_only else list_capacity(db, self.workspace)
+                return local + list_capacity(db, ACCOUNT_SCOPE)
         except FileNotFoundError:
             return []
 
-    def remove_capacity(self, name: str) -> bool:
+    def remove_capacity(self, name: str, *, account: bool = False) -> bool:
         if not self.journal.path.is_file():
             return False
         with self.journal.transaction(write=True) as db:
-            return remove_capacity(db, self.workspace, name)
+            return remove_capacity(db, ACCOUNT_SCOPE if account else self.workspace, name)
 
     def bind(
         self, batch: str, generation: int, member: int, deadline: float, *,
@@ -101,14 +104,14 @@ class RouteScheduler:
 
     def _reap_dead(self, db, batches, now):
         """Probe the same OS-released lease as resume, never infer death from elapsed time."""
-        for batch in batches:
-            writer = JournalWriter(self.journal, self.workspace, "", "swarm", batch)
+        for workspace, batch in batches:
+            writer = JournalWriter(self.journal, workspace, "", "swarm", batch)
             try:
                 with writer.claim():
                     db.execute(
                         """UPDATE swarm_slots SET state='abandoned', ended_at=?
                         WHERE workspace=? AND batch=? AND state IN ('queued','active')""",
-                        (now, self.workspace, batch),
+                        (now, workspace, batch),
                     )
             except CoordinatorBusy:
                 continue
@@ -123,8 +126,8 @@ class RouteScheduler:
             if owner.check_admission is not None:
                 # Check the owner's fence in the same transaction as the grant.
                 owner.check_admission(db)
-            capacity = capacity_limit(db, self.workspace, provider)
-            if owner.shared_only and capacity is None:
+            limits = capacity_limits(db, self.workspace, provider)
+            if owner.shared_only and not limits:
                 # A pool can select an instance outside the configured groups.
                 # Retire a queued ticket when its instance leaves a group.
                 db.execute(
@@ -163,12 +166,13 @@ class RouteScheduler:
                 (*key, ticket["seq"]),
             ).fetchall()
             if any(r["state"] == "queued" for r in others) or len(others) >= route["capacity"]:
-                self._reap_dead(db, {r["batch"] for r in others if r["batch"] != owner.batch}, now)
+                self._reap_dead(db, {(self.workspace, r["batch"]) for r in others if r["batch"] != owner.batch}, now)
                 # Recheck after releasing this write transaction; a live older ticket wins.
                 return min(POLL_SECONDS, owner.deadline - now)
-            if capacity and (blockers := capacity_blockers(db, self.workspace, *capacity, ticket["seq"], now)):
-                self._reap_dead(db, blockers - {owner.batch}, now)
-                return min(POLL_SECONDS, owner.deadline - now)
+            for limit in limits:
+                if blockers := capacity_blockers(db, *limit, ticket["seq"], now):
+                    self._reap_dead(db, blockers - {(self.workspace, owner.batch)}, now)
+                    return min(POLL_SECONDS, owner.deadline - now)
             # Compare the stop with the grant in the same write transaction.
             # A busy coordinator's polling interval cannot let a stopped waiter send.
             if db.execute(
@@ -258,13 +262,15 @@ class RouteScheduler:
                 (self.workspace, batch, generation),
             ).fetchall()
             result = [dict(row) for row in rows]
-            capacity_by_instance = {
-                instance: {key: value for key, value in group.items() if key != "instances"}
-                for group in list_capacity(db, self.workspace) for instance in group["instances"]
-            }
+            for scope, field in ((self.workspace, "shared_capacity"), (ACCOUNT_SCOPE, "account_capacity")):
+                capacity_by_instance = {
+                    instance: {key: value for key, value in group.items() if key not in ("instances", "scope")}
+                    for group in list_capacity(db, scope) for instance in group["instances"]
+                }
+                for route in result:
+                    if capacity := capacity_by_instance.get(route["provider"]):
+                        route[field] = capacity
             for route in result:
-                if capacity := capacity_by_instance.get(route["provider"]):
-                    route["shared_capacity"] = capacity
                 for field in ("active_members", "queued_members"):
                     csv = route[field]
                     route[field] = sorted(map(int, csv.split(","))) if csv else []
