@@ -76,6 +76,9 @@ def test_avui_status_and_usage_are_read_only_during_dispatch_and_approval(tmp_pa
             peer.send(b"Please make the test change to quote.py.\r")
             try:
                 assert entered.wait(20)
+                peer.send(b"/status attempts deepseek\r")
+                peer.terminal(b"Current provider attempt")
+                peer.terminal(b"No observed outcomes for deepseek")
                 peer.send(b"/usage last\r")
                 peer.terminal(b"No settled Lite usage observed yet")
                 peer.send(b"/usage run\r")
@@ -97,7 +100,9 @@ def test_avui_status_and_usage_are_read_only_during_dispatch_and_approval(tmp_pa
             peer.terminal(b"FIXTURE-TURN-DONE")
             peer.terminal(b"turn 1")
             peer.send(b"/usage last\r")
-            peer.terminal("Last turn · Lite · in 40 / out 10 · 2 calls".encode())
+            peer.terminal(b"Turn complete")
+            peer.terminal("Saved model steps · 2 records · 2 provider-reported".encode())
+            peer.terminal("Recorded input / output · 40 / 10 tokens · 50 total".encode())
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 

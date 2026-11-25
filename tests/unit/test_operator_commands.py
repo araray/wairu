@@ -108,6 +108,9 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
         get_session_info=lambda: {"provider": "openrouter", "model": route},
     )
     complete = REPLCommandHandler(session).registry.complete
+    assert [text for text, _ in complete("/status atte")] == ["/status attempts"]
+    assert [text for text, _ in complete("/s attempts openr")] == ["/s attempts openrouter"]
+    assert [text for text, _ in complete("/status attempts openrouter --l")] == ["/status attempts openrouter --limit"]
     assert [text for text, _ in complete("/provider refresh op")] == ["/provider refresh openrouter"]
     add = "/provider add lab https://gateway.example/v1 team/model --no-key"
     assert [text for text, _ in complete(add + " --pro")] == [add + " --protocol"]

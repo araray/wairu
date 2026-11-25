@@ -11,6 +11,7 @@ import sqlite3
 from collections import deque
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 
 from wairu.sessions.conversation_index import conversation_positions
 from wairu.sessions.journal import UninitializedJournal
@@ -25,6 +26,16 @@ _OUTCOMES = {
     "schedule_denied": "scheduling denied", "schedule_release_failed": "scheduler release failed",
     "budget_denied": "budget denied", "unconfirmed": "outcome unconfirmed",
 }
+
+
+@dataclass(frozen=True)
+class RecordedProviderAttempt:
+    turn_id: str
+    request_sequence: int
+    step: int
+    started_at: str
+    route: dict
+    omitted_routes: int
 
 
 class _Observation:
@@ -143,25 +154,45 @@ def provider_outcomes_in(db, turn_id, *, attempt_sequence, step):
     return result if valid_provider_outcome(result, attempt_sequence=attempt_sequence, step=step) else None
 
 
-def latest_conversation_provider_outcome(journal, workspace, parent):
-    """Read the most recent saved provider observation in conversation append order."""
+def conversation_provider_attempts(journal, workspace, parent, *, instance=None, limit):
+    """Read recent finished routes in reverse conversation append order."""
+    if type(limit) is not int or not 1 <= limit <= 50:
+        raise ValueError("Invalid provider attempt history limit")
+    attempts = []
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
             if not _has_outcomes(db):
-                return None
+                return attempts
             positions, scope = conversation_positions(db, workspace, parent)
-            row = db.execute(f"""
-                SELECT p.stream, p.seq, json_extract(a.body,'$.step') AS step
+            rows = db.execute(f"""
+                SELECT p.stream, p.seq, a.at, json_extract(a.body,'$.step') AS step, o.result
                 FROM ({positions}) p JOIN coding_provider_outcomes o ON o.turn_id=p.stream AND o.attempt_seq=p.seq
                 JOIN events a ON a.stream=p.stream AND a.seq=p.seq AND a.kind='attempt.started'
-                ORDER BY p.position DESC LIMIT 1
-            """, scope).fetchone()
-            if row is not None and type(row["step"]) is int:
-                return provider_outcomes_in(db, row["stream"], attempt_sequence=row["seq"], step=row["step"])
+                WHERE ? IS NULL OR EXISTS (
+                    SELECT 1 FROM json_each(CASE WHEN json_valid(o.result) THEN o.result ELSE '{{}}' END, '$.routes') r
+                    WHERE json_extract(CASE WHEN r.type='object' THEN r.value ELSE '{{}}' END, '$.instance')=?
+                )
+                ORDER BY p.position DESC LIMIT ?
+            """, (*scope, instance, instance, limit))
+            for row in rows:
+                try:
+                    result = json.loads(row["result"])
+                except (TypeError, ValueError):
+                    continue
+                if not valid_provider_outcome(result, attempt_sequence=row["seq"], step=row["step"]):
+                    continue
+                omitted = result["observed_routes"] - len(result["routes"])
+                for route in reversed(result["routes"]):
+                    if instance is None or instance == route["instance"]:
+                        attempts.append(RecordedProviderAttempt(
+                            row["stream"], row["seq"], row["step"], row["at"], route, omitted,
+                        ))
+                        if len(attempts) == limit:
+                            return attempts
     except (FileNotFoundError, UninitializedJournal):
         pass
-    return None
+    return attempts
 
 
 def valid_provider_outcome(result, *, attempt_sequence, step):

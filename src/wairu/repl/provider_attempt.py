@@ -1,16 +1,17 @@
-"""Content-free provider attempt diagnostics for the current terminal session."""
+"""Content-free provider attempt diagnostics for the current terminal process."""
 
 from __future__ import annotations
 
 import inspect
 import time
+from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from wairu.credentials import provider_instance_name
 from wairu.sessions.trace_provider import provider_fields
-
 
 _OUTCOME_LABELS = {
     "returned": "returned",
@@ -44,6 +45,7 @@ class ProviderAttempt:
     outcome: str
     status_code: int | None
     elapsed_ns: int | None
+    finished_at: datetime | None = None
 
     @property
     def route(self) -> str:
@@ -76,10 +78,11 @@ class _ProviderCall:
 
 
 class LastProviderAttempt:
-    """Keep one terminal observation and compose with optional trace capture."""
+    """Keep a bounded history and compose with optional trace capture."""
 
     def __init__(self) -> None:
         self.latest: ProviderAttempt | None = None
+        self._recent: deque[ProviderAttempt] = deque(maxlen=50)
         self._call: ContextVar[_ProviderCall | None] = ContextVar("foreground_provider_call", default=None)
         self._active: list[_ProviderCall] = []
 
@@ -131,7 +134,9 @@ class LastProviderAttempt:
                         elapsed = at - resolved[1] if resolved and resolved[0] == identity and resolved[1] <= at else None
                         self.latest = ProviderAttempt(
                             instance, model, fields["outcome"], fields.get("status_code"), elapsed,
+                            datetime.now(timezone.utc),
                         )
+                        self._recent.append(self.latest)
                     if call is not None and resolved and resolved[0] == identity:
                         call.progress = (
                             ProviderProgress(instance, model, phase, resolved[2]) if phase != "finished" else None
@@ -143,11 +148,19 @@ class LastProviderAttempt:
     def since(self, previous: ProviderAttempt | None) -> ProviderAttempt | None:
         return self.latest if self.latest is not previous else None
 
+    def recent(self, instance: str | None = None) -> tuple[ProviderAttempt, ...]:
+        return tuple(attempt for attempt in reversed(self._recent) if instance is None or attempt.instance == instance)
+
 
 def last_attempt_row(session, instance: str | None = None) -> tuple[str, str] | None:
     state = getattr(session, "_provider_attempts", None)
-    if isinstance(state, LastProviderAttempt) and (attempt := state.latest):
-        if instance is None or attempt.instance == provider_instance_name(instance):
+    if isinstance(state, LastProviderAttempt):
+        if instance is None:
+            attempt = state.latest
+        else:
+            name = provider_instance_name(instance)
+            attempt = next(iter(state.recent(name)), None) if name else None
+        if attempt is not None:
             return "Last provider attempt · this session", attempt.summary()
     return None
 

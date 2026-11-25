@@ -90,6 +90,8 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
 
     recorded = getattr(session, "_record_coding_turns", False) is True
     if args.strip():
+        if args.split(maxsplit=1)[0].casefold() == "attempts":
+            return await _provider_attempt_history(session, args)
         from wairu.provider_status import (
             provider_status,
             provider_status_args,
@@ -103,7 +105,7 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
             rows.append(attempt)
         if attempt := last_attempt_row(session, instance):
             rows.append(attempt)
-        elif recorded and not last_attempt_row(session):
+        elif recorded:
             parent = _text(session.get_session_info().get("session_id"))
             if parent and (saved := await _last_recorded_provider(str(Path.cwd().resolve()), parent, instance=instance)):
                 rows.append(saved)
@@ -231,23 +233,91 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     return rows
 
 
+def status_title(args: str) -> str:
+    fields = args.split(maxsplit=1)
+    if fields and fields[0].casefold() == "attempts":
+        return "Provider Attempt History"
+    return "Provider Status" if fields else "Session Status"
+
+
+async def _provider_attempt_history(session, args: str) -> Rows:
+    from wairu.credentials import provider_instance_name
+    from wairu.repl.provider_attempt import LastProviderAttempt, current_attempt_row
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.recorded_provider import (
+        conversation_provider_attempts,
+        format_route_outcome,
+    )
+
+    usage = "Use /status attempts [INSTANCE] [--limit N] with N between 1 and 50."
+    terms = args.split()[1:]
+    limit = 12
+    if terms[-2:-1] == ["--limit"]:
+        value = terms[-1]
+        if len(value) > 2 or not value.isascii() or not value.isdecimal():
+            raise ValueError(usage)
+        limit, terms = int(value), terms[:-2]
+    instance = provider_instance_name(terms[0]) if terms else None
+    if len(terms) > 1 or (terms and instance is None) or not 1 <= limit <= 50:
+        raise ValueError(usage)
+
+    def timed(summary: str, event: str, at: datetime | None) -> str:
+        return f"{summary} · {event} {at:%Y-%m-%d %H:%M:%S} UTC" if at is not None else summary
+
+    rows: Rows = []
+    if progress := current_attempt_row(session, instance):
+        rows.append(progress)
+    observations: Rows = []
+    recorded = getattr(session, "_record_coding_turns", False) is True
+    state = getattr(session, "_provider_attempts", None)
+    if not recorded and isinstance(state, LastProviderAttempt):
+        observations.extend(
+            ("This process", timed(item.summary(), "finished", item.finished_at))
+            for item in state.recent(instance)[:limit]
+        )
+
+    saved = []
+    parent = _text(session.get_session_info().get("session_id"))
+    if parent and len(observations) < limit:
+        try:
+            saved = await asyncio.to_thread(
+                conversation_provider_attempts, default_journal(), str(Path.cwd().resolve()), parent,
+                instance=instance, limit=limit - len(observations),
+            )
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            logger.debug("Saved provider attempt history unavailable (%s)", type(exc).__name__)
+            rows.append(("Saved history", "Could not read recorded provider attempts"))
+    for item in saved:
+        label = f"Turn {_display(item.turn_id)} · step {item.step + 1} · request #{item.request_sequence}"
+        observations.append((label, timed(format_route_outcome(item.route), "request started", _timestamp(item.started_at))))
+    if observations:
+        rows.extend(observations)
+        clipped = {(item.turn_id, item.request_sequence): item.omitted_routes for item in saved if item.omitted_routes}
+        if clipped:
+            rows.append(("Retention", f"{sum(clipped.values()):,} earlier route outcomes omitted in the shown requests"))
+    else:
+        rows.append(("Finished attempts", "No observed outcomes" + (f" for {instance}" if instance else "")))
+    return rows
+
+
 async def _last_recorded_provider(workspace, parent, *, instance=None):
     from wairu.credentials import provider_instance_name
     from wairu.sessions.journal import default_journal
     from wairu.sessions.recorded_provider import (
+        conversation_provider_attempts,
         format_route_outcome,
-        latest_conversation_provider_outcome,
     )
 
     try:
-        observed = await asyncio.to_thread(latest_conversation_provider_outcome, default_journal(), workspace, parent)
+        observed = await asyncio.to_thread(
+            conversation_provider_attempts, default_journal(), workspace, parent,
+            instance=provider_instance_name(instance) if instance is not None else None, limit=1,
+        )
     except (OSError, ValueError, sqlite3.Error) as exc:
         logger.debug("Saved provider observation unavailable (%s)", type(exc).__name__)
         return None
     if observed:
-        route = observed["routes"][-1]
-        if instance is None or route["instance"] == provider_instance_name(instance):
-            return "Last recorded provider attempt", format_route_outcome(route)
+        return "Last recorded provider attempt", format_route_outcome(observed[0].route)
     return None
 
 

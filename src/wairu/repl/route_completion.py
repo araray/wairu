@@ -11,7 +11,7 @@ from wairu.repl.route_picker import (
     split_model_reference,
 )
 
-_ROUTE_COMMANDS = {"auth", "effort", "login", "logout", "model", "provider", "secondary-model"}
+_ROUTE_COMMANDS = {"auth", "effort", "login", "logout", "model", "provider", "secondary-model", "status"}
 
 
 def _model_token(value):
@@ -111,6 +111,13 @@ def route_argument_completions(session, command, suffix):
     elif command == "effort" and not context:
         route = current_route(session)
         options = ((level, "Reasoning effort") for level in effort_choices(session, route.provider, route.model))
+    elif command == "status" and len(context) == 1 and context[0].casefold() in {"providers", "attempts"}:
+        options = [(name, "Configured provider") for name in providers]
+        if context[0].casefold() == "attempts":
+            options.append(("--limit", "Set the number of outcomes"))
+    elif (command == "status" and len(context) == 2 and context[0].casefold() == "attempts"
+          and provider_instance_name(context[1])):
+        options = [("--limit", "Set the number of outcomes")]
     else:
         return []
     return [(stem + space + value, hint) for value, hint in options if value.casefold().startswith(fragment.casefold())]

@@ -61,8 +61,17 @@ async def test_latest_provider_attempt_explains_a_rejected_route(tmp_path, monke
             attempt = rows["Last provider attempt · this session"]
             assert attempt.startswith(f"refused:{refused_model} · failed · HTTP 401 · ")
             assert rows["Last saved chat route"] == f"working/{previous_model}"
-            assert not any(label.startswith("Last provider attempt")
-                           for label, _ in await status_rows(session, "providers working"))
+            working = dict(await status_rows(session, "providers working"))
+            assert working["Last provider attempt · this session"] == successful
+            history = await status_rows(session, "attempts --limit 2")
+            assert len(history) == 2
+            assert history[0][1].startswith(f"refused:{refused_model} · failed · HTTP 401")
+            assert history[1][1].startswith(f"working:{previous_model} · returned")
+            assert all(row.endswith("UTC") for _, row in history) and private not in str(history)
+            filtered = await status_rows(session, "attempts WORKING --limit 1")
+            assert filtered == history[1:]
+            with pytest.raises(ValueError, match="/status attempts"):
+                await status_rows(session, "attempts --limit 51")
             assert len(script.requests) == 2 and not script.failures
             if record:
                 assert await session._pending_recorded_turn()
@@ -131,8 +140,12 @@ def test_installed_avui_reopens_a_failed_attempt_without_trace_capture(tmp_path,
             peer.send(b"/status providers deepseek\r")
             peer.terminal(b"Last recorded provider attempt")
             peer.terminal(f"deepseek:{replacement.MODEL} \u00b7 failed \u00b7 HTTP 403".encode())
+            peer.send(b"/status attempts deepseek --limit 1\r")
+            peer.terminal(b"Provider Attempt History")
+            peer.terminal(f"request #{observed['attempt_sequence']}".encode())
+            peer.terminal(f"deepseek:{replacement.MODEL} \u00b7 failed \u00b7 HTTP 403".encode())
             peer.send(b"/recovery\r")
-            peer.terminal(f"Provider observation \u00b7 request #{observed['attempt_sequence']}".encode())
+            peer.terminal(f"observation \u00b7 request #{observed['attempt_sequence']}".encode())
             peer.send(b"/usage last\r")
             peer.terminal(b"Last recorded turn")
             peer.terminal(b"No settled model usage observed yet")

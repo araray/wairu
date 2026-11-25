@@ -4,6 +4,8 @@ from types import SimpleNamespace
 import pytest
 
 from wairu.repl.usage_stats import TerminalActivity, status_rows, usage_rows
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.recorded_provider import _record, conversation_provider_attempts
 from wairu.sessions.usage import UsageRoute, UsageTally
 
 
@@ -42,6 +44,30 @@ def session(client=None, *, tally=None, intent=None, **state):
         _llmcore=client, _tool_dispatcher=SimpleNamespace(session_id="attached", usage_tally=tally),
         llmcore_session_id="older", get_session_info=lambda: info, **state,
     )
+
+
+def test_saved_provider_history_filters_across_requests_without_leaving_conversation(tmp_path):
+    journal = SessionJournal(tmp_path)
+    primary = {"instance": "primary", "model": "model", "outcome": "failed", "status_code": 429}
+    backup = {"instance": "backup", "model": "model", "outcome": "returned"}
+
+    def append(workspace, parent, turn, routes, count=None):
+        bound = {"stream": turn, "workspace": workspace, "parent": parent, "category": "coding"}
+        journal.append(**bound, expected_tail=0, command="open", kind="turn.opened", body={"parent_session": parent})
+        journal.append(**bound, expected_tail=1, command="start", kind="attempt.started", body={"step": 0})
+        _record(journal, workspace, turn, 2, {
+            "step": 0, "attempt_sequence": 2, "observed_routes": count or len(routes), "routes": routes,
+        })
+
+    append("workspace", "owner", "first", [primary, *([backup] * 7)], count=9)
+    append("workspace", "owner", "second", [backup])
+    append("workspace", "neighbor", "other-parent", [primary])
+    append("other-workspace", "owner", "other-workspace", [primary])
+    latest = conversation_provider_attempts(journal, "workspace", "owner", limit=2)
+    assert [(item.turn_id, item.route) for item in latest] == [("second", backup), ("first", backup)]
+    [matched] = conversation_provider_attempts(journal, "workspace", "owner", instance="primary", limit=1)
+    assert (matched.turn_id, matched.request_sequence, matched.route, matched.omitted_routes) == ("first", 2, primary, 1)
+    assert not conversation_provider_attempts(journal, "workspace", "unknown", limit=2)
 
 
 @pytest.mark.asyncio

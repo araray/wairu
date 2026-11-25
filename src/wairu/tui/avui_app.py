@@ -51,6 +51,7 @@ from wairu.repl.usage_stats import (
     TerminalActivity,
     budget_balance,
     status_rows,
+    status_title,
     usage_rows,
     usage_turn_number,
 )
@@ -2046,9 +2047,7 @@ class WairuAvui:
     async def _inspect_statistics(self, token: str, args: str) -> None:
         # The foreground handler may be streaming, using the shared console
         # capture, or awaiting an approval. Only append the independent read.
-        title, reader = ("Usage", usage_rows) if token == "usage" else ("Session Status", status_rows)
-        if token == "status" and args.strip():
-            title = "Provider Status"
+        title, reader = ("Usage", usage_rows) if token == "usage" else (status_title(args), status_rows)
         try:
             rows = await reader(self.session, args, activity=self._terminal_activity())
         except ValueError as exc:

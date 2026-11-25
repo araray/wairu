@@ -4137,7 +4137,16 @@ integration. [DeepSeek balance](https://api-docs.deepseek.com/api/get-user-balan
 [Poe points](https://creator.poe.com/api-reference/getCurrentBalance)
 
 In AVUI, you can run `/status` or `/usage` while a response streams or a
-tool waits for approval. `/usage last` shows the current turn's settled calls
+tool waits for approval. Use `/status attempts [INSTANCE] [--limit N]` to
+inspect the latest route outcomes, including failures and fallbacks. The list
+shows up to 12 outcomes by default and accepts a limit from 1 to 50. Recorded
+Lite outcomes survive a restart in the current conversation, with their
+step, request number and full turn ID for `wairu turn recovery TURN`. Each
+recorded request retains its eight latest outcomes. Unrecorded observations
+are available in the original terminal process. The view uses local metadata
+such as model, status code and elapsed time. It makes no provider request.
+
+`/usage last` shows the current turn's settled calls
 so far. When a recorded conversation is idle or reopened, `/usage last`
 shows the newest recorded turn's model steps, provider-tool calls and original
 spending receipts. For an interrupted turn it shows the settled steps so far
