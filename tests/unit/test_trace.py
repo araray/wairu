@@ -9,7 +9,22 @@ from types import SimpleNamespace
 import pytest
 
 from wairu.sessions.trace import TraceRecorder, inspect_trace
+from wairu.sessions.trace_http import http_fields, validate_http_fields
 from wairu.sessions.trace_provider import ProviderProjection
+
+
+def test_live_and_saved_http_observations_enforce_the_same_field_allowlist():
+    observation = {
+        "request_id": "a" * 32, "attempt_id": "b" * 32, "sequence": 1, "dropped_before": 0,
+        "elapsed_ns": 10, "exchange": 1, "phase": "request", "endpoint": "chat_completions",
+    }
+    fields = http_fields(SimpleNamespace(**observation, private_headers={"Authorization": "fixture"}))
+    assert "private_headers" not in fields
+    assert validate_http_fields({**fields, "kind": "provider.transport", "attempt": 1}) == fields
+    with pytest.raises(ValueError, match="observation boundary"):
+        http_fields(SimpleNamespace(**observation, status_code=200))
+    with pytest.raises(ValueError, match="observation boundary"):
+        validate_http_fields({**fields, "status_code": 200})
 
 
 def test_lagging_writer_accounts_for_each_dropped_event(tmp_path, monkeypatch):

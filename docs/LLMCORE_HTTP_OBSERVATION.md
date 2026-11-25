@@ -229,3 +229,28 @@ Absolute latency fell in all three modes. Metadata still exceeded the
 Median throughput was 81.19 turns/s with capture disabled, 60.96 with
 metadata and 32.95 with private body retention. Peak client RSS was
 275 MiB for disabled and metadata modes and 280 MiB with body retention.
+
+### Validate the projected observation once
+
+The live recorder projects its allowlisted fields before checking their
+values and phase. It queues that same validated mapping. Saved captures
+project the same fields from the surrounding file record and use the same
+checks for request, headers, progress, and terminal observations.
+
+llmcore retains the latest valid provider-reported model for each attempt.
+A repeat of the current label needs no further validation. A different label
+must pass the same checks before replacing it. Usage and chunk counts still
+update independently of the label.
+
+The paired test kept metadata capture enabled and alternated the previous
+and updated implementations for three trials of 120 measured turns each,
+at 12 concurrent turns on four physical cores. All 720 replies and traces
+passed the fixture checks, with zero missing records.
+
+| Validation path | Closed-turn median | Closed-turn p95 | Turns/s |
+| --- | ---: | ---: | ---: |
+| Previous | 184.4 ms | 269.1 ms | 61.23 |
+| Project once and reuse current label | 178.3 ms | 268.4 ms | 63.31 |
+
+Throughput rose 3.4% and closed-turn median fell 3.3%. Closed-turn p95 varied
+across trials and the 5% overhead target remains open.

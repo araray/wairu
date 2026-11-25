@@ -32,6 +32,7 @@ _OPTIONAL = {
     "end": {"byte_count", "fragments", "fingerprint", "outcome"}, "progress": {"byte_count", "fragments"},
     "exchange_limit": set(),
 }
+_ALLOWED = {phase: _BASE | fields for phase, fields in _OPTIONAL.items()}
 
 
 def _integer(value, start=0):
@@ -43,12 +44,20 @@ def _identity(value):
 
 
 def http_fields(observation):
-    return validate_http_fields({
+    fields = {
         field: value for field, name in _NAMES.items() if (value := getattr(observation, name, None)) is not None
-    })
+    }
+    _validate_http_fields(fields)
+    return fields
 
 
 def validate_http_fields(row):
+    fields = {key: value for key, value in row.items() if key in _NAMES}
+    _validate_http_fields(fields)
+    return fields
+
+
+def _validate_http_fields(row):
     phase = row.get("http_phase")
     if (
         phase not in PHASES or not _identity(row.get("provider_request"))
@@ -57,7 +66,7 @@ def validate_http_fields(row):
         or row["http_dropped_before"] >= row["http_sequence"] or not _integer(row.get("http_elapsed_ns"))
         or not _integer(row.get("exchange"), 1) or row["exchange"] > MAX_EXCHANGES + 1
         or (phase == "exchange_limit") != (row["exchange"] == MAX_EXCHANGES + 1)
-        or (_NAMES.keys() & row.keys()) - (_BASE | _OPTIONAL[phase])
+        or not row.keys() <= _ALLOWED[phase]
     ):
         raise ValueError("Invalid HTTP observation boundary")
     count, fragments = row.get("byte_count"), row.get("fragments")
@@ -80,7 +89,6 @@ def validate_http_fields(row):
         raise ValueError("Invalid HTTP response fragment sample")
     if phase == "end" and (row.get("outcome") not in END_STATES or (count is None) != (row["outcome"] == "unavailable")):
         raise ValueError("Invalid HTTP response terminal state")
-    return {key: row[key] for key in _NAMES if key in row}
 
 
 class HttpProjection:

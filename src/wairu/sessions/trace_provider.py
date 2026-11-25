@@ -49,13 +49,11 @@ def _identity(value):
 
 def provider_fields(observation):
     """Project an explicit allowlist even if the producer adds other fields."""
-    fields = {key: getattr(observation, name, None) for key, name in _NAMES.items()}
-    if fields[_PREFLIGHT_SOURCE] == "request_guidance":
+    fields = {key: value for key, name in _NAMES.items() if (value := getattr(observation, name, None)) is not None}
+    if fields.get(_PREFLIGHT_SOURCE) == "request_guidance":
         fields[_PREFLIGHT_SOURCE_V2] = fields.pop(_PREFLIGHT_SOURCE)
-        validated = validate_provider_fields(fields)
-        validated[_PREFLIGHT_SOURCE_V2] = validated.pop(_PREFLIGHT_SOURCE)
-        return validated
-    return validate_provider_fields(fields)
+    _validate_provider_fields(fields)
+    return fields
 
 
 def validate_scope(row):
@@ -78,6 +76,15 @@ def validate_scope(row):
 
 
 def validate_provider_fields(row):
+    fields = {key: value for key, value in row.items() if (key in _NAMES or key == _PREFLIGHT_SOURCE_V2)
+              and value is not None}
+    _validate_provider_fields(fields)
+    if _PREFLIGHT_SOURCE_V2 in fields:
+        fields[_PREFLIGHT_SOURCE] = fields.pop(_PREFLIGHT_SOURCE_V2)
+    return fields
+
+
+def _validate_provider_fields(row):
     if (
         not _identity(row.get("provider_request"))
         or not _identity(row.get("provider_attempt"))
@@ -131,10 +138,6 @@ def validate_provider_fields(row):
         extended is not None and (extended != "request_guidance" or source is not None or required is None)
     ):
         raise ValueError("Invalid required context source")
-    validated = {key: row[key] for key in _NAMES if row.get(key) is not None}
-    if extended is not None:
-        validated[_PREFLIGHT_SOURCE] = extended
-    return validated
 
 
 class ProviderProjection:

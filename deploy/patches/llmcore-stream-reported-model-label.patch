@@ -1,0 +1,13 @@
+--- a/src/llmcore/routing/observations.py
++++ b/src/llmcore/routing/observations.py
+@@ -178,6 +178,8 @@
+     def received(self, response, *, sdk=False):
+         if isinstance(response, dict):
+-            if reported := _label(response.get("model")):
+-                self.reported_model = reported
++            model = response.get("model")
++            if isinstance(model, str) and model != self.reported_model:
++                if reported := _label(model):
++                    self.reported_model = reported
+             usage = response.get("usage")
+             if isinstance(usage, dict):

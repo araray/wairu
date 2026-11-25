@@ -152,6 +152,23 @@ def require_context_capture():
         pytest.skip("requires the optional llmcore context capture policy")
 
 
+def test_stream_observation_keeps_the_latest_valid_reported_model():
+    observations = pytest.importorskip("llmcore.routing.observations")
+    published = []
+    request = observations.ObservationRequest(published.append, None)
+    attempt = request.begin("openrouter", None, "fixture/default", streaming=True)
+    attempt.observe_chunk({"model": "fixture/first"})
+    attempt.observe_chunk({"model": "fixture/first"})
+    attempt.observe_chunk({"model": "https://fixture.invalid/private"})
+    assert attempt.reported_model == "fixture/first"
+    attempt.observe_chunk({"model": "fixture/second", "usage": {"completion_tokens": 7}})
+    attempt.observe_chunk({})
+    attempt.finish("returned")
+    assert published[-1].reported_model == "fixture/second"
+    assert published[-1].completion_tokens == 7
+    assert published[-1].chunks == 5
+
+
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
 @pytest.mark.parametrize(("capture_context", "capture_http"), [(False, False), (True, False), (False, True), (True, True)])
 def test_headless_trace_preserves_failed_and_serving_routes(routes, observations, monkeypatch, capture_context, capture_http):
