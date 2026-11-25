@@ -12,6 +12,7 @@ from avui.widget import WidgetConfig
 from avui.widgets import AgentComposer, AgentComposerConfig, Label, Stack, TextView, TextWrap
 
 from wairu.host.job_access import LocalJobAccess, plain_output
+from wairu.sessions.process_jobs import ACTIVE_JOB_STATES
 from wairu.sessions.tasks import task_label
 from wairu.tui.job_output import open_job_output
 from wairu.tui.trace_browser import TraceEntryList
@@ -33,7 +34,7 @@ class TaskBrowser(Stack):
         self.follow_targets = {}
         self.follow_up = False
         self.retry_targets = {}
-        self.retry_review = self.retry_attempt = None
+        self.retry_review = self.retry_attempt = self.retry_job = None
         self.title = Label("Tasks")
         self.hint = Label("")
         self.selection = TraceEntryList(self.activate, identifier="task-entries")
@@ -124,7 +125,9 @@ class TaskBrowser(Stack):
         elif key == "t" and self.batch:
             selected = self._selected_worker()
             target = self.retry_targets.get(selected)
-            if target is None:
+            if self.retry_job is not None:
+                self.hint.set_text("A background retry is already queued or running.")
+            elif target is None:
                 self.hint.set_text("Select a worker eligible for retry.")
             elif self.operation is not None and not self.operation.done():
                 self.hint.set_text("Wait for the current roster operation, then press t again.")
@@ -193,7 +196,7 @@ class TaskBrowser(Stack):
         self.message_targets = {}
         self.follow_targets = {}
         self.retry_targets = {}
-        self.retry_attempt = None
+        self.retry_attempt = self.retry_job = None
         self.rows = {f"{row['kind']}:{row['id']}": row for row in rows}
         self.title.set_text("Tasks")
         self._menu([{"id": key, "label": task_label(row)} for key, row in self.rows.items()], previous)
@@ -206,6 +209,14 @@ class TaskBrowser(Stack):
         self.show_tasks(await asyncio.to_thread(self.store.rows), previous=selected)
 
     async def _refresh_swarm(self, batch, following=False):
+        finished_retry = None
+        if self.message_target is not None or self.retry_review is not None:
+            return
+        if self.retry_job is not None:
+            job = await asyncio.to_thread(self.store.jobs.inspect, self.retry_job)
+            if job["state"] not in ACTIVE_JOB_STATES:
+                self.retry_job = None
+                finished_retry = job
         view = await asyncio.to_thread(self.store.swarm, batch)
         if self.message_target is not None or self.retry_review is not None:
             return
@@ -214,7 +225,9 @@ class TaskBrowser(Stack):
         messages = view["message_targets"]
         retries = view["retry_targets"]
         follows = view["follow_targets"]
-        if following and (self.nodes, self.stop_targets, self.message_targets, self.retry_targets, self.follow_targets) == (
+        if following and finished_retry is None and (
+            self.nodes, self.stop_targets, self.message_targets, self.retry_targets, self.follow_targets,
+        ) == (
             nodes, targets, messages, retries, follows,
         ):
             return
@@ -230,12 +243,16 @@ class TaskBrowser(Stack):
         self._render_swarm(previous)
         if not following:
             self._focus(self.selection)
-        if nodes[batch]["state"] == "open" or view["retry_pending"]:
+        if nodes[batch]["state"] == "open" or view["retry_pending"] or self.retry_job is not None:
             if self.watch is None or self.watch.done():
                 self.watch = asyncio.create_task(self._follow_swarm(batch))
         elif self.watch is not None:
             self.watch.cancel()
             self.watch = None
+        if finished_retry and finished_retry["returncode"] != 0:
+            self._show_detail(f"Background retry {finished_retry['state']} · job {finished_retry['id']}\n"
+                              f"/jobs read {finished_retry['id']} stderr")
+            self.hint.set_text("Background retry did not complete. See job stderr.")
 
     def _render_swarm(self, previous):
         self.title.set_text(f"Swarm {self.batch}")
@@ -372,6 +389,13 @@ class TaskBrowser(Stack):
         if self.retry_review is not None:
             self._close_retry_review()
         status = f"Retry {receipt['state']} for worker {target.ordinal} · generation {target.generation}"
+        if job := receipt.get("job_id"):
+            self.retry_job = job
+            self._show_detail(f"Background {status.lower()}\nJob {job}\n/jobs read {job} stderr")
+            self.hint.set_text(f"Background {status.lower()}")
+            if self.watch is None or self.watch.done():
+                self.watch = asyncio.create_task(self._follow_swarm(target.batch))
+            return
         try:
             await self._refresh_swarm(target.batch, True)
         except (OSError, ValueError, sqlite3.Error):

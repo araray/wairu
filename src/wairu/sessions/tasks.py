@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 from wairu.sessions.journal import JournalWriter, UninitializedJournal, default_journal
-from wairu.sessions.operator_swarm_jobs import queue_swarm_follow
+from wairu.sessions.operator_swarm_jobs import queue_swarm_follow, queue_swarm_retry
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, ProcessJobs
 from wairu.sessions.swarm_addresses import submit_worker_message
 from wairu.sessions.swarm_continuations import WorkerAddress, member_ref
@@ -150,7 +150,7 @@ class ConversationTasks:
         }
         steering = roster.get("steering") == 1 and time.time() < roster.get("generation_deadline", 0)
         view["message_targets"] = active if steering else {}
-        view["retry_targets"] = {} if background else {
+        view["retry_targets"] = {
             position: WorkerRetry(batch, ordinal, generation, view["through_seq"], unknown)
             for position, (ordinal, unknown) in view["retryable"].items()
         }
@@ -175,8 +175,13 @@ class ConversationTasks:
         )
 
     def retry_worker(self, target: WorkerRetry, request_id: str) -> dict:
+        if self._owns_background_swarm(target.batch):
+            return queue_swarm_retry(
+                self.jobs, target.batch, target.generation, [target.ordinal], target.unknown, request_id,
+                config_path=self.config_path, cursor=target.cursor,
+            )
         if not self._swarms(target.batch):
-            raise ValueError("No matching interactive swarm in this conversation")
+            raise ValueError("No matching swarm in this conversation")
         return request_retry(
             self.journal, self.workspace, self.parent, target.batch, target.generation, target.cursor,
             [target.ordinal], target.unknown, request_id,

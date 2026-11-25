@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 from inspect import signature
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,10 +16,15 @@ from uuid import uuid4
 import pytest
 
 from benchmarks import replacement
+from tests.integration.test_operator_swarm import ROLE, DirectReviews
 from tests.integration.test_repl_route_picker import Script
-from wairu.repl.swarm_launch import follow_operator_swarm, launch_operator_swarm
+from wairu.repl.swarm_launch import (
+    follow_operator_swarm,
+    launch_operator_swarm,
+    retry_operator_swarm,
+)
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.process_jobs import JobError, ProcessJobs
+from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, JobError, ProcessJobs
 from wairu.sessions.swarm_job_results import wait_for_swarm
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_submissions import (
@@ -265,6 +271,140 @@ def test_avui_background_swarm_transfers_no_parent_context_and_survives_quit(tmp
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
     assert len(script.requests) == (7 if inline else 6) and not script.failures
+
+
+@pytest.mark.parametrize("backend", ["avui", "classic"])
+def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_path, monkeypatch, backend):
+    if backend == "avui":
+        pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace = str(tmp_path.resolve())
+    (tmp_path / "alpha.txt").write_text("Alpha source\n")
+    (tmp_path / "beta.txt").write_text("Beta source\n")
+    manifest = tmp_path / "reviews.json"
+    manifest.write_text(json.dumps({
+        "description": "Background recovery", "prompt_template": "Inspect {{item}} for review.",
+        "items": ["alpha.txt", "beta.txt"], "model": f"deepseek/{replacement.MODEL}",
+        "member_roles": [ROLE, None],
+    }))
+    retry_started, release_retry = threading.Event(), threading.Event()
+
+    class BackgroundReviews(DirectReviews):
+        def answer(self, body):
+            answer = super().answer(body)
+            if answer != "Verified beta.txt. GOAL_COMPLETE":
+                return answer
+
+            def hold_retry():
+                retry_started.set()
+                if not release_retry.wait(40):
+                    raise ValueError("The fixture retry did not outlive the terminal")
+                return answer
+
+            return hold_retry
+
+    script = BackgroundReviews(named=False)
+
+    def wait_until(read, seconds=25):
+        deadline = time.monotonic() + seconds
+        while not (result := read()):
+            assert time.monotonic() < deadline, script.failures
+            time.sleep(.025)
+        return result
+
+    with replacement.serve(script) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1",
+                   TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        profile = tmp_path / "wairu.toml"
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        owner, other = (ConversationTasks(journal, tmp_path, name, name, config_path=profile)
+                        for name in ("owner", "other"))
+        jobs = owner.jobs
+        command = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--session", "owner", "--record-turns"]
+        command.extend(["--tui-backend", "avui"] if backend == "avui" else ["--no-tui"])
+        ready = b"Enter sends" if backend == "avui" else b"wairu ["
+        with Peer(command, env, tmp_path, 90, tmp_path / "retry.log") as peer:
+            try:
+                peer.terminal(ready)
+                peer.send(b"/swarm launch --manifest reviews.json\r")
+                peer.terminal(b"Background swarm")
+                assert script.held.wait(20), script.failures
+                [launch] = jobs.list()
+                batch = launch["swarm_batch"]
+                wait_until(lambda: read_swarm(journal, workspace, batch)["members"][0]["state"] == "completed")
+                jobs.stop(launch["id"])
+                wait_until(lambda: jobs.inspect(launch["id"])["state"] == "cancelled")
+            finally:
+                script.release.set()
+
+            original = read_swarm(journal, workspace, batch)
+            alpha, beta = original["members"]
+            assert (alpha["state"], beta["state"]) == ("completed", "started")
+            target = owner.swarm(batch)["retry_targets"][beta["id"]]
+            assert target.unknown and (target.generation, target.ordinal) == (1, 2)
+            with pytest.raises(ValueError, match="Stale swarm cursor"):
+                owner.retry_worker(replace(target, cursor=target.cursor - 1), uuid4().hex)
+            with pytest.raises(ValueError, match="Ineligible swarm members"):
+                owner.retry_worker(replace(target, unknown=False), uuid4().hex)
+            with monkeypatch.context() as env_mock:
+                env_mock.chdir(tmp_path)
+                env_mock.setenv("XDG_DATA_HOME", env["XDG_DATA_HOME"])
+                with pytest.raises(ValueError, match="No matching background swarm"):
+                    retry_operator_swarm(f"{batch} --generation 1 --member 2 --retry-unknown", owner=other.conversation,
+                                         config_path=profile)
+            assert len(jobs.list()) == 1 and len(script.requests) == 4
+
+            if backend == "avui":
+                peer.send(b"/tasks\r")
+                peer.terminal(b"Esc chat")
+                peer.send(b"\r")
+                peer.terminal(b"t retry")
+                peer.send(b"\x1b[B\x1b[Bt")
+                peer.terminal(b"Retry unconfirmed worker")
+                peer.send(b"\x1b")
+                peer.terminal(b"Esc tasks")
+                assert len(script.requests) == 4 and len(jobs.list()) == 1
+                peer.send(b"t")
+                peer.terminal(b"Retry unconfirmed worker")
+            else:
+                peer.terminal(ready)
+                retry_command = f"/swarm retry {batch} --generation 1 --member 2"
+                peer.send((retry_command + "\r").encode())
+                peer.terminal(b"Ineligible swarm members")
+                peer.terminal(ready)
+                assert len(script.requests) == 4 and len(jobs.list()) == 1
+            try:
+                peer.send(b"\r" if backend == "avui" else (retry_command + " --retry-unknown\r").encode())
+                peer.terminal(b"Background retry queued")
+                if backend == "avui":
+                    peer.send(b"\x1b")
+                    peer.terminal(b"Esc chat")
+                    peer.send(b"\x1b")
+                peer.terminal(ready)
+                assert retry_started.wait(20), script.failures
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+                [job] = [row for row in jobs.list() if row["id"] != launch["id"]]
+                assert job["state"] == "running"
+            finally:
+                release_retry.set()
+
+        retry = wait_until(lambda: next((row for row in jobs.list() if row["id"] != launch["id"]
+                                         and row["state"] not in ACTIVE_JOB_STATES), None))
+        assert (retry["state"], retry["returncode"]) == ("exited", 0), jobs.read(retry["id"], "stderr", 0, 4096)
+        recovered = read_swarm(journal, workspace, batch)
+        assert recovered["generation"] == 2 and recovered["members"][0] == alpha
+        resumed = recovered["members"][1]
+        assert resumed["agent_id"] == beta["agent_id"] and resumed["generation"] == 2
+        assert resumed["state"] == "completed" and resumed["result"]["summary"] == "Verified beta.txt."
+        assert len(script.beta_deliveries) == 2 and script.beta_deliveries[0] == script.beta_deliveries[1]
+        assert len(script.requests) == 5 and not script.failures
 
 
 @pytest.mark.parametrize("inline", [False, True], ids=["manifest", "inline"])

@@ -1304,6 +1304,22 @@ the task to read its job's stdout or stderr.
 Use `resume_agent_ids` in a fresh manifest to follow up with several reviewers
 or mix them with new assignments.
 
+To recover an unfinished background reviewer, select that worker in `/tasks`
+and press `t`. If an earlier provider request has an uncertain outcome,
+Enter confirms the retry. Wairu queues a separate job that uses the selected
+worker's saved history, route and budget. Other workers keep their results.
+The job can finish after you close the terminal. Its ID links to stderr if
+the reviewed roster or original configuration changed before recovery.
+In either terminal, select one or more unfinished members by ordinal.
+
+```text
+/swarm retry BATCH_ID --generation 1 --member 2
+```
+
+Add `--retry-unknown` to authorize another attempt when the previous request
+may already have reached the provider. `/swarm status BATCH_ID` shows the
+current generation.
+
 ### Give a previous reviewer a new assignment
 
 In the same lite parent session, enable `/swarm on` and ask Wairu to follow up

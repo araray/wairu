@@ -11,8 +11,13 @@ from uuid import UUID, uuid4
 from llmcore.exceptions import LLMCoreError
 
 from wairu.sessions.journal import default_journal
-from wairu.sessions.operator_swarm_jobs import queue_operator_swarm, queue_swarm_follow
+from wairu.sessions.operator_swarm_jobs import (
+    queue_operator_swarm,
+    queue_swarm_follow,
+    queue_swarm_retry,
+)
 from wairu.sessions.process_jobs import ProcessJobs
+from wairu.sessions.swarm_retry import parse_retry_options
 from wairu.sessions.swarm_submissions import (
     OperatorSubmission,
     read_submission,
@@ -29,6 +34,10 @@ async def operator_swarm_command(session, action: str, arguments: str) -> str:
     if action == "follow":
         return await asyncio.to_thread(
             follow_operator_swarm, arguments, owner=session.session_id, config_path=session.config_path,
+        )
+    if action == "retry":
+        return await asyncio.to_thread(
+            retry_operator_swarm, arguments, owner=session.session_id, config_path=session.config_path,
         )
     from wairu.sessions.swarm_view import swarm_batch_report
 
@@ -83,6 +92,25 @@ def follow_operator_swarm(arguments: str, *, owner: str, config_path) -> str:
     request = _request_id(fields[3] if len(fields) == 4 else None)
     jobs = ProcessJobs(default_journal(), Path.cwd(), owner)
     return _format_launch(queue_swarm_follow(jobs, *fields[:2], request, config_path=config_path))
+
+
+def retry_operator_swarm(arguments: str, *, owner: str, config_path) -> str:
+    fields = arguments.split()
+    options = parse_retry_options(fields[1:])
+    if not fields or not {"generation", "members"} <= options.keys() or options.get("restart"):
+        raise ValueError("Use /swarm retry BATCH --generation G --member N [--member N ...] [--retry-unknown].")
+    try:
+        batch = UUID(fields[0]).hex
+    except ValueError:
+        raise ValueError("Use the batch ID shown in /tasks or /swarm status.") from None
+    jobs = ProcessJobs(default_journal(), Path.cwd(), owner)
+    receipt = queue_swarm_retry(
+        jobs, batch, options["generation"], options["members"], options.get("retry_unknown", False),
+        uuid4().hex, config_path=config_path,
+    )
+    job = receipt["job_id"]
+    return (f"Background retry queued for swarm {batch} · job {job}\n"
+            f"Use /swarm status {batch} for progress or /jobs read {job} stderr for errors.")
 
 
 def launch_operator_swarm(arguments: str, *, owner: str, config_path, inherited_budget: str | None,

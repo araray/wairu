@@ -1419,6 +1419,7 @@ class LocalSwarm:
         retry_unknown: bool = False,
         members: list[int] | None = None,
         generation: int | None = None,
+        reviewed_at: int | None = None,
         retry_request: dict | None = None,
         restart: bool = False,
         workflow_effect: dict | None = None,
@@ -1461,7 +1462,8 @@ class LocalSwarm:
                     raise ValueError(
                         f"Stale generation {generation}. This swarm is on generation {roster['generation']}"
                     )
-                if retry_request is not None and retry_request["reviewed_at"] != roster["through_seq"]:
+                reviewed_at = retry_request["reviewed_at"] if retry_request is not None else reviewed_at
+                if reviewed_at is not None and reviewed_at != roster["through_seq"]:
                     raise ValueError("The reviewed roster has changed")
                 scoped, policy = await asyncio.to_thread(self.plugin.review_scope)
                 checkpoint = manifest.get("worker_checkpoint")

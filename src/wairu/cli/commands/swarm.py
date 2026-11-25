@@ -240,6 +240,7 @@ def resume_swarm(
     failed: bool = typer.Option(False, "--failed", help="Select only failed members."),
     retry_unknown: bool = typer.Option(False, "--retry-unknown", help="Authorize retry when an earlier request might have run."),
     restart: bool = typer.Option(False, "--restart", help="Start fresh sessions for explicitly selected buffered members."),
+    reviewed_at: int | None = typer.Option(None, "--at", min=1, hidden=True),
 ) -> None:
     """Recover a manifest-submitted batch from its saved route, role and reader scope."""
     from wairu.sessions.swarm_retry import retry_candidate
@@ -254,6 +255,8 @@ def resume_swarm(
         roster = read_swarm(journal, workspace, batch)
         if roster["generation"] != generation:
             raise ValueError(f"Stale generation {generation}. This swarm is on generation {roster['generation']}")
+        if reviewed_at is not None and reviewed_at != roster["through_seq"]:
+            raise ValueError("The reviewed roster has changed")
         if failed:
             if member or restart:
                 raise ValueError("Use --failed or select workers explicitly with --member")
@@ -265,6 +268,8 @@ def resume_swarm(
             from wairu.sessions.tower_missions import resume
             from wairu.sessions.worktrees import Worktrees
 
+            if reviewed_at is not None:
+                raise ValueError("Recover Tower writers through their Tower roster")
             if restart:
                 raise ValueError("Tower writers recover the original checkout and worker history")
             tower = Tower(Worktrees(journal, Path(workspace)))
@@ -284,7 +289,7 @@ def resume_swarm(
 
         async def recover(swarm):
             return await swarm.resume(batch, generation=generation, members=member or None,
-                                      retry_unknown=retry_unknown, restart=restart)
+                                      retry_unknown=retry_unknown, restart=restart, reviewed_at=reviewed_at)
 
         result = asyncio.run(_coordinate_operator(
             ctx, journal, workspace, routes, opening.get("budget_id"), recover,
