@@ -1398,8 +1398,12 @@ class REPLCommandHandler:
             return await self._list_resume_sessions(llmcore)
         return await self._pick_resume_session(llmcore, args.strip())
 
-    @command("recovery", help="Inspect the pending turn, unfinished work, and spending holds")
+    @command("recovery", options=("pick",),
+             help="Inspect the pending turn, unfinished work, and spending holds. /recovery pick opens actions in AVUI.")
     async def _cmd_recovery(self, args: str) -> bool:
+        if args.strip().casefold() == "pick":
+            console.print("Use /recovery pick in AVUI or /recovery for the text report.")
+            return True
         return await self._run_recovery_command("recovery", args)
 
     @command("retry-provider", help="Authorize one resend with /retry-provider CURSOR from /recovery")

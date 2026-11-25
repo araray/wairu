@@ -798,6 +798,14 @@ holds alongside the available workspace balance. `/status` shows the current
 recovery phase. Use `wairu turn recovery TURN_ID --json` for the same local
 report in scripts, including on recorded headless turns.
 
+In AVUI, `/recovery pick` opens the report with actions for the current turn.
+**Review provider resend** opens the authorization for the displayed request.
+**Resume saved turn** reopens the turn and checks for a saved reply first.
+**Review archive** shows how much history will be kept and which effects remain
+unresolved before you decide whether to keep that prefix. Use **Refresh recovery** after
+the turn advances and Esc to leave a review without authorizing anything.
+Opening the panel or authorizing a resend makes no provider request.
+
 On supported Lite transports, the journal also keeps the latest eight
 observed routes for each recorded model request. `/recovery` shows the
 latest request's observed routes in order, including fallback, HTTP status
@@ -6038,7 +6046,7 @@ message to the agent.
 | `/persona [...]` | | Manage the active [persona](#personas--skills) |
 | `/sessions [SEARCH]` | | Browse or search recorded workspace conversations |
 | `/resume [ID]` | | Browse or reopen a recorded conversation. The unrecorded classic REPL also accepts legacy session indexes. |
-| `/recovery` | | Inspect unfinished work, recovery receipts, and spending holds |
+| `/recovery` | `[pick]` | Inspect unfinished work, recovery receipts, and spending holds, or open recovery actions in AVUI |
 | `/retry-provider CURSOR` | | Authorize one resend from the current recovery review |
 | `/resume-turn` | | Reopen the pending recorded turn in the same terminal |
 | `/archive-review` | | Inspect the pre-turn prefix and any unconfirmed effects |

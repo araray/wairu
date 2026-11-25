@@ -16,7 +16,7 @@ from wairu.sessions.turn_recovery import format_turn_recovery, read_turn_recover
 
 
 @dataclass(frozen=True)
-class _Review:
+class RecoveryReview:
     workspace: str
     turn_id: str
     cursor: int
@@ -36,7 +36,7 @@ def _pending(workspace: str, parent: str) -> CodingReceipts | None:
     return None
 
 
-def _checked_review(review: _Review | None, args: str, command: str, review_command: str) -> _Review:
+def _checked_review(review: RecoveryReview | None, args: str, command: str, review_command: str) -> RecoveryReview:
     cursor = args.strip()
     if not re.fullmatch(r"[1-9][0-9]{0,18}", cursor) or int(cursor) > 2**63 - 1:
         raise ValueError(f"Use /{command} CURSOR from /{review_command}.")
@@ -50,49 +50,59 @@ class TurnRecovery:
 
     def __init__(self, session):
         self._session = session
-        self._resend: _Review | None = None
-        self._archive: _Review | None = None
+        self._resend: RecoveryReview | None = None
+        self._archive: RecoveryReview | None = None
 
-    async def _pending(self):
-        return await asyncio.to_thread(_pending, str(Path.cwd().resolve()), self._session.session_id)
+    async def _pending(self, observed=None):
+        workspace = str(Path.cwd().resolve())
+        turn = await asyncio.to_thread(_pending, workspace, self._session.session_id)
+        if observed is not None and (turn is None or observed != RecoveryReview(workspace, turn.id, turn.tail)):
+            raise ValueError("Turn changed. Refresh recovery before continuing.")
+        return turn
 
-    async def _review_resend(self) -> str:
-        self._resend = None
+    async def inspect(self):
         workspace = str(Path.cwd().resolve())
         snapshot = await asyncio.to_thread(
             read_turn_recovery, default_journal(), workspace, parent=self._session.session_id,
         )
+        review = RecoveryReview(workspace, snapshot["turn_id"], snapshot["through_seq"]) if snapshot else None
+        return snapshot, review
+
+    async def _review_resend(self) -> str:
+        self._resend = None
+        snapshot, review = await self.inspect()
         if snapshot is None:
             return "No pending recorded turn in this conversation."
-        if at := resend_cursor(snapshot):
-            self._resend = _Review(workspace, snapshot["turn_id"], at)
+        if resend_cursor(snapshot):
+            self._resend = review
         return format_turn_recovery(snapshot, surface="owner", can_authorize=True)
 
-    async def _review_archive(self) -> str:
-        self._archive = None
-        turn = await self._pending()
+    async def inspect_archive(self, observed=None):
+        turn = await self._pending(observed)
         if turn is None or (review := inspect_archive(turn)) is None:
-            return "No pending recorded turn to archive in this conversation."
+            return "No pending recorded turn to archive in this conversation.", None
         detail = f"Turn {turn.id} · review through #{review['reviewed_at']}\n{describe_archive(review)}"
         if await asyncio.to_thread(turn.claimed):
-            return detail + "\nAnother coordinator owns this turn."
-        self._archive = _Review(turn.workspace, turn.id, review["reviewed_at"])
-        return detail + f"\n/archive {review['reviewed_at']} continues from the verified prefix."
+            return detail + "\nAnother coordinator owns this turn.", None
+        return detail, RecoveryReview(turn.workspace, turn.id, review["reviewed_at"])
 
-    async def _authorize(self, args: str) -> str:
-        review = _checked_review(self._resend, args, "retry-provider", "recovery")
-        turn = CodingReceipts(default_journal(), review.workspace, review.turn_id, parent=self._session.session_id)
+    def _turn(self, review):
+        if review.workspace != str(Path.cwd().resolve()):
+            raise ValueError("The recovery review belongs to another workspace.")
+        return CodingReceipts(default_journal(), review.workspace, review.turn_id, parent=self._session.session_id)
+
+    async def authorize(self, review: RecoveryReview) -> str:
+        turn = self._turn(review)
         receipt = await asyncio.to_thread(turn.authorize_provider_retry, review.cursor)
         if (turn.pending_provider_retry or {}).get("sequence") == receipt["sequence"]:
             return f"Resend authorized · journal #{receipt['sequence']}. Use /resume-turn to continue."
         return f"Authorization #{receipt['sequence']} is already recorded. Use /recovery for the current step."
 
-    async def _finish_archive(self, args: str) -> str:
+    async def archive(self, review: RecoveryReview) -> str:
         from wairu.config import llmcore_config_path
 
-        review = _checked_review(self._archive, args, "archive", "archive-review")
         session = self._session
-        turn = CodingReceipts(default_journal(), review.workspace, review.turn_id, parent=session.session_id)
+        turn = self._turn(review)
         await archive_turn(
             turn, review.cursor, llmcore_config_path(session.config_path),
             client=session._llmcore, session_keys=session._session_provider_keys,
@@ -106,6 +116,17 @@ class TurnRecovery:
             return report + "\nReopen the conversation with the original profile to attach the saved prefix."
         return report
 
+    async def resume(self, observed: RecoveryReview | None = None) -> str | None:
+        turn = await self._pending(observed)
+        if turn is None:
+            return "No pending recorded turn in this conversation."
+        if await asyncio.to_thread(turn.claimed):
+            raise ValueError("Another coordinator owns this turn.")
+        if turn.archive_request and not turn.cancelled:
+            raise ValueError("Archive reserved. Use /archive-review to finish it.")
+        self._session.select_conversation(SessionSelection(self._session.session_id, turn.id))
+        return None
+
     async def command(self, name: str, args: str) -> str | None:
         if name in {"recovery", "archive-review", "resume-turn"} and args.strip():
             raise ValueError(f"Use /{name} without arguments.")
@@ -113,19 +134,14 @@ class TurnRecovery:
             case "recovery":
                 return await self._review_resend()
             case "archive-review":
-                return await self._review_archive()
+                self._archive = None
+                detail, self._archive = await self.inspect_archive()
+                return (detail + f"\n/archive {self._archive.cursor} continues from the verified prefix."
+                        if self._archive else detail)
             case "retry-provider":
-                return await self._authorize(args)
+                return await self.authorize(_checked_review(self._resend, args, "retry-provider", "recovery"))
             case "archive":
-                return await self._finish_archive(args)
+                return await self.archive(_checked_review(self._archive, args, "archive", "archive-review"))
             case "resume-turn":
-                turn = await self._pending()
-                if turn is None:
-                    return "No pending recorded turn in this conversation."
-                if await asyncio.to_thread(turn.claimed):
-                    raise ValueError("Another coordinator owns this turn.")
-                if turn.archive_request and not turn.cancelled:
-                    raise ValueError("Archive reserved. Use /archive-review to finish it.")
-                self._session.select_conversation(SessionSelection(self._session.session_id, turn.id))
-                return None
+                return await self.resume()
         raise ValueError("Unknown recovery command.")

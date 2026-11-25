@@ -213,7 +213,7 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
         lines.append(f"{command} authorizes one resend. The earlier request may have incurred charges.")
     if live:
         lines.append("Another coordinator owns this turn." if surface == "owner" else "A coordinator owns this turn.")
-    if phase in {"closed", "archived"}:
+    if surface == "picker" or phase in {"closed", "archived"}:
         return "\n".join(lines)
     if surface == "observer" and phase == "approval":
         lines.append("Use /review to inspect a saved approval.")

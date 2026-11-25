@@ -102,6 +102,7 @@ def test_installed_avui_reopens_a_failed_attempt_without_trace_capture(tmp_path,
             peer.send(b"Check this model access.\r")
             peer.terminal(b"HTTP 403")
             peer.terminal(b"account permissions and model access")
+            peer.terminal(b"Use /recovery pick")
             peer.send(b"/status\r")
             peer.terminal(b"Last provider attempt")
             peer.terminal(f"deepseek:{replacement.MODEL} \u00b7 failed \u00b7 HTTP 403".encode())

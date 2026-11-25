@@ -130,6 +130,7 @@ class _RecordedTurn:
 class WairuAvui:
     accepts_owner_steering = True
     manages_draft_images = True
+    has_recovery_picker = True
 
     def __init__(self, session: Any, backend: Any = None) -> None:
         self.session = session
@@ -192,6 +193,7 @@ class WairuAvui:
         self.task_browser = None
         self.session_browser = None
         self.settings_view = None
+        self.recovery_view = None
         self.side_chat = None
         self.foreground_job_id = None
         self.turn: asyncio.Task | None = None
@@ -524,7 +526,11 @@ class WairuAvui:
                 done(False, "Inspection in progress")
                 return
             parts = command.split(maxsplit=1)
-            self.inspection = asyncio.create_task(self._inspect_turn_recovery(token, parts[1] if len(parts) == 2 else ""))
+            args = parts[1] if len(parts) == 2 else ""
+            if token == "recovery" and args.casefold() == "pick":
+                self.inspection = asyncio.create_task(self._open_recovery())
+            else:
+                self.inspection = asyncio.create_task(self._inspect_turn_recovery(token, args))
         elif token == "tools":
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
@@ -1195,7 +1201,7 @@ class WairuAvui:
                                                 self.trace_browser, self.question_inbox,
                                                 self.swarm_board, self.job_output, self.managed_jobs, self.session_browser,
                                                 self.route_picker, self.side_chat, self.tower_batches, self.task_browser,
-                                                self.settings_view))
+                                                self.settings_view, self.recovery_view))
 
     def _draft_files(self):
         from wairu.workspace_instructions import instruction_scope
@@ -1550,6 +1556,12 @@ class WairuAvui:
                 return
         elif key in ("Tab", "Esc", "Escape"):
             self._cancel_prediction()
+        if key in ("Esc", "Escape") and self.recovery_view is not None:
+            context.mark_handled()
+            context.prevent_default()
+            context.stop_propagation()
+            asyncio.get_running_loop().call_soon(self.recovery_view.back)
+            return
         if key in ("Esc", "Escape") and self.settings_view is not None:
             context.mark_handled()
             context.prevent_default()
@@ -2075,6 +2087,42 @@ class WairuAvui:
         else:
             self._show_report(report)
 
+    async def _open_recovery(self):
+        from wairu.tui.recovery_view import RecoveryView
+
+        try:
+            recovery = self.session.turn_recovery
+            snapshot, review = await recovery.inspect()
+            if not self._closing:
+                view = RecoveryView(recovery, snapshot, review, can_change=self._can_change_recovery,
+                                    resume=self._resume_from_recovery, close=self._close_recovery)
+                self._mount_view(view, view.selection)
+                self.recovery_view = view
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self._show_report(plain_output(str(exc)), TranscriptStatus.FAILED)
+
+    def _can_change_recovery(self):
+        return (not self._closing and (self.turn is None or self.turn.done())
+                and (self.pending is None or self.pending.done())
+                and (self.pending_question is None or self.pending_question[1].done())
+                and not self._queue_busy())
+
+    async def _resume_from_recovery(self, review):
+        if self._staged_images():
+            raise ValueError("Clear staged images with /image clear before reopening this turn.")
+        message = await self.session.turn_recovery.resume(review)
+        if message is None:
+            self.app.stop(reason="reopen saved turn")
+        return message
+
+    def _close_recovery(self):
+        asyncio.get_running_loop().call_soon(self._finish_recovery, self.recovery_view)
+
+    def _finish_recovery(self, view):
+        if view is not None and self.recovery_view is view and self.surface.tree is not None:
+            self.recovery_view = None
+            self._unmount_view(view)
+
     async def _inspect_tower(self, args: str) -> None:
         from wairu.repl.commands import _escape_terminal_controls
 
@@ -2347,6 +2395,7 @@ class WairuAvui:
             and swarm.enabled
             and self.session.active_engine == "lite"
             and self.picker is None
+            and self.recovery_view is None
             and self.file_picker is None
             and self.route_picker is None
             and self.question_inbox is None
@@ -2602,6 +2651,8 @@ class WairuAvui:
                 await self.managed_jobs.shutdown()
             if self.task_browser is not None:
                 await self.task_browser.shutdown()
+            if self.recovery_view is not None:
+                await self.recovery_view.shutdown()
             if self.member_actions:
                 await asyncio.gather(*self.member_actions, return_exceptions=True)
             self.session.attach_ui(None)

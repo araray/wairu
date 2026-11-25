@@ -19,9 +19,11 @@ from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.swarm_submissions import operator_parent
 
 
-@pytest.mark.parametrize("action", ["retry", "archive"])
-def test_owner_terminal_recovers_a_killed_native_request(tmp_path, monkeypatch, action):
-    if action == "retry":
+@pytest.mark.parametrize(("action", "picker"), [
+    ("retry", False), ("archive", False), ("retry", True), ("archive", True),
+], ids=["typed-retry", "typed-archive", "picker-retry", "picker-archive"])
+def test_owner_terminal_recovers_a_killed_native_request(tmp_path, monkeypatch, action, picker):
+    if action == "retry" or picker:
         pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
     if not entry.is_file():
@@ -101,28 +103,53 @@ def test_owner_terminal_recovers_a_killed_native_request(tmp_path, monkeypatch, 
                 release.set()
         turn.load()
         original_cursor = turn.tail
-        backend = ["--tui-backend", "avui"] if action == "retry" else ["--no-tui"]
-        with Peer([*command, *backend], env, tmp_path, 55, tmp_path / "recovery.log") as peer:
-            peer.terminal(b"Enter sends" if action == "retry" else b"wairu [")
+        avui = action == "retry" or picker
+        backend = ["--tui-backend", "avui"] if avui else ["--no-tui"]
+        ready = b"Enter sends" if avui else b"wairu ["
+        down, enter = b"\x1b[B", b"\r"
+        with Peer([*command, *backend], env, tmp_path, 70, tmp_path / "recovery.log") as peer:
+            peer.terminal(ready)
             if action == "retry":
-                peer.send(f"/retry-provider {original_cursor}\r".encode())
-                peer.terminal(b"Use /recovery to inspect the exact cursor first.")
-                peer.send(b"/recovery\r")
-                peer.terminal(f"/retry-provider {original_cursor} authorizes one resend".encode())
+                if picker:
+                    peer.send(b"/recovery pick\r")
+                    peer.terminal(b"Review provider resend")
+                    peer.send(enter)
+                    peer.terminal(b"The earlier request may have incurred charges.")
+                    peer.send(b"\x1b")
+                    peer.terminal(b"Resume saved turn")
+                    assert len(script.requests) == 2
+                    turn.load()
+                    assert turn.tail == original_cursor and not turn.pending_provider_retry
+                    peer.send(enter)
+                    peer.terminal(b"Authorize one resend")
+                else:
+                    peer.send(f"/retry-provider {original_cursor}\r".encode())
+                    peer.terminal(b"Use /recovery to inspect the exact cursor first.")
+                    peer.send(b"/recovery\r")
+                    peer.terminal(f"/retry-provider {original_cursor} authorizes one resend".encode())
 
                 asyncio.run(turn.add("recovery.blocked", "fixture-review", state="provider_outcome_unknown",
                                      detail="The fixture owner recorded a new inspection."))
-                peer.send(f"/retry-provider {original_cursor}\r".encode())
+                peer.send(down + enter if picker else f"/retry-provider {original_cursor}\r".encode())
                 peer.terminal(b"Turn changed.")
                 assert len(script.requests) == 2
 
-                peer.send(b"/recovery\r")
-                peer.terminal(f"/retry-provider {turn.tail} authorizes one resend".encode())
-                peer.send(f"/retry-provider {turn.tail}\r".encode())
+                if picker:
+                    peer.send(b"\x1b")
+                    peer.terminal(b"Refresh recovery")
+                    peer.send(down * 3 + enter)
+                    peer.terminal(b"Last recovery stop")
+                    peer.send(enter)
+                    peer.terminal(b"Authorize one resend")
+                    peer.send(down + enter)
+                else:
+                    peer.send(b"/recovery\r")
+                    peer.terminal(f"/retry-provider {turn.tail} authorizes one resend".encode())
+                    peer.send(f"/retry-provider {turn.tail}\r".encode())
                 peer.terminal(b"Resend authorized")
                 turn.load()
                 assert turn.pending_provider_retry and len(script.requests) == 2
-                peer.send(b"/resume-turn\r")
+                peer.send(enter if picker else b"/resume-turn\r")
                 peer.terminal(b"Reopening recorded turn")
                 peer.terminal(success.encode())
                 deadline = time.monotonic() + 15
@@ -140,25 +167,37 @@ def test_owner_terminal_recovers_a_killed_native_request(tmp_path, monkeypatch, 
                 assert f"Job {job}, member 2, generation 1: completed" in message
                 assert "member 1, generation 1" not in message
             else:
-                peer.send(b"/archive-review\r")
-                peer.terminal(b"Unconfirmed model step 1.")
-                peer.terminal(f"/archive {original_cursor} continues from the verified prefix.".encode())
-                peer.terminal(b"wairu [")
-                peer.send(f"/archive {original_cursor}\r".encode())
-                peer.terminal(b"Turn archived.")
-                peer.terminal(b"wairu [")
+                if picker:
+                    peer.send(b"/recovery pick\r")
+                    peer.terminal(b"Review archive")
+                    peer.send(down * 2 + enter)
+                    peer.terminal(b"Workspace effects stay in place.")
+                    peer.terminal(b"Unconfirmed model step 1.")
+                    assert len(script.requests) == 2
+                    peer.send(down + enter)
+                else:
+                    peer.send(b"/archive-review\r")
+                    peer.terminal(b"Unconfirmed model step 1.")
+                    peer.terminal(f"/archive {original_cursor} continues from the verified prefix.".encode())
+                    peer.terminal(ready)
+                    peer.send(f"/archive {original_cursor}\r".encode())
+                peer.terminal(b"The next prompt uses" if picker else b"Turn archived.")
+                if picker:
+                    peer.send(b"\x1b")
+                peer.terminal(ready)
                 turn.load()
                 assert turn.archived and turn.archived["message_count"] >= 2
                 archived_tail = turn.tail
-                peer.send(f"/archive {original_cursor}\r".encode())
-                peer.terminal(b"Turn archived.")
-                peer.terminal(b"wairu [")
+                if not picker:
+                    peer.send(f"/archive {original_cursor}\r".encode())
+                    peer.terminal(b"Turn archived.")
+                    peer.terminal(ready)
                 turn.load()
                 assert turn.tail == archived_tail
                 assert len(script.requests) == 2
                 peer.send(b"Continue from the verified fixture.\r")
                 peer.terminal(success.encode())
-                peer.terminal(b"wairu [")
+                peer.terminal(b"turn 2" if picker else ready)
                 messages = script.requests[-1]["body"]["messages"]
                 assert any(message["content"] == baseline_prompt for message in messages)
                 assert all(message["content"] != stalled_prompt for message in messages)

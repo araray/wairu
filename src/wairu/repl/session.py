@@ -1060,7 +1060,8 @@ class REPLSession:
         if error.state == "provider_outcome_unknown":
             if attempt and attempt.status_code is not None and attempt.status_code >= 400:
                 detail = self._format_llm_error(error, attempt)
-            detail += " Use /recovery to inspect the saved request."
+            command = "/recovery pick" if getattr(self._ui, "has_recovery_picker", False) is True else "/recovery"
+            detail += f" Use {command} to inspect the saved request."
         elif error.state == "outcome_unknown":
             detail += " Use /archive-review to inspect the verified prefix and outstanding effects."
         message = f"{error.state}: {detail}"
