@@ -193,7 +193,9 @@ def test_installed_lite_uses_dependent_steps_with_the_shipped_profile(tmp_path, 
 
         if transport == "profile-stream":
             before = len(script.requests)
-            with Peer([*command, "--continue"], env, workspace, 90, tmp_path / "continued.log") as peer:
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+            [pending] = journal.streams(str(workspace), "coding")
+            with Peer([*command, "--session", pending["parent"]], env, workspace, 90, tmp_path / "continued.log") as peer:
                 peer.terminal(b"/allow 1")
                 assert len(script.requests) == before == 2
                 peer.send(b"/trace latest\r")

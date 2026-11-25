@@ -172,6 +172,7 @@ either terminal. Use `/image clear` first if you have staged unsent images.
 
 ```sh
 wairu --continue
+wairu --resume "$session_id"
 wairu session list --limit 20
 wairu session search 'parser update' --role assistant --since 2026-01-01
 wairu session show "$session_id"
@@ -184,6 +185,11 @@ settled reply from the journal. It uses the saved Lite conversation's route
 and spending settings. Use `wairu run --continue` to pass options such as
 `--tui-backend avui` or `--trace-dir`. If this workspace has no recorded
 conversations, start one with `wairu run --record-turns`.
+
+`--resume SESSION_ID` opens the exact recorded conversation from `wairu session list`
+in the current workspace, even when another conversation is newer. Use
+`wairu run --resume SESSION_ID` to pass terminal or trace options. The top-level
+`wairu --session SESSION_ID` is an alias.
 
 If the provider client is unavailable, Wairu can still display and export the
 settled prompts, replies, and delivered steering recorded for the selected
@@ -534,9 +540,11 @@ durable state. Model call numbers restart in each file. When Wairu cannot open
 the trace file, it reports the capture failure and continues recording the turn
 in its journal.
 
-Use `/trace "PATH"` to open a capture from either composer. Preparation
-fingerprints support comparisons inside one file. To share a report with
-turn IDs and context fingerprints removed, use `wairu trace export "$capture"
+Use `/trace recent` to list the conversation's registered captures, then
+`/trace latest` or `/trace open CAPTURE_ID` to inspect one after reopening
+the conversation. Use `/trace "PATH"` to open a capture by file path.
+Preparation fingerprints support comparisons inside one file. To share a
+report with turn IDs and context fingerprints removed, use `wairu trace export "$capture"
 --profile shareable --output "$report"`.
 
 #### Save a conversation handoff

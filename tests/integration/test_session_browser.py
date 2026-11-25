@@ -17,6 +17,9 @@ def test_installed_avui_reopens_recorded_display_while_provider_is_unavailable(t
     import replacement as fixture
     from replacement_interactive import Peer
 
+    from tests.unit.test_session_history import add_turn
+    from wairu.sessions.journal import SessionJournal
+
     entry = Path(sys.executable).with_name("wairu")
     if not entry.is_file():
         pytest.skip("Requires the installed Wairu entry point")
@@ -62,8 +65,10 @@ def test_installed_avui_reopens_recorded_display_while_provider_is_unavailable(t
             assert peer.process.wait(timeout=15) == 0
 
         before = len(script.requests)
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        add_turn(journal, "newer", "An unrelated task", "Unrelated answer", workspace=str(workspace))
         del env["OFFLINE_TRANSCRIPT_FIXTURE_KEY"]
-        with Peer([*command, "--continue"], env, workspace, 70, tmp_path / "offline.log") as peer:
+        with Peer([*command, "--resume", "orchid"], env, workspace, 70, tmp_path / "offline.log") as peer:
             peer.terminal(answers[0].encode())
             peer.terminal(answers[1].encode())
             peer.send(b"/status providers deepseek\r")

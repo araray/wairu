@@ -105,6 +105,7 @@ def run_command(
     trace_http_bodies: int | None = None,
     trace_worker_http_bodies: int | None = None,
     continue_session: bool = False,
+    resume_session: str | None = None,
 ) -> None:
     """
     Start Wairu in interactive REPL mode.
@@ -127,23 +128,40 @@ def run_command(
             repl_routing → auto, else lite). Switchable at runtime via /engine.
         record_turns: Override the interactive profile's Lite recording setting.
         continue_session: Reopen the latest recorded conversation in this workspace.
+        resume_session: Reopen a recorded conversation by ID in this workspace.
     """
-    if continue_session:
+    if continue_session or resume_session is not None:
         from wairu.sessions.journal import default_journal
-        from wairu.sessions.session_history import browse_sessions
+        from wairu.sessions.session_history import UnknownRecordedSession, browse_sessions, select_session
 
+        if continue_session and resume_session is not None:
+            raise ConfigurationError("Use either --continue or --resume.")
+        selector = "--continue" if continue_session else "--resume"
         if session is not None or resume_turn is not None:
-            raise ConfigurationError("--continue conflicts with --session and --resume-turn.")
+            raise ConfigurationError(f"{selector} conflicts with --session and --resume-turn.")
         if record_turns is False or (engine is not None and normalize_engine(engine) != "lite"):
-            raise ConfigurationError("--continue requires recorded Lite. Omit --no-record-turns and choose the Lite engine.")
+            raise ConfigurationError(
+                f"{selector} requires recorded Lite. Omit --no-record-turns and choose the Lite engine."
+            )
         if any(value is not None for value in (provider, model, persona, budget, pool)):
-            raise ConfigurationError("--continue loads the saved conversation. Omit route, persona, and budget options.")
-        workspace = str(Path.cwd().resolve())
-        recent = browse_sessions(default_journal(), workspace, limit=1)["sessions"]
-        if not recent:
-            raise ConfigurationError("No recorded conversations in this workspace. Start with wairu run --record-turns.")
-        [selected] = recent
-        session, resume_turn = selected["session_id"], selected["resume_turn_id"]
+            raise ConfigurationError(
+                f"{selector} loads the saved conversation. Omit route, persona, and budget options."
+            )
+        journal, workspace = default_journal(), str(Path.cwd().resolve())
+        if resume_session is not None:
+            try:
+                selection = select_session(journal, workspace, resume_session)
+            except UnknownRecordedSession as exc:
+                raise ConfigurationError(f"{exc}. Use wairu session list to find a session ID.") from None
+        else:
+            recent = browse_sessions(journal, workspace, limit=1)["sessions"]
+            if not recent:
+                raise ConfigurationError(
+                    "No recorded conversations in this workspace. Start with wairu run --record-turns."
+                )
+            [latest] = recent
+            selection = SessionSelection(latest["session_id"], latest["resume_turn_id"])
+        session, resume_turn = selection.session_id, selection.turn_id
         engine, record_turns = "lite", True
 
     if record_turns is False and resume_turn is not None:

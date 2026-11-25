@@ -181,14 +181,60 @@ class TestRunCommand:
         run.assert_not_awaited()
         assert not default_journal().path.exists()
 
+    @pytest.mark.parametrize("flags", [["--resume"], ["--session"], ["-S"], ["run", "--resume"]])
+    def test_resume_selects_the_exact_pending_conversation(self, tmp_path, monkeypatch, flags):
+        from tests.unit.test_session_history import add_turn
+        from wairu.sessions.journal import default_journal
+
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.chdir(tmp_path)
+        journal = default_journal()
+        workspace = str(tmp_path.resolve())
+        pending = add_turn(journal, "earlier", "Saved pending request", workspace=workspace)
+        add_turn(journal, "newer", "Newer request", "Newer reply", workspace=workspace)
+        add_turn(journal, "earlier", "Other checkout", workspace=str(tmp_path / "foreign"))
+        run = AsyncMock(return_value=None)
+        monkeypatch.setattr("wairu.cli.commands.run._run_interactive", run)
+        trace = ["--trace-dir", str(tmp_path)] if flags[0] == "run" else []
+
+        result = runner.invoke(app, [*flags, "earlier", *trace], catch_exceptions=False)
+
+        assert result.exit_code == 0, result.output
+        run.assert_awaited_once()
+        options = run.await_args.kwargs
+        assert (options["session_id"], options["resume_turn"]) == ("earlier", pending)
+        assert options["engine"] == "lite" and options["record_turns"] is True
+        if trace:
+            assert options["trace_dir"] == tmp_path
+
+    def test_resume_rejects_session_ids_from_other_workspaces(self, tmp_path, monkeypatch):
+        from tests.unit.test_session_history import add_turn
+        from wairu.sessions.journal import default_journal
+
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.chdir(tmp_path)
+        add_turn(default_journal(), "foreign", "Other checkout", workspace=str(tmp_path / "foreign"))
+        run = AsyncMock(return_value=None)
+        monkeypatch.setattr("wairu.cli.commands.run._run_interactive", run)
+
+        result = runner.invoke(app, ["--resume", "foreign"])
+
+        assert result.exit_code == 1 and "Unknown recorded session in this workspace" in str(result.exception)
+        run.assert_not_awaited()
+
     @pytest.mark.parametrize(("flags", "message"), [
         (["--continue", "-p", "new task"], "Use wairu --continue on its own"),
         (["run", "--continue", "--session", "named"], "--continue conflicts with --session"),
         (["run", "--continue", "--no-record-turns"], "--continue requires recorded Lite"),
         (["run", "--continue", "--engine", "darwin"], "--continue requires recorded Lite"),
         (["run", "--continue", "--model", "auto"], "Omit route, persona, and budget options"),
+        (["--resume", "saved", "--continue"], "Use either --continue or --resume."),
+        (["--resume", "saved", "-p", "new task"], "Use wairu --resume SESSION_ID on its own"),
+        (["run", "--resume", "saved", "--session", "other"], "--resume conflicts with --session"),
+        (["run", "--resume", "saved", "--no-record-turns"], "--resume requires recorded Lite"),
+        (["run", "--resume", "saved", "--provider", "other"], "Omit route, persona, and budget options"),
     ])
-    def test_continue_rejects_overrides_incompatible_with_the_saved_turn(self, flags, message):
+    def test_resume_selectors_reject_overrides_incompatible_with_the_saved_turn(self, flags, message):
         result = runner.invoke(app, flags)
 
         assert result.exit_code != 0 and message in f"{result.output}\n{result.exception}"
