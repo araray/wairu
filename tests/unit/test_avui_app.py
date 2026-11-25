@@ -662,7 +662,11 @@ async def test_tasks_opens_worker_and_live_job_output_during_an_approval(tmp_pat
         await run
 
 
-async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_error(tmp_path, monkeypatch):
+@pytest.mark.parametrize("worker_choices", [False, True])
+async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_error(tmp_path, monkeypatch, worker_choices):
+    from avui.runtime import Event
+
+    from wairu.repl.route_picker import ProviderChoice, RouteChoice
     from wairu.sessions.process_jobs import ProcessJobs
 
     monkeypatch.chdir(tmp_path)
@@ -688,9 +692,31 @@ async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_e
 
     session = Session()
     session._swarm = SimpleNamespace(enabled=True, budget_id="inherited-budget")
+    if worker_choices:
+        from wairu.tui import route_picker
+
+        async def providers(_session):
+            return [ProviderChoice("review", "environment")]
+
+        async def prepare(_session, provider, *, detached):
+            assert provider == "review" and detached
+
+        monkeypatch.setattr(route_picker, "provider_choices", providers)
+        monkeypatch.setattr(route_picker, "prepare_provider_selection", prepare)
+        monkeypatch.setattr(route_picker, "route_candidates", lambda *_args, **_kwargs: ["gateway/worker-model"])
+        monkeypatch.setattr(route_picker, "discovered_models", lambda *_args: set())
+        monkeypatch.setattr(route_picker, "catalog_status", lambda *_args: None)
+        monkeypatch.setattr(route_picker, "detached_route_choice",
+                            lambda _session, provider, model, **_: RouteChoice(provider, model))
+        monkeypatch.setattr("wairu.sessions.swarm_roles.worker_catalog", lambda _: [{"id": "pack/roles/reviewer"}])
+        monkeypatch.setattr("wairu.sessions.swarm_roles.bind_worker",
+                            lambda _, role: SimpleNamespace(descriptor=SimpleNamespace(id=role), sha256="1" * 64))
     backend = HeadlessBackend(HeadlessConfig(Size(100, 24)))
     host = WairuAvui(session, backend)
     run = asyncio.create_task(host.run())
+    def key(value):
+        host.surface.tree.router.dispatch_input(Event("input.key.pressed", source="test", payload={"key": value}))
+
     try:
         await wait_for(lambda: host.composer.tree is not None)
         host.composer.set_text("/swarm launch --role reviewers/regression")
@@ -706,6 +732,31 @@ async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_e
         assignments = ("Inspect 'quoted input'.\nCheck the next line too.", "Review 検証 in src/one file.py.")
         draft = "\n \n".join(assignments)
         view.editor.set_text(draft)
+        expected = {"model": "openrouter/thinkingmachines/inkling-2-mini", "role": "reviewers/regression"}
+        if worker_choices:
+            key("F2")
+            await wait_for(lambda: host.surface.tree.focused_widget is view.roster)
+            key("Enter")
+            await wait_for(lambda: "Choose a worker provider" in backend.plain_text())
+            key("Enter")
+            await wait_for(lambda: "Choose a model on review" in backend.plain_text())
+            key("Enter")
+            await wait_for(lambda: view.model_picker is None and "review:gateway/worker-model" in backend.plain_text())
+            key("F3")
+            await wait_for(lambda: "Choose role for worker 1" in backend.plain_text())
+            view.roster.move_cursor(2)
+            key("Enter")
+            await wait_for(lambda: "pack/roles/reviewer" in backend.plain_text() and view.role_target is None)
+            key("Esc")
+            await wait_for(lambda: host.surface.tree.focused_widget is view.editor)
+            assert view.editor.value == draft
+            assignments = assignments[::-1]
+            draft = "\n \n".join(assignments)
+            view.editor.set_text(draft)
+            expected = {
+                "member_models": ["openrouter/thinkingmachines/inkling-2-mini", "review/gateway/worker-model"],
+                "member_roles": ["reviewers/regression", "pack/roles/reviewer@" + "1" * 64],
+            }
         assert view.editor.submit()
         await wait_for(lambda: "Queue acknowledgment unavailable" in backend.plain_text()
                        and not view.editor.submission_pending)
@@ -717,7 +768,7 @@ async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_e
         assert owner == session.session_id and "--budget=inherited-budget" in argv
         assert options["swarm_input"] == {
             "description": "Operator review", "prompt_template": "{{item}}", "items": list(assignments),
-            "model": "openrouter/thinkingmachines/inkling-2-mini", "role": "reviewers/regression",
+            **expected,
         }
         assert not any("quoted input" in part or "one file.py" in part for part in argv)
     finally:

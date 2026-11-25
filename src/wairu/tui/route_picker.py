@@ -22,6 +22,7 @@ from wairu.repl.route_picker import (
     apply_worker_route,
     close_provider_draft,
     current_route,
+    detached_route_choice,
     effort_choices,
     matching_model_ids,
     prepare_provider_selection,
@@ -108,11 +109,13 @@ class _ModelSearch(TextInput):
 
 
 class RoutePicker:
-    def __init__(self, session, close, *, provider_only=False, worker=False, start_add=False, provider=None):
+    def __init__(self, session, close, *, provider_only=False, worker=False, start_add=False, provider=None,
+                 assignment=False):
         self.session = session
         self.close = close
         self.provider_only = provider_only
         self.worker = worker
+        self.assignment = assignment
         self.pending = None
         self.draft_client = None
         self.title = Label("")
@@ -151,7 +154,7 @@ class RoutePicker:
         entries = [*choices]
         if back:
             entries.append(("Back", back))
-        entries.append(("Return to chat", partial(self.close, None)))
+        entries.append(("Return to assignments" if self.assignment else "Return to chat", partial(self.close, None)))
         self.list.clear_filter()
         self.list.actions = [partial(self._activate, callback) for _, callback in entries]
         self.list.model.replace_all([
@@ -179,14 +182,15 @@ class RoutePicker:
 
     async def _show_providers(self):
         current = worker_route_text(self.session) if self.worker else current_route(self.session)
-        target = "worker provider" if self.worker else "provider"
+        target = "worker provider" if self.worker or self.assignment else "provider"
         try:
             await self.close_draft()
             rows = await provider_choices(self.session)
             choices = [(str(row), partial(self.select_provider, row.name)) for row in rows]
-            if not self.worker:
+            if not self.worker and not self.assignment:
                 choices.append(("Add OpenAI-compatible endpoint", self.add_endpoint))
-            subdued = {i for i, row in enumerate(rows) if row.needs_key or row.credential == "external setup"}
+            subdued = {i for i, row in enumerate(rows) if row.needs_key or row.credential == "external setup"
+                       or (self.assignment and row.credential == "session key")}
             self._menu(f"Choose a {target} · {current}" if choices else "No configured providers · Check /auth",
                        choices, subdued=subdued)
         except ValueError as exc:
@@ -254,7 +258,7 @@ class RoutePicker:
 
     async def _prepare_provider(self, provider):
         try:
-            self.draft_client = await prepare_provider_selection(self.session, provider)
+            self.draft_client = await prepare_provider_selection(self.session, provider, detached=self.assignment)
             self.models(provider)
         except ValueError as exc:
             self.hint.set_text(str(exc))
@@ -332,6 +336,9 @@ class RoutePicker:
             self.pending = None
 
     def select_model(self, provider, model):
+        if self.assignment:
+            self.close(detached_route_choice(self.session, provider, model, draft_client=self.draft_client))
+            return
         if self.worker:
             self.apply(provider, model, "default")
             return

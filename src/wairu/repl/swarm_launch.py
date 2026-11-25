@@ -73,11 +73,15 @@ def _conversation_route(session) -> str | None:
     return None
 
 
-def _inline_submission(flags, default_route, tasks):
+def _inline_submission(flags, default_route, tasks, *, member_models=None, member_roles=None):
     args = {"description": "Operator review", "prompt_template": "{{item}}", "items": list(tasks)}
-    if flags.role is not None:
+    if member_roles is not None:
+        args["member_roles"] = member_roles
+    elif flags.role is not None:
         args["role"] = flags.role
-    if flags.model and len(flags.model) > 1:
+    if member_models is not None:
+        args["member_models"] = member_models
+    elif flags.model and len(flags.model) > 1:
         args["member_models"] = flags.model
     elif flags.model or flags.preset is None:
         route = flags.model[0] if flags.model else default_route
@@ -169,8 +173,17 @@ class OperatorSwarmLaunch:
     def guided(self):
         return self.flags.manifest is None and self.flags.task is None
 
-    def queue(self, assignments=None) -> str:
-        if (assignments is not None) != self.guided:
+    def models_for(self, count):
+        if self.flags.model and len(self.flags.model) > 1:
+            if len(self.flags.model) != count:
+                raise ValueError("Supply one --model for all assignments or one for each assignment.")
+            return list(self.flags.model)
+        return [(self.flags.model or [self.default_route])[0]] * count
+
+    def queue(self, assignments=None, *, member_models=None, member_roles=None) -> str:
+        if (assignments is not None) != self.guided or (
+            not self.guided and (member_models is not None or member_roles is not None)
+        ):
             raise ValueError(_LAUNCH_USAGE)
         path = None
         if self.flags.manifest:
@@ -180,7 +193,7 @@ class OperatorSwarmLaunch:
             args = read_submission(path, preset=self.flags.preset)
         else:
             tasks = assignments if self.guided else self.flags.task
-            args = _inline_submission(self.flags, self.default_route, tasks)
+            args = _inline_submission(self.flags, self.default_route, tasks, member_models=member_models, member_roles=member_roles)
         jobs = ProcessJobs(default_journal(), self.workspace, self.owner)
         submission = OperatorSubmission.bind(jobs.workspace, self.request, args, self.budget)
 

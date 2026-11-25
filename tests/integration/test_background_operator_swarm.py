@@ -318,6 +318,80 @@ def test_avui_background_swarm_transfers_no_parent_context_and_survives_quit(tmp
     assert len(script.requests) == (7 if inline else 6) and not script.failures
 
 
+def test_avui_guided_swarm_picks_each_workers_route_and_role_in_the_draft(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    class Review(Script):
+        def __init__(self, assignment):
+            super().__init__()
+            self.assignment = assignment
+
+        def answer(self, body):
+            assert self.assignment in body["messages"][-1]["content"]
+            return "Verified the assigned source. GOAL_COMPLETE"
+
+    primary, alternative = Review("Check the parser"), Review("Check the serializer")
+    with replacement.serve(primary) as base, replacement.serve(alternative) as alternate_base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1")
+        profile = tmp_path / "wairu.toml"
+        with profile.open("a") as settings:
+            settings.write(
+                '\n[providers.review-backend]\ntype="deepseek"\n'
+                f'base_url="{alternate_base}/v1"\napi_key="{replacement.KEY}"\n'
+                f'default_model="{replacement.MODEL}"\nthinking="disabled"\n'
+            )
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        jobs = ProcessJobs(journal, tmp_path, "owner")
+        command = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--session", "owner",
+                   "--provider", "deepseek", "--model", replacement.MODEL, "--tui-backend", "avui"]
+        with Peer(command, env, tmp_path, 100, tmp_path / "guided-workers.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(f"/swarm launch --model review-backend:{replacement.MODEL}\r".encode())
+            peer.terminal(b"Launch review swarm")
+            peer.send(b"\x1b[200~Check the parser\n\nCheck the serializer\x1b[201~")
+            peer.terminal(b"Check the serializer")
+            peer.send(b"\x1bOQ")  # F2
+            peer.terminal(b"Review swarm workers")
+            peer.send(b"\r")
+            peer.terminal(b"Choose a worker provider")
+            peer.send(b"\r")
+            peer.terminal(b"model on deepseek")
+            peer.send(b"\r")
+            peer.terminal(f"1 \u00b7 deepseek:{replacement.MODEL}".encode())
+            peer.send(b"\x1bOR")  # F3
+            peer.terminal(b"Choose role for worker 1")
+            peer.send(b"\x1b[B\x1b[B\r")
+            peer.terminal(b"Review swarm workers")
+            peer.send(b"\x1b")
+            peer.terminal(b"1 with worker choices")
+            assert not jobs.list() and not primary.requests and not alternative.requests
+            peer.send(b"\r")
+            peer.terminal(b"Background swarm")
+            [job] = jobs.list()
+            deadline = time.monotonic() + 30
+            while (finished := jobs.inspect(job["id"]))["state"] in ACTIVE_JOB_STATES:
+                assert time.monotonic() < deadline
+                time.sleep(.025)
+            assert finished["returncode"] == 0, jobs.read(job["id"], "stderr", 0, 4096)
+            roster = read_swarm(journal, jobs.workspace, job["swarm_batch"])
+            first, second = roster["members"]
+            assert first["requested_route"]["instance"] == "deepseek"
+            assert second["requested_route"]["instance"] == "review-backend"
+            assert first["role"]["id"] in {ROLE, "wairu/subagents/roles/recovery"}
+            assert len(first["role"]["sha256"]) == 64 and "role" not in second
+            assert all(member["state"] == "completed" for member in roster["members"])
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+    assert len(primary.requests) == len(alternative.requests) == 1
+    assert not primary.failures and not alternative.failures
+
+
 @pytest.mark.parametrize("backend", ["avui", "classic"])
 def test_background_launch_inherits_the_active_swarm_budget_before_dispatch(tmp_path, monkeypatch, backend):
     if backend == "avui":

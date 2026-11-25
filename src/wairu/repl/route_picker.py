@@ -119,12 +119,15 @@ async def provider_choices(session) -> list[ProviderChoice]:
     return sorted(choices, key=lambda row: row.needs_key or row.credential == "external setup")
 
 
-async def ensure_provider_credential(session, name: str) -> None:
+async def ensure_provider_credential(session, name: str, *, detached=False) -> None:
     """Only enter the hidden credential workflow when the user selects this provider."""
     from wairu.credentials import credential_states, register_provider_credential
 
-    if (await asyncio.to_thread(credential_states, session)).get(name) in NEEDS_PROVIDER_KEY:
-        saved, message = await register_provider_credential(session, name, allow_session=True)
+    source = (await asyncio.to_thread(credential_states, session)).get(name)
+    if detached and source == "session key":
+        raise ValueError(f"Save this provider key with /auth save {name} before using it for a detached worker.")
+    if source in NEEDS_PROVIDER_KEY:
+        saved, message = await register_provider_credential(session, name, allow_session=not detached)
         if not saved:
             entry = configured_credential_env(session, name) if message != "Credential setup cancelled." else None
             raise ValueError(message + (f" You can export {entry} and reopen Wairu." if entry else ""))
@@ -136,13 +139,13 @@ def configured_credential_env(session, name: str) -> str | None:
     return provider_credential_env(session, name)
 
 
-async def prepare_provider_selection(session, provider: str):
+async def prepare_provider_selection(session, provider: str, *, detached=False):
     """Load a catalog for a selected provider while the current route stays active."""
     from wairu.credentials import compatible_provider_needs_key, require_compatible_provider_key
 
     if provider not in route_candidates(session):
         raise ValueError("Unknown provider instance. Check /provider list.")
-    await ensure_provider_credential(session, provider)
+    await ensure_provider_credential(session, provider, detached=detached)
     llm = getattr(session, "_llmcore", None)
     if llm is None:
         return await _new_client(session, provider, None)
@@ -389,6 +392,15 @@ def _validate_route(session, llm, previous, provider, model, effort) -> RouteCho
         if effort not in choices:
             raise ValueError(f"Choose an effort offered for this model ({', '.join(choices)}).")
     return RouteChoice(provider, model, effort)
+
+
+def detached_route_choice(session, provider: str, model: str, *, draft_client=None) -> RouteChoice:
+    """Check a worker's text model with the picker client and leave the chat route in place."""
+    llm = draft_client if draft_client is not None else session._llmcore
+    if llm is None or not MODEL_ID.fullmatch(model):
+        raise ValueError("Choose a configured provider and a valid model ID.")
+    route = RouteChoice(provider, model)
+    return _validate_route(session, llm, route, provider, model, "default")
 
 
 def route_request(llm, provider: str, model: str, effort: str | None = None, *, listed_effort=False) -> dict[str, Any]:

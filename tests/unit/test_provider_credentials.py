@@ -330,6 +330,18 @@ def test_background_recovery_checks_saved_pool_instances(vault, session, monkeyp
     assert vault.reads == []
 
 
+async def test_detached_model_picker_requires_a_keyring_or_environment_source(vault, session, monkeypatch):
+    from wairu.repl.route_picker import ensure_provider_credential
+
+    keys = session._session_provider_keys = credentials.SessionProviderKeys()
+    keys.put(credentials._binding("openai", "openai", {}), "fixture-session-key")
+    with pytest.raises(ValueError, match="/auth save openai"):
+        await ensure_provider_credential(session, "openai", detached=True)
+    session._ui.prompt_provider_secret.assert_not_awaited()
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-exported-key")
+    await ensure_provider_credential(session, "openai", detached=True)
+
+
 def test_background_review_recovery_reuses_receipt_before_checking_credentials(vault, session, tmp_path, monkeypatch):
     import sys
     from uuid import uuid4

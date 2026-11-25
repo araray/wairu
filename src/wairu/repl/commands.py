@@ -1708,10 +1708,10 @@ class REPLCommandHandler:
         "swarm",
         help=(
             "Review with parallel workers in one turn. /swarm TASK\n"
-            "/swarm launch --manifest PATH [--budget ID] [--preset NAME] [--request-id UUID]\n"
-            '/swarm launch --task "PROMPT" --task "PROMPT" [--model INSTANCE:MODEL ...] [--role ROLE]\n'
             "/swarm launch --manifest PATH [--preset NAME]\n"
+            '/swarm launch --task "PROMPT" --task "PROMPT" [--model INSTANCE:MODEL ...] [--role ROLE]\n'
             "/swarm launch [--model INSTANCE:MODEL ... | --preset NAME]    Open an AVUI assignment draft\n"
+            "Press F2 in the draft to choose each worker's model and role when using explicit routes.\n"
             "All launch forms accept --budget ID and --request-id UUID. The AVUI draft also accepts --role ROLE.\n"
             '/swarm follow WORKER "INSTRUCTION" [--request-id UUID]\n'
             "/swarm retry BATCH --generation G --member N [--retry-unknown]    Retry owned background workers\n"

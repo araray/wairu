@@ -1217,6 +1217,13 @@ You can open the draft with `--model`, `--role`, `--preset`, `--budget` or
 `--request-id`. The draft keeps the launch options it opened with, and a
 queue error leaves the assignments available to edit or retry.
 
+Press F2 in the draft to see each assignment's worker model and role. Select a
+worker and press Enter to choose its provider and model, or F3 to choose a
+Grimoire role. Delete resets that worker to the launch defaults. Press Esc
+to return to the draft. Choices follow the exact assignment text when you
+reorder it. If you change an assignment's text, it uses the launch defaults
+until you select new choices. A worker preset supplies its own routes and roles.
+
 Each `--task` supplies one worker's full assignment. By default they use the
 conversation's selected model route. Pass `--model INSTANCE:MODEL` once for
 all tasks, or repeat it once per task in the same order. `--role ROLE` applies
