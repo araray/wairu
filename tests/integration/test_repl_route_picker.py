@@ -262,6 +262,74 @@ async def test_session_key_reaches_the_installed_http_adapter(tmp_path, monkeypa
         assert not fake.failures
 
 
+@pytest.mark.parametrize("degraded_startup", [False, True])
+async def test_vllm_refresh_keeps_context_limits_on_the_serving_adapter(tmp_path, monkeypatch, degraded_startup):
+    model = "team/unknown-chat"
+    requests = []
+    listing_available = True
+    windows = {"/v1/models": 32768, "/second/v1/models": 16384}
+
+    class Handler(replacement.BaseHTTPRequestHandler):
+        def parse_request(self):
+            if not super().parse_request():
+                return False
+            if self.command != "GET":
+                return True
+            requests.append(self.path)
+            assert self.headers.get("Authorization") == "Bearer test-key-loopback-only"
+            if listing_available:
+                body = {"data": [{"id": model, "max_model_len": windows[self.path]}]}
+                self.send(200, "application/json", json.dumps(body))
+            else:
+                self.send(503, "application/json", "{}")
+            return False
+
+    monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
+    fake = Script()
+    with replacement.serve(fake) as base:
+        startup = "offline-startup" if degraded_startup else "gateway"
+        config = setup_workspace(tmp_path, monkeypatch, base, startup=startup, name="gateway",
+                                 adapter="vllm", model=model)
+        with config.open("a") as file:
+            file.write(f'\n[providers.second]\ntype="vllm"\nbase_url="{base}/second/v1"\n'
+                       'api_key_env_var="WAIRU_PICKER_FIXTURE_KEY"\n')
+        session = REPLSession(config_path=config, provider=startup, enable_tui=False)
+        await session.initialize()
+        try:
+            if degraded_startup:
+                assert session._llmcore is None
+                pick = AsyncMock(side_effect=["gateway", ":refresh", model])
+                route = await choose_route(session, pick)
+                assert (route.provider, route.model) == ("gateway", model)
+            else:
+                previous = current_route(session)
+                assert "Window 4,096 tokens" in await session.inspect_context("Preview this draft.")
+                assert not requests
+                await session.process_input("/provider refresh gateway")
+                assert current_route(session) == previous
+            assert requests == ["/v1/models"]
+            assert "Window 32,768 tokens" in await session.inspect_context("Preview this draft.")
+
+            second = session._llmcore.get_provider("second")
+            default = second.default_model
+            await session.process_input("/provider refresh second")
+            assert session.provider == "gateway"
+            assert second.default_model == default and default != model
+            await session.process_input(f"/model second:{model}")
+            assert "Window 16,384 tokens" in await session.inspect_context("Preview this draft.")
+            await session.process_input(f"/model gateway:{model}")
+            assert "Window 32,768 tokens" in await session.inspect_context("Preview this draft.")
+            assert requests == ["/v1/models", "/second/v1/models"]
+            assert not fake.requests
+
+            listing_available = False
+            assert await session._run_cognitive_cycle("Reply with the fixture answer.") == "Wairu route verified."
+            assert "Window 32,768 tokens" in await session.inspect_context("")
+        finally:
+            await session.cleanup()
+    assert len(fake.requests) == 1 and fake.failures == []
+
+
 @pytest.mark.parametrize("transport", ["sdk", "httpx"])
 async def test_openrouter_chat_uses_the_catalog_of_its_configured_gateway(tmp_path, monkeypatch, transport):
     from llmcore.providers.openrouter_provider import OpenRouterProvider
@@ -950,7 +1018,8 @@ async def test_bulk_refresh_and_classic_picker_limit_requests_to_eligible_provid
     monkeypatch.setattr(model_catalog, "_fetch", fetch)
     result, = await model_catalog.refresh_catalogs(session)
     assert result.provider == "openrouter" and result.count == 1
-    fetch.assert_awaited_once_with("openrouter", {"type": "openrouter"}, session_keys=session._session_provider_keys)
+    fetch.assert_awaited_once_with("openrouter", {"type": "openrouter"}, client=session._llmcore,
+                                 session_keys=session._session_provider_keys)
     assert (await model_catalog.refresh_catalogs(session, "missing"))[0].problem.startswith("Credentials required")
     assert (await model_catalog.refresh_catalogs(session, "unsupported"))[0].problem.startswith("Live catalog is unavailable")
     assert fetch.await_count == 1

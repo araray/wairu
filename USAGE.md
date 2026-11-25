@@ -4014,6 +4014,13 @@ matching listing remains available. Listings fetched with a session-only key
 last until you exit Wairu. Refresh leaves the active route alone and does not
 send a chat request.
 
+For a loaded vLLM gateway, including one being selected in `/model`, refresh
+also gives llmcore the context window reported for each served model. Use
+`/context DRAFT` to see the window Wairu will use in its local preview. These
+limits belong to the individual gateway client and last until it closes.
+If you fetched a listing before opening the gateway, refresh it again after
+selecting it to load its context windows.
+
 When the native OpenRouter catalog declares effort levels, `/model` and
 `/effort` use those levels for the listed model, including models without a
 bundled card. A restored listing offers model IDs for selection. Refresh the

@@ -9,6 +9,7 @@ import os
 import re
 import time
 from collections.abc import Mapping
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -201,7 +202,22 @@ def _text_models(details, namespaces, *, native_openrouter):
     return models
 
 
-async def _fetch(name, settings, *, session_keys=None):
+def _runtime_vllm_provider(client, name, settings):
+    from wairu.credentials import compatible_provider_needs_key
+
+    if client is None or _adapter(name, settings) != "vllm" or name not in client.get_available_providers():
+        return None
+    from llmcore.providers.vllm_provider import VLLMProvider
+
+    instance = client.get_provider(name)
+    if (isinstance(instance, VLLMProvider)
+            and _catalog_scope(name, instance.config) == _catalog_scope(name, settings)
+            and not compatible_provider_needs_key(instance)):
+        return instance
+    return None
+
+
+async def _fetch(name, settings, *, client=None, session_keys=None):
     from llmcore.providers.base import adapter_name
     from llmcore.providers.openai_provider import OpenAIProvider
     from llmcore.providers.openrouter_provider import OPENROUTER_BASE_URL
@@ -211,11 +227,23 @@ async def _fetch(name, settings, *, session_keys=None):
     adapter = _adapter(name, settings)
     base_url = settings.get("base_url") or OPENROUTER_BASE_URL
     custom_openrouter = adapter == "openrouter" and base_url.rstrip("/") != OPENROUTER_BASE_URL.rstrip("/")
-    async with open_provider_instance(name, settings, session_keys=session_keys) as instance:
+    async with AsyncExitStack() as stack:
+        # vLLM stores reported model limits on the provider that fetched them.
+        runtime = _runtime_vllm_provider(client, name, settings)
+        instance = runtime
+        if instance is None:
+            instance = await stack.enter_async_context(open_provider_instance(name, settings, session_keys=session_keys))
         require_compatible_provider_key(instance)
         async with asyncio.timeout(_DISCOVERY_TIMEOUT):
-            # The native public OpenRouter catalog is independent of base_url.
-            if custom_openrouter:
+            if runtime is not None:
+                # vLLM can adopt the first listed model when no default was configured.
+                default_model = runtime.default_model
+                try:
+                    details = await runtime.get_models_details()
+                finally:
+                    runtime.default_model = default_model
+            elif custom_openrouter:
+                # The native public OpenRouter catalog is independent of base_url.
                 details = await OpenAIProvider.get_models_details(instance)
             else:
                 details = await instance.get_models_details()
@@ -241,6 +269,7 @@ async def refresh_catalogs(session, name: str | None = None, *, client=None) -> 
     if name is not None and not _INSTANCE.fullmatch(name):
         raise ValueError("Use /provider refresh [INSTANCE].")
     started_ns = time.time_ns()
+    client = client if client is not None else getattr(session, "_llmcore", None)
     try:
         config = _configured(await asyncio.to_thread(_catalog_config, session, client))
     except Exception:
@@ -267,7 +296,8 @@ async def refresh_catalogs(session, name: str | None = None, *, client=None) -> 
         async with batches:
             scope = _catalog_scope(provider, settings)
             try:
-                models = await _fetch(provider, settings, session_keys=getattr(session, "_session_provider_keys", None))
+                models = await _fetch(provider, settings, client=client,
+                                      session_keys=getattr(session, "_session_provider_keys", None))
             except TimeoutError:
                 return CatalogRefresh(provider, problem="Model listing timed out.")
             except Exception as exc:

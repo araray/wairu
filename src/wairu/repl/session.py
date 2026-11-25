@@ -1244,7 +1244,8 @@ class REPLSession:
             recorded=self._record_coding_turns, planning=planning, questions=questions,
             swarm_scope=swarm_scope, attachments=self._pending_attachments, handoff=handoff,
             guidance=guidance, omissions=omissions, automatic_handoff=automatic_handoff,
-            provider=route.provider if route else None, model=route.model if route else None, pool=pool,
+            provider=route.provider if route is not None else self.provider if self.manual_route else None,
+            model=route.model if route is not None else self.model if self.manual_route else None, pool=pool,
         )
         if pool is not None:
             return format_pool_context(pool.name, balance, details, tools=tools, omissions=omissions, show_text=show_text)
