@@ -1111,6 +1111,7 @@ async def test_pinned_review_with_native_tool_feedback_bypasses_the_default_pool
         assert all(
             m["last_service"]
             == {
+                "adapter_provider": "kimi",
                 "provider": "kimi",
                 "model": "kimi-fixture",
                 "reported_model": "kimi-fixture-revision",
@@ -1242,7 +1243,8 @@ async def test_continue_worker_and_spawn_fresh_peer_then_follow_stable_id_after_
             root_id,
         )
         denied = await swarm.dispatcher.run_turn("Delegate " + raw, "Parent role")
-        assert "duplicate" in denied.response_text.lower() and not denied.tools_executed
+        assert denied.tool_stop == "invalid_tool_proposal" and not denied.tools_executed
+        assert "invalid tool argument json" in denied.response_text.lower()
         approve.assert_awaited_once()
         assert len(sends) == count + 1
         current = await client.get_session(last["session_id"])
@@ -3977,9 +3979,10 @@ async def test_avui_builds_a_custom_priced_council_and_hands_off_the_exact_draft
 
     async def fill(value):
         editor = host.picker.editor
-        await until(lambda: not editor.submission_pending)
+        await until(lambda: editor.tree is not None and editor.tree.focused_widget is editor
+                    and not editor.submission_pending)
         editor.set_text(value)
-        assert editor.submit()
+        assert editor.submit(), (host.picker.title.text, host.picker.hint.text)
         await until(lambda: not editor.submission_pending)
 
     try:
