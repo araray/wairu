@@ -3739,6 +3739,17 @@ the selected and last observed routes, engine, workspace, context and session
 state. `/help` lists commands alphabetically and `/help model` shows the complete
 model command syntax.
 
+With an active workspace budget, `/status` and `/usage run` show available,
+held and settled USD. Held amounts distinguish reservations before dispatch,
+dispatched attempts awaiting a receipt, and attempts whose outcome was marked
+unknown. A dispatched hold can survive a process exit. Settled USD is
+calculated from the admitted rates and the saved usage receipt.
+
+`/usage session` also shows the conversation's recorded guarded coding spend
+across the budgets pinned when its turns opened. Each budget row shows that
+conversation's settled and held amounts. To inspect individual holds in the
+workspace ledger, use `wairu budget show BUDGET_ID --attempts`.
+
 Lite run and turn totals include the separate vision and native web search
 requests made by tools. Direct media requests without comparable token counts
 appear as unmetered. `/usage` and `/status` list the provider tools involved.

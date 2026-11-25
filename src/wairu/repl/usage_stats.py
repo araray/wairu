@@ -51,9 +51,10 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
         saved_id = _saved_session_id(session)
         darwin_id = f"repl-darwin-{parent}" if isinstance(parent, str) and parent else None
         workspace = str(Path.cwd().resolve())
-        lite, darwin, swarm, provider_tools, councils = await asyncio.gather(
+        lite, darwin, coding, swarm, provider_tools, councils = await asyncio.gather(
             _read_session(client, saved_id),
             _read_session(client, darwin_id if darwin_id != saved_id else None),
+            asyncio.to_thread(_saved_coding_rows, workspace, _text(parent)),
             asyncio.to_thread(_saved_swarm_rows, workspace, _text(parent)),
             _saved_provider_tool_rows(workspace, _text(parent), client),
             asyncio.to_thread(_saved_council_rows, workspace, _text(parent)),
@@ -66,12 +67,13 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
         darwin_calls = _darwin_calls(darwin)
         if darwin_calls:
             rows.extend(_saved_usage_rows("Saved Darwin phases", darwin_calls, client))
+        rows.extend(coding)
         rows.extend(swarm)
         rows.extend(provider_tools)
         rows.extend(councils)
     rows.extend(live)
     if budget:
-        rows.append(("Workspace spending · USD", await budget_balance(budget)))
+        rows.extend(await _workspace_budget_rows(budget))
     if scope in {"", "session"}:
         rows.append(("Last context", await _last_context(client, saved_id, workspace, _text(parent))))
         rows.append(("Provider quota", "Unavailable in local usage"))
@@ -151,6 +153,7 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
         rows.append(("Swarm", "On" if getattr(swarm, "enabled", False) is True else "Off"))
     if budget := _text(getattr(session, "_recorded_budget", None)):
         rows.append(("Spending budget", _display(budget)))
+        rows.extend(await _workspace_budget_rows(budget))
     if recorded:
         plan, pending = await asyncio.gather(
             _read(session, "_session_plan"), _read(session, "_pending_recorded_turn"),
@@ -175,20 +178,52 @@ async def _read_session(client, session_id):
     return await _read(client, "get_session", session_id) if session_id else None
 
 
-async def budget_balance(budget: str) -> str:
+async def _read_budget(budget: str) -> dict | None:
     from wairu.sessions.journal import default_journal
-    from wairu.sessions.spending import BudgetLedger, format_usd
+    from wairu.sessions.spending import BudgetLedger
 
     ledger = BudgetLedger(default_journal(), str(Path.cwd().resolve()))
     try:
-        balance = await asyncio.to_thread(ledger.status, budget)
+        return await asyncio.to_thread(ledger.status, budget)
     except (OSError, ValueError, sqlite3.Error) as exc:
         logger.debug("Workspace spending summary unavailable (%s)", type(exc).__name__)
+        return None
+
+
+def _format_balance(balance: dict | None) -> str:
+    from wairu.sessions.spending import format_usd
+
+    if balance is None:
         return "Unavailable in this workspace"
     detail = " · ".join(f"{format_usd(balance[key])} {key}" for key in ("available", "held", "settled"))
     if balance["quote_breached"]:
         detail += " · new requests frozen after provider overrun"
     return detail
+
+
+def _hold_rows(holds: dict, scope: str) -> Rows:
+    from wairu.sessions.spending import format_usd
+
+    rows = []
+    for state, label in (("reserved", "Reserved before dispatch"), ("started", "Dispatched, awaiting receipt"),
+                         ("unknown", "Outcome unknown")):
+        hold = holds[state]
+        if count := hold["attempts"]:
+            rows.append((f"{scope} · {label}", f"{format_usd(hold['ceiling'])} held · {count:,} "
+                         f"{'attempt' if count == 1 else 'attempts'}"))
+    return rows
+
+
+async def budget_balance(budget: str) -> str:
+    return _format_balance(await _read_budget(budget))
+
+
+async def _workspace_budget_rows(budget: str) -> Rows:
+    balance = await _read_budget(budget)
+    rows = [("Workspace spending · USD", _format_balance(balance))]
+    if balance is not None:
+        rows.extend(_hold_rows(balance["holds"], "Workspace"))
+    return rows
 
 
 async def _read(owner, method: str, *args):
@@ -487,6 +522,32 @@ async def _saved_provider_tool_rows(workspace: str, parent: str | None, client) 
     if total.reported_fees:
         rows.append(("Saved provider tool fees", f"${math.fsum(total.reported_fees):.6f} USD · {len(total.reported_fees):,}/{total.calls:,} reported"))
     rows.extend((f"Saved provider tools · {name}", summary(usage)) for name, usage in _named_routes(by_route))
+    return rows
+
+
+def _saved_coding_rows(workspace: str, parent: str | None) -> Rows:
+    if parent is None:
+        return []
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.spending import BudgetLedger, format_usd
+
+    try:
+        report = BudgetLedger(default_journal(), workspace).coding_usage(parent)
+    except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
+        logger.debug("Saved coding spending unavailable (%s)", type(exc).__name__)
+        return [("Saved coding spending", "Recorded coding spending could not be verified")]
+    if report is None:
+        return []
+
+    def totals(balance):
+        return f"{format_usd(balance['settled'])} settled · {format_usd(balance['held'])} held"
+
+    turns = report["turns"]
+    scope = f"{turns:,} {'turn' if turns == 1 else 'turns'} · {_records(report['attempts'])}"
+    rows = [("Saved coding spending · USD", f"{totals(report)} · {scope}")]
+    rows.extend(_hold_rows(report["holds"], "Saved coding"))
+    rows.extend(("Saved coding budget", f"{_display(budget)} · {totals(balance)}")
+                for budget, balance in report["budgets"].items())
     return rows
 
 

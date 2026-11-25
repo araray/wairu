@@ -109,6 +109,45 @@ def test_receipt_idempotence_scope_and_overrun(tmp_path):
         s.reserve(b, "seat", "4", Quote(), dispatch=True)
 
 
+def test_coding_spend_joins_only_the_budget_at_the_recorded_turn_opening(tmp_path):
+    s = ledger(tmp_path)
+    first, second = s.create(500, 5), s.create(500, 5)
+
+    def turn(identifier, budget, parent="owner", workspace="workspace", category="coding"):
+        s.journal.append(workspace=workspace, parent=parent, stream=identifier, category=category,
+                         expected_tail=0, command="open", kind="turn.opened", body={"budget_id": budget})
+        return f"coding/{identifier}"
+
+    old = turn("a" * 32, first)
+    new = turn("b" * 32, second)
+    other = turn("c" * 32, first, parent="other")
+    worker = turn("d" * 32, first, category="swarm-turn")
+    for budget, owner, attempt, dispatch in (
+        (first, old, "settled", True), (first, old, "unknown", True),
+        (second, new, "started", True), (second, new, "planned", False), (second, new, "released", False),
+        (second, old, "wrong-budget", True), (first, other, "foreign-session", True),
+        (first, worker, "worker", True), (first, f"handoff/{'a' * 32}", "handoff", True),
+    ):
+        s.reserve(budget, owner, attempt, Quote(), dispatch=dispatch)
+    s.finish(first, old, "settled", {"prompt_tokens": 2, "completion_tokens": 1}, "example")
+    s.finish(first, old, "unknown", None, None)
+    s.transition_reserved(second, new, "released", release=True)
+
+    report = s.coding_usage("owner")
+    assert report["turns"] == 2 and report["attempts"] == 5
+    assert report["held"] == 105 and report["settled"] == 7
+    assert report["holds"] == {key: {"attempts": 1, "ceiling": 35} for key in ("reserved", "started", "unknown")}
+    assert report["budgets"][first]["held"] == 35 and report["budgets"][second]["held"] == 70
+    assert s.coding_usage("other")["attempts"] == 1 and s.coding_usage("missing") is None
+    assert BudgetLedger(s.journal, "foreign").coding_usage("owner") is None
+    assert s.status(first)["holds"] == {
+        "reserved": {"attempts": 0, "ceiling": 0},
+        "started": {"attempts": 3, "ceiling": 105},
+        "unknown": {"attempts": 1, "ceiling": 35},
+    }
+    assert sum(row["ceiling"] for row in s.status(first)["holds"].values()) == s.status(first)["held"]
+
+
 def test_usd_precision():
     assert usd_limit("0.000000001") == 1
     assert usd_limit("9223372036.854775807") == 2**63 - 1

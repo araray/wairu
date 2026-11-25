@@ -80,6 +80,7 @@ def test_avui_status_and_usage_are_read_only_during_dispatch_and_approval(tmp_pa
                 peer.terminal(b"No settled Lite usage observed yet")
                 peer.send(b"/usage run\r")
                 verify_budget_line(peer, waiting=True)
+                peer.terminal(b"Workspace \xc2\xb7 Dispatched, awaiting receipt")
                 assert len(model.requests) == 1 and source.read_text() == fixture.ORIGINAL
             finally:
                 release.set()
@@ -101,3 +102,68 @@ def test_avui_status_and_usage_are_read_only_during_dispatch_and_approval(tmp_pa
             assert peer.process.wait(timeout=10) == 0
 
     assert source.read_text() == fixture.EXPECTED and not model.failures and len(model.requests) == 2
+
+
+def test_avui_usage_keeps_an_interrupted_spending_hold_after_switching_budgets(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    pytest.importorskip("openai")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    entered, release = Event(), Event()
+
+    class HeldRequest:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            def wait_for_cut():
+                entered.set()
+                if not release.wait(35):
+                    raise ValueError("The operator process was not interrupted")
+                return "Released after the operator exited."
+            return wait_for_cut
+
+    model = HeldRequest()
+    with fixture.serve(model) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share" / "tiktoken"))
+        ledger = BudgetLedger(SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal"), str(workspace))
+        prior, current = ledger.create(10**9, 768), ledger.create(10**9, 768)
+        command = [str(entry), "--config", str(tmp_path / "wairu.toml"), "run", "--engine", "lite",
+                   "--provider", "deepseek", "--model", fixture.MODEL, "--session", "owner", "--record-turns",
+                   "--tui-backend", "avui", "--budget"]
+        with Peer([*command, prior], env, workspace, 55, tmp_path / "before.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Review the current change.\r")
+            try:
+                assert entered.wait(20)
+                peer.send(b"/status\r")
+                peer.terminal(b"Workspace \xc2\xb7 Dispatched, awaiting receipt")
+                before = ledger.status(prior, attempts=True)
+                assert before["holds"]["started"]["attempts"] == 1 and before["settled"] == 0
+                peer.kill()
+            finally:
+                release.set()
+
+        with Peer([*command, current], env, workspace, 55, tmp_path / "after.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/status\r")
+            peer.terminal(current.encode())
+            peer.send(b"/usage session\r")
+            peer.terminal(b"Saved coding spending")
+            peer.terminal(b"Saved coding \xc2\xb7 Dispatched, awaiting receipt")
+            peer.terminal(b"Saved coding budget")
+            peer.terminal(prior.encode())
+            assert ledger.status(prior, attempts=True) == before and ledger.status(current)["held"] == 0
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    assert not model.failures and len(model.requests) == 1

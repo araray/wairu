@@ -6,11 +6,11 @@ import asyncio
 import inspect
 import json
 import uuid
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any
 
-from wairu.sessions.journal import SessionJournal
+from wairu.sessions.journal import SessionJournal, UninitializedJournal
 
 if TYPE_CHECKING:
     from wairu.sessions.coding_pool import CodingPool
@@ -19,6 +19,33 @@ if TYPE_CHECKING:
     from wairu.sessions.swarm_scheduling import MemberSchedule
 
 _MAX = 2**63 - 1
+_HOLD_STATES = ("reserved", "started", "unknown")
+
+
+@dataclass
+class _SpendTotals:
+    attempts: int = 0
+    settled: int = 0
+    quote_breached: bool = False
+    holds: dict[str, dict[str, int]] = field(
+        default_factory=lambda: {state: {"attempts": 0, "ceiling": 0} for state in _HOLD_STATES},
+    )
+
+    def add(self, state: str, ceiling: int, amount: str | None) -> None:
+        self.attempts += 1
+        if state in self.holds:
+            self.holds[state]["attempts"] += 1
+            self.holds[state]["ceiling"] += ceiling
+        elif state in ("settled", "overrun"):
+            self.settled += int(amount)
+            self.quote_breached |= state == "overrun"
+
+    @property
+    def held(self) -> int:
+        return sum(hold["ceiling"] for hold in self.holds.values())
+
+    def report(self) -> dict:
+        return {"held": self.held, "settled": self.settled, "holds": self.holds, "quote_breached": self.quote_breached}
 
 
 def usd_limit(text: str) -> int:
@@ -162,20 +189,15 @@ class BudgetLedger:
 
     @staticmethod
     def _totals(db, budget, owner_prefix=None):
-        held = spent = 0
-        breached = False
+        totals = _SpendTotals()
         query = "SELECT state, ceiling, amount FROM spend_attempts WHERE budget=?"
         params = (budget,)
         if owner_prefix is not None:
             query += " AND substr(owner,1,?)=?"
             params += (len(owner_prefix), owner_prefix)
         for state, ceiling, amount in db.execute(query, params):
-            if state in {"reserved", "started", "unknown"}:
-                held += ceiling
-            elif state in {"settled", "overrun"}:
-                spent += int(amount)
-                breached |= state == "overrun"
-        return held, spent, breached
+            totals.add(state, ceiling, amount)
+        return totals
 
     def status(self, budget: str, *, attempts: bool = False, owner_prefix: str | None = None) -> dict:
         with self.journal.transaction() as db:
@@ -185,16 +207,14 @@ class BudgetLedger:
     def status_in(self, db, budget: str, *, attempts: bool = False, owner_prefix: str | None = None) -> dict:
         """Read the shared balance and optionally project operation-scoped attempt receipts."""
         row = self._budget(db, budget)
-        held, spent, breached = self._totals(db, budget)
+        totals = self._totals(db, budget)
         summary = {
             "budget_id": budget,
             "unit": "nanoUSD",
             "limit": row["cap"],
-            "held": held,
-            "settled": spent,
-            "available": 0 if breached else max(0, row["cap"] - held - spent),
+            **totals.report(),
+            "available": 0 if totals.quote_breached else max(0, row["cap"] - totals.held - totals.settled),
             "output_token_limit": row["output_limit"],
-            "quote_breached": breached,
         }
         if attempts:
             query = "SELECT * FROM spend_attempts WHERE budget=?"
@@ -215,6 +235,36 @@ class BudgetLedger:
                 for r in db.execute(query + " ORDER BY rowid", params)
             ]
         return summary
+
+    def coding_usage(self, parent: str) -> dict | None:
+        """Read coding attempts joined to the opening of this conversation's guarded turns."""
+        totals, turns, budgets = _SpendTotals(), set(), {}
+        try:
+            with self.journal.transaction() as db:
+                db.execute("BEGIN")
+                if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='spend_attempts'").fetchone() is None:
+                    return None
+                # Visit each budget's attempts once, then resolve each owner by the stream primary key.
+                for turn, budget, state, ceiling, amount in db.execute(
+                    """SELECT s.id,b.id,a.state,a.ceiling,a.amount FROM budgets b
+                       CROSS JOIN spend_attempts a ON a.budget=b.id AND substr(a.owner,1,7)='coding/'
+                       CROSS JOIN streams s ON s.id=substr(a.owner,8) AND s.workspace=b.workspace
+                       CROSS JOIN events e ON e.stream=s.id AND e.seq=1 AND e.kind='turn.opened'
+                         AND b.id=json_extract(e.body,'$.budget_id')
+                       WHERE b.workspace=? AND s.category='coding' AND s.parent=?""",
+                    (self.workspace, parent),
+                ):
+                    turns.add(turn)
+                    if budget not in budgets:
+                        budgets[budget] = _SpendTotals()
+                    budgets[budget].add(state, ceiling, amount)
+                    totals.add(state, ceiling, amount)
+        except (FileNotFoundError, UninitializedJournal):
+            return None
+        if not turns:
+            return None
+        return {"turns": len(turns), "attempts": totals.attempts, **totals.report(),
+                "budgets": {budget: subtotal.report() for budget, subtotal in sorted(budgets.items())}}
 
     def bind(self, budget: str, owner: str, *, attempt_limit: int | None = None) -> BudgetGuard:
         with self.journal.transaction() as db:
@@ -256,13 +306,13 @@ class BudgetLedger:
                 ):
                     return
                 raise ValueError("Attempt already admitted or changed")
-            held, spent, breached = self._totals(db, budget)
-            if breached or ceiling + held + spent > row["cap"]:
+            totals = self._totals(db, budget)
+            if totals.quote_breached or ceiling + totals.held + totals.settled > row["cap"]:
                 raise ValueError("Shared budget has insufficient unreserved funds")
             if self.owner_limit is not None:
                 prefix, cap = self.owner_limit
-                held, spent, breached = self._totals(db, budget, prefix)
-                if breached or ceiling + held + spent > cap:
+                totals = self._totals(db, budget, prefix)
+                if totals.quote_breached or ceiling + totals.held + totals.settled > cap:
                     raise ValueError("Workflow item budget has insufficient unreserved funds")
             if quote.output_limit > row["output_limit"]:
                 raise ValueError("Attempt exceeds the budget's output-token cap")
