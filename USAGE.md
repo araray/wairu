@@ -4091,8 +4091,12 @@ integration. [DeepSeek balance](https://api-docs.deepseek.com/api/get-user-balan
 
 In AVUI, you can run `/status` or `/usage` while a response streams or a
 tool waits for approval. `/usage last` shows the current turn's settled calls
-so far. `/usage run` also shows available, held and settled amounts when the
-run has a workspace spending budget. During streaming, the report appears in
+so far. When a recorded conversation is idle or reopened, `/usage last`
+shows the newest recorded turn's model steps, provider-tool calls and original
+spending receipts. For an interrupted turn it shows the settled steps so far
+and any outstanding holds. Older turns use identifiable saved replies when
+available and mark gaps in token coverage. `/usage run` also shows available,
+held and settled amounts when the run has a workspace spending budget. During streaming, the report appears in
 a scrollable pane. Press Escape to hide it and keep reading the live response.
 
 #### Ask a side question

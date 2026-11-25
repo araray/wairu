@@ -340,6 +340,38 @@ async def test_saved_swarm_usage_checks_background_job_bindings_and_counts_ledge
     assert ledger.status(budget, attempts=True) == before
 
 
+async def test_usage_last_attributes_legacy_steps_to_the_bound_storage_and_current_conversation(tmp_path, monkeypatch):
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import default_journal
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    journal = default_journal()
+    turn = CodingReceipts(journal, str(tmp_path), parent="owner")
+    await turn.open_interactive(llmcore_session_id="original-history")
+    await turn.add("attempt.started", "0", step=0)
+    await turn.add("attempt.settled", "0", step=0, text="", request_id="known-reply",
+                   calls=[{"id": "wire", "name": "read_file", "arguments": {"path": "source.py"}}])
+    foreign = CodingReceipts(journal, str(tmp_path), parent="other")
+    await foreign.open_interactive(llmcore_session_id="foreign-history")
+
+    message = assistant(provider="alpha", model="legacy", prompt_tokens=16, completion_tokens=4)
+    message.id = "known-reply"
+    unrelated = assistant(provider="alpha", model="elsewhere", prompt_tokens=400, completion_tokens=50)
+    unrelated.id = "unrelated-reply"
+    client = StoredUsage(chat=SimpleNamespace(messages=[unrelated]))
+    client.sessions["original-history"] = SimpleNamespace(messages=[unrelated, message])
+    rows = dict(await usage_rows(session(client, _record_coding_turns=True), "last"))
+    assert client.session_reads == ["original-history"]
+    assert turn.id in rows["Last recorded turn"] and foreign.id not in rows["Last recorded turn"]
+    assert rows["Recorded input / output"] == "16 / 4 tokens · 20 total"
+    assert rows["Saved model steps"] == "1 record · 1 locally estimated"
+    client.sessions.pop("original-history")
+    unavailable = dict(await usage_rows(session(client, _record_coding_turns=True), "last"))
+    assert unavailable["Saved model steps"] == "1 record · 1 incomplete"
+    assert "Recorded input / output" not in unavailable
+
+
 async def test_usage_keeps_the_live_slice_and_context_identity_when_storage_yields():
     tally = UsageTally()
     tally.begin_turn()

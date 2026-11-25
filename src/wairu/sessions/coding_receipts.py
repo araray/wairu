@@ -70,6 +70,7 @@ from wairu.sessions.tool_outcomes import (
     tool_error_summary, tool_failure,
 )
 from wairu.sessions.tool_routes import ToolRoute
+from wairu.sessions.turn_usage import valid_model_usage
 
 CODING_RECEIPT_VERSION = 2
 EDITOR_HANDOFF_VERSION = 1
@@ -1046,6 +1047,8 @@ class CodingReceipts(JournalWriter):
         elif kind in {"attempt.settled", "attempt.reconciled"}:
             if self.tool_stall and body["calls"]:
                 raise ValueError("A stalled coding turn cannot admit more tools")
+            if "model_usage" in body and (not self.interactive or not valid_model_usage(body["model_usage"])):
+                raise ValueError("Invalid recorded model usage")
             if "context_observation" in body and (
                 kind != "attempt.settled" or not self.interactive or not self.step_scoped
                 or not valid_context_observation(body["context_observation"])

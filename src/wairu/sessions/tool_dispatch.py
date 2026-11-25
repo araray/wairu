@@ -2900,6 +2900,10 @@ class ToolDispatcher:
                 if reply:
                     saved_session = await self._confirmed_completion_session(reply)
                     history = history_receipt(saved_session.messages)["digest"]
+                    if receipts.interactive:
+                        from wairu.sessions.turn_usage import capture_model_usage
+
+                        binding["model_usage"] = capture_model_usage(reply)
                     if finish := getattr(reply, "stream_finish_reason", None):
                         binding["stream_finish_reason"] = finish
                 if receipts.budget_id:

@@ -15,11 +15,11 @@ from pathlib import Path
 
 from wairu import __version__
 from wairu.sessions.context_observation import read_live_context, read_saved_context
+from wairu.sessions.provider_tool_usage import saved_provider_usage
 from wairu.sessions.usage import UsageRoute, UsageTally, estimate_route_cost
 
 logger = logging.getLogger(__name__)
 Rows = list[tuple[str, str]]
-_PROVIDER_USAGE_METADATA = "llmcore_provider_usage"
 
 
 @dataclass(frozen=True)
@@ -42,6 +42,9 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
         raise ValueError("Usage: /usage [session|run|last] or /usage account [INSTANCE].")
 
     current_turn_meter = activity.current_turn_meter if activity else None
+    if scope == "last" and current_turn_meter is None and getattr(session, "_record_coding_turns", False) is True:
+        if saved_turn := await _last_turn_usage_rows(session):
+            return saved_turn
     live = _live_usage_rows(session, scope, current_turn_meter) if scope in {"", "run", "last"} else []
     budget = _text(getattr(session, "_recorded_budget", None)) if scope in {"", "run"} else None
     rows: Rows = [("Activity", activity.label)] if activity and current_turn_meter is not None else []
@@ -462,23 +465,20 @@ class _Call:
         return UsageRoute.observed(self.provider, self.model, self.instance)
 
 
-def _conversation_calls(saved) -> list[_Call]:
-    calls = []
-    for message in _assistant_messages(saved):
-        metadata = _metadata(message)
-        timestamp = getattr(message, "timestamp", None)
-        observed = metadata.get(_PROVIDER_USAGE_METADATA)
-        if (isinstance(observed, Mapping) and type(observed.get("version")) is int and observed["version"] == 1
-                and all(_nonnegative_int(observed.get(key)) is not None for key in ("prompt_tokens", "completion_tokens"))):
-            calls.append(_Call.from_record(metadata, timestamp, source="provider-reported", observed=observed))
-            continue
-        # A textual reply or generated tool-request message is insufficient
-        # to establish a recorded model call without llmcore usage metadata.
-        if "prompt_tokens" not in metadata and "completion_tokens" not in metadata:
-            continue
+def _message_call(message) -> _Call | None:
+    metadata = _metadata(message)
+    timestamp = getattr(message, "timestamp", None)
+    if observed := saved_provider_usage(metadata):
+        return _Call.from_record(metadata, timestamp, source="provider-reported", observed=observed)
+    # A reply needs usage metadata to establish a recorded model call.
+    if "prompt_tokens" in metadata or "completion_tokens" in metadata:
         source = "provider-reported" if metadata.get("token_usage_source") == "provider" else "locally estimated"
-        calls.append(_Call.from_record(metadata, timestamp, source=source))
-    return calls
+        return _Call.from_record(metadata, timestamp, source=source)
+    return None
+
+
+def _conversation_calls(saved) -> list[_Call]:
+    return [call for message in _assistant_messages(saved) if (call := _message_call(message)) is not None]
 
 
 def _darwin_calls(saved) -> list[_Call]:
@@ -570,7 +570,7 @@ def _nonnegative_usd(value) -> float | None:
     return None
 
 
-def _saved_usage_rows(label: str, calls: list[_Call], client) -> Rows:
+def _saved_usage_rows(label: str, calls: list[_Call], client, *, show_route=False) -> Rows:
     total = _SavedUsage()
     by_route: dict[UsageRoute | None, _SavedUsage] = {}
     for call in calls:
@@ -605,7 +605,7 @@ def _saved_usage_rows(label: str, calls: list[_Call], client) -> Rows:
     if timestamped:
         elapsed = _duration((max(timestamped) - min(timestamped)).total_seconds())
         rows.append(("Recorded interaction span", f"{elapsed} · {len(timestamped):,}/{total.calls:,} timestamped"))
-    if len(by_route) > 1:
+    if show_route or len(by_route) > 1:
         for route, totals in _named_routes(by_route):
             rows.append((route, f"{_records(totals.calls)} · {totals.prompt:,} in / {totals.completion:,} out · {_cost(totals.prices, totals.calls)}"))
     return rows
@@ -622,6 +622,10 @@ async def _saved_provider_tool_rows(workspace: str, parent: str | None, client) 
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
         logger.debug("Saved provider tool usage unavailable (%s)", type(exc).__name__)
         return [("Saved provider tools", "Recorded provider tool usage could not be verified")]
+    return _provider_tool_rows(observations, client)
+
+
+def _provider_tool_rows(observations, client) -> Rows:
     if not observations:
         return []
     total = _SavedUsage()
@@ -645,6 +649,52 @@ async def _saved_provider_tool_rows(workspace: str, parent: str | None, client) 
     if total.reported_fees:
         rows.append(("Saved provider tool fees", f"${math.fsum(total.reported_fees):.6f} USD · {len(total.reported_fees):,}/{total.calls:,} reported"))
     rows.extend((f"Saved provider tools · {name}", summary(usage)) for name, usage in _named_routes(by_route))
+    return rows
+
+
+async def _last_turn_usage_rows(session) -> Rows:
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.spending import format_usd
+    from wairu.sessions.turn_usage import read_last_turn_usage
+
+    parent = _text(session.get_session_info().get("session_id"))
+    if parent is None:
+        return []
+    try:
+        report = await asyncio.to_thread(read_last_turn_usage, default_journal(), str(Path.cwd().resolve()), parent)
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+        logger.debug("Saved turn usage unavailable (%s)", type(exc).__name__)
+        return [("Last recorded turn", "Recorded usage could not be verified")]
+    if report is None:
+        return []
+    client = getattr(session, "_llmcore", None)
+    legacy_ids = {step["assistant_id"] for step in report["steps"] if _text(step.get("assistant_id"))}
+    by_id = {}
+    if legacy_ids:
+        saved = await _read_session(client, _text(report["session_id"]))
+        by_id = {message.id: _message_call(message) for message in _assistant_messages(saved)
+                 if getattr(message, "id", None) in legacy_ids}
+    calls = []
+    for step in report["steps"]:
+        if "fields" in step:
+            fields = step["fields"]
+            calls.append(_Call.from_record(fields, None, source=step["source"],
+                                           observed=fields if step["source"] == "provider-reported" else None))
+        else:
+            calls.append(by_id.pop(step["assistant_id"], None) or _Call.from_record({}, None, source="unavailable"))
+    rows = [("Last recorded turn", f"{report['turn_id']} · #{report['through_seq']} · {report['phase']}")]
+    if calls:
+        rows.extend(_saved_usage_rows("Saved model steps", calls, client, show_route=True))
+    else:
+        rows.append(("Saved model steps", "No settled model usage observed yet"))
+    rows.extend(_provider_tool_rows(report["tools"], client))
+    if budget := report["budget_id"]:
+        rows.append(("Turn budget", budget))
+        if spending := report["spending"]:
+            rows.append(("Turn spending · USD", f"{format_usd(spending['settled'])} settled · {format_usd(spending['held'])} held"))
+            rows.extend(_hold_rows(spending["holds"], "Turn"))
+        else:
+            rows.append(("Turn spending", "Recorded spending could not be verified"))
     return rows
 
 

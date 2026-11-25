@@ -132,6 +132,9 @@ def test_installed_avui_reopens_a_failed_attempt_without_trace_capture(tmp_path,
             peer.terminal(f"deepseek:{replacement.MODEL} \u00b7 failed \u00b7 HTTP 403".encode())
             peer.send(b"/recovery\r")
             peer.terminal(f"Provider observation \u00b7 request #{observed['attempt_sequence']}".encode())
+            peer.send(b"/usage last\r")
+            peer.terminal(b"Last recorded turn")
+            peer.terminal(b"No settled model usage observed yet")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
     assert len(script.requests) == 1 and not script.failures

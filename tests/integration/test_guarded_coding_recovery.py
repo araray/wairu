@@ -946,11 +946,15 @@ def test_guarded_turn_resumes_only_without_an_admission_for_the_interrupted_step
         assert cli(*resume) == result and len(calls) == len(verified["attempts"])
 
 
-def test_budgeted_avui_resumes_an_unadmitted_request_under_the_original_budget(tmp_path):
+def test_budgeted_avui_resumes_an_unadmitted_request_under_the_original_budget(tmp_path, monkeypatch):
     pytest.importorskip("avui")
 
     from tests.unit.test_avui_app import run_terminal_case
     from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.spending import format_usd
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
 
     with guarded_coding(tmp_path, "deepseek", "deepseek-chat") as harness:
         cli = harness.cli
@@ -974,6 +978,22 @@ def test_budgeted_avui_resumes_an_unadmitted_request_under_the_original_budget(t
         assert result["provider_retry"]["source"] == "spend_ledger"
         assert len(harness.calls) == len(result["settled_spend_attempts"]) == 2
         assert harness.source.read_text() == harness.updated
+        balance = cli("budget", "show", budget)
+        settled = f"{format_usd(balance['settled'])} settled".encode()
+        reopen = [*harness.exe, *argv, "--tui-backend", "avui", "--session", "owner", "--record-turns"]
+        with Peer(reopen, harness.env, tmp_path, 45, tmp_path / "usage.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/usage last\r")
+            peer.terminal(b"Saved model steps")
+            peer.terminal(b"2 records")
+            peer.terminal(b"32 / 10 tokens")
+            peer.terminal(b"Turn budget")
+            peer.terminal(budget.encode())
+            peer.terminal(settled)
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        assert cli("budget", "show", budget) == balance
+        assert len(harness.calls) == 2
 
 
 @pytest.mark.parametrize(

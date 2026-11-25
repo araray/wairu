@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections.abc import Mapping
 
 from wairu.sessions.conversation_index import INTERACTIVE_TURN
 from wairu.sessions.journal import UninitializedJournal
@@ -33,6 +34,19 @@ def _valid_field(key, value):
     return key == "reported_cost_usd" and _is_amount(value)
 
 
+def valid_recorded_usage_fields(fields):
+    return isinstance(fields, dict) and all(_valid_field(key, value) for key, value in fields.items())
+
+
+def saved_provider_usage(metadata):
+    raw = metadata.get("llmcore_provider_usage")
+    if (not isinstance(raw, Mapping) or type(raw.get("version")) is not int or raw["version"] != 1
+            or not all(_valid_field(key, raw.get(key)) for key in ("prompt_tokens", "completion_tokens"))):
+        return None
+    return {key: raw[key] for key in (*_COUNT_FIELDS, "cache_write_in_prompt", "reported_cost_usd")
+            if _valid_field(key, raw.get(key))}
+
+
 def provider_tool_usage_fields(usage) -> dict:
     fields = {key: getattr(usage, key, None) for key in (
         *_ROUTE_FIELDS, *_COUNT_FIELDS, "cache_write_in_prompt", "reported_cost_usd",
@@ -52,8 +66,7 @@ def read_tool_usage(body) -> tuple[str, list[dict]]:
         or not isinstance(usage, dict) or usage.keys() != {"version", "calls"}
         or type(usage["version"]) is not int or usage["version"] != 1
         or not isinstance(usage["calls"], list) or not usage["calls"]
-        or any(not isinstance(row, dict) or any(not _valid_field(key, value) for key, value in row.items())
-               for row in usage["calls"])
+        or not all(map(valid_recorded_usage_fields, usage["calls"]))
     ):
         raise ValueError("Invalid recorded provider tool usage")
     return tool, usage["calls"]
