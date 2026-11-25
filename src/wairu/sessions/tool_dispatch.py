@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     from wairu.sessions.undo import UndoManager
 
 from wairu.agent_skills import SKILL_TOOL, AgentSkills
+from wairu.credentials import DetachedReviewCredentialsError
 from wairu.plugins.line_reader import compact_line_page
 from wairu.plugins.mcp_bridge import MCPToolSource
 from wairu.sessions import correlation
@@ -1447,6 +1448,7 @@ class ToolDispatcher:
         local_skills: bool = False,
         skilldocs: Callable[[], list[tuple[SkillDoc, str]]] | None = None,
         tool_inventory_sources: Callable[[list[dict]], list[dict]] | None = None,
+        detached_review_check: Callable[[Iterable[MemberRoute]], None] | None = None,
     ) -> None:
         self._spend_guard = spend_guard
         self._request_schedule = request_schedule
@@ -1457,6 +1459,7 @@ class ToolDispatcher:
         self._local_skills = local_skills
         self._skilldocs = skilldocs
         self._tool_inventory_sources = tool_inventory_sources
+        self._detached_review_check = detached_review_check
         self._observe_result_ids: tuple[str, ...] = ()
         self._suppress_model_text = False
         self._tool_proposal_validator = None
@@ -4220,12 +4223,14 @@ class ToolDispatcher:
                         from wairu.sessions.swarm_job_launch import read_review_launch
 
                         launch = read_review_launch(receipts, step, call, receipts.approvals[key].get("swarm_job"))
-                        admitted = await asyncio.to_thread(launch.start, jobs)
+                        admitted = await asyncio.to_thread(launch.start, jobs, credential_check=self._detached_review_check)
                     else:
                         admitted = await asyncio.to_thread(
                             jobs.admission, job_id, command_digest=proof.get("command_sha256"),
                             terminal=call["name"] == START_TERMINAL,
                         )
+                except DetachedReviewCredentialsError as exc:
+                    raise UnsettledTurn("background_review_credentials", str(exc)) from None
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     raise UnsettledTurn("outcome_unknown", "Could not verify admission of the background command") from exc
                 result = {"tool_name": call["name"], "call_id": call_id, "success": True, "result": admitted}
@@ -4422,6 +4427,14 @@ class ToolDispatcher:
             return "resolved"
         return "advertised" if name in advertised_names else "not_advertised"
 
+    async def _background_review_problem(self, call, ref, message):
+        if self._on_provider_wait is not None:
+            self._on_provider_wait(message)
+        if self._recorder is not None:
+            self._recorder.tool_event("call.blocked", ref)
+        await self._emit_tool_activity(call["name"], call["arguments"], "error")
+        return {"tool_name": call["name"], "call_id": call["id"], **tool_failure("unavailable", message)}
+
     async def _execute_tool_round(
         self,
         tool_calls: list[dict[str, Any]],
@@ -4572,13 +4585,19 @@ class ToolDispatcher:
             if swarm_jobs and call["name"] in SWARM_JOB_START_TOOLS:
                 from wairu.sessions.swarm_job_launch import prepare_review_launch
 
+                key = receipts.call_key(step, call["id"])
+                credential_check = None if key in receipts.requests else self._detached_review_check
                 try:
                     readers = [td for td, source in tool_entries if source is None and self._is_tool_allowed(td.name)]
                     swarm_launch = await asyncio.to_thread(
                         prepare_review_launch, receipts, step, call, self._llmcore, self.last_service or {}, readers, swarm_jobs,
+                        credential_check=credential_check,
                     )
+                except DetachedReviewCredentialsError as exc:
+                    round_results.append(await self._background_review_problem(call, ref, str(exc)))
+                    continue
                 except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
-                    if receipts.call_key(step, call["id"]) in receipts.requests:
+                    if key in receipts.requests:
                         raise UnsettledTurn("approval_changed", "The approved background review profile changed") from exc
                     round_results.append({"tool_name": call["name"], "call_id": call["id"], "success": False,
                                           "result": None, "error": str(exc)})
@@ -4726,6 +4745,13 @@ class ToolDispatcher:
                         "tool_name": call["name"], "call_id": call["id"], "success": False,
                         "result": None, "error": problem,
                     })
+                    continue
+
+            if swarm_launch is not None and self._detached_review_check is not None:
+                try:
+                    await asyncio.to_thread(swarm_launch.require_credentials, self._detached_review_check)
+                except DetachedReviewCredentialsError as exc:
+                    round_results.append(await self._background_review_problem(call, ref, str(exc)))
                     continue
 
             if receipts and receipts.budget_id and (

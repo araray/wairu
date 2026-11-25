@@ -23,6 +23,10 @@ class CredentialError(Exception):
     """A credential operation failed with a message safe to show the operator."""
 
 
+class DetachedReviewCredentialsError(ValueError):
+    """The interactive credential source cannot serve a detached review."""
+
+
 AUTH_PROVIDER_OPERATIONS = frozenset({"add", "session", "save", "remove"})
 _USAGE = "Usage: /auth [list | add PROVIDER | session PROVIDER | save PROVIDER | remove PROVIDER]. Enter keys only in the hidden prompt."
 _UNAVAILABLE = (

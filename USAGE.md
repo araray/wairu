@@ -1257,11 +1257,16 @@ In a [recorded Lite session](#capture-a-recorded-interactive-turn) with the jobs
 tools enabled, you can ask Wairu to propose a background review directly in
 chat. `start_swarm_review` takes a common `prompt_template` with `{{item}}` and
 two or more distinct `items`. Review the assignments, model routes, reader
-roots and active budget at the usual tool approval. The serving model is the
-default reviewer route. A proposal can also select a configured
-`INSTANCE:MODEL` for all reviewers or one per item. After approval the model
-can use `wait_swarm` to collect results. The parent’s history stays with the
-parent session. Use `/swarm status`, `/swarm result` and `wairu swarm resume`
+roots and active budget at the usual tool approval. If a route uses a
+session-only key, Wairu reports it before showing the approval, and checks
+again before launching the approved job. Save the key with
+`/auth save INSTANCE` or ask for a review using another route. The serving
+model is the default reviewer route. A proposal can also select a configured
+`INSTANCE:MODEL` for all reviewers or one per item. The adapter must provide
+a destination revision so recovery can verify the same endpoint was used.
+After approval the model can use `wait_swarm` to collect results. The parent’s
+history stays with the parent session. Use `/swarm status`, `/swarm result`
+and `wairu swarm resume`
 with the returned batch ID.
 
 AVUI and ACP editors that support notices show each completed reviewer as its

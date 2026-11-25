@@ -1054,6 +1054,11 @@ class REPLSession:
         else:
             self._ui.system(message)
 
+    def _check_detached_review_credentials(self, routes) -> None:
+        from wairu.sessions.operator_swarm_jobs import require_detached_credentials
+
+        require_detached_credentials(self, lambda: routes)
+
     def _provider_recovery_hint(self) -> str:
         command = "/recovery pick" if getattr(self._ui, "has_recovery_picker", False) is True else "/recovery"
         return f"Use {command} to inspect the saved request."
@@ -1074,6 +1079,8 @@ class REPLSession:
             detail += "\n" + self._provider_recovery_hint()
         elif error.state == "outcome_unknown":
             detail += " Use /archive-review to inspect the verified prefix and outstanding effects."
+        elif error.state == "background_review_credentials":
+            detail += " Use /resume-turn after resolving the credential."
         message = f"{error.state}: {detail}"
         if self._ui is not None and error.state in {
             "provider_outcome_unknown", "budget_denied", "budget_unconfirmed", "planning_unavailable",
@@ -1997,6 +2004,7 @@ class REPLSession:
                 on_token=self._on_stream_token if self.enable_tui else None,
                 on_tool_activity=self._on_tool_activity,
                 on_provider_wait=self._recorded_notice,
+                detached_review_check=self._check_detached_review_credentials,
                 provider_attempts=self._provider_attempts,
                 undo_manager=self._undo_manager,
                 # F3: [wairu.hooks] pre/post-tool commands (None = disabled).

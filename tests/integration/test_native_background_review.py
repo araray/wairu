@@ -37,8 +37,28 @@ ToolDispatcher._chat = chat
 main()
 """
 
+_SESSION_KEY_AFTER_APPROVAL = """
+from wairu import credentials
+from wairu.cli.main import main
+from wairu.repl.session import REPLSession
 
-@pytest.mark.parametrize("decision", ["allow", "allow-budget", "allow-overflow", "deny", "change-profile"])
+original = REPLSession._repl_approve_tool
+
+async def approve(self, *args, **kwargs):
+    approved = await original(self, *args, **kwargs)
+    if approved:
+        settings = credentials._provider_settings(self)["deepseek"]
+        assert not settings.get("api_key")
+        binding = credentials._binding("deepseek", "deepseek", settings)
+        self._session_provider_keys.put(binding, "fixture-review-session-key")
+    return approved
+
+REPLSession._repl_approve_tool = approve
+main()
+"""
+
+
+@pytest.mark.parametrize("decision", ["allow", "allow-budget", "allow-overflow", "deny", "change-profile", "credential-late"])
 def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path, monkeypatch, decision):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
@@ -94,6 +114,9 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                 if decision == "deny":
                     assert "denied" in admission[1][1].lower()
                     return "The parent respected the denied review."
+                if decision == "credential-late":
+                    assert "/auth save deepseek" in admission[1][1]
+                    return "The review needs a saved key."
                 launch = json.loads(admission[1][1])
                 launches.append(launch)
                 if decision == "change-profile":
@@ -149,6 +172,8 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                    "--record-turns", "--tui-backend", "avui", "--trace-dir", str(captures)]
         if decision == "allow-overflow":
             command = [sys.executable, "-c", _REFUSE_NOTICE_ONCE, *command[1:]]
+        elif decision == "credential-late":
+            command = [sys.executable, "-c", _SESSION_KEY_AFTER_APPROVAL, *command[1:]]
         budget = None
         if decision == "allow-budget":
             code, expired, output, stderr = replacement.invoke(
@@ -175,12 +200,15 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                 if decision == "change-profile":
                     with profile.open("a") as settings:
                         settings.write("\n# The reviewed file changed before worker startup.\n")
+                elif decision == "credential-late":
+                    profile.write_text(profile.read_text().replace(f'api_key="{replacement.KEY}"\n', ""))
                 peer.send(b"/deny 1\r" if decision == "deny" else b"/allow 1\r")
                 expected = {
                     "allow": settled_parent, "allow-budget": settled_parent,
                     "allow-overflow": settled_parent,
                     "deny": "The parent respected the denied review.",
                     "change-profile": "The parent received the job handle.",
+                    "credential-late": "The review needs a saved key.",
                 }[decision].encode()
                 if allowed:
                     ready = b"Reviewer 1 completed"
@@ -192,6 +220,8 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                     else:
                         peer.terminal(expected)
                 else:
+                    if decision == "credential-late":
+                        peer.terminal(b"Run /auth save deepseek")
                     assert peer.terminal(expected, b"The request to the model failed", error) == expected, script.failures
                 peer.terminal(b"turn 1")
                 if allowed:
@@ -214,8 +244,15 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                 assert peer.process.wait(timeout=10) == 0
             finally:
                 release.set()
-        if decision == "deny":
+        if decision in {"deny", "credential-late"}:
             assert not jobs.list() and not launches and len(script.requests) == 2
+            if decision == "credential-late":
+                events = list(journal.replay(workspace, "coding", turn["id"]))
+                [approved] = [e["body"] for e in events if e["kind"] == "approval.decided"]
+                [blocked] = [e["body"] for e in events if e["kind"] == "tool.result"]
+                assert approved["approved"] is True and blocked["executed"] is False
+                assert blocked["result"]["error_code"] == "unavailable"
+                assert all(e["kind"] != "effect.started" for e in events)
         else:
             [launch] = launches
             limit = time.monotonic() + 20

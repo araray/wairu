@@ -330,6 +330,51 @@ def test_background_recovery_checks_saved_pool_instances(vault, session, monkeyp
     assert vault.reads == []
 
 
+def test_background_review_recovery_reuses_receipt_before_checking_credentials(vault, session, tmp_path, monkeypatch):
+    import sys
+    from uuid import uuid4
+
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.operator_swarm_jobs import require_detached_credentials
+    from wairu.sessions.process_jobs import ProcessJobs
+    from wairu.sessions.swarm_job_launch import ReviewLaunch
+    from wairu.sessions.swarm_routes import MemberRoute
+
+    binding = credentials._binding("openai", "openai", {})
+    keys = session._session_provider_keys = credentials.SessionProviderKeys()
+    keys.put(binding, "fixture-session-key")
+    jobs = ProcessJobs(SessionJournal(tmp_path / "journal"), tmp_path, "owner")
+    grant = "openai/gpt-4.1-mini"
+    route = MemberRoute(grant, "openai", "openai", "1" * 64)
+    launch = ReviewLaunch(jobs.workspace, uuid4().hex, 1, uuid4().hex, {
+        "manifest": {"description": "Review", "prompt_template": "Check {{item}}",
+                     "items": ["first", "second"], "model": grant},
+        "budget": None, "reader_roots": {"list_dir": [jobs.workspace]}, "routes": {grant: route.record()},
+        "config": None, "interpreter": sys.executable, "timeout_seconds": 60,
+    })
+    starts = []
+    checks = []
+
+    def spawn(argv, **_options):
+        starts.append(argv)
+        return SimpleNamespace(wait=lambda: None)
+
+    def check(routes):
+        checks.extend(routes)
+        require_detached_credentials(session, lambda: routes)
+
+    monkeypatch.setattr("wairu.sessions.process_jobs.subprocess.Popen", spawn)
+    with pytest.raises(credentials.DetachedReviewCredentialsError, match="/auth save openai"):
+        launch.start(jobs, credential_check=check)
+    assert checks == [route] and starts == [] and jobs.list() == []
+
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-exported-key")
+    admitted = launch.start(jobs, credential_check=check)
+    monkeypatch.delenv("OPENAI_API_KEY")
+    assert launch.start(jobs, credential_check=check) == admitted
+    assert checks == [route, route] and len(starts) == 1 and vault.reads == []
+
+
 @pytest.mark.parametrize("storage", ["session", "vault", None])
 async def test_picker_can_choose_storage_or_cancel_with_keyring_available(vault, session, storage):
     session._session_provider_keys = credentials.SessionProviderKeys()

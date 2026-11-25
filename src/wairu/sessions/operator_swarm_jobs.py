@@ -7,6 +7,11 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from wairu.config import llmcore_config_path
+from wairu.credentials import (
+    CredentialError,
+    DetachedReviewCredentialsError,
+    session_only_providers,
+)
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.process_jobs import JobError, job_command_digest
@@ -27,12 +32,10 @@ from wairu.sessions.swarm_submissions import operator_manifest
 
 def require_detached_credentials(session, routes: Callable[[], Iterable[str | WorkerRoute]]) -> None:
     """Check only the current credential source, before opening a job or vault."""
-    from wairu.credentials import CredentialError, session_only_providers
-
     try:
         private = session_only_providers(session)
     except CredentialError as exc:
-        raise ValueError(str(exc)) from None
+        raise DetachedReviewCredentialsError(str(exc)) from None
     if not private:
         return
 
@@ -55,8 +58,10 @@ def require_detached_credentials(session, routes: Callable[[], Iterable[str | Wo
     blocked = sorted(private & instances)
     if blocked:
         commands = ", ".join(f"/auth save {name}" for name in blocked)
-        raise ValueError(f"Background workers cannot use session-only keys for {', '.join(blocked)}. "
-                         f"Run {commands} before queuing work on those routes.")
+        raise DetachedReviewCredentialsError(
+            f"Background workers cannot use session-only keys for {', '.join(blocked)}. "
+            f"Run {commands} before queuing work on those routes."
+        )
 
 
 def _swarm_argv(config_path, action):

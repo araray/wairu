@@ -15,6 +15,7 @@ from wairu.sessions.journal import contract_bytes, contract_digest, default_jour
 from wairu.sessions.process_jobs import (
     FOLLOW_SWARM_REVIEW,
     SWARM_JOB_START_TOOLS,
+    JobError,
     ProcessJobs,
     job_command_digest,
     recorded_job_id,
@@ -165,9 +166,22 @@ class ReviewLaunch:
         return {"command_sha256": job_command_digest(self.argv, self.workspace, self.label, self.timeout),
                 "arguments": self.arguments}
 
-    def start(self, jobs):
+    def require_credentials(self, check):
+        if check is not None:
+            check(tuple(read_member_route(route) for route in self.arguments["routes"].values()))
+
+    def start(self, jobs, *, credential_check=None):
         if self.workspace != jobs.workspace:
             raise ValueError("The approved swarm job belongs to a different workspace")
+        if credential_check is not None:
+            try:
+                admitted = jobs.admission(
+                    self.job_id, command_digest=self.approval["command_sha256"], terminal=False, swarm_review=self.binding,
+                )
+            except JobError:
+                self.require_credentials(credential_check)
+            else:
+                return {**admitted, "batch_id": self.submission.batch}
         admission = jobs.start(
             self.argv, job_id=self.job_id, label=self.label, timeout_seconds=self.timeout, swarm_review=self.binding,
         )
@@ -247,7 +261,7 @@ def _configuration(path):
     return effective.values, _configuration_stamp(effective)
 
 
-def prepare_review_launch(turn, step, call, client, service, readers, jobs):
+def prepare_review_launch(turn, step, call, client, service, readers, jobs, *, credential_check=None):
     from wairu.plugins.builtin.subagents import SubagentsPlugin
     from wairu.plugins.swarm import GENERATION_SECONDS
     from wairu.sessions.spending import BudgetLedger
@@ -281,16 +295,21 @@ def prepare_review_launch(turn, step, call, client, service, readers, jobs):
         route = probe.preview_member_route(grant, cap, guarded_stream=bool(budget))
         if not isinstance(route, MemberRoute) or route.instance != split_route(grant)[0]:
             raise ValueError("A background reviewer requires an exact configured instance")
+        routes[grant] = route
+    if credential_check is not None:
+        credential_check(routes.values())
+    sealed = {}
+    for grant, route in routes.items():
         route = replace(route, destination_revision=checked_destination(client, route.target))
         if follow is not None and grant in follow.routes and route != follow.routes[grant]:
             raise ValueError("The original background reviewer destination changed")
-        routes[grant] = route.record()
+        sealed[grant] = route.record()
     selectors = _role_selectors(manifest)
     role_pins = _pin_roles(effective, selectors) if selectors else {}
     return ReviewLaunch(
         turn.workspace, turn.id, step, recorded_job_id(turn.id, step, call["id"]),
         {"manifest": manifest, "reader_roots": roots,
-         "budget": budget, "routes": routes, "config": config, "profile": stamp,
+         "budget": budget, "routes": sealed, "config": config, "profile": stamp,
          **({"source_pins": follow.sources} if follow is not None else {}),
          **({"role_pins": role_pins} if role_pins else {}),
          "interpreter": request["arguments"]["interpreter"] if request else sys.executable,
