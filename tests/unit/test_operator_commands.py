@@ -121,6 +121,7 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     assert [text for text, _ in complete("/auth session ot")] == ["/auth session other"]
     assert not complete("/auth add openrouter fixture-private-key")
     assert [text for text, _ in complete("/model openr")] == ["/model openrouter:"]
+    assert [text for text, _ in complete("/models pick openr")] == ["/models pick openrouter"]
     assert complete("/models openrouter:think") == [(f"/models openrouter:{route}", "Provider-listed model")]
     assert [text for text, _ in complete("/model openrouter/think")] == [f"/model openrouter/{route}"]
     assert [text for text, _ in complete("/model thinkingmachines/in")] == [f"/model {route}"]

@@ -3994,7 +3994,10 @@ the endpoint does not report its model's context window.
 ```
 
 Type `/model` to choose a provider, a chat model and its supported reasoning
-effort. A typed route uses `INSTANCE:MODEL`, so slashes in model IDs are
+effort. Use `/model pick INSTANCE` to start at that provider’s models. In
+AVUI, type to filter the list, use the arrow keys to move, and press Enter
+to choose. Search matches every typed word anywhere in the model ID. A
+typed route uses `INSTANCE:MODEL`, so slashes in model IDs are
 preserved. The older `INSTANCE/MODEL` spelling also works for configured
 instances.
 Tab completes configured instances, model IDs and supported effort levels
@@ -4004,8 +4007,9 @@ uses the model name within that provider. `/provider`, `/provider refresh`,
 
 Use `/provider refresh INSTANCE` to fetch that configured provider's model
 list. Omit the instance to refresh ready providers that support live listing.
-Inside `/model`, type `:refresh` in the model search or choose **Refresh from
-provider** in AVUI. The picker keeps the current and configured defaults first,
+Inside `/model`, submit `:refresh` in the model search or choose **Refresh from
+provider** in AVUI. Use `=MODEL` to enter an exact ID outside the listing. The
+picker keeps the current and configured defaults first,
 then shows provider-listed IDs and bundled models. Successful refreshes save
 model IDs for the current profile and gateway in the private local journal.
 The picker labels a restored list and shows when it was fetched. You can also

@@ -106,6 +106,8 @@ def route_argument_completions(session, command, suffix):
                    for name in providers if name not in reserved)
     elif command in {"model", "secondary-model"} and not context:
         options = _model_options(session, fragment, providers, configured, main=command == "model")
+    elif command == "model" and [word.casefold() for word in context] == ["pick"]:
+        options = ((name, "Browse this provider's models") for name in providers)
     elif command == "model" and len(context) in (1, 2):
         options = _model_flags(session, context, providers, configured)
     elif command == "effort" and not context:

@@ -1049,6 +1049,26 @@ def test_model_parser_preserves_namespaces_and_tags(monkeypatch):
     assert parse_model_reference(session, "llama:latest") == (None, "llama:latest")
 
 
+async def test_classic_model_pick_opens_the_requested_provider(monkeypatch, capsys):
+    import prompt_toolkit
+
+    from wairu.repl.commands import REPLCommandHandler
+
+    session = picker_session(monkeypatch)
+    session._prompt_session = object()
+    prompt = AsyncMock(return_value="=team/custom-chat")
+    monkeypatch.setattr(prompt_toolkit, "PromptSession", lambda: SimpleNamespace(prompt_async=prompt))
+    commands = REPLCommandHandler(session)
+    await commands.handle("/model pick OPENROUTER")
+    assert session.model == "team/custom-chat"
+    assert "Choose a model on openrouter" in prompt.call_args.args[0]
+    prompt.assert_awaited_once()
+
+    await commands.handle("/model pick bad-instance extra")
+    assert "Use /model pick [INSTANCE]." in capsys.readouterr().out
+    prompt.assert_awaited_once()
+
+
 async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     from avui.backend import HeadlessBackend, HeadlessConfig
@@ -1099,24 +1119,30 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         await until(lambda: host.route_picker is None)
         assert session.model == "fixture-default"
 
-        host.composer.set_text("/model")
+        host.composer.set_text("/models pick OPENROUTER")
         assert host.composer.submit()
-        await until(lambda: host.route_picker is not None and not host.route_picker.pending
-                    and "openrouter · environment" in backend.plain_text())
-        assert host.route_picker.list.activate_cursor()
-        await until(lambda: "Choose a model on openrouter" in backend.plain_text())
-        search = host.route_picker.search
+        await until(lambda: "Choose a model on openrouter" in backend.plain_text()
+                    and "Filter models" in backend.plain_text())
+        search = host.route_picker.model_search
+        assert search.tree.focused_widget is search
         fetch.assert_not_awaited()
-        search.set_text(":refresh")
+        search.set_value("no-such-id")
+        await until(lambda: "0 matches for no-such-id" in backend.plain_text())
+        assert not search.submit()
+        fetch.assert_not_awaited()
+        search.set_value(":refresh")
         assert search.submit()
         await until(lambda: "1 listed by provider" in backend.plain_text())
         fetch.assert_awaited_once()
         assert session.model == "fixture-default"
-        search.set_text("inkling-2")
-        assert search.submit()
-        await until(lambda: "1 match for inkling-2" in backend.plain_text())
+        backend.push_event(emitter.emit("input.text", {"text": "mini INKLING"}))
+        await until(lambda: "1 match for mini INKLING" in backend.plain_text())
         assert "thinkingmachines/inkling-2-mini · listed by provider" in backend.plain_text()
-        assert host.route_picker.list.activate_cursor()
+        backend.push_event(emitter.emit("input.key.pressed", {"key": "Down", "repeat": False}))
+        await until(lambda: host.route_picker.list.cursor_key == 1)
+        backend.push_event(emitter.emit("input.key.pressed", {"key": "Up", "repeat": False}))
+        await until(lambda: host.route_picker.list.cursor_key == 0)
+        backend.push_event(emitter.emit("input.key.pressed", {"key": "Enter", "repeat": False}))
         await until(lambda: "Choose effort" in backend.plain_text())
         assert [host.route_picker.list.model.at(i)["label"] for i in range(3)] == ["default", "none", "high"]
         host.route_picker.list.move_cursor(2)
@@ -1152,8 +1178,8 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         await until(lambda: "Choose a worker provider" in backend.plain_text() and not host.route_picker.pending)
         assert host.route_picker.list.activate_cursor()
         await until(lambda: "Choose a model on openrouter" in backend.plain_text())
-        search = host.route_picker.search
-        search.set_text("=other-team/second-model")
+        search = host.route_picker.model_search
+        search.set_value("=other-team/second-model")
         assert search.submit()
         await until(lambda: host.route_picker is None)
         assert session.worker_route == "openrouter/other-team/second-model"

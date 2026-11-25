@@ -140,6 +140,8 @@ async def prepare_provider_selection(session, provider: str):
     """Load a catalog for a selected provider while the current route stays active."""
     from wairu.credentials import compatible_provider_needs_key, require_compatible_provider_key
 
+    if provider not in route_candidates(session):
+        raise ValueError("Unknown provider instance. Check /provider list.")
     await ensure_provider_credential(session, provider)
     llm = getattr(session, "_llmcore", None)
     if llm is None:
@@ -415,15 +417,27 @@ def route_request(llm, provider: str, model: str, effort: str | None = None, *, 
     return options
 
 
+def model_picker_provider(argument: str) -> str | None:
+    from wairu.credentials import provider_instance_name
+
+    argument = argument.strip()
+    if not argument:
+        return None
+    if provider := provider_instance_name(argument):
+        return provider
+    raise ValueError("Use /model pick [INSTANCE].")
+
+
+def matching_model_ids(models, query: str) -> list[str]:
+    terms = query.casefold().split()
+    return [model for model in models if all(term in model.casefold() for term in terms)]
+
+
 async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, provider_only: bool = False,
-                       worker: bool = False) -> RouteChoice | None:
+                       worker: bool = False, provider: str | None = None) -> RouteChoice | None:
     """Select a route with a numbered picker on a prompt-toolkit terminal."""
     if not worker and getattr(session, "recorded_pool_name", None):
         raise ValueError("Start a new run to change the route of a guarded model pool.")
-    providers = {row.name: str(row) for row in await provider_choices(session)}
-    if not providers:
-        raise ValueError("No provider instances are configured. Check llmcore configuration and /auth.")
-
     async def choose(title: str, choices: list[str], *, labels=None, refresh=None, notice="") -> str | None:
         matches = choices
         while True:
@@ -448,13 +462,17 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
                 return reply[1:].strip()
             if reply in choices:
                 return reply
-            matches = [row for row in choices if reply.casefold() in row.casefold()]
+            matches = matching_model_ids(choices, reply)
 
     draft_client = None
     try:
-        provider = await choose("Choose a worker provider" if worker else "Choose a provider", list(providers), labels=providers)
         if provider is None:
-            return None
+            providers = {row.name: str(row) for row in await provider_choices(session)}
+            if not providers:
+                raise ValueError("No provider instances are configured. Check llmcore configuration and /auth.")
+            provider = await choose("Choose a worker provider" if worker else "Choose a provider", list(providers), labels=providers)
+            if provider is None:
+                return None
         if provider_only:
             return await apply_route(session, provider=provider, default_model=True, effort="default")
         draft_client = await prepare_provider_selection(session, provider)

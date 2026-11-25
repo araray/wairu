@@ -847,7 +847,7 @@ class REPLCommandHandler:
         options=("pick", "show", "auto", "default", "default show", "default save", "default clear"),
         help=(
             "Choose a provider, model and reasoning effort\n"
-            "/model [pick]                               Open the picker\n"
+            "/model [pick [INSTANCE]]                     Open the picker\n"
             "/model show                                 Show the active route\n"
             "/model MODEL or /model INSTANCE:MODEL        Set the exact route\n"
             "Add --effort LEVEL to set a supported reasoning level.\n"
@@ -856,7 +856,13 @@ class REPLCommandHandler:
         ),
     )
     async def _cmd_model(self, args: str) -> bool:
-        from wairu.repl.route_picker import apply_route, choose_route, current_route, parse_model_reference
+        from wairu.repl.route_picker import (
+            apply_route,
+            choose_route,
+            current_route,
+            model_picker_provider,
+            parse_model_reference,
+        )
 
         args = args.strip()
         words = args.lower().split()
@@ -892,7 +898,9 @@ class REPLCommandHandler:
             console.print(f"Current route · {current_route(self.session)}", markup=False)
             return True
         try:
-            if args.lower() in {"", "pick"}:
+            if not args or words[:1] == ["pick"]:
+                argument = args.split(maxsplit=1)[1] if len(words) > 1 else ""
+                provider = model_picker_provider(argument)
                 prompt = getattr(self.session, "_prompt_session", None)
                 if getattr(self.session, "_ui", None) is not None or not prompt:
                     console.print(f"Current route · {current_route(self.session)}", markup=False)
@@ -900,7 +908,7 @@ class REPLCommandHandler:
                     return True
                 from prompt_toolkit import PromptSession
 
-                route = await choose_route(self.session, PromptSession().prompt_async)
+                route = await choose_route(self.session, PromptSession().prompt_async, provider=provider)
             else:
                 parts = shlex.split(args)
                 if not parts or parts[0].startswith("-"):

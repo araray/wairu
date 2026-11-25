@@ -151,6 +151,21 @@ def test_guided_provider_setup_keeps_the_key_off_disk(tmp_path, monkeypatch, bac
             peer.terminal(b"Route selected")
             if backend == "classic":
                 peer.terminal(ready)
+            peer.send(b"/model pick discovered\r")
+            if backend == "avui":
+                peer.terminal(b"Filter models")
+                peer.send(b"\x1b[200~custom team\x1b[201~")
+                peer.terminal(b"for custom team")
+                peer.send(b"\r")
+                peer.terminal(b"Choose effort")
+                peer.send(b"\r")
+            else:
+                peer.terminal(b"Choose a model on discovered")
+                peer.send(b"=team/custom-chat\r")
+            peer.terminal(b"Route selected")
+            if backend == "classic":
+                peer.terminal(ready)
+            assert not authorizations
             peer.send(b"Verify the new provider route.\r")
             peer.terminal(b"Wairu route verified.")
             if backend == "classic":
