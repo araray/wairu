@@ -33,7 +33,7 @@ An explicit destination can select another existing virtual environment.
 `use BUNDLE PROFILE` selects an offline release under an explicit profile path.
 
 The preview checks the bundled council verifier role, the guarded llmcore APIs,
-native tool-call validation, the AVUI workflow client, indexed evidence and
+scheduled native streams and tool-call validation, the AVUI workflow client, indexed evidence and
 MCP. It also negotiates an ACP v1 handshake with editor file-read support.
 Use `/av/venvs/wairu/bin/wairu acp` as the editor’s stdio command.
 

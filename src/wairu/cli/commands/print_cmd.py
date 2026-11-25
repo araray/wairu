@@ -67,6 +67,7 @@ from wairu.sessions.deferred_tools import tool_schema_budget_from_config
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE, ResponseSchema
 from wairu.sessions.spending import BudgetLedger, bind_coding_spend, guarded_turn_schedule
+from wairu.sessions.swarm_scheduling import recorded_capacity_schedule
 from wairu.sessions.tool_dispatch import (
     ApprovalCallback,
     ToolDispatcher,
@@ -544,6 +545,7 @@ async def _run_headless(
     registry: Optional[Any] = None
     try:
         enrollment = {}
+        capacity = None
         if receipts and receipts.pool_name:
             guard, pool = await bind_coding_pool(llmcore, receipts)
             schedule = await guarded_turn_schedule(llmcore, receipts, pool)
@@ -554,6 +556,8 @@ async def _run_headless(
             )
             schedule = await guarded_turn_schedule(llmcore, receipts, route)
             enrollment = {"spend_guard": guard, "member_route": route, "request_schedule": schedule}
+        elif receipts:
+            capacity = await recorded_capacity_schedule(llmcore, receipts)
         if hooks is not None and (receipts is None or receipts.session_hook is None):
             if receipts:
                 await receipts.add("session_hook.started", "")
@@ -646,11 +650,12 @@ async def _run_headless(
                     "response_schema": response_schema,
                     "response_repair_instruction": runtime.render("wairu/headless/response_repair"),
                 }
-            turn = await dispatcher.run_turn(
-                prompt, system_prompt, attachments=attachments,
-                **({"receipts": receipts} if receipts else {}),
-                **response_options,
-            )
+            with dispatcher.recorded_capacity(capacity) if capacity is not None else nullcontext():
+                turn = await dispatcher.run_turn(
+                    prompt, system_prompt, attachments=attachments,
+                    **({"receipts": receipts} if receipts else {}),
+                    **response_options,
+                )
         except UnsettledTurn:
             raise
         except Exception as e:

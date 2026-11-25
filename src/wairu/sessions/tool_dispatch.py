@@ -1442,6 +1442,7 @@ class ToolDispatcher:
     ) -> None:
         self._spend_guard = spend_guard
         self._request_schedule = request_schedule
+        self._recorded_capacity: MemberSchedule | None = None
         self._member_route = member_route
         self._coding_pool = coding_pool
         self._program_config = program_config
@@ -1641,6 +1642,16 @@ class ToolDispatcher:
             yield
         finally:
             self._recorder = previous
+
+    @contextmanager
+    def recorded_capacity(self, schedule: MemberSchedule | None):
+        """Gate ordinary recorded dispatches without changing their pinned transport."""
+        previous = self._recorded_capacity
+        self._recorded_capacity = schedule
+        try:
+            yield
+        finally:
+            self._recorded_capacity = previous
 
     @contextmanager
     def recorded_spending(
@@ -5514,9 +5525,10 @@ class ToolDispatcher:
         ):
             response = await _do_chat()
         else:
+            schedule = self._request_schedule or self._recorded_capacity
             response = await retry_call(
                 _do_chat, policy=self._retry_policy,
-                delay_managed=self._request_schedule.handles_retry_delay if self._request_schedule else None,
+                delay_managed=schedule.handles_retry_delay if schedule else None,
             )
         self._system_message_sent = True
         return response
@@ -5623,6 +5635,8 @@ class ToolDispatcher:
         self.last_service = None
         self._assistant_message_id = None
         recorded_tool_stream = recorded_transport == "tools"
+        if self._recorded_capacity is not None:
+            kwargs["request_schedule"] = self._recorded_capacity
         route = self._member_route
         if self._coding_pool:
             try:
@@ -5663,7 +5677,7 @@ class ToolDispatcher:
             return text
         # Native feedback may stream when the turn selected a direct route.
         if (recorded_transport in ("tools", "text")
-                or (recorded_transport is None and self._can_stream_chat(kwargs))):
+                or (recorded_transport is None and self._recorded_capacity is None and self._can_stream_chat(kwargs))):
             if recorded_tool_stream and self._observe_result_ids:
                 kwargs["observe_tool_results"] = self._observe_result_ids
             chat = self._llmcore.chat
@@ -5738,7 +5752,9 @@ class ToolDispatcher:
         ``chat()`` with best-effort usage from the introspection cache.
         """
         required_context = kwargs.get("required_tool_result_ids") or (
-            any(key in kwargs for key in ("history_handoff", "request_guidance", "context_recovery", "session_input_pin"))
+            any(key in kwargs for key in (
+                "history_handoff", "request_guidance", "context_recovery", "session_input_pin", "request_schedule",
+            ))
         )
         if not self._usage_unsupported and hasattr(self._llmcore, "chat_with_usage"):
             try:

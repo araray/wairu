@@ -1496,7 +1496,7 @@ the shared limit. The oldest eligible request in the group goes first. A model
 waiting out a provider cooldown or using all its route slots leaves other
 models eligible. The rules apply across processes that use the same Wairu
 journal and workspace, including scheduled swarm workers, council seats,
-workflow model steps, guarded recorded Lite turns, model-assisted compaction,
+workflow model steps, recorded Lite turns, model-assisted compaction,
 and Tower draft requests. For recorded turns, the CLI and interactive host
 check groups when a turn starts or resumes. Each grouped model request waits
 before sending or reserving spend. Tool execution and approvals take place
@@ -1528,6 +1528,13 @@ account view reports aggregate ticket counts. Routes, cooldowns, worker
 results and spending ledgers keep their workspace scopes. Use distinct
 provider instance names for separate accounts. Wairu stores names and limits
 for this feature. Provider credentials remain in their existing sources.
+
+Ordinary recorded Lite turns in AVUI, ACP, the classic terminal and headless
+print share these slots with workers and councils. A saved native stream waits
+before opening the provider connection and keeps its slot until the response
+closes. Live text, tool proposals and recovery use the turn's original stream
+contract. This requires the scheduled native-stream support in the pinned
+preview llmcore build.
 
 ### Send an instruction to a running reviewer
 

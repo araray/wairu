@@ -302,6 +302,36 @@ async def shared_model_schedule(
     return None
 
 
+async def bind_turn_schedule(scheduler: RouteScheduler, receipts, *, scheduled: bool) -> MemberSchedule | None:
+    from wairu.sessions.turn_cancellation import cancellation_requested_in
+
+    generation = receipts.tail
+    if scheduled or receipts.provider_attempt:
+        # Reap the original turn's tickets under its lease, including when a group was removed.
+        await _write(scheduler.start_generation, receipts.id, generation, recover_existing=True)
+    if not scheduled:
+        return None
+
+    def check_admission(db):
+        if cancellation_requested_in(db, receipts.workspace, receipts.id):
+            raise SchedulePaused("Cancellation is queued for this turn")
+
+    return scheduler.bind(
+        receipts.id, generation, 1, float("inf"), check_admission=check_admission, shared_only=True,
+    )
+
+
+async def recorded_capacity_schedule(client, receipts) -> MemberSchedule | None:
+    """Enroll ordinary recorded Lite attempts in the resolved provider's quota."""
+    from wairu.sessions.coding_receipts import UnsettledTurn
+
+    scheduler = RouteScheduler(receipts.journal, receipts.workspace)
+    scheduled = bool(await asyncio.to_thread(scheduler.capacities))
+    if scheduled and getattr(client, "supports_scheduled_recorded_streams", False) is not True:
+        raise UnsettledTurn("contract_changed", "Recorded provider capacity requires llmcore scheduled native streams")
+    return await bind_turn_schedule(scheduler, receipts, scheduled=scheduled)
+
+
 @dataclass
 class MemberSchedule:
     scheduler: RouteScheduler

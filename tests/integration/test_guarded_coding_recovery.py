@@ -1,5 +1,6 @@
 """Exercise installed guarded coding recovery across the ledger and session writes."""
 
+import asyncio
 import json
 import os
 import selectors
@@ -7,15 +8,16 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 
 @contextmanager
-def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=None, structured=False):
+def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=None, structured=False, respond=None):
     from llmcore.api import LLMCore
 
     if not getattr(LLMCore, "supports_saved_guarded_streams", False):
@@ -38,6 +40,9 @@ def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=Non
             assert self.path == "/v1/chat/completions"
             wire = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             calls.append(wire)
+            if respond is not None:
+                respond(self, wire)
+                return
             assert wire["stream"] is True and wire["stream_options"] == {"include_usage": True}
             if pool and wire["model"] == "deepseek-chat":
                 body = b'{"error":{"message":"Rate limit","type":"rate_limit_error"}}'
@@ -122,9 +127,12 @@ def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=Non
                 '[routing.pools.review]\ntargets=["deepseek-primary:deepseek-chat","kimi:moonshot-v1-8k"]\n'
                 'strategy="priority"\n'
             )
+    scratch = tmp_path / "tmp"
+    scratch.mkdir()
     env = {
         "PATH": os.environ["PATH"],
         "HOME": str(tmp_path), "XDG_CONFIG_HOME": str(tmp_path / "config"),
+        "TMPDIR": str(scratch), "PYTHONDONTWRITEBYTECODE": "1",
         "WAIRU_TEST_LOCAL_KEY": "loopback-only", "HF_HUB_OFFLINE": "1",
         "HTTP_PROXY": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9",
         "NO_PROXY": "127.0.0.1,localhost", "TERM": "xterm-256color",
@@ -288,17 +296,22 @@ main()
         assert states == ["completed", "completed"]
 
 
-def test_avui_cancels_a_guarded_turn_while_another_model_holds_the_shared_slot(tmp_path):
+@pytest.mark.parametrize("budgeted", [True, False], ids=["guarded", "ordinary"])
+def test_avui_cancels_a_recorded_turn_while_another_model_holds_the_shared_slot(tmp_path, budgeted):
     pytest.importorskip("avui")
+    from llmcore.api import LLMCore
+
     from tests.unit.test_avui_app import run_terminal_case
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.journal import JournalWriter, SessionJournal
     from wairu.sessions.swarm_scheduling import RouteScheduler
 
+    if not budgeted and not getattr(LLMCore, "supports_scheduled_recorded_streams", False):
+        pytest.skip("requires llmcore scheduled recorded streams")
     with guarded_coding(tmp_path, "deepseek", "deepseek-chat") as harness:
         cli = harness.cli
-        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
-        cli("swarm", "capacity", "set", "team", "--limit", "1", "deepseek", "other-alias")
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"] if budgeted else None
+        cli("swarm", "capacity", "set", "team", "--account", "--limit", "1", "deepseek", "other-alias")
         workspace = str(tmp_path)
         journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
         scheduler = RouteScheduler(journal, workspace)
@@ -306,7 +319,8 @@ def test_avui_cancels_a_guarded_turn_while_another_model_holds_the_shared_slot(t
 
         def cancel_queued():
             assert harness.calls == []
-            assert cli("budget", "show", budget, "--attempts")["attempts"] == []
+            if budgeted:
+                assert cli("budget", "show", budget, "--attempts")["attempts"] == []
             return b"/cancel\r"
 
         with peer.claim():
@@ -316,7 +330,7 @@ def test_avui_cancels_a_guarded_turn_while_another_model_holds_the_shared_slot(t
             run_terminal_case(
                 [*harness.exe, "run", "--engine", "lite", "--tui-backend", "avui",
                  "--provider", "deepseek", "--model", "deepseek-chat",
-                 "--record-turns", "--budget", budget, "--session", "owner"],
+                 "--record-turns", "--session", "owner", *(["--budget", budget] if budgeted else [])],
                 harness.env,
                 [(b"Enter sends", b"Set the fixture answer to one.\r"),
                  (lambda: scheduler.capacities()[0]["queued"] == 1, cancel_queued),
@@ -331,10 +345,178 @@ def test_avui_cancels_a_guarded_turn_while_another_model_holds_the_shared_slot(t
         receipts.load()
         assert receipts.cancelled and receipts.archived
         assert harness.calls == [] and harness.source.read_text() == harness.original
-        assert cli("budget", "show", budget, "--attempts")["attempts"] == []
+        if budgeted:
+            assert cli("budget", "show", budget, "--attempts")["attempts"] == []
         with journal.transaction() as db:
             [state] = db.execute("SELECT state FROM swarm_slots WHERE batch=?", (receipts.id,))
         assert state[0] == "cancelled"
+
+
+async def test_native_recorded_schedule_opens_the_adapter_only_after_consumption():
+    from llmcore.api import LLMCore
+    from llmcore.routing.scheduling import call_provider
+
+    if not getattr(LLMCore, "supports_scheduled_recorded_streams", False):
+        pytest.skip("requires llmcore scheduled recorded streams")
+    actions = []
+
+    class Schedule:
+        @asynccontextmanager
+        async def slot(self, provider, model):
+            assert (provider, model) == ("instance", "model")
+            actions.append("admit")
+            try:
+                yield
+            finally:
+                actions.append("release")
+
+    async def adapter(**kwargs):
+        assert kwargs == {"model": "model", "stream": True}
+        actions.append("sdk open")
+
+        async def response():
+            try:
+                yield "one"
+                await asyncio.Future()
+            finally:
+                actions.append("sdk close")
+
+        return response()
+
+    provider = SimpleNamespace(chat_completion=adapter)
+    kwargs = {"schedule": Schedule(), "model": "model", "instance": "instance", "stream": True,
+              "deferred_stream_open": True}
+    untouched = await call_provider(provider, **kwargs)
+    await untouched.aclose()
+    assert actions == []
+
+    source = await call_provider(provider, **kwargs)
+    assert await anext(source) == "one" and actions == ["admit", "sdk open"]
+    await source.aclose()
+    assert actions == ["admit", "sdk open", "sdk close", "release"]
+
+
+def test_recorded_avui_stream_and_headless_turns_share_one_account_slot(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    from llmcore.api import LLMCore
+
+    from benchmarks import replacement
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.trace import inspect_trace
+    from wairu.sessions.trace_http import inspect_http
+
+    if not getattr(LLMCore, "supports_scheduled_recorded_streams", False):
+        pytest.skip("requires llmcore scheduled recorded streams")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    holding, release_buffer, release_stream = threading.Event(), threading.Event(), threading.Event()
+    prefix = "Live review prefix."
+    tail = " The stream finished."
+
+    def respond(request, wire):
+        prompt = wire["messages"][-1]["content"]
+        if wire.get("stream"):
+            assert "Review live capacity" in prompt
+            envelope = {"id": "scheduled-stream", "object": "chat.completion.chunk", "created": 1, "model": wire["model"]}
+
+            def data(content, reason=None):
+                return f"data: {json.dumps({**envelope, 'choices': [{'index': 0, 'delta': {'content': content}, 'finish_reason': reason}]})}\n\n"
+
+            mime, start, end = "text/event-stream", data(prefix), data(tail, "stop") + "data: [DONE]\n\n"
+        else:
+            if "Hold the first slot" in prompt:
+                holding.set()
+                assert release_buffer.wait(65)
+            else:
+                assert "Finish after the stream" in prompt
+            mime, end = replacement.completion(wire, "Buffered review finished.")
+            start = ""
+        body = (start + end).encode()
+        request.send_response(200)
+        request.send_header("Content-Type", mime)
+        request.send_header("Content-Length", str(len(body)))
+        request.end_headers()
+        with suppress(BrokenPipeError, ConnectionResetError):
+            if start:
+                request.wfile.write(start.encode())
+                request.wfile.flush()
+                assert release_stream.wait(65)
+                body = end.encode()
+            request.wfile.write(body)
+
+    with guarded_coding(tmp_path, "deepseek", "deepseek-chat", respond=respond) as harness:
+        first, second, captures = (tmp_path / name for name in ("print-checkout", "terminal-checkout", "traces"))
+        for folder in (first, second, captures):
+            folder.mkdir()
+        harness.cli("swarm", "capacity", "set", "team", "--account", "--limit", "1", "deepseek")
+        journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+        children = []
+
+        def launch(prompt):
+            child = subprocess.Popen(
+                [*harness.exe, "--engine", "lite", "--record-turn", "--output-format", "json", "-p", prompt],
+                cwd=first, env=harness.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            children.append(child)
+            return child
+
+        def expect_queued(workspace):
+            deadline = time.monotonic() + 20
+            with journal.transaction() as db:
+                while not db.execute(
+                    "SELECT 1 FROM swarm_slots WHERE workspace=? AND state='queued'", (str(workspace),),
+                ).fetchone():
+                    assert time.monotonic() < deadline
+                    time.sleep(.025)
+
+        def finish(child):
+            out, err = child.communicate(timeout=25)
+            assert child.returncode == 0, err
+            assert json.loads(out)["response"] == "Buffered review finished."
+
+        try:
+            holder = launch("Hold the first slot")
+            assert holding.wait(25)
+            argv = [*harness.exe, "run", "--engine", "lite", "--tui-backend", "avui", "--record-turns",
+                    "--session", "owner", "--trace-dir", str(captures), "--trace-http"]
+            with Peer(argv, harness.env, second, 90, tmp_path / "capacity.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"Review live capacity.\r")
+                expect_queued(second)
+                assert len(harness.calls) == 1, "Opening a lazy stream spent a provider request while queued"
+                release_buffer.set()
+                finish(holder)
+                peer.terminal(prefix.encode())
+                waiter = launch("Finish after the stream")
+                expect_queued(first)
+                assert len(harness.calls) == 2 and harness.calls[1]["stream"] is True
+                release_stream.set()
+                peer.terminal(tail.strip().encode())
+                peer.terminal(b"turn 1")
+                finish(waiter)
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+        finally:
+            release_buffer.set()
+            release_stream.set()
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                child.communicate(timeout=10)
+        assert len(harness.calls) == 3
+        [batch] = journal.streams(str(second), "coding")
+        events = journal.events(str(second), "coding", batch["id"])
+        [started] = [row["body"] for row in events if row["kind"] == "attempt.started"]
+        assert started["completion"]["tool_stream"] is True
+        assert events[-1]["body"]["response"] == prefix + tail
+        with journal.transaction() as db:
+            assert [row[0] for row in db.execute("SELECT state FROM swarm_slots ORDER BY seq")] == ["completed"] * 3
+        [capture] = captures.glob("*.jsonl")
+        report = inspect_trace(capture)
+        assert report["provider_attempts"][0]["outcome"] == "returned"
+        [exchange] = inspect_http(report, "1")["exchanges"]
+        assert exchange["response"]["status_code"] == 200
 
 
 CUT_SCRIPT = """
