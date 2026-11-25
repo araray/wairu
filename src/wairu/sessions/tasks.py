@@ -24,7 +24,13 @@ from wairu.sessions.swarm_control import request_worker_stop
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import request_retry
 from wairu.sessions.swarm_submissions import operator_manifest, operator_parent
-from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
+from wairu.sessions.swarm_view import (
+    WorkerResultRef,
+    project_swarm_view,
+    read_swarm_roster,
+    select_worker_attempt,
+    worker_result_page,
+)
 
 _MAX_SWARMS = 16
 
@@ -141,7 +147,7 @@ class ConversationTasks:
 
     def swarm(self, batch: str) -> dict:
         self._batch_parent(batch)
-        roster = read_swarm_roster(self.journal, self.workspace, batch)
+        roster = read_swarm_roster(self.journal, self.workspace, batch, include_result_sequences=True)
         background = roster.get("submission") == "operator"
         view = project_swarm_view(batch, roster)
         generation = view["generation"]
@@ -171,7 +177,22 @@ class ConversationTasks:
             row["id"]: (member["ordinal"], contract_digest(row), roster.get("budget_id"))
             for member in roster["members"] if completed_finding(row := swarm_finding(member))
         }
+        view["result_targets"] = {}
+        for member in roster["members"]:
+            refs = tuple(
+                WorkerResultRef(batch, member["ordinal"], attempt.get("generation", 1), sequence)
+                for attempt in (*member.get("history", []), member)
+                if (sequence := attempt.get("result_sequence")) is not None
+            )
+            if refs:
+                view["result_targets"][member["id"]] = refs
         return view
+
+    def worker_result(self, ref: WorkerResultRef, page: int):
+        self._batch_parent(ref.batch)
+        roster = read_swarm(self.journal, self.workspace, ref.batch, include_result_sequences=True)
+        _, attempt = select_worker_attempt(roster, ref.ordinal, ref.generation)
+        return worker_result_page(ref, attempt, page)
 
     def stop_worker(self, target: WorkerAddress) -> dict:
         parent = self._batch_parent(member_ref(target.position)[0])

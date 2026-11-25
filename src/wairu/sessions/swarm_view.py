@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
@@ -20,12 +21,13 @@ from wairu.sessions.swarm_retry import (
 )
 
 SWARM_VIEW = "wairu.swarm.view.v1"
-_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_RESULT_PAGE_CHARS = 1800
 
 
 
-def read_swarm_roster(journal, workspace, batch) -> dict:
-    roster = read_swarm(journal, workspace, batch)
+def read_swarm_roster(journal, workspace, batch, *, include_result_sequences=False) -> dict:
+    roster = read_swarm(journal, workspace, batch, include_result_sequences=include_result_sequences)
     roster["retry_requests"] = batch_retries(journal, workspace, batch)
     if group := roster.get("peer_group"):
         roster["peer_wake_grants"] = read_peer_group(
@@ -45,7 +47,7 @@ def read_swarm_roster(journal, workspace, batch) -> dict:
     return roster
 
 
-def _summary(record: dict) -> str:
+def _summary(record: dict, *, include_output=True) -> str:
     result = record.get("result") or {}
     lines = []
     if profile := record.get("worker_profile"):
@@ -152,7 +154,8 @@ def _summary(record: dict) -> str:
             lines.append(f"Peer broadcast {broadcast}")
         if source and source.get("batch_id"):
             lines.append(f"Sender {source['batch_id']}/{source['member']} · generation {source['generation']}")
-    lines.extend(text[:2000] for text in (result.get("summary"), result.get("error")) if text)
+    if include_output:
+        lines.extend(text[:2000] for text in (result.get("summary"), result.get("error")) if text)
     return "\n".join(lines)
 
 
@@ -172,22 +175,75 @@ def clip_swarm_text(text: str, maximum: int) -> str:
     return safe[:maximum - 4].decode("utf-8", errors="ignore") + " …"
 
 
+@dataclass(frozen=True)
+class WorkerResultRef:
+    batch: str
+    ordinal: int
+    generation: int
+    receipt: int
+
+    def command(self, page: int, prefix: str) -> str:
+        return (f"{prefix} result {self.batch} {self.ordinal} --generation {self.generation} "
+                f"--receipt {self.receipt} --page {page}")
+
+
+@dataclass(frozen=True)
+class WorkerResultPage:
+    ref: WorkerResultRef
+    state: str
+    number: int
+    count: int
+    text: str
+
+    @property
+    def label(self) -> str:
+        return f"Result #{self.ref.receipt} · page {self.number}/{self.count}"
+
+
+def worker_result_page(ref: WorkerResultRef, attempt: dict, page: int) -> WorkerResultPage:
+    if (ref.generation, ref.receipt) != (attempt.get("generation", 1), attempt.get("result_sequence")):
+        raise ValueError("The worker result receipt changed. Inspect the requested generation again.")
+    result = attempt["result"]
+    sections = [result["summary"]] if result.get("summary") else []
+    if result.get("error"):
+        sections.append(f"Error\n{result['error']}")
+    output = _CONTROL.sub("", "\n\n".join(sections).replace("\r\n", "\n"))
+    count = max(1, (len(output) + _RESULT_PAGE_CHARS - 1) // _RESULT_PAGE_CHARS)
+    if not 1 <= page <= count:
+        raise ValueError(f"Use a result page from 1 through {count}.")
+    offset = (page - 1) * _RESULT_PAGE_CHARS
+    return WorkerResultPage(ref, attempt["state"], page, count,
+                            output[offset:offset + _RESULT_PAGE_CHARS] or "The worker saved no report text.")
+
+
+def select_worker_attempt(roster: dict, ordinal: int, generation: int | None) -> tuple[dict, dict]:
+    if not 1 <= ordinal <= len(roster["members"]):
+        raise ValueError("Unknown swarm member.")
+    member = roster["members"][ordinal - 1]
+    attempt = next((row for row in (member, *member.get("history", []))
+                    if generation is None or row.get("generation", 1) == generation), None)
+    if attempt is None:
+        raise ValueError("This member has no receipt in the requested generation.")
+    return member, attempt
+
+
 def swarm_batch_report(action: str, arguments: str) -> str:
     """Read admitted status or one recorded worker result, including during a batch."""
     fields = arguments.split()
     if action == "status" and len(fields) != 1:
         raise ValueError("Use /swarm status [BATCH].")
-    if action == "result" and not (
-        len(fields) == 2 or (len(fields) == 4 and fields[2] == "--generation")
-    ):
-        raise ValueError("Use /swarm result BATCH MEMBER [--generation N].")
+    if action == "result":
+        options = dict(zip(fields[2::2], fields[3::2], strict=False))
+        if (len(fields) < 2 or len(options) * 2 != len(fields) - 2
+                or options.keys() - {"--generation", "--receipt", "--page"}):
+            raise ValueError("Use /swarm result BATCH MEMBER [--generation N] [--receipt SEQ] [--page N].")
     try:
         batch = UUID(fields[0]).hex
     except ValueError:
         raise ValueError("Use a complete swarm batch ID.") from None
     workspace, journal = str(Path.cwd().resolve()), default_journal()
-    roster = read_swarm(journal, workspace, batch)
     if action == "status":
+        roster = read_swarm(journal, workspace, batch)
         rows = [f"Swarm {batch} · generation {roster['generation']} · {roster['state']}"]
         interrupted = roster["state"] == "open" and not JournalWriter(
             journal, workspace, roster["session_id"], "swarm", batch,
@@ -205,23 +261,34 @@ def swarm_batch_report(action: str, arguments: str) -> str:
 
     try:
         ordinal = int(fields[1])
-        generation = int(fields[3]) if len(fields) == 4 else None
+        generation = int(value) if (value := options.get("--generation")) else None
+        receipt = int(value) if (value := options.get("--receipt")) else None
+        page = int(options.get("--page", 1))
     except ValueError:
-        raise ValueError("Use the saved member number and generation from swarm status.") from None
-    if not 1 <= ordinal <= len(roster["members"]):
-        raise ValueError("Unknown swarm member.")
-    member = roster["members"][ordinal - 1]
-    attempt = next((row for row in (member, *member.get("history", []))
-                    if generation is None or row.get("generation", 1) == generation), None)
-    if attempt is None:
-        raise ValueError("This member has no receipt in the requested generation.")
+        raise ValueError("Use integer member, generation, receipt and page numbers.") from None
+    return swarm_result_report(journal, workspace, batch, ordinal, generation=generation, receipt=receipt, page=page)
+
+
+def swarm_result_report(journal, workspace, batch, ordinal, *, generation=None, receipt=None, page=1,
+                        prefix="/swarm") -> str:
+    roster = read_swarm(journal, workspace, batch, include_result_sequences=True)
+    member, attempt = select_worker_attempt(roster, ordinal, generation)
     title = f"Member {ordinal} · generation {attempt.get('generation', 1)} · {attempt['state']}"
-    details = _summary(attempt) if attempt.get("result") else "No worker result recorded."
+    if (recorded := attempt.get("result_sequence")) is None:
+        if receipt is not None or page != 1:
+            raise ValueError("No worker result recorded for the requested generation.")
+        return f"{title}\nNo worker result recorded."
+    ref = WorkerResultRef(batch, ordinal, attempt.get("generation", 1), recorded if receipt is None else receipt)
+    result = worker_result_page(ref, attempt, page)
     follow = None
-    if (roster.get("submission") == "operator" and (member.get("result") or {}).get("transcript")
+    if (page == 1 and attempt is member and roster.get("submission") == "operator"
+            and (member.get("result") or {}).get("transcript")
             and member["state"] in {"completed", "failed"} and not member.get("stop_requested_at")):
-        follow = f'/swarm follow {member["agent_id"]} "INSTRUCTION"'
-    return clip_swarm_text("\n".join(filter(None, (title, follow, _read_detail(batch, attempt, ordinal), details))), 4096)
+        follow = f'{prefix} follow {member["agent_id"]} "INSTRUCTION"'
+    details = clip_swarm_text(_summary(attempt, include_output=False), 1800) if page == 1 else None
+    reads = _read_detail(batch, attempt, ordinal) if page == 1 else None
+    more = f"Next page · {ref.command(page + 1, prefix)}" if page < result.count else None
+    return "\n".join(filter(None, (title, result.label, follow, reads, details, result.text, more)))
 
 
 def _node(identity, label, state, detail, *, parent=None):

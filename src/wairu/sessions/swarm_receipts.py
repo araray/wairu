@@ -516,8 +516,8 @@ def read_swarm(
                     member["stream_origin"] = generation
                 if "result" in member:
                     prior["result"] = member.pop("result")
-                if include_result_sequences:
-                    member.pop("result_sequence", None)
+                if include_result_sequences and "result_sequence" in member:
+                    prior["result_sequence"] = member.pop("result_sequence")
                 member.setdefault("history", []).append(prior)
                 member.update(state="queued", generation=generation)
         elif kind == "batch.closed":

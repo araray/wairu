@@ -1194,7 +1194,13 @@ In the owner terminal, `/swarm launch --manifest reviews.json` starts the same
 read-only batch as a background job. You can keep chatting and leave the
 terminal while it runs. Use `/swarm status BATCH_ID` to check the roster and
 `/swarm result BATCH_ID MEMBER [--generation N]` to read a worker's saved
-result as soon as it settles. The foreground conversation and worker histories
+result as soon as it settles. The same command is available from a shell as
+`wairu swarm result BATCH_ID MEMBER`. Long reports show a `Next page` command
+with the result's original generation and journal receipt. Copy it to continue
+reading the same result even if the worker has since been retried. In AVUI
+`/tasks`, enter the swarm, select a worker and press `o` to read its saved
+result. Use Left and Right to turn pages and `[` and `]` to move between saved
+generations. The foreground conversation and worker histories
 are separate. A completed job posts a link to its batch in AVUI.
 
 For a quick review, put the exact assignments in the command.

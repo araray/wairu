@@ -662,6 +662,82 @@ async def test_tasks_opens_worker_and_live_job_output_during_an_approval(tmp_pat
         await run
 
 
+async def test_tasks_reads_the_original_report_after_retry(tmp_path, monkeypatch):
+    from avui.runtime import Event
+    from typer.testing import CliRunner
+
+    from wairu.cli.commands.swarm import app as swarm_cli
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.swarm_receipts import SwarmReceipts
+    from wairu.sessions.swarm_view import swarm_batch_report
+    from wairu.subagents import SubagentResult
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    batch = SwarmReceipts(default_journal(), str(tmp_path), "provider-session")
+    await batch.record("open", "batch.opened", {
+        "version": 1, "session_id": batch.parent, "items": ["Review parser"], "description": "Parser review",
+    })
+    report = "First finding.\n" + "例🙂" * 950 + "\nFinding after the preview limit."
+    await batch.member_event(1, SubagentResult(summary=report, error="First verifier stopped."))
+    await batch.record("close", "batch.closed", {"state": "partial"})
+    session = ReviewSession()
+    session.session_id, session.llmcore_session_id = "conversation", batch.parent
+    backend = HeadlessBackend(HeadlessConfig(Size(84, 24)))
+    host = WairuAvui(session, backend)
+    run = asyncio.create_task(host.run())
+    worker = f"{batch.id}/1"
+
+    def send(value, kind="key.pressed"):
+        payload = {"text" if kind == "text" else "key": value}
+        host.surface.tree.router.dispatch_input(Event(f"input.{kind}", source="test", payload=payload))
+
+    try:
+        await wait_for(lambda: host.composer.tree is not None)
+        host.composer.set_text("/tasks")
+        assert host.composer.submit()
+        await wait_for(lambda: "Parser review" in backend.plain_text())
+        view = host.task_browser
+        send("Enter")
+        await wait_for(lambda: worker in view.result_targets and view.operation.done())
+        send("Down")
+        send("o", "text")
+        await wait_for(lambda: view.result_page is not None)
+        first = view.result_page
+        assert first.count == 2 and first.ref.generation == 1
+
+        batch.generation = 2
+        await batch.record("resume", "batch.resumed", {"ordinals": [1]})
+        await batch.member_event(1, SubagentResult(ok=True, summary="Replacement finding."))
+        await batch.record("close", "batch.closed", {"state": "completed"})
+
+        send("Right")
+        await wait_for(lambda: view.result_page.number == 2 and "page 2/2" in backend.plain_text())
+        second = view.result_page
+        assert second.ref == first.ref and first.text + second.text == f"{report}\n\nError\nFirst verifier stopped."
+        send("Esc")
+        send("r", "text")
+        await wait_for(lambda: len(view.result_targets[worker]) == 2 and view.operation.done())
+        send("o", "text")
+        await wait_for(lambda: view.result_page is not None and view.result_page.ref.generation == 2)
+        assert view.result_page.text == "Replacement finding."
+        send("[", "text")
+        await wait_for(lambda: view.result_page.ref.generation == 1)
+        assert view.result_page == first
+
+        terminal = swarm_batch_report("result", f"{batch.id} 1 --generation 1")
+        command = first.ref.command(2, "/swarm")
+        assert command in terminal and "Finding after the preview limit." not in terminal
+        args = command.split()[1:]
+        shell = CliRunner().invoke(swarm_cli, args)
+        assert shell.exit_code == 0 and second.text in shell.output
+        stale = CliRunner().invoke(swarm_cli, ["result", batch.id, "1", "--generation", "2", "--receipt", str(first.ref.receipt)])
+        assert stale.exit_code == 2 and "receipt changed" in stale.output
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_tasks_retry_confirms_unknown_send_and_pins_the_reviewed_cursor(tmp_path, monkeypatch):
     from avui.runtime import Event
 

@@ -360,6 +360,27 @@ def status(batch_id: str) -> None:
     typer.echo(json.dumps(roster))
 
 
+@app.command("result")
+def result(
+    batch_id: str,
+    member: int = typer.Argument(..., min=1, max=128),
+    generation: int | None = typer.Option(None, "--generation", min=1),
+    receipt: int | None = typer.Option(None, "--receipt", min=1),
+    page: int = typer.Option(1, "--page", min=1),
+) -> None:
+    """Read one page of a worker's saved result and show its journal receipt."""
+    from wairu.sessions.swarm_view import swarm_result_report
+
+    try:
+        report = swarm_result_report(
+            default_journal(), str(Path.cwd().resolve()), uuid.UUID(batch_id).hex, member,
+            generation=generation, receipt=receipt, page=page, prefix="wairu swarm",
+        )
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(report)
+
+
 @app.command("reads")
 def reads(batch_id: str, member: int = typer.Option(..., "--member", min=1, max=128),
           before: int | None = typer.Option(None, "--before", min=1)) -> None:

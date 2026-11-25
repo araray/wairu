@@ -1724,7 +1724,8 @@ class REPLCommandHandler:
             "/swarm revoke-peers GENERATION | revoke-peer-group ID | revoke-peer-wake GROUP GRANT\n"
             "/swarm accept REQUEST | activate REQUEST\n"
             "/swarm resume BATCH [--member N] [--generation G] [--retry-unknown]\n"
-            "/swarm recover BATCH --generation G [--member N] [--retry-unknown] [--restart]"
+            "/swarm recover BATCH --generation G [--member N] [--retry-unknown] [--restart]\n"
+            "/swarm result BATCH MEMBER [--generation N] [--receipt SEQ] [--page N]"
         ),
         options=("address", "broadcast", "follow", "launch", "lineage", "off", "on", "presets", "recover", "result", "resume",
                  "retry", "roles", "status", "steer", "stop", "task", "timeline", "tree", "usage"),
