@@ -208,7 +208,8 @@ class TestREPLConfigResolution:
         )
         session = REPLSession(config_path=None, enable_tui=False)
         config = session._read_effective_config()
-        assert config["wairu"]["default_provider"] == "ollama"
+        assert config["wairu"]["default_provider"] == ""
+        assert config["llmcore"]["default_provider"] == "ollama"
 
 
 class TestREPLCommandHandler:

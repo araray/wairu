@@ -80,15 +80,17 @@ async def test_missing_key_populates_live_client_after_registration(vault, sessi
 
 
 @pytest.mark.asyncio
-async def test_initial_key_remedies_unavailable_startup_client(vault, session, monkeypatch):
+@pytest.mark.parametrize("current_provider", [None, "openai"])
+async def test_initial_key_remedies_unavailable_startup_client(vault, session, monkeypatch, current_provider):
     from wairu.repl import route_picker
 
     session._llmcore = None
+    session.provider = current_provider
     apply = AsyncMock(return_value=SimpleNamespace(provider="openai", model="sample-model"))
     monkeypatch.setattr(route_picker, "apply_route", apply)
     text = await credentials.handle_credentials(session, "add openai")
     assert "Using openai/sample-model" in text
-    apply.assert_awaited_once_with(session, provider="openai", default_model=True)
+    apply.assert_awaited_once_with(session, provider="openai", default_model=current_provider != "openai")
 
 
 @pytest.mark.asyncio

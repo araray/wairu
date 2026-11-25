@@ -21,9 +21,9 @@
 # Wairu CLI Settings
 # -----------------------------------------------------------------------------
 [wairu]
-# Default LLM provider for chat interactions
+# Override the llmcore default provider only for Wairu.
 # Options: "anthropic", "openai", "google", "ollama", "mistral", "xai", "deepseek"
-default_provider = "ollama"
+default_provider = ""
 
 # Default model (provider-specific, leave empty to use provider's default)
 # Examples:
