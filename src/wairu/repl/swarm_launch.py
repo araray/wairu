@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import shlex
-from functools import partial
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -16,6 +15,7 @@ from wairu.sessions.operator_swarm_jobs import (
     queue_operator_swarm,
     queue_swarm_follow,
     queue_swarm_retry,
+    require_detached_credentials,
 )
 from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.swarm_retry import parse_retry_options
@@ -33,10 +33,12 @@ async def operator_swarm_command(session, action: str, arguments: str) -> str:
     if action == "follow":
         return await asyncio.to_thread(
             follow_operator_swarm, arguments, owner=session.session_id, config_path=session.config_path,
+            credential_session=session,
         )
     if action == "retry":
         return await asyncio.to_thread(
             retry_operator_swarm, arguments, owner=session.session_id, config_path=session.config_path,
+            credential_session=session,
         )
     from wairu.sessions.swarm_view import swarm_batch_report
 
@@ -92,17 +94,18 @@ def _request_id(value):
         raise ValueError("Use a UUID for --request-id.") from None
 
 
-def follow_operator_swarm(arguments: str, *, owner: str, config_path) -> str:
+def follow_operator_swarm(arguments: str, *, owner: str, config_path, credential_session=None) -> str:
     usage = 'Use /swarm follow WORKER "INSTRUCTION" [--request-id UUID].'
     fields = shlex.split(arguments)
     if not (len(fields) == 2 or (len(fields) == 4 and fields[2] == "--request-id")):
         raise ValueError(usage)
     request = _request_id(fields[3] if len(fields) == 4 else None)
     jobs = ProcessJobs(default_journal(), Path.cwd(), owner)
-    return _format_launch(queue_swarm_follow(jobs, *fields[:2], request, config_path=config_path))
+    return _format_launch(queue_swarm_follow(jobs, *fields[:2], request, config_path=config_path,
+                                             credential_session=credential_session))
 
 
-def retry_operator_swarm(arguments: str, *, owner: str, config_path) -> str:
+def retry_operator_swarm(arguments: str, *, owner: str, config_path, credential_session=None) -> str:
     fields = arguments.split()
     options = parse_retry_options(fields[1:])
     if not fields or not {"generation", "members"} <= options.keys() or options.get("restart"):
@@ -114,7 +117,7 @@ def retry_operator_swarm(arguments: str, *, owner: str, config_path) -> str:
     jobs = ProcessJobs(default_journal(), Path.cwd(), owner)
     receipt = queue_swarm_retry(
         jobs, batch, options["generation"], options["members"], options.get("retry_unknown", False),
-        uuid4().hex, config_path=config_path,
+        uuid4().hex, config_path=config_path, credential_session=credential_session,
     )
     job = receipt["job_id"]
     return (f"Background retry queued for swarm {batch} · job {job}\n"
@@ -180,42 +183,15 @@ class OperatorSwarmLaunch:
             args = _inline_submission(self.flags, self.default_route, tasks)
         jobs = ProcessJobs(default_journal(), self.workspace, self.owner)
         submission = OperatorSubmission.bind(jobs.workspace, self.request, args, self.budget)
+
+        def preflight():
+            require_detached_credentials(self.session, lambda: _operator_route_grants(self.session, jobs, args))
+
         receipt = queue_operator_swarm(
             jobs, args, self.request, submission, config_path=self.config_path, budget=self.budget,
-            path=path, preset=self.flags.preset, preflight=partial(_require_detached_keys, self.session, jobs, args),
+            path=path, preset=self.flags.preset, preflight=preflight,
         )
         return _format_launch(receipt, budget=self.budget)
-
-
-def _require_detached_keys(session, jobs, args):
-    from wairu.credentials import CredentialError, session_only_providers
-
-    try:
-        private = session_only_providers(session)
-    except CredentialError as exc:
-        raise ValueError(str(exc)) from None
-    if not private:
-        return
-    from llmcore.routing.models import Target
-
-    from wairu.sessions.swarm_routes import pool_grant, split_route
-
-    grants = _operator_route_grants(session, jobs, args)
-    routing = getattr(getattr(session, "_llmcore", None), "routing", None)
-    instances = set()
-    for route in grants:
-        if pool := pool_grant(route):
-            if routing is not None:
-                for spec in routing.pools().get(pool, ()):
-                    target = Target.parse(spec)
-                    instances.add((target.instance or target.provider).lower())
-        else:
-            instances.add(split_route(route)[0].lower())
-    blocked = sorted(private & instances)
-    if blocked:
-        commands = ", ".join(f"/auth save {name}" for name in blocked)
-        raise ValueError(f"Background workers cannot use session-only keys for {', '.join(blocked)}. "
-                         f"Run {commands} or choose a different worker route.")
 
 
 def _operator_route_grants(session, jobs, args):

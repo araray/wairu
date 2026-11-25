@@ -3,15 +3,60 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from wairu.config import llmcore_config_path
+from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.process_jobs import JobError, job_command_digest
+from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_follow_up import bind_operator_follow, follow_arguments
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import coordinator_available, select_retry_members
+from wairu.sessions.swarm_routes import (
+    MemberRoute,
+    WorkerRoute,
+    manifest_routes,
+    operator_recovery_routes,
+    pool_grant,
+    split_route,
+)
 from wairu.sessions.swarm_submissions import operator_manifest
+
+
+def require_detached_credentials(session, routes: Callable[[], Iterable[str | WorkerRoute]]) -> None:
+    """Check only the current credential source, before opening a job or vault."""
+    from wairu.credentials import CredentialError, session_only_providers
+
+    try:
+        private = session_only_providers(session)
+    except CredentialError as exc:
+        raise ValueError(str(exc)) from None
+    if not private:
+        return
+
+    from llmcore.routing.models import Target
+
+    routing = getattr(getattr(session, "_llmcore", None), "routing", None)
+    instances = set()
+    for route in routes():
+        if isinstance(route, CodingPool):
+            instances.update(offer["instance"].lower() for offer in route.offers)
+        elif isinstance(route, MemberRoute):
+            instances.add((route.instance or split_route(route.grant)[0]).lower())
+        elif pool := pool_grant(route):
+            if routing is not None:
+                for spec in routing.pools().get(pool, ()):
+                    target = Target.parse(spec)
+                    instances.add((target.instance or target.provider).lower())
+        else:
+            instances.add(split_route(route)[0].lower())
+    blocked = sorted(private & instances)
+    if blocked:
+        commands = ", ".join(f"/auth save {name}" for name in blocked)
+        raise ValueError(f"Background workers cannot use session-only keys for {', '.join(blocked)}. "
+                         f"Run {commands} before queuing work on those routes.")
 
 
 def _swarm_argv(config_path, action):
@@ -21,10 +66,27 @@ def _swarm_argv(config_path, action):
     return [*argv, "swarm", action]
 
 
-def queue_swarm_follow(jobs, worker, instruction, request, *, config_path, expected=None):
+def _saved_follow_routes(jobs, submission):
+    for pin in submission.source_pins or ():
+        batch, ordinal = member_ref(pin["source_id"])
+        opening = operator_manifest(jobs.session_journal, jobs.workspace, batch)
+        if opening is None:
+            raise ValueError("The reviewer source is unavailable")
+        routes = manifest_routes(opening)
+        if ordinal > len(routes) or routes[ordinal - 1] is None:
+            raise ValueError("The source worker has no admitted route")
+        yield routes[ordinal - 1]
+
+
+def queue_swarm_follow(jobs, worker, instruction, request, *, config_path, expected=None, credential_session=None):
     args = follow_arguments(worker, instruction)
     budget, submission = bind_operator_follow(jobs.session_journal, jobs.workspace, args, request, expected=expected)
-    return queue_operator_swarm(jobs, args, request, submission, config_path=config_path, budget=budget)
+
+    def preflight():
+        require_detached_credentials(credential_session, lambda: _saved_follow_routes(jobs, submission))
+
+    return queue_operator_swarm(jobs, args, request, submission, config_path=config_path, budget=budget,
+                                preflight=preflight)
 
 
 def queue_operator_swarm(jobs, args, request, submission, *, config_path, budget, path=None, preset=None, preflight=None):
@@ -54,7 +116,8 @@ def queue_operator_swarm(jobs, args, request, submission, *, config_path, budget
     return {"batch_id": batch, "job_id": job["job_id"], "state": "queued"}
 
 
-def queue_swarm_retry(jobs, batch, generation, members, retry_unknown, request, *, config_path, cursor=None):
+def queue_swarm_retry(jobs, batch, generation, members, retry_unknown, request, *, config_path, cursor=None,
+                      credential_session=None):
     """Queue recovery of an owned operator batch from one reviewed roster."""
     from wairu.plugins.swarm import GENERATION_SECONDS
 
@@ -85,5 +148,6 @@ def queue_swarm_retry(jobs, batch, generation, members, retry_unknown, request, 
     if not coordinator_available(journal, workspace, batch):
         raise ValueError("This swarm still has an active coordinator")
     select_retry_members(roster, members, retry_unknown)
+    require_detached_credentials(credential_session, lambda: operator_recovery_routes(opening))
     job = jobs.start(argv, label=label, timeout_seconds=seconds, job_id=job_id)
     return {"batch_id": batch, "job_id": job["job_id"], "state": "queued"}

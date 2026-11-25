@@ -313,6 +313,23 @@ async def test_background_launch_refuses_session_only_routes_until_the_key_is_sa
     assert len(calls) == 1 and key not in repr(calls)
 
 
+def test_background_recovery_checks_saved_pool_instances(vault, session, monkeypatch):
+    from wairu.sessions.coding_pool import CodingPool
+    from wairu.sessions.operator_swarm_jobs import require_detached_credentials
+
+    keys = session._session_provider_keys = credentials.SessionProviderKeys()
+    keys.put(credentials._binding("openai", "openai", {}), "fixture-session-key")
+    session._llmcore.routing = SimpleNamespace(pools=lambda: {"review": ["kimi:kimi-k2.5"]})
+    saved = CodingPool("review", [{"provider": "openai", "instance": "openai"}], "admitted")
+
+    require_detached_credentials(session, lambda: ["pool:review"])
+    with pytest.raises(ValueError, match="/auth save openai"):
+        require_detached_credentials(session, lambda: [saved])
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-exported-key")
+    require_detached_credentials(session, lambda: [saved])
+    assert vault.reads == []
+
+
 @pytest.mark.parametrize("storage", ["session", "vault", None])
 async def test_picker_can_choose_storage_or_cancel_with_keyring_available(vault, session, storage):
     session._session_provider_keys = credentials.SessionProviderKeys()

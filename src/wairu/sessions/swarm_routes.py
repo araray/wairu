@@ -144,6 +144,13 @@ def manifest_routes(opened: dict) -> list[WorkerRoute | None]:
     return routes
 
 
+def operator_recovery_routes(opening: dict) -> list[WorkerRoute]:
+    """Keep the original preset route order for the worker request fingerprint."""
+    if "worker_preset" in opening:
+        return [read_member_route(route) for route in opening["worker_preset_routes"]]
+    return [route for route in manifest_routes(opening) if route is not None]
+
+
 class RoutedWorkerSlots:
     """Prefer the least represented waiting route whenever a worker slot opens."""
 

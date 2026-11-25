@@ -1232,7 +1232,10 @@ when they open. `/status` and `/usage run` show a separate balance when the
 default background-review budget differs from the conversation's budget.
 Detached workers use keys from the environment, configuration, or system
 vault. If a new `/swarm launch` selects a session-only key, use
-`/auth save INSTANCE` to save that key or choose another route.
+`/auth save INSTANCE` to save that key or choose another route. A follow-up
+or retry that uses a session-only key on its saved route shows the same
+credential error before queuing a job. Return to chat and save the key,
+then submit the action again.
 Use the same `--request-id UUID`
 for a repeated launch. The worker process checks the assignments against their
 launch digest before admitting it. Inspect startup errors with

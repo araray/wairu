@@ -18,9 +18,11 @@ import pytest
 from benchmarks import replacement
 from tests.integration.test_operator_swarm import ROLE, DirectReviews
 from tests.integration.test_repl_route_picker import Script
+from wairu import credentials
 from wairu.repl.swarm_launch import (
     follow_operator_swarm,
     launch_operator_swarm,
+    operator_swarm_command,
     retry_operator_swarm,
 )
 from wairu.sessions.journal import SessionJournal
@@ -34,6 +36,17 @@ from wairu.sessions.swarm_submissions import (
     read_submission,
 )
 from wairu.sessions.tasks import ConversationTasks
+
+
+def _session_only_reviewer(monkeypatch, profile, journal, base):
+    settings = {"type": "deepseek", "base_url": f"{base}/v1"}
+    monkeypatch.setattr(credentials, "_provider_settings", lambda _session: {"deepseek": settings})
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("DEEPSEEK_BASE_URL", raising=False)
+    keys = credentials.SessionProviderKeys()
+    keys.put(credentials._binding("deepseek", "deepseek", settings), "fixture-session-reviewer")
+    return SimpleNamespace(session_id="owner", config_path=profile, _session_provider_keys=keys,
+                           _swarm=SimpleNamespace(journal=journal))
 
 
 @pytest.mark.parametrize("mode", ["manifest", "inline", "guided"])
@@ -204,6 +217,13 @@ def test_avui_background_swarm_transfers_no_parent_context_and_survives_quit(tmp
                     with monkeypatch.context() as mock:
                         mock.chdir(tmp_path)
                         mock.setenv("HOME", env["HOME"])
+                        credential_session = _session_only_reviewer(mock, profile, journal, base)
+                        guarded_tasks = ConversationTasks.for_session(credential_session)
+                        with pytest.raises(ValueError, match="/auth save deepseek"):
+                            guarded_tasks.follow_worker(address, uuid4().hex, follow_instruction)
+                        with pytest.raises(ValueError, match="/auth save deepseek"):
+                            asyncio.run(operator_swarm_command(credential_session, "follow", f"{worker} 'Follow up'"))
+                        assert len(jobs.list()) == 1
                         mock.setattr(ProcessJobs, "start", capture_job)
                         follow_operator_swarm(f"{worker} 'Obsolete follow-up'", owner="owner", config_path=profile)
 
@@ -237,6 +257,14 @@ def test_avui_background_swarm_transfers_no_parent_context_and_survives_quit(tmp
                     with jobs.journal.transaction() as db:
                         argv = json.loads(db.execute("SELECT argv FROM local_jobs WHERE id=?", (follow_job["id"],)).fetchone()[0])
                     follow_request = next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--request-id="))
+                    with monkeypatch.context() as mock:
+                        mock.chdir(tmp_path)
+                        mock.setenv("HOME", env["HOME"])
+                        credential_session = _session_only_reviewer(mock, profile, journal, base)
+                        report = asyncio.run(operator_swarm_command(
+                            credential_session, "follow", f"{worker} {shlex.quote(follow_instruction)} --request-id {follow_request}",
+                        ))
+                        assert "is already admitted" in report and len(jobs.list()) == 2
                     command_text = f'/swarm follow {worker} "{follow_instruction}" --request-id {follow_request}\r'
                     peer.send(command_text.encode())
                     peer.terminal(b"is already admitted")
@@ -453,10 +481,19 @@ def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_p
                 owner.retry_worker(replace(target, unknown=False), uuid4().hex)
             with monkeypatch.context() as env_mock:
                 env_mock.chdir(tmp_path)
+                env_mock.setenv("HOME", env["HOME"])
                 env_mock.setenv("XDG_DATA_HOME", env["XDG_DATA_HOME"])
                 with pytest.raises(ValueError, match="No matching background swarm"):
                     retry_operator_swarm(f"{batch} --generation 1 --member 2 --retry-unknown", owner=other.conversation,
                                          config_path=profile)
+                credential_session = _session_only_reviewer(env_mock, profile, journal, base)
+                guarded_tasks = ConversationTasks.for_session(credential_session)
+                with pytest.raises(ValueError, match="/auth save deepseek"):
+                    guarded_tasks.retry_worker(target, uuid4().hex)
+                with pytest.raises(ValueError, match="/auth save deepseek"):
+                    asyncio.run(operator_swarm_command(
+                        credential_session, "retry", f"{batch} --generation 1 --member 2 --retry-unknown",
+                    ))
             assert len(jobs.list()) == 1 and len(script.requests) == 4
 
             if backend == "avui":

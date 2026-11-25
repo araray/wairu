@@ -49,13 +49,15 @@ def _label(text: str, limit: int = 150) -> str:
 
 
 class ConversationTasks:
-    def __init__(self, journal, workspace: Path, conversation: str, parent: str, *, config_path=None) -> None:
+    def __init__(self, journal, workspace: Path, conversation: str, parent: str, *, config_path=None,
+                 credential_session=None) -> None:
         if not conversation or not parent:
             raise ValueError("No open Wairu conversation")
         self.journal = journal
         self.workspace = str(workspace.resolve())
         self.conversation, self.parent = conversation, parent
         self.config_path = config_path
+        self.credential_session = credential_session
         self.jobs = ProcessJobs(journal, workspace, conversation)
 
     @classmethod
@@ -65,7 +67,8 @@ class ConversationTasks:
         swarm = getattr(session, "_swarm", None)
         journal = getattr(swarm, "journal", None) or default_journal()
         parent = getattr(session, "llmcore_session_id", None) or conversation
-        return cls(journal, Path.cwd(), conversation, parent, config_path=getattr(session, "config_path", None))
+        return cls(journal, Path.cwd(), conversation, parent, config_path=getattr(session, "config_path", None),
+                   credential_session=session)
 
     def _swarms(self, batch: str | None = None):
         try:
@@ -207,7 +210,7 @@ class ConversationTasks:
         if self._owns_background_swarm(target.batch):
             return queue_swarm_retry(
                 self.jobs, target.batch, target.generation, [target.ordinal], target.unknown, request_id,
-                config_path=self.config_path, cursor=target.cursor,
+                config_path=self.config_path, cursor=target.cursor, credential_session=self.credential_session,
             )
         if not self._swarms(target.batch):
             raise ValueError("No matching swarm in this conversation")
@@ -220,7 +223,7 @@ class ConversationTasks:
         if not self._owns_background_swarm(member_ref(target.position)[0]):
             raise ValueError("Use a saved background reviewer from this conversation")
         return queue_swarm_follow(self.jobs, target.worker_id, text, request_id, config_path=self.config_path,
-                                  expected=target)
+                                  expected=target, credential_session=self.credential_session)
 
 
 def task_label(row: dict) -> str:

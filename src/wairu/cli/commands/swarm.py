@@ -244,7 +244,7 @@ def resume_swarm(
 ) -> None:
     """Recover a manifest-submitted batch from its saved route, role and reader scope."""
     from wairu.sessions.swarm_retry import retry_candidate
-    from wairu.sessions.swarm_routes import manifest_routes, read_member_route
+    from wairu.sessions.swarm_routes import operator_recovery_routes
 
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
@@ -279,13 +279,7 @@ def resume_swarm(
             typer.echo(json.dumps(report))
             return
         recovering_preset = "worker_preset" in opening
-        if recovering_preset:
-            # Initialize the client with the original preset's route order.
-            # That default participates in the saved worker request fingerprint.
-            admitted_routes = [read_member_route(route) for route in opening["worker_preset_routes"]]
-        else:
-            admitted_routes = manifest_routes(opening)
-        routes = [route.grant for route in admitted_routes if route]
+        routes = [route.grant for route in operator_recovery_routes(opening)]
 
         async def recover(swarm):
             return await swarm.resume(batch, generation=generation, members=member or None,
