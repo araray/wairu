@@ -50,7 +50,7 @@ from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from itertools import groupby
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, Optional
 
 if TYPE_CHECKING:
     from grimoire.models import SkillDoc
@@ -3118,19 +3118,21 @@ class ToolDispatcher:
             pressure_sequence = receipts.context_pressure["sequence"] if receipts.context_pressure else None
             owner_retry = receipts.pending_provider_retry
             initial = await self._initial_provider_input(receipts) if step == 0 else None
-            completion = await self._bind_saved_completion(receipts, step, initial, prepared_options, runtime_digest)
+            retired = (receipts.provider_attempt or {}).get("completion") if owner_retry else None
+            completion = await self._bind_saved_completion(
+                receipts, step, initial, prepared_options, runtime_digest, original=retired,
+            )
             if completion is None:
                 self._tool_proposal_validator = None
             worker_turn = receipts if isinstance(receipts, RecordedWorkerTurn) else None
             if (receipts.budget_id or worker_turn) and completion is None:
                 raise UnsettledTurn("contract_changed", "Recorded workers and budgeted coding require a saved input pin")
-            retired = (receipts.provider_attempt or {}).get("completion") if owner_retry else None
             if retired and (
                 not completion or any(completion[field] != retired[field] for field in ("session", "store"))
             ):
                 raise UnsettledTurn("history_changed", "The pinned session input for the authorized resend changed")
             if retired and any(completion.get(mode) != retired.get(mode) for mode in ("stream", "tool_stream", "spend")):
-                raise UnsettledTurn("provider_retry_changed", "Resume with the streaming mode originally used for this request")
+                raise UnsettledTurn("provider_retry_changed", "This route cannot reuse the original request transport")
             if initial is not None or completion is not None:
                 from llmcore.sessions import SessionInputPin
 
@@ -3191,7 +3193,12 @@ class ToolDispatcher:
                         **({"worker_input": traced_inputs} if traced_inputs is not None else {}),
                     ) if self._recorder else nullcontext()
                 ):
-                    streaming = completion and completion.get("stream")
+                    transport = None
+                    if completion:
+                        transport = "tools" if completion.get("tool_stream") else (
+                            "text" if completion.get("stream") else "buffered"
+                        )
+                    streaming = transport in ("tools", "text")
                     live = (
                         publish_live_response(receipts.journal.path, receipts.id, receipts.tail)
                         if streaming and receipts.category == "coding" and not receipts.response_schema
@@ -3202,7 +3209,7 @@ class ToolDispatcher:
                             attempt_text, system_prompt,
                             **prepared_options,
                             **({"completion_key": completion["key"]} if completion else {}),
-                            **({"recorded_tool_stream": True} if completion and completion.get("tool_stream") else {}),
+                            **({"recorded_transport": transport} if transport is not None else {}),
                             **({"single_attempt": True} if owner_retry or streaming else {}),
                         )
                     if (
@@ -3402,9 +3409,18 @@ class ToolDispatcher:
             raise UnsettledTurn("history_changed", "The saved model reply changed during recovery")
         return session
 
-    async def _bind_saved_completion(self, receipts, step, initial, options, runtime):
-        tool_stream = bool(receipts.budget_id) or self._can_stream_recorded_tools(options)
-        streams = tool_stream or self._can_stream_chat(options)
+    async def _bind_saved_completion(self, receipts, step, initial, options, runtime, *, original=None):
+        if original is None:
+            tool_stream = bool(receipts.budget_id) or self._can_stream_recorded_tools(options)
+            streams = tool_stream or self._can_stream_chat(options)
+        else:
+            tool_stream = original.get("tool_stream") is True
+            streams = original.get("stream") is True
+            if streams and not (
+                (receipts.budget_id or self._can_stream_recorded_tools(options, use_preferences=False))
+                if tool_stream else self._can_stream_chat(options, use_preferences=False)
+            ):
+                raise UnsettledTurn("provider_retry_changed", "This route cannot reuse the original request transport")
         if (
             not self._can_pin_provider_input(receipts) or not self._supports_chat_field("completion_key")
             or not callable(getattr(self._llmcore, "get_saved_chat_completion", None))
@@ -3440,12 +3456,15 @@ class ToolDispatcher:
             **({"spend": True} if receipts.budget_id else {}),
         }
 
-    def _can_stream_recorded_tools(self, options: dict[str, Any]) -> bool:
+    def _can_stream_recorded_tools(self, options: dict[str, Any], *, use_preferences: bool = True) -> bool:
         preview = getattr(self._llmcore, "can_record_tool_stream", None)
+        route = options.get("route_options") or {}
         return (
-            self._stream_tools and self.coding_loop and self._on_token is not None and not self._stream_unsupported
+            (not use_preferences or (self._stream_tools and self._on_token is not None))
+            and self.coding_loop and not self._stream_unsupported
             and self._member_route is None and self._request_schedule is None and self._spend_guard is None
             and (bool(options.get("tools")) or bool(options.get("required_tool_result_ids")))
+            and not any(route.get(key) is not None for key in ("pool", "lane", "profile", "complexity", "effort", "routing"))
             and "context_recovery" not in options and self._retains_tool_requests()
             and callable(preview) and preview(options.get("provider") or self._provider) is True
         )
@@ -5186,7 +5205,7 @@ class ToolDispatcher:
         context_recovery: Any = None,
         session_input_pin: Any = None,
         completion_key: str | None = None,
-        recorded_tool_stream: bool = False,
+        recorded_transport: Literal["buffered", "text", "tools"] | None = None,
     ) -> Any:
         """Call ``LLMCore.chat``, sending the system message only once (P5).
 
@@ -5238,7 +5257,7 @@ class ToolDispatcher:
                 **({"context_recovery": context_recovery} if context_recovery is not None else {}),
                 **({"session_input_pin": session_input_pin} if session_input_pin is not None else {}),
                 **({"completion_key": completion_key} if completion_key is not None else {}),
-                **({"recorded_tool_stream": True} if recorded_tool_stream else {}),
+                **({"recorded_transport": recorded_transport} if recorded_transport is not None else {}),
             )
 
         if single_attempt or required_tool_result_ids or any(
@@ -5273,7 +5292,7 @@ class ToolDispatcher:
         context_recovery: Any = None,
         session_input_pin: Any = None,
         completion_key: str | None = None,
-        recorded_tool_stream: bool = False,
+        recorded_transport: Literal["buffered", "text", "tools"] | None = None,
     ) -> str:
         """One ``LLMCore.chat`` call, streaming when possible (F2).
 
@@ -5340,18 +5359,21 @@ class ToolDispatcher:
             if tools and self._tool_proposal_validator is not None:
                 kwargs["validate_tool_proposal"] = self._tool_proposal_validator
 
-        stream_options = {"recorded_tool_stream": True} if recorded_tool_stream else {}
+        stream_options = {"recorded_transport": recorded_transport} if recorded_transport is not None else {}
         if self._recorder is not None:
             with self._recorder.attempt(len(tools or []), len(extra_messages or []), len(staged or [])):
                 return await self._send_chat_request(kwargs, **stream_options)
         return await self._send_chat_request(kwargs, **stream_options)
 
-    async def _send_chat_request(self, kwargs: dict[str, Any], *, recorded_tool_stream: bool = False) -> str:
+    async def _send_chat_request(
+        self, kwargs: dict[str, Any], *, recorded_transport: Literal["buffered", "text", "tools"] | None = None,
+    ) -> str:
         self._last_response_streamed = False
         self._stream_completion = None
         self._observed_results = ()
         self.last_service = None
         self._assistant_message_id = None
+        recorded_tool_stream = recorded_transport == "tools"
         route = self._member_route
         if self._coding_pool:
             try:
@@ -5391,7 +5413,8 @@ class ToolDispatcher:
                     raise RouteEvidenceError("Completion did not confirm the pinned route")
             return text
         # Native feedback may stream when the turn selected a direct route.
-        if recorded_tool_stream or self._can_stream_chat(kwargs):
+        if (recorded_transport in ("tools", "text")
+                or (recorded_transport is None and self._can_stream_chat(kwargs))):
             if recorded_tool_stream and self._observe_result_ids:
                 kwargs["observe_tool_results"] = self._observe_result_ids
             chat = self._llmcore.chat
@@ -5444,9 +5467,11 @@ class ToolDispatcher:
             raise UnsettledTurn("provider_outcome_unknown", "The native stream has no verified completed reply")
         return saved
 
-    def _can_stream_chat(self, options: dict[str, Any]) -> bool:
+    def _can_stream_chat(self, options: dict[str, Any], *, use_preferences: bool = True) -> bool:
         return (
-            self._on_token is not None and options["tools"] is None and not self._stream_unsupported
+            (not use_preferences or self._on_token is not None)
+            and options["tools"] is None and not self._stream_unsupported
+            and self._member_route is None and self._request_schedule is None and self._spend_guard is None
             and not options.get("required_tool_result_ids")
             and not any(key in options for key in (
                 "history_handoff", "request_guidance", "context_recovery",

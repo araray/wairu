@@ -672,8 +672,8 @@ of a text-only stream in a recorded interactive turn. A persona with
 `tool_allow = []` leaves the tool catalog empty. Wairu saves the reply when the
 adapter reports a terminal choice and the stream finishes. Interrupting the
 stream leaves the original session available for an explicitly authorized
-retry. Resume the retry with streaming enabled. A saved stream can also be
-opened with `--no-tui`.
+retry. An authorized retry uses the saved request's transport, including if
+you reopen it with `--no-tui` or have changed your streaming preference.
 
 Recorded interactive coding can also stream native tool rounds on direct Kimi
 and DeepSeek Chat Completions routes. Enable it in the Wairu profile and start
@@ -686,9 +686,9 @@ stream_tools = true
 
 Only text is shown while the provider assembles a tool call. The whole call
 group must be saved and validated before the first approval or effect. Direct
-feedback rounds reuse the saved calls and provider replay data. Profiles using
-pooled routing, reactive context recovery, or an unsupported adapter keep
-their buffered coding path.
+feedback rounds reuse the saved calls and provider replay data. Direct rounds
+with explicit reasoning effort or reactive context recovery use buffered
+dispatch. Guarded pools use their own admitted streaming profile.
 
 If resume reports `provider_outcome_unknown`, inspect `turn show`. When it
 reports `provider_retry_eligible`, authorize a resend at the displayed

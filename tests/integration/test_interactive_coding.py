@@ -72,7 +72,7 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
             provider=adapter.get_name(), model_id=model, model_type="chat",
             capabilities={"vision": not (root / "queued-image-unavailable").exists()},
         )
-    provider.supports_stream_completion_receipts = True
+    provider.supports_stream_completion_receipts = not (root / "native-stream-unavailable").exists()
     provider.extract_delta_content.side_effect = lambda chunk: chunk["choices"][0]["delta"].get("content", "")
     respond = provider.chat_completion.side_effect
 
@@ -2586,28 +2586,36 @@ def test_partial_stream_stays_pending_until_authorized_resend(workspace, monkeyp
     assert "provider_outcome_unknown" in _complete(workspace, resume)
     turn.load()
     _command(["turn", "retry-provider", turn.id, "--at", str(turn.tail)])
-    assert "provider_retry_changed" in _complete(workspace, [*resume, "--no-tui"])
-    assert session_file.read_bytes() == original
-    assert (workspace / "requests").read_text().splitlines() == ["after archive"]
-    completed = _complete(workspace, resume)
+    completed = _complete(workspace, [*resume, "--no-tui"])
     assert "Verified conversation continued." in " ".join(completed.split())
     assert (workspace / "requests").read_text().splitlines() == ["after archive", "after archive"]
     saved = json.loads(session_file.read_text())["messages"]
     assert sum(msg["role"] == "user" and msg["content"] == NEXT_PROMPT for msg in saved) == 1
     turn.load()
     assert turn.closed and turn.pending_provider_retry is None
+    assert turn.provider_attempt["completion"]["stream"] is True
+    assert "tool_stream" not in turn.provider_attempt["completion"]
 
 
-def test_retry_the_initial_request_with_a_saved_interactive_prefix(workspace, monkeypatch):
+@pytest.mark.parametrize("native_tools", [False, True], ids=["buffered", "native-tools"])
+def test_retry_the_initial_request_with_a_saved_interactive_prefix(workspace, monkeypatch, native_tools):
     from llmcore.api import LLMCore
     from llmcore.models import ChatSession
 
     if not hasattr(LLMCore, "get_session_input_pin"):
         pytest.skip("requires llmcore session input pins")
+    if not hasattr(LLMCore, "can_record_tool_stream"):
+        pytest.skip("requires llmcore native tool streaming")
     monkeypatch.chdir(workspace)
     monkeypatch.setenv("HOME", str(workspace))
     _seed_conversation(workspace)
-    command = ["run", "--engine", "lite", "--no-tui", "--record-turns", "--session", "owner"]
+    profile = workspace / "fixture.toml"
+    if native_tools:
+        _configure_tool_streams(workspace)
+    else:
+        profile.write_text(profile.read_text() + '\n[wairu.protocol]\ntool_loop="legacy"\n')
+    display = [] if native_tools else ["--no-tui"]
+    command = ["run", "--engine", "lite", *display, "--record-turns", "--session", "owner"]
     process, marker, output = _start(workspace, command, crash="model", initial=NEXT_PROMPT)
     try:
         _eventually(process, output, marker.is_set)
@@ -2615,10 +2623,35 @@ def test_retry_the_initial_request_with_a_saved_interactive_prefix(workspace, mo
         _stop(process, output)
     turn = _turn(workspace)
     assert turn.provider_retry_eligible and turn.initial_input["session"]["digest"]
+    transport_flags = ("stream", "tool_stream")
+    assert all((turn.provider_attempt["completion"].get(flag) is True) == native_tools for flag in transport_flags)
     authorization = _command(["turn", "retry-provider", turn.id, "--at", str(turn.tail)])
     assert authorization["step"] == 0
-    assert "Verified conversation continued." in _complete(workspace, ["run", "--no-tui", "--resume-turn", turn.id])
+    if native_tools:
+        profile.write_text(profile.read_text().replace("stream_tools=true", "stream_tools=false"))
+    else:
+        profile.write_text(profile.read_text().replace('tool_loop="legacy"', 'tool_loop="coding"\nstream_tools=true'))
+    display = ["--no-tui"] if native_tools else []
+    resume = ["run", *display, "--resume-turn", turn.id]
+    if native_tools:
+        unavailable = workspace / "native-stream-unavailable"
+        unavailable.touch()
+        assert "provider_retry_changed" in _complete(workspace, resume)
+        assert (workspace / "requests").read_text().splitlines() == ["after archive"]
+        unavailable.unlink()
+    else:
+        original = profile.read_text()
+        profile.write_text(original + 'tool_role="off"\n')
+        assert "contract_changed" in _complete(workspace, resume)
+        assert (workspace / "requests").read_text().splitlines() == ["after archive"]
+        profile.write_text(original)
+    completed = _complete(workspace, resume)
+    assert "Verified conversation continued." in " ".join(completed.split())
     assert (workspace / "requests").read_text().splitlines() == ["after archive"] * 2
+    turn.load()
+    assert turn.closed and all(
+        (turn.provider_attempt["completion"].get(flag) is True) == native_tools for flag in transport_flags
+    )
     session = ChatSession.model_validate_json((workspace / "sessions/owner.json").read_text())
     expected = [
         ("user", "Earlier prompt"), ("assistant", ""), ("tool", "Old result"), ("assistant", "Earlier answer"),

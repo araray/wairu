@@ -517,11 +517,15 @@ async def test_reasoning_effort_reaches_each_tool_round(tmp_path, monkeypatch, r
     with replacement.serve(fake) as base:
         config = setup_workspace(tmp_path, monkeypatch, base, startup="fixture", name="fixture",
                                  adapter="deepseek", model="deepseek-v4-flash")
+        if record:
+            config.write_text(config.read_text() + "stream_tools=true\n")
         (tmp_path / "source.txt").write_text("Read this harmless fixture.\n")
         session = REPLSession(config_path=config, provider="fixture", model="deepseek-v4-flash",
-                              enable_tui=False, record_turns=record)
+                              enable_tui=record, record_turns=record)
         await session.initialize()
         try:
+            if record:
+                assert session._llmcore.can_record_tool_stream("fixture")
             assert effort_choices(session, "fixture", "deepseek-v4-flash") == ("default", "none", "high", "max")
             selected = await apply_route(session, effort="max")
             assert selected.effort == "max"
@@ -533,6 +537,7 @@ async def test_reasoning_effort_reaches_each_tool_round(tmp_path, monkeypatch, r
     assert fake.failures == []
     assert len(fake.requests) == 2
     for request in fake.requests:
+        assert request["body"].get("stream") is not True
         assert request["body"]["model"] == "deepseek-v4-flash"
         assert request["body"]["thinking"] == {"type": "enabled"}
         assert request["body"]["reasoning_effort"] == "max"

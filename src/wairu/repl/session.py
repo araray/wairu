@@ -24,6 +24,7 @@ import uuid
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from itertools import product
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any, Optional
@@ -1013,6 +1014,7 @@ class REPLSession:
 
     def _recorded_binding(
         self, policy: str | None = None, *, managed_source: bool = False, frozen_swarm_preset: bool = False,
+        config: dict[str, Any] | None = None,
     ) -> str:
         project = ""
         if not self._scoped_recorded_instructions():
@@ -1022,7 +1024,7 @@ class REPLSession:
                 project = self._recorded_project_context
             else:
                 project = self._project_context_block
-        config = self._config
+        config = self._config if config is None else config
         if (frozen_swarm_preset and isinstance(config, dict)
                 and isinstance(settings := config.get("wairu"), dict)
                 and isinstance(swarm := settings.get("swarm"), dict)):
@@ -1042,6 +1044,25 @@ class REPLSession:
             "provider": self.provider, "model": self.model,
             "persona": self._active_persona.name if self._active_persona else None,
         })
+
+    def _matches_recorded_binding(self, expected, policy=None, **options) -> bool:
+        if self._recorded_binding(policy, **options) == expected:
+            return True
+        config = self._config
+        wairu = config.get("wairu") if isinstance(config, dict) else None
+        protocol = wairu.get("protocol") if isinstance(wairu, dict) else None
+        if not expected or not isinstance(protocol, dict):
+            return False
+        # Recorded turns always use the coding loop and each provider attempt
+        # binds its transport. Older configuration digests include these preferences.
+        fixed = {key: value for key, value in protocol.items() if key not in ("tool_loop", "stream_tools")}
+        for loop, streaming in product(("coding", "legacy", None), (None, False, True)):
+            preferences = {key: value for key, value in (("tool_loop", loop), ("stream_tools", streaming))
+                           if value is not None}
+            candidate = {**config, "wairu": {**wairu, "protocol": {**fixed, **preferences}}}
+            if self._recorded_binding(policy, config=candidate, **options) == expected:
+                return True
+        return False
 
     def _scoped_recorded_instructions(self) -> bool:
         project = self._wairu_config_section("project")
@@ -1388,15 +1409,17 @@ class REPLSession:
         if dispatcher is None or dispatcher.session_id != opened["llmcore_session_id"]:
             raise UnsettledTurn("session_changed", "The admitted llmcore session is unavailable")
         frozen_swarm_preset = bool(opened.get("swarm_scope", {}).get("worker_preset"))
-        if self._recorded_binding(opened.get("binding_policy"), frozen_swarm_preset=frozen_swarm_preset) != opened["binding"]:
+        if not self._matches_recorded_binding(
+            opened["binding"], opened.get("binding_policy"), frozen_swarm_preset=frozen_swarm_preset,
+        ):
             # A reviewed Git snapshot travels with the job. Recent Git history
             # is advisory once that immutable source has an explicit approval.
             source_approved = any(
                 decision["approved"] is True and decision.get("managed_job", {}).get("source")
                 for decision in receipts.approvals.values()
             )
-            if not source_approved or opened.get("managed_source_binding") != self._recorded_binding(
-                managed_source=True, frozen_swarm_preset=frozen_swarm_preset,
+            if not source_approved or not self._matches_recorded_binding(
+                opened.get("managed_source_binding"), managed_source=True, frozen_swarm_preset=frozen_swarm_preset,
             ):
                 raise UnsettledTurn("contract_changed", "Resume with the original configuration, route and persona")
         if instructions := opened.get("workspace_instructions"):
