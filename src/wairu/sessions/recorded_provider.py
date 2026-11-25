@@ -12,6 +12,8 @@ from collections import deque
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 
+from wairu.sessions.conversation_index import conversation_positions
+from wairu.sessions.journal import UninitializedJournal
 from wairu.sessions.trace_provider import provider_fields
 
 logger = logging.getLogger(__name__)
@@ -121,10 +123,14 @@ def _record(journal, workspace, turn_id, sequence, result):
         logger.debug("Recorded provider outcome unavailable (%s)", type(exc).__name__)
 
 
-def provider_outcomes_in(db, turn_id, *, attempt_sequence, step):
-    if not db.execute(
+def _has_outcomes(db):
+    return db.execute(
         "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='coding_provider_outcomes'",
-    ).fetchone():
+    ).fetchone() is not None
+
+
+def provider_outcomes_in(db, turn_id, *, attempt_sequence, step):
+    if not _has_outcomes(db):
         return None
     row = db.execute("SELECT result FROM coding_provider_outcomes WHERE turn_id=? AND attempt_seq=?",
                      (turn_id, attempt_sequence)).fetchone()
@@ -135,6 +141,27 @@ def provider_outcomes_in(db, turn_id, *, attempt_sequence, step):
     except (TypeError, ValueError):
         return None
     return result if valid_provider_outcome(result, attempt_sequence=attempt_sequence, step=step) else None
+
+
+def latest_conversation_provider_outcome(journal, workspace, parent):
+    """Read the most recent saved provider observation in conversation append order."""
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            if not _has_outcomes(db):
+                return None
+            positions, scope = conversation_positions(db, workspace, parent)
+            row = db.execute(f"""
+                SELECT p.stream, p.seq, json_extract(a.body,'$.step') AS step
+                FROM ({positions}) p JOIN coding_provider_outcomes o ON o.turn_id=p.stream AND o.attempt_seq=p.seq
+                JOIN events a ON a.stream=p.stream AND a.seq=p.seq AND a.kind='attempt.started'
+                ORDER BY p.position DESC LIMIT 1
+            """, scope).fetchone()
+            if row is not None and type(row["step"]) is int:
+                return provider_outcomes_in(db, row["stream"], attempt_sequence=row["seq"], step=row["step"])
+    except (FileNotFoundError, UninitializedJournal):
+        pass
+    return None
 
 
 def valid_provider_outcome(result, *, attempt_sequence, step):

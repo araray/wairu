@@ -85,6 +85,7 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     """Show effective runtime state without preparing context or sending a request."""
     from wairu.repl.provider_attempt import current_attempt_row, last_attempt_row
 
+    recorded = getattr(session, "_record_coding_turns", False) is True
     if args.strip():
         from wairu.provider_status import (
             provider_status,
@@ -99,13 +100,16 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
             rows.append(attempt)
         if attempt := last_attempt_row(session, instance):
             rows.append(attempt)
+        elif recorded and not last_attempt_row(session):
+            parent = _text(session.get_session_info().get("session_id"))
+            if parent and (saved := await _last_recorded_provider(str(Path.cwd().resolve()), parent, instance=instance)):
+                rows.append(saved)
         return rows
     info = session.get_session_info()
     workspace, parent = str(Path.cwd().resolve()), _text(info.get("session_id"))
     saved_id = _saved_session_id(session)
     client = getattr(session, "_llmcore", None)
     dispatcher = getattr(session, "_tool_dispatcher", None)
-    recorded = getattr(session, "_record_coding_turns", False) is True
     pool = info.get("provider") == "pool"
     rows = [
         ("Wairu", __version__),
@@ -189,6 +193,9 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
         provider_rows.append(("Turn recovery", turn_phase))
     if observed_route and (last_attempt is None or observed_route != last_attempt[1]):
         provider_rows.append(("Recorded provider outcome", observed_route))
+    if recorded and parent and last_attempt is None and not observed_route:
+        if saved_attempt := await _last_recorded_provider(workspace, parent):
+            provider_rows.append(saved_attempt)
     if recovery:
         state = recovery["state"]
         value = {
@@ -219,6 +226,26 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     rows.append(("Provider details", "/status providers"))
     rows.append(("Usage details", "/usage"))
     return rows
+
+
+async def _last_recorded_provider(workspace, parent, *, instance=None):
+    from wairu.credentials import provider_instance_name
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.recorded_provider import (
+        format_route_outcome,
+        latest_conversation_provider_outcome,
+    )
+
+    try:
+        observed = await asyncio.to_thread(latest_conversation_provider_outcome, default_journal(), workspace, parent)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        logger.debug("Saved provider observation unavailable (%s)", type(exc).__name__)
+        return None
+    if observed:
+        route = observed["routes"][-1]
+        if instance is None or route["instance"] == provider_instance_name(instance):
+            return "Last recorded provider attempt", format_route_outcome(route)
+    return None
 
 
 def _recorded_provider_state(workspace, parent, turn_id):
@@ -651,7 +678,7 @@ def _saved_swarm_rows(workspace: str, parent: str | None) -> Rows:
     if parent is None:
         return []
     from wairu.sessions.journal import default_journal
-    from wairu.sessions.swarm_usage import read_conversation_swarm_usage
+    from wairu.sessions.swarm_usage import format_swarm_token_sources, read_conversation_swarm_usage
 
     try:
         report = read_conversation_swarm_usage(default_journal(), workspace, parent)
@@ -661,7 +688,13 @@ def _saved_swarm_rows(workspace: str, parent: str | None) -> Rows:
     if report is None:
         return []
     batches = report["batches"]
-    return _saved_coordination_rows("Saved swarm", f"{batches:,} {'batch' if batches == 1 else 'batches'}", report)
+    scope = f"{batches:,} {'batch' if batches == 1 else 'batches'}"
+    if background := report.get("background_batches"):
+        scope += f" ({background:,} background)"
+    rows = _saved_coordination_rows("Saved swarm", scope, report)
+    if sources := format_swarm_token_sources(report.get("token_sources", {})):
+        rows.insert(1, ("Saved swarm token sources", sources))
+    return rows
 
 
 def _saved_council_rows(workspace: str, parent: str | None) -> Rows:

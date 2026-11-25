@@ -152,7 +152,12 @@ from wairu.sessions.swarm_peers import PeerMessenger
 from wairu.sessions.swarm_task_proposals import lead_tools, record_lead_call
 from wairu.sessions.swarm_tasks import BOARD_TOOLS, record_board_call
 from wairu.sessions.swarm_reads import confirm_reads, prepare_reads, verify_buffered_feedback, verify_worktree_feedback
-from wairu.sessions.swarm_streams import PEER_GUIDANCE, STEERING_GUIDANCE, RecordedWorkerTurn
+from wairu.sessions.swarm_streams import (
+    PEER_GUIDANCE,
+    STEERING_GUIDANCE,
+    RecordedWorkerTurn,
+    observed_worker_provider_usage,
+)
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError
 from wairu.sessions.swarm_scheduling import MemberSchedule
 from wairu.sessions.tool_artifacts import (
@@ -2915,6 +2920,8 @@ class ToolDispatcher:
                     binding["tool_route"] = tool_route.receipt() if tool_route else None
                 if worker_turn and not guarded_worker:
                     binding["worker_usage"] = worker_turn.usage_record(reply.usage)
+                    if observed_usage := observed_worker_provider_usage(reply.assistant):
+                        binding["worker_provider_usage"] = observed_usage
                 if saved:
                     binding.update(attempt_sequence=recovered[0]["sequence"], assistant_id=saved.assistant.id)
                 elif (tool_calls or tool_rejection or steering_enabled or response_schema) and reply is None:

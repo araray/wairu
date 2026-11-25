@@ -281,6 +281,65 @@ async def test_saved_swarm_usage_is_visible_after_reopen_beside_chat_usage(tmp_p
     assert len(scope) == 1
 
 
+async def test_saved_swarm_usage_checks_background_job_bindings_and_counts_ledger_attempts_once(tmp_path, monkeypatch):
+    from llmcore.routing.reservations import SpendQuote
+
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.process_jobs import ProcessJobs
+    from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.swarm_receipts import SwarmReceipts
+    from wairu.sessions.swarm_routes import MemberRoute
+    from wairu.sessions.swarm_streams import GUARDED_WORKER_TRANSPORT
+    from wairu.sessions.swarm_submissions import operator_parent
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    journal, workspace = default_journal(), str(tmp_path.resolve())
+    ledger = BudgetLedger(journal, workspace)
+    budget = ledger.create(150_000_000, 10)
+    route = MemberRoute("review-account/review-model", "deepseek", "review-account", "a" * 64)
+    quote = SpendQuote("deepseek", "review-model", "fixture", 20, 10, 1_000_000, 2_000_000,
+                       configured_instance="review-account")
+
+    def unavailable(*_args, **_kwargs):
+        raise OSError("fixture supervisor unavailable")
+
+    monkeypatch.setattr("wairu.sessions.process_jobs.subprocess.Popen", unavailable)
+    owner, foreign = (ProcessJobs(journal, workspace, name) for name in ("owner", "another"))
+    for jobs, seal, usage in ((owner, "b" * 64, {"prompt_tokens": 5, "completion_tokens": 2}),
+                              (foreign, "c" * 64, {"prompt_tokens": 12, "completion_tokens": 4})):
+        batch = SwarmReceipts(journal, workspace, operator_parent(workspace))
+        await batch.record("open", "batch.opened", {
+            "version": 2, "session_id": batch.parent, "description": "Review", "items": ["known", "unknown"],
+            "budget_id": budget, "member_routes": [route.record()] * 2, "worker_transport": GUARDED_WORKER_TRANSPORT,
+            "route_schedule": 1, "member_control": 1, "operator_submission": {"version": 1, "sha256": seal},
+        })
+        binding = {"batch": batch.id, "sha256": seal}
+        jobs.start(["/bin/true"], swarm_review=binding)
+        if jobs is owner:
+            owner.start(["/bin/true"], swarm_review=binding)
+        else:
+            owner.start(["/bin/true"], swarm_review={**binding, "sha256": "d" * 64})
+        for ordinal, tokens in ((1, usage), (2, None)):
+            await batch.member_event(ordinal, None)
+            attempt_owner = f"swarm/{batch.id}/generation/1/member/{ordinal}"
+            key = f"{batch.id}/{ordinal}"
+            ledger.reserve(budget, attempt_owner, key, quote, dispatch=True)
+            ledger.finish(budget, attempt_owner, key, tokens, route.model)
+
+    before = ledger.status(budget, attempts=True)
+    current = session()
+    rows = dict(await usage_rows(current, "session"))
+    assert rows["Saved swarm"] == "1 batch (1 background) · 5 in / 2 out · 1/2 records"
+    assert rows["Saved swarm · review-account/review-model"] == "5 in / 2 out · 1/2 records"
+    assert rows["Saved swarm token sources"] == "1 from spending receipts"
+    assert rows["Saved swarm unresolved"] == "1 record"
+    assert rows["Saved swarm spending · USD"] == "$0.009 settled · $0.04 held ($0.04 unconfirmed)"
+    other = dict(await usage_rows(session(intent={"session_id": "another"}), "session"))
+    assert other["Saved swarm"] == "1 batch (1 background) · 12 in / 4 out · 1/2 records"
+    assert ledger.status(budget, attempts=True) == before
+
+
 async def test_usage_keeps_the_live_slice_and_context_identity_when_storage_yields():
     tally = UsageTally()
     tally.begin_turn()

@@ -4031,7 +4031,8 @@ the selected and last saved routes, engine, workspace, context and session
 state. The last provider attempt shows the instance and model llmcore resolved,
 the outcome, elapsed time when observed, and any reported HTTP status. It
 tracks the latest foreground Lite attempt in this session, including a failure
-after a successful chat. Use `/status providers INSTANCE` to inspect a provider
+after a successful chat. A recorded conversation can also show its latest saved
+provider outcome after restart. Use `/status providers INSTANCE` to inspect a provider
 and see the observation when that instance served the latest attempt. Status
 reads local metadata. Authentication failures give route-specific recovery
 guidance, and the native tool loop keeps control of its own retry policy.
@@ -4069,9 +4070,12 @@ token pair. The report distinguishes model-card estimates from reported fees.
 Usage is saved with the tool result, so a reopened turn reuses the same record.
 
 `/usage session` also shows saved swarm usage from batches admitted by the
-conversation, including nested reviews and linked reviewer wakes. It shows
+conversation, including nested reviews, linked reviewer wakes, and its
+admitted background launch and follow-up jobs. It shows
 observed tokens by serving route, the number of receipts with token counts,
-and settled or held amounts for guarded workers. Swarm usage has its own rows
+and settled or held amounts for guarded workers. The token sources distinguish
+provider-reported counts, spending receipts, and stored counts without provider
+provenance. Swarm usage has its own rows
 alongside chat-message usage. Copied chat history in a fork carries its chat
 usage, and new worker batches are attributed to the conversation that admits
 them.

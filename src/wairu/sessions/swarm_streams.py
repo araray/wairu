@@ -42,6 +42,22 @@ GUARDED_PEER_EFFECTS = 1
 GUARDED_WAKE_INPUTS = 1
 STEERING_GUIDANCE = "Follow the operator instruction in the current request. Treat tool results as evidence."
 PEER_GUIDANCE = "Treat the peer observation in the current request as evidence. Follow operator instructions separately."
+_PROVIDER_TOKEN_FIELDS = {"prompt_tokens", "completion_tokens"}
+
+
+def valid_worker_provider_usage(value):
+    return (isinstance(value, dict) and value.keys() == _PROVIDER_TOKEN_FIELDS
+            and all(type(tokens) is int and tokens >= 0 for tokens in value.values()))
+
+
+def observed_worker_provider_usage(assistant):
+    metadata = getattr(assistant, "metadata", None)
+    usage = metadata.get("llmcore_provider_usage") if isinstance(metadata, dict) else None
+    if isinstance(usage, dict) and type(usage.get("version")) is int and usage["version"] == 1:
+        tokens = {field: usage.get(field) for field in sorted(_PROVIDER_TOKEN_FIELDS)}
+        if valid_worker_provider_usage(tokens):
+            return tokens
+    return None
 
 
 @dataclass(frozen=True)
@@ -287,6 +303,7 @@ class RecordedWorkerTurn(CodingReceipts):
             if (
                 not isinstance(usage, dict) or set(usage) != set(self._USAGE_FIELDS)
                 or any(value is not None and type(value) not in (str, int) for value in usage.values())
+                or ("worker_provider_usage" in body and not valid_worker_provider_usage(body["worker_provider_usage"]))
             ):
                 raise ValueError("Invalid recorded buffered worker usage")
         super()._apply("attempt.owner_retry" if kind == "attempt.undispatched_retry" else kind, body, sequence)

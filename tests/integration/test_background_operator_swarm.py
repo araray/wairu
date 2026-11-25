@@ -244,6 +244,15 @@ def test_avui_background_swarm_transfers_no_parent_context_and_survives_quit(tmp
 
         with Peer([*command, "--no-tui"], env, tmp_path, 30, tmp_path / "reopen.log") as peer:
             peer.terminal(b"wairu [")
+            peer.send(b"/status\r")
+            peer.terminal(b"Last recorded provider attempt")
+            peer.terminal(f"deepseek:{replacement.MODEL} \u00b7 returned".encode())
+            peer.terminal(b"wairu [")
+            peer.send(b"/usage session\r")
+            peer.terminal((b"2 batches (2 background)" if inline else b"1 batch (1 background)"))
+            peer.terminal(b"60 in / 15 out" if inline else b"40 in / 10 out")
+            peer.terminal(b"3 provider-reported" if inline else b"2 provider-reported")
+            peer.terminal(b"wairu [")
             peer.send(f"/swarm result {batch} 2 --generation 1\r".encode())
             peer.terminal(slow_result.encode())
             peer.terminal(b"wairu [")

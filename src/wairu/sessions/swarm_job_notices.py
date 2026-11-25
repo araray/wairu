@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from contextlib import contextmanager
 
 from wairu.sessions.journal import UninitializedJournal
 from wairu.sessions.process_jobs import COMPLETION_LIMIT, JobCursorError, JobError
@@ -12,23 +13,50 @@ REVIEW_STATES = frozenset({"completed", "failed", "cancelled", "needs_recovery"}
 MODEL_NOTICE_LIMIT = 3
 _HANDLE = re.compile(r"[0-9a-f]{32}")
 
-# The owning job and the batch opening must agree before a member result is
-# visible. The event row ID supplies commit order across batches in one journal.
-_MEMBERS = """
+# The owning job and the admitted batch must agree before either usage or
+# completion receipts can be attributed to the conversation.
+_REVIEW_JOIN = """
     FROM local_job_store.local_jobs AS job
     JOIN streams AS batch ON batch.id=json_extract(job.swarm_review,'$.batch')
     JOIN events AS opening ON opening.stream=batch.id AND opening.seq=1 AND opening.kind='batch.opened'
-    JOIN events AS receipt ON receipt.stream=batch.id AND receipt.kind='member.result'
+"""
+_REVIEW_SCOPE = """
     WHERE job.workspace=:workspace AND job.owner=:owner AND job.swarm_review IS NOT NULL
       AND batch.workspace=:workspace AND batch.category='swarm' AND batch.parent=:parent
       AND json_extract(opening.body,'$.operator_submission.version') IN (1,3)
       AND json_extract(opening.body,'$.operator_submission.sha256')=json_extract(job.swarm_review,'$.sha256')
+"""
+_MEMBERS = _REVIEW_JOIN + """
+    JOIN events AS receipt ON receipt.stream=batch.id AND receipt.kind='member.result'
+""" + _REVIEW_SCOPE + """
       AND json_type(receipt.body,'$.generation')='integer'
       AND json_type(receipt.body,'$.ordinal')='integer'
       AND json_extract(receipt.body,'$.generation')>=1
       AND json_extract(receipt.body,'$.ordinal') BETWEEN 1 AND json_array_length(opening.body,'$.items')
       AND json_type(receipt.body,'$.result.ok') IN ('true','false')
 """
+
+
+@contextmanager
+def review_job_snapshot(journal, jobs):
+    """Open a read snapshot, including typed job admissions when the store exists."""
+    with journal.transaction() as db:
+        attached = jobs.journal.path.is_file()
+        if attached:
+            db.execute("ATTACH DATABASE ? AS local_job_store", (jobs.journal.path.absolute().as_uri() + "?mode=ro",))
+        db.execute("BEGIN")
+        has_reviews = attached and any(
+            row["name"] == "swarm_review" for row in db.execute("PRAGMA local_job_store.table_info(local_jobs)")
+        )
+        yield db, has_reviews
+
+
+def _review_scope(jobs):
+    return {"workspace": jobs.workspace, "owner": jobs.owner, "parent": operator_parent(jobs.workspace)}
+
+
+def owned_background_batches(db, jobs):
+    return db.execute("SELECT DISTINCT batch.id, opening.body " + _REVIEW_JOIN + _REVIEW_SCOPE, _review_scope(jobs))
 
 
 def review_completions(journal, jobs, after=None, limit=COMPLETION_LIMIT):
@@ -38,12 +66,9 @@ def review_completions(journal, jobs, after=None, limit=COMPLETION_LIMIT):
     rows, through = [], 0
     if jobs.journal.path.is_file():
         try:
-            with journal.transaction() as db:
-                db.execute("ATTACH DATABASE ? AS local_job_store", (jobs.journal.path.absolute().as_uri() + "?mode=ro",))
-                db.execute("BEGIN")
-                if any(row["name"] == "swarm_review" for row in db.execute("PRAGMA local_job_store.table_info(local_jobs)")):
-                    scope = {"workspace": jobs.workspace, "owner": jobs.owner, "parent": operator_parent(jobs.workspace),
-                             "after": after, "limit": limit}
+            with review_job_snapshot(journal, jobs) as (db, has_reviews):
+                if has_reviews:
+                    scope = {**_review_scope(jobs), "after": after, "limit": limit}
                     through = db.execute("SELECT coalesce(max(receipt.rowid),0) " + _MEMBERS, scope).fetchone()[0]
                     if after is not None and after < through:
                         rows = db.execute("""

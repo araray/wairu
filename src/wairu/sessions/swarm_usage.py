@@ -11,9 +11,13 @@ from uuid import UUID
 
 from wairu.sessions.conversation_index import INTERACTIVE_TURN
 from wairu.sessions.journal import UninitializedJournal, default_journal
+from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.spending import BudgetLedger, format_usd
+from wairu.sessions.swarm_job_notices import owned_background_batches, review_job_snapshot
 from wairu.sessions.swarm_nested import nested_parent_start
 from wairu.sessions.swarm_parent import coding_parent_start
+from wairu.sessions.swarm_streams import valid_worker_provider_usage
+from wairu.sessions.swarm_submissions import operator_admission
 from wairu.sessions.swarm_timeline import swarm_batch_events, swarm_reader, swarm_worker_turns
 from wairu.sessions.swarm_wake import recorded_wake_source
 from wairu.sessions.usage import UsageRoute
@@ -22,6 +26,7 @@ SWARM_USAGE = "wairu.swarm.usage.v1"
 _OWNER = re.compile(r"generation/([1-9][0-9]*)/member/([1-9][0-9]*)")
 _HELD = {"reserved", "started", "unknown"}
 _UNCONFIRMED = {"started", "unknown"}
+_TOKEN_SOURCE_LABELS = {"provider": "provider-reported", "ledger": "from spending receipts", "recorded": "from stored counts"}
 _BUFFERED_END = {
     "attempt.settled": "observed",
     "attempt.reconciled": "reconciled",
@@ -124,7 +129,12 @@ def _buffered_rows(db, receipt, manifest, starts, member):
                     usage = body.get("worker_usage")
                     if not isinstance(usage, dict):
                         raise ValueError("Buffered worker settlement has no usage receipt")
-                    pending.update(_route(usage), usage=_token_pair(usage, "prompt_tokens", "completion_tokens"))
+                    observed = body.get("worker_provider_usage")
+                    if "worker_provider_usage" in body and not valid_worker_provider_usage(observed):
+                        raise ValueError("Invalid recorded provider token counts")
+                    pending.update(_route(usage), usage=_token_pair(observed or usage, "prompt_tokens", "completion_tokens"))
+                    if observed:
+                        pending["token_source"] = "provider"
                 yield pending
                 pending = None
         if pending is not None:
@@ -155,9 +165,12 @@ def _legacy_rows(events, roster, starts):
 
 def _totals(rows: list[dict], metered: bool) -> dict:
     samples = [row["usage"] for row in rows if row["usage"] is not None]
+    sources = Counter(row.get("token_source", "ledger" if row["source"] == "ledger" else "recorded")
+                      for row in rows if row["usage"] is not None)
     return {
         "states": dict(Counter(row["state"] for row in rows)),
         "usage_entries": len(rows), "usage_samples": len(samples),
+        "token_sources": dict(sources),
         "partial_entries": sum(row.get("partial", False) for row in rows),
         **{key: sum(sample[key] for sample in samples) if samples else None
            for key in ("input_tokens", "output_tokens")},
@@ -205,11 +218,12 @@ def read_swarm_usage(journal, workspace: str, batch: str, *, member=None, genera
 
 
 def read_conversation_swarm_usage(journal, workspace: str, parent: str) -> dict | None:
-    """Read worker usage from the review trees admitted by this conversation."""
+    """Read worker usage from admitted review trees and owned background jobs."""
     rows, batches = [], set()
+    background_batches = 0
+    jobs = ProcessJobs(journal, workspace, parent)
     try:
-        with journal.transaction() as db:
-            db.execute("BEGIN")
+        with review_job_snapshot(journal, jobs) as (db, has_reviews):
             for row in db.execute(_CONVERSATION_SWARMS, {"workspace": workspace, "parent": parent}):
                 receipt = swarm_reader(journal, db, workspace, row["id"])
                 opening = json.loads(row["body"])
@@ -222,6 +236,16 @@ def read_conversation_swarm_usage(journal, workspace: str, parent: str) -> dict 
                 _, attempts = _batch_usage_in(db, receipt)
                 rows.extend(attempts)
                 batches.add(receipt.id)
+            if has_reviews:
+                for row in owned_background_batches(db, jobs):
+                    if row["id"] in batches:
+                        continue
+                    operator_admission(json.loads(row["body"]), workspace)
+                    receipt = swarm_reader(journal, db, workspace, row["id"])
+                    _, attempts = _batch_usage_in(db, receipt)
+                    rows.extend(attempts)
+                    batches.add(receipt.id)
+                    background_batches += 1
     except (FileNotFoundError, UninitializedJournal):
         return None
     if not batches:
@@ -234,7 +258,7 @@ def read_conversation_swarm_usage(journal, workspace: str, parent: str) -> dict 
         if row["source"] == "ledger":
             ledger.append(row)
     return {
-        "batches": len(batches), **_totals(rows, False),
+        "batches": len(batches), "background_batches": background_batches, **_totals(rows, False),
         "spending": _totals(ledger, True) if ledger else None,
         "routes": {route: _totals(attempts, False) for route, attempts in by_route.items()},
     }
@@ -273,6 +297,10 @@ def swarm_usage_command(args: str) -> dict:
     return local_swarm_usage(batch, **options)
 
 
+def format_swarm_token_sources(sources: dict) -> str:
+    return " · ".join(f"{count:,} {label}" for key, label in _TOKEN_SOURCE_LABELS.items() if (count := sources.get(key)))
+
+
 def _summary(row: dict) -> str:
     parts = []
     if row["settled"] is not None:
@@ -289,6 +317,8 @@ def _summary(row: dict) -> str:
         parts.append("tokens unavailable")
     if row["partial_entries"]:
         parts.append(f"{row['partial_entries']} partial worker results")
+    if sources := format_swarm_token_sources(row.get("token_sources", {})):
+        parts.append(sources)
     return " · ".join(parts)
 
 
