@@ -313,6 +313,7 @@ async def test_approved_media_tools_publish_exact_inline_bytes(tmp_path, monkeyp
     image = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0yYAAAAASUVORK5CYII=")
     audio = b"ID3\x04\x00\x00\x00\x00\x00\x00" + b"fixture audio"
     requests = []
+    credentials = set()
     vision_models = []
     replies = iter([
         ("denied", "generate_image", {"prompt": "skip", "out_path": "denied.png"}),
@@ -329,6 +330,7 @@ async def test_approved_media_tools_publish_exact_inline_bytes(tmp_path, monkeyp
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(self.path)
+            credentials.add(self.headers.get("Authorization"))
             if self.path == "/v1/chat/completions":
                 inline = any(
                     isinstance(message.get("content"), list)
@@ -372,9 +374,10 @@ async def test_approved_media_tools_publish_exact_inline_bytes(tmp_path, monkeyp
             endpoint = f"http://127.0.0.1:{server.server_port}"
             config = setup_workspace(tmp_path, monkeypatch, endpoint + "/unselected",
                                      startup="openai", name="openai", adapter="openai", model="gpt-4.1-mini")
+            monkeypatch.setenv("WAIRU_OPERATOR_MEDIA_KEY", "test-operator-media-loopback-only")
             config.write_text(config.read_text() + (
                 '\n[providers.operator-media]\ntype="openai"\ndefault_model="gpt-3.5-turbo"\n'
-                f'base_url="{endpoint}/v1"\napi_key_env_var="WAIRU_PICKER_FIXTURE_KEY"\n'
+                f'base_url="{endpoint}/v1"\napi_key_env_var="WAIRU_OPERATOR_MEDIA_KEY"\n'
                 "\n[wairu.plugins.media]\nretain_artifacts=true\n"
             ))
             session = REPLSession(config_path=config, provider="openai", enable_tui=False, record_turns=record)
@@ -418,6 +421,7 @@ async def test_approved_media_tools_publish_exact_inline_bytes(tmp_path, monkeyp
                          ("generate_speech", "speech.dat")]
     assert requests.count("/v1/images/generations") == requests.count("/v1/audio/speech") == 1
     assert all(path.startswith("/v1/") for path in requests)
+    assert credentials == {"Bearer test-operator-media-loopback-only"}
     assert vision_models == ["gpt-4.1-mini"]
     if record:
         journal = default_journal()
