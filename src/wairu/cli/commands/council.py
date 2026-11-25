@@ -878,7 +878,7 @@ async def _drive(
         raise
     finally:
         if trace:
-            await asyncio.to_thread(trace.close, exit_code)
+            await trace.aclose(exit_code)
         if session is None and llm is not None:
             await llm.close()
 
@@ -993,7 +993,7 @@ async def _close_council(writer, report, trace_file, *, trace_context=False, tra
             )
     finally:
         if trace:
-            await asyncio.to_thread(trace.close, code)
+            await trace.aclose(code)
     return report
 
 

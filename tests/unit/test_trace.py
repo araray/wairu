@@ -1,7 +1,9 @@
 """Failure and privacy boundaries of the local metadata recorder."""
 
+import asyncio
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -35,6 +37,53 @@ def test_lagging_writer_accounts_for_each_dropped_event(tmp_path, monkeypatch):
     assert "private-tool-name" not in path.read_text()
     with pytest.raises(FileExistsError):
         TraceRecorder(path)
+
+
+async def test_cancelling_async_trace_close_keeps_the_original_footer(tmp_path, monkeypatch):
+    gate = threading.Event()
+    original = TraceRecorder._write
+
+    def delayed(recorder):
+        gate.wait(5)
+        original(recorder)
+
+    monkeypatch.setattr(TraceRecorder, "_write", delayed)
+    path = tmp_path / "trace"
+    sink = TraceRecorder(path)
+    sink.propose("read_file")
+    close = asyncio.create_task(sink.aclose(130))
+    try:
+        await asyncio.sleep(0)
+        assert not close.done()
+        assert not inspect_trace(path)["closed"]
+        close.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await close
+    finally:
+        gate.set()
+        await asyncio.wait_for(sink.aclose(0), timeout=3)
+
+    report = inspect_trace(path)
+    assert report["closed"] and report["exit_code"] == 130
+    assert report["counts"]["run.closed"] == 1
+    assert report["counts"]["call.proposed"] == 1
+
+
+async def test_async_metadata_close_finishes_with_a_busy_default_executor(tmp_path):
+    loop = asyncio.get_running_loop()
+    release = threading.Event()
+    path = tmp_path / "trace"
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        loop.set_default_executor(executor)
+        busy = loop.run_in_executor(None, release.wait, 5)
+        try:
+            sink = TraceRecorder(path)
+            await asyncio.wait_for(sink.aclose(0), timeout=2)
+            assert not busy.done()
+        finally:
+            release.set()
+            await busy
+    assert inspect_trace(path)["closed"]
 
 
 def test_interrupted_trace_exposes_incomplete_capture(tmp_path):

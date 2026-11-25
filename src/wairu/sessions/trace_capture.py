@@ -67,7 +67,7 @@ async def capture_recorded_turn(
     else:
         exit_code = 130 if getattr(receipts, "cancelled", None) else 0
     finally:
-        await asyncio.to_thread(recorder.close, exit_code)
+        await recorder.aclose(exit_code)
 
 
 @dataclass(frozen=True)
@@ -114,4 +114,4 @@ class CouncilCapture:
         else:
             exit_code = 0
         finally:
-            await asyncio.to_thread(recorder.close, exit_code)
+            await recorder.aclose(exit_code)

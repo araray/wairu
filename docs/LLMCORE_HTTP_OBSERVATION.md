@@ -176,3 +176,22 @@ All 720 traces and 720 retained body directions passed the fixture checks.
 Peak client RSS was 471 MiB with either metadata or capture disabled, and
 475 MiB with body retention. The repeat demonstrates lower recording cost
 in the paired comparison and leaves the sustained p95 gate open.
+
+### Await trace closure in the event loop
+
+Each capture owns its file writer. Once the writer closes the file, it signals
+a completion future. Interactive turns and council runs await that future
+directly, so trace closure can finish even when the default executor is busy.
+With body retention enabled, close also drains the body writer. Synchronous
+callers can wait for the same completion from the calling thread.
+
+Closing queues one footer with the original exit code and loss count. If a
+caller cancels its wait, the writer can still finish that footer. A later call
+can await the same completion. An interrupted or failed writer leaves the
+available prefix readable, and readers require a valid footer for completion.
+
+In the paired experiment, sharing four writer threads raised median-trial
+p95 from 629 ms to 706 ms. The recorder keeps a dedicated writer per file.
+Awaiting closure directly cut out the executor dependency in the saturation
+test. Its paired latency results varied, with median-trial p95 rising from
+701 ms to 722 ms, so this change addresses executor contention.

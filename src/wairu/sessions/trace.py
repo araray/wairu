@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import logging
@@ -15,6 +16,7 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Callable
+from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from functools import lru_cache
@@ -208,6 +210,9 @@ class TraceRecorder:
             buffering=1,
         )
         self._queue = queue.SimpleQueue()
+        self._writer_done: Future[None] = Future()
+        self._close_lock = threading.Lock()
+        self._closing = False
         self._capacity = capacity
         self._seq = 0
         self._attempt = 0
@@ -231,7 +236,7 @@ class TraceRecorder:
             **({"context_comparison": True} if trace_context else {}),
             **({"http_bodies": retention} if retention else {}),
         )
-        self._thread = threading.Thread(target=self._write, name="wairu-trace", daemon=True)
+        self._thread = threading.Thread(target=self._run_writer, name="wairu-trace", daemon=True)
         try:
             # Publish the identity before the host can dispatch or be interrupted.
             self._file.write(json.dumps(header, separators=(",", ":")) + "\n")
@@ -274,6 +279,19 @@ class TraceRecorder:
             return False
         self._queue.put(row)
         return True
+
+    def _run_writer(self):
+        try:
+            self._write()
+        except Exception as exc:
+            logger.warning("Session trace writer stopped (%s)", type(exc).__name__)
+        finally:
+            try:
+                self._file.close()
+            except OSError as exc:
+                logger.warning("Session trace close failed (%s)", type(exc).__name__)
+            finally:
+                self._writer_done.set_result(None)
 
     def _write(self):
         failed = False
@@ -591,14 +609,28 @@ class TraceRecorder:
             )
         self._event(kind, **fields)
 
-    def close(self, exit_code: int):
+    def _begin_close(self, exit_code: int) -> None:
         # Closing happens after processing stops. The reserved final observation
         # reports overflow even if the last producer event was dropped.
-        self._queue.put(self._record("run.closed", dropped=self._dropped, exit_code=exit_code))
-        self._queue.put(None)
-        self._thread.join()
+        with self._close_lock:
+            if not self._closing:
+                self._closing = True
+                self._queue.put(self._record("run.closed", dropped=self._dropped, exit_code=exit_code))
+                self._queue.put(None)
+
+    def close(self, exit_code: int) -> None:
+        self._begin_close(exit_code)
+        self._writer_done.result()
         if self._http_bodies is not None:
             self._http_bodies.close()
+
+    async def aclose(self, exit_code: int) -> None:
+        self._begin_close(exit_code)
+        try:
+            await asyncio.shield(asyncio.wrap_future(self._writer_done))
+        finally:
+            if self._http_bodies is not None:
+                await asyncio.to_thread(self._http_bodies.close)
 
 
 class TraceProjection:

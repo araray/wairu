@@ -191,7 +191,7 @@ async def run_client(workspace, port, mode, turns, concurrency):
             exit_code = 0
         finally:
             if recorder is not None:
-                await asyncio.to_thread(recorder.close, exit_code)
+                await recorder.aclose(exit_code)
         return reply, time.perf_counter_ns() - started, path
 
     async def wave(prefix, count):
