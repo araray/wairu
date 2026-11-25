@@ -1,6 +1,8 @@
 """Verify provider status and error guidance through the native Lite loop."""
 
 import json
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -68,3 +70,38 @@ async def test_latest_provider_attempt_explains_a_rejected_route(tmp_path, monke
                 assert private not in json.dumps(captured)
         finally:
             await session._llmcore.close()
+
+
+def test_installed_avui_displays_the_failed_attempt(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    private = "fixture-provider-response-that-should-stay-private"
+
+    class AccessDenied(Script):
+        def answer(self, body):
+            return replacement.HttpFailure(403, {"message": private, "type": "permission_error"})
+
+    script = AccessDenied()
+    log = tmp_path / "terminal.log"
+    with replacement.serve(script) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        command = [str(entry), "--config", str(tmp_path / "wairu.toml"), "run", "--engine", "lite",
+                   "--tui-backend", "avui", "--provider", "deepseek", "--model", replacement.MODEL]
+        with Peer(command, env, tmp_path, 45, log) as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Check this model access.\r")
+            peer.terminal(b"HTTP 403")
+            peer.terminal(b"account permissions and model access")
+            peer.send(b"/status\r")
+            peer.terminal(b"Last provider attempt")
+            peer.terminal(f"deepseek:{replacement.MODEL} \u00b7 failed \u00b7 HTTP 403".encode())
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+    assert len(script.requests) == 1 and not script.failures
+    assert private.encode() not in log.read_bytes()
