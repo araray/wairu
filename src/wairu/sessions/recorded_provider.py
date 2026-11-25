@@ -1,0 +1,155 @@
+"""Keep bounded provider outcomes next to the recorded model admission."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import logging
+import re
+import sqlite3
+from collections import deque
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
+
+from wairu.sessions.trace_provider import provider_fields
+
+logger = logging.getLogger(__name__)
+_active: ContextVar[_Observation | None] = ContextVar("recorded_provider_observation", default=None)
+_LIMIT = 8
+_LABEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:/@+#-]{0,199}")
+_OUTCOMES = {
+    "returned": "returned", "failed": "failed", "cancelled": "cancelled", "closed": "stream closed",
+    "schedule_denied": "scheduling denied", "schedule_release_failed": "scheduler release failed",
+    "budget_denied": "budget denied", "unconfirmed": "outcome unconfirmed",
+}
+
+
+class _Observation:
+    def __init__(self):
+        self.resolved = None
+        self.routes = deque(maxlen=_LIMIT)
+        self.count = 0
+
+    def observe(self, event):
+        if getattr(event, "phase", None) not in ("resolved", "finished"):
+            return
+        try:
+            fields = provider_fields(event)
+        except ValueError:
+            return
+        identity, stamp = fields["provider_attempt"], fields["observed_ns"]
+        if fields["phase"] == "resolved":
+            self.resolved = identity, stamp
+            return
+        route = {
+            "instance": fields.get("configured_instance") or fields.get("provider"),
+            "model": fields.get("model"), "outcome": fields["outcome"],
+        }
+        if self.resolved and self.resolved[0] == identity and stamp >= self.resolved[1]:
+            route["duration_ns"] = stamp - self.resolved[1]
+        if "status_code" in fields:
+            route["status_code"] = fields["status_code"]
+        if _valid_route(route):
+            self.count += 1
+            self.routes.append(route)
+
+
+def _valid_route(route):
+    required = {"instance", "model", "outcome"}
+    return (
+        isinstance(route, dict) and required <= route.keys() <= required | {"duration_ns", "status_code"}
+        and all(isinstance(route[key], str) and _LABEL.fullmatch(route[key]) and "://" not in route[key]
+                for key in ("instance", "model"))
+        and isinstance(route["outcome"], str) and route["outcome"] in _OUTCOMES
+        and ("duration_ns" not in route or (type(route["duration_ns"]) is int and 0 <= route["duration_ns"] < 2**63))
+        and ("status_code" not in route or (type(route["status_code"]) is int and 100 <= route["status_code"] <= 599))
+    )
+
+
+def recorded_provider_options(method, options):
+    observation = _active.get()
+    if observation is None:
+        return options
+    prior = options.get("attempt_observer")
+    if prior is None:
+        try:
+            if "attempt_observer" not in inspect.signature(method).parameters:
+                return options
+        except (TypeError, ValueError):
+            return options
+
+    def observe(event):
+        observation.observe(event)
+        return prior(event) if prior is not None else None
+
+    return {**options, "attempt_observer": observe}
+
+
+@asynccontextmanager
+async def record_provider_outcomes(turn, step, sequence):
+    observation = _Observation()
+    token = _active.set(observation)
+    try:
+        yield
+    finally:
+        _active.reset(token)
+        if observation.routes:
+            result = {"step": step, "attempt_sequence": sequence, "observed_routes": observation.count,
+                      "routes": list(observation.routes)}
+            await asyncio.to_thread(_record, turn.journal, turn.workspace, turn.id, sequence, result)
+
+
+def _record(journal, workspace, turn_id, sequence, result):
+    try:
+        with journal.transaction(write=True) as db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS coding_provider_outcomes (
+                    turn_id TEXT NOT NULL,
+                    attempt_seq INTEGER NOT NULL,
+                    result TEXT NOT NULL,
+                    PRIMARY KEY (turn_id, attempt_seq),
+                    FOREIGN KEY (turn_id, attempt_seq) REFERENCES events(stream, seq) ON DELETE CASCADE
+                ) WITHOUT ROWID
+            """)
+            db.execute("""
+                INSERT OR IGNORE INTO coding_provider_outcomes (turn_id, attempt_seq, result)
+                SELECT s.id, a.seq, ? FROM streams s JOIN events a ON a.stream=s.id
+                WHERE s.id=? AND s.workspace=? AND s.category='coding' AND a.seq=? AND a.kind='attempt.started'
+            """, (json.dumps(result), turn_id, workspace, sequence))
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        logger.debug("Recorded provider outcome unavailable (%s)", type(exc).__name__)
+
+
+def provider_outcomes_in(db, turn):
+    if not (attempt := turn.provider_attempt) or not db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='coding_provider_outcomes'",
+    ).fetchone():
+        return None
+    row = db.execute("SELECT result FROM coding_provider_outcomes WHERE turn_id=? AND attempt_seq=?",
+                     (turn.id, attempt["sequence"])).fetchone()
+    if row is None:
+        return None
+    try:
+        result = json.loads(row["result"])
+    except (TypeError, ValueError):
+        return None
+    if (
+        not isinstance(result, dict) or result.keys() != {"step", "attempt_sequence", "observed_routes", "routes"}
+        or type(result["step"]) is not int or result["step"] != attempt["step"]
+        or type(result["attempt_sequence"]) is not int or result["attempt_sequence"] != attempt["sequence"]
+        or not isinstance(routes := result["routes"], list) or not 0 < len(routes) <= _LIMIT
+        or type(count := result["observed_routes"]) is not int or not len(routes) <= count < 2**63
+        or min(count, _LIMIT) != len(routes) or not all(map(_valid_route, routes))
+    ):
+        return None
+    return result
+
+
+def format_route_outcome(route):
+    parts = [f"{route['instance']}:{route['model']}", _OUTCOMES[route["outcome"]]]
+    if "status_code" in route:
+        parts.append(f"HTTP {route['status_code']}")
+    if "duration_ns" in route:
+        parts.append(f"{route['duration_ns'] / 1_000_000_000:.2f}s")
+    return " · ".join(parts)

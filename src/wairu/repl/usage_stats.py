@@ -147,8 +147,8 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
         if reported and reported != last_service["model"]:
             served += f" · reported as {_display(reported)}"
         rows.append((last_route_title, served))
-    if attempt := last_attempt_row(session):
-        rows.append(attempt)
+    if last_attempt := last_attempt_row(session):
+        rows.append(last_attempt)
     if started := _timestamp(getattr(session, "_started_at", None)):
         rows.append(("Session age", _duration((datetime.now(timezone.utc) - started).total_seconds())))
     if dispatcher is not None:
@@ -164,7 +164,7 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     if budget := _text(getattr(session, "_recorded_budget", None)):
         rows.append(("Spending budget", _display(budget)))
         rows.extend(await _workspace_budget_rows(budget))
-    capacity, recovery, turn_phase = None, None, None
+    capacity, recovery, turn_phase, observed_route = None, None, None, None
     if recorded:
         plan, pending = await asyncio.gather(
             _read(session, "_session_plan"), _read(session, "_pending_recorded_turn"),
@@ -175,7 +175,7 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
             rows.append(("Pending recorded turn", _display(pending)))
             if parent:
                 try:
-                    capacity, recovery, turn_phase = await asyncio.to_thread(
+                    capacity, recovery, turn_phase, observed_route = await asyncio.to_thread(
                         _recorded_provider_state, workspace, parent, pending,
                     )
                 except (OSError, ValueError, sqlite3.Error) as exc:
@@ -187,6 +187,8 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     provider_rows = _capacity_rows(capacity) if capacity else []
     if turn_phase:
         provider_rows.append(("Turn recovery", turn_phase))
+    if observed_route and (last_attempt is None or observed_route != last_attempt[1]):
+        provider_rows.append(("Recorded provider outcome", observed_route))
     if recovery:
         state = recovery["state"]
         value = {
@@ -223,6 +225,7 @@ def _recorded_provider_state(workspace, parent, turn_id):
     """Observe the live coordinator or the pending turn's recovery evidence."""
     from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
     from wairu.sessions.journal import default_journal
+    from wairu.sessions.recorded_provider import format_route_outcome
     from wairu.sessions.swarm_scheduling import RouteScheduler
     from wairu.sessions.turn_recovery import describe_recovery_phase, turn_recovery_in
 
@@ -230,12 +233,12 @@ def _recorded_provider_state(workspace, parent, turn_id):
     with journal.transaction() as db:
         db.execute("BEGIN")
         if pending_interactive_in(db, workspace, parent) != turn_id:
-            return None, None, None
+            return None, None, None, None
         turn = CodingReceipts(journal, workspace, turn_id, parent=parent)
         live = turn.claimed()
         if live:
             if capacity := RouteScheduler(journal, workspace).live_turn_capacity(db, turn_id):
-                return capacity, None, None
+                return capacity, None, None, None
         turn.load_in(db)
         snapshot = turn_recovery_in(db, turn, live=live, include_spending=False)
         recovery = snapshot["recovery"]
@@ -244,7 +247,9 @@ def _recorded_provider_state(workspace, parent, turn_id):
         phase = None
         if snapshot["phase"] not in {"provider", "ready"}:
             phase = f"{describe_recovery_phase(snapshot)} · /recovery"
-        return None, recovery, phase
+        observed = snapshot.get("provider_outcome")
+        route = format_route_outcome(observed["routes"][-1]) if observed else None
+        return None, recovery, phase, route
 
 
 def _capacity_rows(capacity: dict) -> Rows:

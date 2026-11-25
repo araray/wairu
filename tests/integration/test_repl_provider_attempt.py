@@ -1,6 +1,7 @@
 """Verify provider status and error guidance through the native Lite loop."""
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from benchmarks import replacement
 from tests.integration.test_repl_route_picker import Script, setup_workspace
 from wairu.repl.session import REPLSession
 from wairu.repl.usage_stats import status_rows
+from wairu.sessions.journal import SessionJournal
 
 
 @pytest.mark.parametrize("record", [False, True])
@@ -73,7 +75,7 @@ async def test_latest_provider_attempt_explains_a_rejected_route(tmp_path, monke
             await session._llmcore.close()
 
 
-def test_installed_avui_displays_the_failed_attempt(tmp_path, monkeypatch):
+def test_installed_avui_reopens_a_failed_attempt_without_trace_capture(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
     if not entry.is_file():
@@ -93,7 +95,8 @@ def test_installed_avui_displays_the_failed_attempt(tmp_path, monkeypatch):
         env, _ = replacement.configure("wairu", tmp_path, base)
         env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
         command = [str(entry), "--config", str(tmp_path / "wairu.toml"), "run", "--engine", "lite",
-                   "--tui-backend", "avui", "--provider", "deepseek", "--model", replacement.MODEL]
+                   "--tui-backend", "avui", "--provider", "deepseek", "--model", replacement.MODEL,
+                   "--record-turns", "--session", "owner"]
         with Peer(command, env, tmp_path, 45, log) as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"Check this model access.\r")
@@ -102,7 +105,31 @@ def test_installed_avui_displays_the_failed_attempt(tmp_path, monkeypatch):
             peer.send(b"/status\r")
             peer.terminal(b"Last provider attempt")
             peer.terminal(f"deepseek:{replacement.MODEL} \u00b7 failed \u00b7 HTTP 403".encode())
+            peer.kill()
+
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [turn] = journal.streams(str(tmp_path), "coding")
+        recovery_command = [str(entry), "turn", "recovery", turn["id"], "--json"]
+        snapshot = subprocess.run(recovery_command, env=env, cwd=tmp_path, check=True, timeout=15, capture_output=True)
+        data = json.loads(snapshot.stdout)
+        observed = data["provider_outcome"]
+        [route] = observed["routes"]
+        assert observed["step"] == 0 and observed["attempt_sequence"] == data["recovery"]["attempt_sequence"]
+        assert route["duration_ns"] >= 0
+        assert {key: route[key] for key in ("instance", "model", "outcome", "status_code")} == {
+            "instance": "deepseek", "model": replacement.MODEL, "outcome": "failed", "status_code": 403,
+        }
+        assert private.encode() not in snapshot.stdout
+
+        reopened = tmp_path / "reopened.log"
+        with Peer(command, env, tmp_path, 45, reopened) as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/status\r")
+            peer.terminal(b"Recorded provider outcome")
+            peer.terminal(f"deepseek:{replacement.MODEL} \u00b7 failed \u00b7 HTTP 403".encode())
+            peer.send(b"/recovery\r")
+            peer.terminal(f"Provider observation \u00b7 request #{observed['attempt_sequence']}".encode())
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
     assert len(script.requests) == 1 and not script.failures
-    assert private.encode() not in log.read_bytes()
+    assert private.encode() not in log.read_bytes() + reopened.read_bytes()

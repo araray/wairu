@@ -1097,6 +1097,46 @@ def test_pooled_coding_recovers_the_actual_member_charge_before_an_edit(tmp_path
         assert cli(*resume) == result and len(calls) == sends
 
 
+def test_pending_avui_reports_ordered_guarded_provider_failover(tmp_path):
+    pytest.importorskip("avui")
+
+    from tests.unit.test_avui_app import run_terminal_case
+    from wairu.sessions.journal import SessionJournal
+
+    with guarded_coding(tmp_path, "kimi", "moonshot-v1-8k", pool=True) as harness:
+        cli = harness.cli
+        budget = cli("budget", "create", "--usd", "2", "--max-output-tokens", "100")["budget_id"]
+        journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+
+        def inspect_and_approve():
+            [turn] = journal.streams(str(tmp_path), "coding")
+            recovery = cli("turn", "recovery", turn["id"], "--json")
+            [approval] = cli("turn", "show", turn["id"])["pending_approvals"]
+            observed = recovery["provider_outcome"]
+            assert observed["step"] == 0 and observed["observed_routes"] == 2
+            assert recovery["phase"] == "approval" and recovery["through_seq"] == approval["sequence"]
+            assert observed["attempt_sequence"] < approval["sequence"]
+            primary, fallback = observed["routes"]
+            assert (primary["instance"], primary["outcome"], primary["status_code"]) == (
+                "deepseek-primary", "unconfirmed", 429,
+            )
+            assert (fallback["instance"], fallback["outcome"]) == ("kimi", "returned")
+            assert len(harness.calls) == 2 and harness.source.read_text() == harness.original
+            cli("turn", "decide", turn["id"], approval["request_id"], "allow",
+                "--session", "owner", "--at", str(approval["sequence"]))
+            return b""
+
+        run_terminal_case(
+            [*harness.exe, "run", "--engine", "lite", "--tui-backend", "avui", "--record-turns",
+             "--session", "owner", "--budget", budget, "--pool", "review"],
+            harness.env,
+            [(b"Enter sends", b"Set the fixture answer to one.\r"), (b"/allow 1", inspect_and_approve),
+             (b"tokens: in", b"/quit\r")],
+            cwd=tmp_path, dimensions=(25, 100), line_input=False,
+        )
+        assert len(harness.calls) == 3 and harness.source.read_text() == harness.updated
+
+
 @pytest.mark.parametrize("pool", [False, True], ids=["exact-route", "fallback-pool"])
 def test_budgeted_avui_recovery_checks_ledger_before_requesting_and_committing_approval(tmp_path, pool):
     pytest.importorskip("avui")
@@ -1255,6 +1295,10 @@ def test_budgeted_avui_recovery_checks_ledger_before_requesting_and_committing_a
         next_record = cli("turn", "show", later["id"])
         assert next_record["closed"] and next_record["budget_id"] == budget
         assert len(next_record["settled_spend_attempts"]) == 1
+        observed = cli("turn", "recovery", later["id"], "--json")["provider_outcome"]
+        assert observed["step"] == 0
+        serving = observed["routes"][-1]
+        assert (serving["instance"], serving["model"], serving["outcome"]) == (provider, model, "returned")
         events = cli("turn", "show", later["id"], "--events")
         [pressure] = [event["body"] for event in events if event["kind"] == "context.pressure"]
         assert pressure["outcome"] == "below_watermark"

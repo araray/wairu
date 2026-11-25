@@ -3152,6 +3152,7 @@ class ToolDispatcher:
         tool_inventory: list[dict] | None = None, review_jobs=None,
     ) -> Any:
         """Admit an exact request, using a smaller projection after a proved no-send."""
+        from wairu.sessions.recorded_provider import record_provider_outcomes
         from wairu.sessions.recorded_throttle import ThrottleProbe, wait_for_throttle_retry
 
         projection = receipts.compact_feedback.get(step)
@@ -3342,8 +3343,10 @@ class ToolDispatcher:
                         self.recorded_capacity(replace(capacity, generation=receipts.tail, track_dispatch=True))
                         if capacity is not None else nullcontext()
                     )
+                    outcomes = (record_provider_outcomes(receipts, step, receipts.tail)
+                                if receipts.category == "coding" else nullcontext())
                     with tracked_capacity, throttle.tracking() if throttle else nullcontext():
-                        async with live:
+                        async with live, outcomes:
                             answer = await self._chat(
                                 attempt_text, system_prompt,
                                 **prepared_options,
@@ -5850,10 +5853,12 @@ class ToolDispatcher:
         return result
 
     def _provider_trace_options(self, method):
+        from wairu.sessions.recorded_provider import recorded_provider_options
         from wairu.sessions.recorded_throttle import throttle_observation_options
 
         options = self._recorder.provider_options(method) if self._recorder else {}
         options = throttle_observation_options(method, options)
+        options = recorded_provider_options(method, options)
         if self._provider_attempts is not None:
             return self._provider_attempts.options(method, options)
         return options

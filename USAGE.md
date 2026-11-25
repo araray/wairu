@@ -798,6 +798,15 @@ holds alongside the available workspace balance. `/status` shows the current
 recovery phase. Use `wairu turn recovery TURN_ID --json` for the same local
 report in scripts, including on recorded headless turns.
 
+On supported Lite transports, the journal also keeps the latest eight
+observed routes for each recorded model request. `/recovery` shows the
+latest request's observed routes in order, including fallback, HTTP status
+when reported by the adapter, and elapsed time when measured. `/status`
+shows the latest observed route on a pending turn. These rows are available
+after restart without enabling trace capture. A process can exit before an
+observation is saved. Reply verification and spending still come from their
+own receipts.
+
 Use `/resume-turn` to reopen the saved turn. If a resend is eligible,
 `/retry-provider CURSOR` authorizes one resend at the reviewed cursor. The
 next `/resume-turn` checks for a saved reply first. The earlier request may
