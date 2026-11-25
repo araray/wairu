@@ -115,7 +115,12 @@ def test_guided_provider_setup_keeps_the_key_off_disk(tmp_path, monkeypatch, bac
             peer.terminal(b"@ Tab files" if backend == "avui" else ready)
             assert profile.read_bytes() == before and not authorizations
 
-            peer.send(b"/provider add\r")
+            if backend == "avui":
+                peer.send(b"/model\r")
+                peer.terminal(b"Add OpenAI-compatible endpoint")
+                peer.send(b"\x1b[F\x1b[A\r")
+            else:
+                peer.send(b"/provider add\r")
             peer.terminal(b"Provider name")
             peer.send(b"discovered\r")
             peer.terminal(b"Base URL")
@@ -131,6 +136,11 @@ def test_guided_provider_setup_keeps_the_key_off_disk(tmp_path, monkeypatch, bac
             peer.send(b"\r" if backend == "avui" else b"y\r")
             peer.terminal(b"Enter session-only key for discovered")
             peer.send(key + b"\r")
+            if backend == "avui":
+                peer.terminal(b"Choose a model on discovered")
+                peer.send(b"\r")
+                peer.terminal(b"Choose effort")
+                peer.send(b"\r")
             peer.terminal(b"Route selected")
             if backend == "classic":
                 peer.terminal(ready)

@@ -42,8 +42,10 @@ The positional command is available when you already know the settings.
   client is ready. The existing disabled-startup recovery can build the new
   client even when the original backend failed to initialize.
 
-The terminal integration fixture starts from an unavailable backend, cancels
-an unsaved draft, creates a second endpoint, and supplies a temporary key.
-The loopback server checks the authorization header and the namespaced model
-ID. The profile, history, and terminal capture are scanned for the key.
+The terminal integration fixture starts from an unavailable backend and
+cancels an unsaved draft in each client. It then creates the endpoint through
+the AVUI model picker or the classic `/provider add` prompt and supplies a
+temporary key. The loopback server checks the authorization header and the
+namespaced model ID. The profile, history, and terminal capture are scanned
+for the key.
 See [the terminal fixture](../tests/integration/test_provider_setup.py).
