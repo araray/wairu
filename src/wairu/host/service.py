@@ -348,7 +348,11 @@ class HostService:
                 return receipt
             case "turn.provider_retry.inspect":
                 require_fields(params, ("turn_id",))
-                return self._turn(params["turn_id"]).provider_recovery_status()
+                from wairu.sessions.turn_recovery import read_turn_recovery
+
+                turn = _stream_id(params["turn_id"], "turn_id")
+                parent = self._scope("coding", turn)["parent"]
+                return read_turn_recovery(self.journal, self.workspace, turn, parent=parent)
             case "turn.provider_retry.authorize":
                 require_fields(params, ("turn_id", "at"))
                 at = _number(params["at"], "at", 1)

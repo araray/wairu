@@ -607,6 +607,12 @@ async def _verify_host_catchup(workspace, turn, from_seq, request_id):
 
 @pytest.mark.parametrize("transport", ("cli", "stdio"))
 def test_interactive_edit_approved_by_second_client_recovers_without_reexecution(workspace, monkeypatch, transport):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from wairu.repl.recovery import TurnRecovery
+    from wairu.repl.usage_stats import status_rows
+
     monkeypatch.chdir(workspace)
     monkeypatch.setenv("HOME", str(workspace))
     (workspace / "reuse-ids").touch()
@@ -621,6 +627,21 @@ def test_interactive_edit_approved_by_second_client_recovers_without_reexecution
         events = _command(["turn", "show", turn.id, "--events"])
         request = next(row for row in events if row["seq"] == pending["sequence"])
         assert "value = 2" in request["body"]["diff"]
+        if transport == "cli":
+            report = _command(["turn", "recovery", turn.id, "--json"])
+            assert report["phase"] == "approval" and report["coordinator_active"]
+            assert report["approvals"] == [{k: pending[k] for k in ("sequence", "step", "tool")}]
+            assert "answer.py" not in json.dumps(report) and "value = 2" not in json.dumps(report)
+            session = SimpleNamespace(
+                session_id="owner", _record_coding_turns=True,
+                get_session_info=lambda: {"session_id": "owner", "engine": "lite"},
+                _pending_recorded_turn=AsyncMock(return_value=turn.id),
+            )
+            status = dict(asyncio.run(status_rows(session)))
+            assert status["Turn recovery"] == "Awaiting tool approval · /recovery"
+            text = asyncio.run(TurnRecovery(session).command("recovery", ""))
+            assert "Awaiting tool approval" in text and f"Approval #{pending['sequence']}" in text
+            assert "/retry-provider" not in text
         if transport == "stdio":
             from_seq = asyncio.run(_approve_via_host(workspace, turn.id, pending))
         else:
@@ -642,6 +663,11 @@ def test_interactive_edit_approved_by_second_client_recovers_without_reexecution
     pending_turn = _turn(workspace)
     assert pending_turn.opened["llmcore_session_id"] == "owner"
     assert pending_turn.closed is None and pending_turn.status()["pending_approvals"] == []
+    if transport == "cli":
+        report = _command(["turn", "recovery", turn.id, "--json"])
+        assert report["phase"] == "effects" and not report["coordinator_active"]
+        [effect] = report["effects"]
+        assert effect["tool"] == "patch_file" and effect["sequence"] == pending_turn.effect_sequences["1/wire/id"]
     resume = ["run", "--engine", "lite", "--no-tui", "--resume-turn", turn.id]
     text = _complete(workspace, resume)
     assert "Verified the edit." in text
@@ -1073,7 +1099,8 @@ def test_attached_terminal_archives_the_reviewed_unknown_effect(workspace, monke
                        "turn", "attach", turn.id, "--socket", str(endpoint), "--conversation"]
             run_terminal_case(
                 command, {**os.environ, "TERM": "xterm-256color", "HOME": str(workspace)},
-                [(b"watching conversation", b"/archive-review\r"),
+                [(b"watching conversation", b"/recovery\r"),
+                 (b"Tool work needs reconciliation", b"/archive-review\r"),
                  (b"Unconfirmed run_command", f"/archive {at}\r".encode()),
                  (b"Turn archived. The next prompt", b"\x11")],
                 cwd=workspace, dimensions=(24, 80), line_input=False,
@@ -1596,6 +1623,10 @@ def test_attached_cancel_stops_a_real_verifier_and_reopens_the_verified_history(
                     time.sleep(0.55)
                     return b"\x03"
 
+                async def receipt(command_id):
+                    async with ready_socket(listener, endpoint, workspace) as client:
+                        return await client.turn_cancellation(turn.id, command_id)
+
                 def replace_after_stop():
                     _eventually(owner, output, stopped.is_set)
                     owner.kill()
@@ -1608,17 +1639,16 @@ def test_attached_cancel_stops_a_real_verifier_and_reopens_the_verified_history(
                     assert not (workspace / "verifier.finished").exists()
                     assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
 
-                    async def receipt():
-                        async with ready_socket(listener, endpoint, workspace) as client:
-                            return await client.turn_cancellation(turn.id, interrupted.cancelled["command_id"])
+                    assert asyncio.run(receipt(interrupted.cancelled["command_id"]))["state"] == "stopped"
+                    return b"/recovery\r"
 
-                    assert asyncio.run(receipt())["state"] == "stopped"
+                def archive_after_recovery():
                     response = _complete(workspace, ["run", "--no-tui", "--resume-turn", turn.id])
                     assert "Turn cancelled and archived" in response
                     saved = _turn(workspace)
                     assert saved.archived["unconfirmed"]["effects"][0]["call_id"] == "run_command"
                     assert saved.archived["unconfirmed"]["model_step"] is None
-                    assert asyncio.run(receipt())["state"] == "archived"
+                    assert asyncio.run(receipt(saved.cancelled["command_id"]))["state"] == "archived"
                     assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
                     return b""
 
@@ -1638,6 +1668,7 @@ def test_attached_cancel_stops_a_real_verifier_and_reopens_the_verified_history(
                         (b"+value = 2", f"/allow {approval_position}\r".encode()),
                         (workspace / "verifier.ready", stop_verifier),
                         (b"Recorded effects remain available", replace_after_stop),
+                        (b"Resume from the owner client.", archive_after_recovery),
                         (b"cancelled and archived", send_next_prompt),
                         (b"Verified conversation continued.", b"\x11"),
                     ],

@@ -12,6 +12,7 @@ from wairu.sessions.coding_archive import archive_turn, describe_archive, inspec
 from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
 from wairu.sessions.journal import UninitializedJournal, default_journal
 from wairu.sessions.session_history import SessionSelection
+from wairu.sessions.turn_recovery import format_turn_recovery, read_turn_recovery, resend_cursor
 
 
 @dataclass(frozen=True)
@@ -57,40 +58,15 @@ class TurnRecovery:
 
     async def _review_resend(self) -> str:
         self._resend = None
-        turn = await self._pending()
-        if turn is None:
+        workspace = str(Path.cwd().resolve())
+        snapshot = await asyncio.to_thread(
+            read_turn_recovery, default_journal(), workspace, parent=self._session.session_id,
+        )
+        if snapshot is None:
             return "No pending recorded turn in this conversation."
-        snapshot = turn.provider_recovery_status()
-        lines = [f"Turn {turn.id} · review through #{snapshot['through_seq']}"]
-        live = await asyncio.to_thread(turn.claimed)
-        if recovery := snapshot["recovery"]:
-            request = recovery["attempt_sequence"]
-            lines.append(f"Model step {recovery['step'] + 1} · request #{request}")
-            if recovery["state"] == "capacity_queued":
-                lines.append("The request reached the capacity queue before any provider call.")
-            elif recovery["state"] == "unadmitted":
-                lines.append("The spending ledger has no admission for this request or its pool routes.")
-            elif recovery.get("source") in {"capacity_queue", "spend_ledger"}:
-                lines.append("Wairu verified that the original request was never sent.")
-            elif recovery.get("source") == "rate_limit":
-                from wairu.sessions.recorded_throttle import throttle_retry_status
-
-                lines.append(throttle_retry_status(recovery["retry_at_ms"]))
-            elif recovery["state"] == "authorized":
-                lines.append(f"Resend authorized at #{recovery['authorization_sequence']}.")
-            elif recovery["retry_eligible"] and not live:
-                at = snapshot["through_seq"]
-                self._resend = _Review(turn.workspace, turn.id, at)
-                lines.append(f"/retry-provider {at} authorizes one resend. The earlier request may have incurred charges.")
-        elif turn.archive_request:
-            lines.append("Archive reserved. Use /archive-review to finish it.")
-        else:
-            lines.append("No unsettled model request. Use /context --recovery for saved context decisions.")
-        if live:
-            lines.append("Another coordinator owns this turn.")
-        elif not turn.archive_request:
-            lines.append("Use /resume-turn to recover from the saved receipts.")
-        return "\n".join(lines)
+        if at := resend_cursor(snapshot):
+            self._resend = _Review(workspace, snapshot["turn_id"], at)
+        return format_turn_recovery(snapshot, surface="owner", can_authorize=True)
 
     async def _review_archive(self) -> str:
         self._archive = None

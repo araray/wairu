@@ -26,6 +26,7 @@ from wairu.host.protocol import HostError
 from wairu.sessions.coding_archive import describe_archive
 from wairu.sessions.transcript_tool_text import TOOL_TEXT_KIND
 from wairu.sessions.turn_cancellation import describe_cancellation
+from wairu.sessions.turn_recovery import format_turn_recovery, resend_cursor
 from wairu.sessions.turn_steering import describe_steering
 from wairu.sessions.user_questions import (
     FORM_COMMANDS,
@@ -536,33 +537,23 @@ class TurnObserver:
         self._show_steering(receipt)
 
     async def _review_provider_recovery(self):
+        self.provider_retry_review = None
         client = self._connected("turn.provider_retry.inspect")
         turn_id = self.turn_id
         if self.conversation:
             target = await client.cancellation_target(self.turn_id, conversation=True)
             turn_id = target["turn_id"]
+            if turn_id is None and "turn.archive.inspect" in client.hello["capabilities"]:
+                review = await client.inspect_archive(self.turn_id, conversation=True)
+                turn_id = review["turn_id"] if review else None
         snapshot = await client.provider_recovery(turn_id) if turn_id else None
-        self.provider_retry_review = None
-        if not snapshot or not (recovery := snapshot["recovery"]):
-            self.status.set_text("No unsettled model request in this view")
+        if not snapshot:
+            self.status.set_text("No pending recorded turn in this conversation")
             return
-        at = snapshot["through_seq"]
-        detail = f"Model step {recovery['step'] + 1} · request #{recovery['attempt_sequence']} · review through #{at}"
-        if recovery["state"] == "capacity_queued" or recovery.get("source") == "capacity_queue":
-            detail += "\nThe request waited for capacity before sending. Resume from the owner client."
-        elif recovery["state"] == "unadmitted" or recovery.get("source") == "spend_ledger":
-            detail += "\nThe request has no spending admission. Resume from the owner client."
-        elif recovery.get("source") == "rate_limit":
-            from wairu.sessions.recorded_throttle import throttle_retry_status
-
-            detail += f"\n{throttle_retry_status(recovery['retry_at_ms'])}. Resume from the owner client."
-        elif recovery["state"] == "authorized":
-            detail += "\nResend authorized. Resume from the owner client."
-        elif recovery["retry_eligible"] and "turn.provider_retry.authorize" in client.hello["capabilities"]:
+        can_authorize = "turn.provider_retry.authorize" in client.hello["capabilities"]
+        if can_authorize and (at := resend_cursor(snapshot)):
             self.provider_retry_review = (turn_id, at)
-            detail += f"\n/retry-provider {at} authorizes one resend. The first request may have incurred usage charges."
-        else:
-            detail += "\nResume from the owner client to check for a saved reply."
+        detail = format_turn_recovery(snapshot, surface="observer", can_authorize=can_authorize)
         self.model.append_block(TranscriptRole.SYSTEM, detail, int(datetime.now().timestamp() * 1000))
 
     async def _authorize_provider_retry(self, at):

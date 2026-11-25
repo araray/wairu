@@ -185,11 +185,14 @@ class BudgetLedger:
         raise ValueError("Unknown budget in this workspace")
 
     @staticmethod
-    def _totals(db, budget, owner_prefix=None):
+    def _totals(db, budget, owner_prefix=None, *, owner=None):
         totals = _SpendTotals()
         query = "SELECT state, ceiling, amount FROM spend_attempts WHERE budget=?"
         params = (budget,)
-        if owner_prefix is not None:
+        if owner is not None:
+            query += " AND owner=?"
+            params += (owner,)
+        elif owner_prefix is not None:
             query += " AND substr(owner,1,?)=?"
             params += (len(owner_prefix), owner_prefix)
         for state, ceiling, amount in db.execute(query, params):
@@ -232,6 +235,15 @@ class BudgetLedger:
                 for r in db.execute(query + " ORDER BY rowid", params)
             ]
         return summary
+
+    def recovery_balance_in(self, db, budget, owner):
+        """Summarize one turn's holds and the available workspace balance."""
+        summary = self.status_in(db, budget)
+        turn = self._totals(db, budget, owner=owner)
+        return {
+            "available": summary["available"], "quote_breached": summary["quote_breached"],
+            "settled": turn.settled, "held": turn.held, "holds": turn.holds,
+        }
 
     def coding_usage(self, parent: str) -> dict | None:
         """Read coding attempts joined to the opening of this conversation's guarded turns."""

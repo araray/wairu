@@ -1091,7 +1091,8 @@ async def test_acp_reviews_and_authorizes_one_pinned_resend_after_the_edit(works
         async with _connection(workspace, resumed) as (connection, _):
             foreign = await _new(connection, workspace)
             loaded = await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
-            assert loaded.field_meta["wairu.dev/providerRecovery"] == before
+            assert before["coordinator_active"]
+            assert loaded.field_meta["wairu.dev/providerRecovery"] == {**before, "coordinator_active": False}
             assert "check for a saved reply" in _messages(resumed, "agent_message_chunk")
             result = await _prompt(connection, session_id, "resume")
             snapshot = result.field_meta["wairu.dev/providerRecovery"]

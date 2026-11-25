@@ -139,6 +139,10 @@ def _submission_hint(turn_id):
 
 
 def _provider_recovery_hint(snapshot, *, blocked=False):
+    if snapshot.get("coordinator_active"):
+        from wairu.sessions.turn_recovery import format_turn_recovery
+
+        return format_turn_recovery(snapshot, surface="acp")
     recovery = snapshot["recovery"]
     step, attempt = recovery["step"] + 1, recovery["attempt_sequence"]
     if recovery["state"] == "capacity_queued" or recovery.get("source") == "capacity_queue":
@@ -814,7 +818,7 @@ class WairuAcp:
                         elif view["batches"]:
                             await bridge.send_text(format_swarm_status(view) + "\nSend `/resume` to reconcile the recorded swarm.")
                             meta["wairu.dev/swarm"] = view
-                    snapshot = turn.provider_recovery_status()
+                    snapshot = await self._provider_recovery(turn.id)
                     if snapshot["recovery"]:
                         await bridge.send_text("\n\n" + _provider_recovery_hint(snapshot))
                         meta["wairu.dev/providerRecovery"] = snapshot
@@ -931,11 +935,13 @@ class WairuAcp:
         return await asyncio.to_thread(self.host.call, "turn.provider_retry.inspect", {"turn_id": turn_id})
 
     async def _recovery_command(self, bridge, pending):
+        from wairu.sessions.turn_recovery import format_turn_recovery
+
         snapshot = await self._provider_recovery(pending) if pending else None
-        if snapshot and snapshot["recovery"]:
-            await bridge.send_text(_provider_recovery_hint(snapshot))
+        if snapshot:
+            await bridge.send_text(format_turn_recovery(snapshot, surface="acp", can_authorize=True))
         else:
-            await bridge.send_text("There is no unsettled model request in this Wairu session.")
+            await bridge.send_text("There is no pending recorded turn in this Wairu session.")
         return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/providerRecovery": snapshot})
 
     async def _retry_provider(self, bridge, parts):

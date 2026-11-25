@@ -791,11 +791,17 @@ diff, and one verifier run. It records full request equality separately.
 For Wairu it also checks the durable retry receipt and replays the closed
 turn. Pass the executable and build label for each arm you want to compare.
 
-From the owner terminal, `/recovery` shows the pending turn, request and cursor.
-Use `/resume-turn` to reopen it in the same terminal and check for a saved
-reply. If a resend is eligible, `/retry-provider CURSOR` saves one
-authorization for the reviewed request. The next `/resume-turn` can use that
-authorization. The earlier request may already have incurred charges.
+From the owner terminal, `/recovery` shows the pending turn's journal cursor,
+approval or question, tool work awaiting a result, and recorded provider or
+context recovery. For budgeted turns it shows the turn's settled charges and
+holds alongside the available workspace balance. `/status` shows the current
+recovery phase. Use `wairu turn recovery TURN_ID --json` for the same local
+report in scripts, including on recorded headless turns.
+
+Use `/resume-turn` to reopen the saved turn. If a resend is eligible,
+`/retry-provider CURSOR` authorizes one resend at the reviewed cursor. The
+next `/resume-turn` checks for a saved reply first. The earlier request may
+already have incurred charges.
 
 To continue from the verified pre-turn conversation, use `/archive-review`
 and then `/archive CURSOR`. The review lists unconfirmed model work and tool
@@ -5942,7 +5948,7 @@ message to the agent.
 | `/persona [...]` | | Manage the active [persona](#personas--skills) |
 | `/sessions [SEARCH]` | | Browse or search recorded workspace conversations |
 | `/resume [ID]` | | Browse or reopen a recorded conversation. The unrecorded classic REPL also accepts legacy session indexes. |
-| `/recovery` | | Inspect the pending recorded request and its resend cursor |
+| `/recovery` | | Inspect unfinished work, recovery receipts, and spending holds |
 | `/retry-provider CURSOR` | | Authorize one resend from the current recovery review |
 | `/resume-turn` | | Reopen the pending recorded turn in the same terminal |
 | `/archive-review` | | Inspect the pre-turn prefix and any unconfirmed effects |
@@ -6670,8 +6676,8 @@ to eight corrections of up to 4,096 UTF-8 bytes each. From Python, get the
 exact turn ID and sequence with `cancellation_target`, submit with `steer_turn`,
 and read the receipt with `turn_steering`.
 
-Use `/recovery` in an attached terminal to inspect the original model step and
-its current journal cursor. On a writable host, enter the displayed
+Use `/recovery` in an attached terminal to inspect the pending turn and its
+current journal cursor. On a writable host, enter the displayed
 `/retry-provider CURSOR` to authorize a resend. Resume from the original owner
 client afterward. The Python companion exposes `provider_recovery` and
 `authorize_provider_retry` for the same actions.

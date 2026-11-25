@@ -73,6 +73,19 @@ def show_turn(turn_id: str, events: bool = False) -> None:
         raise typer.BadParameter(str(exc)) from exc
 
 
+@app.command("recovery")
+def turn_recovery(turn_id: str, json_output: bool = typer.Option(False, "--json")) -> None:
+    """Inspect the next recorded boundary, incomplete work, and spending holds."""
+    from wairu.sessions.turn_recovery import format_turn_recovery, read_turn_recovery
+
+    try:
+        snapshot = read_turn_recovery(default_journal(), str(Path.cwd().resolve()), UUID(turn_id).hex)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(snapshot, ensure_ascii=False) if json_output
+               else format_turn_recovery(snapshot, surface="cli", can_authorize=True))
+
+
 @app.command("tools")
 def turn_tools(
     turn_id: str,

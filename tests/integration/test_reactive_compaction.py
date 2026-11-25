@@ -409,9 +409,11 @@ def test_restart_reuses_the_saved_retry_after_a_process_kill(routes, monkeypatch
 def test_guarded_pool_context_retry_stays_with_the_rejecting_member(routes, monkeypatch, throttled_retry):
     from llmcore.api import LLMCore
     from llmcore.providers.deepseek_provider import DeepSeekProvider
+    from llmcore.routing.reservations import SpendQuote
 
     from wairu.repl import session
     from wairu.sessions.journal import JournalWriter
+    from wairu.sessions.spending import BudgetLedger
     from wairu.sessions.tool_dispatch import ToolDispatcher
 
     if not getattr(LLMCore, "supports_guarded_pool_context_recovery", False):
@@ -469,6 +471,20 @@ def test_guarded_pool_context_retry_stays_with_the_rejecting_member(routes, monk
     assert [wire["model"] for wire in (first, limited, rejected)] == ["kimi-fixture", "kimi-fixture", "deepseek-fixture"]
     original = _command(["budget", "show", budget, "--attempts"])
     assert sorted(a["state"] for a in original["attempts"]) == ["settled", "unknown", "unknown"]
+    own_hold = original["held"]
+    ledger = BudgetLedger(source.journal, source.workspace)
+    peer_owner = f"coding/{turn}/fixture-peer"
+    peer_attempt = "f" * 32
+    ledger.reserve(budget, peer_owner, peer_attempt, SpendQuote(**original["attempts"][0]["quote"]), dispatch=True)
+    ledger.finish(budget, peer_owner, peer_attempt, usage=None, model=None)
+    original = _command(["budget", "show", budget, "--attempts"])
+    review = _command(["turn", "recovery", turn, "--json"])
+    assert review["phase"] == "context_retry" and not review["coordinator_active"]
+    assert review["context"]["state"] == "prepared" and review["context"]["step"] == 1
+    assert review["spending"]["held"] == own_hold < original["held"]
+    assert review["spending"]["available"] == original["available"]
+    assert review["spending"]["holds"]["unknown"]["attempts"] == 2
+    assert set(review["spending"]) == {"available", "settled", "held", "holds", "quote_breached"}
 
     def retry_failure(wire):
         return (429, "rate_limit_exceeded") if throttled_retry and wire["model"] == "deepseek-fixture" else None

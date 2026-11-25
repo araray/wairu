@@ -1386,7 +1386,7 @@ class REPLCommandHandler:
             return await self._list_resume_sessions(llmcore)
         return await self._pick_resume_session(llmcore, args.strip())
 
-    @command("recovery", help="Inspect the pending recorded turn and its resend eligibility")
+    @command("recovery", help="Inspect the pending turn, unfinished work, and spending holds")
     async def _cmd_recovery(self, args: str) -> bool:
         return await self._run_recovery_command("recovery", args)
 

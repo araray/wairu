@@ -1,0 +1,233 @@
+"""Read and describe the durable boundary of a recorded coding turn."""
+
+from __future__ import annotations
+
+import re
+from contextlib import suppress
+
+from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
+from wairu.sessions.journal import UninitializedJournal
+from wairu.sessions.recorded_throttle import throttle_retry_status
+from wairu.sessions.spending import BudgetLedger, format_usd
+from wairu.sessions.turn_cancellation import cancellation_requested_in
+
+
+def read_turn_recovery(journal, workspace, turn_id=None, *, parent=""):
+    """Read the turn and spending evidence at one SQLite snapshot."""
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            turn_id = turn_id or pending_interactive_in(db, workspace, parent)
+            if turn_id is None:
+                return None
+            turn = CodingReceipts(journal, workspace, turn_id, parent=parent)
+            turn.load_in(db)
+            return turn_recovery_in(db, turn, live=turn.claimed())
+    except (FileNotFoundError, UninitializedJournal):
+        if turn_id:
+            raise ValueError("Unknown recorded turn in this workspace") from None
+        return None
+
+
+def turn_recovery_in(db, turn, *, live, include_spending=True):
+    snapshot = turn.provider_recovery_status(db)
+    open_turn = not (turn.closed or turn.archived or turn.archive_request or turn.cancelled)
+    approvals = [
+        {field: request[field] for field in ("tool", "step", "sequence")}
+        for key, request in turn.requests.items() if key not in turn.approvals
+    ] if open_turn else []
+    questions = [
+        {field: request[field] for field in ("step", "sequence")}
+        for key, request in turn.questions.items() if key not in turn.question_resolutions and key not in turn.results
+    ] if open_turn else []
+    approved = [
+        {"tool": request["tool"], "step": request["step"], "sequence": turn.approval_sequences[key]}
+        for key, request in turn.requests.items()
+        if turn.approvals.get(key, {}).get("approved") and key not in turn.effects and key not in turn.results
+    ] if open_turn else []
+    unresolved = turn.effects.keys() - turn.results.keys()
+    effects = [
+        {"tool": call["name"], "step": step["step"], "sequence": turn.effect_sequences[key],
+         "editor": "editor_handoff" in (turn.effects[key].get("proof") or {})}
+        for step in turn.steps.values() for call in step["calls"]
+        if (key := turn.call_key(step["step"], call["id"])) in unresolved
+    ] if unresolved else []
+    context = None
+    if stop := turn.context_retry_stop:
+        context = {"state": "stopped", "step": stop["step"], "sequence": stop["sequence"]}
+    elif rejected := turn.last_context_rejection:
+        if rejected["step"] not in turn.steps:
+            retry = turn.context_retry
+            context = {
+                "state": "prepared" if retry else "rejected",
+                "step": rejected["step"], "sequence": retry["sequence"] if retry else rejected["sequence"],
+            }
+    if turn.closed:
+        phase = "closed"
+    elif turn.archived:
+        phase = "archived"
+    elif turn.archive_request:
+        phase = "archive_pending"
+    elif turn.cancelled:
+        phase = "cancelled"
+    elif turn.interactive and cancellation_requested_in(db, turn.workspace, turn.id):
+        phase = "stopping"
+    elif approvals:
+        phase = "approval"
+    elif questions:
+        phase = "question"
+    elif effects:
+        phase = "effects"
+    elif approved:
+        phase = "approved"
+    elif turn.session_hook == "session_hook.started":
+        phase = "hook"
+    elif context and context["state"] == "stopped":
+        phase = "context_stopped"
+    elif snapshot["recovery"]:
+        phase = "provider"
+    elif context:
+        phase = "context_retry"
+    else:
+        phase = "ready"
+
+    blocked = (turn.blocked or {}).get("state")
+    if not isinstance(blocked, str) or not re.fullmatch(r"[a-z_]{1,64}", blocked):
+        blocked = None
+    if blocked and phase == "ready":
+        phase = "blocked"
+    snapshot.update(
+        phase=phase, interactive=turn.interactive, coordinator_active=live,
+        approvals=approvals, approved=approved, questions=questions, effects=effects,
+        context=context, blocked=blocked, settled_tools=len(turn.results),
+    )
+    if include_spending and turn.budget_id:
+        balance = None
+        with suppress(ValueError):
+            ledger = BudgetLedger(turn.journal, turn.workspace)
+            balance = ledger.recovery_balance_in(db, turn.budget_id, turn.budget_owner)
+        snapshot["spending"] = balance
+    return snapshot
+
+
+_PHASE_LABELS = {
+    "closed": "Turn complete",
+    "archived": "Turn archived",
+    "archive_pending": "Archive reserved",
+    "cancelled": "Turn cancelled",
+    "stopping": "Cancellation queued",
+    "approval": "Awaiting tool approval",
+    "question": "Awaiting an answer",
+    "effects": "Tool work needs reconciliation",
+    "approved": "Tool approved and awaiting execution",
+    "hook": "Session hook needs reconciliation",
+    "context_stopped": "Context recovery stopped",
+    "context_retry": "Context recovery pending",
+    "blocked": "Recovery stopped at a recorded boundary",
+    "ready": "Continuation available",
+}
+
+
+def describe_recovery_phase(snapshot):
+    phase = snapshot.get("phase", "provider" if snapshot.get("recovery") else "ready")
+    if snapshot.get("coordinator_active"):
+        active = {"provider": "Model request in progress", "effects": "Tool work in progress",
+                  "hook": "Session hook in progress"}
+        if phase in active:
+            return active[phase]
+    return _PHASE_LABELS.get(phase, "Model request pending")
+
+
+def resend_cursor(snapshot):
+    if snapshot.get("phase", "provider") != "provider" or snapshot.get("coordinator_active"):
+        return None
+    if (snapshot.get("recovery") or {}).get("retry_eligible"):
+        return snapshot["through_seq"]
+    return None
+
+
+def _tool_text(value):
+    return "".join(char if char.isprintable() else " " for char in value[:100])
+
+
+def format_turn_recovery(snapshot, *, surface, can_authorize=False):
+    """Render receipt coordinates and the actions available in this client."""
+    ident, at = snapshot["turn_id"], snapshot["through_seq"]
+    phase = snapshot.get("phase", "provider" if snapshot.get("recovery") else "ready")
+    live = snapshot.get("coordinator_active")
+    lines = [f"Turn {ident} · review through #{at}", describe_recovery_phase(snapshot)]
+    if recovery := snapshot.get("recovery"):
+        lines.append(f"Model step {recovery['step'] + 1} · request #{recovery['attempt_sequence']}")
+        state, source = recovery["state"], recovery.get("source")
+        if source == "rate_limit":
+            lines.append(throttle_retry_status(recovery["retry_at_ms"]))
+        elif not live:
+            if state == "capacity_queued" or source == "capacity_queue":
+                lines.append("The request waited for capacity before sending.")
+            elif state == "unadmitted" or source == "spend_ledger":
+                lines.append("The request has no spending admission.")
+            elif state == "authorized":
+                lines.append(f"Resend authorized at #{recovery['authorization_sequence']}.")
+            else:
+                lines.append("The provider reply is unconfirmed.")
+    for row in snapshot.get("approvals", [])[:4]:
+        lines.append(f"Approval #{row['sequence']} · step {row['step'] + 1} · {_tool_text(row['tool'])}")
+    for row in snapshot.get("approved", [])[:4]:
+        lines.append(f"Decision #{row['sequence']} · step {row['step'] + 1} · {_tool_text(row['tool'])}")
+    for row in snapshot.get("questions", [])[:4]:
+        lines.append(f"Question #{row['sequence']} · step {row['step'] + 1}")
+    for row in snapshot.get("effects", [])[:4]:
+        state = "Editor acknowledgement pending" if row["editor"] else "Tool result pending"
+        lines.append(f"{state} · #{row['sequence']} · step {row['step'] + 1} · {_tool_text(row['tool'])}")
+    if settled := snapshot.get("settled_tools"):
+        lines.append(f"Settled tool results · {settled:,}")
+    if context := snapshot.get("context"):
+        lines.append(f"Context {context['state']} · step {context['step'] + 1} · receipt #{context['sequence']}")
+    if blocked := snapshot.get("blocked"):
+        lines.append(f"Last recovery stop · {blocked.replace('_', ' ')}")
+    if "spending" in snapshot:
+        if balance := snapshot["spending"]:
+            holds = balance["holds"]
+            unknown = holds["started"]["attempts"] + holds["unknown"]["attempts"]
+            held = format_usd(balance["held"])
+            lines.append(f"Turn spending · {format_usd(balance['settled'])} settled · {held} held"
+                         + (f" · {unknown:,} request(s) with unconfirmed billing" if unknown else ""))
+            available = format_usd(balance["available"])
+            lines.append(f"Workspace budget · {available} available"
+                         + (" · frozen after provider overrun" if balance["quote_breached"] else ""))
+        else:
+            lines.append("Workspace spending evidence unavailable")
+    if can_authorize and resend_cursor(snapshot):
+        if surface == "cli":
+            command = f"wairu turn retry-provider {ident} --at {at}"
+        elif surface == "acp":
+            command = f"`retry-provider {ident} {at}`"
+        else:
+            command = f"/retry-provider {at}"
+        lines.append(f"{command} authorizes one resend. The earlier request may have incurred charges.")
+    if live:
+        lines.append("Another coordinator owns this turn." if surface == "owner" else "A coordinator owns this turn.")
+    if phase in {"closed", "archived"}:
+        return "\n".join(lines)
+    if surface == "observer" and phase == "approval":
+        lines.append("Use /review to inspect a saved approval.")
+    elif surface == "observer" and phase == "question":
+        lines.append("The attached question notice shows how to answer.")
+    elif phase in {"context_stopped", "archive_pending"}:
+        if surface == "cli":
+            lines.append(f"Use wairu turn show {ident} to inspect the recorded boundary.")
+        elif surface == "acp":
+            lines.append("Enter `archive-review` to inspect the verified conversation prefix.")
+        else:
+            lines.append("Use /archive-review to inspect the verified conversation prefix.")
+    elif not live:
+        if surface == "cli":
+            prefix = "wairu run" if snapshot.get("interactive") else "wairu"
+            lines.append(f"Use {prefix} --resume-turn {ident} with the original options.")
+        elif surface == "observer":
+            lines.append("Resume from the owner client.")
+        elif surface == "acp":
+            lines.append("Enter `resume` to reopen the saved turn.")
+        else:
+            lines.append("Use /resume-turn to reopen the saved turn.")
+    return "\n".join(lines)
