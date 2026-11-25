@@ -34,11 +34,19 @@ class CodingPool:
         return {"grant": self.grant, "pool": asdict(self)}
 
     @classmethod
-    def preview(cls, client, name, output_limit, *, bind_destinations=False):
+    def preview(cls, client, name, output_limit, *, bind_destinations=False, reactive=False):
         from llmcore.exceptions import ConfigError
 
+        if reactive:
+            from wairu.sessions.reactive_compaction import require_reactive_context
+
+            require_reactive_context(client, guarded=True, pooled=True)
+            bind_destinations = True
         try:
-            targets = client.preview_guarded_pool(name, guarded_output_tokens=output_limit, stream=True)
+            targets = client.preview_guarded_pool(
+                name, guarded_output_tokens=output_limit, stream=True,
+                **({"context_recovery": True} if reactive else {}),
+            )
         except ConfigError as exc:
             raise ValueError(str(exc)) from exc
         offers = [
@@ -49,12 +57,15 @@ class CodingPool:
         ]
         return cls(name, offers, contract_digest({"routing": client.config.get("routing", {})}))
 
-    def quote(self, spending):
-        identity = (spending["provider"], spending["instance"], spending["model"])
+    def offer(self, spending):
+        identity = (spending.get("provider"), spending.get("instance"), spending.get("model"))
         for offer in self.offers:
             if identity == (offer["provider"], offer["instance"], offer["model"]):
-                return offer["quote"]
+                return offer
         raise ValueError("The selected provider is outside the recorded pool")
+
+    def quote(self, spending):
+        return self.offer(spending)["quote"]
 
     def destination_bindings(self) -> dict[str, str]:
         return {
@@ -62,8 +73,11 @@ class CodingPool:
             for offer in self.offers if "destination_revision" in offer
         }
 
-    def require_current(self, client, output_limit):
-        if self != self.preview(client, self.name, output_limit, bind_destinations=bool(self.destination_bindings())):
+    def require_current(self, client, output_limit, *, reactive=False):
+        if self != self.preview(
+            client, self.name, output_limit,
+            bind_destinations=bool(self.destination_bindings()), reactive=reactive,
+        ):
             raise ValueError("The guarded pool membership, tariffs or routing policy changed")
 
     def require_spend(self, spending, completion_key):
@@ -120,7 +134,7 @@ class CodingPool:
         return cls(**record)
 
 
-async def prepare_coding_pool(client, receipts, budget_id, name, *, admitted=None):
+async def prepare_coding_pool(client, receipts, budget_id, name, *, admitted=None, reactive=False):
     from wairu.sessions.coding_receipts import UnsettledTurn
 
     if getattr(client, "supports_guarded_chat_pools", False) is not True:
@@ -129,9 +143,11 @@ async def prepare_coding_pool(client, receipts, budget_id, name, *, admitted=Non
     ledger = BudgetLedger(receipts.journal, receipts.workspace)
     guard = await asyncio.to_thread(ledger.bind, budget_id, receipts.budget_owner)
     try:
-        pool = CodingPool.preview(client, name, guard.output_limit)
+        pool = CodingPool.preview(client, name, guard.output_limit, reactive=reactive)
         if admitted is not None and admitted != pool:
             raise ValueError("The guarded pool membership, tariffs or routing policy changed")
+    except UnsettledTurn:
+        raise
     except ValueError as exc:
         raise UnsettledTurn("contract_changed", str(exc)) from exc
     return guard, pool
@@ -139,7 +155,8 @@ async def prepare_coding_pool(client, receipts, budget_id, name, *, admitted=Non
 
 async def bind_coding_pool(client, receipts):
     guard, pool = await prepare_coding_pool(
-        client, receipts, receipts.budget_id, receipts.pool_name, admitted=receipts.pool,
+        client, receipts, receipts.budget_id, receipts.pool_name,
+        admitted=receipts.pool, reactive=receipts.reactive_context,
     )
     if receipts.pool is None:
         await receipts.add("turn.pool_admitted", "", pool=asdict(pool))

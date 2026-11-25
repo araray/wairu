@@ -508,10 +508,10 @@ class CodingReceipts(JournalWriter):
                 if type(profile) is not int or profile not in _BUDGETED_INTERACTIVE_PROFILES:
                     raise ValueError("Invalid budgeted interactive profile")
                 guarded_recovery = profile == REACTIVE_CONTEXT_RECEIPT_VERSION
-                if guarded_recovery and (version == POOLED_INTERACTIVE_RECEIPT_VERSION or any(
+                if guarded_recovery and any(
                     key in body.get("compaction", {}) for key in ("max_request_images", "max_encoded_image_bytes")
-                )):
-                    raise ValueError("Budgeted context recovery requires one direct text route")
+                ):
+                    raise ValueError("Budgeted context recovery requires text input")
                 if version == POOLED_INTERACTIVE_RECEIPT_VERSION:
                     from wairu.sessions.coding_pool import CodingPool
 
@@ -522,6 +522,8 @@ class CodingReceipts(JournalWriter):
                     ):
                         raise ValueError("Invalid pooled interactive route")
                     self.pool = CodingPool.from_record(body["pool_name"], body.get("budget_pool"))
+                    if guarded_recovery and not self.pool.destination_bindings():
+                        raise ValueError("Guarded pool context recovery requires pinned destinations")
                 else:
                     route = body.get("budget_route")
                     fields = {"grant", "provider", "instance"}
@@ -866,7 +868,9 @@ class CodingReceipts(JournalWriter):
             rejection = body.get("rejection")
             if type(step) is not int or step != self.inflight or not isinstance(rejection, dict):
                 raise ValueError("Invalid native context rejection receipt")
-            if self.budget_id:
+            if self.pool:
+                self.pool.offer(rejection)
+            elif self.budget_id:
                 route = MemberRoute(**self.opened["budget_route"])
                 if (rejection.get("provider"), rejection.get("instance"), rejection.get("model")) != (
                     route.provider, route.instance, route.model,
@@ -1063,6 +1067,7 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Invalid budgeted completion settlement")
                 if self.pool:
                     self.pool.require_spend(spending, completion["key"])
+                    self.require_context_retry_member(spending, body["step"])
             elif "spend" in body:
                 raise ValueError("Unexpected coding completion settlement")
             if completion.get("tool_stream") and (
@@ -1875,6 +1880,13 @@ class CodingReceipts(JournalWriter):
     @property
     def reactive_context(self) -> bool:
         return self.opened.get("profile_version", self.version) in _REACTIVE_VERSIONS
+
+    def require_context_retry_member(self, spending, step):
+        retry = self.context_retry
+        if retry and retry["step"] == step:
+            rejected = self.last_context_rejection["rejection"]
+            if any(spending[key] != rejected[key] for key in ("provider", "instance", "model")):
+                raise ValueError("The context retry reply came from a different pool member")
 
     @property
     def image_limits(self):

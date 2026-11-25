@@ -403,6 +403,137 @@ def test_restart_reuses_the_saved_retry_after_a_process_kill(routes, monkeypatch
         assert balance["held"] == sum(a["ceiling"] for a in balance["attempts"] if a["state"] == "unknown")
 
 
+@pytest.mark.parametrize("routes", ["budgeted"], indirect=True)
+@pytest.mark.parametrize("throttled_retry", [False, True], ids=["settled", "throttled"])
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX process kill")
+def test_guarded_pool_context_retry_stays_with_the_rejecting_member(routes, monkeypatch, throttled_retry):
+    from llmcore.api import LLMCore
+    from llmcore.providers.deepseek_provider import DeepSeekProvider
+
+    from wairu.repl import session
+    from wairu.sessions.journal import JournalWriter
+    from wairu.sessions.tool_dispatch import ToolDispatcher
+
+    if not getattr(LLMCore, "supports_guarded_pool_context_recovery", False):
+        pytest.skip("requires llmcore guarded pool context recovery")
+    profile, _, calls, source, _, _ = prepare_reactive(routes, monkeypatch)
+    config = routes[0]
+    with config.open("a") as stream:
+        stream.write(
+            '\n[routing]\nenabled=true\nmax_attempts=3\n'
+            '[routing.pools.review]\nstrategy="priority"\n'
+            'targets=["kimi:kimi-fixture", "deepseek:deepseek-fixture?temperature=0.2"]\n'
+        )
+    calls.stream_workers = True
+    calls.usage_override = {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}
+
+    def reject_feedback(wire):
+        if any(m.get("tool_call_id") == "read" for m in wire["messages"]):
+            if wire["model"] == "kimi-fixture":
+                return 429, "rate_limit_exceeded"
+            return 400, "context_length_exceeded"
+        return None
+
+    calls.http_failure = reject_feedback
+    budget = create("0.001")
+    start = [*profile, "--record-turns", "--session", "owner", "--pool", "review", "--budget", budget]
+    context = multiprocessing.get_context("fork")
+    reached = context.Event()
+    record = JournalWriter.record
+    rejected_wire = config.parent / "rejected-wire.json"
+
+    async def stop_after_preparation(self, command, kind, body, **kwargs):
+        sequence = await record(self, command, kind, body, **kwargs)
+        if kind == "context.retry.prepared":
+            rejected_wire.write_text(json.dumps([wire for _, wire in calls]))
+            reached.set()
+            await asyncio.Event().wait()
+        return sequence
+
+    monkeypatch.setattr(JournalWriter, "record", stop_after_preparation)
+    host = context.Process(target=run, args=(start,))
+    host.start()
+    try:
+        assert reached.wait(20), f"host exited before preparing the pool retry, exit code {host.exitcode}"
+        turn = _command(["turn", "list"])[0]["id"]
+        status = _command(["turn", "show", turn])
+        proof = status["last_context_rejection"]["rejection"]
+        assert (proof["provider"], proof["instance"], proof["model"]) == ("deepseek", "deepseek", "deepseek-fixture")
+        assert status["context_retry"]["rejection_sequence"] == status["last_context_rejection"]["sequence"]
+    finally:
+        if host.is_alive():
+            host.kill()
+        host.join(10)
+    assert host.exitcode == -9
+    first, limited, rejected = json.loads(rejected_wire.read_text())
+    assert [wire["model"] for wire in (first, limited, rejected)] == ["kimi-fixture", "kimi-fixture", "deepseek-fixture"]
+    original = _command(["budget", "show", budget, "--attempts"])
+    assert sorted(a["state"] for a in original["attempts"]) == ["settled", "unknown", "unknown"]
+
+    def retry_failure(wire):
+        return (429, "rate_limit_exceeded") if throttled_retry and wire["model"] == "deepseek-fixture" else None
+
+    calls.http_failure = retry_failure
+    monkeypatch.setattr(session, "PromptSession", _ExitPrompt)
+    monkeypatch.setattr(JournalWriter, "record", record)
+    resume = [*profile, "--resume-turn", turn]
+    with monkeypatch.context() as changed:
+        changed.setattr(DeepSeekProvider, "chat_destination_revision", lambda _self: "b" * 64)
+        assert "pool membership, tariffs or routing policy changed" in run(resume)
+    assert calls == []
+    if throttled_retry:
+        terminal = run(resume)
+        [(_, retry)] = calls
+    else:
+        read_completion = ToolDispatcher._read_stream_completion
+        retry_wire = config.parent / "retry-wire.json"
+        reached.clear()
+
+        async def stop_after_reply(self, kwargs, text):
+            saved = await read_completion(self, kwargs, text)
+            [(_, wire)] = calls
+            retry_wire.write_text(json.dumps(wire))
+            reached.set()
+            await asyncio.Event().wait()
+            return saved
+
+        with monkeypatch.context() as cut:
+            cut.setattr(ToolDispatcher, "_read_stream_completion", stop_after_reply)
+            successor = context.Process(target=run, args=(resume,))
+            successor.start()
+            try:
+                assert reached.wait(20), f"host exited before saving the reply, exit code {successor.exitcode}"
+            finally:
+                if successor.is_alive():
+                    successor.kill()
+                successor.join(10)
+        assert successor.exitcode == -9
+        assert not _command(["turn", "show", turn])["closed"]
+        assert not source.journal.streams(source.workspace, CATEGORY)
+        retry = json.loads(retry_wire.read_text())
+        terminal = run(resume)
+        assert calls == []
+    assert retry["model"] == rejected["model"] and retry["stream"] is True
+    assert retry["temperature"] == rejected["temperature"] == 0.2
+    _assert_native_exchange_preserved(_tool_projection(rejected), _tool_projection(retry))
+    assert len(json.dumps(retry["messages"])) < len(json.dumps(rejected["messages"]))
+    balance = _command(["budget", "show", budget, "--attempts"])
+    by_attempt = {attempt["id"]: attempt for attempt in balance["attempts"]}
+    for attempt in original["attempts"]:
+        assert by_attempt.pop(attempt["id"]) == attempt
+    [retry_charge] = by_attempt.values()
+    assert retry_charge["quote"]["configured_instance"] == "deepseek"
+    current = _command(["turn", "show", turn])
+    assert len(current["calls"]) == 1
+    if throttled_retry:
+        assert "budget_unconfirmed" in terminal and not current["closed"] and retry_charge["state"] == "unknown"
+        assert not source.journal.streams(source.workspace, CATEGORY)
+    else:
+        assert "Checked." in terminal and current["closed"] and retry_charge["state"] == "settled"
+        assert source.journal.streams(source.workspace, CATEGORY)
+        assert "Checked." in run(resume) and not calls
+
+
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
 @pytest.mark.parametrize("mode", ["older-image", "retained-image", "current-attachment"])
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX process kill")

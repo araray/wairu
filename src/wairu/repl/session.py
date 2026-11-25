@@ -1282,17 +1282,17 @@ class REPLSession:
                 if options.get("attachments"):
                     raise UnsettledTurn("contract_changed", "Budgeted interactive turns require text-only input")
                 reactive = bool(compaction and compaction.get("reactive"))
-                if reactive and (self.recorded_pool_name or any(
+                if reactive and any(
                     key in compaction for key in ("retry_target", "max_request_images", "max_encoded_image_bytes")
-                )):
+                ):
                     raise UnsettledTurn(
-                        "context_recovery_unavailable", "Budgeted context recovery requires one direct text route",
+                        "context_recovery_unavailable", "Budgeted context recovery requires the original text route",
                     )
                 budget_fields["budget_id"] = self._recorded_budget
                 if self.recorded_pool_name:
                     spending = await prepare_coding_pool(
                         self._llmcore, receipts, self._recorded_budget, self.recorded_pool_name,
-                        admitted=self._recorded_pool,
+                        admitted=self._recorded_pool, reactive=reactive,
                     )
                     budget_fields.update(pool_name=self.recorded_pool_name, budget_pool=asdict(spending[1]))
                 else:

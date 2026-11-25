@@ -42,6 +42,7 @@ def _guarded_chat() -> bool:
         and LLMCore.supports_scheduled_recorded_streams
         and LLMCore.supports_saved_guarded_streams
         and LLMCore.supports_guarded_context_recovery
+        and LLMCore.supports_guarded_pool_context_recovery
         and LLMCore.supports_saved_stream_tool_results
         and LLMCore.supports_saved_buffered_tool_results
         and callable(LLMCore.preview_chat_destination)

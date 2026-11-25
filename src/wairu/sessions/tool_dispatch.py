@@ -2875,7 +2875,7 @@ class ToolDispatcher:
                         binding["stream_finish_reason"] = finish
                 if receipts.budget_id:
                     attempt = receipts.provider_attempt["completion"]["key"]
-                    spend = self._recorded_spending(reply, attempt)
+                    spend = self._recorded_spending(reply, attempt, receipts)
                     await self._require_coding_settlement(spend, receipts)
                     binding["spend"] = spend
                 if receipts.opened.get("swarm_scope", {}).get("allow_fork") and any(
@@ -3164,6 +3164,7 @@ class ToolDispatcher:
 
             require_reactive_context(
                 self._llmcore, targeted="context_retry_target" in receipts.opened, guarded=bool(receipts.budget_id),
+                pooled=bool(receipts.pool),
             )
             from llmcore.context import ContextRequestRejected, ContextRetryRefused
 
@@ -3484,7 +3485,7 @@ class ToolDispatcher:
         except (OSError, ValueError, sqlite3.Error) as exc:
             raise UnsettledTurn("budget_unconfirmed", "The model step has no matching within-budget settlement") from exc
 
-    def _recorded_spending(self, reply, key):
+    def _recorded_spending(self, reply, key, receipts):
         if reply is None:
             raise UnsettledTurn("budget_unconfirmed", "The saved reply lacks its expected spending and route proof")
         usage = reply.usage
@@ -3498,6 +3499,11 @@ class ToolDispatcher:
                 if reply.pool != self._coding_pool.name:
                     raise ValueError("The saved reply names a different pool")
                 self._coding_pool.require_spend(spend, key)
+                if receipts.reactive_context:
+                    receipts.require_context_retry_member(spend, receipts.provider_attempt["step"])
+                    revision = self._coding_pool.offer(spend)["destination_revision"]
+                    if getattr(usage, "destination_revision", None) != revision:
+                        raise ValueError("The saved reply belongs to a different pool destination")
             except ValueError as exc:
                 raise UnsettledTurn("budget_unconfirmed", str(exc)) from exc
         elif (
@@ -3558,7 +3564,7 @@ class ToolDispatcher:
                 raise UnsettledTurn("history_changed", "The saved model reply belongs to a different request mode")
             if saved is not None:
                 if binding.get("spend"):
-                    self._recorded_spending(saved, binding["key"])
+                    self._recorded_spending(saved, binding["key"], receipts)
                 elif getattr(saved, "spend_attempt_id", None) is not None:
                     raise UnsettledTurn("budget_unconfirmed", "The saved reply belongs to an unexpected spending attempt")
         except SessionInputChanged as exc:
@@ -5668,13 +5674,16 @@ class ToolDispatcher:
             kwargs["request_schedule"] = self._recorded_capacity
         route = self._member_route
         if self._coding_pool:
+            reactive = kwargs.get("context_recovery") is not None
             try:
-                self._coding_pool.require_current(self._llmcore, self._spend_guard.output_limit)
+                self._coding_pool.require_current(self._llmcore, self._spend_guard.output_limit, reactive=reactive)
             except ValueError as exc:
                 raise UnsettledTurn("contract_changed", str(exc)) from exc
             kwargs.pop("provider_name", None)
             kwargs.pop("model_name", None)
             kwargs["pool"] = self._coding_pool.name
+            if reactive:
+                kwargs["expected_destinations"] = self._coding_pool.destination_bindings()
         if route or self._request_schedule is not None or self._spend_guard is not None:
             if route:
                 kwargs.update(target=route.target, provider_name=route.provider, model_name=route.model)

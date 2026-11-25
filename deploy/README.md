@@ -38,13 +38,15 @@ the AVUI workflow client, indexed evidence and MCP. It also negotiates an ACP
 v1 handshake with editor file-read support.
 Use `/av/venvs/wairu/bin/wairu acp` as the editor’s stdio command.
 
-The llmcore guarded context recovery patch enables `ContextRecovery` for a
-saved stream on one exact Kimi or DeepSeek destination. The adapter measures
-the serialized native messages and tool schemas before spending admission.
-It recognizes the SDK HTTP 400 `context_length_exceeded` code before a stream
-opens. That receipt permits a smaller request on the same destination. The
-old spending attempt stays unknown, and each retry requires a separate
-reservation. A partial stream or other error follows ordinary guarded recovery.
+The llmcore guarded context recovery patches enable `ContextRecovery` for
+saved streams on pinned Kimi and DeepSeek destinations. A guarded pool checks
+every member's capability and destination revision. The native adapter
+measures the serialized messages and tool schemas before spending admission.
+It recognizes SDK HTTP 400 `context_length_exceeded` before a stream opens.
+That receipt permits a smaller request on the same member. The retry uses the
+member's pool parameters, normal routing eligibility and transforms, and a
+fresh reservation. The original spending attempt stays unknown. A partial
+stream or other error follows ordinary guarded recovery.
 
 ## Quick Start
 
