@@ -17,7 +17,9 @@ from collections import Counter
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
+from types import MethodType
 from typing import BinaryIO
 
 from wairu.sessions.trace_ancestry import (
@@ -63,6 +65,7 @@ _PROVIDER_SCHEMA = "wairu.trace.v3"
 _HTTP_SCHEMA = "wairu.trace.v4"
 _ATTEMPT_SCHEMAS = (_PROVIDER_SCHEMA, _HTTP_SCHEMA)
 _RECORD_LIMIT = 8192
+_WRITE_BATCH = 32
 _PROVIDER_KINDS = frozenset({"provider.observation", "provider.unavailable"})
 _COUNCIL_KINDS = frozenset(
     {
@@ -138,6 +141,24 @@ def _worker_scope(value):
     return value.copy()
 
 
+def _encode_record(row):
+    encoded = json.dumps(row, separators=(",", ":")) + "\n"
+    if len(encoded) > _RECORD_LIMIT and (manifest := row.get("context_manifest")):
+        manifest.pop("preparation", None)
+        manifest.pop("preparation_v2", None)
+        encoded = json.dumps(row, separators=(",", ":")) + "\n"
+        if len(encoded) > _RECORD_LIMIT:
+            row.pop("context_manifest")
+            encoded = json.dumps(row, separators=(",", ":")) + "\n"
+    return encoded
+
+
+@lru_cache(maxsize=32)
+def _trace_parameters(target, *, bound=False):
+    inspected = MethodType(target, object()) if bound else target
+    return frozenset(inspect.signature(inspected).parameters)
+
+
 class TraceRecorder:
     """One ordered producer on the host loop and one private file writer."""
 
@@ -186,7 +207,8 @@ class TraceRecorder:
             encoding="utf-8",
             buffering=1,
         )
-        self._queue = queue.Queue(maxsize=capacity)
+        self._queue = queue.SimpleQueue()
+        self._capacity = capacity
         self._seq = 0
         self._attempt = 0
         self._context_bindings: dict = {}
@@ -244,31 +266,41 @@ class TraceRecorder:
         }
 
     def _event(self, kind, **fields):
-        try:
-            self._queue.put_nowait(self._record(kind, **fields))
-        except queue.Full:
+        row = self._record(kind, **fields)
+        # Only the host producer can add records. The writer can only lower
+        # this count while the producer checks capacity and adds a record.
+        if self._capacity > 0 and self._queue.qsize() >= self._capacity:
             self._dropped += 1
             return False
+        self._queue.put(row)
         return True
 
     def _write(self):
         failed = False
         with self._file:
             while (row := self._queue.get()) is not None:
-                if not failed:
+                if failed:
+                    continue
+                rows = [row]
+                closed = False
+                for _ in range(_WRITE_BATCH - 1):
                     try:
-                        encoded = json.dumps(row, separators=(",", ":")) + "\n"
-                        if len(encoded) > _RECORD_LIMIT and (manifest := row.get("context_manifest")):
-                            manifest.pop("preparation", None)
-                            manifest.pop("preparation_v2", None)
-                            encoded = json.dumps(row, separators=(",", ":")) + "\n"
-                            if len(encoded) > _RECORD_LIMIT:
-                                row.pop("context_manifest")
-                                encoded = json.dumps(row, separators=(",", ":")) + "\n"
-                        self._file.write(encoded)
-                    except OSError as exc:
-                        logger.warning("Session trace writer failed (%s)", type(exc).__name__)
-                        failed = True
+                        row = self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if row is None:
+                        closed = True
+                        break
+                    rows.append(row)
+                try:
+                    # Line buffering flushes this whole batch. A single
+                    # available record still publishes without a timer.
+                    self._file.write("".join(_encode_record(item) for item in rows))
+                except OSError as exc:
+                    logger.warning("Session trace writer failed (%s)", type(exc).__name__)
+                    failed = True
+                if closed:
+                    return
 
     @contextmanager
     def bind_context_sequences(
@@ -350,7 +382,13 @@ class TraceRecorder:
             return {}
         context = validate_scope(scope or {"attempt": self._attempt})
         try:
-            parameters = inspect.signature(method).parameters
+            # A class method's function identity stays stable across instances.
+            # A callable with a custom signature still needs bound inspection.
+            if (inspect.ismethod(method) and not hasattr(method.__func__, "__signature__")
+                    and not hasattr(method.__func__, "__wrapped__")):
+                parameters = _trace_parameters(method.__func__, bound=True)
+            else:
+                parameters = inspect.signature(method).parameters
         except (ValueError, TypeError):
             parameters = {}
         if "attempt_observer" not in parameters:
@@ -388,7 +426,7 @@ class TraceRecorder:
                 pass
             else:
                 options = {}
-                supported = inspect.signature(AttemptContextPolicy).parameters
+                supported = _trace_parameters(AttemptContextPolicy)
                 if self._http_key is not None and "http_observer" in supported:
                     options = {"capture_manifest": self._context_key is not None, "http_observer": observe_http}
                     if "http_body_observer" in supported:

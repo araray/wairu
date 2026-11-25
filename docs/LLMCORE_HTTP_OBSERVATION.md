@@ -131,3 +131,33 @@ observation, file writing and recorder closure. This comparison establishes
 the baseline for profiling those costs under sustained load. Live-provider
 timing and slower storage remain separate qualification cases.
 [Benchmark source](../benchmarks/trace_transport.py)
+
+### Publish ready records together
+
+Each recorder publishes the file header synchronously. Its single producer
+still allocates one sequence number per event, including events dropped at
+capacity. The writer takes up to 32 already queued rows at a time and publishes
+them in one line-buffered write. A row that arrives alone can publish
+immediately. The queue bounds waiting records, and at most one batch is in
+flight per file. Closing queues the final loss count and footer behind any
+waiting records.
+
+Provider capability checks reuse parameter names for stable Python methods
+and for the llmcore policy constructor. A custom signature or wrapper keeps
+its normal runtime inspection. Trace contents still follow the existing
+attempt and exchange validators.
+
+A paired comparison alternated the previous recorder from `350f26c` and
+the batched recorder for six independent runs of 120 measured turns. It used
+the same loopback fixture with 12 concurrent turns and pinned four-core
+affinity. The median trial statistics for semantic and HTTP metadata were:
+
+| Recorder | Closed-turn median | Closed-turn p95 | Turns/s |
+| --- | ---: | ---: | ---: |
+| Previous | 494.5 ms | 670.6 ms | 23.69 |
+| Batched | 469.8 ms | 641.7 ms | 24.94 |
+
+All 720 paired captures contained the expected records and response byte
+counts. The newer recorder improved the median trial p95 by 4.3% relative to
+the earlier recorder. This comparison measures the change in the recording
+path under a constant capture mode.
