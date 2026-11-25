@@ -236,6 +236,37 @@ async def test_usage_keeps_the_live_slice_and_context_identity_when_storage_yiel
     assert rows["Last context"] == "20/100 tokens (20%) · local estimate · alpha/a"
 
 
+async def test_side_questions_contribute_to_run_totals_and_keep_main_turn_usage_intact():
+    main = UsageTally()
+    main.begin_turn()
+    main.record_call(16, 4, cost_usd=0.001, route=UsageRoute("alpha", "main"))
+    side = UsageTally()
+    side.record_call(8, 2, cost_usd=0.003, route=UsageRoute("alpha", "side"))
+    side.record_unmetered()
+    saved = SimpleNamespace(messages=[assistant(provider="alpha", model="main", prompt_tokens=16, completion_tokens=4)])
+    current = session(StoredUsage(saved), tally=main, _side_usage=side)
+
+    run = dict(await usage_rows(current, "run"))
+    assert run["This run · Lite calls"] == "2 (+1 unmetered)"
+    assert run["This run · side questions"] == "10 tokens · 1 (+1 unmetered) calls"
+    assert run["This run · input / output"] == "24 / 6 tokens"
+    assert run["This run · estimate"].startswith("$0.0040 USD · 2/3 priced")
+    assert "This run · alpha/side" in run
+    assert run["This run · serving route coverage"] == "2/3 calls"
+    assert not current._llmcore.session_reads
+
+    last = dict(await usage_rows(current, "last"))
+    assert last["Last turn · Lite"] == "in 16 / out 4 · 1 calls"
+    assert "side" not in str(last)
+    history = dict(await usage_rows(current, "session"))
+    assert history["Recorded input / output"] == "16 / 4 tokens · 20 total"
+    assert "This run · side questions" not in history
+    status = dict(await status_rows(current))
+    assert status["This run · Lite"] == "30 tokens · 2 (+1 unmetered) calls"
+    assert status["This run · side questions"] == run["This run · side questions"]
+    assert main.total_tokens == 20 and main.calls == main.turn_calls == 1
+
+
 @pytest.mark.asyncio
 async def test_status_shows_selected_and_saved_served_routes_and_recorded_runtime(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)

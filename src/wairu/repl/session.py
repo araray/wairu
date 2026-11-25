@@ -63,6 +63,7 @@ from wairu.sessions.tool_dispatch import (
     coding_loop_from_config,
     tool_role_mode_from_config,
 )
+from wairu.sessions.usage import UsageTally
 from wairu.tui.components import (
     StreamRenderer,
     create_diff_panel,
@@ -280,6 +281,7 @@ class REPLSession:
         self._prompt_session: Optional[PromptSession] = None
         self._plugin_registry: Optional[Any] = None
         self._tool_dispatcher: Optional[ToolDispatcher] = None
+        self._side_usage = UsageTally()
         self._swarm = None
         self.worker_route: str | None = None
         self._goal_driver = None
@@ -2628,8 +2630,6 @@ class REPLSession:
 
     def _usage_tally(self) -> Optional[Any]:
         """The dispatcher's session :class:`UsageTally`, or ``None`` (F12)."""
-        from wairu.sessions.usage import UsageTally
-
         tally = getattr(self._tool_dispatcher, "usage_tally", None)
         return tally if isinstance(tally, UsageTally) else None
 

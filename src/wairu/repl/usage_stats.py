@@ -100,11 +100,14 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     ]
     if activity:
         rows.insert(0, ("Activity", activity.label))
-    tally = _tally(session)
-    run_usage = (
-        f"{tally.total_tokens:,} tokens · {_calls(tally.calls, tally.unmetered_calls)} calls"
-        if tally is not None and (tally.calls or tally.unmetered_calls) else None
-    )
+    run, side = _run_tally(session, _tally(session))
+    usage = []
+    if run is not None:
+        usage.append(("This run · Lite", _usage_summary(run)))
+        if run.provider_tools:
+            usage.append(("This run · provider tools", _provider_tool_counts(run.provider_tools)))
+    if side is not None:
+        usage.append(("This run · side questions", _usage_summary(side)))
     if saved_id and saved_id != info.get("session_id"):
         rows.append(("Attached conversation", _display(saved_id)))
     if effort := _text(info.get("effort")) or _text(getattr(session, "reasoning_effort", None)):
@@ -150,10 +153,7 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
         if getattr(session, "accepts_background_replies", False) is True:
             rows.append(("Background replies", "Enabled"))
     rows.append(("Last context", await _last_context(client, saved_id)))
-    if run_usage:
-        rows.append(("This run · Lite", run_usage))
-        if tally.provider_tools:
-            rows.append(("This run · provider tools", _provider_tool_counts(tally.provider_tools)))
+    rows.extend(usage)
     rows.append(("Provider details", "/status providers"))
     rows.append(("Usage details", "/usage"))
     return rows
@@ -457,6 +457,17 @@ def _tally(session) -> UsageTally | None:
     return tally if isinstance(tally, UsageTally) else None
 
 
+def _run_tally(session, main: UsageTally | None) -> tuple[UsageTally | None, UsageTally | None]:
+    side = getattr(session, "_side_usage", None)
+    if not isinstance(side, UsageTally) or not (side.calls or side.unmetered_calls):
+        return (main if main is not None and (main.calls or main.unmetered_calls) else None), None
+    run = UsageTally()
+    if main is not None:
+        run.merge_session(main)
+    run.merge_session(side)
+    return run, side
+
+
 def usage_turn_number(session) -> int:
     tally = _tally(session)
     return tally.turns if tally is not None else 0
@@ -466,6 +477,10 @@ def _calls(counted: int, unmetered: int) -> str:
     return f"{counted:,} (+{unmetered:,} unmetered)" if unmetered else f"{counted:,}"
 
 
+def _usage_summary(tally: UsageTally) -> str:
+    return f"{tally.total_tokens:,} tokens · {_calls(tally.calls, tally.unmetered_calls)} calls"
+
+
 def _provider_tool_counts(counts: Mapping[str, int]) -> str:
     return " · ".join(f"{name} {count:,}" for name, count in sorted(counts.items()))
 
@@ -473,17 +488,20 @@ def _provider_tool_counts(counts: Mapping[str, int]) -> str:
 def _live_usage_rows(session, scope: str, current_turn_meter: bool | None) -> Rows:
     tally = _tally(session)
     rows: Rows = []
-    has_run_usage = tally is not None and (tally.calls or tally.unmetered_calls)
-    if scope != "last" and has_run_usage:
+    run, side = _run_tally(session, tally)
+    if scope != "last" and run is not None:
+        calls = run.calls + run.unmetered_calls
         rows.extend([
-            ("This run · Lite calls", _calls(tally.calls, tally.unmetered_calls)),
-            ("This run · input / output", f"{tally.input_tokens:,} / {tally.output_tokens:,} tokens"),
-            ("This run · estimate", _live_cost(tally.cost_usd, tally.priced_calls, tally.calls + tally.unmetered_calls)),
-            ("Live accounting scope", "Lite dispatcher counts, including local estimates, merged workers and resumed conversations"),
+            ("This run · Lite calls", _calls(run.calls, run.unmetered_calls)),
+            ("This run · input / output", f"{run.input_tokens:,} / {run.output_tokens:,} tokens"),
+            ("This run · estimate", _live_cost(run.cost_usd, run.priced_calls, calls)),
+            ("Live accounting scope", "Lite counts include local estimates, side questions, merged workers and resumed conversations"),
         ])
-        if tally.provider_tools:
-            rows.append(("This run · provider tools", _provider_tool_counts(tally.provider_tools)))
-        rows.extend(_live_route_rows("This run", tally.routes, tally.calls + tally.unmetered_calls, tally.partial_calls))
+        if side is not None:
+            rows.append(("This run · side questions", _usage_summary(side)))
+        if run.provider_tools:
+            rows.append(("This run · provider tools", _provider_tool_counts(run.provider_tools)))
+        rows.extend(_live_route_rows("This run", run.routes, calls, run.partial_calls))
     if scope != "run":
         if current_turn_meter is not False and tally is not None and (tally.turn_calls or tally.turn_unmetered_calls):
             name = "Current turn" if current_turn_meter else "Last turn"
@@ -503,7 +521,7 @@ def _live_usage_rows(session, scope: str, current_turn_meter: bool | None) -> Ro
         if current_turn_meter is not False:
             rows.extend(_attribution(session))
     if not rows and scope:
-        detail = "No usage recorded for the latest turn" if has_run_usage else "No live usage in this process"
+        detail = "No usage recorded for the latest turn" if run is not None else "No live usage in this process"
         rows.append(("Lite dispatcher", detail))
     return rows
 

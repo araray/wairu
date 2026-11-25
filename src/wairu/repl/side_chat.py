@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from wairu.sessions.context_window import ContextWindowPolicy
+from wairu.sessions.correlation import correlation_scope
 from wairu.sessions.resilience import RetryPolicy
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
@@ -73,6 +74,7 @@ class SideConversation:
         self.effort = session.reasoning_effort
         self.pool_name, self.admitted_pool = session.recorded_pool_name, session._recorded_pool
         self.budget = session._recorded_budget
+        self.run_usage = session._side_usage
         self.parent_dispatcher = session._tool_dispatcher
         self.moderation = session._moderation_guard
         self.workspace = Path.cwd().resolve()
@@ -94,11 +96,13 @@ class SideConversation:
             continuation_instruction=self.continuation, on_token=on_token, on_tool_activity=on_tool_activity,
             **options,
         )
-        try:
-            async with asyncio.timeout(90):
-                turn = await dispatcher.run_turn(question, self.system, max_tool_rounds=3, **route)
-        finally:
-            self.client.discard_transient_state(dispatcher.session_id)
+        with correlation_scope(identity):
+            try:
+                async with asyncio.timeout(90):
+                    turn = await dispatcher.run_turn(question, self.system, max_tool_rounds=3, **route)
+            finally:
+                self.run_usage.merge_session(dispatcher.usage_tally)
+                self.client.discard_transient_state(dispatcher.session_id)
         answer = clean_assistant_text(turn.response_text)
         if not answer or turn.moderation or turn.tool_stop:
             raise ValueError(answer or "The side question ended without an answer.")

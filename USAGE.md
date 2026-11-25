@@ -3641,8 +3641,10 @@ Submit a blank line to return to the main prompt.
 
 Side questions can search and read files in the current workspace when the
 session permits those tools. They use the selected model route and report
-their usage in the pane. A budgeted run charges side requests to the same
-workspace budget. Side messages stay in memory until you close the pane.
+their usage in the pane. `/usage run` and `/status` include settled side
+requests and show their subtotal, even after you close the pane. `/usage last`
+reports the main conversation's turn. A budgeted run charges side requests to
+the same workspace budget. Side messages stay in memory until you close the pane.
 
 #### Start, name, and export conversations
 

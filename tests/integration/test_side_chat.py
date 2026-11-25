@@ -1,14 +1,17 @@
 """Exercise /btw through the installed terminal and native provider feedback."""
 
+import asyncio
 import json
 import sys
 from pathlib import Path
 from threading import Lock
+from types import SimpleNamespace
 
 import pytest
 
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger
+from wairu.sessions.usage import UsageTally
 
 
 async def test_side_reader_scope_intersects_the_parent_persona_and_workspace(tmp_path):
@@ -30,6 +33,47 @@ async def test_side_reader_scope_intersects_the_parent_persona_and_workspace(tmp
     assert "IN-THE-CHECKOUT" in json.dumps(await reader(str(workspace / "inside.txt")))
     assert "OUTSIDE-THE-CHECKOUT" not in json.dumps(await reader(str(outside)))
     assert source.allowed_dirs == [str(tmp_path)]
+
+
+async def test_cancelled_side_question_keeps_settled_usage_and_discards_transient_state(monkeypatch):
+    from wairu.repl import side_chat
+    from wairu.repl.session import REPLSession
+    from wairu.sessions.correlation import correlation_scope, current_correlation_id
+
+    entered = asyncio.Event()
+    discarded = []
+
+    class Dispatcher:
+        def __init__(self, _client, identity, **_options):
+            self.session_id = identity
+            self.usage_tally = UsageTally()
+
+        async def run_turn(self, *_args, **_options):
+            assert current_correlation_id() == self.session_id
+            self.usage_tally.record_call(17, 3)
+            entered.set()
+            await asyncio.Future()
+
+    owner = REPLSession(enable_tui=False)
+    owner._llmcore = SimpleNamespace(discard_transient_state=discarded.append)
+    monkeypatch.setattr(owner, "_require_grimoire_runtime", lambda: SimpleNamespace(
+        render_system=lambda _name: "side system", render=lambda _name: "continuation",
+    ))
+    monkeypatch.setattr(side_chat, "ToolDispatcher", Dispatcher)
+    monkeypatch.setattr(side_chat.SideConversation, "_route", lambda _self, _identity: ({}, {}))
+    side = side_chat.SideConversation(owner)
+    with correlation_scope("main-turn"):
+        request = asyncio.create_task(side.ask("Will this be cancelled?"))
+        async with asyncio.timeout(5):
+            await entered.wait()
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        assert current_correlation_id() == "main-turn"
+    [identity] = discarded
+    assert identity.startswith("btw-")
+    assert owner._side_usage.calls == 1 and owner._side_usage.total_tokens == 20
+    assert not side.history
 
 
 @pytest.mark.parametrize("profile", ["direct", "budgeted", "pool"])
@@ -148,6 +192,12 @@ def test_side_chat_uses_settled_context_and_keeps_the_main_approval(tmp_path, mo
             assert (workspace / "quote.py").read_text() == fixture.ORIGINAL
             peer.send(b"\x1b")
             peer.terminal(b"/allow 1")
+            peer.send(b"/usage run\r")
+            peer.terminal("This run · Lite calls · 6".encode())
+            peer.terminal("This run · side questions".encode())
+            peer.send(b"/usage last\r")
+            peer.terminal(b"Current turn", b"attributed")
+            assert len(script.requests) == 6
             peer.send(b"/allow 1\r")
             peer.terminal(b"MAIN-EDIT-SETTLED")
             peer.send(b"/quit\r")
@@ -218,6 +268,10 @@ def test_classic_side_question_leaves_the_prompt_history_and_session_clean(tmp_p
             peer.terminal(b"FOLLOWUP-SIDE-ANSWER")
             peer.terminal(b"blank returns to chat")
             peer.send(b"\r")
+            peer.terminal(b"wairu [owner]")
+            peer.send(b"/usage run\r")
+            peer.terminal("This run · Lite calls".encode())
+            peer.terminal("This run · side questions".encode())
             peer.terminal(b"wairu [owner]")
             peer.send(b"Only the main chat should be saved.\r")
             peer.terminal(b"MAIN-CONVERSATION-ANSWER")
