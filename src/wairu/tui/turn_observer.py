@@ -842,6 +842,10 @@ class TurnObserver:
             from wairu.sessions.managed_jobs import review_arguments
 
             review = review_arguments(managed)
+        elif swarm := record.get("swarm_job"):
+            from wairu.sessions.swarm_job_launch import review_arguments
+
+            review = review_arguments(swarm)
         else:
             review = (record.get("index_job") or {}).get("arguments", record["arguments"])
         arguments = json.dumps(review, indent=2)

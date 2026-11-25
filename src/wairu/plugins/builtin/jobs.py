@@ -167,6 +167,20 @@ class ProcessJobsPlugin(WairuPlugin):
             raise JobError("A background code index requires its Wairu approval.")
         return await asyncio.to_thread(launch.start, jobs, job_id=job_binding.get())
 
+    @tool(
+        description="Propose two or more independent read-only background reviews. Put {{item}} in the prompt "
+        "template. Choose one configured INSTANCE:MODEL or a member_models list, or inherit the serving model. "
+        "After approval, use the returned job ID with wait_swarm. The reviews can outlive this turn.",
+        requires_approval=True,
+        risk_level="high",
+        execution_target="local",
+    )
+    async def start_swarm_review(
+        self, description: str, prompt_template: str, items: list[str],
+        model: str | None = None, member_models: list[str] | None = None,
+    ) -> dict:
+        raise JobError("A background swarm launch requires its recorded Lite approval")
+
     @tool(description="List recent local jobs owned by this conversation.", idempotent=True)
     async def list_jobs(self) -> dict:
         jobs = self.jobs

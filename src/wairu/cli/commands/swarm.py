@@ -89,6 +89,7 @@ def remove_capacity(name: str) -> None:
 
 async def _coordinate_operator(
     ctx, journal, workspace, routes, budget, action, *, roles=(), preset_selector=None, recovering_preset=False,
+    reader_grants=None,
 ):
     from llmcore.exceptions import LLMCoreError
 
@@ -97,7 +98,7 @@ async def _coordinate_operator(
 
     options = ctx.obj or {}
     config = options.get("early_config", {})
-    if preset_selector is not None or recovering_preset:
+    if preset_selector is not None or recovering_preset or reader_grants is not None:
         from wairu.config.resolver import resolve_config
 
         config = resolve_config(options.get("config_path"), scope="runtime").values
@@ -120,6 +121,7 @@ async def _coordinate_operator(
             swarm = await operator_swarm(
                 client, journal, workspace, config, runtime, routes=routes, budget=budget,
                 roles=roles or None, worker_preset=preset,
+                reader_grants=reader_grants,
             )
             return await action(swarm)
         finally:
@@ -263,6 +265,7 @@ def resume_swarm(
         result = asyncio.run(_coordinate_operator(
             ctx, journal, workspace, routes, opening.get("budget_id"), recover,
             recovering_preset=recovering_preset,
+            reader_grants=opening["operator_submission"].get("readers"),
         ))
         if "batch_id" not in result:
             raise ValueError(result.get("error", "Swarm recovery was refused"))

@@ -13,20 +13,24 @@ from wairu.sessions.process_jobs import (
     valid_job_wait_seconds,
 )
 from wairu.sessions.swarm_receipts import read_swarm
-from wairu.sessions.swarm_submissions import OperatorSubmission, operator_manifest
+from wairu.sessions.swarm_submissions import operator_manifest
 from wairu.sessions.swarm_view import clip_swarm_text
 
 _PENDING = {"queued", "started", "stop_requested"}
 _MAX_SELECTED = 4
 
 
-def _selected_status(journal, jobs, job_id, submission, generation, members):
+def _selected_status(journal, jobs, job_id, binding, generation, members):
     job = jobs.inspect(job_id)
-    batch = submission.batch
+    batch = binding["batch"]
     workspace = jobs.workspace
     report = {"job_id": job_id, "job_state": job["state"], "batch_id": batch, "members": []}
-    if operator_manifest(journal, workspace, batch, submission=submission) is None:
+    opening = operator_manifest(journal, workspace, batch)
+    if opening is None:
         return {**report, "batch_state": "awaiting_admission" if job["state"] in ACTIVE_JOB_STATES else "not_admitted"}
+    marker = opening["operator_submission"]
+    if marker["version"] == 2 or marker["sha256"] != binding["sha256"]:
+        raise JobError("The admitted batch differs from this background job")
 
     roster = read_swarm(journal, workspace, batch)
     if generation != roster["generation"]:
@@ -66,9 +70,8 @@ async def wait_for_swarm(journal, jobs, job_id, members, wait_seconds, *, genera
     loop = asyncio.get_running_loop()
     deadline = loop.time() + wait_seconds
     binding = await asyncio.to_thread(jobs.swarm_review, job_id)
-    submission = OperatorSubmission(binding["batch"], binding["sha256"])
     while True:
-        report = await asyncio.to_thread(_selected_status, journal, jobs, job_id, submission, generation, members)
+        report = await asyncio.to_thread(_selected_status, journal, jobs, job_id, binding, generation, members)
         if report["batch_state"] not in {"awaiting_admission", "open"} or (
             report["members"] and settled(row["state"] not in _PENDING for row in report["members"])
         ):

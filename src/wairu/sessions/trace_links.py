@@ -10,7 +10,13 @@ from wairu.sessions.coding_receipts import editor_handoff_result, valid_editor_p
 from wairu.sessions.journal import SessionJournal, default_journal
 from wairu.sessions.managed_jobs import MANAGED_ADOPTED, START_MANAGED_JOB
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS
-from wairu.sessions.process_jobs import JOB_WAIT_TOOLS, START_TERMINAL, TERMINAL_ADOPTED
+from wairu.sessions.process_jobs import (
+    JOB_WAIT_TOOLS,
+    START_SWARM_REVIEW,
+    START_TERMINAL,
+    SWARM_REVIEW_RECONCILED,
+    TERMINAL_ADOPTED,
+)
 from wairu.sessions.tool_outcomes import shell_detached, tool_effect_ok, tool_error_summary
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 
@@ -143,6 +149,11 @@ def _reconciled(kind, body, sequence):
             if not isinstance(payload, dict) or not isinstance(payload.get("generation"), str):
                 raise ValueError("Recovery receipt lacks a managed job admission")
             disposition = "Saved Docker admission reused"
+        elif tool == START_SWARM_REVIEW and result.get("recovery") == SWARM_REVIEW_RECONCILED and step is not None:
+            payload = result.get("result")
+            if not isinstance(payload, dict) or not all(isinstance(payload.get(key), str) for key in ("job_id", "batch_id")):
+                raise ValueError("Recovery receipt lacks a swarm admission")
+            disposition = "Verified original swarm review admission"
         else:
             raise ValueError("Receipt does not identify a reconciled effect")
     else:
@@ -219,6 +230,9 @@ def verify_effect_link(event, link):
     payload = result.get("result")
     if name == START_MANAGED_JOB and result.get("success") is True and approval and approval.get("managed_job"):
         detail["disposition"] = "Docker job admitted"
+    if (name == START_SWARM_REVIEW and isinstance(payload, dict) and result.get("success") is True
+            and approval and approval.get("swarm_job")):
+        detail.update(disposition="Swarm review admitted", job_id=payload["job_id"], batch_id=payload["batch_id"])
     if name in JOB_WAIT_TOOLS and isinstance(payload, dict) and payload.get("interrupted") == "steering":
         detail["disposition"] = "Job wait interrupted by steering"
     if shell_detached(name, result):

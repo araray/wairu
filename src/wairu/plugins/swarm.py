@@ -712,6 +712,12 @@ class LocalSwarm:
             return replace(route, destination_revision=checked_destination(self.dispatcher._llmcore, route.target))
         return route
 
+    def _require_background_destinations(self, routes, destinations):
+        for route in set(routes):
+            if (not isinstance(route, MemberRoute) or route.grant not in destinations
+                    or checked_destination(self.dispatcher._llmcore, route.target) != destinations[route.grant]):
+                raise ValueError("The approved background reviewer destination changed")
+
     def _bind_worker_default(self, grant, routes, preset, budget, guarded) -> MemberRoute:
         instance, _ = split_route(grant)
         if preset:
@@ -938,6 +944,7 @@ class LocalSwarm:
         _delegating_worker: RecordedWorker | None = None,
         _delegated_system: str | None = None,
         _operator_submission: OperatorSubmission | None = None,
+        _operator_route_pins: list[MemberRoute] | None = None,
         _tower_completed=None,
     ) -> dict[str, Any]:
         if reason := self._unavailable():
@@ -1067,8 +1074,6 @@ class LocalSwarm:
                         output_cap=workflow_review["output_limit"] if workflow_review else None,
                     )
                     if goal_round or tower_launch:
-                        from wairu.sessions.coding_pool import checked_destination
-
                         routes = [replace(route, destination_revision=checked_destination(self.dispatcher._llmcore, route.target))
                                   for route in routes]
                     if workflow_review:
@@ -1080,6 +1085,16 @@ class LocalSwarm:
                         ):
                             raise ValueError("The workflow review route changed")
                         routes = [bound] * len(routes)
+                if _operator_route_pins is not None:
+                    if (not _operator_submission or not _operator_submission.readers or requests
+                        or any(not isinstance(route, MemberRoute) for route in routes)
+                        or [replace(pin, destination_revision=None) for pin in _operator_route_pins] != routes
+                        or {pin.grant: pin.destination_revision for pin in _operator_route_pins}
+                           != _operator_submission.destinations):
+                        raise ValueError("The approved background reviewer routes changed")
+                    await asyncio.to_thread(self._require_background_destinations, routes, _operator_submission.destinations)
+                    if guarded:
+                        routes = _operator_route_pins
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
             selected_roles = await asyncio.to_thread(
@@ -1096,6 +1111,9 @@ class LocalSwarm:
                 ):
                     return {"ok": True, "batch_id": receipt.id, "reused": True}
                 scoped, policy = await asyncio.to_thread(self.plugin.review_scope)
+                if (_operator_submission and _operator_submission.readers is not None
+                        and policy["readers"] != _operator_submission.readers):
+                    raise ValueError("The approved background reader scope changed")
                 worker_store = None
                 if (_parent_effect or assignments or _operator_submission) and not (
                     budget_id or self.allow_peers or self.peer_group or _wake_request
@@ -1571,6 +1589,8 @@ class LocalSwarm:
                         routes.append(route)
                         if source:
                             await self.plugin.verify_review_prefix(source["history"])
+                if destinations := (manifest.get("operator_submission") or {}).get("destinations"):
+                    await asyncio.to_thread(self._require_background_destinations, routes, destinations)
                 items = [m["item"] for m in selected]
                 prompts = (
                     [manifest["member_prompts"][n - 1] for n in ordinals]

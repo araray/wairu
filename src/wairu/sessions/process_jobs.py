@@ -21,11 +21,13 @@ from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJourna
 
 START_JOB = "start_job"
 START_CODE_INDEX = "start_code_index"
+START_SWARM_REVIEW = "start_swarm_review"
 START_TERMINAL = "start_terminal"
 TERMINAL_CONTROL_TOOLS = frozenset({"send_terminal", "signal_terminal"})
 TERMINAL_TOOLS = TERMINAL_CONTROL_TOOLS | {START_TERMINAL}
 TERMINAL_ADOPTED = "terminal_admission_reused"
-JOB_START_TOOLS = frozenset({START_JOB, START_CODE_INDEX, START_TERMINAL})
+SWARM_REVIEW_RECONCILED = "swarm_review_admission_reconciled"
+JOB_START_TOOLS = frozenset({START_JOB, START_CODE_INDEX, START_TERMINAL, START_SWARM_REVIEW})
 WAIT_JOBS = "wait_jobs"
 WAIT_SWARM = "wait_swarm"
 JOB_WAIT_TOOLS = frozenset({WAIT_JOBS, WAIT_SWARM})
@@ -287,7 +289,7 @@ class ProcessJobs:
             admission["terminal"] = "pty"
         return admission
 
-    def admission(self, job_id, *, command_digest=None, terminal=None):
+    def admission(self, job_id, *, command_digest=None, terminal=None, swarm_review=None):
         try:
             with self._db() as db:
                 row = self._row(db, job_id)
@@ -299,6 +301,11 @@ class ProcessJobs:
                         json.loads(row["argv"]), row["cwd"], row["label"], row["seconds"],
                     ):
                         raise JobError("The job differs from the approved command")
+                if swarm_review is not None and (
+                    "swarm_review" not in row.keys() or row["swarm_review"] is None
+                    or json.loads(row["swarm_review"]) != swarm_review
+                ):
+                    raise JobError("The background job differs from the approved review")
                 return self._admission(row)
         except FileNotFoundError as exc:
             raise JobError("Unknown local job in this scope") from exc

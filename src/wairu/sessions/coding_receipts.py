@@ -40,6 +40,7 @@ from wairu.sessions.process_jobs import (
     JOB_START_TOOLS,
     JOB_WAIT_TOOLS,
     START_CODE_INDEX,
+    START_SWARM_REVIEW,
     START_TERMINAL,
     recorded_job_id,
     valid_job_wait_seconds,
@@ -1007,6 +1008,11 @@ class CodingReceipts(JournalWriter):
                 or (self.interactive and (self.requests.get(key) or {}).get("index_job") != body["index_job"])
             ):
                 raise ValueError("Invalid approval for a background code index")
+            if "swarm_job" in body and (
+                self.requests.get(key, {}).get("swarm_job") != body["swarm_job"]
+                or self._swarm_job_launch(body) is None
+            ):
+                raise ValueError("Invalid approval for a background swarm review")
             if "managed_job" in body and (
                 not self._valid_managed_review(body)
                 or (self.interactive and (self.requests.get(key) or {}).get("managed_job") != body["managed_job"])
@@ -1018,6 +1024,8 @@ class CodingReceipts(JournalWriter):
             key = self.call_key(body["step"], body["call_id"])
             if "index_job" in body and (body["tool"] != START_CODE_INDEX or not _valid_index_review(body["index_job"])):
                 raise ValueError("Invalid review for a background code index")
+            if "swarm_job" in body and (body["tool"] != START_SWARM_REVIEW or self._swarm_job_launch(body) is None):
+                raise ValueError("Invalid review for a background swarm job")
             if "managed_job" in body and (body["tool"] != START_MANAGED_JOB or not self._valid_managed_review(body)):
                 raise ValueError("Invalid review for a managed job")
             self.requests[key] = {**body, "sequence": sequence}
@@ -1107,6 +1115,11 @@ class CodingReceipts(JournalWriter):
                             or index_job.get("command_sha256") != command
                             or (self.interactive and request.get("index_job") != index_job)):
                         raise ValueError("Recorded index job differs from its approval")
+                elif call["name"] == START_SWARM_REVIEW:
+                    launch = self._swarm_job_launch(decision)
+                    if (launch is None or set(proof) != {"process_job", "command_sha256"}
+                            or proof["command_sha256"] != launch.approval["command_sha256"]):
+                        raise ValueError("Recorded background swarm differs from its approval")
                 elif set(proof) != {"process_job"}:
                     raise ValueError("Invalid recorded background command")
             if isinstance(proof, dict) and "managed_job" in proof:
@@ -1177,12 +1190,17 @@ class CodingReceipts(JournalWriter):
                 job = result.get("result")
                 name = next(call["name"] for call in self.steps[body["step"]]["calls"] if call["id"] == result["call_id"])
                 fields = {"job_id", "label", "owner"}
+                swarm_launch = self._swarm_job_launch(self.approvals[key]) if name == START_SWARM_REVIEW else None
+                if swarm_launch is not None:
+                    fields.add("batch_id")
                 if name == START_TERMINAL:
                     fields.add("terminal")
                 if (key in self.results or body.get("executed") is not True or result.get("tool_name") != name
                         or body.get("pending") is not None or not isinstance(job, dict)
                         or set(job) != fields or job["job_id"] != job_id
                         or (name == START_TERMINAL and job["terminal"] != "pty")
+                        or (swarm_launch is not None and (job["batch_id"] != swarm_launch.submission.batch
+                                                         or job["label"] != swarm_launch.label))
                         or not isinstance(job["label"], str)
                         or job["owner"] != (self.parent or f"headless-{self.id}")):
                     raise ValueError("Recorded background job result differs from its admission")
@@ -1777,6 +1795,14 @@ class CodingReceipts(JournalWriter):
                      if row["id"] == wire and row["name"] == START_MANAGED_JOB), None)
         return call is not None and valid_review(body["managed_job"], recorded_job_id(self.id, step, wire), call["arguments"])
 
+    def _swarm_job_launch(self, body):
+        from wairu.sessions.swarm_job_launch import read_review_launch
+
+        step, wire = body.get("step"), body.get("call_id")
+        call = next((row for row in self.steps.get(step, {}).get("calls", ())
+                     if row["id"] == wire and row["name"] == START_SWARM_REVIEW), None)
+        return read_review_launch(self, step, call, body.get("swarm_job")) if call else None
+
     async def approval(
         self, call_id: str, approved: bool, preview: Any, *, step: int = 0, index_job: dict | None = None,
         managed_job: dict | None = None,
@@ -1807,7 +1833,8 @@ class CodingReceipts(JournalWriter):
             return
         await self.add("approval.decided", key, **decision)
 
-    async def interactive_approval(self, call, step: int, preview, prompt, *, index_job=None, managed_job=None) -> bool:
+    async def interactive_approval(self, call, step: int, preview, prompt, *, index_job=None, managed_job=None,
+                                   swarm_job=None) -> bool:
         key = self.call_key(step, call["id"])
         identity = {"turn_id": self.id, "step": step, "call_id": call["id"]}
         files = getattr(preview, "files", None)
@@ -1820,6 +1847,7 @@ class CodingReceipts(JournalWriter):
             **({"files": files} if files is not None else {}),
             **({"index_job": index_job} if index_job is not None else {}),
             **({"managed_job": managed_job} if managed_job is not None else {}),
+            **({"swarm_job": swarm_job} if swarm_job is not None else {}),
             "diff": preview.diff if preview else None,
         }
         if saved := self.requests.get(key):
@@ -2215,7 +2243,7 @@ def decide_interactive_approval(
     body = {field: request[field] for field in ("request_id", "step", "call_id", "file")}
     if "files" in request:
         body["files"] = request["files"]
-    for binding in ("index_job", "managed_job"):
+    for binding in ("index_job", "managed_job", "swarm_job"):
         if binding in request:
             body[binding] = request[binding]
     body.update(approved=approved, reviewed_at=cursor)

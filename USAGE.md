@@ -1128,6 +1128,17 @@ ten seconds and leaves the reviewers running if it times out or you steer the
 parent. After a retry, use the current batch generation shown by the tool.
 The tool accepts job IDs from the conversation that launched the reviews.
 
+In a [recorded Lite session](#capture-a-recorded-interactive-turn) with the jobs
+tools enabled, you can ask Wairu to propose a background review directly in
+chat. `start_swarm_review` takes a common `prompt_template` with `{{item}}` and
+two or more distinct `items`. Review the assignments, model routes, reader
+roots and active budget at the usual tool approval. The serving model is the
+default reviewer route. A proposal can also select a configured
+`INSTANCE:MODEL` for all reviewers or one per item. After approval the model
+can use `wait_swarm` to collect results. The parent’s history stays with the
+parent session. Use `/swarm status`, `/swarm result` and `wairu swarm resume`
+with the returned batch ID.
+
 To use a [named roster](#reuse-named-swarm-workers), set `"preset": "audit"`
 in the manifest or pass `--preset audit` on the command line. Use `worker` for
 one profile across all fresh items or `member_workers` for one name per item,

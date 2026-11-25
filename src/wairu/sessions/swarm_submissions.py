@@ -6,12 +6,13 @@ import asyncio
 import json
 import re
 import uuid
-from dataclasses import dataclass
+from copy import copy
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from wairu.sessions.journal import UninitializedJournal, contract_digest
 from wairu.sessions.swarm_continuations import current_member, member_ref
-from wairu.sessions.swarm_routes import manifest_routes, pool_grant, split_route
+from wairu.sessions.swarm_routes import MemberRoute, manifest_routes, pool_grant, split_route
 
 _FIELDS = {
     "description", "prompt_template", "items", "resume_agent_ids",
@@ -114,20 +115,35 @@ class OperatorSubmission:
     batch: str
     sha256: str
     tower_plan: dict | None = None
+    readers: dict | None = None
+    destinations: dict | None = None
 
     @classmethod
-    def bind(cls, workspace, request_id, args, budget):
+    def bind(cls, workspace, request_id, args, budget, *, readers=None, destinations=None):
         key = uuid.UUID(request_id).hex if request_id is not None else uuid.uuid4().hex
         batch = contract_digest({"parent": operator_parent(workspace), "request_id": key})[:32]
         ordered = {**args}
         if "resume_agent_ids" in args:
             ordered["resume_agent_ids"] = list(args["resume_agent_ids"].items())
-        return cls(batch, contract_digest({"arguments": ordered, "budget": budget}))
+        request = {"arguments": ordered, "budget": budget}
+        if readers is not None:
+            request.update(readers=readers, destinations=destinations)
+        return cls(batch, contract_digest(request), readers=readers, destinations=destinations)
 
     def record(self):
         if self.tower_plan is not None:
             return {"version": 2, "sha256": self.sha256, "tower": self.tower_plan}
+        if self.readers is not None:
+            return {"version": 3, "sha256": self.sha256, "readers": self.readers, "destinations": self.destinations}
         return {"version": 1, "sha256": self.sha256}
+
+
+def valid_reader_grants(workspace, readers):
+    return (isinstance(readers, dict) and bool(readers) and readers.keys() <= _READERS
+            and all(isinstance(roots, list) and roots and all(
+                isinstance(root, str) and Path(root).is_absolute() and Path(root).is_relative_to(workspace)
+                and ".." not in Path(root).parts for root in roots
+            ) and roots == sorted(set(roots)) for roots in readers.values()))
 
 
 def operator_admission(body, workspace):
@@ -139,14 +155,25 @@ def operator_admission(body, workspace):
 
         validate_launch(body, workspace, marker)
         return marker
-    if (not isinstance(marker, dict) or marker.keys() != {"version", "sha256"}
-            or type(marker["version"]) is not int or marker["version"] != 1
+    if (not isinstance(marker, dict) or type(marker.get("version")) is not int or marker["version"] not in (1, 3)
+            or marker.keys() != ({"version", "sha256", "readers", "destinations"}
+                                 if marker["version"] == 3 else {"version", "sha256"})
             or not isinstance(marker["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", marker["sha256"])
             or body.get("session_id") != operator_parent(workspace)
             or not body.get("member_routes") or not (body.get("worker_checkpoint") or body.get("worker_transport"))
             or any(field in body for field in ("parent_effect", "member_worktrees", "fork", "peer_group", "peer_messages",
                                                "task_board", "wake_request", "nested_reviewers"))):
         raise ValueError("Invalid operator swarm admission")
+    if marker["version"] == 3:
+        if not valid_reader_grants(workspace, marker["readers"]) or body.get("policy", {}).get("readers") != marker["readers"]:
+            raise ValueError("The background swarm exceeds its admitted reader scope")
+        destinations = marker["destinations"]
+        routes = manifest_routes(body)
+        if (not isinstance(destinations, dict) or not all(isinstance(r, MemberRoute) and r.instance for r in routes)
+                or destinations.keys() != {route.grant for route in routes}
+                or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value) for value in destinations.values())
+                or any(route.destination_revision and route.destination_revision != destinations[route.grant] for route in routes)):
+            raise ValueError("The background swarm differs from its admitted destinations")
     return marker
 
 
@@ -222,7 +249,7 @@ def follow_budget(journal, workspace, args, request_id):
     return opening.get("budget_id")
 
 
-def _workspace_readers(config, workspace):
+def workspace_reader_roots(config, workspace):
     configured = config.get("allowed_dirs", [])
     if not isinstance(configured, list) or not all(isinstance(root, str) and root.strip() for root in configured):
         raise ValueError("Reader allowed_dirs must be a list of paths")
@@ -236,8 +263,13 @@ def _workspace_readers(config, workspace):
     return sorted(roots)
 
 
+def _reader_roots_still_granted(granted, allowed):
+    return all(Path(root).resolve() == Path(root) and any(Path(root).is_relative_to(a) for a in allowed)
+               for root in granted)
+
+
 async def operator_swarm(client, journal, workspace, config, runtime, *, routes, budget, roles, worker_preset=None,
-                         worktrees=None, tower_survey_only=False, allow_peers=False):
+                         worktrees=None, tower_survey_only=False, allow_peers=False, reader_grants=None):
     from wairu.plugins.builtin.files import FilesPlugin
     from wairu.plugins.builtin.shell import ShellPlugin
     from wairu.plugins.builtin.subagents import SubagentsPlugin
@@ -246,6 +278,8 @@ async def operator_swarm(client, journal, workspace, config, runtime, *, routes,
     from wairu.sessions.tool_dispatch import ToolDispatcher
 
     settings = config.get("wairu", {})
+    if reader_grants is not None and (worktrees or not valid_reader_grants(workspace, reader_grants)):
+        raise ValueError("Invalid background swarm reader grants")
     tools = []
     plugins = [("files", FilesPlugin)] if worktrees else [("files", FilesPlugin), ("shell", ShellPlugin)]
     if tower_survey_only:
@@ -257,13 +291,25 @@ async def operator_swarm(client, journal, workspace, config, runtime, *, routes,
             if not section.get("enabled", True):
                 raise ValueError("Tower writers require the native files plugin")
         else:
-            roots = _workspace_readers(section, Path(workspace))
+            roots = workspace_reader_roots(section, Path(workspace))
             if not roots:
                 continue
             section = {**section, "allowed_dirs": roots}
         plugin = plugin_type(section)
         await plugin.initialize()
-        tools.extend(tool for tool in plugin.get_tools() if tool.name in names)
+        for tool in plugin.get_tools():
+            if tool.name not in names:
+                continue
+            if reader_grants is not None:
+                granted = reader_grants.get(tool.name)
+                if not granted:
+                    continue
+                if not await asyncio.to_thread(_reader_roots_still_granted, granted, plugin.allowed_dirs):
+                    raise ValueError("The configured reader roots have changed")
+                reader = copy(plugin)
+                reader.allowed_dirs = granted
+                tool = replace(tool, handler=getattr(reader, tool.name))
+            tools.append(tool)
     allowed = None
     if worktrees:
         from wairu.personas import default_persona_name, resolve_persona
@@ -275,7 +321,10 @@ async def operator_swarm(client, journal, workspace, config, runtime, *, routes,
     await workers.initialize()
     workers.set_llmcore(client)
     workers.configure_parent(dispatcher=dispatcher)
-    if not tower_survey_only and not workers.review_scope()[0]:
+    scoped, policy = workers.review_scope()
+    if reader_grants is not None and policy["readers"] != reader_grants:
+        raise ValueError("The configured swarm readers have changed")
+    if not tower_survey_only and not scoped:
         raise ValueError("There are no granted readers in this workspace")
     swarm = LocalSwarm(dispatcher, workers, journal=journal, runtime=runtime,
                        worker_compaction_config=settings.get("swarm_compaction", {}))

@@ -23,6 +23,7 @@ from tests.integration.test_reviewed_plan import plan_host as plan_host
 from wairu.host.service import HostService
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, ProcessJobs
+from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.trace import inspect_trace
 from wairu.sessions.trace_links import inspect_effect_link
 
@@ -78,7 +79,7 @@ ProcessJobsPlugin.get_tools = previous_terminal_catalog
 _PRE_SWARM_WAIT_CATALOG = """
 from wairu.plugins.builtin.jobs import ProcessJobsPlugin
 def previous_swarm_wait_catalog(self, current_catalog=ProcessJobsPlugin.get_tools):
-    return [tool for tool in current_catalog(self) if tool.name != 'wait_swarm']
+    return [tool for tool in current_catalog(self) if tool.name not in ('wait_swarm', 'start_swarm_review')]
 ProcessJobsPlugin.get_tools = previous_swarm_wait_catalog
 """
 
@@ -108,6 +109,21 @@ async def cut(self, kind, step, wire_id, **body):
         Path('job-admitted').touch()
         await asyncio.Event().wait()
     await original(self, kind, step, wire_id, **body)
+CodingReceipts.add_call = cut
+main()
+"""
+
+_SWARM_APPROVED = """
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+original = CodingReceipts.add_call
+async def cut(self, kind, step, wire_id, **body):
+    await original(self, kind, step, wire_id, **body)
+    if kind == 'effect.started' and wire_id == 'build':
+        Path('job-admitted').touch()
+        await asyncio.Event().wait()
 CodingReceipts.add_call = cut
 main()
 """
@@ -193,6 +209,7 @@ async def test_native_job_approval_and_receipt_survive_agent_restart(plan_host, 
         assert ("wait_jobs" in names) is not old_catalog
         assert ("start_code_index" in names) is not old_catalog
         assert ("wait_swarm" in names) is not bool(interrupted)
+        assert ("start_swarm_review" in names) is not bool(interrupted)
         if feedback := transport.native_feedback(messages, "build"):
             returned.append(json.loads(feedback[1][1]))
             return "The build is running independently."
@@ -250,6 +267,73 @@ async def test_native_job_approval_and_receipt_survive_agent_restart(plan_host, 
     assert resolved["returncode"] == 0
     assert (workspace / "built").read_bytes() == b"run\n"
     assert (await asyncio.to_thread(jobs.read, job["job_id"], "stdout", 0, 100))[1] == b"ok\n"
+
+
+@pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
+@pytest.mark.parametrize("stage", ["after-approval", "before-admission", "after-admission"])
+async def test_recover_approved_swarm_job_from_the_original_turn(plan_host, stage):
+    workspace, connect, model, transport, command, env = plan_host
+    profile = Path(command[-1])
+    config = await asyncio.to_thread(profile.read_text)
+    await asyncio.to_thread(profile.write_text, config + '\n[wairu.plugins.jobs]\nenabled=true\n')
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    parent_prompt = "Propose the two read-only checks in the background."
+    admissions = []
+    workers = []
+
+    def answer(body):
+        messages = body["messages"]
+        last = messages[-1]["content"]
+        if transport.TITLE in json.dumps(messages) and not body.get("tools"):
+            return "Recover a background review"
+        if len(feedback := transport.native_feedback(messages, "build")) == 2:
+            admissions.append(json.loads(feedback[1][1]))
+            return "The original background review was admitted."
+        if last == parent_prompt:
+            return "build", "start_swarm_review", {"description": "Review two files", "items": ["one", "two"],
+                                                    "prompt_template": "Check {{item}} independently."}
+        if isinstance(last, str) and last.startswith("Task: Check "):
+            assert parent_prompt not in json.dumps(messages)
+            workers.append(last)
+            return "Review finished. GOAL_COMPLETE"
+        raise ValueError("Unexpected native review fixture request")
+
+    model.answer = answer
+    editor = EditorClient(workspace)
+    barrier = {"after-approval": _INDEX_APPROVED, "before-admission": _SWARM_APPROVED, "after-admission": _CUT}[stage]
+    async with acp.spawn_agent_process(
+        editor, PYTHON, "-c", barrier, *command[1:], "acp", cwd=workspace, env=env, use_unstable_protocol=True,
+    ) as (connection, process):
+        session = await _new(connection, workspace)
+        jobs = ProcessJobs(journal, workspace, session)
+        work = asyncio.create_task(_prompt(connection, session, parent_prompt))
+        try:
+            await asyncio.to_thread(until, (workspace / "job-admitted").exists)
+            before = await asyncio.to_thread(jobs.list)
+            assert len(before) == (stage == "after-admission")
+            assert not admissions
+            process.kill()
+            await process.wait()
+        finally:
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+
+    assert [request.title for request in editor.permissions] == ["start_swarm_review"]
+    successor = EditorClient(workspace)
+    async with connect(successor) as (connection, _):
+        await _initialize(connection)
+        await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+        assert (await _prompt(connection, session, "resume")).stop_reason == "end_turn"
+    assert not successor.permissions
+    [admission] = admissions
+    [job] = await asyncio.to_thread(jobs.list)
+    assert job["id"] == admission["job_id"] and job["swarm_batch"] == admission["batch_id"]
+    if before:
+        assert before[0]["id"] == job["id"] and before[0]["created"] == job["created"]
+    assert (await asyncio.to_thread(settled, jobs, job["id"]))["returncode"] == 0
+    roster = read_swarm(journal, str(workspace), admission["batch_id"])
+    assert roster["generation"] == 1 and [row["state"] for row in roster["members"]] == ["completed"] * 2
+    assert sorted(workers) == ["Task: Check one independently.", "Task: Check two independently."]
 
 
 @pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
