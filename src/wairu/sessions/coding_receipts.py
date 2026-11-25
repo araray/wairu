@@ -86,12 +86,14 @@ BUDGETED_INTERACTIVE_RECEIPT_VERSION = 11
 POOLED_CODING_RECEIPT_VERSION = 12
 POOLED_INTERACTIVE_RECEIPT_VERSION = 13
 SWARM_INTERACTIVE_RECEIPT_VERSION = 14
+HEADLESS_CONTEXT_TURN_VERSION = 24
 # Older readers must refuse these profiles before resuming a turn with an output contract.
 STRUCTURED_CODING_VERSIONS = {
     CODING_RECEIPT_VERSION: 15,
     BUDGETED_CODING_RECEIPT_VERSION: 16,
     POOLED_CODING_RECEIPT_VERSION: 17,
 }
+_HEADLESS_CODING_VERSIONS = (*STRUCTURED_CODING_VERSIONS, *STRUCTURED_CODING_VERSIONS.values())
 RECORDED_PROJECT_BINDING = "stable-project-context-v2"
 _POOLED_VERSIONS = (
     POOLED_CODING_RECEIPT_VERSION, POOLED_INTERACTIVE_RECEIPT_VERSION,
@@ -408,6 +410,7 @@ class CodingReceipts(JournalWriter):
         self.last_context_rejection: dict[str, Any] | None = None
         self.context_retry: dict[str, Any] | None = None
         self.context_retry_stop: dict[str, Any] | None = None
+        self.headless_context_binding: dict[str, Any] | None = None
 
     def _apply(self, kind: str, body: dict[str, Any], sequence: int) -> None:
         if kind in {"attempt.started", "effect.started", "turn.closed"} and (
@@ -432,6 +435,17 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Unsupported host tool validation policy")
             version = body.get("version")
+            if version == HEADLESS_CONTEXT_TURN_VERSION:
+                version = body.get("headless_context_profile_version")
+                keep = body.get("headless_context_keep_recent")
+                if (
+                    self.stream_category != "coding" or self.parent or body.get("parent_session")
+                    or version not in (*_HEADLESS_CODING_VERSIONS, HEADLESS_PROGRAM_TURN_VERSION)
+                    or body.get("llmcore_session_id") != f"headless-{self.id}" or type(keep) is not int or keep < 1
+                ):
+                    raise ValueError("Invalid headless context recovery profile")
+            elif {"headless_context_profile_version", "headless_context_keep_recent"} & body.keys():
+                raise ValueError("Unsupported headless context recovery profile")
             if version == TASK_TURN_VERSION:
                 version = body.get("task_profile_version")
                 if (self.stream_category != "coding" or not body.get("parent_session") or "plan_policy" in body
@@ -470,8 +484,7 @@ class CodingReceipts(JournalWriter):
                 version = body.get("program_profile_version")
                 if (
                     self.stream_category != "coding" or self.parent
-                    or version not in (CODING_RECEIPT_VERSION, BUDGETED_CODING_RECEIPT_VERSION,
-                                       POOLED_CODING_RECEIPT_VERSION, *STRUCTURED_CODING_VERSIONS.values())
+                    or version not in _HEADLESS_CODING_VERSIONS
                     or {"program_profile", "editor_buffer_guard", "editor_edit_handoff"} & body.keys()
                 ):
                     raise ValueError("Invalid headless coding program profile")
@@ -706,6 +719,21 @@ class CodingReceipts(JournalWriter):
             if not self.pool_name or self.pool is not None or self.provider_attempt or self.steps:
                 raise ValueError("Unexpected guarded pool admission")
             self.pool = CodingPool.from_record(self.pool_name, body.get("pool"))
+            if self.headless_context and not self.pool.destination_bindings():
+                raise ValueError("Headless pool context recovery requires pinned destinations")
+        elif kind == "context.headless_bound":
+            route = body.get("budget_route")
+            needs_route = self.budget_id is not None and not self.pool_name
+            fields = {"store", "config"} | ({"budget_route"} if needs_route else set())
+            if (
+                not self.headless_context or self.headless_context_binding is not None or self.provider_attempt
+                or self.closed or set(body) != fields or not all(_valid_digest(body[k]) for k in ("store", "config"))
+                or (needs_route and (not isinstance(route, dict)
+                    or set(route) != {"grant", "provider", "instance", "destination_revision"}
+                    or not MemberRoute(**route).destination_revision))
+            ):
+                raise ValueError("Invalid headless context binding")
+            self.headless_context_binding = body
         elif kind == "response.repair_requested":
             step = body.get("step")
             previous = self.steps[max(self.steps)] if self.steps else {}
@@ -720,6 +748,8 @@ class CodingReceipts(JournalWriter):
         elif kind == "attempt.started":
             if self.headless_program and self.program_admission is None:
                 raise ValueError("The headless program capability has no admission receipt")
+            if self.headless_context and (not self.headless_context_binding or not body.get("completion")):
+                raise ValueError("Headless context recovery requires a pinned native completion")
             self._check_question_boundary(body)
             packet = body.get("review_notices")
             step = body["step"]
@@ -871,7 +901,8 @@ class CodingReceipts(JournalWriter):
             if self.pool:
                 self.pool.offer(rejection)
             elif self.budget_id:
-                route = MemberRoute(**self.opened["budget_route"])
+                binding = self.headless_context_binding if self.headless_context else self.opened
+                route = MemberRoute(**binding["budget_route"])
                 if (rejection.get("provider"), rejection.get("instance"), rejection.get("model")) != (
                     route.provider, route.instance, route.model,
                 ):
@@ -888,7 +919,12 @@ class CodingReceipts(JournalWriter):
             proposal = body.get("handoff")
             authorized = self.opened.get("context_retry_target")
             if authorized and not (rejected and rejected.get("request_not_sent")):
-                valid = body.get("target") == authorized and "handoff" not in body
+                valid = body.get("target") == authorized and not {"handoff", "feedback"} & body.keys()
+            elif "feedback" in body:
+                valid = (
+                    self.headless_context and not {"target", "handoff"} & body.keys()
+                    and self._has_compact_feedback_sources(body.get("step"), body["feedback"])
+                )
             else:
                 valid = ("target" not in body and isinstance(proposal, dict)
                          and proposal.get("source_session") == self.opened["llmcore_session_id"])
@@ -989,13 +1025,8 @@ class CodingReceipts(JournalWriter):
                 or not isinstance(projected, dict) or not projected
             ):
                 raise ValueError("Invalid coding feedback projection")
-            for call_id, content in projected.items():
-                saved = self.results.get(self.call_key(step - 1, call_id), {})
-                result = saved.get("result", {})
-                if not isinstance(content, str) or not saved.get("executed") or not (
-                    result.get("output_artifacts") or result.get("file_page") is True
-                ):
-                    raise ValueError("Coding feedback projection lacks a settled source")
+            if not self._has_compact_feedback_sources(step, projected):
+                raise ValueError("Coding feedback projection lacks a settled source")
             self.compact_feedback[step] = projected
             self.compact_sequences[step] = sequence
             self.last_preflight["compacted_feedback"] = True
@@ -1797,7 +1828,8 @@ class CodingReceipts(JournalWriter):
 
     @property
     def version(self) -> int | None:
-        for key in ("swarm_profile", "program_profile_version", "plan_profile_version", "task_profile_version", "version"):
+        for key in ("swarm_profile", "program_profile_version", "plan_profile_version", "task_profile_version",
+                    "headless_context_profile_version", "version"):
             if key in self.opened:
                 return self.opened[key]
         return None
@@ -1812,7 +1844,12 @@ class CodingReceipts(JournalWriter):
 
     @property
     def headless_program(self) -> bool:
-        return self.opened.get("version") == HEADLESS_PROGRAM_TURN_VERSION
+        profile = self.opened.get("headless_context_profile_version", self.opened.get("version"))
+        return profile == HEADLESS_PROGRAM_TURN_VERSION
+
+    @property
+    def headless_context(self) -> bool:
+        return self.opened.get("version") == HEADLESS_CONTEXT_TURN_VERSION
 
     @property
     def program_profile(self) -> dict | None:
@@ -1879,7 +1916,19 @@ class CodingReceipts(JournalWriter):
 
     @property
     def reactive_context(self) -> bool:
-        return self.opened.get("profile_version", self.version) in _REACTIVE_VERSIONS
+        return self.headless_context or self.opened.get("profile_version", self.version) in _REACTIVE_VERSIONS
+
+    def _has_compact_feedback_sources(self, step, projection):
+        if type(step) is not int or step < 1 or not isinstance(projection, dict) or not projection:
+            return False
+        for call_id, content in projection.items():
+            saved = self.results.get(self.call_key(step - 1, call_id), {})
+            result = saved.get("result", {})
+            if not isinstance(content, str) or not saved.get("executed") or not (
+                result.get("output_artifacts") or result.get("file_page") is True
+            ):
+                return False
+        return True
 
     def require_context_retry_member(self, spending, step):
         retry = self.context_retry
@@ -2307,6 +2356,7 @@ class CodingReceipts(JournalWriter):
             **({"context_retry": {
                 **{key: self.context_retry[key] for key in ("step", "sequence", "rejection_sequence")},
                 **({"target": self.context_retry["target"]} if "target" in self.context_retry else
+                   {"feedback_calls": len(self.context_retry["feedback"])} if "feedback" in self.context_retry else
                    {"estimate": self.context_retry["handoff"]["estimate"]}),
             }} if self.context_retry else {}),
             **({"context_retry_stop": self.context_retry_stop} if self.context_retry_stop else {}),

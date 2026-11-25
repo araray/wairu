@@ -667,7 +667,18 @@ retry leaves the turn pending. The prior reservations stay held as unknown
 until billing is confirmed. The smaller retry needs a fresh reservation in
 the same budget. If it cannot reserve enough, Wairu sends no retry.
 
-To authorize a larger recovery route, also set `retry_target` to an exact
+Recorded headless runs (`wairu --record-turn -p '…'`) also use `reactive = true`.
+A headless turn starts with a fresh conversation. Wairu keeps the original
+task and the active tool exchange, and first looks for earlier complete
+exchanges it can shorten within the turn. If there is no smaller history
+projection, it can shorten a retained shell result or revision-bound file
+page in the active exchange while keeping its native call ID. Use the
+result's paging tool to read the remaining bytes, or `wairu turn output` for
+shell artifacts. The headless retry uses literal excerpts and the member that
+rejected the request. `--resume-turn` reuses the saved projection, and the JSONL
+stream reports the rejection and retry preparation.
+
+For recorded interactive turns, set `retry_target` to authorize an exact
 configured native Chat Completions target, such as
 `"deepseek:deepseek-chat#deepseek-long"`. This uses the single retry on that route
 and retains the prior history projection. llmcore checks for a strictly larger

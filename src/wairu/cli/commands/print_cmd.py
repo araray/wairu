@@ -56,6 +56,7 @@ from wairu.sessions.coding_receipts import (
     BUDGETED_CODING_RECEIPT_VERSION,
     CODING_RECEIPT_VERSION,
     GRIMOIRE_SKILLDOC_PROFILE,
+    HEADLESS_CONTEXT_TURN_VERSION,
     OUTPUT_READER_VERSION,
     POOLED_CODING_RECEIPT_VERSION,
     STRUCTURED_CODING_VERSIONS,
@@ -319,6 +320,12 @@ def print_command(
         return EXIT_FATAL
     try:
         response_schema = ResponseSchema.read(response_schema_path) if response_schema_path is not None else None
+        headless_context = None
+        settings = wairu_config.get("compaction")
+        if record_turn and isinstance(settings, dict) and settings.get("reactive"):
+            from wairu.sessions.automatic_compaction import compaction_policy
+
+            headless_context = compaction_policy(settings)
     except (OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_FATAL
@@ -398,6 +405,14 @@ def print_command(
                     profile_version = version
                     if program_opt_in:
                         version = HEADLESS_PROGRAM_TURN_VERSION
+                    context_fields = {}
+                    if headless_context:
+                        context_fields = {
+                            "headless_context_profile_version": version,
+                            "headless_context_keep_recent": headless_context["keep_recent"],
+                            "llmcore_session_id": f"headless-{receipts.id}",
+                        }
+                        version = HEADLESS_CONTEXT_TURN_VERSION
                     if budget is not None:
                         BudgetLedger(receipts.journal, receipts.workspace).status(budget)
                     asyncio.run(
@@ -407,6 +422,7 @@ def print_command(
                             version=version,
                             repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
                             host_tool_validation=HOST_TOOL_VALIDATION_POLICY,
+                            **context_fields,
                             **({"program_profile_version": profile_version} if program_opt_in else {}),
                             **({"budget_id": budget} if budget is not None else {}),
                             **({"pool_name": pool} if pool is not None else {}),
@@ -553,11 +569,16 @@ async def _run_headless(
         elif receipts and receipts.budget_id:
             guard, route = await bind_coding_spend(
                 llmcore, receipts, receipts.budget_id, provider=provider, model=model,
+                reactive=receipts.headless_context,
             )
             schedule = await guarded_turn_schedule(llmcore, receipts, route)
             enrollment = {"spend_guard": guard, "member_route": route, "request_schedule": schedule}
         elif receipts:
             capacity = await recorded_capacity_schedule(llmcore, receipts)
+        if receipts and receipts.headless_context:
+            from wairu.sessions.reactive_compaction import bind_headless_context
+
+            await bind_headless_context(llmcore, receipts, enrollment.get("member_route"))
         if hooks is not None and (receipts is None or receipts.session_hook is None):
             if receipts:
                 await receipts.add("session_hook.started", "")

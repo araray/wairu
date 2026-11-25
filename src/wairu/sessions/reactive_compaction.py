@@ -16,6 +16,7 @@ from wairu.sessions.coding_handoff import (
     _local_estimate,
     _select_sources,
     handoff_stream,
+    supports_handoff,
 )
 from wairu.sessions.coding_receipts import UnsettledTurn, pending_interactive_in
 from wairu.sessions.handoff_images import IMAGE_TOKEN_ESTIMATE, render_images
@@ -53,9 +54,40 @@ def pin_retry_target(client, target):
         raise UnsettledTurn("context_recovery_unavailable", "The configured context retry route is unavailable") from exc
 
 
+async def bind_headless_context(client, receipts, budget_route):
+    require_reactive_context(client, guarded=bool(receipts.budget_id), pooled=bool(receipts.pool_name))
+    if not supports_handoff(client):
+        raise UnsettledTurn("context_recovery_unavailable", "Headless recovery requires llmcore verified handoffs")
+    binding = {
+        "store": storage_binding(client),
+        "config": contract_digest({
+            key: client.config.get(key, {}) for key in ("providers", "routing", "context_management", "llmcore")
+        }),
+        **({"budget_route": budget_route.record()} if budget_route else {}),
+    }
+    if receipts.headless_context_binding is None:
+        await receipts.add("context.headless_bound", "", **binding)
+    elif receipts.headless_context_binding != binding:
+        raise UnsettledTurn("contract_changed", "The headless recovery configuration, route or session store changed")
+
+
 async def stop_context_retry(receipts, step, reason, *, not_sent=False):
     await receipts.add("context.retry.stopped", str(step), step=step, reason=reason, not_sent=not_sent)
     raise UnsettledTurn("context_recovery_stopped", reason)
+
+
+def _completed_headless_history(client, receipts, session):
+    from llmcore.sessions import SessionInputPin
+
+    binding = receipts.provider_attempt["completion"]
+    if storage_binding(client) != binding["store"] or (
+        SessionInputPin.from_session(session.id, session) != SessionInputPin(**binding["session"])
+    ):
+        raise UnsettledTurn("history_changed", "The rejected headless request's saved history changed")
+    # Keep the original task and the latest assistant turn in their original
+    # roles. The current native results are separate request extras.
+    start = next((i + 1 for i, message in enumerate(session.messages) if message.role == "user"), len(session.messages))
+    return session.messages[start:-1]
 
 
 async def _candidate(client, receipts, rejection, active):
@@ -65,15 +97,24 @@ async def _candidate(client, receipts, rejection, active):
     from llmcore.tokens import LocalMessageCounter
 
     source = receipts.opened["llmcore_session_id"]
+    if receipts.headless_context and rejection["step"] == 0:
+        raise ValueError("There is no settled headless context before the first request")
     session = await client.get_session(source)
-    prefix = verified_prefix(session.messages, receipts.opened)
-    policy = receipts.opened["compaction"]
+    if receipts.headless_context:
+        prefix = _completed_headless_history(client, receipts, session)
+        keep_recent = receipts.opened["headless_context_keep_recent"] - 1
+        offload_images = False
+    else:
+        prefix = verified_prefix(session.messages, receipts.opened)
+        policy = receipts.opened["compaction"]
+        keep_recent = policy["keep_recent"]
+        offload_images = policy.get("offload_images", False)
     image_proof = rejection["rejection"]
     targets = frozenset(image_proof.get("image_source_ids", ()))
     if "limits" in image_proof and not targets:
         raise ValueError("The image limit needs more eligible older images than this handoff can offload")
     covered, _, images = await asyncio.to_thread(
-        _select_sources, prefix, policy["keep_recent"], offload_images=policy.get("offload_images", False),
+        _select_sources, prefix, keep_recent, offload_images=offload_images,
         through_images=targets,
     )
     if targets and not targets <= {entry["message_id"] for entry in images}:
@@ -90,7 +131,7 @@ async def _candidate(client, receipts, rejection, active):
             raise ValueError("The candidate cannot preserve the admitted history interval")
         replaced = [resolved.message, *covered[count:]]
         prior_ids = set(active.source_message_ids)
-    footer = await asyncio.to_thread(capture_footer, receipts)
+    footer = None if receipts.headless_context else await asyncio.to_thread(capture_footer, receipts)
     suffix = render_footer(footer) + render_images(images)
     try:
         text, _ = _literal_extract(covered, MAX_HANDOFF_BYTES - len(suffix.encode()), head_chars=96, tail_chars=192)
@@ -121,7 +162,7 @@ async def _candidate(client, receipts, rejection, active):
     return result
 
 
-async def recovery_options(client, receipts, step, request, options):
+async def recovery_options(client, receipts, step, request, options, *, compact_feedback=None):
     from llmcore.context import ChatInputRejection
 
     authorized = receipts.opened.get("context_retry_target")
@@ -147,9 +188,15 @@ async def recovery_options(client, receipts, step, request, options):
             else:
                 try:
                     handoff = await _candidate(client, receipts, rejected, options.get("history_handoff"))
+                except UnsettledTurn:
+                    raise
                 except ValueError as exc:
-                    await stop_context_retry(receipts, step, str(exc))
-                projection = {"handoff": handoff}
+                    feedback = await asyncio.to_thread(compact_feedback) if compact_feedback else None
+                    if not feedback:
+                        await stop_context_retry(receipts, step, str(exc))
+                    projection = {"feedback": feedback}
+                else:
+                    projection = {"handoff": handoff}
             handoff = projection.get("handoff")
             await receipts.add(
                 "context.retry.prepared", str(step), step=step, rejection_sequence=rejected["sequence"],

@@ -1,0 +1,168 @@
+"""Exercise headless context recovery through the public recorded CLI."""
+
+import asyncio
+import json
+import multiprocessing
+import re
+import shlex
+import sys
+from base64 import b64decode
+from unittest.mock import AsyncMock
+
+import pytest
+from typer.testing import CliRunner
+
+from tests.integration.test_interactive_handoff import _command
+from tests.integration.test_shared_spending import create
+from tests.integration.test_shared_spending import routes as sdk_routes
+from wairu.sessions.journal import JournalWriter
+
+routes = sdk_routes
+
+
+def _invoke(config, args, *, expected=0):
+    from wairu.cli.main import app
+
+    run = CliRunner().invoke(app, ["--config", str(config), "--output-format", "jsonl", *args])
+    assert run.exit_code == expected, (run.stdout, run.stderr, run.exception)
+    return [json.loads(line) for line in run.stdout.splitlines()]
+
+
+def _call(ident, name, arguments):
+    return {
+        "role": "assistant", "content": None,
+        "tool_calls": [{"id": ident, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}],
+    }
+
+
+@pytest.mark.parametrize(("routes", "mode", "budgeted"), [
+    ("budgeted", "history", True), ("budgeted", "feedback", True), ("unbudgeted", "feedback", False),
+], indirect=["routes"])
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX process kill")
+def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, monkeypatch, mode, budgeted):
+    from llmcore.memory.manager import MemoryManager
+
+    config, calls = routes
+    workspace = config.parent
+    with config.open("a") as settings:
+        settings.write(
+            '\n[wairu.compaction]\nauto="literal"\nreactive=true\nkeep_recent=1\n'
+            '[routing.pools.review]\nstrategy="priority"\n'
+            'targets=["deepseek:deepseek-fixture", "kimi:kimi-fixture"]\n'
+        )
+        if mode == "history":
+            settings.write('[wairu.protocol]\nprogram_tools=true\n')
+    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=24000))
+    if budgeted:
+        calls.stream_workers = True
+        calls.usage_override = {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}
+    budget = create("0.001") if budgeted else None
+    verifier = workspace / "verifier.py"
+    verifier.write_text(
+        'import sys\n'
+        'from pathlib import Path\n'
+        'with Path("checks").open("a") as record: record.write("once\\n")\n'
+        'sys.stdout.write("BEGIN\\n" + "noise " * 1500 + "END\\n")\n'
+    )
+    (workspace / "answer.py").write_text("value = 42\n")
+    prompt = "Run the local verifier and report its result."
+    rejected_id = "read-target" if mode == "history" else "verifier"
+    reject = True
+
+    def http_failure(wire):
+        nonlocal reject
+        if reject and any(row.get("tool_call_id") == rejected_id for row in wire["messages"]):
+            reject = False
+            return 400, "context_length_exceeded"
+        return None
+
+    async def reply(wire, _message):
+        feedback = [row for row in wire["messages"] if row.get("role") == "tool"]
+        if not feedback:
+            return _call("verifier", "run_command", {"command": shlex.join([sys.executable, "verifier.py"])})
+        if mode == "history" and feedback[-1]["tool_call_id"] == "verifier":
+            return _call("read-target", "read_file_lines", {"path": "answer.py"})
+        if mode == "history" and feedback[-1]["tool_call_id"] == "read-target":
+            return _call("check", "read_file_lines", {"path": "answer.py"})
+        if mode == "feedback" and feedback[-1]["tool_call_id"] == "verifier":
+            artifact = re.search(r"Use read_tool_output with artifact ([a-f0-9]{32})", feedback[-1]["content"])[1]
+            return _call("page", "read_tool_output", {"artifact_id": artifact, "offset": 6, "limit": 6})
+        if mode == "feedback":
+            assert json.loads(feedback[-1]["content"])["data"] == "noise "
+        return {"role": "assistant", "content": "Verified the workspace."}
+
+    calls.http_failure = http_failure
+    calls.scripted_reply = reply
+    flags = ["--record-turn", "--allowed-tools", "run_command,read_file_lines,read_tool_output", "-p", prompt]
+    if budget:
+        flags += ["--budget", budget]
+    if mode == "history":
+        flags += ["--pool", "review"]
+    rejected_path = workspace / "rejected.json"
+    record = JournalWriter.record
+    context = multiprocessing.get_context("fork")
+    reached = context.Event()
+
+    async def stop_before_retry(self, command, kind, body, **kwargs):
+        sequence = await record(self, command, kind, body, **kwargs)
+        if kind == "context.retry.prepared":
+            rejected_path.write_text(json.dumps([body for _, body in calls]))
+            reached.set()
+            await asyncio.Event().wait()
+        return sequence
+
+    with monkeypatch.context() as cut:
+        cut.setattr(JournalWriter, "record", stop_before_retry)
+        host = context.Process(target=_invoke, args=(config, flags))
+        host.start()
+        try:
+            assert reached.wait(20), f"headless host exited before preparing a retry, exit code {host.exitcode}"
+        finally:
+            if host.is_alive():
+                host.kill()
+            host.join(10)
+    assert host.exitcode == -9
+    reject = False
+    [turn] = _command(["turn", "list"])
+    ident = turn["id"]
+    resume = ["--resume-turn", ident, "--allowed-tools", "run_command,read_file_lines,read_tool_output"]
+    saved_config = config.read_text()
+    if mode == "history":
+        config.write_text(saved_config + '\n[context_management]\nreserved_response_tokens=700\n')
+        refused = _invoke(config, resume, expected=1)
+        assert refused[-1]["state"] == "contract_changed" and not calls
+    config.write_text(saved_config.replace("reactive=true", "reactive=false"))
+    frames = _invoke(config, resume)
+    assert frames[-1]["result"]["response"] == "Verified the workspace."
+    [prepared] = [frame for frame in frames if frame["type"] == "model.context_retry_prepared"]
+    assert prepared["replayed"] and prepared["projection"] == mode
+    [(_, retry), (_, following)] = calls
+    before = json.loads(rejected_path.read_text())[-1]
+    for wire in (before, retry):
+        assert any(row["role"] == "user" and row["content"] == prompt for row in wire["messages"])
+        assert wire["messages"][-2]["tool_call_id"] == rejected_id
+    assert before["messages"][-3] == retry["messages"][-3]
+    assert before["model"] == retry["model"]
+    assert len(json.dumps(retry["messages"])) < len(json.dumps(before["messages"]))
+    assert (workspace / "checks").read_text() == "once\n"
+    status = _command(["turn", "show", ident])
+    assert status["closed"] and len(status["calls"]) == (3 if mode == "history" else 2)
+    if mode == "history":
+        assert any(frame["type"] == "program.admitted" and frame["replayed"] for frame in frames)
+        assert before["messages"][-2:] == retry["messages"][-2:]
+        assert any(row.get("tool_call_id") == "verifier" for row in before["messages"])
+        assert not any(row.get("tool_call_id") == "verifier" for row in retry["messages"])
+        assert not any(row.get("tool_call_id") == "verifier" for row in following["messages"])
+        assert status["context_retry"]["estimate"]["handoff_tokens"] < status["context_retry"]["estimate"]["source_tokens"]
+    else:
+        projected = retry["messages"][-2]["content"]
+        artifact = re.search(r"Use read_tool_output with artifact ([a-f0-9]{32})", projected)[1]
+        page = _command(["turn", "output", ident, artifact, "--offset", "6", "--limit", "6"])
+        assert b64decode(page["base64"]) == b"noise "
+        assert status["context_retry"]["feedback_calls"] == 1
+    if budget:
+        spending = _command(["budget", "show", budget, "--attempts"])
+        assert [attempt["state"] for attempt in spending["attempts"]].count("unknown") == 1
+        assert len(spending["attempts"]) == len(json.loads(rejected_path.read_text())) + 2
+    again = _invoke(config, resume)
+    assert again[-1]["result"] == frames[-1]["result"] and len(calls) == 2

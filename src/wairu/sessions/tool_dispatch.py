@@ -3225,8 +3225,18 @@ class ToolDispatcher:
             if reactive:
                 input_options = prepared_options if receipts.steering_enabled or reviews is not None else options
                 request = request_fingerprint(request_text, runtime_digest, input_options)
-                prepared_options = await recovery_options(self._llmcore, receipts, step, request, input_options)
+                compact_feedback = None
+                if receipts.headless_context and input_options.get("required_tool_result_ids"):
+                    compact_feedback = partial(
+                        self._compact_recorded_feedback, receipts, step, input_options,
+                        output_reader=output_reader, file_reader=file_reader,
+                    )
+                prepared_options = await recovery_options(
+                    self._llmcore, receipts, step, request, input_options, compact_feedback=compact_feedback,
+                )
             retry = receipts.context_retry
+            if retry and retry["step"] == step and (feedback := retry.get("feedback")):
+                prepared_options = self._project_feedback(prepared_options, feedback)
             retry_sequence = retry["sequence"] if retry else None
             attempt = receipts.attempt_key(step)
             pressure_sequence = receipts.context_pressure["sequence"] if receipts.context_pressure else None
@@ -3240,6 +3250,8 @@ class ToolDispatcher:
             worker_turn = receipts if isinstance(receipts, RecordedWorkerTurn) else None
             if (receipts.budget_id or worker_turn) and completion is None:
                 raise UnsettledTurn("contract_changed", "Recorded workers and budgeted coding require a saved input pin")
+            if receipts.headless_context and completion is None:
+                raise UnsettledTurn("contract_changed", "Headless context recovery requires a saved input pin")
             if retired and (
                 not completion or any(completion[field] != retired[field] for field in ("session", "store"))
             ):

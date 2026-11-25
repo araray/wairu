@@ -139,6 +139,16 @@ class HeadlessJsonl:
         elif kind == "attempt.throttled_retry":
             self.emit("model.retry_scheduled", step=body["step"], status_code=429,
                       retry_at_ms=body["retry_at_ms"], previous_attempt=body["attempt_sequence"], **origin)
+        elif kind == "attempt.context_rejected":
+            self.emit("model.context_rejected", step=body["step"],
+                      input_tokens=body["rejection"]["input_tokens"], **origin)
+        elif kind == "context.retry.prepared":
+            self.emit("model.context_retry_prepared", step=body["step"],
+                      rejection_at=body["rejection_sequence"],
+                      projection="feedback" if "feedback" in body else "history", **origin)
+        elif kind == "context.retry.stopped":
+            self.emit("model.context_retry_stopped", step=body["step"],
+                      request_not_sent=body["not_sent"], **origin)
         elif kind in {"attempt.settled", "attempt.reconciled"}:
             step = body["step"]
             self.emit("model.settled", step=step, recovered=kind == "attempt.reconciled", **origin)
