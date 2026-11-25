@@ -262,11 +262,12 @@ class RouteScheduler:
                     route["last_shrink"] is None or now - route["last_shrink"] >= SHRINK_INTERVAL
                 )
                 strikes = min(6, route["strikes"] + int(shrink))
-                backoff = min(60, 3 * 2 ** max(0, strikes - 1))
-                until = max(
-                    route["blocked_until"],
-                    now + max(hint or 0.0, random.uniform(backoff / 2, backoff)),
-                )
+                if not route["strikes"] and hint is not None and hint > 0:
+                    delay = hint
+                else:
+                    backoff = min(60, 3 * 2 ** max(0, strikes - 1))
+                    delay = max(hint or 0.0, random.uniform(backoff / 2, backoff))
+                until = max(route["blocked_until"], now + delay)
                 db.execute(
                     """UPDATE swarm_routes SET capacity=?,strikes=?,blocked_until=?,
                     last_shrink=?,probe_after=? WHERE workspace=? AND provider=? AND model=?""",

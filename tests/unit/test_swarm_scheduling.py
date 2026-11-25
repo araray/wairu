@@ -73,6 +73,24 @@ def test_persisted_cooldown_and_gradual_successful_probes(tmp_path):
         assert restarted.snapshot(batch, 2)[0]["capacity"] == expected
 
 
+def test_first_throttle_uses_the_explicit_delay_without_compounding_backoff(tmp_path, monkeypatch):
+    monkeypatch.setattr("wairu.sessions.swarm_scheduling.random.uniform", lambda start, end: end)
+    now = 1000.0
+    scheduler = RouteScheduler(SessionJournal(tmp_path), "repo", clock=lambda: now)
+    batch = uuid.uuid4().hex
+    scheduler.start_generation(batch, 1)
+    member = scheduler.bind(batch, 1, 1, 1100)
+    assert scheduler.poll("first", member, "office", "model") == 0
+    scheduler.finish("first", "throttled", 2)
+    assert scheduler.poll("retry", member, "office", "model") == 2
+    assert scheduler.snapshot(batch, 1)[0]["capacity"] == 1
+
+    now += 2
+    assert scheduler.poll("retry", member, "office", "model") == 0
+    scheduler.finish("retry", "throttled", 2)
+    assert scheduler.poll("sustained", member, "office", "model") == 6
+
+
 def test_shared_capacity_queues_models_and_instances_in_arrival_order(tmp_path):
     journal = SessionJournal(tmp_path)
     scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)

@@ -1478,7 +1478,9 @@ item order, including after a selective resume.
 With a scheduling-capable llmcore, swarms sharing a journal and workspace queue
 calls in arrival order for each provider instance and model. The initial limit
 is three. A retryable rate limit reduces the limit and pauses only that route.
-Wairu honors the provider's full retry delay. A resumed worker joins the back
+The first throttle on a healthy route uses the provider's positive retry
+delay when available. Repeated throttles use adaptive backoff and still honor
+the provider's full delay. A resumed worker joins the back
 of the queue. Local tool work and other routes can continue. After a quiet
 period, successful calls gradually reopen capacity. An operator-authorized
 resume starts a new two-hour generation. An outstanding cooldown survives it.
