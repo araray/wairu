@@ -6,6 +6,8 @@ from io import StringIO
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.history import FileHistory
 
+from wairu.credentials import AUTH_PROVIDER_OPERATIONS
+
 CREDENTIAL_COMMANDS = frozenset({"auth", "login", "logout"})
 PRIVATE_HISTORY_COMMANDS = CREDENTIAL_COMMANDS | {"btw"}
 
@@ -47,7 +49,7 @@ def credential_command_has_extra_input(line: str) -> bool:
     if token == "auth":
         args = parts[1:]
         return not (not args or args == ["list"] or (
-            len(args) == 2 and args[0] in {"add", "session", "remove"}
+            len(args) == 2 and args[0] in AUTH_PROVIDER_OPERATIONS
         ))
     return token in CREDENTIAL_COMMANDS and len(parts) > 2
 

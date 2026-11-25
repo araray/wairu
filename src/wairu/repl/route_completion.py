@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from wairu.credentials import configured_providers, provider_instance_name
+from wairu.credentials import AUTH_PROVIDER_OPERATIONS, configured_providers, provider_instance_name
 from wairu.repl.model_catalog import MODEL_ID, catalog_status, discovered_models
 from wairu.repl.route_picker import (
     current_route,
@@ -100,7 +100,7 @@ def route_argument_completions(session, command, suffix):
         options = _provider_setup_options(context)
     elif ((command in {"provider", "login", "logout"} and not context)
             or (command == "provider" and [word.casefold() for word in context] == ["refresh"])
-            or (command == "auth" and context in (["add"], ["session"], ["remove"]))):
+            or (command == "auth" and len(context) == 1 and context[0] in AUTH_PROVIDER_OPERATIONS)):
         reserved = {"add", "list", "pick", "refresh"} if command == "provider" and not context else set()
         options = ((name, "Provider client loaded" if name in loaded else "Configured provider")
                    for name in providers if name not in reserved)

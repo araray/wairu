@@ -835,8 +835,21 @@ def test_provider_key_storage_and_hidden_input_in_terminal(tmp_path, monkeypatch
                 assert len(authorization) == 2
                 peer.send(b"Check the reopened conversation.\r")
                 peer.terminal(b"turn 2")
+                peer.send(b'/swarm launch --task "Check A" --task "Check B"\r')
+                peer.terminal(b"Run /auth save openai")
+                from wairu.sessions.journal import SessionJournal
+                from wairu.sessions.process_jobs import ProcessJobs
+
+                jobs = ProcessJobs(SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal"), tmp_path, "owner")
+                assert jobs.list() == [] and len(authorization) == 3
+                peer.send(b"/auth save openai\r")
+                peer.terminal(b"Saved the session key for openai")
+                peer.send(b"/auth\r")
+                peer.terminal(b"openai \xc2\xb7 saved")
+                peer.send(b"Check the saved provider key.\r")
+                peer.terminal(b"turn 3")
                 peer.send(b"/logout openai\r")
-                peer.terminal(b"Removed the session key")
+                peer.terminal(b"Removed the saved credential")
                 peer.terminal(b"Released the active openai client")
                 peer.send(b"Check that logout took effect.\r")
                 peer.terminal(b"Provider openai needs a credential")
@@ -867,7 +880,7 @@ def test_provider_key_storage_and_hidden_input_in_terminal(tmp_path, monkeypatch
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
 
-    assert authorization == ["Bearer " + key.decode()] * (3 if backend == "avui" else 1)
+    assert authorization == ["Bearer " + key.decode()] * (4 if backend == "avui" else 1)
     assert not fake.failures
     assert all(key not in path.read_bytes() for path in tmp_path.rglob("*") if path.is_file() and not path.is_symlink())
 

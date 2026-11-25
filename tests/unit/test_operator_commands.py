@@ -119,6 +119,7 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     assert not complete(add + " fixture-private-key --pro")
     assert not complete(add.replace("/v1", "/v1?token=fixture-private-key") + " --pro")
     assert [text for text, _ in complete("/auth session ot")] == ["/auth session other"]
+    assert [text for text, _ in complete("/auth save ot")] == ["/auth save other"]
     assert not complete("/auth add openrouter fixture-private-key")
     assert [text for text, _ in complete("/model openr")] == ["/model openrouter:"]
     assert [text for text, _ in complete("/models pick openr")] == ["/models pick openrouter"]

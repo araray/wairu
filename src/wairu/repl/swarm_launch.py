@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import shlex
+from functools import partial
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -145,7 +146,7 @@ def _launch_flags(arguments):
 class OperatorSwarmLaunch:
     """Bind the launch options while the operator writes or submits assignments."""
 
-    def __init__(self, arguments, *, owner, config_path, inherited_budget, default_route=None):
+    def __init__(self, arguments, *, owner, config_path, inherited_budget, default_route=None, session=None):
         self.flags = _launch_flags(arguments)
         self.request = _request_id(self.flags.request_id)
         self.workspace = Path.cwd().resolve()
@@ -153,11 +154,13 @@ class OperatorSwarmLaunch:
         self.config_path = config_path
         self.default_route = default_route
         self.budget = self.flags.budget or inherited_budget
+        self.session = session
 
     @classmethod
     def for_session(cls, session, arguments):
         return cls(arguments, owner=session.session_id, config_path=session.config_path,
-                   inherited_budget=background_swarm_budget(session), default_route=_conversation_route(session))
+                   inherited_budget=background_swarm_budget(session), default_route=_conversation_route(session),
+                   session=session)
 
     @property
     def guided(self):
@@ -179,9 +182,67 @@ class OperatorSwarmLaunch:
         submission = OperatorSubmission.bind(jobs.workspace, self.request, args, self.budget)
         receipt = queue_operator_swarm(
             jobs, args, self.request, submission, config_path=self.config_path, budget=self.budget,
-            path=path, preset=self.flags.preset,
+            path=path, preset=self.flags.preset, preflight=partial(_require_detached_keys, self.session, jobs, args),
         )
         return _format_launch(receipt, budget=self.budget)
+
+
+def _require_detached_keys(session, jobs, args):
+    from wairu.credentials import CredentialError, session_only_providers
+
+    try:
+        private = session_only_providers(session)
+    except CredentialError as exc:
+        raise ValueError(str(exc)) from None
+    if not private:
+        return
+    from llmcore.routing.models import Target
+
+    from wairu.sessions.swarm_routes import pool_grant, split_route
+
+    grants = _operator_route_grants(session, jobs, args)
+    routing = getattr(getattr(session, "_llmcore", None), "routing", None)
+    instances = set()
+    for route in grants:
+        if pool := pool_grant(route):
+            if routing is not None:
+                for spec in routing.pools().get(pool, ()):
+                    target = Target.parse(spec)
+                    instances.add((target.instance or target.provider).lower())
+        else:
+            instances.add(split_route(route)[0].lower())
+    blocked = sorted(private & instances)
+    if blocked:
+        commands = ", ".join(f"/auth save {name}" for name in blocked)
+        raise ValueError(f"Background workers cannot use session-only keys for {', '.join(blocked)}. "
+                         f"Run {commands} or choose a different worker route.")
+
+
+def _operator_route_grants(session, jobs, args):
+    from wairu.config.resolver import resolve_config
+    from wairu.sessions.swarm_submissions import continuation_routes, fresh_routes
+
+    path = getattr(session, "config_path", None)
+    if selector := args.get("preset"):
+        from wairu.sessions.swarm_presets import (
+            preset_grants,
+            resolve_swarm_preset,
+            worker_profiles,
+        )
+
+        runtime = getattr(session, "_grimoire_runtime", None)
+        if runtime is None:
+            routes = []
+        else:
+            settings = resolve_config(path, scope="runtime", workspace=Path(jobs.workspace)).values.get("wairu", {})
+            preset = resolve_swarm_preset(settings.get("swarm", {}), runtime, selector)
+            routes, _ = preset_grants(worker_profiles(preset))
+    else:
+        config = {} if args.keys() & {"model", "member_models"} else resolve_config(
+            path, scope="cli", workspace=Path(jobs.workspace),
+        ).values
+        routes = fresh_routes(args.copy(), config)
+    return [*routes, *continuation_routes(jobs.session_journal, jobs.workspace, args.get("resume_agent_ids", {}))]
 
 
 def launch_operator_swarm(arguments: str, *, owner: str, config_path, inherited_budget: str | None,

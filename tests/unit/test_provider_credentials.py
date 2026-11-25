@@ -238,6 +238,81 @@ async def test_saving_a_vault_key_supersedes_a_matching_launch_key(vault, sessio
     assert credentials.credential_states(session)["openai"] == "saved"
 
 
+@pytest.mark.parametrize("vault_state", ["missing", "same", "different", "unavailable", "unverified"])
+async def test_save_moves_the_current_session_key_only_after_verifying_the_vault(vault, session, monkeypatch, vault_state):
+    binding = credentials._binding("openai", "openai", {})
+    keys = session._session_provider_keys = credentials.SessionProviderKeys()
+    key = "fixture-save-session-key"
+    keys.put(binding, key)
+    if vault_state == "same":
+        vault.put(binding, key)
+    elif vault_state == "different":
+        vault.put(binding, "fixture-existing-vault-key")
+    elif vault_state == "unavailable":
+        vault.unavailable = True
+    elif vault_state == "unverified":
+        monkeypatch.setattr(vault, "lookup", lambda binding: None)
+
+    message = await credentials.handle_credentials(session, "save openai")
+    session._ui.prompt_provider_secret.assert_not_awaited()
+    assert key not in message and "fixture-existing-vault-key" not in message
+    if vault_state in {"missing", "same"}:
+        assert "Saved the session key for openai" in message
+        assert not keys.has(binding) and vault.keys[binding.fingerprint] == key
+        assert credentials.credential_states(session)["openai"] == "saved"
+    else:
+        assert "Saved the session key" not in message
+        assert keys.lookup(binding) == key
+        if vault_state == "different":
+            assert "/auth add openai" in message and vault.keys[binding.fingerprint] == "fixture-existing-vault-key"
+
+
+@pytest.mark.parametrize("route", ["direct", "manifest", "pool", "preset"])
+async def test_background_launch_refuses_session_only_routes_until_the_key_is_saved(vault, session, tmp_path, monkeypatch, route):
+    from wairu.repl.swarm_launch import OperatorSwarmLaunch
+    from wairu.sessions.process_jobs import ProcessJobs
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    binding = credentials._binding("openai", "openai", {})
+    keys = session._session_provider_keys = credentials.SessionProviderKeys()
+    key = "fixture-worker-session-key"
+    keys.put(binding, key)
+    session.session_id = "owner"
+    session.config_path = None
+    session.get_session_info = lambda: {"provider": "openai", "model": "gpt-4.1-mini"}
+    args = '--task "Inspect first file" --task "Inspect second file"'
+    if route == "manifest":
+        manifest = tmp_path / "reviews.json"
+        manifest.write_text(json.dumps({"description": "Review", "prompt_template": "Inspect {{item}}",
+                                        "items": ["first file", "second file"], "model": "openai:gpt-4.1-mini"}))
+        args = "--manifest reviews.json"
+    elif route == "pool":
+        session._llmcore.routing = SimpleNamespace(pools=lambda: {"review": ["openai:gpt-4.1-mini#openai"]})
+        args += " --model pool:review"
+    elif route == "preset":
+        session.config_path = tmp_path / "wairu.toml"
+        session.config_path.write_text('[wairu.swarm.presets.review.workers.reader]\nroute="openai/gpt-4.1-mini"\n')
+        session._grimoire_runtime = object()
+        args += " --preset review"
+
+    calls = []
+
+    def start(jobs, argv, **options):
+        calls.append((argv, options))
+        return {"job_id": options["job_id"]}
+
+    monkeypatch.setattr(ProcessJobs, "start", start)
+    launch = OperatorSwarmLaunch.for_session(session, args)
+    with pytest.raises(ValueError, match=r"session-only keys for openai.* /auth save openai"):
+        launch.queue()
+    assert calls == [] and vault.reads == [] and vault.keys == {}
+
+    assert "Saved the session key" in await credentials.handle_credentials(session, "save openai")
+    assert "Background swarm" in launch.queue()
+    assert len(calls) == 1 and key not in repr(calls)
+
+
 @pytest.mark.parametrize("storage", ["session", "vault", None])
 async def test_picker_can_choose_storage_or_cancel_with_keyring_available(vault, session, storage):
     session._session_provider_keys = credentials.SessionProviderKeys()

@@ -23,8 +23,8 @@ class CredentialError(Exception):
     """A credential operation failed with a message safe to show the operator."""
 
 
-_AUTH_OPERATIONS = frozenset({"add", "session", "remove"})
-_USAGE = "Usage: /auth [list | add PROVIDER | session PROVIDER | remove PROVIDER]. Enter keys only in the hidden prompt."
+AUTH_PROVIDER_OPERATIONS = frozenset({"add", "session", "save", "remove"})
+_USAGE = "Usage: /auth [list | add PROVIDER | session PROVIDER | save PROVIDER | remove PROVIDER]. Enter keys only in the hidden prompt."
 _UNAVAILABLE = (
     "Linux Secret Service is unavailable. Use /auth session, export the provider's key, or unlock the system keyring."
 )
@@ -91,6 +91,9 @@ class SessionProviderKeys:
 
     def __init__(self) -> None:
         self._keys: dict[str, tuple[str, str]] = {}
+
+    def __bool__(self) -> bool:
+        return bool(self._keys)
 
     def put(self, binding: _Binding, key: str) -> None:
         self._keys[binding.instance] = (binding.fingerprint, key)
@@ -524,6 +527,22 @@ def credential_states(session: Any) -> dict[str, str]:
     return {name: source for name, (source, _) in rows.items()}
 
 
+def session_only_providers(session: Any) -> frozenset[str]:
+    """Find effective memory credentials without opening the vault or reading keys."""
+    keys = getattr(session, "_session_provider_keys", None)
+    if not keys:
+        return frozenset()
+    providers = set()
+    for name, settings in _provider_settings(session).items():
+        try:
+            binding = _binding(name, settings["type"], settings)
+        except CredentialError:
+            continue
+        if keys.has(binding) and not _existing_source(binding, settings):
+            providers.add(name)
+    return frozenset(providers)
+
+
 def _list_credentials(providers: dict[str, dict], vault: SecretServiceKeyring, session_keys=None) -> str:
     rows, keyring_message = _credential_rows(providers, vault, session_keys)
     lines = ["Provider credentials"]
@@ -535,6 +554,7 @@ def _list_credentials(providers: dict[str, dict], vault: SecretServiceKeyring, s
     if keyring_message:
         lines.append(keyring_message)
     lines.append("/auth add PROVIDER saves to the keyring. /auth session PROVIDER keeps the key for this run.")
+    lines.append("/auth save PROVIDER saves the current session key to the keyring.")
     lines.append("/auth remove PROVIDER clears the session key and the current destination's vault entry.")
     return "\n".join(lines)
 
@@ -811,12 +831,59 @@ async def _remove_provider_credentials(session: Any, instance: str) -> str:
     return " ".join(messages)
 
 
+async def _save_session_provider_credential(session: Any, instance: str) -> str:
+    from wairu.repl.model_catalog import invalidate_catalog
+
+    keys = getattr(session, "_session_provider_keys", None)
+    try:
+        binding, settings = _require_binding(await asyncio.to_thread(_provider_settings, session), instance)
+        if source := _existing_source(binding, settings):
+            raise CredentialError(f"The {source} credential for {binding.instance} takes precedence.")
+        key = keys.lookup(binding) if keys is not None else None
+        if not key:
+            raise CredentialError(f"No session key for {binding.instance} at the current destination.")
+
+        def persist() -> None:
+            vault = SecretServiceKeyring()
+            vault.persistent_collection()
+            mode = vault.status(binding)
+            if mode == _AMBIGUOUS:
+                raise CredentialError(_DUPLICATE_KEY)
+            if mode == "locked":
+                raise CredentialError("Unlock your system keyring before saving the session key.")
+            if mode == "saved":
+                if vault.lookup(binding) != key:
+                    raise CredentialError(f"A different key is saved for {binding.instance}. Use /auth add {binding.instance} to replace it.")
+                return
+            vault.put(binding, key)
+            if vault.lookup(binding) != key:
+                raise CredentialError("Could not verify the saved key. The session key is still available.")
+
+        await asyncio.to_thread(persist)
+        message = f"Saved the session key for {binding.instance} in the system keyring."
+        try:
+            current, settings = _require_binding(await asyncio.to_thread(_provider_settings, session), instance)
+        except CredentialError:
+            return message + " The session key was kept while provider settings were unavailable."
+        if current != binding:
+            return message + " The provider destination changed while saving."
+        if keys.lookup(binding) != key:
+            return message + " The current session key changed while saving."
+        keys.remove(binding.instance)
+        await invalidate_catalog(session, binding.instance)
+        return message + await _refresh_private_provider(session, current, settings)
+    except CredentialError as exc:
+        return str(exc)
+
+
 async def handle_credentials(session: Any, args: str) -> str:
     """Implement `/auth` using only safe operator-visible messages."""
     fields = args.strip().split()
     listing = fields in ([], ["list"])
-    if not listing and (len(fields) != 2 or fields[0] not in _AUTH_OPERATIONS):
+    if not listing and (len(fields) != 2 or fields[0] not in AUTH_PROVIDER_OPERATIONS):
         return _USAGE
+    if not listing and fields[0] == "save":
+        return await _save_session_provider_credential(session, fields[1])
     if not listing and fields[0] in {"add", "session"}:
         instance = fields[1].lower()
         active = _has_authenticated_client(session, instance)

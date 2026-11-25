@@ -1231,7 +1231,9 @@ choose another budget for that launch. AVUI drafts keep the budget resolved
 when they open. `/status` and `/usage run` show a separate balance when the
 default background-review budget differs from the conversation's budget.
 Detached workers use keys from the environment, configuration, or system
-vault. Use the same `--request-id UUID`
+vault. If a new `/swarm launch` selects a session-only key, use
+`/auth save INSTANCE` to save that key or choose another route.
+Use the same `--request-id UUID`
 for a repeated launch. The worker process checks the assignments against their
 launch digest before admitting it. Inspect startup errors with
 `/jobs read JOB_ID stderr` and recover an admitted interrupted batch with
@@ -4099,6 +4101,10 @@ key is locked, it offers hidden input for this interactive session. Use
 until this Wairu launch exits, including across `/new` and `/resume`. It is
 bound to the configured provider and destination. Exported or configured keys
 take precedence. Wairu passes the in-memory key directly to the provider client.
+Use `/auth save openai` to save the current session key in the system vault
+without re-entering it. Wairu verifies the saved key before releasing the
+in-memory copy. If a different key is already saved for the route, use
+`/auth add openai` to replace it through the hidden prompt.
 
 `/login` rotates the key in the system vault. `/auth session` can replace the
 active key for this launch. Wairu refreshes the affected client at the same
