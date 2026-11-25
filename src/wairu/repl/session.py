@@ -79,6 +79,7 @@ from wairu.tui.components import (
 if TYPE_CHECKING:
     from wairu.repl.route_picker import RouteChoice
     from wairu.repl.startup_route import StartupRoute
+    from wairu.sessions.session_history import SessionSelection
     from wairu.sessions.trace import TraceRecorder
 
 logger = logging.getLogger(__name__)
@@ -351,6 +352,7 @@ class REPLSession:
         self._initialized = False
         self._running = False
         self.fresh_conversation: FreshConversation | None = None
+        self.session_selection: SessionSelection | None = None
         self._turn_count = 0
         self._turn_sequence = 0
         self._tokens_used = 0
@@ -793,6 +795,14 @@ class REPLSession:
         return await asyncio.to_thread(
             pending_interactive, default_journal(), str(Path.cwd().resolve()), self.session_id,
         )
+
+    def select_conversation(self, selection: "SessionSelection") -> None:
+        """Reopen a workspace conversation through the terminal launcher."""
+        if self._pending_attachments:
+            raise ValueError("Clear staged images with /image clear before switching conversations.")
+        if not self._record_coding_turns and getattr(self._ui, "has_waiting_followups", False) is True:
+            raise ValueError("Unrecorded queued prompts belong to this terminal. Use /queue to send or remove them.")
+        self.session_selection = selection
 
     async def start_fresh_conversation(self) -> str | None:
         """Save this conversation and request a new one from the local terminal launcher."""

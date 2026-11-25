@@ -401,7 +401,6 @@ async def _run_interactive(
             if fresh.persona is None and repl_session.active_persona is not None:
                 repl_session.clear_persona()
 
-        selection = None
         if launch_avui:
             from wairu.tui.avui_app import WairuAvui
 
@@ -413,7 +412,7 @@ async def _run_interactive(
                 if fresh.pending_turn is not None:
                     report += f" Pending turn {fresh.pending_turn} remains with that session."
                 av.system(escape(report))
-            selection = await av.run()
+            await av.run()
         elif launch_textual:
             # F2 "Full": hand the initialized session to the Textual app.
             # Imported here (not at module top) so textual stays optional.
@@ -423,7 +422,7 @@ async def _run_interactive(
         else:
             # Run the main REPL loop
             await repl_session.run()
-        return repl_session.fresh_conversation or selection
+        return repl_session.fresh_conversation or repl_session.session_selection
 
     except ConfigurationError as e:
         display_error(f"Configuration error: {e}")

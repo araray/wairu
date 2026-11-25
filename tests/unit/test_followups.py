@@ -117,3 +117,15 @@ async def test_waiting_followups_fence_an_in_place_history_switch(tmp_path, monk
     with pytest.raises(ValueError, match="belong to this conversation"):
         await session.resume_llmcore_session("another-history")
     assert session.llmcore_session_id == "first"
+
+    from wairu.sessions.session_history import SessionSelection
+
+    selected = SessionSelection("second", "latest-turn")
+    if recorded:
+        session.select_conversation(selected)
+        assert session.session_selection == selected
+        assert session.recorded_followup_queue().entries()[0].text == "Prompt for the original conversation"
+    else:
+        with pytest.raises(ValueError, match="Unrecorded queued prompts"):
+            session.select_conversation(selected)
+        assert session.session_selection is None

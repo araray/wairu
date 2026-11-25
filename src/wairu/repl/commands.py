@@ -1073,13 +1073,17 @@ class REPLCommandHandler:
         aliases=("img",),
         help=(
             "Stage an image with /image PATH or submit it with /image PATH MESSAGE.\n"
-            "In AVUI, /image paste reads a clipboard image and /image lists staged images. "
-            "Use /image remove NUMBER or /image clear to change the draft. "
+            "Use /image clear to clear staged images. In AVUI, /image paste reads the clipboard, "
+            "/image lists staged images and /image remove NUMBER removes one. "
             "Queued images require a direct Lite vision route."
         ),
     )
     async def _cmd_image(self, args: str) -> bool:
         """Stage a local image for the next turn (F12)."""
+        if args.strip().casefold() == "clear":
+            self.session.remove_staged_image(None)
+            console.print("Cleared staged images.")
+            return True
         parts = args.strip().split(maxsplit=1)
         if not parts or not parts[0]:
             console.print("[yellow]Usage:[/yellow] /image <path> [message]")
@@ -1290,16 +1294,64 @@ class REPLCommandHandler:
             console.print(f"Conversation fork {result['session_id']} · {result['name']}", markup=False)
         return True
 
+    @command("sessions", help="Browse workspace conversations with /sessions [SEARCH]")
+    async def _cmd_sessions(self, args: str) -> bool:
+        from wairu.sessions.journal import default_journal
+        from wairu.sessions.session_history import browse_sessions
+
+        try:
+            page = await asyncio.to_thread(
+                browse_sessions, default_journal(), str(Path.cwd().resolve()), query=args.strip() or None,
+            )
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            console.print(Text(str(exc), style="yellow"))
+            return True
+        if not page["sessions"]:
+            console.print("No matching recorded conversations in this workspace.")
+            return True
+
+        table = Table(title="Workspace sessions", box=None)
+        table.add_column("Session ID", style="cyan")
+        table.add_column("State")
+        table.add_column("Conversation")
+        for row in page["sessions"]:
+            table.add_row(Text(row["session_id"]), row["state"], Text(row.get("excerpt") or row["title"]))
+        console.print(table)
+        console.print("Use /resume SESSION_ID to reopen.", style="dim")
+        return True
+
     @command(
         "resume",
         help=(
-            "List or resume recent sessions\n"
-            "/resume          List recent llmcore sessions\n"
-            "/resume <n|id>   Re-attach to a session by index or id"
+            "List or reopen conversations\n"
+            "/resume           Browse recorded workspace conversations or list legacy sessions\n"
+            "/resume ID        Reopen a recorded workspace conversation by its session ID\n"
+            "/resume N         Pick a session by index in a legacy REPL"
         ),
     )
     async def _cmd_resume(self, args: str) -> bool:
-        """List recent llmcore sessions or re-attach to one (F2)."""
+        """Reopen a recorded parent or reattach a legacy REPL."""
+        recorded = getattr(self.session, "_record_coding_turns", False) is True
+        if not args and recorded:
+            return await self._cmd_sessions("")
+        if args and (recorded or not args.isdigit()):
+            from wairu.sessions.journal import default_journal
+            from wairu.sessions.session_history import UnknownRecordedSession, select_session
+
+            try:
+                selection = await asyncio.to_thread(
+                    select_session, default_journal(), str(Path.cwd().resolve()), args.strip(),
+                )
+                self.session.select_conversation(selection)
+            except UnknownRecordedSession as exc:
+                if recorded:
+                    console.print(Text(str(exc), style="yellow"))
+                    return True
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                console.print(Text(str(exc), style="yellow"))
+                return True
+            else:
+                return False
         llmcore = getattr(self.session, "_llmcore", None)
         if llmcore is None:
             console.print("[yellow]llmcore not available — cannot list sessions[/yellow]")

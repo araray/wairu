@@ -479,6 +479,40 @@ class TestResumeCommand:
         s._tool_dispatcher = MagicMock()
         return s
 
+    async def test_recorded_resume_uses_the_workspace_parent_and_keeps_staged_images(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        from tests.unit.test_session_history import add_turn
+        from wairu.sessions.journal import default_journal
+        from wairu.sessions.session_history import SessionSelection
+
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.chdir(tmp_path)
+        workspace = str(tmp_path.resolve())
+        journal = default_journal()
+        turn = add_turn(journal, "pending-parent", "Earlier input", workspace=workspace)
+        add_turn(journal, "foreign-parent", "Foreign input", workspace=f"{workspace}/other")
+        s = REPLSession(session_id="current", enable_tui=False, record_turns=True)
+        s._llmcore = MagicMock(list_sessions=AsyncMock(), get_session=AsyncMock())
+        handler = REPLCommandHandler(s)
+
+        assert await handler.handle("/resume") is True
+        output = capsys.readouterr().out
+        assert "pending-parent" in output and "foreign-parent" not in output
+        s._llmcore.list_sessions.assert_not_awaited()
+        assert await handler.handle("/resume foreign-parent") is True
+        assert "Unknown recorded session in this workspace" in capsys.readouterr().out
+        s._llmcore.get_session.assert_not_awaited()
+
+        s._pending_attachments.append({"media_type": "image/png"})
+        assert await handler.handle("/resume pending-parent") is True
+        assert "Clear staged images" in capsys.readouterr().out
+        assert s.session_selection is None
+        assert await handler.handle("/image clear") is True
+        assert await handler.handle("/resume pending-parent") is False
+        assert s.session_selection == SessionSelection("pending-parent", turn)
+        assert s.llmcore_session_id == s.session_id == "current"
+
     @pytest.mark.asyncio
     async def test_resume_lists_sessions_newest_first(
         self, tmp_path, make_mock_llmcore, capsys

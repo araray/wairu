@@ -19,7 +19,7 @@ from avui.widgets import (
     TextWrap,
 )
 
-from wairu.sessions.session_history import SessionSelection, browse_sessions, show_session
+from wairu.sessions.session_history import browse_sessions, select_session, show_session
 
 _PAGE_SIZE = 12
 _TRANSCRIPT_SIZE = 4
@@ -188,8 +188,8 @@ class SessionBrowser(Stack):
             self.tree.focus_manager.request_focus(self.list if self.rows or self.query else self.search, "history-results")
 
     async def _select(self, session_id):
-        current = await asyncio.to_thread(show_session, self.journal, self.workspace, session_id, limit=0)
-        self.reopen(SessionSelection(session_id, current["resume_turn_id"]))
+        selection = await asyncio.to_thread(select_session, self.journal, self.workspace, session_id)
+        self.reopen(selection)
 
     async def _read_transcript(self, session_id, index):
         if self.transcript is not None and index == 0:

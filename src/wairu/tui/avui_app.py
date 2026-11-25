@@ -191,7 +191,6 @@ class WairuAvui:
         self.task_browser = None
         self.session_browser = None
         self.side_chat = None
-        self.session_selection = None
         self.foreground_job_id = None
         self.turn: asyncio.Task | None = None
         self._recorded_turn: _RecordedTurn | None = None
@@ -706,11 +705,12 @@ class WairuAvui:
         elif self.turn is not None and not self.turn.done():
             done(False, "Turn in progress")
             return
-        elif command.split(maxsplit=1)[:1] == ["/sessions"]:
+        elif token == "sessions" or command.casefold() == "/resume":
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
                 return
-            query = command[len("/sessions"):].strip() or None
+            parts = command.split(maxsplit=1)
+            query = parts[1].strip() if len(parts) > 1 else None
             self.inspection = asyncio.create_task(self._open_session_browser(query))
         elif command == "/council" or command.split()[:2] == ["/council", "pick"]:
             read_args = command.split(maxsplit=2)[2:]
@@ -1055,7 +1055,7 @@ class WairuAvui:
 
     @property
     def has_waiting_followups(self):
-        return bool(self.followups.entries)
+        return bool(self.followups.entries) or self._queue_busy()
 
     async def _pause_followups_after_error(self):
         if self._ready_followup() is None and not self._queue_busy():
@@ -1287,7 +1287,7 @@ class WairuAvui:
 
     def _select_session(self, selection):
         if self.session_browser is not None and not self._closing:
-            self.session_selection = selection
+            self.session.select_conversation(selection)
             self.app.stop(reason="open recorded session")
 
     def _job_access(self):
@@ -2475,4 +2475,4 @@ class WairuAvui:
             if self.member_actions:
                 await asyncio.gather(*self.member_actions, return_exceptions=True)
             self.session.attach_ui(None)
-        return self.session_selection
+        return getattr(self.session, "session_selection", None)

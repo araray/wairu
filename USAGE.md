@@ -161,11 +161,14 @@ the original command with its cursor.
 
 #### Find and reopen a recorded conversation
 
-In AVUI, enter `/sessions` to browse this checkout, or `/sessions TEXT` to
-search. Highlight a conversation and press Right to read its saved transcript.
+In AVUI, enter `/resume` or `/sessions` to browse this checkout, or
+`/sessions TEXT` to search. The classic terminal shows workspace results as a
+table. Highlight a conversation in AVUI and press Right to read its saved transcript.
 Left goes to older turns and Right goes back toward the newest. Use Up and
 Down to scroll the text, Esc to return to the list, or Enter to reopen. If the
 conversation has an unfinished turn, Wairu opens its saved recovery point.
+Use `/resume SESSION_ID` to reopen the selected recorded conversation from
+either terminal. Use `/image clear` first if you have staged unsent images.
 
 ```sh
 wairu --continue
@@ -5551,7 +5554,8 @@ message to the agent.
 | `/model [name\|auto]` | | Show / change model; `auto` toggles the [router](#smart-model-router) |
 | `/image <path> [msg]` | `/img` | Attach a local image to your next turn (vision models) |
 | `/persona [...]` | | Manage the active [persona](#personas--skills) |
-| `/resume [n\|id]` | | List recent llmcore sessions or re-attach to one |
+| `/sessions [SEARCH]` | | Browse or search recorded workspace conversations |
+| `/resume [ID]` | | Browse or reopen a recorded conversation. The unrecorded classic REPL also accepts legacy session indexes. |
 | `/tools` | `all`, `explain TOOL`, `search TERMS`, `sources [SOURCE]`, `saved [TURN [SEQUENCE]]` | Inspect live or recorded tool inventories and integration readiness |
 | `/queue [list\|pause\|resume\|remove ID]` | | Manage next-turn prompts in the AVUI terminal |
 | `/cancel` | | Stop the active AVUI turn and pause waiting follow-ups |
@@ -5703,8 +5707,9 @@ Sub-forms:
 /persona use <name>       Apply a persona (prompt / tier / toolset)
 /persona off              Deactivate the current persona
 
-/resume                   List recent sessions
-/resume <n|id>            Re-attach to a session by index or id
+/sessions [SEARCH]        Browse recorded workspace conversations
+/resume                   Open the AVUI browser or list recent sessions in the classic REPL
+/resume SESSION_ID        Reopen a recorded conversation by ID
 
 /memory search <query>    Search stored memories
 /memory explain [query]   Inspect the latest automatic recall or preview a query

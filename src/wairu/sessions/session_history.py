@@ -141,6 +141,10 @@ class SessionSelection:
     turn_id: str | None
 
 
+class UnknownRecordedSession(ValueError):
+    """The session ID does not identify a recorded conversation in this workspace."""
+
+
 def _title_stream(workspace: str, parent: str) -> str:
     return "session-title:" + contract_digest({"workspace": workspace, "parent": parent})
 
@@ -316,7 +320,7 @@ def show_session(journal, workspace: str, parent: str, *, limit: int = 8, cursor
             else:
                 snapshot = db.execute(f"{_PARENT_SNAPSHOT} ORDER BY position DESC LIMIT 1", args).fetchone()
             if snapshot is None:
-                raise ValueError("Unknown recorded session in this workspace")
+                raise UnknownRecordedSession("Unknown recorded session in this workspace")
             through = snapshot["position"]
             args.update(through=through, after=pinned["after"] if pinned else through + 1, limit=limit + 1)
             summary = db.execute(_TURNS + "SELECT * FROM summaries", args).fetchone()
@@ -341,7 +345,12 @@ def show_session(journal, workspace: str, parent: str, *, limit: int = 8, cursor
                 return {**_summary(summary), "turns": selected, "next_cursor": next_cursor}
     except (FileNotFoundError, UninitializedJournal):
         pass
-    raise ValueError("Unknown recorded session in this workspace")
+    raise UnknownRecordedSession("Unknown recorded session in this workspace")
+
+
+def select_session(journal, workspace: str, parent: str) -> SessionSelection:
+    row = show_session(journal, workspace, parent, limit=0)
+    return SessionSelection(row["session_id"], row["resume_turn_id"])
 
 
 def recorded_transcript_ranges(journal, workspace: str, parent: str, session_id: str) -> list[dict]:

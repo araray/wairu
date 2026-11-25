@@ -1,4 +1,4 @@
-"""Reopen two recorded parents from one AVUI terminal."""
+"""Reopen recorded parents from AVUI and the classic terminal."""
 
 import json
 import subprocess
@@ -63,7 +63,8 @@ def test_avui_reopens_settled_history_and_pending_approval_in_place(tmp_path, mo
     script = Script()
     with fixture.serve(script) as endpoint:
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
-        env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1",
+                   PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
         command = [str(Path(sys.executable).with_name("wairu")), "--config", str(tmp_path / "wairu.toml")]
         launch = [*command, "run", "--engine", "lite", "--record-turns", "--tui-backend", "avui",
                   "--provider", "deepseek", "--model", fixture.MODEL, "--session"]
@@ -106,7 +107,7 @@ def test_avui_reopens_settled_history_and_pending_approval_in_place(tmp_path, mo
 
         with Peer([*launch, "starter"], env, workspace, 100, tmp_path / "browser.log") as peer:
             peer.terminal(b"Enter sends")
-            peer.send(b"/sessions\r")
+            peer.send(b"/resume\r")
             peer.terminal(b"Workspace sessions")
             peer.terminal(b"Tab to search")
             peer.send(b"\x1b[C")
@@ -129,13 +130,7 @@ def test_avui_reopens_settled_history_and_pending_approval_in_place(tmp_path, mo
             peer.terminal(continued.encode())
             peer.terminal(b"turn 2")
 
-            peer.send(b"/sessions\r")
-            peer.terminal(b"Workspace sessions")
-            peer.terminal(b"Tab to search")
-            peer.send(b"\x1b[B")
-            peer.send(b"\x1b[B")
-            peer.terminal(b"review \xc2\xb7 ")
-            peer.send(b"\r")
+            peer.send(b"/resume review\r")
             peer.terminal(b"/allow 1")
             assert record.read_text() == "before\n" and script.calls == ["start", "offer", "continue"]
             peer.send(b"/allow 1\r")
@@ -152,4 +147,19 @@ def test_avui_reopens_settled_history_and_pending_approval_in_place(tmp_path, mo
         result = cli("show", "review")
         assert result["state"] == "settled" and result["resume_turn_id"] == pending["resume_turn_id"]
         assert cli("show", "original")["settled_turns"] == 2
+
+        classic = [*command, "run", "--no-tui", "--session", "classic",
+                   "--provider", "deepseek", "--model", fixture.MODEL]
+        with Peer(classic, env, workspace, 45, tmp_path / "classic.log") as peer:
+            peer.terminal(b"wairu [classic]")
+            peer.send(b"/sessions oak-marker\r")
+            peer.terminal(b"Workspace sessions")
+            peer.terminal(b"SESSION_ID")
+            peer.terminal(b"wairu [classic]")
+            peer.send(b"/resume original\r")
+            peer.terminal(continued.encode())
+            peer.terminal(b"wairu [original]")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
+
         assert script.calls == ["start", "offer", "continue", "feedback"] and not script.failures

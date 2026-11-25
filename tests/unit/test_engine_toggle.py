@@ -280,6 +280,7 @@ class TestRunEngineThreading:
 
         class FakeSession:
             fresh_conversation = None
+            session_selection = None
 
             def __init__(self, **kwargs):
                 captured.update(kwargs)
@@ -313,6 +314,7 @@ class TestRunEngineThreading:
 
         class FakeSession:
             fresh_conversation = None
+            session_selection = None
 
             def __init__(self, **kwargs):
                 captured.update(kwargs)

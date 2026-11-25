@@ -307,6 +307,7 @@ class TestRunProviderPinning:
 
         class _FakeREPL:
             fresh_conversation = None
+            session_selection = None
 
             def __init__(self, **kwargs: Any) -> None:
                 captured.update(kwargs)
