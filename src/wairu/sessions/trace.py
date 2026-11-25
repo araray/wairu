@@ -227,6 +227,11 @@ class TraceRecorder:
             except (OSError, RuntimeError):
                 logger.debug("HTTP body writer could not be started")
 
+    def capture_identity(self) -> tuple[str, int, int]:
+        """Identify the file opened by this writer, even if its path is replaced."""
+        info = os.fstat(self._file.fileno())
+        return self._run, info.st_dev, info.st_ino
+
     def _record(self, kind, **fields):
         self._seq += 1
         return {

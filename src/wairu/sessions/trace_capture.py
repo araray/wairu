@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import shlex
+import sqlite3
 import uuid
 from collections.abc import Callable
 from contextlib import asynccontextmanager
@@ -25,7 +26,7 @@ async def capture_recorded_turn(
 
     stem = (f"swarm-{worker['batch']}-{worker['member']}-g{worker['generation']}-i{worker['iteration']}"
             if worker else receipts.id)
-    path = directory / f"{stem}-{uuid.uuid4().hex}.jsonl"
+    path = (directory / f"{stem}-{uuid.uuid4().hex}.jsonl").absolute()
     try:
         recorder = TraceRecorder(
             path, turn_id=receipts.id, provider_attempts=True, trace_context=context,
@@ -44,6 +45,13 @@ async def capture_recorded_turn(
 
     exit_code = 1
     try:
+        if worker is None and receipts.interactive:
+            from wairu.sessions.trace_catalog import remember_capture
+
+            try:
+                await asyncio.to_thread(remember_capture, receipts, path, recorder)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                logger.warning("Could not index private turn trace (%s)", type(exc).__name__)
         if notice is not None:
             notice(f"Private trace {shlex.quote(str(path))}")
         if opened is not None:

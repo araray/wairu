@@ -1459,9 +1459,12 @@ class REPLCommandHandler:
 
     @command(
         "trace", options=("ancestry", "body", "checkpoint", "diff", "effect", "explain", "find", "http", "inputs",
-                          "note", "notes", "queries", "timeline", "tools"),
+                          "latest", "note", "notes", "open", "queries", "recent", "timeline", "tools"),
         help=("Inspect private or shareable traces\n"
               "/trace FILE                        Show the trace\n"
+              "/trace recent                      List captures for this conversation\n"
+              "/trace latest                      Open the most recent capture\n"
+              "/trace open CAPTURE_ID             Open a capture from the list\n"
               "/trace diff FILE LEFT RIGHT         Compare prepared inputs\n"
               "/trace explain FILE [CALL]                     Follow a tool call and its receipts\n"
               "/trace find FILE [FILE ...] --where CONDITION   Search captured attempts\n"
@@ -1475,9 +1478,15 @@ class REPLCommandHandler:
     )
     async def _cmd_trace(self, args: str) -> bool:
         from wairu.sessions.trace import inspect_trace_command
+        from wairu.sessions.trace_catalog import RecordedTrace, conversation_trace
 
         try:
-            console.print(await asyncio.to_thread(inspect_trace_command, args), markup=False, highlight=False)
+            result = await asyncio.to_thread(conversation_trace, args, getattr(self.session, "session_id", None))
+            if isinstance(result, RecordedTrace):
+                result = await asyncio.to_thread(result.show)
+            elif result is None:
+                result = await asyncio.to_thread(inspect_trace_command, args)
+            console.print(result, markup=False, highlight=False)
         except (OSError, ValueError, sqlite3.Error) as exc:
             console.print(str(exc), markup=False, highlight=False)
         return True

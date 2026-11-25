@@ -67,7 +67,8 @@ def test_interactive_capture_leaves_native_sdk_handoff_requests_unchanged(
 
     class Prompt:
         def __init__(self, **kwargs):
-            self.prompts = iter(("Please request a file", "Summarize the verification.", "/quit"))
+            self.prompts = iter(("Please request a file", "Summarize the verification.",
+                                 "/trace recent", "/trace latest", "/quit"))
 
         async def prompt_async(self, label):
             return next(self.prompts)
@@ -94,6 +95,11 @@ def test_interactive_capture_leaves_native_sdk_handoff_requests_unchanged(
             "--provider", provider, "--model", model, *trace_args,
         ])
         assert result.exit_code == 0 and "Checked." in result.output, (result.output, result.exception)
+        if trace_args:
+            assert "Recent traces for this conversation" in result.output
+            assert "Trace closed" in result.output
+        else:
+            assert "No saved trace captures for this conversation" in result.output
         full_input.append(sends[:])
         sends.clear()
     assert full_input[0] == full_input[1] and len(full_input[0]) == 3

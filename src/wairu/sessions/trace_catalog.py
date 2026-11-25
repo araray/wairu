@@ -1,0 +1,97 @@
+"""Locate opt-in recorded turn captures in the conversation that opened them."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+from wairu.sessions.conversation_index import conversation_parent
+from wairu.sessions.journal import UninitializedJournal, default_journal
+from wairu.sessions.trace import format_trace, inspect_trace
+from wairu.sessions.trace_follow import TraceBinding, open_capture, start_trace_follow
+
+_CATEGORY = "trace-capture"
+_OPENED = "capture.opened"
+
+
+def remember_capture(receipts, path, recorder):
+    run, device, inode = recorder.capture_identity()
+    journal = receipts.journal
+    with journal.transaction(write=True) as db:
+        parent = conversation_parent(db, receipts.workspace, receipts.id)
+        if parent is None or parent != receipts.parent:
+            raise ValueError("Trace capture has no recorded conversation")
+        journal.append_in_transaction(
+            db, stream=run, workspace=receipts.workspace, parent=parent, category=_CATEGORY,
+            expected_tail=0, command="open", kind=_OPENED,
+            body={"path": str(path), "turn": receipts.id, "device": device, "inode": inode},
+        )
+
+
+@dataclass(frozen=True)
+class RecordedTrace:
+    path: Path
+    binding: TraceBinding
+    at: str
+
+    def follow(self):
+        try:
+            return start_trace_follow(self.path, binding=self.binding)
+        except OSError:
+            raise ValueError(f"Recorded trace {self.binding.run_id} is unavailable at its saved path") from None
+
+    def show(self):
+        try:
+            with open_capture(self.path, binding=self.binding) as (stream, info):
+                return format_trace(inspect_trace(stream, extent=info.st_size))
+        except OSError:
+            raise ValueError(f"Recorded trace {self.binding.run_id} is unavailable at its saved path") from None
+
+
+def conversation_trace(args: str, conversation: str | None) -> str | RecordedTrace | None:
+    """Handle conversation lookups, leaving explicit file commands to the regular parser."""
+    words = args.split()
+    if not words or words[0] not in ("recent", "latest", "open"):
+        return None
+    action, *params = words
+    run = None
+    if action == "open" and len(params) == 1 and re.fullmatch(r"[0-9a-f]{32}", params[0]):
+        run = params[0]
+    elif action == "open" or params:
+        raise ValueError("Use /trace recent, /trace latest or /trace open CAPTURE_ID")
+    if not conversation:
+        raise ValueError("No open Wairu conversation")
+
+    limit = 10 if action == "recent" else 1
+    workspace = str(Path.cwd().resolve())
+    try:
+        with default_journal().transaction() as db:
+            rows = db.execute(
+                """SELECT s.id,e.at,e.body FROM streams s
+                   JOIN events e ON e.stream=s.id AND e.seq=1 AND e.kind=?
+                   WHERE s.workspace=? AND s.parent=? AND s.category=? AND (? IS NULL OR s.id=?)
+                   ORDER BY e.rowid DESC LIMIT ?""",
+                (_OPENED, workspace, conversation, _CATEGORY, run, run, limit),
+            ).fetchall()
+    except (FileNotFoundError, UninitializedJournal):
+        rows = []
+    if not rows:
+        if run is not None:
+            raise ValueError("Unknown trace capture in this conversation")
+        return ("No saved trace captures for this conversation. "
+                "Start Wairu with --record-turns and --trace-dir DIR to capture new turns.")
+
+    captures = []
+    for row in rows:
+        body = json.loads(row["body"])
+        binding = TraceBinding(row["id"], body["turn"], body["device"], body["inode"])
+        captures.append(RecordedTrace(Path(body["path"]), binding, row["at"]))
+    if action != "recent":
+        return captures[0]
+    lines = [
+        f"{item.binding.run_id}  Turn {item.binding.turn_id}  {item.at}"
+        for item in captures
+    ]
+    return "\n".join(["Recent traces for this conversation", *lines, "Open with /trace latest or /trace open CAPTURE_ID"])

@@ -172,7 +172,12 @@ def test_installed_lite_uses_dependent_steps_with_the_shipped_profile(tmp_path, 
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 
-        with Peer(command, env, workspace, 90, tmp_path / "terminal.log") as peer:
+        launch = command
+        if transport == "profile-stream":
+            captures = tmp_path / "private traces"
+            captures.mkdir()
+            launch = [*command, "run", "--trace-dir", str(captures)]
+        with Peer(launch, env, workspace, 90, tmp_path / "terminal.log") as peer:
             peer.terminal(b"wairu [owner]" if backend == "classic" else b"Enter sends")
             peer.send(b"/status\r")
             peer.terminal(b"Tool loop")
@@ -191,6 +196,11 @@ def test_installed_lite_uses_dependent_steps_with_the_shipped_profile(tmp_path, 
             with Peer([*command, "--continue"], env, workspace, 90, tmp_path / "continued.log") as peer:
                 peer.terminal(b"/allow 1")
                 assert len(script.requests) == before == 2
+                peer.send(b"/trace latest\r")
+                peer.terminal(b"interrupted")
+                peer.send(b"\x1b")
+                peer.terminal(b"/allow 1")
+                assert len(script.requests) == before
                 settle_after_approval(peer)
             with Peer([*command, "run", "--continue"], env, workspace, 90, tmp_path / "replayed.log") as peer:
                 peer.terminal(fixture.FINAL.encode())

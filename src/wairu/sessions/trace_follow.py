@@ -19,14 +19,38 @@ class TraceSourceChanged(ValueError):
     """The path no longer contains the same append-only capture."""
 
 
+@dataclass(frozen=True)
+class TraceBinding:
+    run_id: str
+    turn_id: str
+    device: int
+    inode: int
+
+    def verify(self, stream, info):
+        if (info.st_dev, info.st_ino) != (self.device, self.inode):
+            raise TraceSourceChanged("Recorded trace file was replaced")
+        if os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+            raise TraceSourceChanged("Recorded trace file is no longer private")
+        header = TraceProjection()
+        header.accept_line(stream.readline(_RECORD_LIMIT + 1))
+        if (header.run_id, header.turn_id, header.worker) != (self.run_id, self.turn_id, None):
+            raise TraceSourceChanged("Recorded trace header does not match the saved capture")
+        stream.seek(0)
+
+
 @contextmanager
-def open_capture(path):
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+def open_capture(path, *, binding: TraceBinding | None = None):
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    if binding is not None:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
     try:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode):
             raise ValueError("Choose a regular trace file")
         with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            if binding is not None:
+                binding.verify(stream, info)
             yield stream, info
     finally:
         os.close(descriptor)
@@ -45,12 +69,13 @@ class TraceFollowUpdate:
 class TraceFollower:
     """Keep one projection and byte cursor, with only a short-lived read descriptor."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, binding: TraceBinding | None = None):
         try:
             self.path = path.expanduser().absolute()
         except RuntimeError as exc:
             raise ValueError("Could not expand the trace path") from exc
         self.projection = TraceProjection(include_context=True)
+        self.binding = binding
         self.identity: tuple[int, int] | None = None
         self.header = b""
         self.tail: tuple[int, bytes] | None = None
@@ -60,7 +85,7 @@ class TraceFollower:
         self.published_sequence: int | None = None
 
     def poll(self) -> TraceFollowUpdate:
-        with open_capture(self.path) as (stream, info):
+        with open_capture(self.path, binding=self.binding) as (stream, info):
             identity = (info.st_dev, info.st_ino)
             if self.identity is None:
                 self.identity = identity
@@ -116,6 +141,6 @@ class TraceFollower:
         return "writer status unknown" if held is None else "following"
 
 
-def start_trace_follow(path: Path) -> tuple[TraceFollower, TraceFollowUpdate]:
-    follower = TraceFollower(path)
+def start_trace_follow(path: Path, *, binding: TraceBinding | None = None) -> tuple[TraceFollower, TraceFollowUpdate]:
+    follower = TraceFollower(path, binding=binding)
     return follower, follower.poll()

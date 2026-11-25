@@ -1750,6 +1750,7 @@ class WairuAvui:
 
     async def _inspect_recorded_trace(self, args: str) -> None:
         from wairu.sessions.trace import inspect_trace_command
+        from wairu.sessions.trace_catalog import RecordedTrace, conversation_trace
 
         try:
             action = args.split(maxsplit=1)[:1]
@@ -1759,7 +1760,13 @@ class WairuAvui:
             if action == ["timeline"]:
                 await self._open_trace_timeline(args)
                 return
-            text = await asyncio.to_thread(inspect_trace_command, args)
+            text = await asyncio.to_thread(conversation_trace, args, getattr(self.session, "session_id", None))
+            if isinstance(text, RecordedTrace):
+                follower, first = await asyncio.to_thread(text.follow)
+                self._mount_trace_browser(first.report, follower=follower, update=first)
+                return
+            if text is None:
+                text = await asyncio.to_thread(inspect_trace_command, args)
         except (OSError, ValueError, sqlite3.Error) as exc:
             self._show_report(str(exc), TranscriptStatus.FAILED)
         else:
@@ -1767,26 +1774,28 @@ class WairuAvui:
 
     async def _open_trace_browser(self, args: str) -> None:
         from wairu.sessions.trace_follow import start_trace_follow
-        from wairu.tui.trace_browser import TraceBrowser, read_browser_snapshot
+        from wairu.tui.trace_browser import read_browser_snapshot
 
         parts = shlex.split(args)
         if len(parts) != 2:
             raise ValueError("Usage: /trace browse FILE or /trace follow FILE")
-        workspace = str(Path.cwd().resolve())
         path = Path(parts[1])
-        follower = None
         if parts[0] == "follow":
             follower, first = await asyncio.to_thread(start_trace_follow, path)
-            assert first.report is not None
-            browser = TraceBrowser(first.report, workspace, self._close_trace_browser, follow_state=first.state)
-            if first.terminal:
-                follower = None
+            self._mount_trace_browser(first.report, follower=follower, update=first)
         else:
             report = await asyncio.to_thread(read_browser_snapshot, path)
-            browser = TraceBrowser(report, workspace, self._close_trace_browser)
+            self._mount_trace_browser(report)
+
+    def _mount_trace_browser(self, report, *, follower=None, update=None) -> None:
+        from wairu.tui.trace_browser import TraceBrowser
+
+        assert report is not None
+        browser = TraceBrowser(report, str(Path.cwd().resolve()), self._close_trace_browser,
+                               follow_state=update.state if update else None)
         self._mount_view(browser, browser.selection)
         self.trace_browser = browser
-        if follower is not None:
+        if follower is not None and not update.terminal:
             browser.follow(follower)
 
     async def _open_trace_timeline(self, args: str) -> None:
