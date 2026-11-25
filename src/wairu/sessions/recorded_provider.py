@@ -121,29 +121,31 @@ def _record(journal, workspace, turn_id, sequence, result):
         logger.debug("Recorded provider outcome unavailable (%s)", type(exc).__name__)
 
 
-def provider_outcomes_in(db, turn):
-    if not (attempt := turn.provider_attempt) or not db.execute(
+def provider_outcomes_in(db, turn_id, *, attempt_sequence, step):
+    if not db.execute(
         "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='coding_provider_outcomes'",
     ).fetchone():
         return None
     row = db.execute("SELECT result FROM coding_provider_outcomes WHERE turn_id=? AND attempt_seq=?",
-                     (turn.id, attempt["sequence"])).fetchone()
+                     (turn_id, attempt_sequence)).fetchone()
     if row is None:
         return None
     try:
         result = json.loads(row["result"])
     except (TypeError, ValueError):
         return None
-    if (
-        not isinstance(result, dict) or result.keys() != {"step", "attempt_sequence", "observed_routes", "routes"}
-        or type(result["step"]) is not int or result["step"] != attempt["step"]
-        or type(result["attempt_sequence"]) is not int or result["attempt_sequence"] != attempt["sequence"]
-        or not isinstance(routes := result["routes"], list) or not 0 < len(routes) <= _LIMIT
-        or type(count := result["observed_routes"]) is not int or not len(routes) <= count < 2**63
-        or min(count, _LIMIT) != len(routes) or not all(map(_valid_route, routes))
-    ):
-        return None
-    return result
+    return result if valid_provider_outcome(result, attempt_sequence=attempt_sequence, step=step) else None
+
+
+def valid_provider_outcome(result, *, attempt_sequence, step):
+    return (
+        isinstance(result, dict) and result.keys() == {"step", "attempt_sequence", "observed_routes", "routes"}
+        and type(result["step"]) is int and 0 <= result["step"] == step
+        and type(result["attempt_sequence"]) is int and result["attempt_sequence"] == attempt_sequence
+        and isinstance(routes := result["routes"], list) and 0 < len(routes) <= _LIMIT
+        and type(count := result["observed_routes"]) is int and len(routes) <= count < 2**63
+        and min(count, _LIMIT) == len(routes) and all(map(_valid_route, routes))
+    )
 
 
 def format_route_outcome(route):
@@ -153,3 +155,12 @@ def format_route_outcome(route):
     if "duration_ns" in route:
         parts.append(f"{route['duration_ns'] / 1_000_000_000:.2f}s")
     return " · ".join(parts)
+
+
+def provider_outcome_lines(observed):
+    count = observed["observed_routes"]
+    routes = observed["routes"]
+    if count > len(routes):
+        yield f"Showing the latest {len(routes)} of {count} observed routes."
+    for route in routes:
+        yield f"Provider observation · request #{observed['attempt_sequence']} · {format_route_outcome(route)}"

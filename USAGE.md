@@ -6996,7 +6996,10 @@ view with `await client.turn_tools(turn_id, attempt=sequence)`.
 Each receipt records the ordered tool names prepared for llmcore, definition
 digests, and the catalog policy at that attempt. A later step can show a
 previously deferred tool in the prepared request. The outcome identifies a
-recorded reply, a known no-send, a context rejection, or an unconfirmed attempt.
+recorded reply, a known no-send, a rate limit, a context rejection, or an
+unconfirmed attempt. When available, the same report shows the selected
+attempt's observed provider routes, HTTP status, and timings, even after a
+later retry has succeeded.
 Recorded REPL and ACP turns also include locally observed source readiness.
 For schemas observed at the provider boundary, use the optional native trace.
 

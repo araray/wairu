@@ -11,6 +11,7 @@ from pathlib import Path
 
 from wairu.plugins.mcp_bridge import load_mcp_config, load_mcp_server_configs
 from wairu.sessions.journal import default_journal
+from wairu.sessions.recorded_provider import provider_outcome_lines
 from wairu.sessions.tool_inventory_receipts import read_tool_inventory
 
 
@@ -179,13 +180,15 @@ def _saved_report(session, query: str) -> str:
     if view["attempts"]:
         attempts = " · ".join(f"{row['sequence']} (step {row['step']})" for row in view["attempts"])
         lines.append(f"Attempt receipts · {attempts}{' · …' if view['more_attempts'] else ''}")
+    if view["selected_attempt"] is not None:
+        lines.extend([f"Attempt receipt · {view['selected_attempt']}", f"Attempt outcome · {view['outcome']}"])
+    if observed := view.get("provider_outcome"):
+        lines.extend(provider_outcome_lines(observed))
     if view["state"] == "unobserved":
         return "\n".join([*lines, "No tool inventory was captured for this attempt."])
     inventory = view["inventory"]
     route = inventory["route"]
     lines.extend([
-        f"Attempt receipt · {view['selected_attempt']}",
-        f"Attempt outcome · {view['outcome']}",
         f"Prepared route · {route['provider']}:{route['model']}",
         f"Prepared tools · {inventory['counts']['requested']}",
     ])

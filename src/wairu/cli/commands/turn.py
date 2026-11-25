@@ -92,7 +92,7 @@ def turn_tools(
     attempt: int | None = typer.Option(None, "--attempt", min=1, help="Model-attempt receipt sequence."),
     socket_path: ArtifactSocket = None,
 ) -> None:
-    """Read the saved tool inventory for a recorded model attempt."""
+    """Read a recorded model attempt's tool inventory and provider outcomes."""
     from wairu.host.client import attach_host
     from wairu.host.protocol import HostError
     from wairu.sessions.tool_inventory_receipts import read_tool_inventory

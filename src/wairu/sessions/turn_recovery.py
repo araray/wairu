@@ -7,7 +7,7 @@ from contextlib import suppress
 
 from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
 from wairu.sessions.journal import UninitializedJournal
-from wairu.sessions.recorded_provider import format_route_outcome, provider_outcomes_in
+from wairu.sessions.recorded_provider import provider_outcome_lines, provider_outcomes_in
 from wairu.sessions.recorded_throttle import throttle_retry_status
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.turn_cancellation import cancellation_requested_in
@@ -102,8 +102,9 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
         approvals=approvals, approved=approved, questions=questions, effects=effects,
         context=context, blocked=blocked, settled_tools=len(turn.results),
     )
-    if outcome := provider_outcomes_in(db, turn):
-        snapshot["provider_outcome"] = outcome
+    if attempt := turn.provider_attempt:
+        if outcome := provider_outcomes_in(db, turn.id, attempt_sequence=attempt["sequence"], step=attempt["step"]):
+            snapshot["provider_outcome"] = outcome
     if include_spending and turn.budget_id:
         balance = None
         with suppress(ValueError):
@@ -174,12 +175,7 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
             else:
                 lines.append("The provider reply is unconfirmed.")
     if observed := snapshot.get("provider_outcome"):
-        count = observed["observed_routes"]
-        routes = observed["routes"]
-        if count > len(routes):
-            lines.append(f"Showing the latest {len(routes)} of {count} observed routes.")
-        for route in routes:
-            lines.append(f"Provider observation · request #{observed['attempt_sequence']} · {format_route_outcome(route)}")
+        lines.extend(provider_outcome_lines(observed))
     for row in snapshot.get("approvals", [])[:4]:
         lines.append(f"Approval #{row['sequence']} · step {row['step'] + 1} · {_tool_text(row['tool'])}")
     for row in snapshot.get("approved", [])[:4]:

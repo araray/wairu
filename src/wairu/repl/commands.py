@@ -2043,7 +2043,7 @@ class REPLCommandHandler:
             "Inspect the session tool catalog and explain availability\n"
             "/tools all             Include persona-blocked tools\n"
             "/tools explain TOOL    Show origin, exposure, and approval policy\n"
-            "/tools saved [TURN [ATTEMPT_SEQUENCE]]    Reopen a recorded tool inventory\n"
+            "/tools saved [TURN [ATTEMPT_SEQUENCE]]    Reopen a tool inventory and provider outcomes\n"
             "/tools search TERMS    Search names, sources, and descriptions\n"
             "/tools sources [SOURCE]    Show readiness or one integration's details"
         ),

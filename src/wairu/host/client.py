@@ -241,7 +241,8 @@ class HostClient:
 
     async def turn_tools(self, turn_id: str, *, attempt: int | None = None) -> dict[str, Any]:
         """Read prepared tool definitions and source readiness for a saved model attempt."""
-        from wairu.sessions.tool_inventory_receipts import valid_tool_inventory
+        from wairu.sessions.recorded_provider import valid_provider_outcome
+        from wairu.sessions.tool_inventory_receipts import ATTEMPT_OUTCOMES, valid_tool_inventory
 
         turn = UUID(turn_id).hex
         scope = {"turn_id": turn, **({"attempt": attempt} if attempt is not None else {})}
@@ -256,7 +257,11 @@ class HostClient:
             or state not in ("captured", "unobserved") or (state == "captured" and sequence is None)
             or (state == "captured" and not valid_tool_inventory(inventory))
             or (state == "unobserved" and inventory is not None)
-            or outcome not in ("unconfirmed", "not sent", "reply recorded", "context rejected")
+            or not isinstance(outcome, str) or outcome not in ATTEMPT_OUTCOMES
+            or ("provider_outcome" in view and (
+                type(view.get("selected_step")) is not int
+                or not valid_provider_outcome(view["provider_outcome"], attempt_sequence=sequence, step=view["selected_step"])
+            ))
             or (outcome == "unconfirmed" and result_sequence is not None)
             or (outcome != "unconfirmed" and (
                 sequence is None or type(result_sequence) is not int or not sequence < result_sequence <= tail

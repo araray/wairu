@@ -334,6 +334,7 @@ class TestMCPEndToEnd:
                 peer.terminal(b"contract_changed")
                 assert not calls.exists()
                 peer.send(f"/tools saved {turn['id']} {last}\r".encode())
+                peer.terminal(b"Provider observation")
                 peer.terminal(b"Source readiness")
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=15) == 0

@@ -8,6 +8,7 @@ import re
 from uuid import UUID
 
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.recorded_provider import provider_outcomes_in
 
 _VERSION = 1
 _ROW_LIMIT = 128
@@ -22,6 +23,7 @@ _NOT_SENT = (
     "attempt.undispatched_retry",
 )
 _REPLY = ("attempt.settled", "attempt.reconciled")
+ATTEMPT_OUTCOMES = frozenset({"unconfirmed", "reply recorded", "rate limited", "not sent", "context rejected"})
 
 
 def _label(value: str) -> str:
@@ -183,5 +185,8 @@ def read_tool_inventory(journal, workspace: str, turn_id: str, attempt: int | No
             ):
                 raise ValueError("The tool-inventory receipt failed verification.")
             view.update(state="captured", inventory=inventory)
-        view.update(_selected_outcome(db, turn, selected, body["step"]))
+        step = body["step"]
+        view.update(selected_step=step, **_selected_outcome(db, turn, selected, step))
+        if observation := provider_outcomes_in(db, turn, attempt_sequence=selected, step=step):
+            view["provider_outcome"] = observation
         return view

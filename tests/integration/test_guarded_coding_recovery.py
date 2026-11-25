@@ -632,8 +632,10 @@ def test_recorded_turn_recovers_only_a_proved_capacity_wait(tmp_path, cut):
 @pytest.mark.parametrize("scheduled", [True, False], ids=["scheduled-deepseek", "ungrouped-kimi"])
 def test_headless_retries_an_http_429_on_native_tool_feedback(tmp_path, scheduled):
     from benchmarks import replacement
+    from wairu.host.client import connect_host
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.swarm_scheduling import RouteScheduler
+    from wairu.sessions.tool_inventory_receipts import read_tool_inventory
 
     source = tmp_path / "fixture.py"
     feedback = []
@@ -688,6 +690,21 @@ def test_headless_retries_an_http_429_on_native_tool_feedback(tmp_path, schedule
         assert sum(row["kind"] == "effect.started" for row in events) == 1
         [confirmed] = [row for row in events if row["kind"] == "attempt.throttled_retry"]
         assert confirmed["seq"] == retry["at"]
+        original = confirmed["body"]["attempt_sequence"]
+        rejected = read_tool_inventory(journal, workspace, turn["id"], original)
+        [route] = rejected["provider_outcome"]["routes"]
+        assert rejected["outcome"] == "rate limited" and rejected["outcome_sequence"] == confirmed["seq"]
+        assert (route["instance"], route["status_code"], route["outcome"]) == (provider, 429, "failed")
+        accepted = read_tool_inventory(journal, workspace, turn["id"], rejected["attempts"][-1]["sequence"])
+        assert accepted["selected_step"] == rejected["selected_step"] == 1
+        assert accepted["outcome"] == "reply recorded"
+        assert accepted["provider_outcome"]["routes"][-1]["outcome"] == "returned"
+
+        async def inspect_rejected():
+            async with connect_host(tmp_path, command=(*harness.exe, "host"), env=harness.env, read_only=True) as client:
+                return await client.turn_tools(turn["id"], attempt=original)
+
+        assert asyncio.run(inspect_rejected()) == rejected
 
 
 @pytest.mark.parametrize("before_stream", [True, False], ids=["http-rejection", "stream-error"])
