@@ -341,3 +341,113 @@ async def test_new_endpoint_uses_its_vault_key_with_no_ambient_fallback(tmp_path
             await _create_llmcore(None, "vault-endpoint", "custom-chat")
     assert len(entries) == 1 and script.requests[0]["body"]["model"] == "custom-chat"
     assert len(script.requests) == 1
+
+
+@pytest.mark.parametrize(("adapter", "model"), [("openai", "gpt-4.1-mini"), ("vllm", "custom-chat")])
+async def test_private_keys_rotate_and_log_out_on_the_live_default_route(tmp_path, monkeypatch, capsys, adapter, model):
+    from tests.integration.test_repl_route_picker import setup_workspace
+    from tests.unit.test_provider_credentials import FakeKeyring
+
+    script = Script()
+    authorizations = []
+    keys = ["first-vault-key", "temporary-key", "rotated-vault-key", "restored-vault-key"]
+
+    class Handler(replacement.BaseHTTPRequestHandler):
+        def parse_request(self):
+            parsed = super().parse_request()
+            if parsed and self.command == "POST":
+                authorizations.append(self.headers.get("Authorization"))
+            return parsed
+
+    monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
+    vault = FakeKeyring()
+    monkeypatch.setattr(credentials, "SecretServiceKeyring", lambda: vault)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    dormant_key = "unused-vault-key-for-external-route"
+    private_inputs = iter([*keys[1:], dormant_key])
+
+    async def prompt(_):
+        return next(private_inputs)
+
+    monkeypatch.setattr(credentials, "read_provider_secret", prompt)
+
+    def command_output():
+        output = capsys.readouterr()
+        assert all(key not in output.out + output.err for key in [*keys, dormant_key])
+        return " ".join(output.out.split())
+
+    with replacement.serve(script) as base:
+        instance = "private-route"
+        config = setup_workspace(
+            tmp_path, monkeypatch, base, startup=instance, name=instance, adapter=adapter, model=model,
+        )
+        config.write_text(
+            config.read_text().replace('api_key_env_var="WAIRU_PICKER_FIXTURE_KEY"\n',
+                                       'wairu_auth="key"\nfallback_context_length=16384\n' if adapter == "vllm" else "")
+            + f'[providers.external]\ntype="openai"\nbase_url="{base}/external/v1"\n'
+            'api_key_env_var="WAIRU_PICKER_FIXTURE_KEY"\n'
+        )
+        settings = tomllib.loads(config.read_text())["providers"][instance]
+        binding = credentials._binding(instance, adapter, settings)
+        vault.put(binding, keys[0])
+        session = REPLSession(
+            config_path=config, provider=instance, model=model, enable_tui=False,
+            engine="lite", record_turns=adapter == "openai",
+        )
+        await session.initialize()
+        client = session._llmcore
+        external = client.get_provider("external")
+        session_id = session.session_id
+        first = client.get_provider(instance)
+        try:
+            assert await session._run_cognitive_cycle("Remember the first fixture message.") == "Wairu route verified."
+            first_sdk = first._client
+            await session.process_input(f"/auth session {instance}")
+            assert "provider client has been refreshed" in command_output()
+            second = client.get_provider(instance)
+            assert second is not first and first_sdk.is_closed()
+            assert vault.keys == {binding.fingerprint: keys[0]}
+            assert await session._run_cognitive_cycle("Use the temporary key.") == "Wairu route verified."
+
+            second_sdk = second._client
+            await session.process_input(f"/login {instance}")
+            assert "provider client has been refreshed" in command_output()
+            assert not session._session_provider_keys.has(binding)
+            assert second_sdk.is_closed()
+            assert await session._run_cognitive_cycle("Use the replacement key.") == "Wairu route verified."
+
+            third_sdk = client.get_provider(instance)._client
+            await session.process_input(f"/logout {instance}")
+            report = command_output()
+            assert f"Released the active {instance} client" in report and not vault.keys
+            assert third_sdk.is_closed() and instance not in client.get_available_providers()
+            assert f"Use /login {instance}" in await session._run_cognitive_cycle("No network request should occur.")
+            assert len(script.requests) == 3 and not await session._pending_recorded_turn()
+
+            await session.process_input(f"/login {instance}")
+            assert "This provider is ready for the next request" in command_output()
+            assert await session._run_cognitive_cycle("Use the restored key.") == "Wairu route verified."
+            assert session._llmcore is client and session.session_id == session_id
+            assert session.get_session_info()["provider"] == instance and session.model == model
+
+            await session.process_input("/login external")
+            assert "configured credential source still takes precedence" in command_output()
+            await session.process_input("/logout external")
+            assert "environment credential remains available" in command_output()
+            assert client.get_provider("external") is external and not external._client.is_closed()
+
+            vault.unavailable = True
+            await session.process_input(f"/logout {instance}")
+            report = command_output()
+            assert "Vault removal could not be confirmed" in report
+            assert f"Released the active {instance} client" in report
+            assert await session._run_cognitive_cycle("The unavailable vault should not send this.") != "Wairu route verified."
+            assert vault.keys == {binding.fingerprint: keys[-1]}
+        finally:
+            await client.close()
+    assert authorizations == [f"Bearer {key}" for key in keys]
+    last_messages = script.requests[-1]["body"]["messages"]
+    assert any("Remember the first fixture message." in message["content"] for message in last_messages)
+    assert not script.failures
+    command_output()
+    assert all(key not in config.read_text() for key in [*keys, dormant_key])

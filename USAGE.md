@@ -3727,11 +3727,19 @@ until this Wairu launch exits, including across `/new` and `/resume`. It is
 bound to the configured provider and destination. Exported or configured keys
 take precedence. Wairu passes the in-memory key directly to the provider client.
 
+`/login` rotates the key in the system vault. `/auth session` can replace the
+active key for this launch. Wairu refreshes the affected client at the same
+destination and keeps the selected model and conversation. A new vault key
+supersedes a session key for that destination. If the provider cannot open
+with the new credential, the previous client stays released.
+
 `/logout openai` and `/auth remove openai` forget the launch's session key
-and remove the vault entry for the current destination. Environment and
-configuration keys retain their own precedence. If a client is already
-loaded, reopen Wairu to release its current key. Saving a new vault key
-replaces the session key for that destination when Wairu next opens the client.
+and remove the vault entry for the current destination. Wairu releases the
+affected client, including the launch's default provider. Use `/login` to
+restore access in the same conversation or switch with `/provider`.
+Environment and configuration keys retain their precedence. Wairu reports
+an unconfirmed vault deletion separately from releasing the active client.
+If you edit a provider's destination during a launch, reopen Wairu to apply it.
 If a matching entry exists in another keyring collection, Wairu asks you to
 resolve the conflict or enter a session key. Removal targets the default collection.
 

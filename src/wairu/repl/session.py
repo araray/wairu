@@ -1620,6 +1620,14 @@ class REPLSession:
                 set, THIS turn runs on the routed (provider, model) instead
                 of the session defaults.
         """
+        from wairu.credentials import released_provider_needs_key
+
+        if not self.recorded_pool_name and (released := released_provider_needs_key(
+            self._llmcore, route.provider if route is not None else self.provider,
+        )):
+            return _UnavailableReply(
+                f"Provider {released} needs a credential. Use /login {released} or choose another with /provider."
+            )
         # F4: COMPLEX turns can route through the streaming Darwin engine
         # ([wairu.darwin] repl_routing, default OFF).  ``None`` means
         # "handle normally" — gate off, turn not complex, or Darwin
@@ -3334,18 +3342,28 @@ class REPLSession:
         from llmcore.api import LLMCore
 
         from wairu.config import llmcore_config_path
-        from wairu.credentials import check_selected_provider_key, llmcore_credential_options
+        from wairu.credentials import (
+            check_selected_provider_key,
+            llmcore_credential_options,
+            mark_private_provider_credentials,
+        )
 
         overrides = {
             f"llmcore.default_{key}": value
             for key, value in (("provider", provider), ("model", model)) if value
         }
+        bindings = {}
+        credentials = llmcore_credential_options(
+            LLMCore.create, session_keys=self._session_provider_keys, resolved_bindings=bindings,
+        )
         client = await LLMCore.create(
             config_file_path=llmcore_config_path(self.config_path),
             config_overrides=overrides or None,
             **self._grimoire_runtime.llmcore_options(),
-            **llmcore_credential_options(LLMCore.create, session_keys=self._session_provider_keys),
+            **credentials,
         )
+        mark_private_provider_credentials(client, bindings)
+        client._wairu_tracks_private_credentials = bool(credentials)
         return await check_selected_provider_key(client, provider)
 
     async def _ensure_provider_ready(self, provider: str) -> bool:
@@ -3356,18 +3374,25 @@ class REPLSession:
             compatible_provider_needs_key,
             llmcore_credential_options,
             load_compatible_provider_key,
+            mark_private_provider_credentials,
         )
 
         ensure = getattr(self._llmcore, "ensure_configured_provider", None)
         if not callable(ensure):
             return False
+        bindings = {}
         resolver = llmcore_credential_options(
-            LLMCore.create, session_keys=self._session_provider_keys,
+            LLMCore.create, session_keys=self._session_provider_keys, resolved_bindings=bindings,
         ).get("provider_api_key_resolver")
         if (provider in self._llmcore.get_available_providers()
                 and compatible_provider_needs_key(self._llmcore.get_provider(provider))):
-            return await load_compatible_provider_key(self._llmcore, provider, resolver)
-        return ensure(provider, api_key_resolver=resolver)
+            loaded = await load_compatible_provider_key(self._llmcore, provider, resolver)
+        else:
+            loaded = ensure(provider, api_key_resolver=resolver)
+        if loaded:
+            mark_private_provider_credentials(self._llmcore, bindings)
+            return not compatible_provider_needs_key(self._llmcore.get_provider(provider))
+        return False
 
     def _read_effective_config(self) -> dict[str, Any]:
         from wairu.config.resolver import resolve_config

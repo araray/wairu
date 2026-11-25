@@ -13,7 +13,7 @@ import subprocess
 import sys
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from ipaddress import ip_address
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -75,7 +75,7 @@ class _Binding:
     provider_type: str
     fingerprint: str
     origins: tuple[str, ...]
-    env_names: tuple[str, ...]
+    env_names: tuple[str, ...] = field(compare=False)
 
     @property
     def attributes(self) -> tuple[str, ...]:
@@ -300,7 +300,10 @@ def _existing_source(binding: _Binding, settings: Mapping[str, Any]) -> str | No
     return None
 
 
-def llmcore_credential_options(create: Any, *, session_keys: SessionProviderKeys | None = None) -> dict[str, Any]:
+def llmcore_credential_options(
+    create: Any, *, session_keys: SessionProviderKeys | None = None,
+    resolved_bindings: dict[str, _Binding] | None = None,
+) -> dict[str, Any]:
     """Pass the private-store resolver when the installed llmcore supports it."""
     if "provider_api_key_resolver" not in inspect.signature(create).parameters:
         return {}
@@ -316,6 +319,8 @@ def llmcore_credential_options(create: Any, *, session_keys: SessionProviderKeys
         if _existing_source(binding, settings):
             return None
         if session_keys is not None and (key := session_keys.lookup(binding)):
+            if resolved_bindings is not None:
+                resolved_bindings[instance] = binding
             return key
         if available is False:
             return None
@@ -327,9 +332,12 @@ def llmcore_credential_options(create: Any, *, session_keys: SessionProviderKeys
                 return None
             available = True
         try:
-            return vault.lookup(binding)
+            key = vault.lookup(binding)
         except CredentialError:
             return None
+        if key and resolved_bindings is not None:
+            resolved_bindings[instance] = binding
+        return key
 
     return {"provider_api_key_resolver": resolve}
 
@@ -565,6 +573,71 @@ def _has_authenticated_client(session, name: str) -> bool:
     )
 
 
+def mark_private_provider_credentials(client, bindings: Mapping[str, _Binding]) -> None:
+    """Record the source on the adapter that received the private key."""
+    if bindings:
+        for name in bindings.keys() & set(client.get_available_providers()):
+            client.get_provider(name)._wairu_private_key_binding = bindings[name]
+
+
+def _private_provider_binding(session, name: str) -> _Binding | None:
+    if _has_authenticated_client(session, name):
+        return getattr(session._llmcore.get_provider(name), "_wairu_private_key_binding", None)
+    return None
+
+
+async def _release_private_provider(session, binding: _Binding) -> bool:
+    client = session._llmcore
+    name = binding.instance
+    manager = getattr(client, "_provider_manager", None)
+    # llmcore's unregister_instance refuses the configured default. Keep its
+    # default name and routing graph, but remove this exact adapter from lookup.
+    providers = getattr(manager, "_providers", None)
+    if not isinstance(providers, dict):
+        return False
+    adapter = providers.get(name)
+    if getattr(adapter, "_wairu_private_key_binding", None) != binding:
+        return False
+    del providers[name]
+    released = getattr(client, "_wairu_released_private_providers", set())
+    released.add(name)
+    client._wairu_released_private_providers = released
+    try:
+        await adapter.close()
+    except Exception:
+        # The adapter is already out of the dispatch registry. SDK teardown
+        # diagnostics may include sensitive transport details.
+        pass
+    return True
+
+
+def released_provider_needs_key(client, name: str | None) -> str | None:
+    """Keep a released route from silently resolving to an alias or placeholder."""
+    released = getattr(client, "_wairu_released_private_providers", None)
+    if not released:
+        return None
+    if name is None:
+        name = getattr(client._provider_manager, "_default_provider_name", None)
+    if name in released:
+        if name not in client.get_available_providers() or compatible_provider_needs_key(client.get_provider(name)):
+            return name
+    return None
+
+
+async def _refresh_private_provider(session, binding: _Binding, settings) -> str:
+    name = binding.instance
+    if not _has_authenticated_client(session, name):
+        return ""
+    active = _private_provider_binding(session, name)
+    if active is None and _existing_source(binding, settings):
+        return ""
+    if active != binding or not await _release_private_provider(session, active):
+        return " Reopen Wairu to refresh the existing provider client."
+    if await session._ensure_provider_ready(name):
+        return " The provider client has been refreshed."
+    return " The previous client was released. The provider could not be loaded in this session."
+
+
 async def check_selected_provider_key(client, provider):
     """Validate an explicitly selected endpoint before the host can send a prompt."""
     if provider is not None and provider in client.get_available_providers():
@@ -618,7 +691,8 @@ async def _register_session_key(session, binding: _Binding, settings) -> tuple[b
         raise CredentialError("Session keys require the local terminal REPL or AVUI.")
     if source := _existing_source(binding, settings):
         raise CredentialError(f"The {source} credential for {binding.instance} takes precedence.")
-    if _has_authenticated_client(session, binding.instance):
+    if (_has_authenticated_client(session, binding.instance)
+            and _private_provider_binding(session, binding.instance) != binding):
         raise CredentialError("This provider already has an active client. Reopen Wairu to enter a different key.")
     key = await _read_key(
         session, f"Enter session-only key for {binding.instance} ({binding.destination}): ",
@@ -626,14 +700,16 @@ async def _register_session_key(session, binding: _Binding, settings) -> tuple[b
     if binding.provider_type == "vllm" and key == "EMPTY":
         raise CredentialError("Enter the API key required by this endpoint.")
     current, current_settings = _require_binding(await asyncio.to_thread(_provider_settings, session), binding.instance)
-    if (current.fingerprint != binding.fingerprint or _existing_source(current, current_settings)
-            or _has_authenticated_client(session, binding.instance)):
+    if (current != binding or _existing_source(current, current_settings)
+            or (_has_authenticated_client(session, binding.instance)
+                and _private_provider_binding(session, binding.instance) != binding)):
         raise CredentialError("Provider settings changed while entering the key. Select the provider again.")
     keys.put(binding, key)
     from wairu.repl.model_catalog import invalidate_catalog
 
     invalidate_catalog(session, binding.instance)
-    return True, f"Key available for {binding.instance} in this interactive session."
+    suffix = await _refresh_private_provider(session, binding, settings)
+    return True, f"Key available for {binding.instance} in this interactive session.{suffix}"
 
 
 async def register_provider_credential(
@@ -683,6 +759,7 @@ async def register_provider_credential(
             keys.remove(binding.instance)
         invalidate_catalog(session, binding.instance)
         suffix = " The configured credential source still takes precedence." if _existing_source(current, current_settings) else ""
+        suffix += await _refresh_private_provider(session, current, current_settings)
         return True, f"Saved the credential for {binding.instance} in the system keyring.{suffix}"
     except CredentialError as exc:
         return False, str(exc)
@@ -694,24 +771,40 @@ async def _remove_provider_credentials(session: Any, instance: str) -> str:
     instance = instance.lower()
     keys = getattr(session, "_session_provider_keys", None)
     messages = []
-    if keys is not None and keys.remove(instance):
+    active = _private_provider_binding(session, instance)
+    removed_session_key = keys is not None and keys.remove(instance)
+    if removed_session_key:
         invalidate_catalog(session, instance)
         messages.append(f"Removed the session key for {instance}.")
+    binding = None
     try:
         binding, settings = _require_binding(await asyncio.to_thread(_provider_settings, session), instance)
         if await asyncio.to_thread(SecretServiceKeyring().remove, binding):
             invalidate_catalog(session, instance)
             messages.append(f"Removed the saved credential for {instance}.")
     except CredentialError as exc:
-        if not messages:
+        if not messages and (active is None or active != binding):
             return str(exc)
         messages.append(f"Vault removal could not be confirmed. {exc}")
     else:
-        if not messages:
+        if not messages and (active is None or active != binding):
             return f"No Wairu-managed credential for {instance} at the current destination."
         if source := _existing_source(binding, settings):
             messages.append(f"The {source} credential remains available.")
-    if _has_authenticated_client(session, instance):
+    if active is not None and (active == binding or removed_session_key):
+        if await _release_private_provider(session, active):
+            invalidate_catalog(session, instance)
+            messages.append(f"Released the active {instance} client.")
+            if active == binding and _existing_source(binding, settings):
+                if await session._ensure_provider_ready(instance):
+                    messages.append("The provider now uses its configured credential source.")
+        else:
+            messages.append("Reopen Wairu to stop using the current provider client.")
+    elif active is not None:
+        messages.append("The active client uses the previous destination. Reopen Wairu to use the current settings.")
+    elif messages and _has_authenticated_client(session, instance) and not getattr(
+        session._llmcore, "_wairu_tracks_private_credentials", False,
+    ):
         messages.append("Reopen Wairu to stop using the current provider client.")
     return " ".join(messages)
 
@@ -724,6 +817,7 @@ async def handle_credentials(session: Any, args: str) -> str:
         return _USAGE
     if not listing and fields[0] in {"add", "session"}:
         instance = fields[1].lower()
+        active = _has_authenticated_client(session, instance)
         saved, message = await register_provider_credential(session, instance, session_only=fields[0] == "session")
         if not saved:
             return message
@@ -737,9 +831,11 @@ async def handle_credentials(session: Any, args: str) -> str:
             except ValueError:
                 return message + " Use /provider to select it when ready."
             return message + f" Using {route.provider}/{route.model}."
-        if _has_authenticated_client(session, instance):
-            return message + " Reopen Wairu to refresh the existing provider client."
+        if active:
+            return message
         if await session._ensure_provider_ready(instance):
+            if getattr(session, "provider", None) == instance:
+                return message + " This provider is ready for the next request."
             return message + " You can select this provider with /provider now."
         return message + " The provider could not be loaded in this session."
     if not listing:
