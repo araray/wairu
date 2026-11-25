@@ -11,7 +11,12 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from wairu.sessions.journal import UninitializedJournal, contract_digest
-from wairu.sessions.swarm_continuations import current_member, member_ref
+from wairu.sessions.swarm_continuations import (
+    continuation_records,
+    continued_source_pins,
+    current_member,
+    member_ref,
+)
 from wairu.sessions.swarm_routes import MemberRoute, manifest_routes, pool_grant, split_route
 
 _FIELDS = {
@@ -117,9 +122,10 @@ class OperatorSubmission:
     tower_plan: dict | None = None
     readers: dict | None = None
     destinations: dict | None = None
+    source_pins: list | None = None
 
     @classmethod
-    def bind(cls, workspace, request_id, args, budget, *, readers=None, destinations=None):
+    def bind(cls, workspace, request_id, args, budget, *, readers=None, destinations=None, source_pins=None):
         key = uuid.UUID(request_id).hex if request_id is not None else uuid.uuid4().hex
         batch = contract_digest({"parent": operator_parent(workspace), "request_id": key})[:32]
         ordered = {**args}
@@ -128,13 +134,16 @@ class OperatorSubmission:
         request = {"arguments": ordered, "budget": budget}
         if readers is not None:
             request.update(readers=readers, destinations=destinations)
-        return cls(batch, contract_digest(request), readers=readers, destinations=destinations)
+        if source_pins is not None:
+            request["source_pins"] = source_pins
+        return cls(batch, contract_digest(request), readers=readers, destinations=destinations, source_pins=source_pins)
 
     def record(self):
         if self.tower_plan is not None:
             return {"version": 2, "sha256": self.sha256, "tower": self.tower_plan}
         if self.readers is not None:
-            return {"version": 3, "sha256": self.sha256, "readers": self.readers, "destinations": self.destinations}
+            return {"version": 3, "sha256": self.sha256, "readers": self.readers, "destinations": self.destinations,
+                    **({"source_pins": self.source_pins} if self.source_pins is not None else {})}
         return {"version": 1, "sha256": self.sha256}
 
 
@@ -156,8 +165,8 @@ def operator_admission(body, workspace):
         validate_launch(body, workspace, marker)
         return marker
     if (not isinstance(marker, dict) or type(marker.get("version")) is not int or marker["version"] not in (1, 3)
-            or marker.keys() != ({"version", "sha256", "readers", "destinations"}
-                                 if marker["version"] == 3 else {"version", "sha256"})
+            or marker.keys() - ({"source_pins"} if marker["version"] == 3 else set())
+               != ({"version", "sha256", "readers", "destinations"} if marker["version"] == 3 else {"version", "sha256"})
             or not isinstance(marker["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", marker["sha256"])
             or body.get("session_id") != operator_parent(workspace)
             or not body.get("member_routes") or not (body.get("worker_checkpoint") or body.get("worker_transport"))
@@ -174,6 +183,8 @@ def operator_admission(body, workspace):
                 or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value) for value in destinations.values())
                 or any(route.destination_revision and route.destination_revision != destinations[route.grant] for route in routes)):
             raise ValueError("The background swarm differs from its admitted destinations")
+        if marker.get("source_pins", []) != continued_source_pins(continuation_records(body)):
+            raise ValueError("The background swarm differs from its approved continuation sources")
     return marker
 
 
@@ -236,17 +247,28 @@ def continuation_routes(journal, workspace, instructions):
     return [_operator_worker(journal, workspace, worker)[1].grant for worker in instructions]
 
 
-def follow_budget(journal, workspace, args, request_id):
-    """Inherit the current worker's budget or reuse the original budget of a repeated request."""
+def bind_operator_follow(journal, workspace, args, request_id):
+    """Bind a follow-up to the saved scope without resolving an already admitted request again."""
     if request_id is not None:
         batch = OperatorSubmission.bind(workspace, request_id, args, None).batch
         if replay := operator_manifest(journal, workspace, batch):
-            return replay.get("budget_id")
+            marker = replay["operator_submission"]
+            budget = replay.get("budget_id")
+            return budget, OperatorSubmission.bind(
+                workspace, request_id, args, budget, readers=marker.get("readers"),
+                destinations=marker.get("destinations"), source_pins=marker.get("source_pins"),
+            )
     worker, = args["resume_agent_ids"]
     opening, _ = _operator_worker(journal, workspace, worker)
-    if opening["operator_submission"]["version"] != 1:
+    if opening["operator_submission"]["version"] == 2:
         raise ValueError("Use a read-only operator review worker with swarm follow")
-    return opening.get("budget_id")
+    if opening["operator_submission"]["version"] == 3:
+        from wairu.sessions.swarm_follow_up import scoped_follow_up
+
+        follow = scoped_follow_up(journal, workspace, args["resume_agent_ids"])
+        return follow.budget, follow.submission(workspace, request_id, args)
+    budget = opening.get("budget_id")
+    return budget, OperatorSubmission.bind(workspace, request_id, args, budget)
 
 
 def workspace_reader_roots(config, workspace):

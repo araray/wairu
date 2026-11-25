@@ -12,8 +12,8 @@ from wairu.sessions.managed_jobs import MANAGED_ADOPTED, START_MANAGED_JOB
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS
 from wairu.sessions.process_jobs import (
     JOB_WAIT_TOOLS,
-    START_SWARM_REVIEW,
     START_TERMINAL,
+    SWARM_JOB_START_TOOLS,
     SWARM_REVIEW_RECONCILED,
     TERMINAL_ADOPTED,
 )
@@ -149,7 +149,7 @@ def _reconciled(kind, body, sequence):
             if not isinstance(payload, dict) or not isinstance(payload.get("generation"), str):
                 raise ValueError("Recovery receipt lacks a managed job admission")
             disposition = "Saved Docker admission reused"
-        elif tool == START_SWARM_REVIEW and result.get("recovery") == SWARM_REVIEW_RECONCILED and step is not None:
+        elif tool in SWARM_JOB_START_TOOLS and result.get("recovery") == SWARM_REVIEW_RECONCILED and step is not None:
             payload = result.get("result")
             if not isinstance(payload, dict) or not all(isinstance(payload.get(key), str) for key in ("job_id", "batch_id")):
                 raise ValueError("Recovery receipt lacks a swarm admission")
@@ -230,7 +230,7 @@ def verify_effect_link(event, link):
     payload = result.get("result")
     if name == START_MANAGED_JOB and result.get("success") is True and approval and approval.get("managed_job"):
         detail["disposition"] = "Docker job admitted"
-    if (name == START_SWARM_REVIEW and isinstance(payload, dict) and result.get("success") is True
+    if (name in SWARM_JOB_START_TOOLS and isinstance(payload, dict) and result.get("success") is True
             and approval and approval.get("swarm_job")):
         detail.update(disposition="Swarm review admitted", job_id=payload["job_id"], batch_id=payload["batch_id"])
     if name in JOB_WAIT_TOOLS and isinstance(payload, dict) and payload.get("interrupted") == "steering":

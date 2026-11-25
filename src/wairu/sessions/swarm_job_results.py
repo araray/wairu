@@ -42,6 +42,7 @@ def _selected_status(journal, jobs, job_id, binding, generation, members):
         result = member.get("result") or {}
         report["members"].append({
             "ordinal": ordinal, "generation": member.get("generation", 1), "state": member["state"],
+            "agent_id": member["agent_id"],
             **{key: clip_swarm_text(result[key], cap) for key, cap in (("summary", 1536), ("recovery_state", 128))
                if isinstance(result.get(key), str) and result[key]},
         })

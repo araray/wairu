@@ -22,12 +22,14 @@ from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJourna
 START_JOB = "start_job"
 START_CODE_INDEX = "start_code_index"
 START_SWARM_REVIEW = "start_swarm_review"
+FOLLOW_SWARM_REVIEW = "follow_swarm_review"
 START_TERMINAL = "start_terminal"
 TERMINAL_CONTROL_TOOLS = frozenset({"send_terminal", "signal_terminal"})
 TERMINAL_TOOLS = TERMINAL_CONTROL_TOOLS | {START_TERMINAL}
 TERMINAL_ADOPTED = "terminal_admission_reused"
 SWARM_REVIEW_RECONCILED = "swarm_review_admission_reconciled"
-JOB_START_TOOLS = frozenset({START_JOB, START_CODE_INDEX, START_TERMINAL, START_SWARM_REVIEW})
+SWARM_JOB_START_TOOLS = frozenset({START_SWARM_REVIEW, FOLLOW_SWARM_REVIEW})
+JOB_START_TOOLS = SWARM_JOB_START_TOOLS | {START_JOB, START_CODE_INDEX, START_TERMINAL}
 WAIT_JOBS = "wait_jobs"
 WAIT_SWARM = "wait_swarm"
 JOB_WAIT_TOOLS = frozenset({WAIT_JOBS, WAIT_SWARM})
@@ -339,6 +341,20 @@ class ProcessJobs:
         except FileNotFoundError:
             pass
         raise JobError("Use a background swarm job ID owned by this conversation")
+
+    def owns_swarm_review(self, batch, digest):
+        if self.owner is None:
+            return False
+        try:
+            with self._db() as db:
+                if not any(row["name"] == "swarm_review" for row in db.execute("PRAGMA table_info(local_jobs)")):
+                    return False
+                return db.execute("""
+                    SELECT 1 FROM local_jobs WHERE workspace=? AND owner=? AND swarm_review IS NOT NULL
+                    AND json_extract(swarm_review,'$.batch')=? AND json_extract(swarm_review,'$.sha256')=? LIMIT 1
+                """, (self.workspace, self.owner, batch, digest)).fetchone() is not None
+        except FileNotFoundError:
+            return False
 
     def inspect_many(self, job_ids):
         try:

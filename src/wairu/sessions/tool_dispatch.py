@@ -121,8 +121,8 @@ from wairu.sessions.process_jobs import (
     JOB_WAIT_TOOLS,
     MAX_JOB_WAIT_SECONDS,
     START_CODE_INDEX,
-    START_SWARM_REVIEW,
     START_TERMINAL,
+    SWARM_JOB_START_TOOLS,
     SWARM_REVIEW_RECONCILED,
     TERMINAL_ADOPTED,
     TERMINAL_CONTROL_TOOLS,
@@ -549,7 +549,7 @@ def _historical_coding_catalogs(advertised, system_prompt, job_waits):
     from wairu.plugins.registry import format_tool_for_prompt
 
     catalogs = [(advertised, system_prompt)]
-    new_jobs = [td for td in advertised if td.name in (START_CODE_INDEX, START_SWARM_REVIEW)
+    new_jobs = [td for td in advertised if td.name in SWARM_JOB_START_TOOLS | {START_CODE_INDEX}
                 and _native_job_plugin(td, td.name)]
     terminal = tuple(td for td in advertised if td.name in TERMINAL_TOOLS and _native_job_plugin(td, td.name))
     managed = tuple(td for td in advertised if td.name in MANAGED_JOB_TOOLS and _native_managed_plugin(td))
@@ -669,7 +669,7 @@ def _recorded_swarm_job_store(definition, receipts, hooks):
     if (receipts is None or not receipts.interactive or definition is None or not definition.requires_approval
             or (hooks and (hooks.has_pre_tool or hooks.has_post_tool))):
         return None
-    jobs = _recorded_job_store(definition, receipts, START_SWARM_REVIEW)
+    jobs = _recorded_job_store(definition, receipts, definition.name)
     expected = receipts.journal.path.parent / "process-jobs" / receipts.journal.path.name
     return jobs if jobs and jobs.journal.path == expected else None
 
@@ -2219,7 +2219,7 @@ class ToolDispatcher:
             )
         ]
         tool_entries = [(td, source) for td, source in tool_entries
-                        if td.name != START_SWARM_REVIEW or not _native_job_plugin(td, START_SWARM_REVIEW)
+                        if td.name not in SWARM_JOB_START_TOOLS or not _native_job_plugin(td, td.name)
                         or (source is None and self.coding_loop and _recorded_swarm_job_store(td, receipts, self._hooks))]
         job_waits = [td for td, source in tool_entries if source is None and td.name in JOB_WAIT_TOOLS
                      and _native_job_plugin(td, td.name)]
@@ -4062,7 +4062,7 @@ class ToolDispatcher:
                 if jobs is None or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool)):
                     raise UnsettledTurn("outcome_unknown", "Current policy blocks background job reconciliation")
                 try:
-                    if call["name"] == START_SWARM_REVIEW:
+                    if call["name"] in SWARM_JOB_START_TOOLS:
                         from wairu.sessions.swarm_job_launch import read_review_launch
 
                         launch = read_review_launch(receipts, step, call, receipts.approvals[key].get("swarm_job"))
@@ -4077,7 +4077,7 @@ class ToolDispatcher:
                 result = {"tool_name": call["name"], "call_id": call_id, "success": True, "result": admitted}
                 if call["name"] == START_TERMINAL:
                     result["recovery"] = TERMINAL_ADOPTED
-                elif call["name"] == START_SWARM_REVIEW:
+                elif call["name"] in SWARM_JOB_START_TOOLS:
                     result["recovery"] = SWARM_REVIEW_RECONCILED
                 elif self._recorder:
                     self._recorder.receipt("effect.reconciled", receipts.effect_sequences[key])
@@ -4359,7 +4359,7 @@ class ToolDispatcher:
             index_review = {}
             swarm_launch = None
             swarm_jobs = _recorded_swarm_job_store(tool_def, receipts, self._hooks) if (
-                tool_source is None and call["name"] == START_SWARM_REVIEW
+                tool_source is None and call["name"] in SWARM_JOB_START_TOOLS
             ) else None
             managed_scope = _recorded_managed_scope(tool_def, receipts) if (
                 tool_source is None and call["name"] in MANAGED_JOB_TOOLS
@@ -4406,7 +4406,7 @@ class ToolDispatcher:
                 try:
                     readers = [td for td, source in tool_entries if source is None and self._is_tool_allowed(td.name)]
                     swarm_launch = await asyncio.to_thread(
-                        prepare_review_launch, receipts, step, call, self._llmcore, self.last_service or {}, readers,
+                        prepare_review_launch, receipts, step, call, self._llmcore, self.last_service or {}, readers, swarm_jobs,
                     )
                 except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
                     if receipts.call_key(step, call["id"]) in receipts.requests:

@@ -1153,6 +1153,16 @@ Wairu starts tracking notices with the first eligible recorded request and
 carries pending notices across turns in that conversation. The notices use
 normal model steps. If a notice will not fit, Wairu defers it to a later step.
 
+Ask the parent to give one or more settled chat-launched reviewers a follow-up.
+It proposes `follow_swarm_review` with each stable `agent_id` from `wait_swarm`
+and the new instruction. The usual tool approval shows the source position and
+generation. The new job keeps the reviewers' own saved conversations, reader
+scope, configured destinations and original budget. `wait_swarm` reads the
+new job with the same stable reviewer IDs. Reviewers in one follow-up must
+share the same reader scope and budget. The chat tool follows reviewers from
+that conversation's background jobs. Use `wairu swarm follow` with a stable
+reviewer ID to follow a reviewer from the shell.
+
 To use a [named roster](#reuse-named-swarm-workers), set `"preset": "audit"`
 in the manifest or pass `--preset audit` on the command line. Use `worker` for
 one profile across all fresh items or `member_workers` for one name per item,

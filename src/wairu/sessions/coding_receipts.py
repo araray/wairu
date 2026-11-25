@@ -40,8 +40,8 @@ from wairu.sessions.process_jobs import (
     JOB_START_TOOLS,
     JOB_WAIT_TOOLS,
     START_CODE_INDEX,
-    START_SWARM_REVIEW,
     START_TERMINAL,
+    SWARM_JOB_START_TOOLS,
     recorded_job_id,
     valid_job_wait_seconds,
 )
@@ -1057,7 +1057,7 @@ class CodingReceipts(JournalWriter):
             key = self.call_key(body["step"], body["call_id"])
             if "index_job" in body and (body["tool"] != START_CODE_INDEX or not _valid_index_review(body["index_job"])):
                 raise ValueError("Invalid review for a background code index")
-            if "swarm_job" in body and (body["tool"] != START_SWARM_REVIEW or self._swarm_job_launch(body) is None):
+            if "swarm_job" in body and (body["tool"] not in SWARM_JOB_START_TOOLS or self._swarm_job_launch(body) is None):
                 raise ValueError("Invalid review for a background swarm job")
             if "managed_job" in body and (body["tool"] != START_MANAGED_JOB or not self._valid_managed_review(body)):
                 raise ValueError("Invalid review for a managed job")
@@ -1148,7 +1148,7 @@ class CodingReceipts(JournalWriter):
                             or index_job.get("command_sha256") != command
                             or (self.interactive and request.get("index_job") != index_job)):
                         raise ValueError("Recorded index job differs from its approval")
-                elif call["name"] == START_SWARM_REVIEW:
+                elif call["name"] in SWARM_JOB_START_TOOLS:
                     launch = self._swarm_job_launch(decision)
                     if (launch is None or set(proof) != {"process_job", "command_sha256"}
                             or proof["command_sha256"] != launch.approval["command_sha256"]):
@@ -1223,7 +1223,7 @@ class CodingReceipts(JournalWriter):
                 job = result.get("result")
                 name = next(call["name"] for call in self.steps[body["step"]]["calls"] if call["id"] == result["call_id"])
                 fields = {"job_id", "label", "owner"}
-                swarm_launch = self._swarm_job_launch(self.approvals[key]) if name == START_SWARM_REVIEW else None
+                swarm_launch = self._swarm_job_launch(self.approvals[key]) if name in SWARM_JOB_START_TOOLS else None
                 if swarm_launch is not None:
                     fields.add("batch_id")
                 if name == START_TERMINAL:
@@ -1833,7 +1833,7 @@ class CodingReceipts(JournalWriter):
 
         step, wire = body.get("step"), body.get("call_id")
         call = next((row for row in self.steps.get(step, {}).get("calls", ())
-                     if row["id"] == wire and row["name"] == START_SWARM_REVIEW), None)
+                     if row["id"] == wire and row["name"] in SWARM_JOB_START_TOOLS), None)
         return read_review_launch(self, step, call, body.get("swarm_job")) if call else None
 
     async def approval(

@@ -33,9 +33,9 @@ from wairu.sessions.swarm_retry import batch_retries, read_retry, request_retry
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.swarm_submissions import (
     OperatorSubmission,
+    bind_operator_follow,
     bootstrap_route,
     continuation_routes,
-    follow_budget,
     fresh_routes,
     operator_manifest,
     operator_swarm,
@@ -130,8 +130,9 @@ async def _coordinate_operator(
         raise ValueError("The review worker model client could not be used") from exc
 
 
-def _submit_operator(ctx, journal, workspace, args, budget, request_id, *, expected_submission=None):
-    submission = OperatorSubmission.bind(workspace, request_id, args, budget)
+def _submit_operator(ctx, journal, workspace, args, budget, request_id, *, expected_submission=None, submission=None):
+    if submission is None:
+        submission = OperatorSubmission.bind(workspace, request_id, args, budget)
     if expected_submission is not None and submission.sha256 != expected_submission:
         raise ValueError("The swarm manifest changed after launch. Submit the current manifest with a new request ID.")
     if operator_manifest(journal, workspace, submission.batch, submission=submission):
@@ -141,10 +142,9 @@ def _submit_operator(ctx, journal, workspace, args, budget, request_id, *, expec
         routes, roles = [], []
         if selector is None:
             config = (ctx.obj or {}).get("early_config", {})
-            routes = [
-                *fresh_routes(args, config),
-                *continuation_routes(journal, workspace, args.get("resume_agent_ids", {})),
-            ]
+            continued = (list(submission.destinations) if submission.destinations is not None
+                         else continuation_routes(journal, workspace, args.get("resume_agent_ids", {})))
+            routes = [*fresh_routes(args, config), *continued]
             roles = [role for role in args.get("member_roles", [args.get("role")]) if role]
             if not roles:
                 args.pop("member_roles", None)
@@ -159,6 +159,7 @@ def _submit_operator(ctx, journal, workspace, args, budget, request_id, *, expec
 
         result = asyncio.run(_coordinate_operator(
             ctx, journal, workspace, routes, budget, launch, roles=roles, preset_selector=selector,
+            reader_grants=submission.readers,
         ))
         if not operator_manifest(journal, workspace, submission.batch, submission=submission):
             raise ValueError(result.get("error", "Swarm submission was refused"))
@@ -200,8 +201,8 @@ def follow_worker(
         args = validate_submission({
             "description": "Follow up with a saved reviewer", "resume_agent_ids": {worker: instruction},
         })
-        budget = follow_budget(journal, workspace, args, request_id)
-        report = _submit_operator(ctx, journal, workspace, args, budget, request_id)
+        budget, submission = bind_operator_follow(journal, workspace, args, request_id)
+        report = _submit_operator(ctx, journal, workspace, args, budget, request_id, submission=submission)
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(report))

@@ -23,7 +23,12 @@ from wairu.sessions.journal import CoordinatorBusy, SessionJournal, contract_dig
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_addresses import inspect_worker_address, submit_worker_message
 from wairu.sessions.swarm_broadcast import broadcast_message
-from wairu.sessions.swarm_continuations import continuation_records, current_member, member_ref
+from wairu.sessions.swarm_continuations import (
+    continuation_records,
+    continued_source_pins,
+    current_member,
+    member_ref,
+)
 from wairu.sessions.swarm_control import member_stops, request_member_stop
 from wairu.sessions.swarm_history import ParentHistory
 from wairu.sessions.swarm_inbox import WorkerInbox, submit_message
@@ -839,6 +844,10 @@ class LocalSwarm:
             resolved = await asyncio.to_thread(
                 self._check_source_route, route, authority, budget_id, guarded_stream=self.guarded_streams,
             )
+            if destinations := (manifest.get("operator_submission") or {}).get("destinations"):
+                if roster.get("budget_id") != budget_id:
+                    raise ValueError("Continue this reviewer under its original spending budget")
+                await asyncio.to_thread(self._require_background_destinations, [resolved], destinations)
             prefix = await self.plugin.review_transcript(result)
             if "transcript" in result and any(
                 prefix.get(k) != v for k, v in result["transcript"].items()
@@ -944,7 +953,7 @@ class LocalSwarm:
         _delegating_worker: RecordedWorker | None = None,
         _delegated_system: str | None = None,
         _operator_submission: OperatorSubmission | None = None,
-        _operator_route_pins: list[MemberRoute] | None = None,
+        _operator_route_pins: dict[str, MemberRoute] | None = None,
         _tower_completed=None,
     ) -> dict[str, Any]:
         if reason := self._unavailable():
@@ -1085,16 +1094,6 @@ class LocalSwarm:
                         ):
                             raise ValueError("The workflow review route changed")
                         routes = [bound] * len(routes)
-                if _operator_route_pins is not None:
-                    if (not _operator_submission or not _operator_submission.readers or requests
-                        or any(not isinstance(route, MemberRoute) for route in routes)
-                        or [replace(pin, destination_revision=None) for pin in _operator_route_pins] != routes
-                        or {pin.grant: pin.destination_revision for pin in _operator_route_pins}
-                           != _operator_submission.destinations):
-                        raise ValueError("The approved background reviewer routes changed")
-                    await asyncio.to_thread(self._require_background_destinations, routes, _operator_submission.destinations)
-                    if guarded:
-                        routes = _operator_route_pins
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
             selected_roles = await asyncio.to_thread(
@@ -1135,6 +1134,20 @@ class LocalSwarm:
                     routes = prior_routes + (routes or [None] * len(items))
                     items = prior_items + items
                     prompts = list(requests.values()) + prompts
+                if _operator_submission and _operator_submission.destinations is not None:
+                    destinations = _operator_submission.destinations
+                    if continued_source_pins(sources) != (_operator_submission.source_pins or []):
+                        raise ValueError("A reviewer changed after the follow-up was approved")
+                    if (any(not isinstance(route, MemberRoute) for route in routes)
+                            or {route.grant for route in routes} != destinations.keys()
+                            or (_operator_route_pins is not None and any(
+                                replace(_operator_route_pins[route.grant], destination_revision=None)
+                                != replace(route, destination_revision=None) for route in routes
+                            ))):
+                        raise ValueError("The approved background reviewer routes changed")
+                    await asyncio.to_thread(self._require_background_destinations, routes, destinations)
+                    if guarded:
+                        routes = [replace(route, destination_revision=destinations[route.grant]) for route in routes]
                 if assignments or writers:
                     target = None
                     if tower_launch:

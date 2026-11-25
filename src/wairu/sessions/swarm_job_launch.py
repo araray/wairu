@@ -12,11 +12,13 @@ from wairu.config.resolver import resolve_config
 from wairu.sessions.coding_pool import checked_destination
 from wairu.sessions.journal import contract_bytes, contract_digest, default_journal
 from wairu.sessions.process_jobs import (
-    START_SWARM_REVIEW,
+    FOLLOW_SWARM_REVIEW,
+    SWARM_JOB_START_TOOLS,
     ProcessJobs,
     job_command_digest,
     recorded_job_id,
 )
+from wairu.sessions.swarm_continuations import valid_source_pins
 from wairu.sessions.swarm_routes import MemberRoute, read_member_route, split_route
 from wairu.sessions.swarm_submissions import (
     OperatorSubmission,
@@ -39,16 +41,25 @@ def effective_review_budget(turn):
 
 def review_arguments(approval):
     args = approval["arguments"]
-    return {**args["manifest"], "workspace_budget": args["budget"], "reader_roots": args["reader_roots"]}
+    targets = [{key: row[key] for key in ("agent_id", "source_id", "generation")} for row in args.get("source_pins", ())]
+    return {**args["manifest"], "workspace_budget": args["budget"], "reader_roots": args["reader_roots"],
+            **({"sources": targets, "models": list(args["routes"])} if targets else {})}
 
 
-def _manifest(proposal, default):
-    if not isinstance(proposal, dict) or not proposal.keys() <= _INPUTS:
-        raise ValueError("Choose fresh read-only swarm assignments and configured model routes")
-    args = dict(proposal)
-    if not args.keys() & {"model", "member_models"}:
-        args["model"] = default
-    args = validate_submission(args)
+def _manifest(call, default):
+    proposal = call["arguments"]
+    if call["name"] == FOLLOW_SWARM_REVIEW:
+        if not isinstance(proposal, dict) or proposal.keys() != {"resume_agent_ids"}:
+            raise ValueError("Map stable reviewer IDs to their new instructions")
+        args = validate_submission({"description": "Follow up with saved reviewers", **proposal})
+        args["resume_agent_ids"] = dict(sorted(args["resume_agent_ids"].items()))
+    else:
+        if not isinstance(proposal, dict) or not proposal.keys() <= _INPUTS:
+            raise ValueError("Choose fresh read-only swarm assignments and configured model routes")
+        args = dict(proposal)
+        if not args.keys() & {"model", "member_models"}:
+            args["model"] = default
+        args = validate_submission(args)
     if len(contract_bytes(args)) > _MAX_PROPOSAL_BYTES:
         raise ValueError("A background review proposal must fit within 8 KiB")
     return args
@@ -75,6 +86,7 @@ class ReviewLaunch:
             self.workspace, self.job_id, self.arguments["manifest"], self.arguments["budget"],
             readers=self.arguments["reader_roots"],
             destinations={grant: route["destination_revision"] for grant, route in self.arguments["routes"].items()},
+            source_pins=self.arguments.get("source_pins"),
         )
 
     @property
@@ -111,13 +123,18 @@ class ReviewLaunch:
 
 def read_review_launch(turn, step, call, review):
     """Verify the approved plan against the original proposal and spending grant."""
-    if (not turn.interactive or not turn.step_scoped or turn.planning or call["name"] != START_SWARM_REVIEW
+    follow = call["name"] == FOLLOW_SWARM_REVIEW
+    if (not turn.interactive or not turn.step_scoped or turn.planning or call["name"] not in SWARM_JOB_START_TOOLS
             or not isinstance(review, dict) or review.keys() != {"command_sha256", "arguments"}):
         raise ValueError("Invalid recorded background swarm approval")
     args = review["arguments"]
     fields = {"manifest", "reader_roots", "budget", "routes", "config", "profile", "interpreter", "timeout_seconds"}
+    if follow:
+        fields.add("source_pins")
+    budget = effective_review_budget(turn)
     if (not isinstance(args, dict) or args.keys() != fields
-            or args["budget"] != effective_review_budget(turn)
+            or (args["budget"] is not None and (not isinstance(args["budget"], str) or not args["budget"]))
+            or ((not follow or budget is not None) and args["budget"] != budget)
             or not valid_reader_grants(turn.workspace, args["reader_roots"])
             or not isinstance(args["interpreter"], str) or not Path(args["interpreter"]).is_absolute()
             or type(args["timeout_seconds"]) is not int or not 1 <= args["timeout_seconds"] <= 86400
@@ -127,8 +144,10 @@ def read_review_launch(turn, step, call, review):
             or not isinstance(args["profile"], str) or not re.fullmatch(r"[0-9a-f]{64}", args["profile"])
             or not isinstance(args["manifest"], dict) or not isinstance(args["routes"], dict)):
         raise ValueError("Invalid recorded background swarm grant")
-    manifest = _manifest(call["arguments"], args["manifest"].get("model"))
-    if args["manifest"] != manifest or args["routes"].keys() != set(_choices(manifest)):
+    manifest = _manifest(call, args["manifest"].get("model"))
+    if (args["manifest"] != manifest or not args["routes"]
+            or (follow and not valid_source_pins(args["source_pins"], list(manifest["resume_agent_ids"])))
+            or (not follow and args["routes"].keys() != set(_choices(manifest)))):
         raise ValueError("The background review differs from the proposed assignments")
     for grant, record in args["routes"].items():
         route = read_member_route(record)
@@ -173,22 +192,32 @@ def _configuration(path):
     return effective.values, _configuration_stamp(effective)
 
 
-def prepare_review_launch(turn, step, call, client, service, readers):
+def prepare_review_launch(turn, step, call, client, service, readers, jobs):
     from wairu.plugins.builtin.subagents import SubagentsPlugin
     from wairu.plugins.swarm import GENERATION_SECONDS
     from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.swarm_follow_up import scoped_follow_up
 
     instance, model = service.get("configured_instance"), service.get("model")
     request = turn.requests.get(turn.call_key(step, call["id"]), {}).get("swarm_job")
     default = request["arguments"]["manifest"].get("model") if request else (
         f"{instance}/{model}" if instance and model else None
     )
-    manifest = _manifest(call["arguments"], default)
-    grants = _choices(manifest)
+    manifest = _manifest(call, default)
     config = client.get_config_file_path()
     config = str(Path(config).resolve(strict=True)) if config else None
     effective, stamp = _configuration(config)
     budget = effective_review_budget(turn)
+    roots = _reader_grants(turn.workspace, readers, effective)
+    follow = None
+    if instructions := manifest.get("resume_agent_ids"):
+        follow = scoped_follow_up(turn.journal, turn.workspace, instructions, jobs=jobs)
+        follow.require_readers(roots)
+        if budget is not None and budget != follow.budget:
+            raise ValueError("Follow up under the selected reviewers' original spending budget")
+        budget, roots, grants = follow.budget, follow.readers, follow.routes
+    else:
+        grants = _choices(manifest)
     cap = BudgetLedger(turn.journal, turn.workspace).status(budget)["output_token_limit"] if budget else None
     probe = SubagentsPlugin({})
     probe.set_llmcore(client)
@@ -197,11 +226,15 @@ def prepare_review_launch(turn, step, call, client, service, readers):
         route = probe.preview_member_route(grant, cap, guarded_stream=bool(budget))
         if not isinstance(route, MemberRoute) or route.instance != split_route(grant)[0]:
             raise ValueError("A background reviewer requires an exact configured instance")
-        routes[grant] = replace(route, destination_revision=checked_destination(client, route.target)).record()
+        route = replace(route, destination_revision=checked_destination(client, route.target))
+        if follow is not None and route != follow.routes[grant]:
+            raise ValueError("The original background reviewer destination changed")
+        routes[grant] = route.record()
     return ReviewLaunch(
         turn.workspace, turn.id, step, recorded_job_id(turn.id, step, call["id"]),
-        {"manifest": manifest, "reader_roots": _reader_grants(turn.workspace, readers, effective),
+        {"manifest": manifest, "reader_roots": roots,
          "budget": budget, "routes": routes, "config": config, "profile": stamp,
+         **({"source_pins": follow.sources} if follow is not None else {}),
          "interpreter": request["arguments"]["interpreter"] if request else sys.executable,
          "timeout_seconds": request["arguments"]["timeout_seconds"] if request else GENERATION_SECONDS + 120},
     )
@@ -232,6 +265,19 @@ def load_approved_launch(journal, workspace, turn_id, step, job_id, fingerprint)
             break
         jobs = ProcessJobs(journal, workspace, owner)
         jobs.admission(job_id, command_digest=proof["command_sha256"], terminal=False, swarm_review=launch.binding)
+        if "source_pins" in launch.arguments and not operator_manifest(
+            journal, workspace, launch.submission.batch, submission=launch.submission,
+        ):
+            from wairu.sessions.swarm_follow_up import scoped_follow_up
+
+            try:
+                grants = scoped_follow_up(journal, workspace, launch.arguments["manifest"]["resume_agent_ids"], jobs=jobs)
+            except ValueError as exc:
+                raise ValueError("A reviewer changed after approval or its original grant was withdrawn") from exc
+            if (grants.sources != launch.arguments["source_pins"] or grants.readers != launch.arguments["reader_roots"]
+                    or grants.budget != launch.arguments["budget"]
+                    or {key: route.record() for key, route in grants.routes.items()} != launch.arguments["routes"]):
+                raise ValueError("A reviewer changed after the follow-up was approved")
         return launch
     raise ValueError("The background review could not verify its original approval and job admission")
 
@@ -247,17 +293,17 @@ async def run_approved_launch(journal, launch):
     if operator_manifest(journal, launch.workspace, submission.batch, submission=submission):
         return
     args, budget = prepared["manifest"], prepared["budget"]
-    routes = _choices(args)
-    pins = [read_member_route(prepared["routes"][route]) for route in routes]
+    pins = {grant: read_member_route(route) for grant, route in prepared["routes"].items()}
+    default = next(iter(pins)) if args.get("resume_agent_ids") else _choices(args)[0]
     runtime = await asyncio.to_thread(build_grimoire_runtime, config.get("wairu", {}).get("grimoire", {}))
-    provider, model = split_route(routes[0])
+    provider, model = split_route(default)
     client = await _create_llmcore(prepared["config"], provider, model, grimoire_instance=runtime.grimoire)
     try:
         _, current_stamp = await asyncio.to_thread(_configuration, prepared["config"])
         if current_stamp != stamp:
             raise ValueError("The background review profile changed during startup")
         swarm = await operator_swarm(
-            client, journal, launch.workspace, config, runtime, routes=routes, budget=budget,
+            client, journal, launch.workspace, config, runtime, routes=list(pins), budget=budget,
             roles=None, reader_grants=prepared["reader_roots"],
         )
         result = await swarm.run(**args, _operator_submission=submission, _operator_route_pins=pins)

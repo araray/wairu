@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from wairu.sessions.journal import JournalConflict, SessionJournal
+from wairu.sessions.journal import JournalConflict, SessionJournal, contract_digest
 from wairu.sessions.swarm_routes import SWARM_POOL_VERSION
 
 
@@ -77,6 +77,29 @@ class WorkerPosition:
     @property
     def id(self) -> str:
         return f"{self.batch}/{self.member}"
+
+
+def source_pin(agent_id, source_id, generation, history):
+    return {"agent_id": agent_id, "source_id": source_id, "generation": generation, "history_sha256": contract_digest(history)}
+
+
+def continued_source_pins(sources):
+    return [source_pin(row["agent_id"], row["source_id"], row["generation"], row["history"]) for row in sources]
+
+
+def valid_source_pins(pins, expected_agents):
+    if not isinstance(pins, list) or len(pins) != len(expected_agents):
+        return False
+    for pin, agent in zip(pins, expected_agents, strict=True):
+        if (not isinstance(pin, dict) or pin.keys() != {"agent_id", "source_id", "generation", "history_sha256"}
+                or pin["agent_id"] != agent or type(pin["generation"]) is not int or pin["generation"] < 1
+                or not isinstance(pin["history_sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", pin["history_sha256"])):
+            return False
+        try:
+            member_ref(pin["source_id"])
+        except ValueError:
+            return False
+    return bool(pins)
 
 
 def stable_worker_head(db, workspace: str, parent: str, worker: str) -> str:
