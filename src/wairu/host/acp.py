@@ -143,6 +143,8 @@ def _provider_recovery_hint(snapshot, *, blocked=False):
     step, attempt = recovery["step"] + 1, recovery["attempt_sequence"]
     if recovery["state"] == "capacity_queued" or recovery.get("source") == "capacity_queue":
         return f"Model step {step}, request #{attempt}, waited for capacity before sending. Enter `resume` to continue."
+    if recovery["state"] == "unadmitted" or recovery.get("source") == "spend_ledger":
+        return f"Model step {step}, request #{attempt}, has no spending admission. Enter `resume` to continue."
     if recovery["state"] == "authorized":
         return f"A resend is authorized for model step {step}, request #{attempt}. Enter `resume` to continue this turn."
     hint = (f"Wairu could not verify a completed reply for model step {step}, request #{attempt}." if blocked else

@@ -68,8 +68,10 @@ class TurnRecovery:
             lines.append(f"Model step {recovery['step'] + 1} · request #{request}")
             if recovery["state"] == "capacity_queued":
                 lines.append("The request reached the capacity queue before any provider call.")
-            elif recovery.get("source") == "capacity_queue":
-                lines.append("Wairu recovered the unsent request from its capacity ticket.")
+            elif recovery["state"] == "unadmitted":
+                lines.append("The spending ledger has no admission for this request or its pool routes.")
+            elif recovery.get("source") in {"capacity_queue", "spend_ledger"}:
+                lines.append("Wairu verified that the original request was never sent.")
             elif recovery["state"] == "authorized":
                 lines.append(f"Resend authorized at #{recovery['authorization_sequence']}.")
             elif recovery["retry_eligible"] and not live:

@@ -266,6 +266,15 @@ class BudgetLedger:
                 raise ValueError("The spending attempt belongs to another operation")
             return row["state"] if row is not None else None
 
+    def has_admission(self, db, budget: str, attempts: list[str]) -> bool:
+        """Check exact charge IDs under the caller's read or write transaction."""
+        self._budget(db, budget)
+        placeholders = ",".join("?" for _ in attempts)
+        return db.execute(
+            f"SELECT 1 FROM spend_attempts WHERE budget=? AND attempt IN ({placeholders}) LIMIT 1",
+            (budget, *attempts),
+        ).fetchone() is not None
+
     def reserve(self, budget, owner, attempt, quote, *, dispatch=False):
         ceiling = quote.ceiling_nusd
         if type(ceiling) is not int or not 0 <= ceiling <= _MAX:
@@ -406,13 +415,22 @@ class BudgetGuard:
     async def admit(self, attempt, quote):
         if self.attempt_limit is not None and self._slots_taken >= self.attempt_limit:
             raise ValueError("This operation reached its spending attempt limit")
-        # Consume the slot before awaiting the writer. A reservation may still
-        # commit if the caller is cancelled during that await.
         self._slots_taken += 1
-        await asyncio.to_thread(
+        reservation = asyncio.create_task(asyncio.to_thread(
             self.ledger.reserve, self.budget, self.owner, attempt, quote, dispatch=True
-        )
+        ))
+        # A successor can use the absence of a reservation after taking the
+        # lease. Drain the SQLite writer before cancellation releases that lease.
+        cancelled = False
+        while not reservation.done():
+            try:
+                await asyncio.shield(reservation)
+            except asyncio.CancelledError:
+                cancelled = True
+        reservation.result()
         self.admissions += 1
+        if cancelled:
+            raise asyncio.CancelledError
 
     async def finish(self, attempt, *, usage, model):
         await asyncio.to_thread(self.ledger.finish, self.budget, self.owner, attempt, usage, model)

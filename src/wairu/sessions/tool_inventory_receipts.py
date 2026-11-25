@@ -17,7 +17,10 @@ _DIGEST = re.compile(r"[0-9a-f]{64}")
 _SOURCE_FIELDS = ("name", "build", "profile", "platform", "backend", "authentication", "owner_grant")
 _POLICY_FIELDS = ("name", "source", "exposure", "risk", "approval")
 _COUNTS = ("requested", "catalog", "sources")
-_NOT_SENT = ("attempt.not_sent", "attempt.input_changed", "attempt.feedback_input_changed", "attempt.capacity_retry")
+_NOT_SENT = (
+    "attempt.not_sent", "attempt.input_changed", "attempt.feedback_input_changed", "attempt.capacity_retry",
+    "attempt.undispatched_retry",
+)
 _REPLY = ("attempt.settled", "attempt.reconciled")
 
 

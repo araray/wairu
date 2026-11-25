@@ -1,7 +1,9 @@
 """Admission is atomic across operator processes, even after unclean shutdown."""
 
+import asyncio
 import multiprocessing as mp
 import signal
+import threading
 from dataclasses import dataclass
 
 import pytest
@@ -107,6 +109,36 @@ def test_receipt_idempotence_scope_and_overrun(tmp_path):
     assert s.status(b)["available"] == 0
     with pytest.raises(ValueError, match="insufficient"):
         s.reserve(b, "seat", "4", Quote(), dispatch=True)
+
+
+@pytest.mark.asyncio
+async def test_spending_admission_waits_for_the_ledger_after_repeated_cancel(tmp_path, monkeypatch):
+    store = ledger(tmp_path)
+    budget = store.create(100, 5)
+    guard = store.bind(budget, "seat")
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    reserve = store.reserve
+
+    def delayed_reserve(*args, **kwargs):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        reserve(*args, **kwargs)
+
+    monkeypatch.setattr(store, "reserve", delayed_reserve)
+    dispatch = asyncio.create_task(guard.admit("interrupted", Quote()))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        for _ in range(2):
+            dispatch.cancel()
+            await asyncio.sleep(0)
+            assert not dispatch.done()
+        assert store.attempt_state(budget, "seat", "interrupted") is None
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await dispatch
+    assert store.attempt_state(budget, "seat", "interrupted") == "started"
 
 
 def test_coding_spend_joins_only_the_budget_at_the_recorded_turn_opening(tmp_path):

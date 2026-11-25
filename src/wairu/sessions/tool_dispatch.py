@@ -2232,7 +2232,7 @@ class ToolDispatcher:
         recovered = await self._lookup_saved_completion(receipts) if receipts else None
         if receipts:
             if recovered is None and receipts.inflight is not None:
-                await receipts.recover_queued_provider_attempt()
+                await receipts.recover_unsent_provider_attempt()
             receipts.check_pending(allow_saved_completion=recovered is not None)
 
         # SF-1: pre-flight moderation on the turn input, BEFORE any LLM call.

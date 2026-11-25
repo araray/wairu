@@ -628,9 +628,11 @@ from pathlib import Path
 from llmcore.sessions.manager import SessionManager
 from wairu.cli.main import main
 from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.spending import BudgetGuard
 
 persist = SessionManager.save_session
 add = CodingReceipts.add
+admit = BudgetGuard.admit
 cut = os.environ["WAIRU_TEST_CUT"]
 
 async def wait_at_cut():
@@ -650,8 +652,15 @@ async def pause_at_journal(self, kind, key, **kwargs):
     if kind == "attempt.settled" and kwargs.get("calls"):
         await wait_at_cut()
 
+async def pause_before_admission(self, attempt, quote):
+    if self.admissions == (0 if cut == "before-first-admission" else 1):
+        await wait_at_cut()
+    await admit(self, attempt, quote)
+
 if cut == "after-journal":
     CodingReceipts.add = pause_at_journal
+elif cut in ("before-first-admission", "before-next-admission"):
+    BudgetGuard.admit = pause_before_admission
 else:
     SessionManager.save_session = pause_at_save
 if os.environ.get("WAIRU_TEST_INTERACTIVE"):
@@ -688,7 +697,7 @@ main()
 """
 
 
-def kill_at_spend_cut(harness, cut, args, *, interactive=False, expected_calls=1):
+def kill_at_spend_cut(harness, cut, args, *, interactive=False, expected_calls=1, edited=False):
     env = {**harness.env, "WAIRU_TEST_CUT": cut}
     if interactive:
         env["WAIRU_TEST_INTERACTIVE"] = "1"
@@ -703,12 +712,96 @@ def kill_at_spend_cut(harness, cut, args, *, interactive=False, expected_calls=1
                 pytest.fail(child.stdout.read().decode())
             assert time.monotonic() < deadline, cut
             time.sleep(.02)
-        assert harness.source.read_text() == harness.original and len(harness.calls) == expected_calls
+        assert harness.source.read_text() == (harness.updated if edited else harness.original)
+        assert len(harness.calls) == expected_calls
     finally:
         if child.poll() is None:
             child.kill()
         child.wait(timeout=10)
         child.stdout.close()
+
+
+@pytest.mark.parametrize(("pool", "previous_admission"), [
+    (False, False), (False, True), (True, False), (True, True),
+], ids=["direct-initial", "direct-feedback", "pool-initial", "pool-after-throttle"])
+def test_guarded_turn_resumes_only_without_an_admission_for_the_interrupted_step(tmp_path, pool, previous_admission):
+    from wairu.sessions.journal import SessionJournal
+
+    provider, model = ("kimi", "moonshot-v1-8k") if pool else ("deepseek", "deepseek-chat")
+    with guarded_coding(tmp_path, provider, model, pool=pool) as harness:
+        cli, calls = harness.cli, harness.calls
+        budget = cli("budget", "create", "--usd", "2", "--max-output-tokens", "100")["budget_id"]
+        options = ["--engine", "lite", "--allowed-tools", "edit_file", "--output-format", "json"]
+        if not pool:
+            options += ["--provider", provider, "--model", model]
+        kill_at_spend_cut(
+            harness, "before-next-admission" if previous_admission else "before-first-admission",
+            [*options, "--record-turn", "--budget", budget, *(["--pool", "review"] if pool else []),
+             "--print", "Set the fixture answer to one."],
+            expected_calls=int(previous_admission), edited=previous_admission and not pool,
+        )
+
+        journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+        [turn] = journal.streams(str(tmp_path), "coding")
+        status = cli("turn", "show", turn["id"])
+        original_balance = cli("budget", "show", budget, "--attempts")
+        assert len(original_balance["attempts"]) == int(previous_admission)
+        resume = [*options, "--resume-turn", turn["id"]]
+        if pool and previous_admission:
+            [initial] = original_balance["attempts"]
+            assert initial["id"] == status["pending_pool_attempts"][0]
+            assert initial["state"] == "unknown" and original_balance["held"] == initial["ceiling"]
+            assert "provider_admission" not in status and status["provider_retry_eligible"]
+            assert cli(*resume, expected=1)["state"] == "provider_outcome_unknown"
+            assert cli("budget", "show", budget, "--attempts") == original_balance
+            assert len(calls) == 1 and harness.source.read_text() == harness.original
+            return
+
+        assert status["provider_admission"] == "not_recorded" and not status["provider_retry_eligible"]
+        result = cli(*resume)
+        assert result["response"] == "Updated the fixture." and result["budget_id"] == budget
+        assert harness.source.read_text() == harness.updated
+        assert [call["model"] for call in calls] == (["deepseek-chat", model, model] if pool else [model, model])
+        events = journal.events(str(tmp_path), "coding", turn["id"])
+        [recovery] = [event for event in events if event["kind"] == "attempt.undispatched_retry"]
+        assert recovery["body"]["step"] == int(previous_admission)
+        assert sum(event["kind"] == "effect.started" for event in events) == 1
+        final = cli("turn", "show", turn["id"])
+        verified = cli("budget", "show", budget, "--attempts")
+        assert final["provider_retry"]["source"] == "spend_ledger" and final["closed"]
+        assert len(verified["attempts"]) == len(calls)
+        assert len(final["settled_spend_attempts"]) == 2
+        assert cli(*resume) == result and len(calls) == len(verified["attempts"])
+
+
+def test_budgeted_avui_resumes_an_unadmitted_request_under_the_original_budget(tmp_path):
+    pytest.importorskip("avui")
+
+    from tests.unit.test_avui_app import run_terminal_case
+    from wairu.sessions.journal import SessionJournal
+
+    with guarded_coding(tmp_path, "deepseek", "deepseek-chat") as harness:
+        cli = harness.cli
+        budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
+        argv = ["run", "--engine", "lite"]
+        kill_at_spend_cut(harness, "before-first-admission", [
+            *argv, "--provider", "deepseek", "--model", "deepseek-chat", "--record-turns",
+            "--budget", budget, "--session", "owner", "--no-tui",
+        ], interactive=True, expected_calls=0)
+        journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+        [turn] = journal.streams(str(tmp_path), "coding")
+        assert cli("turn", "show", turn["id"])["provider_admission"] == "not_recorded"
+
+        run_terminal_case(
+            [*harness.exe, *argv, "--tui-backend", "avui", "--resume-turn", turn["id"]], harness.env,
+            [(b"/allow 1", b"/allow 1\r"), (b"Updated the fixture.", b""), (b"tokens: in", b"/quit\r")],
+            cwd=tmp_path, dimensions=(25, 100), line_input=False,
+        )
+        result = cli("turn", "show", turn["id"])
+        assert result["budget_id"] == budget and result["closed"]
+        assert result["provider_retry"]["source"] == "spend_ledger"
+        assert len(harness.calls) == len(result["settled_spend_attempts"]) == 2
+        assert harness.source.read_text() == harness.updated
 
 
 @pytest.mark.parametrize(

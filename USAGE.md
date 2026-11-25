@@ -782,6 +782,13 @@ saved reply with no matching within-budget receipt cannot release tools. A
 provider charge can settle before the assistant is saved. Retrying that lost
 reply at the journal cursor can create a second charge.
 
+When the spending ledger records no admission for an interrupted budgeted
+request, `turn show` reports `provider_admission: not_recorded`. Resume the
+turn normally. Wairu rechecks the original request and the ledger before
+trying again under the same budget. For a pool, it checks every candidate
+charge ID. An earlier member's held or settled charge still requires the
+usual resend review if the reply is missing.
+
 **Use a configured pool for a recorded headless turn.** Set explicit configured
 instances and models in llmcore's `[routing.pools.review]` section. Every member
 needs a supported native Chat Completions adapter and a USD tariff.

@@ -578,11 +578,7 @@ class RecordedWorkerTurn(CodingReceipts):
 
     def _has_charge(self, db, attempt):
         charges = self._candidate_charges(attempt["completion"]["key"])
-        placeholders = ",".join("?" for _ in charges)
-        return db.execute(
-            f"SELECT 1 FROM spend_attempts WHERE budget=? AND attempt IN ({placeholders}) LIMIT 1",
-            (self.budget_id, *charges),
-        ).fetchone() is not None
+        return BudgetLedger(self.journal, self.workspace).has_admission(db, self.budget_id, charges)
 
     def spend_owner(self, attempt: str) -> str:
         return self.worker.owner(self._attempt_generations[self._spend_keys[attempt]])
