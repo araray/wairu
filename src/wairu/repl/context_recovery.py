@@ -146,7 +146,7 @@ def _turn_rows(turn):
             and not turn.archive_request and not turn.cancelled and any(
                 event and event["step"] not in turn.steps for event in (turn.last_preflight, turn.last_context_rejection)
             )):
-        yield f"If the original host exited, resume with wairu run --resume-turn {turn.id}."
+        yield f"If the original host exited, use /resume-turn or wairu run --resume-turn {turn.id}."
     yield f"Full receipt status · wairu turn show {turn.id}"
 
 

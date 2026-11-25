@@ -5,11 +5,13 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from benchmarks import replacement
 from tests.integration.test_repl_route_picker import Script
+from wairu.repl.recovery import TurnRecovery
 from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive
 from wairu.sessions.journal import SessionJournal
 
@@ -66,6 +68,12 @@ def test_owner_terminal_recovers_a_killed_native_request(tmp_path, monkeypatch, 
                 turn.load()
                 assert turn.inflight == 0 and turn.provider_retry_eligible and turn.claimed()
                 assert len(script.requests) == 2
+                with monkeypatch.context() as local:
+                    local.setenv("HOME", env["HOME"])
+                    local.chdir(workspace)
+                    inspector = TurnRecovery(SimpleNamespace(session_id="owner"))
+                    review = asyncio.run(inspector.command("recovery", ""))
+                    assert "Another coordinator owns this turn." in review and "/retry-provider" not in review
                 peer.kill()
             finally:
                 release.set()
@@ -113,6 +121,12 @@ def test_owner_terminal_recovers_a_killed_native_request(tmp_path, monkeypatch, 
                 peer.terminal(b"wairu [")
                 turn.load()
                 assert turn.archived and turn.archived["message_count"] >= 2
+                archived_tail = turn.tail
+                peer.send(f"/archive {original_cursor}\r".encode())
+                peer.terminal(b"Turn archived.")
+                peer.terminal(b"wairu [")
+                turn.load()
+                assert turn.tail == archived_tail
                 assert len(script.requests) == 2
                 peer.send(b"Continue from the verified fixture.\r")
                 peer.terminal(success.encode())

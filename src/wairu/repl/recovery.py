@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -111,8 +112,12 @@ class TurnRecovery:
             client=session._llmcore, session_keys=session._session_provider_keys,
         )
         report = describe_archive(inspect_archive(turn))
-        if session._llmcore is not None:
+        if session._llmcore is None:
+            return report + "\nReopen the conversation with the original profile to attach the saved prefix."
+        try:
             await session._follow_archive_binding()
+        except (OSError, ValueError, sqlite3.Error):
+            return report + "\nReopen the conversation with the original profile to attach the saved prefix."
         return report
 
     async def command(self, name: str, args: str) -> str | None:

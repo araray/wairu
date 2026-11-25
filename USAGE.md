@@ -5714,6 +5714,11 @@ message to the agent.
 | `/persona [...]` | | Manage the active [persona](#personas--skills) |
 | `/sessions [SEARCH]` | | Browse or search recorded workspace conversations |
 | `/resume [ID]` | | Browse or reopen a recorded conversation. The unrecorded classic REPL also accepts legacy session indexes. |
+| `/recovery` | | Inspect the pending recorded request and its resend cursor |
+| `/retry-provider CURSOR` | | Authorize one resend from the current recovery review |
+| `/resume-turn` | | Reopen the pending recorded turn in the same terminal |
+| `/archive-review` | | Inspect the pre-turn prefix and any unconfirmed effects |
+| `/archive CURSOR` | | Continue from the reviewed pre-turn prefix |
 | `/tools` | `all`, `explain TOOL`, `search TERMS`, `sources [SOURCE]`, `saved [TURN [SEQUENCE]]` | Inspect live or recorded tool inventories and integration readiness |
 | `/queue [list\|pause\|resume\|remove ID]` | | Manage next-turn prompts in the AVUI terminal |
 | `/cancel` | | Stop the active AVUI turn and pause waiting follow-ups |
