@@ -1,4 +1,4 @@
-"""Explicit, session-local discovery from configured llmcore providers."""
+"""Session-local model catalogs from configured llmcore providers."""
 
 from __future__ import annotations
 
@@ -78,13 +78,22 @@ def provider_config_scope(client, name) -> str | None:
     return _catalog_scope(name, settings) if settings is not None else None
 
 
-def _catalog_models(session, name, client):
+def _current_catalog(session, name, client):
     snapshot = getattr(session, "_model_catalogs", {}).get(name)
     if snapshot is not None:
         client = client if client is not None else getattr(session, "_llmcore", None)
         if snapshot.scope == provider_config_scope(client, name):
-            return snapshot.models
-    return {}
+            return snapshot
+    return None
+
+
+def has_current_catalog(session, name, client=None) -> bool:
+    return _current_catalog(session, name, client) is not None
+
+
+def _catalog_models(session, name, client):
+    snapshot = _current_catalog(session, name, client)
+    return snapshot.models if snapshot is not None else {}
 
 
 def discovered_models(session, name, client=None) -> frozenset[str]:

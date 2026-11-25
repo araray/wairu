@@ -3647,6 +3647,10 @@ When the native OpenRouter catalog declares effort levels, `/model` and
 `/effort` use those levels for the listed model, including models without a
 bundled card. If a refresh removes your current effort, choose another level
 with `/effort` before sending the next prompt.
+When you reopen a recorded conversation that used a catalog-listed effort,
+your first new prompt rechecks the provider listing if needed. If the model
+or level is unavailable, Wairu stops before sending the prompt. Replaying a
+saved turn uses the effort from its original admission.
 
 ```text
 /model openai:gpt-6-luna

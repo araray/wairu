@@ -97,6 +97,7 @@ class FreshConversation:
     router_enabled: bool | None
     manual_route: bool
     effort: str | None
+    listed_effort_required: bool
     worker_route: str | None
     record_turns: bool
     budget: str | None
@@ -236,9 +237,12 @@ class REPLSession:
         self._session_provider_keys = provider_keys if provider_keys is not None else SessionProviderKeys()
         self.provider = provider
         self.model = model
-        saved_route = (resume_turn.opened.get("options") or {}) if resume_turn is not None else {}
+        opening = resume_turn.opened if resume_turn is not None else {}
+        same_route = (provider in (None, opening.get("provider")) and model in (None, opening.get("model")))
+        saved_route = (opening.get("options") or {}) if same_route else {}
         self.manual_route = saved_route.get("manual_route") is True
         self.reasoning_effort: str | None = saved_route.get("effort")
+        self.listed_effort_required = saved_route.get("listed_effort") is True
         self._startup_route = startup_route
         self.startup_route_notice = ""
         # F5 smart router: built in initialize() from [wairu.router] +
@@ -710,15 +714,6 @@ class REPLSession:
         if pending := await self._pending_recorded_turn():
             self._recorded_notice(f"Resume the pending turn with wairu run --resume-turn {pending}")
             return False
-        if self.manual_route and self.reasoning_effort is not None:
-            from wairu.repl.model_catalog import discovered_efforts
-
-            levels = discovered_efforts(self, self.provider, self.model)
-            if levels is not None and self.reasoning_effort not in levels:
-                self._recorded_notice(
-                    "The refreshed model catalog changed the available effort. Choose again with /effort."
-                )
-                return False
         try:
             await self._follow_archive_binding()
         except ValueError as exc:
@@ -729,6 +724,13 @@ class REPLSession:
             return False
         if not self._record_coding_turns and plan_pin(await self._session_plan()):
             self._recorded_notice("Reopen this planning session with --engine lite --record-turns")
+            return False
+        from wairu.repl.route_picker import check_selected_effort
+
+        try:
+            listed_effort = await check_selected_effort(self)
+        except ValueError as exc:
+            self._recorded_notice(str(exc))
             return False
         self._turn_count += 1
         if submission is None:
@@ -767,6 +769,7 @@ class REPLSession:
                     **({"selected_skill": selected_skill} if selected_skill is not None else {}),
                     **({"swarm_task": True} if swarm_task else {}),
                     **({"draft_images": draft_images} if draft_images else {}),
+                    **({"listed_effort": listed_effort} if self.reasoning_effort is not None else {}),
                 )
 
             if renderer is not None:
@@ -830,6 +833,7 @@ class REPLSession:
             router_enabled=self._router.enabled if self._router is not None else None,
             manual_route=self.manual_route,
             effort=self.reasoning_effort,
+            listed_effort_required=self.listed_effort_required,
             worker_route=self.worker_route,
             record_turns=self._record_coding_turns,
             budget=self._recorded_budget,
@@ -1600,7 +1604,7 @@ class REPLSession:
 
     async def _run_cognitive_cycle(
         self, user_message: str, route: Optional[Any] = None, *, submission=None, selected_skill=None, swarm_task=False,
-        draft_images=None,
+        draft_images=None, listed_effort: bool | None = None,
     ) -> str:
         """
         Run one iteration of the cognitive cycle.
@@ -1638,11 +1642,10 @@ class REPLSession:
             if handoff := await asyncio.to_thread(self._read_history_handoff):
                 handoff_options["history_handoff"] = handoff
 
-        listed_effort = False
-        if route is None and self.manual_route and self.reasoning_effort is not None:
-            from wairu.repl.model_catalog import discovered_efforts
+        if listed_effort is None:
+            from wairu.repl.route_picker import check_selected_effort
 
-            listed_effort = self.reasoning_effort in (discovered_efforts(self, self.provider, self.model) or ())
+            listed_effort = await check_selected_effort(self) if route is None else False
 
         # Track the last real provider/chat error so a genuine failure
         # (bad/missing API key, unknown model, network) is surfaced to the

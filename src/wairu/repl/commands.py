@@ -850,6 +850,7 @@ class REPLCommandHandler:
             if router.enabled:
                 self.session.manual_route = False
                 self.session.reasoning_effort = None
+                self.session.listed_effort_required = False
             console.print(f"Smart routing {'enabled' if router.enabled else 'disabled'}.")
             return True
         if args.lower() == "show":

@@ -374,6 +374,7 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
 
     model = "team/model-without-a-bundled-card"
     levels = ["high", "none", "other-vendor-setting"]
+    catalog_requests = []
     fake = Script(use_tool=True)
     if backend == "sdk":
         original_completion = replacement.completion
@@ -392,7 +393,8 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
                 return True
             assert self.path.startswith("/v1/models?")
             assert self.headers.get("Authorization") is None
-            body = {"data": [{"id": model, "reasoning": {"supported_efforts": levels}}]}
+            catalog_requests.append(self.path)
+            body = {"data": [{"id": model, "reasoning": {"supported_efforts": levels}}] if levels else []}
             self.send(200, "application/json", json.dumps(body))
             return False
 
@@ -463,7 +465,45 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
         finally:
             await session.cleanup()
 
-    assert not fake.failures and len(fake.requests) == 3
+        if record:
+            latest, *_ = journal.streams(str(tmp_path), "coding")
+            saved = CodingReceipts(journal, str(tmp_path), latest["id"], parent=session.session_id)
+            saved.load()
+            assert saved.opened["options"]["effort"] == "low"
+            before = len(catalog_requests)
+            reopened = REPLSession(config_path=config, provider="openrouter", model=model, session_id=saved.parent,
+                                   enable_tui=False, resume_turn=saved)
+            try:
+                with monkeypatch.context() as offline:
+                    offline.delenv("WAIRU_PICKER_FIXTURE_KEY")
+                    offline.delenv("OPENROUTER_API_KEY", raising=False)
+                    await reopened.initialize()
+                    assert reopened._llmcore is None
+                    assert await reopened.resume_recorded_turn()
+                assert reopened.reasoning_effort == "low"
+                assert (await apply_route(reopened, provider="openrouter")).effort == "low"
+                assert len(fake.requests) == 3 and len(catalog_requests) == before
+                assert await reopened._chat("Follow up after reopening the saved conversation.")
+                assert len(catalog_requests) > before
+                assert effort_choices(reopened, "openrouter", model) == ("default", "low")
+                assert fake.requests[-1]["body"]["reasoning_effort"] == "low"
+                assert len(fake.requests) == 4
+                newest, *_ = journal.streams(str(tmp_path), "coding")
+                followup = CodingReceipts(journal, str(tmp_path), newest["id"], parent=saved.parent)
+                followup.load()
+                assert followup.opened["options"]["listed_effort"] is True
+                assert followup.opened["options"]["effort"] == "low"
+
+                levels.clear()
+                await reopened.process_input("/provider refresh openrouter")
+                assert not await reopened._chat("The provider no longer lists this model.")
+                assert "catalog changed the available effort" in capsys.readouterr().out
+                assert len(fake.requests) == 4
+                assert len(journal.streams(str(tmp_path), "coding")) == 3
+            finally:
+                await reopened.cleanup()
+
+    assert not fake.failures and len(fake.requests) == (4 if record else 3)
 
 
 @pytest.mark.parametrize(("provider", "env_name", "separator", "model"), [

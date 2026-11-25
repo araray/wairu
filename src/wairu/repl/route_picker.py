@@ -11,7 +11,7 @@ from typing import Any
 
 from wairu.credentials import NEEDS_PROVIDER_KEY
 from wairu.repl.model_catalog import (
-    CHAT_TYPES, EFFORTS, MODEL_ID, discovered_efforts, discovered_models, refresh_catalogs,
+    CHAT_TYPES, EFFORTS, MODEL_ID, discovered_efforts, discovered_models, has_current_catalog, refresh_catalogs,
 )
 
 _INSTANCE = re.compile(r"[\w.-]+")
@@ -187,6 +187,29 @@ def effort_choices(session, provider: str, model: str, *, draft_client=None) -> 
     return _effort_choices(llm, provider, model, advertised=discovered_efforts(session, provider, model, llm))
 
 
+async def check_selected_effort(session) -> bool:
+    """Return whether the next prompt must use the provider-listed effort parameter."""
+    effort = session.reasoning_effort
+    if not session.manual_route or effort is None:
+        return False
+    provider, model = session.provider, session.model
+    needs_catalog = session.listed_effort_required
+    if needs_catalog and not has_current_catalog(session, provider):
+        if session._llmcore is None:
+            raise ValueError("Restore access to the selected provider with /auth to verify its saved effort.")
+        [refresh] = await refresh_catalogs(session, provider)
+        if refresh.problem:
+            raise ValueError(f"Could not verify the saved effort. {refresh.problem}")
+    levels = discovered_efforts(session, provider, model)
+    if (needs_catalog or levels is not None) and (
+        levels is None or effort not in effort_choices(session, provider, model)
+    ):
+        raise ValueError("The refreshed model catalog changed the available effort. Choose again with /effort.")
+    if levels is not None:
+        session.listed_effort_required = True
+    return session.listed_effort_required
+
+
 def _effort_choices(llm, provider: str, model: str, *, advertised=None) -> tuple[str, ...]:
     _, instance = _provider(llm, provider)
     parameters = instance.get_supported_parameters(model)
@@ -273,6 +296,12 @@ async def apply_route(session, *, provider: str | None = None, model: str | None
         if bootstrapping and draft_client is None:
             await close_provider_draft(session, llm)
         raise
+    session.listed_effort_required = (
+        choice.effort is not None and (
+            choice.effort in (discovered_efforts(session, choice.provider, choice.model, llm) or ())
+            or (effort is None and choice == previous and getattr(session, "listed_effort_required", False))
+        )
+    )
     session.provider, session.model, session.reasoning_effort = choice.provider, choice.model, choice.effort
     session.manual_route = True
     router = getattr(session, "_router", None)
@@ -325,13 +354,18 @@ def _validate_route(session, llm, previous, provider, model, effort) -> RouteCho
     card = _card(llm, instance, model)
     if card is not None and card.model_type not in CHAT_TYPES:
         raise ValueError("Choose a chat or multimodal model.")
+    retaining_effort = effort is None and (provider, model) == (previous.provider, previous.model)
     if effort is None:
-        effort = previous.effort if (provider, model) == (previous.provider, previous.model) else None
+        effort = previous.effort if retaining_effort else None
     elif effort == "default":
         effort = None
     if effort is not None:
         if reason := _effort_unavailable(session):
             raise ValueError(reason)
+        if (retaining_effort and getattr(session, "listed_effort_required", False)
+                and not has_current_catalog(session, provider, llm)):
+            route_request(llm, provider, model, effort, listed_effort=True)
+            return RouteChoice(provider, model, effort)
         choices = effort_choices(session, provider, model, draft_client=llm)
         if effort not in choices:
             raise ValueError(f"Choose an effort offered for this model ({', '.join(choices)}).")
