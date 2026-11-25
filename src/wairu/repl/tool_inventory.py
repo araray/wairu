@@ -182,10 +182,10 @@ def _saved_report(session, query: str) -> str:
         lines.append(f"Attempt receipts · {attempts}{' · …' if view['more_attempts'] else ''}")
     if view["selected_attempt"] is not None:
         lines.extend([f"Attempt receipt · {view['selected_attempt']}", f"Attempt outcome · {view['outcome']}"])
-    if observed := view.get("provider_outcome"):
-        lines.extend(provider_outcome_lines(observed))
+    observed = view.get("provider_outcome")
+    outcomes = list(provider_outcome_lines(observed)) if observed else []
     if view["state"] == "unobserved":
-        return "\n".join([*lines, "No tool inventory was captured for this attempt."])
+        return "\n".join([*lines, "No tool inventory was captured for this attempt.", *outcomes])
     inventory = view["inventory"]
     route = inventory["route"]
     lines.extend([
@@ -207,7 +207,7 @@ def _saved_report(session, query: str) -> str:
             lines.append(f"  … {extra} additional sources")
     else:
         lines.append("Source readiness was unavailable at capture.")
-    return "\n".join(lines)
+    return "\n".join([*lines, *outcomes])
 
 
 def inventory_report(session, arguments: str) -> str:
