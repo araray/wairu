@@ -54,6 +54,8 @@ FORM_NOTE = "Keep the compatibility note."
 BACKGROUND_TEXT = "Which migration note should I include?"
 BACKGROUND_ANSWER = "Mention single-question compatibility."
 BACKGROUND_RESULT = "The background note was applied."
+PROVIDER_TOOL_PROMPT = "Look up the fixture using the provider search tool."
+PROVIDER_TOOL_FINAL = "The provider search returned the fixture."
 
 
 def _interactive_host(root, command, crash, reached, output, initial, *, terminal=False):
@@ -76,9 +78,55 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
     provider.extract_delta_content.side_effect = lambda chunk: chunk["choices"][0]["delta"].get("content", "")
     respond = provider.chat_completion.side_effect
 
+    if (root / "metered-provider-tool").exists():
+        from functools import wraps
+        from types import SimpleNamespace
+
+        from wairu.plugins.builtin.web import WebPlugin
+
+        native_chat = LLMCore.chat_with_usage
+
+        @wraps(native_chat)
+        async def metered_chat(self, *args, **kwargs):
+            if kwargs.get("native_search"):
+                assert kwargs["save_session"] is False and kwargs["provider_name"] == "fixture"
+                with (root / "search-calls").open("a") as stream:
+                    stream.write("search\n")
+                return "Search evidence.", SimpleNamespace(
+                    provider="fixture", configured_instance="fixture", model="review-model",
+                    prompt_tokens=40, completion_tokens=7, reported_cost_usd=0.001,
+                )
+            return await native_chat(self, *args, **kwargs)
+
+        async def deny_external_search(self, *_args):
+            raise AssertionError("Fixture search must use the local provider double")
+
+        LLMCore.chat_with_usage = metered_chat
+        WebPlugin._external_web_search = deny_external_search
+        if crash == "provider-tool-result":
+            original_add = CodingReceipts.add
+
+            async def cut_after_result(self, kind, key, **body):
+                await original_add(self, kind, key, **body)
+                if kind == "tool.result" and "provider_tool_usage" in body:
+                    reached.set()
+                    await asyncio.Event().wait()
+
+            CodingReceipts.add = cut_after_result
+
     async def fixture_reply(*, context, **kwargs):
         current = next(m for m in reversed(context) if m.role == "user")
         prior = [m for m in context[:context.index(current)] if m.role != "system"]
+        if any(m.role == "user" and m.content == PROVIDER_TOOL_PROMPT for m in context):
+            feedback = next((m for m in context if m.role == "tool"), None)
+            if feedback is not None:
+                assert "Search evidence." in feedback.content and "reported_cost_usd" not in feedback.content
+                return {"message": {"role": "assistant", "content": PROVIDER_TOOL_FINAL}}
+            assert any(tool.name == "web_search" for tool in kwargs["tools"])
+            return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "fixture-search", "type": "function",
+                "function": {"name": "web_search", "arguments": '{"query":"fixture"}'},
+            }]}}
         if current.content.startswith("Operator's answer to a background question:\n"):
             source = json.loads(current.content.split("\n", 1)[1])
             assert source["items"] == [{"id": "note", "question": BACKGROUND_TEXT,
@@ -418,6 +466,39 @@ def _turn(root):
 def _turn_closed(root):
     turn = _turn(root)
     return turn is not None and turn.closed is not None
+
+
+def test_provider_tool_usage_survives_owner_exit_without_a_second_call(workspace, monkeypatch):
+    from types import SimpleNamespace
+
+    from wairu.repl.usage_stats import usage_rows
+    from wairu.sessions.provider_tool_usage import read_conversation_tool_usage
+
+    monkeypatch.setenv("HOME", str(workspace))
+    monkeypatch.chdir(workspace)
+    (workspace / "metered-provider-tool").touch()
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write('\n[wairu.plugins.web]\nenabled=true\nnative_search="on"\n')
+    profile = ["run", "--engine", "lite", "--no-tui", "--session", "owner", "--record-turns"]
+    owner, reached, output = _start(workspace, profile, crash="provider-tool-result", initial=PROVIDER_TOOL_PROMPT)
+    try:
+        _eventually(owner, output, reached.is_set)
+        turn = _turn(workspace)
+        assert turn.closed is None and len(turn.results) == 1
+    finally:
+        _stop(owner, output)
+
+    show = _complete(workspace, [*profile, "--resume-turn", turn.id])
+    assert PROVIDER_TOOL_FINAL in " ".join(show.split())
+    assert (workspace / "search-calls").read_text().splitlines() == ["search"]
+    [usage] = read_conversation_tool_usage(turn.journal, str(workspace), "owner")
+    assert usage == ("web_search", {"provider": "fixture", "configured_instance": "fixture", "model": "review-model",
+                                   "prompt_tokens": 40, "completion_tokens": 7, "reported_cost_usd": 0.001})
+    assert not read_conversation_tool_usage(turn.journal, str(workspace), "other")
+    current = SimpleNamespace(get_session_info=lambda: {"session_id": "owner"})
+    stats = dict(asyncio.run(usage_rows(current, "session")))
+    assert stats["Saved provider tool tokens"] == "40 in / 7 out · 1/1 complete"
+    assert stats["Saved provider tool fees"] == "$0.001000 USD · 1/1 reported"
 
 
 def _command(args, error=None):

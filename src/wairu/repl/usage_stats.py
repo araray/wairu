@@ -49,10 +49,12 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
         parent = session.get_session_info().get("session_id")
         saved_id = _saved_session_id(session)
         darwin_id = f"repl-darwin-{parent}" if isinstance(parent, str) and parent else None
-        lite, darwin, swarm = await asyncio.gather(
+        workspace = str(Path.cwd().resolve())
+        lite, darwin, swarm, provider_tools = await asyncio.gather(
             _read_session(client, saved_id),
             _read_session(client, darwin_id if darwin_id != saved_id else None),
-            asyncio.to_thread(_saved_swarm_rows, str(Path.cwd().resolve()), _text(parent)),
+            asyncio.to_thread(_saved_swarm_rows, workspace, _text(parent)),
+            _saved_provider_tool_rows(workspace, _text(parent), client),
         )
         if lite_calls := _conversation_calls(lite):
             rows.extend(_saved_usage_rows("Saved conversation", lite_calls, client))
@@ -63,6 +65,7 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
         if darwin_calls:
             rows.extend(_saved_usage_rows("Saved Darwin phases", darwin_calls, client))
         rows.extend(swarm)
+        rows.extend(provider_tools)
     rows.extend(live)
     if budget:
         rows.append(("Workspace spending · USD", await budget_balance(budget)))
@@ -443,6 +446,43 @@ def _saved_usage_rows(label: str, calls: list[_Call], client) -> Rows:
     if len(by_route) > 1:
         for route, totals in _named_routes(by_route):
             rows.append((route, f"{_records(totals.calls)} · {totals.prompt:,} in / {totals.completion:,} out · {_cost(totals.prices, totals.calls)}"))
+    return rows
+
+
+async def _saved_provider_tool_rows(workspace: str, parent: str | None, client) -> Rows:
+    if parent is None:
+        return []
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.provider_tool_usage import read_conversation_tool_usage
+
+    try:
+        observations = await asyncio.to_thread(read_conversation_tool_usage, default_journal(), workspace, parent)
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+        logger.debug("Saved provider tool usage unavailable (%s)", type(exc).__name__)
+        return [("Saved provider tools", "Recorded provider tool usage could not be verified")]
+    if not observations:
+        return []
+    total = _SavedUsage()
+    by_route: dict[UsageRoute | None, _SavedUsage] = {}
+    for _, fields in observations:
+        call = _Call.from_record(fields, None, source="observed", observed=fields)
+        price = _estimate(client, call)
+        total.add(call, price)
+        by_route.setdefault(call.route, _SavedUsage()).add(call, price)
+
+    def summary(usage):
+        counted = sum(usage.sources.values())
+        tokens = f"{usage.prompt:,} in / {usage.completion:,} out" if counted or usage.prompt or usage.completion else "Tokens unavailable"
+        return f"{tokens} · {counted:,}/{usage.calls:,} complete"
+
+    rows = [
+        ("Saved provider tools", _provider_tool_counts(Counter(tool for tool, _ in observations))),
+        ("Saved provider tool tokens", summary(total)),
+        ("Saved provider tool estimate", _cost(total.prices, total.calls)),
+    ]
+    if total.reported_fees:
+        rows.append(("Saved provider tool fees", f"${math.fsum(total.reported_fees):.6f} USD · {len(total.reported_fees):,}/{total.calls:,} reported"))
+    rows.extend((f"Saved provider tools · {name}", summary(usage)) for name, usage in _named_routes(by_route))
     return rows
 
 

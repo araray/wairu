@@ -43,6 +43,7 @@ from wairu.sessions.process_jobs import (
     recorded_job_id,
     valid_job_wait_seconds,
 )
+from wairu.sessions.provider_tool_usage import read_tool_usage
 from wairu.sessions.response_schema import AnswerCheck, ResponseSchema
 from wairu.sessions.session_plans import (
     CRITERIA_PLAN_TURN_VERSION,
@@ -1137,6 +1138,13 @@ class CodingReceipts(JournalWriter):
         elif kind == "tool.result":
             result = body["result"]
             key = self.call_key(body.get("step"), result["call_id"])
+            if "provider_tool_usage" in body:
+                tool, _ = read_tool_usage(body)
+                if (not self.step_scoped or key not in self.effects or key in self.results or not any(
+                    call["id"] == result["call_id"] and call["name"] == tool
+                    for call in self.steps.get(body["step"], {}).get("calls", ())
+                )):
+                    raise ValueError("Provider tool usage has no matching effect")
             if "error_code" in result and not tool_error_summary(result):
                 raise ValueError("Invalid recorded tool error code")
             if patch := (self.effects.get(key, {}).get("proof") or {}).get("patch_files"):

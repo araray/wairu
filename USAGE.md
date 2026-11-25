@@ -3658,6 +3658,12 @@ requests made by tools. Direct media requests without comparable token counts
 appear as unmetered. `/usage` and `/status` list the provider tools involved.
 Saved conversation usage follows the saved chat messages.
 
+`/usage session` reports recorded provider-tool calls alongside chat and swarm
+usage. Vision and native search show input and output when the adapter supplies
+them. Media calls with provider-specific units count as observations with no
+token pair. The report distinguishes model-card estimates from reported fees.
+Usage is saved with the tool result, so a reopened turn reuses the same record.
+
 `/usage session` also shows saved swarm usage from batches admitted by the
 conversation, including nested reviews and linked reviewer wakes. It shows
 observed tokens by serving route, the number of receipts with token counts,

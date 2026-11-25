@@ -196,6 +196,32 @@ def _make_dispatcher(llm: Any):
 
 
 class TestDispatcherUsageAccumulation:
+    def test_media_provider_receipt_keeps_identity_without_inventing_units(self, make_mock_llmcore):
+        from wairu.sessions.provider_tool_usage import read_tool_usage
+        from wairu.sessions.tool_routes import (
+            ToolRoute,
+            capture_provider_tool_usage,
+            provider_tool_scope,
+            record_media_provider_call,
+        )
+
+        dispatcher = _make_dispatcher(make_mock_llmcore())
+        with (
+            provider_tool_scope(ToolRoute("office", "chat-model"), observe_usage=lambda tool, usage: (
+                dispatcher._record_usage(usage, provider_tool=tool)
+            )),
+            capture_provider_tool_usage("generate_speech") as calls,
+        ):
+            record_media_provider_call("generate_speech", "fixture", SimpleNamespace(model="speech-model", data=b"audio"))
+        body = {"result": {"tool_name": "generate_speech"}, "executed": True, "pending": None,
+                "provider_tool_usage": {"version": 1, "calls": calls}}
+        assert read_tool_usage(body) == ("generate_speech", [{
+            "provider": "fixture", "configured_instance": "office", "model": "speech-model",
+        }])
+        assert dispatcher.usage_tally.unmetered_calls == 1
+        with pytest.raises(ValueError, match="Invalid recorded provider tool usage"):
+            read_tool_usage({**body, "executed": False})
+
     def test_provider_tool_usage_preserves_parent_message_and_route(self, make_mock_llmcore):
         dispatcher = _make_dispatcher(make_mock_llmcore())
         main = _usage(100, 20, provider="primary", model="parent-model")

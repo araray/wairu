@@ -159,7 +159,7 @@ from wairu.sessions.tool_outcomes import (
     tool_failure,
     tool_outcome_ok,
 )
-from wairu.sessions.tool_routes import ToolRoute, provider_tool_problem, provider_tool_scope
+from wairu.sessions.tool_routes import ToolRoute, capture_provider_tool_usage, provider_tool_problem, provider_tool_scope
 from wairu.sessions.tower_findings import (
     FINDING_INBOX,
     FINDING_TOOL,
@@ -3695,6 +3695,7 @@ class ToolDispatcher:
 
         executed: list[dict[str, Any]] = []
         pending: list[dict[str, Any]] = []
+        provider_usage = []
         recorder = self._recorder
         ref = None
         definition, source = self._resolve_tool(call["name"], tool_entries)
@@ -4002,16 +4003,17 @@ class ToolDispatcher:
         elif moderation_reason is not None:
             (result,) = await self._moderation_blocked_round([call], moderation_reason)
         else:
-            (result,) = await self._execute_tool_round(
-                [call],
-                tool_entries,
-                advertised_names=advertised_names,
-                tools_executed=executed,
-                pending_approvals=pending,
-                receipts=receipts,
-                step=step,
-                trace_ref=ref,
-            )
+            with capture_provider_tool_usage(call["name"]) as provider_usage:
+                (result,) = await self._execute_tool_round(
+                    [call],
+                    tool_entries,
+                    advertised_names=advertised_names,
+                    tools_executed=executed,
+                    pending_approvals=pending,
+                    receipts=receipts,
+                    step=step,
+                    trace_ref=ref,
+                )
         instruction_target = {}
         if receipts.tracks_file_instructions and executed and tool_outcome_ok(call["name"], result):
             definition, source = self._resolve_tool(call["name"], tool_entries)
@@ -4027,6 +4029,8 @@ class ToolDispatcher:
                 result=result,
                 executed=bool(executed),
                 pending=pending[0] if pending else None,
+                **({"provider_tool_usage": {"version": 1, "calls": provider_usage}}
+                   if provider_usage and receipts.step_scoped else {}),
                 **instruction_target,
             )
         saved_result = receipts.results[key]

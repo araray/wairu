@@ -1,0 +1,77 @@
+"""Private usage evidence attached to a settled recorded tool call."""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+
+from wairu.sessions.conversation_index import INTERACTIVE_TURN
+from wairu.sessions.journal import UninitializedJournal
+
+PROVIDER_TOOLS = frozenset({"read_image", "describe_image", "ocr", "transcribe",
+                           "generate_image", "generate_speech", "web_search"})
+_ROUTE_FIELDS = ("provider", "configured_instance", "model", "reported_model")
+_COUNT_FIELDS = ("prompt_tokens", "completion_tokens", "cached_tokens", "cache_write_tokens", "reasoning_tokens")
+_ROUTE_LABEL = re.compile(r"[\w./:@+-]{1,240}")
+
+
+def _is_amount(value) -> bool:
+    try:
+        return type(value) in (int, float) and value >= 0 and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _valid_field(key, value):
+    if key in _ROUTE_FIELDS:
+        return isinstance(value, str) and bool(_ROUTE_LABEL.fullmatch(value))
+    if key in _COUNT_FIELDS:
+        return type(value) is int and 0 <= value < 2**63
+    if key == "cache_write_in_prompt":
+        return type(value) is bool
+    return key == "reported_cost_usd" and _is_amount(value)
+
+
+def provider_tool_usage_fields(usage) -> dict:
+    fields = {key: getattr(usage, key, None) for key in (
+        *_ROUTE_FIELDS, *_COUNT_FIELDS, "cache_write_in_prompt", "reported_cost_usd",
+    )}
+    adapter = getattr(usage, "adapter_provider", None)
+    if _valid_field("provider", adapter):
+        fields["provider"] = adapter
+    return {key: value for key, value in fields.items() if _valid_field(key, value)}
+
+
+def read_tool_usage(body) -> tuple[str, list[dict]]:
+    """Validate usage as metadata of one executed tool result."""
+    usage = body["provider_tool_usage"]
+    tool = body["result"]["tool_name"]
+    if (
+        tool not in PROVIDER_TOOLS or body.get("executed") is not True or body.get("pending") is not None
+        or not isinstance(usage, dict) or usage.keys() != {"version", "calls"}
+        or type(usage["version"]) is not int or usage["version"] != 1
+        or not isinstance(usage["calls"], list) or not usage["calls"]
+        or any(not isinstance(row, dict) or any(not _valid_field(key, value) for key, value in row.items())
+               for row in usage["calls"])
+    ):
+        raise ValueError("Invalid recorded provider tool usage")
+    return tool, usage["calls"]
+
+
+def read_conversation_tool_usage(journal, workspace: str, parent: str) -> list[tuple[str, dict]]:
+    """Read the observations owned by an interactive parent at one snapshot."""
+    observations = []
+    try:
+        with journal.transaction() as db:
+            for row in db.execute(f"""
+                SELECT e.body FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
+                JOIN events e ON e.stream=s.id AND e.kind='tool.result'
+                WHERE s.workspace=? AND s.parent=? AND {INTERACTIVE_TURN}
+                  AND json_type(e.body,'$.provider_tool_usage') IS NOT NULL
+            """, (workspace, parent)):
+                tool, calls = read_tool_usage(json.loads(row["body"]))
+                observations.extend((tool, call) for call in calls)
+    except (FileNotFoundError, UninitializedJournal):
+        return []
+    return observations

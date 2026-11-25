@@ -11,6 +11,8 @@ from dataclasses import asdict, dataclass
 from types import SimpleNamespace
 from typing import Any
 
+from wairu.sessions.provider_tool_usage import PROVIDER_TOOLS, provider_tool_usage_fields
+
 _INSTANCE = re.compile(r"[\w.-]+")
 
 
@@ -58,6 +60,24 @@ def provider_tool_scope(
         yield
     finally:
         _active.reset(token)
+
+
+@contextmanager
+def capture_provider_tool_usage(tool: str):
+    selection = _active.get()
+    calls = []
+    if tool not in PROVIDER_TOOLS or selection is None or selection.observe_usage is None:
+        yield calls
+        return
+    observe = selection.observe_usage
+
+    def capture(name, usage):
+        observe(name, usage)
+        if name == tool:
+            calls.append(provider_tool_usage_fields(usage))
+
+    with provider_tool_scope(selection.route, guarded=selection.guarded, observe_usage=capture):
+        yield calls
 
 
 def provider_tool_problem() -> str | None:
