@@ -753,10 +753,12 @@ class CouncilReview:
         return numbers
 
     async def authorize_retry(
-        self, writer: JournalWriter, intent: dict | None, cursor: int | None
-    ) -> None:
+        self, writer: JournalWriter, intent: dict | None, cursor: int | None, request: int | None = None,
+    ) -> tuple[str, str | None] | None:
         pending = self.unconfirmed()
         if cursor is None:
+            if request is not None:
+                raise ValueError("--retry-request requires --retry-unknown-at")
             if pending:
                 raise ValueError(
                     "A council request has an unconfirmed outcome. Inspect it, then explicitly authorize --retry-unknown-at with the current journal cursor."
@@ -768,6 +770,13 @@ class CouncilReview:
                 raise ValueError("Retry requires the original accepted pass or redirect command")
         for event in self.pending_events():
             if event["kind"] == "owner.retry_authorized" and event["body"]["through_seq"] == cursor:
+                if event["body"].get("selected_request") != request:
+                    raise ValueError("Retry selection changed. Inspect the new cursor.")
+                if request is not None:
+                    if event["seq"] != writer.tail:
+                        raise ValueError("Stale retry cursor. Inspect the current outcome before retrying.")
+                    selected = event["body"]["requests"][0]
+                    return selected["role"], selected["seat"]
                 if pending:
                     raise ValueError(
                         "A later dispatch has an unconfirmed outcome. Inspect the new cursor."
@@ -775,6 +784,10 @@ class CouncilReview:
                 return
         if cursor != writer.tail or not pending:
             raise ValueError("Stale retry cursor or no unconfirmed requests")
+        if request is not None:
+            pending = [item for item in pending if item["started_seq"] == request]
+            if not pending:
+                raise ValueError(f"Request #{request} is not unconfirmed at this cursor")
         body = {
             "operation": intent["operation"] if intent else None,
             "through_seq": cursor,
@@ -784,7 +797,12 @@ class CouncilReview:
             if intent
             else 1,
         }
+        if request is not None:
+            body["selected_request"] = request
         if active := self.active_boundary():
             body.update(round=active["round"], brief_revision=active["brief_revision"])
         await writer.record(f"retry-{cursor}", "owner.retry_authorized", body)
         self.events.append({"kind": "owner.retry_authorized", "body": body, "seq": writer.tail})
+        if request is not None:
+            return pending[0]["role"], pending[0]["seat"]
+        return None

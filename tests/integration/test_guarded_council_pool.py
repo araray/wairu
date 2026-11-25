@@ -172,7 +172,10 @@ def test_pooled_council_retains_paid_attempts_across_coordinator_death(tmp_path,
                 assert {row["state"] for row in pooled_charges} == {"unknown", "settled"}
                 invoke(*resume, error="unconfirmed outcome")
                 config_before = config.read_text()
-                options = ["--retry-unknown-at", str(partial["through_seq"])]
+                options = [
+                    "--retry-unknown-at", str(partial["through_seq"]),
+                    "--retry-request", str(unconfirmed["started_seq"]),
+                ]
                 try:
                     config.write_text(config_before + "max_attempts=1\n")
                     invoke(*resume, *options, error="routes changed")

@@ -3600,6 +3600,18 @@ for **all of those requests**, run `wairu council resume "$id"
 --retry-unknown-at CURSOR` with that value. A later interruption needs a fresh
 cursor. Completed contributions are reused. Any unknown charge on a shared
 budget remains reserved, and each authorized retry gets its own spend record.
+
+To retry just one request, add `--retry-request STARTED_SEQ`. Use the
+`started_seq` from `council show` or the request number beside the seat or
+facilitator in `/council show`. Wairu verifies both sequences against the
+admitted round. It sends only that request and records its result. If other
+requests still need to run, the command returns an `incomplete` report with
+the updated cursor and exits with status 1. If Wairu stopped after recording
+the authorization and before starting the request, repeat the same command
+shown by `/council show`. A retry that already started and lost its outcome
+requires consent at the new cursor. The `--pause-seq` option continues to
+resolve a live pause using the existing pause authorization.
+
 Use a fresh `--trace-file` on each command you want to observe.
 
 For timings and outcomes, pass `--trace-file council.jsonl` and read it with

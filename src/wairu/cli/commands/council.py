@@ -926,7 +926,7 @@ async def _drive(
 def council_exit_code(report: dict) -> int:
     if "roster_preview" in report and "status" not in report:
         return 0
-    if report.get("decision_stage", {}).get("state") == "incomplete":
+    if report["status"] == "incomplete" or report.get("decision_stage", {}).get("state") == "incomplete":
         return 1
     return (
         0
@@ -1004,14 +1004,18 @@ async def resume_options(
     trace_http: bool = False,
     trace_http_bodies: int | None = None,
     pause_seq: int | None = None,
+    retry_request: int | None = None,
     session=None,
     config=None,
 ) -> dict:
     """Recover the already admitted round, preserving every sealed owner boundary."""
+    if retry_request is not None and (retry_unknown_at is None or pause_seq is not None):
+        raise ValueError("--retry-request requires --retry-unknown-at and a resume without --pause-seq")
     control = pause_decision("continue", pause_seq, retry=retry_unknown_at) if pause_seq is not None else None
     return await _continue_council(
         council_id, None, retry_unknown_at if control is None else None, trace_file, session, config, control,
         trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
+        retry_request=retry_request,
     )
 
 
@@ -1039,7 +1043,7 @@ async def _close_council(writer, report, trace_file, *, trace_context=False, tra
 
 async def _continue_council(
     council_id, intent, retry_unknown_at, trace_file, session, config, control=None, *,
-    trace_context=False, trace_http=False, trace_http_bodies=None, pinned_writer=None,
+    trace_context=False, trace_http=False, trace_http_bodies=None, pinned_writer=None, retry_request=None,
 ):
     if trace_context and trace_file is None:
         raise ValueError("--trace-context requires --trace-file")
@@ -1189,6 +1193,7 @@ async def _continue_council(
                 previous=saved,
                 intent=intent,
                 retry_unknown_at=retry_unknown_at,
+                retry_request=retry_request,
                 expected_roster=opened["roster_preview"]["sha256"] if saved.profiled_worktree or saved.finding_owned else None,
             )
     except CoordinatorBusy:
@@ -1248,6 +1253,10 @@ def resume(
         "--retry-unknown-at",
         min=1,
         help="Authorize fresh attempts for unconfirmed requests at this observed journal cursor.",
+    ),
+    retry_request: int | None = typer.Option(
+        None, "--retry-request", min=1, metavar="STARTED_SEQ",
+        help="Retry only the unconfirmed request with this start sequence from council show.",
     ),
     trace_file: Path | None = typer.Option(None, "--trace-file"),
     trace_context: bool = typer.Option(False, "--trace-context", help="Capture context comparison evidence."),
@@ -1670,7 +1679,7 @@ def format_memo(report: dict) -> str:
                 if body.get("transport"):
                     lines.append(f"Transport · guarded text stream · budget {body['budget_id']}")
             elif kind == "seat.started":
-                pending[("seat", body["round"], body["seat"])] = body["seat"]
+                pending[("seat", body["round"], body["seat"])] = (body["seat"], event["seq"])
             elif kind == "owner.retry_authorized":
                 for item in body["requests"]:
                     pending.pop((item["role"], body["round"], item["seat"] or ""), None)
@@ -1690,7 +1699,7 @@ def format_memo(report: dict) -> str:
                     (f"Revised question · {body['question']}", f"Reason · {body['reason']}")
                 )
             elif kind == "facilitator.started":
-                pending[("facilitator", body["for_round"], "")] = "facilitator"
+                pending[("facilitator", body["for_round"], "")] = ("facilitator", event["seq"])
             elif kind == "facilitator.returned":
                 pending.pop(("facilitator", body["for_round"], ""), None)
                 status = f"{body['status']} · late after pause #{body['late_at']}" if "late_at" in body else body["status"]
@@ -1703,8 +1712,8 @@ def format_memo(report: dict) -> str:
                     pending.pop((item["role"], body["round"], item["seat"] or ""), None)
                 if request["action"] == "redirect":
                     lines.extend((f"Revised question · {request['question']}", f"Reason · {request['reason']}"))
-        for (_, number, _), label in pending.items():
-            lines.append(f"Round {number} · {label} · outcome unconfirmed")
+        for (_, number, _), (label, started_seq) in pending.items():
+            lines.append(f"Round {number} · {label} · outcome unconfirmed · request #{started_seq}")
         for charge in report.get("pending_round_charges", []):
             route = charge["quote"]
             lines.append(f"{charge['owner']} · {route.get('configured_instance') or route['provider']}/{route['model']} · {charge['state']}")
@@ -1728,9 +1737,16 @@ def format_memo(report: dict) -> str:
             lines.append(pause)
         if report["status"] == "incomplete" and "through_seq" in report:
             command = ["/council", "resume", report["council_id"]]
-            if report.get("unconfirmed"):
+            last_event = report["events"][-1]
+            if last_event["kind"] == "owner.retry_authorized" and last_event["body"].get("selected_request"):
+                receipt = last_event["body"]
+                command.extend(("--retry-unknown-at", str(receipt["through_seq"]),
+                                "--retry-request", str(receipt["selected_request"])))
+                lines.append(f"Request #{receipt['selected_request']} · retry authorized, dispatch pending")
+            elif report.get("unconfirmed"):
                 command.extend(("--retry-unknown-at", str(report["through_seq"])))
                 lines.append("Another attempt for each unconfirmed request requires owner consent.")
+                lines.append("Add --retry-request STARTED_SEQ to retry one request by its number.")
             lines.append(shlex.join(command))
         return "\n".join(lines)
     lines = [*heading, report["question"]]

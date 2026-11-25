@@ -605,6 +605,7 @@ async def deliberate(
     previous: CouncilReview | None = None,
     intent: dict | None = None,
     retry_unknown_at: int | None = None,
+    retry_request: int | None = None,
     source_packet: dict | None = None,
     source_refresh: dict | None = None,
     expected_roster: str | None = None,
@@ -793,6 +794,7 @@ async def deliberate(
     prior_agenda = None
     prior_agenda_sequence = None
     attempts = {}
+    retry_target = None
     if previous and intent:
         seal = previous.seals[-1]["body"]
         decision = seal["decision"]
@@ -848,7 +850,7 @@ async def deliberate(
                 "owner.pause_resolved", number=first_round, revision=revision, journal_seq=writer.tail,
             )
         tail = writer.tail
-        await previous.authorize_retry(writer, intent, retry_unknown_at)
+        retry_target = await previous.authorize_retry(writer, intent, retry_unknown_at, retry_request)
         if trace and writer.tail != tail:
             trace.council_event(
                 "owner.retry_authorized",
@@ -1134,6 +1136,8 @@ async def deliberate(
                 f"carry:{number}:{seat.name}", "seat.carried", {"round": number, "record": record}
             )
             return record if accepted else None
+        if retry_target is not None and retry_target != ("seat", seat.name):
+            return None
         async with limit:
             attempt = attempts.get(("seat", seat.name), 1)
             suffix = f"/attempt/{attempt}" if attempt > 1 else ""
@@ -1246,6 +1250,8 @@ async def deliberate(
         agenda_sequence = prior_agenda_sequence
         voting_order = _voting_order(ordinals, "source_refresh" if source_refresh else "opening_round") if choose_order else None
         if number > 1 and facilitator and not source_refresh:
+            if retry_target is not None and retry_target[0] != "facilitator" and prior_agenda is None:
+                return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()
             moderator_attempt = attempts.get(("facilitator", None), 1)
             suffix = f"/attempt/{moderator_attempt}" if moderator_attempt > 1 else ""
             moderator_material = blind_material(material, blind_swarm, "facilitator")
@@ -1338,6 +1344,8 @@ async def deliberate(
                             for row in visible
                         ]
                 record = await consult(seat, briefs[name], number, peer_ballots, agenda_sequence if choose_order else None)
+                if record is None and retry_target is not None:
+                    return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()
                 outcomes[name] = record
                 if pause_seq is not None:
                     break
@@ -1351,7 +1359,7 @@ async def deliberate(
             except* CouncilChargeChanged as charges:
                 raise charges.exceptions[0] from None
             records = [task.result() for task in tasks]
-        if pause_seq is not None:
+        if pause_seq is not None or (retry_target is not None and any(record is None for record in records)):
             return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()
         decision = summarize_round(question, options, current_seats, records)
         if ordered:
@@ -1417,6 +1425,8 @@ async def deliberate(
                 return memo
             if pause_between_rounds:
                 return recorded.report(recorded.seals, awaiting=True)
+            if retry_target is not None:
+                return recorded.inspect()
             material["previous_round_context"] = {"question": question, "brief_revision": revision}
             returned.clear()
             return_sequences.clear()

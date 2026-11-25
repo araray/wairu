@@ -43,6 +43,10 @@ def install_provider(directory, stop="", *, offline=False):
                 log.write(
                     json.dumps([role, brief["question"], kwargs["system_message"], message]) + "\n"
                 )
+            if stop == "first-both":
+                if len(sent(directory)) == 2:
+                    await pause()
+                await asyncio.Event().wait()
             if stop == f"first-{role}" or (stop == role and "previous_round" in brief):
                 await pause()
             reply = (
@@ -95,12 +99,12 @@ def workspace(tmp_path, monkeypatch):
     return tmp_path
 
 
-def invoke(args, *, error=None):
+def invoke(args, *, error=None, exit_code=0):
     result = CliRunner().invoke(app, args)
     if error:
         assert result.exit_code != 0 and error in result.output, (result.output, result.exception)
         return
-    assert result.exit_code == 0, (result.output, result.exception)
+    assert result.exit_code == exit_code, (result.output, result.exception)
     return json.loads(result.stdout)
 
 
@@ -170,6 +174,58 @@ def stopped_command(directory, command, boundary):
 
 def sent(directory):
     return [json.loads(line)[0] for line in (directory / "calls").read_text().splitlines()]
+
+
+def test_selective_retry_recovers_one_unconfirmed_seat_after_receipt_cut(workspace):
+    from wairu.cli.commands.council import format_memo
+
+    with stopped_command(workspace, open_args(), "first-both"):
+        [record] = invoke(["council", "list"])
+    identifier = record["id"]
+    show = ["council", "show", identifier]
+    resume = ["council", "resume", identifier]
+    state = invoke(show)
+    requests = {item["seat"]: item for item in state["unconfirmed"]}
+    assert set(requests) == {"lead", "reviewer"}
+    selected = requests["reviewer"]["started_seq"]
+    assert f"request #{selected}" in format_memo(state)
+    authorize = ["--retry-unknown-at", str(state["through_seq"])]
+    selection = ["--retry-request", str(selected)]
+    invoke([*resume, *selection], error="requires --retry-unknown-at")
+    invoke([*resume, *authorize, "--retry-request", "1"], error="not unconfirmed")
+    with stopped_command(workspace, [*resume, *authorize, *selection], "owner.retry_authorized"):
+        after_receipt = invoke(show)
+        assert after_receipt["unconfirmed"] == [requests["lead"]]
+        assert sorted(sent(workspace)) == ["one", "two"]
+        assert " ".join(authorize + selection) in format_memo(after_receipt)
+    invoke([*resume, *authorize], error="Retry selection changed")
+    recovered = invoke([*resume, *authorize, *selection], exit_code=1)
+    assert recovered["status"] == "incomplete"
+    assert recovered["unconfirmed"] == [requests["lead"]]
+    assert sorted(sent(workspace)) == ["one", "two", "two"]
+    invoke([*resume, *authorize, *selection], error="Stale retry cursor")
+    invoke(resume, error="unconfirmed")
+    final = invoke([*resume, "--retry-unknown-at", str(recovered["through_seq"])])
+    assert final["status"] == "awaiting_owner"
+    assert [(row["seat"], row["attempt"]) for row in final["seats"]] == [("lead", 2), ("reviewer", 2)]
+    assert sorted(sent(workspace)) == ["one", "one", "two", "two"]
+
+
+def test_selective_retry_does_not_start_the_next_ordered_seat(workspace):
+    with stopped_command(workspace, [*open_args(), "--order", "fixed"], "first-one"):
+        [record] = invoke(["council", "list"])
+    identifier = record["id"]
+    state = invoke(["council", "show", identifier])
+    [request] = state["unconfirmed"]
+    assert request["seat"] == "lead"
+    resume = ["council", "resume", identifier]
+    recovered = invoke([
+        *resume, "--retry-unknown-at", str(state["through_seq"]), "--retry-request", str(request["started_seq"]),
+    ], exit_code=1)
+    assert recovered["status"] == "incomplete" and not recovered["unconfirmed"]
+    assert sent(workspace) == ["one", "one"]
+    assert invoke(resume)["status"] == "awaiting_owner"
+    assert sent(workspace) == ["one", "one", "two"]
 
 
 @pytest.mark.parametrize("cut", ["facilitator.returned", "one"])
