@@ -233,7 +233,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
             assert status != 0 and not expired and reason in " ".join(diagnostic.replace("│", " ").split()), diagnostic
             assert len(script.requests) == sent
 
-        def reopen(*, approve=False, browse_effect=False, recover_batch=None):
+        def reopen(*, approve=False, browse_effect=False, recover_batch=None, replay=False):
             traces = tmp_path / "reopened traces"
             args = ()
             if browse_effect:
@@ -251,6 +251,8 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                     peer.terminal(b"swarm_pending")
                     peer.send(f"/swarm recover {recover_batch} --generation 1\r".encode())
                 peer.terminal(b"Q06_SWARM_REVIEW_COMPLETE")
+                if not replay:
+                    peer.terminal(f"turn {fork_warmup + 1}".encode())
                 peer.send(b"/swarm status\r")
                 peer.terminal(b"Local swarm off.")
                 if browse_effect:
@@ -295,11 +297,6 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                 else:
                     assert peer.process.wait(timeout=timeout) == -signal.SIGKILL
 
-        [turn_row] = cli("turn", "list", "--limit", "1") if fork_warmup else cli("turn", "list")
-        turn = turn_row["id"]
-        [call] = cli("turn", "show", turn)["calls"]
-        batch = call.get("swarm_batch")
-        assert [row["id"] for row in cli("swarm", "list")] == ([] if fork_warmup or cut in {"slot", "pending"} else [batch])
         requests_at_death = len(script.requests)
         if partial:
             assert requests_at_death == 7
@@ -307,6 +304,11 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                 script.retry("owner", {item["item"]: item["agent_id"] for item in prior})
         else:
             assert requests_at_death == (7 if cut == "sealed" else 1 + fork_warmup)
+        [turn_row] = cli("turn", "list", "--limit", "1") if fork_warmup else cli("turn", "list")
+        turn = turn_row["id"]
+        [call] = cli("turn", "show", turn)["calls"]
+        batch = call.get("swarm_batch")
+        assert [row["id"] for row in cli("swarm", "list")] == ([] if fork_warmup or cut in {"slot", "pending"} else [batch])
 
         if council:
             reads = {row["source"]: row for row in cli("council", "reads", batch)}
@@ -355,6 +357,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                     assert not cli("turn", "show", turn)["closed"]
                     peer.send(f"/swarm recover {batch} --generation 2 --member 3 --restart --retry-unknown\r".encode())
                 peer.terminal(b"Q06_SWARM_REVIEW_COMPLETE")
+                peer.terminal(b"turn 1")
                 peer.send(b"/swarm status\r")
                 peer.terminal(b"Local swarm off.")
         elif cut in {"open", "partial"}:
@@ -565,7 +568,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         [seal] = [event["body"]["coding_result"] for event in journal.replay(str(workspace), "swarm", batch)
                   if event["kind"] == "batch.closed" and "coding_result" in event["body"]]
         assert feedback[1][1] == json.dumps(seal, indent=2)
-        reopen()
+        reopen(replay=True)
         assert len(script.requests) == expected
         if council:
             recovered_reads = {row["source"]: row for row in cli("council", "reads", batch)}

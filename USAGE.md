@@ -675,20 +675,22 @@ stream leaves the original session available for an explicitly authorized
 retry. An authorized retry uses the saved request's transport, including if
 you reopen it with `--no-tui` or have changed your streaming preference.
 
-Recorded interactive coding can also stream native tool rounds on direct Kimi
-and DeepSeek Chat Completions routes. Enable it in the Wairu profile and start
-with `wairu run --engine lite --record-turns --tui-backend avui`.
+Recorded interactive coding streams native tool rounds by default on supported
+direct routes, including Kimi and DeepSeek Chat Completions. Start with
+`wairu run --engine lite --record-turns --tui-backend avui`. To use buffered
+tool requests on an unbudgeted route, set:
 
 ```toml
 [wairu.protocol]
-stream_tools = true
+stream_tools = false
 ```
 
 Only text is shown while the provider assembles a tool call. The whole call
 group must be saved and validated before the first approval or effect. Direct
-feedback rounds reuse the saved calls and provider replay data. Direct rounds
-with explicit reasoning effort or reactive context recovery use buffered
-dispatch. Guarded pools use their own admitted streaming profile.
+feedback rounds reuse the saved calls and provider replay data. Buffered
+dispatch covers adapters without completion receipts, explicit reasoning
+effort and reactive context recovery. Guarded pools use their own admitted
+streaming profile.
 
 If resume reports `provider_outcome_unknown`, inspect `turn show`. When it
 reports `provider_retry_eligible`, authorize a resend at the displayed
@@ -6257,9 +6259,9 @@ queued or admitted receipt identifies the follow-up without returning its
 answer text.
 
 On Linux, either scope also shows a **Live response** panel when the owner
-uses a supported recorded streaming profile. For native tool rounds, enable
-`[wairu.protocol] stream_tools = true` on a supported direct route and use the
-owner's TUI. Buffered routes continue through the committed transcript.
+uses a supported recorded streaming profile. Native tool rounds stream by
+default on supported direct routes in the owner's TUI. Buffered routes
+continue through the committed transcript.
 The panel follows the producing attempt, including through a socket listener
 restart. A paused panel marks previously viewed text as partial. The saved
 response appears in the main transcript when the turn closes.

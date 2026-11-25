@@ -219,7 +219,7 @@ tool_loop = "coding"
 # tool_schema_budget = 2304
 
 # Stream recorded interactive coding turns on supported direct native routes.
-# stream_tools = true
+stream_tools = true
 
 # -----------------------------------------------------------------------------
 # Content moderation (SF-1): two-stage gateway on the tool dispatcher

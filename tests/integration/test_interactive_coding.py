@@ -76,7 +76,7 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
     provider.extract_delta_content.side_effect = lambda chunk: chunk["choices"][0]["delta"].get("content", "")
     respond = provider.chat_completion.side_effect
 
-    async def reply(*, context, **kwargs):
+    async def fixture_reply(*, context, **kwargs):
         current = next(m for m in reversed(context) if m.role == "user")
         prior = [m for m in context[:context.index(current)] if m.role != "system"]
         if current.content.startswith("Operator's answer to a background question:\n"):
@@ -210,8 +210,11 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
             with (root / "requests").open("a") as log:
                 log.write("request\n")
             return {"message": {"role": "assistant", "content": "Save the editor buffer before retrying the edit."}}
-        response = await respond(context=context, **kwargs)
-        if not kwargs.get("stream"):
+        return await respond(context=context, **kwargs)
+
+    async def reply(*, context, **kwargs):
+        response = await fixture_reply(context=context, **kwargs)
+        if not kwargs.get("stream") or not isinstance(response, dict):
             return response
 
         def event(delta, finish=None):
@@ -410,6 +413,11 @@ def _turn(root):
     turn = CodingReceipts(journal, str(root), stream["id"], parent=stream["parent"])
     turn.load()
     return turn
+
+
+def _turn_closed(root):
+    turn = _turn(root)
+    return turn is not None and turn.closed is not None
 
 
 def _command(args, error=None):
@@ -1080,7 +1088,6 @@ def test_saved_interactive_patch_still_requires_approval(workspace, monkeypatch,
     monkeypatch.setenv("HOME", str(workspace))
     _seed_conversation(workspace)
     if stream_tools:
-        _configure_tool_streams(workspace)
         (workspace / "reuse-ids").touch()
     display = [] if stream_tools else ["--no-tui"]
     profile = ["run", "--engine", "lite", *display, "--record-turns", "--session", "owner"]
@@ -1126,18 +1133,12 @@ def test_saved_interactive_patch_still_requires_approval(workspace, monkeypatch,
         assert len({step["request_id"] for step in turn.steps.values() if step["calls"]}) == 3
 
 
-def _configure_tool_streams(workspace):
-    with (workspace / "fixture.toml").open("a") as config:
-        config.write("\n[wairu.protocol]\nstream_tools=true\n")
-
-
 @pytest.mark.parametrize("case", ["hard-kill", "schema"])
 def test_streamed_tool_proposals_need_a_complete_valid_group(workspace, case):
     from llmcore.api import LLMCore
 
     if not hasattr(LLMCore, "can_record_tool_stream"):
         pytest.skip("requires llmcore native tool streaming")
-    _configure_tool_streams(workspace)
     command = ["run", "--engine", "lite", "--record-turns", "--session", "owner"]
     expected_requests = 1
     if case == "schema":
@@ -1848,7 +1849,7 @@ _interactive_host(Path.cwd(), sys.argv[1:], None, Event(), None, False, terminal
                   "XDG_DATA_HOME": str(workspace / ".local/share")},
         [(b"Enter sends", PROMPT.encode() + b"\r"), (b"/allow 1", send_correction),
          (b"queued for the next model step", authorize_original_patch), (b"/allow 2", b"/allow 2\r"),
-         (b"Verified the edit.", b"/quit\r")],
+         (b"Verified the edit.", b""), (lambda: _turn_closed(workspace), b"/quit\r")],
         cwd=workspace, dimensions=(24, 80), line_input=False,
     )
     turn = _turn(workspace)
@@ -1964,7 +1965,8 @@ def test_avui_owner_answers_a_native_question_in_its_composer(workspace, form):
 
     run_terminal_case(
         command, {**os.environ, "TERM": "xterm-256color", "HOME": str(workspace)},
-        [(b"Enter sends", QUESTION_PROMPT.encode() + b"\r"), *actions, (outcome.encode(), b"\x11")],
+        [(b"Enter sends", QUESTION_PROMPT.encode() + b"\r"), *actions, (outcome.encode(), b""),
+         (lambda: _turn_closed(workspace), b"\x11")],
         cwd=workspace, dimensions=(24, 80), line_input=False,
     )
     turn = _turn(workspace)
@@ -2377,6 +2379,7 @@ def test_avui_local_followups_survive_process_death_before_and_after_native_admi
     with terminal("queue-recovered.log", "--resume-turn", first.turn_id) as peer:
         peer.terminal(b"Local draft completed.")
         peer.terminal(b"Fresh attached prompt completed.")
+        peer.terminal(b"turn 3")
         peer.send(b"/quit\r")
         assert peer.process.wait(timeout=10) == 0
 
@@ -2444,6 +2447,12 @@ def test_avui_owner_cancel_preserves_the_stop_and_paused_queue_across_restart(wo
         assert requests.read_text().splitlines() == ["request"] * 3
         peer.send(b"/queue resume\r")
         peer.terminal(b"Verified conversation continued.")
+        continued = CodingReceipts(journal, str(workspace), paused.turn_id, parent="owner")
+        continued.load()
+        while continued.closed is None:
+            assert peer.process.poll() is None and time.monotonic() < peer.deadline
+            time.sleep(0.02)
+            continued.load()
         peer.send(b"/quit\r")
         assert peer.process.wait(timeout=10) == 0
 
@@ -2476,6 +2485,12 @@ def test_owner_avui_answers_in_a_separate_composer_and_keeps_its_local_draft(wor
         reserved.append(receipt["followup_turn_id"])
         return f8
 
+    def settled_followup():
+        [turn_id] = reserved
+        followup = CodingReceipts(origin.journal, origin.workspace, turn_id, parent=origin.parent)
+        followup.load()
+        return followup.closed is not None
+
     command = [
         sys.executable, "-c",
         "import sys; from pathlib import Path;"
@@ -2490,7 +2505,7 @@ def test_owner_avui_answers_in_a_separate_composer_and_keeps_its_local_draft(wor
          (b"Question 1 of 1", f"/answer {token} note {BACKGROUND_ANSWER}\r".encode()),
          (b"Draft answer saved", f"/submit {token}\r".encode()),
          (b"Background answer queued.", return_to_draft), (b"\x1b[?25h", b"draft.\r"),
-         (b"Local draft completed.", b""), (BACKGROUND_RESULT.encode(), b"\x11")],
+         (b"Local draft completed.", b""), (BACKGROUND_RESULT.encode(), b""), (settled_followup, b"\x11")],
         cwd=workspace, dimensions=(24, 80), line_input=False,
     )
     [turn_id] = reserved
@@ -2611,9 +2626,9 @@ def test_retry_the_initial_request_with_a_saved_interactive_prefix(workspace, mo
     _seed_conversation(workspace)
     profile = workspace / "fixture.toml"
     if native_tools:
-        _configure_tool_streams(workspace)
+        profile.write_text(profile.read_text() + '\n[wairu.protocol]\nstream_tools=true\n')
     else:
-        profile.write_text(profile.read_text() + '\n[wairu.protocol]\ntool_loop="legacy"\n')
+        profile.write_text(profile.read_text() + '\n[wairu.protocol]\ntool_loop="legacy"\nstream_tools=false\n')
     display = [] if native_tools else ["--no-tui"]
     command = ["run", "--engine", "lite", *display, "--record-turns", "--session", "owner"]
     process, marker, output = _start(workspace, command, crash="model", initial=NEXT_PROMPT)
@@ -2627,10 +2642,10 @@ def test_retry_the_initial_request_with_a_saved_interactive_prefix(workspace, mo
     assert all((turn.provider_attempt["completion"].get(flag) is True) == native_tools for flag in transport_flags)
     authorization = _command(["turn", "retry-provider", turn.id, "--at", str(turn.tail)])
     assert authorization["step"] == 0
-    if native_tools:
-        profile.write_text(profile.read_text().replace("stream_tools=true", "stream_tools=false"))
-    else:
-        profile.write_text(profile.read_text().replace('tool_loop="legacy"', 'tool_loop="coding"\nstream_tools=true'))
+    profile.write_text(profile.read_text().replace(
+        "stream_tools=true" if native_tools else 'tool_loop="legacy"\nstream_tools=false',
+        "stream_tools=false" if native_tools else 'tool_loop="coding"\nstream_tools=true',
+    ))
     display = ["--no-tui"] if native_tools else []
     resume = ["run", *display, "--resume-turn", turn.id]
     if native_tools:
