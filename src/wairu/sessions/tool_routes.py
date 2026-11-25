@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import inspect
 import re
+from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
+from types import SimpleNamespace
+from typing import Any
 
 _INSTANCE = re.compile(r"[\w.-]+")
 
@@ -39,14 +43,17 @@ class ToolRoute:
 class _ProviderToolContext:
     route: ToolRoute | None
     guarded: bool
+    observe_usage: Callable[[str, Any], None] | None
 
 
 _active: ContextVar[_ProviderToolContext | None] = ContextVar("wairu_provider_tool_route", default=None)
 
 
 @contextmanager
-def provider_tool_scope(route: ToolRoute | None, *, guarded: bool = False):
-    token = _active.set(_ProviderToolContext(route, guarded))
+def provider_tool_scope(
+    route: ToolRoute | None, *, guarded: bool = False, observe_usage: Callable[[str, Any], None] | None = None,
+):
+    token = _active.set(_ProviderToolContext(route, guarded, observe_usage))
     try:
         yield
     finally:
@@ -93,3 +100,50 @@ def tool_chat_options(client) -> dict[str, str]:
     from wairu.repl.route_picker import route_request
 
     return {"provider_name": route.instance, "model_name": route.model, **route_request(client, route.instance, route.model)}
+
+
+def _supports_tool_chat(method, request) -> bool:
+    if not callable(method):
+        return False
+    try:
+        inspect.signature(method).bind(**request)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+async def provider_tool_chat(
+    client, message: str, *, tool: str, legacy_session_id: str | None = None, **kwargs,
+):
+    """Make one isolated chat request and report usage to its owning Lite turn."""
+    request = {**kwargs, **tool_chat_options(client), "message": message, "save_session": False}
+    selection = _active.get()
+    observe = selection.observe_usage if selection is not None else None
+    metered = getattr(client, "chat_with_usage", None) if observe else None
+    if observe and _supports_tool_chat(metered, request):
+        reply = await metered(**request)
+        if isinstance(reply, tuple) and len(reply) == 2:
+            text, usage = reply
+            observe(tool, usage)
+            return text
+        # A reply may already represent a charge. Use its text when present.
+        observe(tool, None)
+        if isinstance(reply, str):
+            return reply
+        raise ValueError("The provider tool returned no usable chat reply")
+
+    if legacy_session_id is not None:
+        request["session_id"] = legacy_session_id
+    text = await client.chat(**request)
+    if observe:
+        observe(tool, None)
+    return text
+
+
+def record_media_provider_call(tool: str, provider: str, result) -> None:
+    """Record a completed media endpoint call whose units are provider-specific."""
+    selection = _active.get()
+    if selection is not None and selection.observe_usage is not None and selection.route is not None:
+        selection.observe_usage(tool, SimpleNamespace(
+            provider=provider, configured_instance=selection.route.instance, model=getattr(result, "model", None),
+        ))

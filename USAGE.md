@@ -3609,6 +3609,11 @@ fees are shown separately from estimates. `/status` shows the selected and last 
 workspace, context and session state. `/help` lists commands alphabetically
 and `/help model` shows the complete model command syntax.
 
+Lite run and turn totals include the separate vision and native web search
+requests made by tools. Direct media requests without comparable token counts
+appear as unmetered. `/usage` and `/status` list the provider tools involved.
+Saved conversation usage follows the saved chat messages.
+
 `/usage account [INSTANCE]` explicitly queries an account balance through
 the named DeepSeek, Moonshot API or Poe provider. Omit the instance on a direct
 route to use the selected provider. The report shows provider-reported

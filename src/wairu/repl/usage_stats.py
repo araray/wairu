@@ -152,6 +152,8 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     rows.append(("Last context", await _last_context(client, saved_id)))
     if run_usage:
         rows.append(("This run · Lite", run_usage))
+        if tally.provider_tools:
+            rows.append(("This run · provider tools", _provider_tool_counts(tally.provider_tools)))
     rows.append(("Provider details", "/status providers"))
     rows.append(("Usage details", "/usage"))
     return rows
@@ -464,6 +466,10 @@ def _calls(counted: int, unmetered: int) -> str:
     return f"{counted:,} (+{unmetered:,} unmetered)" if unmetered else f"{counted:,}"
 
 
+def _provider_tool_counts(counts: Mapping[str, int]) -> str:
+    return " · ".join(f"{name} {count:,}" for name, count in sorted(counts.items()))
+
+
 def _live_usage_rows(session, scope: str, current_turn_meter: bool | None) -> Rows:
     tally = _tally(session)
     rows: Rows = []
@@ -475,6 +481,8 @@ def _live_usage_rows(session, scope: str, current_turn_meter: bool | None) -> Ro
             ("This run · estimate", _live_cost(tally.cost_usd, tally.priced_calls, tally.calls + tally.unmetered_calls)),
             ("Live accounting scope", "Lite dispatcher counts, including local estimates, merged workers and resumed conversations"),
         ])
+        if tally.provider_tools:
+            rows.append(("This run · provider tools", _provider_tool_counts(tally.provider_tools)))
         rows.extend(_live_route_rows("This run", tally.routes, tally.calls + tally.unmetered_calls, tally.partial_calls))
     if scope != "run":
         if current_turn_meter is not False and tally is not None and (tally.turn_calls or tally.turn_unmetered_calls):
@@ -485,6 +493,8 @@ def _live_usage_rows(session, scope: str, current_turn_meter: bool | None) -> Ro
             rows.append((f"{name} · estimate", _live_cost(
                 tally.turn_cost_usd, tally.turn_priced_calls, tally.turn_calls + tally.turn_unmetered_calls,
             )))
+            if tally.turn_provider_tools:
+                rows.append((f"{name} · provider tools", _provider_tool_counts(tally.turn_provider_tools)))
             rows.extend(_live_route_rows(
                 name, tally.turn_routes, tally.turn_calls + tally.turn_unmetered_calls, tally.turn_partial_calls,
             ))

@@ -143,6 +143,8 @@ class UsageTally:
     turn_partial_calls: int = 0
     routes: dict[UsageRoute, RouteUsage] = field(default_factory=dict)
     turn_routes: dict[UsageRoute, RouteUsage] = field(default_factory=dict)
+    provider_tools: dict[str, int] = field(default_factory=dict)
+    turn_provider_tools: dict[str, int] = field(default_factory=dict)
 
     @property
     def total_tokens(self) -> int:
@@ -175,6 +177,11 @@ class UsageTally:
         self.turn_priced_calls = 0
         self.turn_partial_calls = 0
         self.turn_routes.clear()
+        self.turn_provider_tools.clear()
+
+    def record_provider_tool(self, name: str) -> None:
+        self.provider_tools[name] = self.provider_tools.get(name, 0) + 1
+        self.turn_provider_tools[name] = self.turn_provider_tools.get(name, 0) + 1
 
     def record_call(
         self,
@@ -252,6 +259,8 @@ class UsageTally:
         self.partial_calls += other.partial_calls
         for route, usage in other.routes.items():
             self.routes.setdefault(route, RouteUsage()).merge(usage)
+        for name, count in other.provider_tools.items():
+            self.provider_tools[name] = self.provider_tools.get(name, 0) + count
 
 
 def format_usage_footer(tally: UsageTally, turn: int) -> Optional[str]:

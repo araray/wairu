@@ -2892,7 +2892,10 @@ class ToolDispatcher:
                 "tools_executed": tools_executed,
                 "pending_approvals": pending_approvals,
             }
-            with provider_tool_scope(tool_route, guarded=self._spend_guard is not None):
+            with provider_tool_scope(
+                tool_route, guarded=self._spend_guard is not None,
+                observe_usage=lambda name, usage: self._record_usage(usage, provider_tool=name),
+            ):
                 round_results = await self._run_tool_step(
                     tool_calls, tool_entries, receipts=receipts, step=_round,
                     moderation_reason=moderation_reason, swarm_retry=swarm_retry,
@@ -5504,30 +5507,35 @@ class ToolDispatcher:
     def _provider_trace_options(self, method):
         return self._recorder.provider_options(method) if self._recorder else {}
 
-    def _record_usage(self, usage: Any, *, trace_usage: bool = True) -> None:
+    def _record_usage(self, usage: Any, *, trace_usage: bool = True, provider_tool: str | None = None) -> None:
         """Fold one ``ChatUsage``-shaped object into the tally (F12).
 
         Duck-typed (``prompt_tokens`` / ``completion_tokens`` / ``provider``
         / ``model`` attributes) so llmcore's ``ChatUsage`` and its
         ``ContextPreparationDetails`` both work.  All-``None`` counts record
-        as an unmetered call.
+        as an unmetered call. Provider tools share the tally while the main
+        request retains ownership of conversation and trace state.
         """
-        message_id = getattr(usage, "assistant_message_id", None)
-        self._assistant_message_id = message_id if isinstance(message_id, str) and message_id else None
-        self.last_service = {
+        service = {
             key: value for key in ("provider", "model", "reported_model", "configured_instance")
             if isinstance(value := getattr(usage, key, None), str) and value
         }
         adapter = getattr(usage, "adapter_provider", None)
-        provider = self.last_service.get("provider")
+        provider = service.get("provider")
         if isinstance(adapter, str) and adapter:
             provider = adapter
             if self._coding_pool or self._member_route:
-                self.last_service["adapter_provider"] = adapter
-        route = UsageRoute.observed(provider, self.last_service.get("model"), self.last_service.get("configured_instance"))
+                service["adapter_provider"] = adapter
+        if provider_tool is None:
+            message_id = getattr(usage, "assistant_message_id", None)
+            self._assistant_message_id = message_id if isinstance(message_id, str) and message_id else None
+            self.last_service = service
+        else:
+            self._usage_tally.record_provider_tool(provider_tool)
+        route = UsageRoute.observed(provider, service.get("model"), service.get("configured_instance"))
         prompt = getattr(usage, "prompt_tokens", None)
         completion = getattr(usage, "completion_tokens", None)
-        if self._recorder is not None and trace_usage:
+        if self._recorder is not None and trace_usage and provider_tool is None:
             self._recorder.usage(prompt, completion)
         has_prompt = type(prompt) is int and prompt >= 0
         has_completion = type(completion) is int and completion >= 0
@@ -5545,8 +5553,8 @@ class ToolDispatcher:
         # correlation scope is active (fly iteration / REPL turn) AND
         # llmcore ships the S-3-capable CostTracker; never raises.
         correlation.record_attribution(
-            provider=self.last_service.get("configured_instance") or provider,
-            model=self.last_service.get("model"),
+            provider=service.get("configured_instance") or provider,
+            model=service.get("model"),
             input_tokens=prompt_tokens,
             output_tokens=completion_tokens,
             session_id=self._session_id,

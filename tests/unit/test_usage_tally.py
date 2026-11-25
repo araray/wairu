@@ -196,6 +196,20 @@ def _make_dispatcher(llm: Any):
 
 
 class TestDispatcherUsageAccumulation:
+    def test_provider_tool_usage_preserves_parent_message_and_route(self, make_mock_llmcore):
+        dispatcher = _make_dispatcher(make_mock_llmcore())
+        main = _usage(100, 20, provider="primary", model="parent-model")
+        main.assistant_message_id = "parent-message"
+        dispatcher._record_usage(main)
+        auxiliary = _usage(40, 10, provider="secondary", model="search-model")
+        auxiliary.assistant_message_id = "isolated-message"
+        dispatcher._record_usage(auxiliary, provider_tool="web_search")
+
+        assert dispatcher._assistant_message_id == "parent-message"
+        assert dispatcher.last_service == {"provider": "primary", "model": "parent-model"}
+        assert dispatcher.usage_tally.total_tokens == 170
+        assert dispatcher.usage_tally.provider_tools == {"web_search": 1}
+
     @pytest.mark.asyncio
     async def test_without_usage_support_calls_are_unmetered(self, make_mock_llmcore):
         """conftest MockLLMCore has no chat_with_usage → plain chat path."""

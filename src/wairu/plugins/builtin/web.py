@@ -34,8 +34,8 @@ from typing import Any, Callable, ClassVar
 from wairu.plugins.base import WairuPlugin, tool
 from wairu.sessions.tool_routes import (
     active_tool_provider,
+    provider_tool_chat,
     provider_tool_problem,
-    tool_chat_options,
     tool_model_card,
 )
 
@@ -209,7 +209,7 @@ class WebPlugin(WairuPlugin):
     async def _native_web_search(self, query: str, desired: int) -> dict[str, Any] | None:
         """Answer a search via the model's native grounding surface (F9).
 
-        Sends the query through ``LLMCore.chat(native_search=True)`` — llmcore
+        Sends the query through llmcore's nonstreaming chat — llmcore
         forwards the flag only to providers that expose a native search surface
         and drops it (a clean no-op) elsewhere. Returns ``None`` on any failure
         so the caller falls back to the external path.
@@ -223,12 +223,9 @@ class WebPlugin(WairuPlugin):
             f"Query: {query}"
         )
         try:
-            answer = await llmcore.chat(
-                prompt,
+            answer = await provider_tool_chat(
+                llmcore, prompt, tool="web_search",
                 native_search=True,
-                save_session=False,
-                stream=False,
-                **tool_chat_options(llmcore),
             )
         except Exception as exc:
             logger.warning("native web_search failed: %s", exc)

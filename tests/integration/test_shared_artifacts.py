@@ -26,6 +26,7 @@ from tests.unit.test_workflows import plan, step
 from wairu.host.artifact_access import ArtifactAccess
 from wairu.host.protocol import HostError
 from wairu.repl.session import REPLSession
+from wairu.repl.usage_stats import status_rows, usage_rows
 from wairu.router import RouteDecision
 from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn
 from wairu.sessions.journal import SessionJournal, default_journal
@@ -367,6 +368,29 @@ async def test_approved_media_tools_publish_exact_inline_bytes(tmp_path, monkeyp
         approvals.append((tool.name, arguments["out_path"]))
         return arguments["out_path"] != "denied.png"
 
+    async def check_usage(session, primary_calls):
+        breakdown = "describe_image 1 · generate_image 1 · generate_speech 1"
+        calls = f"{primary_calls + 1} (+2 unmetered)"
+        tally = session._tool_dispatcher.usage_tally
+        prompt_tokens, completion_tokens = tally.input_tokens, tally.output_tokens
+        run = dict(await usage_rows(session, "run"))
+        assert run["This run · Lite calls"] == calls
+        assert run["This run · input / output"] == f"{prompt_tokens:,} / {completion_tokens:,} tokens"
+        assert run["This run · provider tools"] == breakdown
+        last = dict(await usage_rows(session, "last"))
+        assert last["Last turn · Lite"] == f"in {prompt_tokens:,} / out {completion_tokens:,} · {calls} calls"
+        assert last["Last turn · provider tools"] == breakdown
+        status = dict(await status_rows(session))
+        assert status["This run · Lite"] == f"{prompt_tokens + completion_tokens:,} tokens · {calls} calls"
+        assert status["This run · provider tools"] == breakdown
+        saved = await session._llmcore.get_session(session.llmcore_session_id)
+        assistant = [message for message in saved.messages if message.role == "assistant"]
+        assert len(assistant) == 5
+        assert all(message.content != "Verified the inline image." for message in assistant)
+        observed = assistant[-primary_calls:]
+        assert prompt_tokens > sum(message.metadata["prompt_tokens"] for message in observed)
+        assert completion_tokens > sum(message.metadata["completion_tokens"] for message in observed)
+
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
@@ -394,6 +418,7 @@ async def test_approved_media_tools_publish_exact_inline_bytes(tmp_path, monkeyp
                     await session.process_input("/model operator-media:gpt-4.1-mini")
                     assert session.provider == "operator-media"
                     assert await session._run_cognitive_cycle(prompt) == "Media dispatch completed."
+                    await check_usage(session, primary_calls=5)
             finally:
                 await session.cleanup()
             if record:
@@ -409,6 +434,7 @@ async def test_approved_media_tools_publish_exact_inline_bytes(tmp_path, monkeyp
                 await successor.initialize()
                 try:
                     assert await successor.resume_recorded_turn()
+                    await check_usage(successor, primary_calls=3)
                 finally:
                     await successor.cleanup()
                 saved.load()

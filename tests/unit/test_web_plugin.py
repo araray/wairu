@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
@@ -234,6 +234,42 @@ class TestNativeSearchRouting:
         request = llmcore.chat.await_args.kwargs
         assert request["provider_name"] == "search-relay" and request["model_name"] == "team/search-model"
         assert request["target"] == "search-relay:team/search-model#search-relay"
+
+    async def test_native_search_reports_isolated_usage(self, initialized_plugin):
+        llmcore = _llmcore_with_support(True)
+        llmcore.get_available_providers.return_value = ["search-relay"]
+        usage = object()
+        llmcore.chat_with_usage = AsyncMock(return_value=("Grounded fixture answer", usage))
+        llmcore.chat = AsyncMock()
+        initialized_plugin.set_llmcore(llmcore)
+        observe = Mock()
+
+        with provider_tool_scope(ToolRoute("search-relay", "team/search-model"), observe_usage=observe):
+            result = await initialized_plugin.web_search("fixture")
+
+        assert result["mode"] == "native"
+        llmcore.chat.assert_not_awaited()
+        llmcore.chat_with_usage.assert_awaited_once()
+        request = llmcore.chat_with_usage.await_args.kwargs
+        assert request["target"] == "search-relay:team/search-model#search-relay"
+        assert request["native_search"] is True and request["save_session"] is False
+        assert "session_id" not in request
+        observe.assert_called_once_with("web_search", usage)
+
+    async def test_failed_metered_search_does_not_reissue_chat(self, initialized_plugin):
+        llmcore = _llmcore_with_support(True)
+        llmcore.get_available_providers.return_value = ["search-relay"]
+        llmcore.chat_with_usage = AsyncMock(side_effect=TypeError("malformed provider response"))
+        llmcore.chat = AsyncMock()
+        initialized_plugin.set_llmcore(llmcore)
+        observe = Mock()
+
+        with provider_tool_scope(ToolRoute("search-relay", "team/search-model"), observe_usage=observe):
+            assert await initialized_plugin._native_web_search("fixture", 1) is None
+
+        llmcore.chat_with_usage.assert_awaited_once()
+        llmcore.chat.assert_not_awaited()
+        observe.assert_not_called()
 
     async def test_guarded_turn_keeps_native_search_outside_the_chat_route(self, monkeypatch):
         plugin = WebPlugin(config={"native_search": "on"})

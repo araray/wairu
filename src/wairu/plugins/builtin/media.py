@@ -51,8 +51,9 @@ from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
 from wairu.sessions.tool_artifacts import image_output_type
 from wairu.sessions.tool_routes import (
     active_tool_provider,
+    provider_tool_chat,
     provider_tool_problem,
-    tool_chat_options,
+    record_media_provider_call,
     tool_model_card,
 )
 
@@ -268,7 +269,7 @@ class MediaPlugin(WairuPlugin):
     )
     async def read_image(self, path: str) -> dict[str, Any]:
         """Describe a local image using the active vision model."""
-        return await self._describe_image_impl(path, _DEFAULT_DESCRIBE_PROMPT)
+        return await self._describe_image_impl(path, _DEFAULT_DESCRIBE_PROMPT, tool="read_image")
 
     @tool(
         description=(
@@ -284,9 +285,9 @@ class MediaPlugin(WairuPlugin):
     )
     async def describe_image(self, path: str, prompt: str = "") -> dict[str, Any]:
         """Answer a question about a local image via the active vision model."""
-        return await self._describe_image_impl(path, prompt or _DEFAULT_DESCRIBE_PROMPT)
+        return await self._describe_image_impl(path, prompt or _DEFAULT_DESCRIBE_PROMPT, tool="describe_image")
 
-    async def _describe_image_impl(self, path: str, prompt: str) -> dict[str, Any]:
+    async def _describe_image_impl(self, path: str, prompt: str, *, tool: str) -> dict[str, Any]:
         if self._llmcore is None:
             return {"status": "error", "error": "llmcore is not available"}
 
@@ -325,13 +326,10 @@ class MediaPlugin(WairuPlugin):
         # pollutes the caller's conversation history.
         ephemeral_id = f"media-vision-{uuid.uuid4().hex[:12]}"
         try:
-            response = await self._llmcore.chat(
-                message=prompt,
-                session_id=ephemeral_id,
+            response = await provider_tool_chat(
+                self._llmcore, prompt, tool=tool, legacy_session_id=ephemeral_id,
                 enable_rag=False,
-                save_session=False,
                 extra_messages=[image_message],
-                **tool_chat_options(self._llmcore),
             )
         except TypeError as exc:
             # Backend does not accept extra_messages → cannot attach the image.
@@ -386,6 +384,7 @@ class MediaPlugin(WairuPlugin):
         except Exception as exc:
             return {"status": "error", "error": f"OCR failed: {exc}"}
 
+        record_media_provider_call("ocr", pname, result)
         pages = list(getattr(result, "pages", []) or [])
         text = "\n\n".join(
             str(page.get("markdown", "")) for page in pages if isinstance(page, dict)
@@ -436,6 +435,7 @@ class MediaPlugin(WairuPlugin):
         except Exception as exc:
             return {"status": "error", "error": f"transcription failed: {exc}"}
 
+        record_media_provider_call("transcribe", pname, result)
         return {
             "status": "success",
             "path": str(path),
@@ -508,6 +508,7 @@ class MediaPlugin(WairuPlugin):
         except Exception as exc:
             return {"status": "error", "error": f"image generation failed: {exc}"}
 
+        record_media_provider_call("generate_image", pname, result)
         images = list(getattr(result, "images", []) or [])
         if not images:
             return {"status": "error", "error": "provider returned no images"}
@@ -569,6 +570,7 @@ class MediaPlugin(WairuPlugin):
         except Exception as exc:
             return {"status": "error", "error": f"speech generation failed: {exc}"}
 
+        record_media_provider_call("generate_speech", pname, result)
         audio = getattr(result, "audio_data", None)
         if not audio:
             return {"status": "error", "error": "provider returned no audio"}
