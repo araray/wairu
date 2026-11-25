@@ -14,7 +14,8 @@ from wairu.repl.route_picker import RouteChoice
 from wairu.sessions.journal import SessionJournal
 
 
-def test_installed_next_defaults_to_recorded_avui_and_reopens_the_conversation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("provider", ["deepseek", "openai"], ids=["explicit-route", "degraded-with-exported-key"])
+def test_installed_next_defaults_to_recorded_avui_and_reopens_the_conversation(tmp_path, monkeypatch, provider):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu-next")
     if not entry.is_file():
@@ -32,12 +33,27 @@ def test_installed_next_defaults_to_recorded_avui_and_reopens_the_conversation(t
             profile.read_text().replace(f'api_key="{replacement.KEY}"', 'api_key_env_var="WAIRU_NEXT_FIXTURE_KEY"')
             + '\n[wairu.interactive]\ntui=false\nrecord_turns=false\n'
         )
-        original = profile.read_bytes()
         call = [str(entry), "--config", str(profile)]
+        launch = [*call, "--provider", "deepseek", "--model", model]
+        if provider == "openai":
+            model = "gpt-6-luna"
+            profile = Path(env["XDG_CONFIG_HOME"]) / "wairu/config.toml"
+            profile.parent.mkdir(parents=True)
+            profile.write_text(
+                '[llmcore]\ndefault_provider="offline-startup"\n'
+                f'[providers.openai]\nbase_url="{base}/v1"\ndefault_model="{model}"\nresponses_api="never"\n'
+                '[storage.vector]\ntype=""\n[storage.session]\ntype="json"\n'
+                f'path="{tmp_path / "sessions"}"\n[embedding]\nenabled=false\n'
+            )
+            env["OPENAI_API_KEY"] = replacement.KEY
+            call = launch = [str(entry)]
+        original = profile.read_bytes()
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
-        with Peer([*call, "--provider", "deepseek", "--model", model], env, tmp_path, 65,
-                  tmp_path / "next.log") as peer:
+        with Peer(launch, env, tmp_path, 65, tmp_path / "next.log") as peer:
             peer.terminal(b"Enter sends")
+            if provider == "openai":
+                peer.send(f"/model openai/{model}\r".encode())
+                peer.terminal(b"Route selected")
             peer.send(b"Check the installed NEXT path.\r")
             peer.terminal(b"Wairu route verified.")
             peer.terminal(b"turn 1")
@@ -50,12 +66,15 @@ def test_installed_next_defaults_to_recorded_avui_and_reopens_the_conversation(t
         assert len(closed) == 1 and closed[0]["response"] == "Wairu route verified."
         with Peer([*call, "--continue"], env, tmp_path, 65, tmp_path / "next-reopen.log") as peer:
             peer.terminal(b"Wairu route verified.")
+            peer.send(b"/model show\r")
+            peer.terminal(f"{provider}:{model}".encode())
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 
     [request] = fixture.requests
     assert request["body"]["model"] == model
     assert not fixture.failures and profile.read_bytes() == original
+    assert replacement.KEY.encode() not in (tmp_path / "next.log").read_bytes()
 
 
 def test_startup_route_is_scoped_to_the_config_profile_and_can_be_cleared(tmp_path, monkeypatch):
@@ -82,8 +101,8 @@ def test_session_route_is_scoped_and_saves_automatic_preference(tmp_path, monkey
     monkeypatch.setattr(startup_route, "default_journal", lambda: journal)
     profile, workspace, parent = tmp_path / "profile.toml", str(tmp_path), "recorded-session"
     args = (profile, workspace, parent)
-    exact = startup_route.StartupRoute(RouteChoice("openrouter", "team/model", "high"), "a" * 64)
-    choice = startup_route.SessionRoute(exact, listed_effort=True)
+    exact = startup_route.StartupRoute(RouteChoice("openrouter", "team/model", "high"), "a" * 64, listed_effort=True)
+    choice = startup_route.SessionRoute(exact)
     assert startup_route.read_session_route(*args) is None and not journal.path.exists()
     startup_route.write_session_route(*args, choice)
     startup_route.write_session_route(*args, choice)

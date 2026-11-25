@@ -3393,7 +3393,7 @@ class REPLSession:
             self.reasoning_effort = None
             self.listed_effort_required = False
             return False
-        problem = await apply_startup_route(self, saved.selected, listed_effort=saved.listed_effort)
+        problem = await apply_startup_route(self, saved.selected)
         if problem:
             route = saved.selected.choice
             self.provider, self.model = route.provider, route.model
@@ -3411,7 +3411,7 @@ class REPLSession:
             scope = provider_config_scope(self._llmcore, choice.provider)
             if scope is None:
                 return
-            selection = SessionRoute(StartupRoute(choice, scope), listed_effort=self.listed_effort_required)
+            selection = SessionRoute(StartupRoute(choice, scope, self.listed_effort_required))
         try:
             await asyncio.to_thread(
                 write_session_route, self.config_path, str(Path.cwd().resolve()), self.session_id, selection,

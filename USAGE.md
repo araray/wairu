@@ -4119,8 +4119,9 @@ Wairu stores the preference in its local journal. Explicit provider or model
 flags, `--model auto`, and resumed conversations take precedence. If the
 saved provider's adapter or address changes, or the selected engine cannot use the
 saved effort, startup uses the configured route and explains why.
-For an effort known only from a live listing, use `/effort default` before
-saving the startup route. Startup validates preferences offline.
+Startup validates preferences offline, including routes chosen from an
+OpenRouter listing. Before its first new request, Wairu refreshes the listing
+and asks you to choose again if the saved effort is unavailable.
 
 `/auth` lists credential sources. `/login openai` or `/auth add openai`
 opens hidden key input. On Linux, Wairu saves it in the OS Secret Service

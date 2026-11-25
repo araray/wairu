@@ -11,15 +11,15 @@ from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
 from wairu.config import get_user_config_path
-from wairu.repl.model_catalog import MODEL_ID, provider_config_scope
+from wairu.repl.model_catalog import MODEL_ID, discovered_efforts, provider_config_scope
 from wairu.repl.route_picker import (
     _INSTANCE,
     EFFORTS,
     RouteChoice,
-    _effort_choices,
     _effort_unavailable,
     _validate_route,
     current_route,
+    route_request,
 )
 from wairu.sessions.journal import UninitializedJournal, default_journal
 
@@ -33,13 +33,13 @@ _SESSION_CATEGORY = "session-route"
 class StartupRoute:
     choice: RouteChoice
     scope: str
+    listed_effort: bool = False
 
 
 @dataclass(frozen=True)
 class SessionRoute:
     selected: StartupRoute | None = None
     automatic: bool | None = None
-    listed_effort: bool = False
 
 
 def _stream(config_path):
@@ -69,20 +69,28 @@ def read_startup_route(config_path: str | Path | None) -> StartupRoute | None:
 def _exact_route(body):
     choice = RouteChoice(**body["choice"])
     scope = body["scope"]
+    listed_effort = body.get("listed_effort", False)
     if (not isinstance(choice.provider, str) or not _INSTANCE.fullmatch(choice.provider)
             or not isinstance(choice.model, str) or not MODEL_ID.fullmatch(choice.model)
             or (choice.effort is not None and choice.effort not in EFFORTS)
+            or type(listed_effort) is not bool or (listed_effort and choice.effort is None)
             or not isinstance(scope, str) or len(scope) != 64):
         raise ValueError("Invalid saved startup route")
-    return StartupRoute(choice, scope)
+    return StartupRoute(choice, scope, listed_effort)
+
+
+def _route_fields(selection):
+    return {"choice": asdict(selection.choice), "scope": selection.scope}
 
 
 def _write(config_path, selection):
     journal = default_journal()
     if selection is None and not journal.path.is_file():
         return
-    _write_route(journal, _stream(config_path), _OWNER, _PARENT, _CATEGORY,
-                 asdict(selection) if selection is not None else {})
+    body = _route_fields(selection) if selection is not None else {}
+    if selection is not None and selection.listed_effort:
+        body["listed_effort"] = True
+    _write_route(journal, _stream(config_path), _OWNER, _PARENT, _CATEGORY, body)
 
 
 def _write_route(journal, stream, workspace, parent, category, body):
@@ -117,16 +125,16 @@ def read_session_route(config_path, workspace, parent) -> SessionRoute | None:
         raise ValueError("Invalid saved conversation route")
     if set(body) == {"automatic"} and type(body["automatic"]) is bool:
         return SessionRoute(automatic=body["automatic"])
-    if set(body) == {"selected", "listed_effort"} and type(body["listed_effort"]) is bool:
-        route = _exact_route(body["selected"])
-        if not body["listed_effort"] or route.choice.effort is not None:
-            return SessionRoute(selected=route, listed_effort=body["listed_effort"])
+    if set(body) == {"selected", "listed_effort"} and isinstance(body["selected"], dict):
+        route = _exact_route({**body["selected"], "listed_effort": body["listed_effort"]})
+        return SessionRoute(selected=route)
     raise ValueError("Invalid saved conversation route")
 
 
 def write_session_route(config_path, workspace, parent, selection: SessionRoute) -> None:
-    body = ({"automatic": selection.automatic} if selection.selected is None else
-            {"selected": asdict(selection.selected), "listed_effort": selection.listed_effort})
+    route = selection.selected
+    body = ({"automatic": selection.automatic} if route is None else
+            {"selected": _route_fields(route), "listed_effort": route.listed_effort})
     _write_route(default_journal(), _session_stream(config_path, workspace, parent), workspace, parent, _SESSION_CATEGORY, body)
 
 
@@ -145,12 +153,13 @@ async def startup_route_command(session, tokens) -> str:
                 raise ValueError("Select a direct route with /model before saving a startup default.")
             route = current_route(session)
             model = session.model or (route.model if route.model != "default" else None)
-            choice = _validate_route(session, client, route, route.provider, model, route.effort)
-            if choice.effort and choice.effort not in _effort_choices(client, choice.provider, choice.model):
-                raise ValueError("This effort needs a refreshed provider catalog. Use /effort default before saving.")
+            choice = _validate_route(session, client, route, route.provider, model, None)
+            listed_effort = choice.effort is not None and (
+                session.listed_effort_required or discovered_efforts(session, choice.provider, choice.model, client) is not None
+            )
             if (scope := provider_config_scope(client, choice.provider)) is None:
                 raise ValueError("Choose a configured provider instance for the startup route.")
-            await asyncio.to_thread(_write, session.config_path, StartupRoute(choice, scope))
+            await asyncio.to_thread(_write, session.config_path, StartupRoute(choice, scope, listed_effort))
             return f"Saved startup route · {choice}"
         if action == "clear":
             await asyncio.to_thread(_write, session.config_path, None)
@@ -160,9 +169,10 @@ async def startup_route_command(session, tokens) -> str:
     raise ValueError("Use /model default [show|save|clear].")
 
 
-async def apply_startup_route(session, saved: StartupRoute, *, listed_effort: bool = False) -> str | None:
+async def apply_startup_route(session, saved: StartupRoute) -> str | None:
     """Use a validated exact route, or return a diagnostic before the configured fallback."""
     route = saved.choice
+    listed_effort = saved.listed_effort
     if route.effort is not None and (reason := _effort_unavailable(session)):
         return reason
     try:
@@ -174,8 +184,6 @@ async def apply_startup_route(session, saved: StartupRoute, *, listed_effort: bo
             return "The saved provider configuration changed. Select the route and save it again."
         _validate_route(session, client, route, route.provider, route.model, "default" if listed_effort else route.effort)
         if listed_effort:
-            from wairu.repl.route_picker import route_request
-
             route_request(client, route.provider, route.model, route.effort, listed_effort=True)
         session.provider, session.model, session.reasoning_effort = route.provider, route.model, route.effort
         session.manual_route = True

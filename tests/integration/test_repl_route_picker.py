@@ -509,7 +509,7 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
 ):
     from llmcore.providers import openai_provider, openrouter_provider
 
-    from wairu.repl.startup_route import startup_route_command
+    from wairu.repl.startup_route import read_startup_route, startup_route_command
 
     model = "team/model-without-a-bundled-card"
     levels = ["high", "none", "other-vendor-setting"]
@@ -575,8 +575,9 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
                 return next(replies)
 
             assert (await choose_route(session, pick)).effort == "high"
-            with pytest.raises(ValueError, match="effort needs a refreshed provider catalog"):
-                await startup_route_command(session, ["save"])
+            assert "Saved startup route" in await startup_route_command(session, ["save"])
+            startup = read_startup_route(config)
+            assert startup.choice.effort == "high" and startup.listed_effort
             assert await session._chat("Read source.txt and report what it says."), capsys.readouterr().out
             assert len(fake.requests) == 2
             assert all(row["body"]["model"] == model and row["body"]["reasoning_effort"] == "high"
@@ -588,6 +589,9 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
             assert session.reasoning_effort == "high"
             assert not await session._chat("Wait for an explicit new effort selection.")
             assert "catalog changed the available effort" in capsys.readouterr().out
+            with pytest.raises(ValueError, match="effort offered"):
+                await startup_route_command(session, ["save"])
+            assert read_startup_route(config) == startup
             assert len(fake.requests) == 2
             await apply_route(session, effort="low")
             assert await session._chat("Continue with the newly selected effort.")
@@ -642,7 +646,27 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
             finally:
                 await reopened.cleanup()
 
-    assert not fake.failures and len(fake.requests) == (4 if record else 3)
+        before, before_list = len(fake.requests), len(catalog_requests)
+        fresh = REPLSession(config_path=config, provider="openrouter", model="fixture-default", enable_tui=False,
+                            record_turns=record, startup_route=startup)
+        try:
+            await fresh.initialize()
+            assert fresh.model == model and fresh.reasoning_effort == "high" and fresh.listed_effort_required
+            assert "Saved startup route" in await startup_route_command(fresh, ["save"])
+            assert len(fake.requests) == before and len(catalog_requests) == before_list
+            levels[:] = ["low"]
+            assert not await fresh._chat("Reject an effort removed since the previous launch.")
+            assert "catalog changed the available effort" in capsys.readouterr().out
+            assert len(catalog_requests) == before_list + 1 and len(fake.requests) == before
+            levels[:] = ["high"]
+            await fresh.process_input("/provider refresh openrouter")
+            assert await fresh._chat("Check the saved model and effort on the new launch.")
+            [request] = fake.requests[before:]
+            assert request["body"]["model"] == model and request["body"]["reasoning_effort"] == "high"
+        finally:
+            await fresh.cleanup()
+
+    assert not fake.failures and len(fake.requests) == (5 if record else 4)
 
 
 @pytest.mark.parametrize(("provider", "env_name", "separator", "model"), [
