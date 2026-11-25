@@ -239,6 +239,15 @@ def test_compacted_worker_recovers_native_peer_sender_and_read(tmp_path, monkeyp
                 time.sleep(.025)
             peer.kill()
 
+        def quit_after_settlement(peer, turn_id):
+            # The streamed answer can render before the parent journal closes the turn.
+            deadline = time.monotonic() + 15
+            while not any(row["kind"] == "turn.closed" for row in journal.replay(str(workspace), "coding", turn_id)):
+                assert peer.process.poll() is None and time.monotonic() < deadline
+                time.sleep(.025)
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
         initial = cli("swarm", "status", batch)
         [queued] = initial["members"][0]["messages"]
         assert queued["state"] == "unconfirmed" and queued["source"] == {"kind": "peer", "member": 2, "generation": 1}
@@ -252,8 +261,7 @@ def test_compacted_worker_recovers_native_peer_sender_and_read(tmp_path, monkeyp
             peer.terminal(b"swarm_pending")
             peer.send(f"/swarm recover {batch} --generation 1 --member 1\r".encode())
             peer.terminal(FINAL.encode())
-            peer.send(b"/quit\r")
-            assert peer.process.wait(timeout=10) == 0
+            quit_after_settlement(peer, turn["id"])
 
         assert len(script.requests) == calls_at_cut + 2 and not script.failures and len(script.summaries) == 2
         final = cli("swarm", "status", batch)
@@ -352,8 +360,7 @@ def test_compacted_worker_recovers_native_peer_sender_and_read(tmp_path, monkeyp
             peer.terminal(b"swarm_pending")
             peer.send(f"/swarm recover {continued_batch} --generation 1\r".encode())
             assert peer.terminal(FOLLOWUP_FINAL.encode(), b"Connection error") == FOLLOWUP_FINAL.encode()
-            peer.send(b"/quit\r")
-            assert peer.process.wait(timeout=10) == 0
+            quit_after_settlement(peer, started["id"])
 
         assert script.continued_handoff == seal["text"] and not script.failures and len(script.summaries) == summary_calls
         [continued] = cli("swarm", "status", continued_batch)["members"]
