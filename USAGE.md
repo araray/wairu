@@ -1369,6 +1369,10 @@ Enter confirms the retry. Wairu queues a separate job that uses the selected
 worker's saved history, route and budget. Other workers keep their results.
 The job can finish after you close the terminal. Its ID links to stderr if
 the reviewed roster or original configuration changed before recovery.
+If a selected worker fails or remains unfinished, the retry job exits with
+code 1. The CLI prints the saved roster on stdout for either outcome. In the
+AVUI roster, press `s` after a failed retry to open its stderr. After reopening
+Wairu, select the retry job in `/tasks` and press `s` there.
 In either terminal, select one or more unfinished members by ordinal.
 
 ```text

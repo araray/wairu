@@ -40,6 +40,7 @@ class TaskBrowser(Stack):
         self.result_page = None
         self.result_refs = ()
         self.retry_review = self.retry_attempt = self.retry_job = None
+        self.retry_failure = None
         self.title = Label("Tasks")
         self.hint = Label("")
         self.selection = TraceEntryList(self.activate, identifier="task-entries")
@@ -161,6 +162,8 @@ class TaskBrowser(Stack):
                 self.hint.set_text("Select a worker with a saved result.")
             elif not self._start(self._open_worker_result, refs, refs[-1], 1):
                 self.hint.set_text("Wait for the current roster operation, then press o again.")
+        elif key == "s" and self.batch and self.retry_failure is not None:
+            self._start(self._follow, self.retry_failure, "stderr")
         elif key == "r":
             if self.batch:
                 self._start(self._refresh_swarm, self.batch)
@@ -225,6 +228,7 @@ class TaskBrowser(Stack):
         self.council_targets = {}
         self.result_targets = {}
         self.retry_attempt = self.retry_job = None
+        self.retry_failure = None
         self.rows = {f"{row['kind']}:{row['id']}": row for row in rows}
         self.title.set_text("Tasks")
         self._menu([{"id": key, "label": task_label(row)} for key, row in self.rows.items()], previous)
@@ -243,7 +247,6 @@ class TaskBrowser(Stack):
         if self.retry_job is not None:
             job = await asyncio.to_thread(self.store.jobs.inspect, self.retry_job)
             if job["state"] not in ACTIVE_JOB_STATES:
-                self.retry_job = None
                 finished_retry = job
         view = await asyncio.to_thread(self.store.swarm, batch)
         if self.message_target is not None or self.retry_review is not None or self.result_page is not None:
@@ -265,6 +268,11 @@ class TaskBrowser(Stack):
         previous = self.selection.cursor_key if self.batch == batch else batch
         if self.batch != batch:
             self.worker = None
+            self.retry_failure = None
+        if finished_retry:
+            self.retry_job = None
+            if (finished_retry["state"], finished_retry["returncode"]) != ("exited", 0):
+                self.retry_failure = finished_retry["id"]
         self.batch = batch
         self.nodes = nodes
         self.stop_targets = targets
@@ -282,10 +290,9 @@ class TaskBrowser(Stack):
         elif self.watch is not None:
             self.watch.cancel()
             self.watch = None
-        if finished_retry and finished_retry["returncode"] != 0:
-            self._show_detail(f"Background retry {finished_retry['state']} · job {finished_retry['id']}\n"
-                              f"/jobs read {finished_retry['id']} stderr")
-            self.hint.set_text("Background retry did not complete. See job stderr.")
+        if finished_retry and self.retry_failure == finished_retry["id"]:
+            self._show_detail(f"Background retry did not complete · job {self.retry_failure}\n"
+                              f"/jobs read {self.retry_failure} stderr")
 
     def _render_swarm(self, previous):
         self.title.set_text(f"Swarm {self.batch}")
@@ -303,6 +310,8 @@ class TaskBrowser(Stack):
             actions.append("m message")
         if self.retry_targets:
             actions.append("t retry")
+        if self.retry_failure is not None:
+            actions.append("s retry stderr")
         if self.follow_targets:
             actions.append("f follow up")
         if self.council_targets:
@@ -460,6 +469,7 @@ class TaskBrowser(Stack):
         status = f"Retry {receipt['state']} for worker {target.ordinal} · generation {target.generation}"
         if job := receipt.get("job_id"):
             self.retry_job = job
+            self.retry_failure = None
             self._show_detail(f"Background {status.lower()}\nJob {job}\n/jobs read {job} stderr")
             self.hint.set_text(f"Background {status.lower()}")
             if self.watch is None or self.watch.done():

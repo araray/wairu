@@ -246,6 +246,7 @@ def resume_swarm(
     """Recover a manifest-submitted batch from its saved route, role and reader scope."""
     from wairu.sessions.swarm_retry import retry_candidate, select_retry_members
     from wairu.sessions.swarm_routes import OPERATOR_REPLAY_SCOPE, operator_recovery_routes
+    from wairu.sessions.swarm_view import select_worker_attempt
 
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
@@ -300,9 +301,21 @@ def resume_swarm(
         if "batch_id" not in result:
             raise ValueError(result.get("error", "Swarm recovery was refused"))
         report = read_swarm(journal, workspace, batch)
+        retry_generation = generation + 1
+        incomplete = []
+        for ordinal in ordinals:
+            _, attempt = select_worker_attempt(report, ordinal, retry_generation)
+            if attempt["state"] != "completed":
+                incomplete.append(f"Worker {ordinal} · {attempt['state'].replace('_', ' ')}")
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(report))
+    if incomplete:
+        typer.echo(f"Swarm retry generation {retry_generation} did not complete all selected workers.", err=True)
+        for line in incomplete:
+            typer.echo(line, err=True)
+        typer.echo(f"wairu swarm status {batch}", err=True)
+        raise typer.Exit(1)
 
 
 @app.command("presets")

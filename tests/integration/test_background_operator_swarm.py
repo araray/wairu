@@ -510,8 +510,9 @@ def test_background_launch_inherits_the_active_swarm_budget_before_dispatch(tmp_
             assert peer.process.wait(timeout=10) == 0
 
 
-@pytest.mark.parametrize("backend", ["avui", "classic"])
-def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_path, monkeypatch, backend):
+@pytest.mark.parametrize(("backend", "retry_fails"), [("avui", False), ("classic", False), ("avui", True)],
+                         ids=["avui", "classic", "avui-rejected"])
+def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_path, monkeypatch, backend, retry_fails):
     if backend == "avui":
         pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
@@ -526,14 +527,18 @@ def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_p
     manifest = tmp_path / "reviews.json"
     manifest.write_text(json.dumps({
         "description": "Background recovery", "prompt_template": "Inspect {{item}} for review.",
-        "items": ["alpha.txt", "beta.txt"],
-        "member_models": [f"deepseek/{replacement.MODEL}", f"review-plain/{replacement.MODEL}"],
-        "member_roles": [ROLE, None],
+        "items": ["alpha.txt", "beta.txt", "gamma.txt"],
+        "member_models": [f"deepseek/{replacement.MODEL}", f"review-plain/{replacement.MODEL}", f"deepseek/{replacement.MODEL}"],
+        "member_roles": [ROLE, None, None],
     }))
     retry_started, release_retry = threading.Event(), threading.Event()
 
     class BackgroundReviews(DirectReviews):
         def answer(self, body):
+            assignment = next(row["content"] for row in body["messages"] if row["role"] == "user")
+            refusal = replacement.HttpFailure(400, {"message": "Fixture review rejected", "type": "invalid_request_error"})
+            if "Inspect gamma.txt for review." in assignment:
+                return refusal
             answer = super().answer(body)
             if answer != "Verified beta.txt. GOAL_COMPLETE":
                 return answer
@@ -542,7 +547,7 @@ def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_p
                 retry_started.set()
                 if not release_retry.wait(40):
                     raise ValueError("The fixture retry did not outlive the terminal")
-                return answer
+                return refusal if retry_fails else answer
 
             return hold_retry
 
@@ -579,13 +584,14 @@ def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_p
                 [launch] = jobs.list()
                 batch = launch["swarm_batch"]
                 wait_until(lambda: read_swarm(journal, workspace, batch)["members"][0]["state"] == "completed")
+                wait_until(lambda: read_swarm(journal, workspace, batch)["members"][2]["state"] == "failed")
                 jobs.stop(launch["id"])
                 wait_until(lambda: jobs.inspect(launch["id"])["state"] == "cancelled")
             finally:
                 script.release.set()
 
             original = read_swarm(journal, workspace, batch)
-            alpha, beta = original["members"]
+            alpha, beta, gamma = original["members"]
             assert (alpha["state"], beta["state"]) == ("completed", "started")
             target = owner.swarm(batch)["retry_targets"][beta["id"]]
             assert target.unknown and (target.generation, target.ordinal) == (1, 2)
@@ -614,7 +620,7 @@ def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_p
                 sibling_tasks = ConversationTasks.for_session(sibling_session)
                 env_mock.setattr(sibling_tasks.jobs, "start", lambda _argv, *, job_id, **_opts: {"job_id": job_id})
                 assert sibling_tasks.retry_worker(target, uuid4().hex)["state"] == "queued"
-            assert len(jobs.list()) == 1 and len(script.requests) == 4
+            assert len(jobs.list()) == 1 and len(script.requests) == 5
             profile.write_text(profile.read_text().replace(
                 f'[providers.deepseek]\napi_key="{replacement.KEY}"',
                 '[providers.deepseek]\napi_key_env_var="OFFLINE_SWARM_SETTLED_KEY"',
@@ -629,7 +635,7 @@ def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_p
                 peer.terminal(b"Retry unconfirmed worker")
                 peer.send(b"\x1b")
                 peer.terminal(b"Esc tasks")
-                assert len(script.requests) == 4 and len(jobs.list()) == 1
+                assert len(script.requests) == 5 and len(jobs.list()) == 1
                 peer.send(b"t")
                 peer.terminal(b"Retry unconfirmed worker")
             else:
@@ -638,33 +644,47 @@ def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_p
                 peer.send((retry_command + "\r").encode())
                 peer.terminal(b"Ineligible swarm members")
                 peer.terminal(ready)
-                assert len(script.requests) == 4 and len(jobs.list()) == 1
+                assert len(script.requests) == 5 and len(jobs.list()) == 1
             try:
                 peer.send(b"\r" if backend == "avui" else (retry_command + " --retry-unknown\r").encode())
                 peer.terminal(b"Background retry queued")
+                assert retry_started.wait(20), script.failures
+                if retry_fails:
+                    release_retry.set()
+                    peer.terminal(b"Background retry did not complete")
+                    peer.terminal(b"s retry stderr")
+                    peer.send(b"s")
+                    peer.terminal(b"Swarm retry generation 2 did not complete")
+                    peer.terminal("Worker 2 · failed".encode())
+                    peer.send(b"\x1b")
+                    peer.terminal(b"Esc tasks")
                 if backend == "avui":
                     peer.send(b"\x1b")
                     peer.terminal(b"Esc chat")
                     peer.send(b"\x1b")
                 peer.terminal(ready)
-                assert retry_started.wait(20), script.failures
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
                 [job] = [row for row in jobs.list() if row["id"] != launch["id"]]
-                assert job["state"] == "running"
+                assert job["state"] == ("exited" if retry_fails else "running")
             finally:
                 release_retry.set()
 
         retry = wait_until(lambda: next((row for row in jobs.list() if row["id"] != launch["id"]
                                          and row["state"] not in ACTIVE_JOB_STATES), None))
-        assert (retry["state"], retry["returncode"]) == ("exited", 0), jobs.read(retry["id"], "stderr", 0, 4096)
+        assert (retry["state"], retry["returncode"]) == ("exited", int(retry_fails)), jobs.read(retry["id"], "stderr", 0, 4096)
         recovered = read_swarm(journal, workspace, batch)
         assert recovered["generation"] == 2 and recovered["members"][0] == alpha
+        assert recovered["state"] == "partial" and recovered["members"][2] == gamma
+        _, stdout = jobs.read(retry["id"], "stdout", 0, 16_384)
+        assert json.loads(stdout) == recovered
         resumed = recovered["members"][1]
         assert resumed["agent_id"] == beta["agent_id"] and resumed["generation"] == 2
-        assert resumed["state"] == "completed" and resumed["result"]["summary"] == "Verified beta.txt."
+        assert resumed["state"] == ("failed" if retry_fails else "completed")
+        if not retry_fails:
+            assert resumed["result"]["summary"] == "Verified beta.txt."
         assert len(script.beta_deliveries) == 2 and script.beta_deliveries[0] == script.beta_deliveries[1]
-        assert len(script.requests) == 5 and not script.failures
+        assert len(script.requests) == 6 and not script.failures
 
 
 @pytest.mark.parametrize("inline", [False, True], ids=["manifest", "inline"])
