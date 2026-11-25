@@ -317,6 +317,21 @@ def _ballot(
     return ballot
 
 
+def _output_cap_parameter(llm, seat: Seat) -> str:
+    """Use the direct model's declared output cap spelling."""
+    get_provider = getattr(llm, "get_provider", None)
+    if seat.pool or not callable(get_provider):
+        return "max_tokens"
+    instance = get_provider(seat.instance or seat.provider)
+    supported = getattr(instance, "get_supported_parameters", None)
+    if callable(supported):
+        parameters = supported(seat.model)
+        for parameter in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
+            if parameter in parameters:
+                return parameter
+    return "max_tokens"
+
+
 async def _ask(
     llm: Any,
     seat: Seat,
@@ -355,7 +370,7 @@ async def _ask(
                 save_session=False,
                 enable_rag=False,
                 tools=None,
-                max_tokens=1200,
+                **{_output_cap_parameter(llm, seat): 1200},
                 **({"spend_guard": guard} if guard else {}),
                 **({"stream": True} if guarded_stream else {}),
                 **({"request_schedule": schedule} if schedule else {}),
