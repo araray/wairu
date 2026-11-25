@@ -12,6 +12,7 @@ from wairu.sessions.journal import default_journal
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_timeline import swarm_batch_events, swarm_reader, swarm_worker_turns
 
+SWARM_USAGE = "wairu.swarm.usage.v1"
 _OWNER = re.compile(r"generation/([1-9][0-9]*)/member/([1-9][0-9]*)")
 _HELD = {"reserved", "started", "unknown"}
 _UNCONFIRMED = {"started", "unknown"}
@@ -163,7 +164,7 @@ def read_swarm_usage(journal, workspace: str, batch: str, *, member=None, genera
             groups[row["member"], row["generation"]].append(row)
             selected.append(row)
     return {
-        "schema": "wairu.swarm.usage.v1", "batch_id": batch, "through_seq": roster[-1]["sequence"],
+        "schema": SWARM_USAGE, "batch_id": batch, "through_seq": roster[-1]["sequence"],
         "current_generation": latest, "member": member, "generation": generation,
         "budget_id": budget, "metered": metered, "unit": "nanoUSD" if metered else None,
         **_totals(selected, metered),
@@ -227,7 +228,7 @@ def _summary(row: dict) -> str:
     return " · ".join(parts)
 
 
-def format_swarm_usage(report: dict) -> str:
+def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
     lines = [
         f"Swarm usage · {report['batch_id']}",
         f"Generation {report['current_generation']} · batch journal #{report['through_seq']}",
@@ -236,16 +237,26 @@ def format_swarm_usage(report: dict) -> str:
         lines.append(f"Selection · generation {report['generation'] or 'all'} · member {report['member'] or 'all'}")
     lines.append(f"Workspace budget {report['budget_id']}" if report["metered"] else "Cost unavailable · no metered budget")
     lines.append(_summary(report) if report["usage_entries"] else "No recorded usage for this selection.")
-    lines.extend(f"Member {row['member']} · g{row['generation']} · {_summary(row)}" for row in report["members"])
-    for row in report.get("attempts", ()):
+    members = report["members"]
+    attempts = report.get("attempts", ())
+    lines.extend(f"Member {row['member']} · g{row['generation']} · {_summary(row)}" for row in members[:row_limit])
+    for row in attempts[:row_limit]:
         label = f"  Member {row['member']} · g{row['generation']} · {row['state'].replace('_', ' ')}"
         if route := row.get("configured_instance") or row.get("provider"):
             label += f" · {route}:{row.get('model', 'default')}"
         if row["source"] == "ledger":
             label += f" · {row['id']}"
+            if row["settled"] is not None:
+                label += f" · {format_usd(row['settled'])} settled"
+            if row["held"]:
+                label += f" · {format_usd(row['held'])} held"
         elif row["source"] == "buffered_step":
             label += f" · turn {row['turn_id']} #{row['start_sequence']}"
         else:
             label += f" · worker result #{row['result_sequence']}"
+        if row["usage"] is not None:
+            label += f" · {row['usage']['input_tokens']:,} in / {row['usage']['output_tokens']:,} out"
         lines.append(label)
+    if row_limit is not None and max(len(members), len(attempts)) > row_limit:
+        lines.append(f"Showing up to {row_limit:,} member rows and attempts. Filter by member or generation for more.")
     return "\n".join(lines)

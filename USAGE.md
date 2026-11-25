@@ -890,6 +890,10 @@ settled local charges, and holds by member and generation. Started and
 unknown charges remain visible in the held amount after recovery. The
 default includes all generations, and `--attempts` shows the receipts that
 support the totals. Unbudgeted swarms show observed tokens where available.
+In `wairu swarm attach BATCH_ID`, Tab to the composer and use `/usage`
+with the same optional filters. `/usage --member 2 --attempts` shows that
+member's receipts and serving routes. Escape returns to the roster. The view
+also works over a read-only companion socket.
 
 With `wairu run --engine lite --record-turns`, an approved `agent_swarm` call
 also reserves a batch ID in the coding turn. `wairu turn show TURN_ID` displays

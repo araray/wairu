@@ -44,6 +44,7 @@ from wairu.sessions.swarm_peer_authority import (
 )
 from wairu.sessions.swarm_reads import READ_PAGE_SIZE, WORKER_READ_PAGE, WORKER_READ_SCHEMA
 from wairu.sessions.swarm_tree import SCHEMA as SWARM_TREE_SCHEMA
+from wairu.sessions.swarm_usage import format_swarm_usage, parse_swarm_usage_args, read_swarm_usage
 from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
 from wairu.sessions.swarm_wake_history import PAGE_SIZE, WAKE_HISTORY_SCHEMA, format_batch_wakes
 from wairu.tui.swarm_connection import SwarmConnection
@@ -64,6 +65,8 @@ _PEER_APPLY = "swarm.peer_authority.apply"
 _PEER_CANDIDATES = "swarm.peer_authority.candidates"
 _WAKE_HISTORY = "swarm.wake.history"
 _TREE = "swarm.tree"
+_USAGE = "swarm.usage"
+_USAGE_ROW_LIMIT = 512
 _READ_PAGE = "swarm.reads"
 _READ_EVIDENCE = "swarm.read.evidence"
 _PEER_COMMANDS = {
@@ -101,6 +104,18 @@ class SwarmInspector(AgentTaskActionService):
         self.graph = AgentGraph(WidgetConfig("roster", tab_index=1))
         self.status = Label("")
         self.tree_view = None
+        self.usage_dialog = Dialog(WidgetConfig("swarm-usage"))
+        self.usage_dialog.set_auto_open(False)
+        self.usage_dialog.set_dismiss_policy("dismiss")
+        self.usage_dialog.set_title("Swarm usage")
+        self.usage_dialog.set_actions([{"label": "Back", "role": "default"}])
+        self.usage_view = TextView(
+            WidgetConfig("swarm-usage-report", focusable=True),
+            TextBuffer(TextBufferConfig(max_lines=2 * _USAGE_ROW_LIMIT + 10, max_line_bytes=4096)),
+        )
+        self.usage_view.set_wrap(TextWrap.CHAR)
+        self.usage_view.set_selectable(True)
+        self.usage_dialog.set_body_widget(self.usage_view)
         self.wake_dialog = Dialog(WidgetConfig("wake-history"))
         self.wake_dialog.set_auto_open(False)
         self.wake_dialog.set_dismiss_policy("dismiss")
@@ -139,9 +154,9 @@ class SwarmInspector(AgentTaskActionService):
             else "↑↓ Select · Enter Details · Ctrl+Q Close · use wairu swarm stop to cancel"
         )
         self.root = Stack(self.graph, self.status, Label(help_text), self.wake_dialog, self.peer_dialog,
-                          self.worker_reads, self.peer_picker)
+                          self.worker_reads, self.peer_picker, self.usage_dialog)
         self.composer = None
-        self.root.set_tracks([Length.fill(), Length.cells(1), Length.cells(1), *([Length.cells(0)] * 4)])
+        self.root.set_tracks([Length.fill(), Length.cells(1), Length.cells(1), *([Length.cells(0)] * 5)])
         self.surface = Stack(self.root)
         self.surface.set_tracks([Length.fill()])
         self.app.set_root(self.surface)
@@ -151,10 +166,11 @@ class SwarmInspector(AgentTaskActionService):
                                      AgentComposerConfig(persist_history=False))
         self.composer.set_submission_handler(self._submit_message)
         hint = (
-            "Tab to steer · GEN MEMBER TEXT · /retry GEN CURSOR MEMBER …"
+            "GEN MEMBER TEXT · /retry GEN CURSOR MEMBER …"
             if self.last_roster.get("steering")
-            else "Tab · /retry GEN CURSOR MEMBER … [--retry-unknown]"
+            else "/retry GEN CURSOR MEMBER … [--retry-unknown]"
         )
+        hint = ("Tab · /usage · " if self._permits(_USAGE) else "Tab · ") + hint
         if self._permits("swarm.broadcast"):
             hint += " · /broadcast GEN TEXT"
         elif self._permits("swarm.broadcast.status"):
@@ -168,7 +184,7 @@ class SwarmInspector(AgentTaskActionService):
         self.root.add_child(Label(hint))
         self.root.add_child(self.composer)
         self.root.set_tracks([
-            Length.fill(), Length.cells(1), Length.cells(1), *([Length.cells(0)] * 4),
+            Length.fill(), Length.cells(1), Length.cells(1), *([Length.cells(0)] * 5),
             Length.cells(1), Length.cells(3),
         ])
 
@@ -189,6 +205,20 @@ class SwarmInspector(AgentTaskActionService):
                 self._reject(done, "A review tree is already open")
             else:
                 self.pending[_TREE] = asyncio.create_task(self._open_tree(done))
+            return
+        if parts[:1] == ["/usage"]:
+            if not self._permits(_USAGE):
+                self._reject(done, "Usage inspection is unavailable on this host")
+                return
+            if _USAGE in self.pending or self.usage_dialog.is_open:
+                self._reject(done, "A usage report is already open")
+                return
+            try:
+                _, scope = parse_swarm_usage_args(self.batch + draft.strip()[len("/usage"):])
+            except ValueError:
+                self._reject(done, "Enter /usage [--member N] [--generation G] [--attempts]")
+                return
+            self.pending[_USAGE] = asyncio.create_task(self._open_usage(scope, done))
             return
         if parts[:1] == ["/retry"]:
             tokens = draft.split()[1:]
@@ -328,7 +358,7 @@ class SwarmInspector(AgentTaskActionService):
             self.read_error = True
             if field:
                 self._unconfirmed[key] = command_id
-            message = "Shared host disconnected" if method in (_TREE, _WAKE_HISTORY, _PEER_PREVIEW, _PEER_CANDIDATES,
+            message = "Shared host disconnected" if method in (_TREE, _USAGE, _WAKE_HISTORY, _PEER_PREVIEW, _PEER_CANDIDATES,
                                                                _READ_PAGE, _READ_EVIDENCE) else (
                 "Shared host disconnected · action outcome unconfirmed"
             )
@@ -366,6 +396,27 @@ class SwarmInspector(AgentTaskActionService):
 
     def _close_tree(self):
         asyncio.get_running_loop().call_soon(self._restore_roster)
+
+    async def _open_usage(self, scope, done):
+        try:
+            if self.connection is None:
+                report = await asyncio.to_thread(read_swarm_usage, self.journal, self.workspace, self.batch, **scope)
+            else:
+                report = await self._action(_USAGE, {"batch_id": self.batch, **scope})
+            content = format_swarm_usage(report, row_limit=_USAGE_ROW_LIMIT)
+            self.usage_dialog.set_body(content[:256])
+            self.usage_view.set_text(content)
+            self.usage_view.scroll_to_line(0)
+            if not self.usage_dialog.open():
+                raise ValueError("Could not open the usage report")
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+            self._reject(done, str(exc))
+        else:
+            done(True, "")
+            if self.usage_view.tree is not None:
+                self.usage_view.tree.focus_manager.request_focus(self.usage_view, "swarm-usage")
+        finally:
+            self.pending.pop(_USAGE, None)
 
     def _restore_roster(self):
         tree, view = self.surface.tree, self.tree_view
@@ -717,7 +768,7 @@ class SwarmInspector(AgentTaskActionService):
 
     def _show_view(self, view: dict) -> None:
         previous = self.last_roster
-        optional = {method for method in (_TREE, _WAKE_HISTORY, _PEER_APPLY, _PEER_CANDIDATES, _READ_PAGE, _READ_EVIDENCE)
+        optional = {method for method in (_TREE, _USAGE, _WAKE_HISTORY, _PEER_APPLY, _PEER_CANDIDATES, _READ_PAGE, _READ_EVIDENCE)
                     if self._permits(method)}
         if previous == view and optional == self.optional_actions:
             return
@@ -753,7 +804,7 @@ class SwarmInspector(AgentTaskActionService):
         self.last_roster = view
         if self.composer is None and (
             view["composer"] or _PEER_APPLY in optional
-            or _TREE in optional
+            or _TREE in optional or _USAGE in optional
             or (view.get("steering") and self._permits("swarm.broadcast.status"))
         ):
             self._show_composer()

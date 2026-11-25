@@ -45,6 +45,8 @@ class SwarmConnection:
             if self._client is None:
                 raise HostConnectionError("The host is disconnected")
             try:
+                if method == "swarm.usage":
+                    return await self._client.read_swarm_usage(**params)
                 return await self._client.call(method, **params)
             except OSError:
                 await self._close()

@@ -193,6 +193,90 @@ async def test_socket_swarm_opens_wake_pages_on_a_read_only_host(tmp_path):
     assert not (observer / ".local/share/wairu/journal").exists()
 
 
+async def test_socket_swarm_inspects_usage_and_unconfirmed_holds_on_a_read_only_host(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    from llmcore.routing.reservations import SpendQuote
+
+    from tests.integration.test_companion_socket import ready_socket
+    from tests.unit.test_avui_app import run_terminal_case
+    from wairu.host.protocol import HostError
+    from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.swarm_usage import read_swarm_usage
+
+    workspace, home, observer = (tmp_path / name for name in ("workspace", "host", "observer"))
+    workspace.mkdir()
+    observer.mkdir()
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+    ledger = BudgetLedger(journal, str(workspace))
+    budget = ledger.create(150_000_000, 10)
+    batch = SwarmReceipts(journal, str(workspace), "owner")
+    await batch.record("open", "batch.opened", {
+        "version": 1, "session_id": "owner", "description": "Review", "items": ["known", "unknown"],
+        "budget_id": budget,
+    })
+    elsewhere = SwarmReceipts(journal, str(observer), "owner")
+    await elsewhere.record("open", "batch.opened", {
+        "version": 1, "session_id": "owner", "description": "Outside scope", "items": ["outside"],
+    })
+    quote = SpendQuote("deepseek", "review-model", "fixture", 20, 10, 1_000_000, 2_000_000,
+                       configured_instance="review-account")
+    for member, receipt in ((1, {"prompt_tokens": 5, "completion_tokens": 2}), (2, None)):
+        await batch.member_event(member, None)
+        owner = f"swarm/{batch.id}/generation/1/member/{member}"
+        attempt = f"review-attempt-{member}"
+        ledger.reserve(budget, owner, attempt, quote, dispatch=True)
+        ledger.finish(budget, owner, attempt, receipt, "review-model")
+
+    before = ledger.status(budget, attempts=True)
+    with TemporaryDirectory(prefix="wairu-sock-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with local_host(workspace, home, endpoint, "--read-only") as process:
+            async with ready_socket(process, endpoint, workspace) as client:
+                assert {"swarm.usage", "swarm.usage.page"} <= set(client.hello["capabilities"])
+                report = await client.read_swarm_usage(batch.id)
+                assert report == read_swarm_usage(journal, str(workspace), batch.id)
+                assert (report["settled"], report["held"], report["unconfirmed_hold"]) == (9_000_000, 40_000_000, 40_000_000)
+                assert (report["usage_samples"], report["input_tokens"], report["output_tokens"]) == (1, 5, 2)
+                selected = await client.read_swarm_usage(batch.id, member=2, generation=1, details=True)
+                [entry] = selected["attempts"]
+                assert entry["usage"] is None and entry["configured_instance"] == "review-account"
+                assert entry["state"] == "unknown" and entry["id"] == "review-attempt-2"
+                with pytest.raises(HostError) as out_of_scope:
+                    await client.read_swarm_usage(elsewhere.id)
+                assert out_of_scope.value.error["code"] == "not_found"
+                with pytest.raises(HostError) as invalid:
+                    await client.call("swarm.usage", batch_id=batch.id, details=1)
+                assert invalid.value.error["code"] == "invalid_params"
+
+            command = [sys.executable, "-c", "from wairu.cli.main import main; main()",
+                       "swarm", "attach", batch.id, "--socket", str(endpoint)]
+            await asyncio.to_thread(
+                run_terminal_case, command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
+                [(b"roster verified", b"\t/usage --member 2 --generation 1 --attempts\r"),
+                 (b"review-account:review-model", b"\x1b"), (b"Stop selected member", b"\x11")],
+                cwd=workspace, dimensions=(26, 106), line_input=False,
+            )
+    assert ledger.status(budget, attempts=True) == before
+    assert not (observer / ".local/share/wairu/journal").exists()
+
+    from base64 import b64decode
+
+    from wairu.host import service as host_service
+
+    monkeypatch.setattr(host_service, "VIEW_CHUNK", 256)
+    host = host_service.HostService(journal, str(workspace), read_only=True)
+    page = host.call("swarm.usage", {"batch_id": batch.id})
+    assert page["next_offset"] is not None
+    ledger.finish(budget, f"swarm/{batch.id}/generation/1/member/2", "review-attempt-2",
+                  {"prompt_tokens": 1, "completion_tokens": 1}, "review-model")
+    chunks = [b64decode(page["data"])]
+    while (offset := page["next_offset"]) is not None:
+        page = host.call("swarm.usage.page", {"snapshot_id": page["snapshot_id"], "offset": offset})
+        chunks.append(b64decode(page["data"]))
+    assert json.loads(b"".join(chunks)) == report
+    assert read_swarm_usage(journal, str(workspace), batch.id)["held"] == 0
+
+
 async def test_socket_peer_permission_review_recovers_a_lost_grant_reply(tmp_path):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case

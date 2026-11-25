@@ -24,6 +24,7 @@ from wairu.host.artifacts import (
 from wairu.host.protocol import MAJOR, MAX_FRAME, MAX_VIEW_BYTES, MINOR, VIEW_CHUNK, HostError
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, COMPLETION_LIMIT, STREAMS
+from wairu.sessions.swarm_usage import SWARM_USAGE
 from wairu.sessions.tool_artifacts import TRANSFER_CHUNK, TURN_LIMIT
 
 _HANDLE = re.compile(r"[0-9a-f]{32}")
@@ -515,6 +516,21 @@ class HostClient:
     async def read_swarm_view(self, batch_id: str) -> dict[str, Any]:
         """Read one immutable presentation across bounded frames on this pipe."""
         return await self._read_view("swarm.view", "swarm.view.page", batch_id=batch_id)
+
+    async def read_swarm_usage(self, batch_id: str, *, member=None, generation=None, details=False) -> dict[str, Any]:
+        """Read one swarm's accounting report at a consistent journal snapshot."""
+        batch = UUID(batch_id).hex
+        scope = {key: value for key, value in (("member", member), ("generation", generation)) if value is not None}
+        report = await self._read_view("swarm.usage", "swarm.usage.page", batch_id=batch, details=details, **scope)
+        if (
+            report.get("schema") != SWARM_USAGE or report.get("batch_id") != batch
+            or report.get("member") != member or report.get("generation") != generation
+            or type(report.get("through_seq")) is not int or report["through_seq"] < 1
+            or not isinstance(report.get("members"), list)
+            or (not isinstance(report.get("attempts"), list) if details else "attempts" in report)
+        ):
+            raise HostConnectionError("The host returned a different swarm usage report")
+        return report
 
     async def list_swarm_reads(self, batch_id: str, member: int, *, before: int | None = None) -> dict[str, Any]:
         return await self.call("swarm.reads", batch_id=batch_id, member=member,

@@ -60,6 +60,7 @@ from wairu.sessions.swarm_peer_wakes import revoke_peer_wake
 from wairu.sessions.swarm_peers import revoke_peers
 from wairu.sessions.swarm_retry import read_retry, request_retry
 from wairu.sessions.swarm_tree import inspect_swarm_tree
+from wairu.sessions.swarm_usage import read_swarm_usage
 from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
 from wairu.sessions.swarm_wake import read_wake, request_wake
 from wairu.sessions.swarm_wake_history import read_batch_wakes
@@ -80,7 +81,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "question.pending", "question.read",
          "question.form.pending", "question.form.read",
          "question.background.list", "question.background.page", "question.background.read",
-         "swarm.list", "swarm.tree", "swarm.read", "swarm.retry.status",
+         "swarm.list", "swarm.tree", "swarm.read", "swarm.retry.status", "swarm.usage", "swarm.usage.page",
          "swarm.address", "swarm.steer.status", "swarm.broadcast.status", "swarm.wake.status", "swarm.wake.history", "swarm.peer_authority.preview",
          "swarm.peer_authority.candidates",
          "swarm.view", "swarm.view.page", "swarm.reads", "swarm.read.evidence", "swarm.board.view", "swarm.board.history", "swarm.board.timeline", "swarm.board.page",
@@ -463,6 +464,20 @@ class HostService:
                 return self._open_view("swarm", project_swarm_view(
                     batch, read_swarm_roster(self.journal, self.workspace, batch),
                 ))
+            case "swarm.usage":
+                require_fields(params, ("batch_id",), ("member", "generation", "details"))
+                batch = _stream_id(params["batch_id"], "batch_id")
+                self._scope("swarm", batch)
+                member = _number(params["member"], "member", 1, 128) if "member" in params else None
+                generation = _number(params["generation"], "generation", 1) if "generation" in params else None
+                details = _boolean(params.get("details", False), "details")
+                return self._open_view("swarm usage", read_swarm_usage(
+                    self.journal, self.workspace, batch, member=member, generation=generation, details=details,
+                ))
+            case "swarm.usage.page":
+                require_fields(params, ("snapshot_id", "offset"))
+                snapshot = _stream_id(params["snapshot_id"], "snapshot_id")
+                return self._view_page("swarm usage", snapshot, _number(params["offset"], "offset", 0, MAX_VIEW_BYTES))
             case ("swarm.board.view" | "swarm.board.history" | "swarm.board.timeline" | "swarm.board.decide" | "swarm.board.assign"
                   | "swarm.board.proposals" | "swarm.board.proposal" | "swarm.board.decide_proposal" | "swarm.board.evidence"):
                 return self._swarm_board(method.rpartition(".")[2], params)
