@@ -56,6 +56,7 @@ from wairu.sessions.session_plans import (
     valid_pin,
 )
 from wairu.sessions.session_tasks import TASK_TURN_VERSION, valid_task_policy
+from wairu.sessions.swarm_job_notices import notice_tip, valid_notice_selection
 from wairu.sessions.swarm_parent import swarm_effect, validate_swarm_scope
 from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, read_artifact
@@ -356,6 +357,8 @@ class CodingReceipts(JournalWriter):
         self.reconciled_attempts: dict[int, dict[str, Any]] = {}
         self.initial_input: dict[str, Any] | None = None
         self.input_refusals: dict[int, int] = {}
+        self.review_notice_cursor: int | None = None
+        self.deferred_review_notices: set[int] = set()
         self.rejections: dict[int, int] = {}
         self.compact_feedback: dict[int, dict[str, str]] = {}
         self.compact_sequences: dict[int, int] = {}
@@ -674,6 +677,17 @@ class CodingReceipts(JournalWriter):
             if self.headless_program and self.program_admission is None:
                 raise ValueError("The headless program capability has no admission receipt")
             self._check_question_boundary(body)
+            packet = body.get("review_notices")
+            step = body["step"]
+            previous = self.provider_attempt or {}
+            if "review_notices" in body and (not self.interactive or self.planning or not valid_notice_selection(packet)):
+                raise ValueError("Invalid background reviewer notice selection")
+            if previous.get("step") == step:
+                expected = previous.get("review_notices")
+                if expected and step in self.deferred_review_notices:
+                    expected = {"after": expected["after"], "records": []}
+                if packet != expected:
+                    raise ValueError("A replay changed the bound reviewer notices")
             if self.steering_enabled:
                 from wairu.sessions.turn_steering import MAX_STEERS_PER_TURN, validate_steer_text
 
@@ -847,6 +861,7 @@ class CodingReceipts(JournalWriter):
                 ))
                 or (source == "request_guidance" and (
                     self.opened.get("workspace_instructions")
+                    or (attempt.get("review_notices") or {}).get("records")
                     or (self.stream_category == "swarm-turn" and (
                         attempt.get("guarded_input") or "send_peer_message" in (attempt.get("peer_input") or {}).get("tools", ())
                     ))
@@ -858,6 +873,16 @@ class CodingReceipts(JournalWriter):
                 or not valid_source
             ):
                 raise ValueError("Invalid coding attempt preflight receipt")
+            if "deferred_review_notices" in body:
+                if (body["deferred_review_notices"] is not True or source is not None
+                        or not (attempt.get("review_notices") or {}).get("records")
+                        or step in self.deferred_review_notices or self.pending_provider_retry
+                        or attempt.get("owner_retry_sequence") is not None):
+                    raise ValueError("Only a proved no-send can defer the bound reviewer notices")
+                self.deferred_review_notices.add(step)
+                self.input_refusals[step] = self.input_refusals.get(step, 0) + 1
+                self.inflight = None
+                return
             self.rejections[step] = self.rejections.get(step, 0) + 1
             self.inflight = None
             self.last_preflight = {"step": step, "required_input_tokens": required, "available_input_tokens": available}
@@ -996,6 +1021,14 @@ class CodingReceipts(JournalWriter):
                     **({"stream_finish_reason": finish} if finish else {}),
                 }
                 self.pending_provider_retry = None
+            packet = (self.provider_attempt or {}).get("review_notices")
+            if packet is not None:
+                cursor = body.get("review_notice_cursor")
+                if type(cursor) is not int or cursor != notice_tip(packet):
+                    raise ValueError("The settled model request changed the reviewer notice cursor")
+                self.review_notice_cursor = cursor
+            elif "review_notice_cursor" in body:
+                raise ValueError("The model request did not bind a reviewer notice cursor")
             self.steps[body["step"]] = body
             self.step_sequences[body["step"]] = sequence
             self.inflight = None

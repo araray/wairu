@@ -6,6 +6,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
@@ -14,6 +15,8 @@ from tests.integration.test_repl_route_picker import Script
 from wairu.repl.recovery import TurnRecovery
 from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.process_jobs import ProcessJobs
+from wairu.sessions.swarm_submissions import operator_parent
 
 
 @pytest.mark.parametrize("action", ["retry", "archive"])
@@ -29,12 +32,13 @@ def test_owner_terminal_recovers_a_killed_native_request(tmp_path, monkeypatch, 
     started, release = threading.Event(), threading.Event()
     baseline_prompt = "Keep the settled fixture context."
     stalled_prompt = "This exact fixture request is interrupted."
+    later_prompt = "Check the next reviewer now."
     success = "Fixture response delivered."
 
     class UnansweredRequest(Script):
         def answer(self, body):
             prompt = [message["content"] for message in body["messages"] if message["role"] == "user"][-1]
-            if prompt == stalled_prompt and not started.is_set():
+            if prompt.endswith(stalled_prompt) and not started.is_set():
                 def hold():
                     started.set()
                     release.wait(20)
@@ -49,17 +53,30 @@ def test_owner_terminal_recovers_a_killed_native_request(tmp_path, monkeypatch, 
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1",
                    TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
         profile = tmp_path / "wairu.toml"
-        profile.write_text(profile.read_text() + "stream_tools=false\n")
+        jobs_config = "\n[wairu.plugins.jobs]\nenabled=true\n" if action == "retry" else ""
+        profile.write_text(profile.read_text() + "stream_tools=false\n" + jobs_config)
         command = [str(entry), "--config", str(profile), "run", "--engine", "lite",
                    "--session", "owner", "--record-turns"]
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         workspace = str(tmp_path.resolve())
+        batch = uuid4().hex
+        review_stream = {"stream": batch, "workspace": workspace, "category": "swarm", "parent": operator_parent(workspace)}
+
         with Peer([*command, "--no-tui"], env, tmp_path, 50, tmp_path / "original.log") as peer:
             try:
                 peer.terminal(b"wairu [")
                 peer.send((baseline_prompt + "\r").encode())
                 peer.terminal(success.encode())
                 peer.terminal(b"wairu [")
+                if action == "retry":
+                    digest = "a" * 64
+                    job = ProcessJobs(journal, workspace, "owner").start(
+                        [sys.executable, "-c", "pass"], swarm_review={"batch": batch, "sha256": digest},
+                    )["job_id"]
+                    journal.append(**review_stream, expected_tail=0, command="open", kind="batch.opened",
+                                   body={"operator_submission": {"version": 1, "sha256": digest}, "items": ["one", "two"]})
+                    journal.append(**review_stream, expected_tail=1, command="one", kind="member.result",
+                                   body={"generation": 1, "ordinal": 1, "result": {"ok": True}})
                 peer.send((stalled_prompt + "\r").encode())
                 assert started.wait(10)
                 turn_id = pending_interactive(journal, workspace, "owner")
@@ -68,6 +85,11 @@ def test_owner_terminal_recovers_a_killed_native_request(tmp_path, monkeypatch, 
                 turn.load()
                 assert turn.inflight == 0 and turn.provider_retry_eligible and turn.claimed()
                 assert len(script.requests) == 2
+                if action == "retry":
+                    [sent] = turn.provider_attempt["review_notices"]["records"]
+                    assert sent["job_id"] == job and sent["member"] == 1
+                    journal.append(**review_stream, expected_tail=2, command="two", kind="member.result",
+                                   body={"generation": 1, "ordinal": 2, "result": {"ok": True}})
                 with monkeypatch.context() as local:
                     local.setenv("HOME", env["HOME"])
                     local.chdir(workspace)
@@ -111,6 +133,12 @@ def test_owner_terminal_recovers_a_killed_native_request(tmp_path, monkeypatch, 
                     assert peer.process.poll() is None and time.monotonic() < deadline
                     time.sleep(.02)
                 assert script.requests[-1]["body"] == script.requests[-2]["body"]
+                assert turn.review_notice_cursor == sent["sequence"]
+                peer.send((later_prompt + "\r").encode())
+                peer.terminal(success.encode())
+                message = script.requests[-1]["body"]["messages"][-1]["content"]
+                assert f"Job {job}, member 2, generation 1: completed" in message
+                assert "member 1, generation 1" not in message
             else:
                 peer.send(b"/archive-review\r")
                 peer.terminal(b"Unconfirmed model step 1.")
@@ -137,4 +165,4 @@ def test_owner_terminal_recovers_a_killed_native_request(tmp_path, monkeypatch, 
                 assert pending_interactive(journal, workspace, "owner") is None
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
-    assert len(script.requests) == 3 and not script.failures
+    assert len(script.requests) == (4 if action == "retry" else 3) and not script.failures

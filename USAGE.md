@@ -1146,6 +1146,13 @@ appears. To read the same history from a shell, run
 `wairu jobs completions --reviewers --session CONVERSATION_ID --after 0`.
 Use the returned `next_after` cursor for the next page.
 
+In recorded Lite chat with `wait_swarm` available, Wairu also includes recent
+reviewer notices in the next model request. The notice identifies the job,
+member and generation. The model can then read the finding with `wait_swarm`.
+Wairu starts tracking notices with the first eligible recorded request and
+carries pending notices across turns in that conversation. The notices use
+normal model steps. If a notice will not fit, Wairu defers it to a later step.
+
 To use a [named roster](#reuse-named-swarm-workers), set `"preset": "audit"`
 in the manifest or pass `--preset audit` on the command line. Use `worker` for
 one profile across all fresh items or `member_workers` for one name per item,

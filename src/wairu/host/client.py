@@ -24,7 +24,7 @@ from wairu.host.artifacts import (
 from wairu.host.protocol import MAJOR, MAX_FRAME, MAX_VIEW_BYTES, MINOR, VIEW_CHUNK, HostError
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, COMPLETION_LIMIT, STREAMS
-from wairu.sessions.swarm_job_notices import REVIEW_STATES
+from wairu.sessions.swarm_job_notices import valid_review_completion
 from wairu.sessions.swarm_usage import SWARM_USAGE
 from wairu.sessions.tool_artifacts import TRANSFER_CHUNK, TURN_LIMIT
 
@@ -384,12 +384,7 @@ class HostClient:
             raise HostConnectionError("Invalid reviewer completion cursor")
         position = baseline
         for row in rows:
-            if (not isinstance(row, dict) or row.keys() != {"sequence", "job_id", "batch_id", "generation", "member", "state"}
-                    or type(row["sequence"]) is not int or not position < row["sequence"] <= cursor
-                    or any(not isinstance(row[key], str) or not _HANDLE.fullmatch(row[key]) for key in ("job_id", "batch_id"))
-                    or not isinstance(row["state"], str) or row["state"] not in REVIEW_STATES
-                    or type(row["member"]) is not int or not 1 <= row["member"] <= 128
-                    or type(row["generation"]) is not int or row["generation"] < 1):
+            if not valid_review_completion(row) or not position < row["sequence"] <= cursor:
                 raise HostConnectionError("Invalid reviewer completion receipt")
             position = row["sequence"]
         if position != cursor:

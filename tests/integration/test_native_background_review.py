@@ -16,8 +16,29 @@ from wairu.sessions.swarm_submissions import operator_manifest
 from wairu.sessions.trace import inspect_trace
 from wairu.sessions.trace_links import inspect_effect_link
 
+_REFUSE_NOTICE_ONCE = """
+from llmcore.exceptions import RequiredFeedbackOverflow
+from wairu.cli.main import main
+from wairu.sessions.tool_dispatch import ToolDispatcher
 
-@pytest.mark.parametrize("decision", ["allow", "allow-budget", "deny", "change-profile"])
+original = ToolDispatcher._chat
+refused = False
+
+async def chat(self, message, system_prompt, **options):
+    global refused
+    if not refused and 'Wairu observed these background reviewer completions' in (options.get('request_guidance') or ''):
+        refused = True
+        overflow = RequiredFeedbackOverflow('deepseek-flash', 5000, 4900, 4800, 200)
+        overflow.request_not_sent = True
+        raise overflow
+    return await original(self, message, system_prompt, **options)
+
+ToolDispatcher._chat = chat
+main()
+"""
+
+
+@pytest.mark.parametrize("decision", ["allow", "allow-budget", "allow-overflow", "deny", "change-profile"])
 def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path, monkeypatch, decision):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
@@ -29,15 +50,24 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
     parent_prompt = "Ask for independent review of two files while I keep working."
     finding = "Reviewer one checked the fixture."
     settled_parent = "The parent received the first review."
-    held, release = threading.Event(), threading.Event()
+    next_prompt = "Is the other review available now?"
+    next_response = "The other review is ready."
+    notice = "Wairu observed these background reviewer completions."
+    own_source = "The parent examined this file while the other reviewer worked."
+    held, release, parent_seen_job = threading.Event(), threading.Event(), threading.Event()
     launches = []
-    allowed = decision in {"allow", "allow-budget"}
+    allowed = decision in {"allow", "allow-budget", "allow-overflow"}
 
     class ReviewScript(Script):
         def answer(self, body):
             messages = body["messages"]
             request = messages[-1]["content"]
             names = {row["function"]["name"] for row in body.get("tools", ())}
+            if isinstance(request, str) and request.endswith(next_prompt):
+                [launch] = launches
+                assert f"Job {launch['job_id']}, member 2, generation 1: completed" in request
+                assert "member 1, generation 1" not in request
+                return next_response
             if request == parent_prompt:
                 assert {"start_swarm_review", "wait_swarm"} <= names
                 return "launch-reviews", "start_swarm_review", {
@@ -49,7 +79,17 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                 assert report["batch_state"] == "open" and not report["timed_out"]
                 assert report["members"][0]["summary"].startswith(finding)
                 assert report["members"][1]["state"] == "started"
+                assert notice not in request
                 return settled_parent
+            if len(parent_read := replacement.native_feedback(messages, "parent-check")) == 2:
+                [launch] = launches
+                assert own_source in parent_read[1][1]
+                if decision == "allow-overflow" and len(replacement.native_feedback(messages, "parent-again")) < 2:
+                    assert notice not in request
+                    return "parent-again", "read_file_lines", {"path": "independent.txt", "limit": 1}
+                assert finding not in request
+                assert f"Job {launch['job_id']}, member 1, generation 1: completed" in request
+                return "review-found", "wait_swarm", {"job_id": launch["job_id"], "members": [1, 2]}
             if len(admission := replacement.native_feedback(messages, "launch-reviews")) == 2:
                 if decision == "deny":
                     assert "denied" in admission[1][1].lower()
@@ -60,9 +100,15 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                     return "The parent received the job handle."
 
                 def next_call():
+                    parent_seen_job.set()
                     if not held.wait(25):
                         raise ValueError("The slow reviewer never reached the provider")
-                    return "review-found", "wait_swarm", {"job_id": launch["job_id"], "members": [1, 2]}
+                    deadline = time.monotonic() + 8
+                    while not jobs.review_completions(0)["records"]:
+                        if time.monotonic() >= deadline:
+                            raise ValueError("The fast reviewer never settled")
+                        time.sleep(.025)
+                    return "parent-check", "read_file_lines", {"path": "independent.txt", "limit": 1}
 
                 return next_call
             assert allowed
@@ -77,7 +123,13 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
 
                 return finish
             assert "fast.txt" in request
-            return finding + " GOAL_COMPLETE"
+
+            def fast():
+                if not parent_seen_job.wait(25):
+                    raise ValueError("The parent never received the job handle")
+                return finding + " GOAL_COMPLETE"
+
+            return fast
 
     with replacement.serve(script := ReviewScript()) as base:
         env, _ = replacement.configure("wairu", tmp_path, base)
@@ -87,6 +139,7 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
         with profile.open("a") as settings:
             settings.write('\n[wairu.plugins.jobs]\nenabled=true\n'
                            '[wairu.subagents]\nallow_tools=["list_dir","read_file_lines"]\n')
+        (tmp_path / "independent.txt").write_text(own_source + "\n")
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         workspace = str(tmp_path.resolve())
         jobs = ProcessJobs(journal, workspace, "owner")
@@ -94,6 +147,8 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
         captures.mkdir()
         command = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--session", "owner",
                    "--record-turns", "--tui-backend", "avui", "--trace-dir", str(captures)]
+        if decision == "allow-overflow":
+            command = [sys.executable, "-c", _REFUSE_NOTICE_ONCE, *command[1:]]
         budget = None
         if decision == "allow-budget":
             code, expired, output, stderr = replacement.invoke(
@@ -123,6 +178,7 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                 peer.send(b"/deny 1\r" if decision == "deny" else b"/allow 1\r")
                 expected = {
                     "allow": settled_parent, "allow-budget": settled_parent,
+                    "allow-overflow": settled_parent,
                     "deny": "The parent respected the denied review.",
                     "change-profile": "The parent received the job handle.",
                 }[decision].encode()
@@ -144,6 +200,16 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                     opening = operator_manifest(journal, workspace, launch["batch_id"])
                     assert opening["policy"]["readers"] == reviewed["reader_roots"]
                     assert opening.get("budget_id") == budget
+                    events = list(journal.replay(workspace, "coding", turn["id"]))
+                    notices = [e["body"]["review_notices"] for e in events if e["kind"] == "attempt.started"
+                               and (e["body"].get("review_notices") or {}).get("records")]
+                    assert len(notices) == (2 if decision == "allow-overflow" else 1)
+                    [notice_receipt] = notices[-1]["records"]
+                    assert (notice_receipt["job_id"], notice_receipt["member"], notice_receipt["generation"]) == (launch["job_id"], 1, 1)
+                    deferrals = [e["body"] for e in events if e["kind"] == "attempt.not_sent"]
+                    assert len(deferrals) == (decision == "allow-overflow")
+                    if deferrals:
+                        assert deferrals[0]["deferred_review_notices"] is True and notices[0] == notices[-1]
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
             finally:
@@ -163,11 +229,19 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                 _, error = jobs.read(launch["job_id"], "stderr", 0, 2048)
                 assert b"profile changed after approval" in error
             else:
-                assert job["returncode"] == 0 and len(script.requests) == 5
+                assert job["returncode"] == 0 and len(script.requests) == (7 if decision == "allow-overflow" else 6)
                 [capture] = captures.glob("*.jsonl")
                 report = inspect_trace(capture)
                 results = [inspect_effect_link(journal, workspace, report["turn_id"], link)
                            for link in report["effect_links"] if link["kind"] == "effect.succeeded"]
                 [proof] = [link for link in results if link["disposition"] == "Swarm review admitted"]
                 assert proof["job_id"] == launch["job_id"] and proof["batch_id"] == launch["batch_id"]
+                if decision == "allow":
+                    with Peer(command, env, tmp_path, 40, tmp_path / "reopen.log") as peer:
+                        peer.terminal(b"Enter sends")
+                        peer.send((next_prompt + "\r").encode())
+                        assert peer.terminal(next_response.encode(), b"The request to the model failed") == next_response.encode()
+                        peer.send(b"/quit\r")
+                        assert peer.process.wait(timeout=10) == 0
+                    assert len(script.requests) == 7
     assert not script.failures

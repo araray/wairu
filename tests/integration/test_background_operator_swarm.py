@@ -43,9 +43,11 @@ def test_avui_background_manifest_transfers_no_parent_context_and_survives_quit(
             request = messages[-1]["content"]
             if request == parent_context:
                 return "The parent context is saved."
-            if request == operator_prompt:
+            if isinstance(request, str) and request.endswith(operator_prompt):
                 if not any(message["content"] == parent_context for message in messages):
                     raise ValueError("The parent lost its earlier chat context")
+                assert f"Job {parent_wait['job']}, member 1, generation 1: completed" in request
+                assert fast_result not in request
                 return "own-work", "read_file_lines", {"path": "independent.txt", "offset": 1, "limit": 1}
             if len(feedback := replacement.native_feedback(messages, "review-ready")) == 2:
                 report = json.loads(feedback[1][1])

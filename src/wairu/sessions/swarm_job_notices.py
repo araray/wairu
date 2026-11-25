@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import re
+
 from wairu.sessions.journal import UninitializedJournal
 from wairu.sessions.process_jobs import COMPLETION_LIMIT, JobCursorError, JobError
 from wairu.sessions.swarm_submissions import operator_parent
 
 REVIEW_STATES = frozenset({"completed", "failed", "cancelled", "needs_recovery"})
+MODEL_NOTICE_LIMIT = 3
+_HANDLE = re.compile(r"[0-9a-f]{32}")
 
 # The owning job and the batch opening must agree before a member result is
 # visible. The event row ID supplies commit order across batches in one journal.
@@ -65,3 +69,67 @@ def review_completions(journal, jobs, after=None, limit=COMPLETION_LIMIT):
 
 def review_result_command(row):
     return f"/swarm result {row['batch_id']} {row['member']} --generation {row['generation']}"
+
+
+def valid_review_completion(row):
+    return (
+        isinstance(row, dict) and row.keys() == {"sequence", "job_id", "batch_id", "generation", "member", "state"}
+        and type(row["sequence"]) is int and 0 < row["sequence"] < 2**63
+        and all(isinstance(row[key], str) and _HANDLE.fullmatch(row[key]) for key in ("job_id", "batch_id"))
+        and isinstance(row["state"], str) and row["state"] in REVIEW_STATES
+        and type(row["member"]) is int and 1 <= row["member"] <= 128
+        and type(row["generation"]) is int and row["generation"] >= 1
+    )
+
+
+def valid_notice_selection(packet):
+    if (not isinstance(packet, dict) or packet.keys() != {"after", "records"}
+            or type(packet["after"]) is not int or not 0 <= packet["after"] < 2**63
+            or not isinstance(packet["records"], list) or len(packet["records"]) > MODEL_NOTICE_LIMIT):
+        return False
+    position = packet["after"]
+    for row in packet["records"]:
+        if not valid_review_completion(row) or row["sequence"] <= position:
+            return False
+        position = row["sequence"]
+    return True
+
+
+def notice_tip(packet):
+    return packet["records"][-1]["sequence"] if packet["records"] else packet["after"]
+
+
+def conversation_notice_cursor(journal, workspace, owner):
+    with journal.transaction() as db:
+        row = db.execute("""
+            SELECT json_extract(receipt.body,'$.review_notice_cursor') AS cursor
+            FROM streams AS turn JOIN events AS receipt ON receipt.stream=turn.id
+            WHERE turn.workspace=? AND turn.parent=? AND turn.category='coding'
+              AND receipt.kind IN ('attempt.settled','attempt.reconciled')
+              AND json_type(receipt.body,'$.review_notice_cursor')='integer'
+            ORDER BY receipt.rowid DESC LIMIT 1
+        """, (workspace, owner)).fetchone()
+    return row["cursor"] if row is not None else None
+
+
+def select_review_notices(turn, jobs):
+    after = turn.review_notice_cursor
+    if after is None:
+        after = conversation_notice_cursor(turn.journal, turn.workspace, jobs.owner)
+    if after is None:
+        return {"after": jobs.review_completions()["through"], "records": []}
+    try:
+        page = jobs.review_completions(after, limit=MODEL_NOTICE_LIMIT)
+    except JobCursorError as exc:
+        return {"after": exc.through, "records": []}
+    return {"after": after, "records": page["records"]}
+
+
+def review_notice_guidance(rows):
+    return (
+        "Wairu observed these background reviewer completions. Use wait_swarm with the job ID, member and "
+        "generation to read a finding when needed.\n" + "\n".join(
+            f"Job {row['job_id']}, member {row['member']}, generation {row['generation']}: {row['state']}"
+            for row in rows
+        )
+    )

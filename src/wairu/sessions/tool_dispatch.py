@@ -127,6 +127,7 @@ from wairu.sessions.process_jobs import (
     TERMINAL_ADOPTED,
     TERMINAL_CONTROL_TOOLS,
     TERMINAL_TOOLS,
+    WAIT_SWARM,
     recorded_job_id,
     valid_job_wait_seconds,
 )
@@ -135,6 +136,7 @@ from wairu.sessions.response_schema import AnswerCheck, ResponseSchema
 from wairu.sessions.spending import BudgetGuard, require_guarded_chat
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
+from wairu.sessions.swarm_job_notices import notice_tip, review_notice_guidance, select_review_notices
 from wairu.sessions.swarm_parent import recorded_swarm_result, swarm_effect
 from wairu.sessions.swarm_peers import PeerMessenger
 from wairu.sessions.swarm_task_proposals import lead_tools, record_lead_call
@@ -2221,6 +2223,8 @@ class ToolDispatcher:
                         or (source is None and self.coding_loop and _recorded_swarm_job_store(td, receipts, self._hooks))]
         job_waits = [td for td, source in tool_entries if source is None and td.name in JOB_WAIT_TOOLS
                      and _native_job_plugin(td, td.name)]
+        review_jobs = next((_recorded_job_store(td, receipts, WAIT_SWARM) for td in job_waits
+                            if receipts and receipts.interactive and td.name == WAIT_SWARM), None)
         if planning:
             tool_entries = [(td, source) for td, source in tool_entries if trusted_plan_read(td)]
             tool_entries.append((plan_tool, None))
@@ -2659,6 +2663,7 @@ class ToolDispatcher:
                         response = await self._chat_recorded(
                             receipts, _round, request_text, system_prompt, chat_options,
                             runtime_digest=runtime_digest, tool_inventory=tool_inventory,
+                            review_jobs=review_jobs if any(tool.name == WAIT_SWARM for tool in llmcore_tools or ()) else None,
                             **({"peer_input": peer_input} if peer_input is not None else {}),
                             output_reader=bool(output_reader and output_reader.allowed() and any(
                                 tool.name == OUTPUT_READER_TOOL for tool in llmcore_tools or []
@@ -2794,6 +2799,8 @@ class ToolDispatcher:
                         tool_route = pinned if tool_route is None or tool_route == pinned else None
             if receipts and not cached:
                 binding = {}
+                if packet := (receipts.provider_attempt or {}).get("review_notices"):
+                    binding["review_notice_cursor"] = notice_tip(packet)
                 if observation is not None:
                     binding["context_observation"] = observation
                 history = None
@@ -3079,7 +3086,7 @@ class ToolDispatcher:
     async def _chat_recorded(
         self, receipts: CodingReceipts, step: int, request_text: str, system_prompt: str, options: dict[str, Any],
         *, output_reader: bool, file_reader: bool, runtime_digest: str, peer_input: dict | None = None,
-        tool_inventory: list[dict] | None = None,
+        tool_inventory: list[dict] | None = None, review_jobs=None,
     ) -> Any:
         """Admit an exact request, using a smaller projection after a proved no-send."""
         projection = receipts.compact_feedback.get(step)
@@ -3137,15 +3144,21 @@ class ToolDispatcher:
                 prepared_options = with_steering_guidance(prepared_options, steering)
                 if len((prepared_options.get("request_guidance") or "").encode()) > MAX_GUIDANCE_BYTES:
                     raise UnsettledTurn("context_instructions_overflow", "Required workspace and steering guidance exceeds the byte limit")
+            owner_retry = receipts.pending_provider_retry
+            reviews = await self._review_notice_input(receipts, step, review_jobs, prepared_options)
+            if reviews and reviews["records"]:
+                guidance = review_notice_guidance(reviews["records"])
+                if prior_guidance := prepared_options.get("request_guidance"):
+                    guidance = f"{prior_guidance}\n\n{guidance}"
+                prepared_options = {**prepared_options, "request_guidance": guidance}
             if reactive:
-                input_options = prepared_options if receipts.steering_enabled else options
+                input_options = prepared_options if receipts.steering_enabled or reviews is not None else options
                 request = request_fingerprint(request_text, runtime_digest, input_options)
                 prepared_options = await recovery_options(self._llmcore, receipts, step, request, input_options)
             retry = receipts.context_retry
             retry_sequence = retry["sequence"] if retry else None
             attempt = receipts.attempt_key(step)
             pressure_sequence = receipts.context_pressure["sequence"] if receipts.context_pressure else None
-            owner_retry = receipts.pending_provider_retry
             initial = await self._initial_provider_input(receipts) if step == 0 else None
             retired = (receipts.provider_attempt or {}).get("completion") if owner_retry else None
             completion = await self._bind_saved_completion(
@@ -3209,6 +3222,7 @@ class ToolDispatcher:
                     **({"peer_input": peer_input} if peer_input is not None else {}),
                     **({"owner_retry_sequence": owner_retry["sequence"]} if owner_retry else {}),
                     **({"steering": steering} if steering is not None else {}),
+                    **({"review_notices": reviews} if reviews is not None else {}),
                     **receipts.question_markers,
                     **({"before_insert": bind} if bind is not None else {}),
                 )
@@ -3255,11 +3269,19 @@ class ToolDispatcher:
                     raise UnsettledTurn("provider_outcome_unknown", str(exc)) from exc
                 feedback = isinstance(exc, RequiredFeedbackOverflow)
                 source = exc.source if exc.source in ("request_guidance", "inline_images") else "history_handoff"
+                defer_reviews = bool(reviews and reviews["records"] and not owner_retry and not retry)
+                refusal_details = {}
+                if defer_reviews:
+                    refusal_details["deferred_review_notices"] = True
+                elif not feedback:
+                    refusal_details["context_source"] = source
                 await receipts.add(
                     "attempt.not_sent", attempt, step=step,
                     required_input_tokens=exc.required_input, available_input_tokens=exc.available_input,
-                    **({} if feedback else {"context_source": source}),
+                    **refusal_details,
                 )
+                if defer_reviews:
+                    continue
                 if reactive and retry and retry["step"] == step:
                     await stop_context_retry(receipts, step, "The context retry still exceeded mandatory input")
                 if not feedback:
@@ -3292,6 +3314,38 @@ class ToolDispatcher:
                 if reactive and isinstance(exc, ContextRetryRefused):
                     await stop_context_retry(receipts, step, exc.detail, not_sent=True)
                 raise
+
+    async def _review_notice_input(self, receipts, step, jobs, options):
+        previous = receipts.provider_attempt or {}
+        replay = previous.get("step") == step
+        if replay:
+            packet = previous.get("review_notices")
+            if packet and step in receipts.deferred_review_notices:
+                return {"after": packet["after"], "records": []}
+        elif jobs is not None and jobs.session_journal.path == receipts.journal.path and self.supports_attached_steering():
+            try:
+                packet = await asyncio.to_thread(select_review_notices, receipts, jobs)
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                logger.debug("Reviewer notices unavailable (%s)", type(exc).__name__)
+                return None
+        else:
+            return None
+        if packet and packet["records"]:
+            if not self.supports_attached_steering():
+                raise UnsettledTurn("contract_changed", "The admitted request requires reviewer notice support")
+            config = getattr(self._llmcore, "config", None)
+            order = (config.get("context_management", {}) or {}).get("inclusion_priority") if config is not None else None
+            if not replay and isinstance(order, str):
+                categories = [item.strip() for item in order.split(",")]
+                if any(categories.count(key) != 1 for key in ("system_history", "final_user_query")):
+                    return {"after": packet["after"], "records": []}
+            text = review_notice_guidance(packet["records"])
+            size = len((options.get("request_guidance") or "").encode()) + len(text.encode()) + 2
+            if size > MAX_GUIDANCE_BYTES:
+                if replay:
+                    raise UnsettledTurn("context_instructions_overflow", "The recorded guidance exceeds the byte limit")
+                return {"after": packet["after"], "records": []}
+        return packet
 
     def _can_pin_provider_input(self, receipts):
         config = getattr(self._llmcore, "config", None)
