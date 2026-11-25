@@ -209,8 +209,13 @@ async def test_new_endpoint_uses_its_vault_key_with_no_ambient_fallback(tmp_path
         assert message.startswith("Enter key for vault-endpoint (")
         return key
 
+    async def choose_storage(instance):
+        assert instance == "vault-endpoint"
+        return "vault"
+
     monkeypatch.setattr(credentials, "SecretServiceKeyring", Vault)
     monkeypatch.setattr(credentials, "read_provider_secret", prompt)
+    monkeypatch.setattr(credentials, "read_provider_key_storage", choose_storage)
     monkeypatch.setenv("OPENAI_API_KEY", "fixture-unrelated-openai-key")
     monkeypatch.setenv("VAULT-ENDPOINT_API_KEY", "fixture-unrelated-named-key")
     with replacement.serve(script) as base:

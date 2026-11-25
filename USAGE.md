@@ -3658,6 +3658,8 @@ and remove the vault entry for the current destination. Environment and
 configuration keys retain their own precedence. If a client is already
 loaded, reopen Wairu to release its current key. Saving a new vault key
 replaces the session key for that destination when Wairu next opens the client.
+If a matching entry exists in another keyring collection, Wairu asks you to
+resolve the conflict or enter a session key. Removal targets the default collection.
 
 `/usage [session|run|last]` separates saved conversation usage, process
 usage and the latest observed turn. It labels estimates and incomplete

@@ -276,13 +276,69 @@ def test_secret_tool_uses_only_stdin_for_key(monkeypatch):
 
     def run(args, **kwargs):
         captured.append((args, kwargs))
-        return CompletedProcess(args, 0, stdout='{"data":["/org/freedesktop/secrets/collection/login"]}')
+        data = [[], []] if "SearchItems" in args else ["/org/freedesktop/secrets/collection/login"]
+        return CompletedProcess(args, 0, stdout=json.dumps({"data": data}))
 
     monkeypatch.setattr(credentials.subprocess, "run", run)
     vault = credentials.SecretServiceKeyring()
     vault.put(credentials._binding("openai", "openai", {}), "sample-keyring-value")
     assert all("sample-keyring-value" not in repr(args) for args, _ in captured)
     assert captured[-1][1]["input"] == "sample-keyring-value"
+
+
+def test_vault_removal_does_not_delete_a_matching_item_from_another_collection(monkeypatch):
+    from subprocess import CompletedProcess
+
+    monkeypatch.setattr(credentials.shutil, "which", lambda exe: f"/usr/bin/{exe}")
+    collection = "/org/freedesktop/secrets/collection/login"
+    owned, other = f"{collection}/1", "/org/freedesktop/secrets/collection/session/2"
+    items = [owned, other]
+    removed = []
+
+    def run(args, **kwargs):
+        if "ReadAlias" in args:
+            data = [collection]
+        elif "SearchItems" in args:
+            data = [items, []]
+        elif "Delete" in args:
+            item = args[6]
+            removed.append(item)
+            items.remove(item)
+            data = ["/"]
+        else:
+            raise AssertionError("A global secret-tool operation was attempted for ambiguous keys")
+        return CompletedProcess(args, 0, stdout=json.dumps({"data": data}))
+
+    monkeypatch.setattr(credentials.subprocess, "run", run)
+    vault = credentials.SecretServiceKeyring()
+    binding = credentials._binding("openai", "openai", {})
+    assert vault.lookup(binding) is None
+    assert vault.status(binding) in credentials.NEEDS_PROVIDER_KEY
+    with pytest.raises(credentials.CredentialError, match="Matching keys exist"):
+        vault.put(binding, "fixture-secret")
+    assert vault.remove(binding) and removed == [owned] and items == [other]
+    assert not vault.remove(binding) and vault.lookup(binding) is None
+
+
+def test_vault_lookup_discards_a_result_when_the_matching_item_changed(monkeypatch):
+    from subprocess import CompletedProcess
+
+    monkeypatch.setattr(credentials.shutil, "which", lambda exe: f"/usr/bin/{exe}")
+    collection = "/org/freedesktop/secrets/collection/login"
+    item = f"{collection}/1"
+
+    def run(args, **kwargs):
+        nonlocal item
+        if "lookup" in args:
+            item = f"{collection}/2"
+            return CompletedProcess(args, 0, stdout="fixture-vault-value\n")
+        data = [[item], []] if "SearchItems" in args else [collection]
+        return CompletedProcess(args, 0, stdout=json.dumps({"data": data}))
+
+    monkeypatch.setattr(credentials.subprocess, "run", run)
+    vault = credentials.SecretServiceKeyring()
+    assert vault.lookup(credentials._binding("openai", "openai", {})) is None
+    assert item == f"{collection}/2"
 
 
 def test_provider_inventory_uses_wairu_user_layer_and_explicit_override(tmp_path, monkeypatch):

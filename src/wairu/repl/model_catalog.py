@@ -176,7 +176,7 @@ def _listing_problem(exc):
 
 async def refresh_catalogs(session, name: str | None = None, *, client=None) -> tuple[CatalogRefresh, ...]:
     """Replace each successful provider inventory and retain earlier results on failure."""
-    from wairu.credentials import credential_states
+    from wairu.credentials import NEEDS_PROVIDER_KEY, credential_states
 
     if name is not None and not _INSTANCE.fullmatch(name):
         raise ValueError("Use /provider refresh [INSTANCE].")
@@ -197,7 +197,7 @@ async def refresh_catalogs(session, name: str | None = None, *, client=None) -> 
         settings = config[provider]
         if _adapter(provider, settings) not in _LIVE_ADAPTERS:
             return CatalogRefresh(provider, problem="Live catalog is unavailable for this adapter. Bundled models are still available.")
-        if states.get(provider) in {"missing", "locked"}:
+        if states.get(provider) in NEEDS_PROVIDER_KEY:
             return CatalogRefresh(provider, problem=f"Credentials required. Use /auth add {provider} or /auth session {provider}.")
         async with batches:
             try:

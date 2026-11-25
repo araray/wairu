@@ -28,11 +28,16 @@ _USAGE = "Usage: /auth [list | add PROVIDER | session PROVIDER | remove PROVIDER
 _UNAVAILABLE = (
     "Linux Secret Service is unavailable. Use /auth session, export the provider's key, or unlock the system keyring."
 )
+_AMBIGUOUS = "duplicate vault entries"
+_DUPLICATE_KEY = "Matching keys exist in the system keyring. Remove duplicates in the keyring or use /auth session."
+NEEDS_PROVIDER_KEY = frozenset({"missing", "locked", _AMBIGUOUS})
 _INSTANCE = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
 _DBUS = "org.freedesktop.secrets"
 _SERVICE = "org.freedesktop.Secret.Service"
+_ITEM = "org.freedesktop.Secret.Item"
 _ROOT = "/org/freedesktop/secrets"
 _COLLECTION = re.compile(r"/org/freedesktop/secrets/collection/[A-Za-z0-9_]+")
+_ITEM_PATH = re.compile(r"(?:/[A-Za-z0-9_]+)+")
 
 
 @dataclass(frozen=True)
@@ -204,17 +209,19 @@ class SecretServiceKeyring:
             raise CredentialError(_UNAVAILABLE)
         return result.stdout
 
-    def _metadata(self, method: str, signature: str, *args: str) -> Any:
+    def _call(self, path: str, interface: str, method: str, *args: str) -> Any:
         if self._tool is None or self._busctl is None:
             raise CredentialError(_UNAVAILABLE)
         data = self._run([
-            self._busctl, "--user", "--json=short", "--timeout=3s", "call", _DBUS, _ROOT,
-            _SERVICE, method, signature, *args,
+            self._busctl, "--user", "--json=short", "--timeout=3s", "call", _DBUS, path, interface, method, *args,
         ])
         try:
             return json.loads(data)["data"]
         except (ValueError, KeyError, TypeError):
             raise CredentialError(_UNAVAILABLE) from None
+
+    def _metadata(self, method: str, signature: str, *args: str) -> Any:
+        return self._call(_ROOT, _SERVICE, method, signature, *args)
 
     def persistent_collection(self) -> str:
         if self._collection is None:
@@ -225,23 +232,40 @@ class SecretServiceKeyring:
             self._collection = data[0]
         return self._collection
 
-    def status(self, binding: _Binding) -> str:
+    def _matching_items(self, binding: _Binding) -> tuple[list[str], list[str], bool]:
         collection = self.persistent_collection()
         data = self._metadata("SearchItems", "a{ss}", "2", *binding.attributes)
-        if not isinstance(data, list) or len(data) != 2 or not all(isinstance(items, list) for items in data):
+        if not (isinstance(data, list) and len(data) == 2 and all(isinstance(items, list) for items in data)
+                and all(isinstance(path, str) and _ITEM_PATH.fullmatch(path) for items in data for path in items)):
             raise CredentialError(_UNAVAILABLE)
-        for items, state in zip(reversed(data), ("locked", "saved"), strict=True):
-            if any(isinstance(item, str) and item.startswith(collection + "/") for item in items):
-                return state
-        return "missing"
+        prefix = collection + "/"
+        unlocked, locked = ([path for path in items if path.startswith(prefix)] for items in data)
+        foreign = len(unlocked) + len(locked) != sum(map(len, data))
+        return unlocked, locked, foreign or len(unlocked) + len(locked) > 1
+
+    def status(self, binding: _Binding) -> str:
+        unlocked, locked, ambiguous = self._matching_items(binding)
+        if locked:
+            return "locked"
+        if ambiguous:
+            return _AMBIGUOUS
+        return "saved" if unlocked else "missing"
 
     def lookup(self, binding: _Binding) -> str | None:
-        if self.status(binding) != "saved":
+        matches = self._matching_items(binding)
+        unlocked, locked, ambiguous = matches
+        # secret-tool selects globally. A sole match in our collection ties
+        # the result to the requested item without opening another collection.
+        if not unlocked or locked or ambiguous:
             return None
-        return self._secret_tool("lookup", *binding.attributes).removesuffix("\n") or None
+        value = self._secret_tool("lookup", *binding.attributes).removesuffix("\n")
+        return (value or None) if self._matching_items(binding) == matches else None
 
     def put(self, binding: _Binding, key: str) -> None:
         collection = self.persistent_collection()
+        _, _, ambiguous = self._matching_items(binding)
+        if ambiguous:
+            raise CredentialError(_DUPLICATE_KEY)
         self._secret_tool(
             "store", f"--collection={collection}",
             f"--label=Wairu - {binding.instance} - {binding.destination}",
@@ -249,13 +273,16 @@ class SecretServiceKeyring:
         )
 
     def remove(self, binding: _Binding) -> bool:
-        state = self.status(binding)
-        if state == "missing":
-            return False
-        if state == "locked":
+        unlocked, locked, _ = self._matching_items(binding)
+        if locked:
             raise CredentialError("Unlock your system keyring before removing this credential.")
-        self._secret_tool("clear", *binding.attributes)
-        if self.status(binding) != "missing":
+        if not unlocked:
+            return False
+        for item in unlocked:
+            if self._call(item, _ITEM, "Delete") != ["/"]:
+                raise CredentialError("Remove this item in your system keyring, then try again.")
+        remaining, locked, _ = self._matching_items(binding)
+        if remaining or locked:
             raise CredentialError("The system keyring did not remove this credential.")
         return True
 
@@ -627,8 +654,10 @@ async def register_provider_credential(
             if temporary:
                 return await _register_session_key(session, binding, settings)
             raise
-        if temporary and mode == "locked":
+        if temporary and mode in {"locked", _AMBIGUOUS}:
             return await _register_session_key(session, binding, settings)
+        if mode == _AMBIGUOUS:
+            raise CredentialError(_DUPLICATE_KEY)
         if temporary:
             ui = getattr(session, "_ui", None)
             choose = getattr(ui, "prompt_provider_key_storage", None) if ui is not None else read_provider_key_storage

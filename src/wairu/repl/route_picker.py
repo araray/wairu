@@ -9,13 +9,13 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
+from wairu.credentials import NEEDS_PROVIDER_KEY
 from wairu.repl.model_catalog import (
     CHAT_TYPES, EFFORTS, MODEL_ID, discovered_efforts, discovered_models, refresh_catalogs,
 )
 
 _INSTANCE = re.compile(r"[\w.-]+")
 _PAGE = 24
-_NEEDS_KEY = {"missing", "locked"}
 
 
 @dataclass(frozen=True)
@@ -35,7 +35,7 @@ class ProviderChoice:
 
     @property
     def needs_key(self) -> bool:
-        return self.credential in _NEEDS_KEY
+        return self.credential in NEEDS_PROVIDER_KEY
 
     def __str__(self) -> str:
         return f"{self.name} · {self.credential}" + (" · add key" if self.needs_key else "")
@@ -114,7 +114,7 @@ async def ensure_provider_credential(session, name: str) -> None:
     """Only enter the hidden credential workflow when the user selects this provider."""
     from wairu.credentials import credential_states, register_provider_credential
 
-    if (await asyncio.to_thread(credential_states, session)).get(name) in _NEEDS_KEY:
+    if (await asyncio.to_thread(credential_states, session)).get(name) in NEEDS_PROVIDER_KEY:
         saved, message = await register_provider_credential(session, name, allow_session=True)
         if not saved:
             entry = configured_credential_env(session, name) if message != "Credential setup cancelled." else None
