@@ -165,7 +165,7 @@ def _read_detail(batch, attempt, ordinal):
     return ""
 
 
-def _clip(text: str, maximum: int) -> str:
+def clip_swarm_text(text: str, maximum: int) -> str:
     safe = _CONTROL.sub("", text).encode("utf-8", errors="replace")
     if len(safe) <= maximum:
         return safe.decode("utf-8")
@@ -201,7 +201,7 @@ def swarm_batch_report(action: str, arguments: str) -> str:
             detail = f" · {route}" if route else ""
             rows.append(f"Member {member['ordinal']} · {member['state']}{detail}")
         rows.append(f"Use /swarm result {batch} MEMBER to read a saved result.")
-        return _clip("\n".join(rows), 16_384)
+        return clip_swarm_text("\n".join(rows), 16_384)
 
     try:
         ordinal = int(fields[1])
@@ -217,13 +217,13 @@ def swarm_batch_report(action: str, arguments: str) -> str:
         raise ValueError("This member has no receipt in the requested generation.")
     title = f"Member {ordinal} · generation {attempt.get('generation', 1)} · {attempt['state']}"
     details = _summary(attempt) if attempt.get("result") else "No worker result recorded."
-    return _clip("\n".join(filter(None, (title, _read_detail(batch, attempt, ordinal), details))), 4096)
+    return clip_swarm_text("\n".join(filter(None, (title, _read_detail(batch, attempt, ordinal), details))), 4096)
 
 
 def _node(identity, label, state, detail, *, parent=None):
     return {
-        "id": identity, "parent": parent, "label": _clip(label, 512),
-        "state": state, "detail": _clip(detail, 4096),
+        "id": identity, "parent": parent, "label": clip_swarm_text(label, 512),
+        "state": state, "detail": clip_swarm_text(detail, 4096),
     }
 
 

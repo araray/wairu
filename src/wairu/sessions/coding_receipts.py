@@ -38,9 +38,9 @@ from wairu.sessions.process_jobs import (
     FOREGROUND_TOOL,
     MAX_JOB_WAIT_SECONDS,
     JOB_START_TOOLS,
+    JOB_WAIT_TOOLS,
     START_CODE_INDEX,
     START_TERMINAL,
-    WAIT_JOBS,
     recorded_job_id,
     valid_job_wait_seconds,
 )
@@ -1135,7 +1135,7 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Invalid recorded local read binding")
             if isinstance(proof, dict) and "job_wait_until" in proof:
                 wait = next((call for call in self.steps.get(body.get("step"), {}).get("calls", ())
-                             if call["id"] == body["call_id"] and call["name"] == WAIT_JOBS), None)
+                             if call["id"] == body["call_id"] and call["name"] in JOB_WAIT_TOOLS), None)
                 deadline = proof["job_wait_until"]
                 if (
                     not self.step_scoped or self.stream_category != "coding" or self.planning or key in self.effects

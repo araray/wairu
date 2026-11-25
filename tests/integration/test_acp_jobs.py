@@ -75,6 +75,13 @@ def previous_terminal_catalog(self, current_catalog=ProcessJobsPlugin.get_tools)
 ProcessJobsPlugin.get_tools = previous_terminal_catalog
 """
 
+_PRE_SWARM_WAIT_CATALOG = """
+from wairu.plugins.builtin.jobs import ProcessJobsPlugin
+def previous_swarm_wait_catalog(self, current_catalog=ProcessJobsPlugin.get_tools):
+    return [tool for tool in current_catalog(self) if tool.name != 'wait_swarm']
+ProcessJobsPlugin.get_tools = previous_swarm_wait_catalog
+"""
+
 _BEFORE_FIRST_STEP = """
 import asyncio
 from pathlib import Path
@@ -166,7 +173,7 @@ async def test_acp_job_completion_goes_only_to_the_subscribed_session(plan_host)
 
 
 @pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
-@pytest.mark.parametrize("interrupted", [False, True, "old-catalog", "old-catalog-first-reply"])
+@pytest.mark.parametrize("interrupted", [False, True, "pre-swarm-wait", "old-catalog", "old-catalog-first-reply"])
 async def test_native_job_approval_and_receipt_survive_agent_restart(plan_host, interrupted):
     workspace, connect, model, transport, command, env = plan_host
     config = Path(command[-1])
@@ -182,9 +189,10 @@ async def test_native_job_approval_and_receipt_survive_agent_restart(plan_host, 
             return "Detached build fixture"
         names = {tool["function"]["name"] for tool in body["tools"]}
         terminal = {"start_terminal", "send_terminal", "signal_terminal"}
-        assert terminal.isdisjoint(names) if interrupted else terminal <= names
+        assert terminal.isdisjoint(names) if interrupted and interrupted != "pre-swarm-wait" else terminal <= names
         assert ("wait_jobs" in names) is not old_catalog
         assert ("start_code_index" in names) is not old_catalog
+        assert ("wait_swarm" in names) is not bool(interrupted)
         if feedback := transport.native_feedback(messages, "build"):
             returned.append(json.loads(feedback[1][1]))
             return "The build is running independently."
@@ -198,7 +206,11 @@ async def test_native_job_approval_and_receipt_survive_agent_restart(plan_host, 
 
     model.answer = answer
     editor = EditorClient(workspace)
-    entry = _PRE_TERMINAL_CATALOG + (_LEGACY_JOB_CATALOG if old_catalog else "")
+    entry = _PRE_SWARM_WAIT_CATALOG
+    if interrupted != "pre-swarm-wait":
+        entry += _PRE_TERMINAL_CATALOG
+    if old_catalog:
+        entry += _LEGACY_JOB_CATALOG
     entry += _BEFORE_FIRST_STEP if before_first_step else _CUT
     start = connect(editor) if not interrupted else acp.spawn_agent_process(
         editor, PYTHON, "-c", entry, *command[1:], "acp", cwd=workspace, env=env, use_unstable_protocol=True,

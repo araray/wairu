@@ -66,6 +66,7 @@ def launch_operator_swarm(arguments: str, *, owner: str, config_path, inherited_
     job_id = contract_digest({"workspace": workspace, "owner": owner, "swarm_request": request})[:32]
     job = ProcessJobs(journal, workspace, owner).start(
         argv, label=f"Swarm review {batch}", timeout_seconds=GENERATION_SECONDS + 120, job_id=job_id,
+        swarm_review={"batch": batch, "sha256": submission.sha256},
     )
     return (f"Background swarm {batch} · job {job['job_id']}\n"
             f"Use /swarm status {batch} after admission. Use /jobs read {job['job_id']} stderr for launch errors.")

@@ -10,7 +10,7 @@ from wairu.sessions.coding_receipts import editor_handoff_result, valid_editor_p
 from wairu.sessions.journal import SessionJournal, default_journal
 from wairu.sessions.managed_jobs import MANAGED_ADOPTED, START_MANAGED_JOB
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS
-from wairu.sessions.process_jobs import START_TERMINAL, TERMINAL_ADOPTED, WAIT_JOBS
+from wairu.sessions.process_jobs import JOB_WAIT_TOOLS, START_TERMINAL, TERMINAL_ADOPTED
 from wairu.sessions.tool_outcomes import shell_detached, tool_effect_ok, tool_error_summary
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 
@@ -219,7 +219,7 @@ def verify_effect_link(event, link):
     payload = result.get("result")
     if name == START_MANAGED_JOB and result.get("success") is True and approval and approval.get("managed_job"):
         detail["disposition"] = "Docker job admitted"
-    if name == WAIT_JOBS and isinstance(payload, dict) and payload.get("interrupted") == "steering":
+    if name in JOB_WAIT_TOOLS and isinstance(payload, dict) and payload.get("interrupted") == "steering":
         detail["disposition"] = "Job wait interrupted by steering"
     if shell_detached(name, result):
         detail.update(disposition="Shell detached", job_id=payload["job_id"])

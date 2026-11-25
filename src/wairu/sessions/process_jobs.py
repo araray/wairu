@@ -27,6 +27,8 @@ TERMINAL_TOOLS = TERMINAL_CONTROL_TOOLS | {START_TERMINAL}
 TERMINAL_ADOPTED = "terminal_admission_reused"
 JOB_START_TOOLS = frozenset({START_JOB, START_CODE_INDEX, START_TERMINAL})
 WAIT_JOBS = "wait_jobs"
+WAIT_SWARM = "wait_swarm"
+JOB_WAIT_TOOLS = frozenset({WAIT_JOBS, WAIT_SWARM})
 FOREGROUND_TOOL = "run_command"
 STREAMS = {"stdout": 1, "stderr": 2}
 RETAIN_BYTES = 512 * 1024
@@ -88,7 +90,7 @@ class ProcessJobs:
                         stdout_bytes INTEGER NOT NULL DEFAULT 0, stderr_bytes INTEGER NOT NULL DEFAULT 0,
                         foreground_turn TEXT, detached_at REAL,
                         detach_after_seconds INTEGER NOT NULL DEFAULT 0, detach_reason TEXT,
-                        terminal INTEGER NOT NULL DEFAULT 0
+                        terminal INTEGER NOT NULL DEFAULT 0, swarm_review TEXT
                     ) WITHOUT ROWID
                 """)
                 columns = {row["name"] for row in db.execute("PRAGMA table_info(local_jobs)")}
@@ -102,6 +104,8 @@ class ProcessJobs:
                     db.execute("ALTER TABLE local_jobs ADD COLUMN detach_reason TEXT")
                 if "terminal" not in columns:
                     db.execute("ALTER TABLE local_jobs ADD COLUMN terminal INTEGER NOT NULL DEFAULT 0")
+                if "swarm_review" not in columns:
+                    db.execute("ALTER TABLE local_jobs ADD COLUMN swarm_review TEXT")
                 db.execute("""
                     CREATE INDEX IF NOT EXISTS local_jobs_scope ON local_jobs(workspace, owner, created DESC, id)
                 """)
@@ -159,6 +163,8 @@ class ProcessJobs:
         )}
         if "terminal" in row.keys() and row["terminal"]:
             data["terminal"] = "pty"
+        if "swarm_review" in row.keys() and row["swarm_review"] is not None:
+            data["swarm_batch"] = json.loads(row["swarm_review"])["batch"]
         if "foreground_turn" in row.keys() and row["foreground_turn"] is not None:
             data["turn_id"] = row["foreground_turn"]
             data["attachment"] = "foreground" if row["detached_at"] is None else "detached"
@@ -197,7 +203,7 @@ class ProcessJobs:
 
     def start(
         self, argv, *, cwd=".", label="", timeout_seconds=1800, blocked=(), job_id=None,
-        foreground_turn=None, detach_after_seconds=0, terminal=False,
+        foreground_turn=None, detach_after_seconds=0, terminal=False, swarm_review=None,
     ):
         if os.name != "posix":
             raise JobError("Persistent local jobs require POSIX process groups")
@@ -205,6 +211,13 @@ class ProcessJobs:
             raise JobError("Terminal mode requires a background job")
         if not self.owner:
             raise JobError("A job must belong to a session")
+        if swarm_review is not None:
+            if (terminal or foreground_turn is not None or not isinstance(swarm_review, dict)
+                    or swarm_review.keys() != {"batch", "sha256"}
+                    or not isinstance(swarm_review["batch"], str) or not _ID.fullmatch(swarm_review["batch"])
+                    or not isinstance(swarm_review["sha256"], str) or not re.fullmatch(r"[a-f0-9]{64}", swarm_review["sha256"])):
+                raise JobError("Invalid background swarm binding")
+            swarm_review = json.dumps(swarm_review, sort_keys=True)
         if (not isinstance(argv, list) or not 1 <= len(argv) <= 128
                 or any(not isinstance(part, str) or "\0" in part for part in argv) or not argv[0]):
             raise JobError("Supply a nonempty executable and argument array")
@@ -233,8 +246,8 @@ class ProcessJobs:
             if previous:
                 row = self._row(db, job_id)
                 if (row["argv"], row["cwd"], row["label"], row["seconds"], row["foreground_turn"],
-                    row["detach_after_seconds"], row["terminal"]) != (
-                    args, requested, label, timeout_seconds, foreground_turn, detach_after_seconds, terminal,
+                    row["detach_after_seconds"], row["terminal"], row["swarm_review"]) != (
+                    args, requested, label, timeout_seconds, foreground_turn, detach_after_seconds, terminal, swarm_review,
                 ):
                     raise JobError("The job ID already refers to different arguments")
                 return self._admission(row)
@@ -251,10 +264,10 @@ class ProcessJobs:
                 raise JobError(f"This workspace already has {MAX_ACTIVE} active local jobs")
             db.execute("""INSERT INTO local_jobs (
                             id,workspace,owner,argv,cwd,label,seconds,state,created,foreground_turn,
-                            detach_after_seconds,terminal
-                          ) VALUES (?,?,?,?,?,?,?,'queued',?,?,?,?)""",
+                            detach_after_seconds,terminal,swarm_review
+                          ) VALUES (?,?,?,?,?,?,?,'queued',?,?,?,?,?)""",
                        (job_id, self.workspace, self.owner, args, requested, label, timeout_seconds,
-                        time.time(), foreground_turn, detach_after_seconds, terminal))
+                        time.time(), foreground_turn, detach_after_seconds, terminal, swarm_review))
         try:
             proc = subprocess.Popen(
                 [sys.executable, "-P", "-m", "wairu.sessions.job_worker", str(self.journal.path.parent), job_id],
@@ -305,6 +318,19 @@ class ProcessJobs:
                 return self._view(self._row(db, job_id))
         except FileNotFoundError as exc:
             raise JobError("Unknown local job in this scope") from exc
+
+    def swarm_review(self, job_id):
+        """Resolve a typed review admission in one conversation."""
+        if not self.owner or not isinstance(job_id, str) or not _ID.fullmatch(job_id):
+            raise JobError("Use a background swarm job ID owned by this conversation")
+        try:
+            with self._db() as db:
+                row = self._row(db, job_id)
+                if "swarm_review" in row.keys() and row["swarm_review"] is not None:
+                    return json.loads(row["swarm_review"])
+        except FileNotFoundError:
+            pass
+        raise JobError("Use a background swarm job ID owned by this conversation")
 
     def inspect_many(self, job_ids):
         try:

@@ -118,13 +118,13 @@ from wairu.sessions.mutation_preview import (
 )
 from wairu.sessions.process_jobs import (
     JOB_START_TOOLS,
+    JOB_WAIT_TOOLS,
     MAX_JOB_WAIT_SECONDS,
     START_CODE_INDEX,
     START_TERMINAL,
     TERMINAL_ADOPTED,
     TERMINAL_CONTROL_TOOLS,
     TERMINAL_TOOLS,
-    WAIT_JOBS,
     recorded_job_id,
     valid_job_wait_seconds,
 )
@@ -540,7 +540,7 @@ def _legacy_search_names(tools) -> set[str]:
     }
 
 
-def _historical_coding_catalogs(advertised, system_prompt, job_wait):
+def _historical_coding_catalogs(advertised, system_prompt, job_waits):
     from wairu.plugins.builtin.managed_jobs import PRE_ARTIFACT_START_DESCRIPTION, PRE_WORKSPACE_START_DESCRIPTION
     from wairu.plugins.registry import format_tool_for_prompt
 
@@ -549,7 +549,7 @@ def _historical_coding_catalogs(advertised, system_prompt, job_wait):
                   and _native_job_plugin(td, START_CODE_INDEX)), None)
     terminal = tuple(td for td in advertised if td.name in TERMINAL_TOOLS and _native_job_plugin(td, td.name))
     managed = tuple(td for td in advertised if td.name in MANAGED_JOB_TOOLS and _native_managed_plugin(td))
-    additions = [(tool,) for tool in (job_wait, index) if tool is not None]
+    additions = [(tool,) for tool in (*job_waits, index) if tool is not None]
     additions.extend(group for group in (terminal, managed) if group)
     for added in additions:
         names = {td.name for td in added}
@@ -2205,9 +2205,8 @@ class ToolDispatcher:
                 source is None and self.coding_loop and _recorded_managed_scope(td, receipts)
             )
         ]
-        job_wait, job_wait_source = self._resolve_tool(WAIT_JOBS, tool_entries)
-        if job_wait_source is not None or _native_job_plugin(job_wait, WAIT_JOBS) is None:
-            job_wait = None
+        job_waits = [td for td, source in tool_entries if source is None and td.name in JOB_WAIT_TOOLS
+                     and _native_job_plugin(td, td.name)]
         if planning:
             tool_entries = [(td, source) for td, source in tool_entries if trusted_plan_read(td)]
             tool_entries.append((plan_tool, None))
@@ -2463,7 +2462,7 @@ class ToolDispatcher:
                     runtime = prior_contract
                     runtime_digest, legacy_digest = prior_digest, prior_legacy_digest
             if expected_runtime and expected_runtime not in (runtime_digest, legacy_digest):
-                for prior, prior_prompt in _historical_coding_catalogs(advertised, system_prompt, job_wait):
+                for prior, prior_prompt in _historical_coding_catalogs(advertised, system_prompt, job_waits):
                     prior_contract = {**runtime, "system": prior_prompt, "tools": _runtime_tool_contract(prior)}
                     if any(bound_patch(td) for td in advertised) and not any(bound_patch(td) for td in prior):
                         prior_contract["exclusive"] = [name for name in runtime["exclusive"] if name != PATCH_FILES]
@@ -3624,11 +3623,12 @@ class ToolDispatcher:
 
     def _job_wait_eligible(self, definition, source, receipts):
         if (
-            definition is None or source is not None or definition.requires_approval or not definition.idempotent
+            definition is None or definition.name not in JOB_WAIT_TOOLS or source is not None
+            or definition.requires_approval or not definition.idempotent
             or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
         ):
             return False
-        jobs = _recorded_job_store(definition, receipts, WAIT_JOBS)
+        jobs = _recorded_job_store(definition, receipts, definition.name)
         recorded_store = receipts.journal.path.parent / "process-jobs" / receipts.journal.path.name
         return jobs is not None and jobs.journal.path == recorded_store
 
@@ -4549,7 +4549,7 @@ class ToolDispatcher:
                     and self._local_read_eligible(tool_def, tool_source)
                 ):
                     proof = {"local_read": True}
-                if call["name"] == WAIT_JOBS and self._job_wait_eligible(tool_def, tool_source, receipts):
+                if call["name"] in JOB_WAIT_TOOLS and self._job_wait_eligible(tool_def, tool_source, receipts):
                     wait_seconds = execution_arguments.get("wait_seconds", MAX_JOB_WAIT_SECONDS)
                     if valid_job_wait_seconds(wait_seconds):
                         job_wait_until = time.time() + wait_seconds

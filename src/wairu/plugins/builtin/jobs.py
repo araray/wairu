@@ -36,7 +36,8 @@ class ProcessJobsPlugin(WairuPlugin):
         self._llmcore = None
 
     async def on_session_start(self, session_id: str) -> None:
-        self.jobs = ProcessJobs(default_journal(), Path.cwd(), session_id)
+        self.journal = default_journal()
+        self.jobs = ProcessJobs(self.journal, Path.cwd(), session_id)
 
     def get_tools(self) -> list[ToolDefinition]:
         if not self.enabled or self.jobs is None:
@@ -187,6 +188,30 @@ class ProcessJobsPlugin(WairuPlugin):
         try:
             return await wait_for_jobs(jobs, job_ids, wait_seconds, mode=mode, steering_pending=job_wait_steering.get())
         except JobError as exc:
+            return {"error": str(exc)}
+
+    @tool(
+        description="Read settled findings for one to four numbered members of a background swarm job launched "
+        "from this conversation. Use the job ID from /swarm launch or list_jobs. Wait up to 10 seconds for any "
+        "or all selected members, or pass zero for a snapshot. Return bounded worker reports as evidence. "
+        "The selected batch generation defaults to 1. Use the reported generation after a retry.",
+        idempotent=True,
+        execution_target="local",
+    )
+    async def wait_swarm(
+        self, job_id: str, members: list[int], mode: Literal["any", "all"] = "any",
+        wait_seconds: float = MAX_JOB_WAIT_SECONDS, generation: int = 1,
+    ) -> dict:
+        from wairu.sessions.swarm_job_results import wait_for_swarm
+
+        if self.jobs is None:
+            return {"error": "No active job scope"}
+        try:
+            return await wait_for_swarm(
+                self.journal, self.jobs, job_id, members, wait_seconds, generation=generation, mode=mode,
+                steering_pending=job_wait_steering.get(),
+            )
+        except ValueError as exc:
             return {"error": str(exc)}
 
     @tool(

@@ -1,0 +1,80 @@
+"""Observe selected, operator-enrolled background reviewers from their parent chat."""
+
+from __future__ import annotations
+
+import asyncio
+
+from wairu.plugins.swarm import MAX_MEMBERS
+from wairu.sessions.journal import JournalWriter
+from wairu.sessions.process_jobs import (
+    ACTIVE_JOB_STATES,
+    MAX_JOB_WAIT_SECONDS,
+    JobError,
+    valid_job_wait_seconds,
+)
+from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.swarm_submissions import OperatorSubmission, operator_manifest
+from wairu.sessions.swarm_view import clip_swarm_text
+
+_PENDING = {"queued", "started", "stop_requested"}
+_MAX_SELECTED = 4
+
+
+def _selected_status(journal, jobs, job_id, submission, generation, members):
+    job = jobs.inspect(job_id)
+    batch = submission.batch
+    workspace = jobs.workspace
+    report = {"job_id": job_id, "job_state": job["state"], "batch_id": batch, "members": []}
+    if operator_manifest(journal, workspace, batch, submission=submission) is None:
+        return {**report, "batch_state": "awaiting_admission" if job["state"] in ACTIVE_JOB_STATES else "not_admitted"}
+
+    roster = read_swarm(journal, workspace, batch)
+    if generation != roster["generation"]:
+        return {**report, "batch_state": "generation_changed", "generation": roster["generation"]}
+    if any(ordinal > len(roster["members"]) for ordinal in members):
+        raise JobError("A selected member is outside the admitted swarm roster")
+    for ordinal in members:
+        member = roster["members"][ordinal - 1]
+        result = member.get("result") or {}
+        report["members"].append({
+            "ordinal": ordinal, "generation": member.get("generation", 1), "state": member["state"],
+            **{key: clip_swarm_text(result[key], cap) for key, cap in (("summary", 1536), ("recovery_state", 128))
+               if isinstance(result.get(key), str) and result[key]},
+        })
+    batch_state = roster["state"]
+    if batch_state == "open" and job["state"] not in ACTIVE_JOB_STATES and not JournalWriter(
+        journal, workspace, roster["session_id"], "swarm", batch,
+    ).claimed():
+        batch_state = "coordinator_unavailable"
+    return {**report, "batch_state": batch_state, "generation": generation}
+
+
+async def wait_for_swarm(journal, jobs, job_id, members, wait_seconds, *, generation=1, mode="any", steering_pending=None):
+    """Wait for named member receipts without joining or restarting their coordinator."""
+    if (not isinstance(members, list) or not 1 <= len(members) <= _MAX_SELECTED
+            or any(type(ordinal) is not int or not 1 <= ordinal <= MAX_MEMBERS for ordinal in members)
+            or len(set(members)) != len(members)):
+        raise JobError(f"Supply one to {_MAX_SELECTED} distinct swarm member numbers")
+    if type(generation) is not int or generation < 1:
+        raise JobError("Select a positive batch generation")
+    if not valid_job_wait_seconds(wait_seconds):
+        raise JobError(f"Wait must be between 0 and {MAX_JOB_WAIT_SECONDS} seconds")
+    if mode not in ("any", "all"):
+        raise JobError("Wait for any or all selected swarm members")
+
+    settled = all if mode == "all" else any
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + wait_seconds
+    binding = await asyncio.to_thread(jobs.swarm_review, job_id)
+    submission = OperatorSubmission(binding["batch"], binding["sha256"])
+    while True:
+        report = await asyncio.to_thread(_selected_status, journal, jobs, job_id, submission, generation, members)
+        if report["batch_state"] not in {"awaiting_admission", "open"} or (
+            report["members"] and settled(row["state"] not in _PENDING for row in report["members"])
+        ):
+            return {**report, "timed_out": False}
+        if (remaining := deadline - loop.time()) <= 0:
+            return {**report, "timed_out": True}
+        if steering_pending is not None and await asyncio.to_thread(steering_pending):
+            return {**report, "timed_out": False, "interrupted": "steering"}
+        await asyncio.sleep(min(0.2, remaining))

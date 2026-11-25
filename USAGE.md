@@ -1118,6 +1118,16 @@ launch digest before admitting it. Inspect startup errors with
 `wairu swarm resume`. Use `/jobs stop JOB_ID` to stop the whole launch, or
 `wairu swarm stop BATCH_ID --member N` to stop one worker.
 
+With the [jobs tools enabled](#run-commands-in-the-background), give the parent
+conversation `JOB_ID` and ask it to use the reviewers' findings while the batch
+runs. Its `wait_swarm` tool takes one to four member numbers, returns their
+states in the requested order, and includes a bounded summary for each
+settled member. It defaults to waiting for any selected member. Use `mode=all`
+to wait for all of them, or `wait_seconds=0` for a snapshot. A wait lasts up to
+ten seconds and leaves the reviewers running if it times out or you steer the
+parent. After a retry, use the current batch generation shown by the tool.
+The tool accepts job IDs from the conversation that launched the reviews.
+
 To use a [named roster](#reuse-named-swarm-workers), set `"preset": "audit"`
 in the manifest or pass `--preset audit` on the command line. Use `worker` for
 one profile across all fresh items or `member_workers` for one name per item,
