@@ -89,6 +89,7 @@ async def test_native_cross_group_observation_reaches_receiver_after_its_tool_re
             return native("list_peer_workers", "find-peer", {})
         feedback = next((m for m in reversed(context) if m.role == "tool"), None)
         if feedback and feedback.tool_call_id == "find-peer":
+            assert "send_worker_observation" in {tool.name for tool in tools}
             assert target in feedback.content and '"generation": 2' in feedback.content
             return native("send_worker_observation", "send-peer", {
                 "worker": target, "target": target, "generation": 2, "text": "Cross-batch finding",
@@ -186,6 +187,7 @@ async def test_native_peer_broadcast_reaches_two_separate_batches(tmp_path, monk
             return native("list_peer_workers", "find", {})
         feedback = next((m for m in reversed(context) if m.role == "tool"), None)
         if feedback and feedback.tool_call_id == "find":
+            assert "broadcast_worker_observation" in {tool.name for tool in tools}
             addresses = json.loads(feedback.content)["recipients"]
             assert {row["worker_id"] for row in addresses} == set(targets)
             by_worker = {row["worker_id"]: row for row in addresses}

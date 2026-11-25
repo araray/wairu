@@ -425,7 +425,8 @@ class SubagentRunner:
         self._escalation_manager = escalation_manager
         self._parent_usage_tally = parent_usage_tally
         self._on_activity = on_activity
-        self._coding_loop = coding_loop or recorded_worker is not None
+        # Peer discovery and delivery are separate native steps of one worker turn.
+        self._coding_loop = coding_loop or recorded_worker is not None or (inbox is not None and inbox.peers is not None)
         self._fork_history = history
         self._max_tool_rounds = max(1, int(max_tool_rounds))
         self._admitted_review_system = system_prompt if review else None

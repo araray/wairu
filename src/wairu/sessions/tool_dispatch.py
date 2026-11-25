@@ -4077,7 +4077,7 @@ class ToolDispatcher:
             if any(name.startswith("_") for name in arguments):
                 return {"success": False, "result": None, "error": "Internal swarm arguments are unavailable to the model"}
             outcome = await _run_tool_invocation(
-                lambda: source.run(**arguments, _parent_effect=effect), call["name"], arguments,
+                lambda: source.run(**arguments, _parent_effect=effect), call["name"],
             )
             admitted, sealed = await observe()
             if not admitted:
@@ -4633,7 +4633,7 @@ class ToolDispatcher:
                     tool_source.send, self._llmcore, self._session_id, call["id"], execution_arguments,
                     expected_request_id=self._assistant_message_id, tool_name=call["name"],
                 )
-                exec_result = await _run_tool_invocation(send_peer, call["name"], execution_arguments)
+                exec_result = await _run_tool_invocation(send_peer, call["name"])
             else:
                 exec_result = await execute_source_tool(
                     tool_source,

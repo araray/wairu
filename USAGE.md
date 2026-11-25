@@ -1627,9 +1627,9 @@ wairu swarm peer-group "$group" --parent "$parent"
 Enter `/swarm on --peer-group GROUP` in each coordinator. The link can be set
 while the reviewers are running or before continuing them from enrolled
 batches. A worker uses `list_peer_workers` to find the live recipients linked
-to it and `send_worker_observation` to send to their inspected addresses. The
-recipient receives the observation at its next model request. The receipt
-shows the sender and recipient even when their generations differ.
+to it and `send_worker_observation` to send to their inspected addresses in the
+same turn. Recipients see the observation at their next model request. The
+receipt shows the sender and recipient even when their generations differ.
 
 Revoke future sends with `wairu swarm revoke-peer-group GROUP --parent PARENT`,
 `/swarm revoke-peer-group GROUP` in the parent, or `/revoke-peer-group GROUP`
