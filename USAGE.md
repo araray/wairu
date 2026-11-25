@@ -694,8 +694,9 @@ policy. `turn show` lists these recoveries in `reconciled_model_steps`.
 
 The native Kimi and DeepSeek Chat Completions adapters also support recovery
 of a text-only stream in a recorded interactive turn. A persona with
-`tool_allow = []` leaves the tool catalog empty. Wairu saves the reply when the
-adapter reports a terminal choice and the stream finishes. Interrupting the
+`tool_allow = []` leaves the tool catalog empty. Wairu settles the reply after
+checking the saved terminal completion. Routes without a verified stream
+capability use buffered replies with saved completions. Interrupting the
 stream leaves the original session available for an explicitly authorized
 retry. An authorized retry uses the saved request's transport, including if
 you reopen it with `--no-tui` or have changed your streaming preference.

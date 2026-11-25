@@ -236,6 +236,59 @@ def test_installed_lite_uses_dependent_steps_with_the_shipped_profile(tmp_path, 
         assert all(value["final_token_count"] > 0 and value["max_context_length"] > 0 for value in observations)
 
 
+def test_installed_openai_records_a_buffered_text_reply_in_avui(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    from benchmarks import replacement
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.journal import SessionJournal
+
+    script = Script()
+    model = "gpt-4.1-mini"
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    with replacement.serve(script) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1",
+                   TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share" / "tiktoken"))
+        profile = tmp_path / "wairu.toml"
+        config = profile.read_text().replace(replacement.MODEL, model).replace(
+            'default_provider="deepseek"', 'default_provider="openai"',
+        ).replace('[providers.deepseek]', '[providers.openai]').replace('thinking="disabled"', 'responses_api="never"')
+        profile.write_text(config + '\n[wairu.personas.advice]\ntool_allow=[]\n')
+        command = [str(entry), "--config", str(profile)]
+        with Peer([*command, "run", "--tui-backend", "avui", "--record-turns",
+                   "--session", "owner", "--persona", "advice"],
+                  env, workspace, 60, tmp_path / "openai.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Give a one-line explanation of the fixture.\r")
+            peer.terminal(b"Wairu route verified.")
+            peer.terminal(b"turn 1")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        with Peer([*command, "--resume", "owner"], env, workspace, 45, tmp_path / "replayed.log") as peer:
+            peer.terminal(b"Wairu route verified.")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    [request] = script.requests
+    assert not script.failures and request["path"] == "/v1/chat/completions"
+    assert request["body"]["model"] == model and not request["body"].get("stream")
+    assert not request["body"].get("tools")
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+    [turn] = journal.streams(str(workspace), "coding")
+    events = journal.events(str(workspace), "coding", turn["id"])
+    [completion] = [event["body"]["completion"] for event in events if event["kind"] == "attempt.started"]
+    assert "stream" not in completion and "tool_stream" not in completion
+    [settled] = [event["body"] for event in events if event["kind"] == "turn.closed"]
+    assert settled["response"] == "Wairu route verified."
+
+
 def test_headless_darwin_rejects_text_activity_outside_the_tool_bridge(tmp_path, monkeypatch):
     from llmcore.agents.cognitive.phases import act, think
     from llmcore.providers.base import BaseProvider

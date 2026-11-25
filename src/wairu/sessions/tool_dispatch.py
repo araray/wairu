@@ -3425,13 +3425,13 @@ class ToolDispatcher:
     async def _bind_saved_completion(self, receipts, step, initial, options, runtime, *, original=None):
         if original is None:
             tool_stream = bool(receipts.budget_id) or self._can_stream_recorded_tools(options)
-            streams = tool_stream or self._can_stream_chat(options)
+            streams = tool_stream or self._can_stream_recorded_text(options)
         else:
             tool_stream = original.get("tool_stream") is True
             streams = original.get("stream") is True
             if streams and not (
                 (receipts.budget_id or self._can_stream_recorded_tools(options, use_preferences=False))
-                if tool_stream else self._can_stream_chat(options, use_preferences=False)
+                if tool_stream else self._can_stream_recorded_text(options, use_preferences=False)
             ):
                 raise UnsettledTurn("provider_retry_changed", "This route cannot reuse the original request transport")
         if (
@@ -3470,18 +3470,29 @@ class ToolDispatcher:
         }
 
     def _can_stream_recorded_tools(self, options: dict[str, Any], *, use_preferences: bool = True) -> bool:
-        preview = getattr(self._llmcore, "can_record_tool_stream", None)
-        route = options.get("route_options") or {}
         return (
             (not use_preferences or (self._stream_tools and self._on_token is not None))
             and self.coding_loop and not self._stream_unsupported
             and self._member_route is None and self._request_schedule is None and self._spend_guard is None
             and (bool(options.get("tools")) or bool(options.get("required_tool_result_ids")))
+            and "context_recovery" not in options and self._retains_tool_requests()
+            and self._can_seal_direct_stream(options)
+        )
+
+    def _can_stream_recorded_text(self, options: dict[str, Any], *, use_preferences: bool = True) -> bool:
+        return (self._can_stream_chat(options, use_preferences=use_preferences)
+                and self._can_seal_direct_stream(options))
+
+    def _can_seal_direct_stream(self, options: dict[str, Any]) -> bool:
+        # llmcore uses the same adapter predicate for terminal text and tool receipts.
+        preview = getattr(self._llmcore, "can_record_tool_stream", None)
+        route = options.get("route_options") or {}
+        return (
+            callable(preview)
             and not any(route.get(key) is not None for key in (
                 "pool", "lane", "profile", "complexity", "effort", "reasoning_effort", "routing",
             ))
-            and "context_recovery" not in options and self._retains_tool_requests()
-            and callable(preview) and preview(options.get("provider") or self._provider) is True
+            and preview(options.get("provider") or self._provider) is True
         )
 
     async def _initial_provider_input(self, receipts):
@@ -5460,7 +5471,7 @@ class ToolDispatcher:
                                 "provider_outcome_unknown", "The recorded model stream did not finish",
                             ) from exc
                         raise
-                    if recorded_tool_stream:
+                    if keyed:
                         self._stream_completion = await self._read_stream_completion(kwargs, text)
                         self._record_usage(self._stream_completion.usage)
                     else:

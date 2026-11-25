@@ -1322,6 +1322,29 @@ class TestDispatcherStreaming:
         assert result.tools_executed == []
         assert len(llm.chat_calls) == 1
 
+    async def test_recorded_text_needs_a_saved_completion_even_after_all_tokens_arrive(self):
+        from wairu.sessions.coding_receipts import UnsettledTurn
+
+        async def prose():
+            yield "Complete visible answer."
+
+        class UnsealedStream:
+            chat = AsyncMock(return_value=prose())
+            get_saved_chat_completion = AsyncMock(return_value=None)
+
+        tokens = []
+        dispatcher = ToolDispatcher(UnsealedStream(), "sid", tools=[], on_token=tokens.append)
+        with pytest.raises(UnsettledTurn, match="no verified completed reply") as stopped:
+            await dispatcher._send_chat_request(
+                {"tools": None, "session_input_pin": "input", "completion_key": "reply"},
+                recorded_transport="text",
+            )
+
+        assert stopped.value.state == "provider_outcome_unknown"
+        assert tokens == ["Complete visible answer."]
+        UnsealedStream.chat.assert_awaited_once()
+        UnsealedStream.get_saved_chat_completion.assert_awaited_once_with("input", "reply")
+
     async def test_tool_turn_streams_only_the_feedback_chat(self):
         """The tool-carrying chat stays non-streaming; the follow-up streams."""
         tokens: list[str] = []

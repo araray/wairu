@@ -2632,19 +2632,22 @@ def test_owner_avui_pages_past_the_legacy_cap_and_withdraws_the_selected_window(
     assert not (workspace / "requests").exists()
 
 
-def test_reopen_an_exact_saved_stream_without_sending_again(workspace):
+@pytest.mark.parametrize("streamed", [True, False], ids=["streamed", "buffered-adapter"])
+def test_reopen_an_exact_saved_text_reply_without_sending_again(workspace, streamed):
     from llmcore.api import LLMCore
 
     if not getattr(LLMCore, "supports_saved_text_streams", False):
         pytest.skip("requires llmcore stream completion receipts")
     command = _text_only_profile(workspace)
+    if not streamed:
+        (workspace / "native-stream-unavailable").touch()
     process, marker, output = _start(workspace, command, crash="response-saved/0", initial=NEXT_PROMPT)
     try:
         _eventually(process, output, marker.is_set)
     finally:
         _stop(process, output)
     turn = _turn(workspace)
-    assert turn.inflight == 0 and turn.provider_attempt["completion"]["stream"] is True
+    assert turn.inflight == 0 and turn.provider_attempt["completion"].get("stream", False) is streamed
     session_file = workspace / "sessions/owner.json"
     original = session_file.read_bytes()
 
@@ -2655,7 +2658,7 @@ def test_reopen_an_exact_saved_stream_without_sending_again(workspace):
     assert (workspace / "requests").read_text().splitlines() == ["after archive"]
     turn.load()
     [recovered] = turn.status()["reconciled_model_steps"]
-    assert recovered["step"] == 0 and recovered["stream_finish_reason"] == "stop"
+    assert recovered["step"] == 0 and recovered.get("stream_finish_reason") == ("stop" if streamed else None)
     assert turn.closed
 
 
