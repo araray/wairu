@@ -337,7 +337,7 @@ def exercise(command, root, workspace, script, env):
         stop = cli("swarm", "stop", batch, "--member", "12", "--generation", "1")
         script.release_late.set()
         await_condition(peer, "eleven closed member receipts including the queued stop", lambda: rows(
-            "SELECT count(*) FROM events WHERE stream=? AND kind='member.result' HAVING count(*)=11",
+            "SELECT count(*) FROM events WHERE stream=? AND kind='member.result' GROUP BY stream HAVING count(*)=11",
             batch,
         ))
         settled = cli("swarm", "status", batch)
