@@ -206,7 +206,10 @@ def test_background_index_can_be_observed_stopped_and_rebuilt(tmp_path):
                 "index", "search", "addedSymbol", "--strategy", "sparse", "--collection", "review"
             )
             assert hits["generation"] == result["generation"] != original
-            assert hits["results"][0]["file_path"] == "second.py"
+            ranked = hits["results"][0]
+            assert ranked["file_path"] == "second.py"
+            assert ranked["next_read"]["path"] == str(workspace / "second.py")
+            assert ranked["next_read"]["expected_revision"] == ranked["file_revision"]
 
             assert cli("index", "prune", "--collection", "review", "--dry-run")["generations"] == []
             preview = cli("index", "prune", "--collection", "review", "--keep", "1", "--dry-run")
@@ -229,6 +232,7 @@ def test_background_index_can_be_observed_stopped_and_rebuilt(tmp_path):
             hit, = confirmed["hits"]
             assert hit["candidate_rank"] == 1 and hit["path"] == "first.py"
             assert hit["excerpt"] == "def stableSymbol(): return 1"
+            assert "next_read" not in hit
             (workspace / "first.py").write_text("def stableSymbol(): return 9\n")
             elsewhere = tmp_path / "isolated"
             elsewhere.mkdir()

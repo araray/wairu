@@ -232,6 +232,13 @@ reports unresolved relative specifiers, including extensionless imports and
 TypeScript extension substitutions. CommonJS calls, dynamic imports and package
 aliases are outside this graph. Save source-verified edges with `--receipt FILE`.
 
+Ranked working-tree searches check up to three candidates per requested hit
+so stale or missing files can yield to lower-ranked current excerpts. Each hit
+includes `next_read` arguments for reopening the same revision with
+`read_file_lines`. The original candidate rank stays visible when earlier
+candidates are withheld. `verification_candidate_limit` means the search
+exhausted its candidate window before filling the requested result count.
+
 With `[wairu.research] ingest = true`, add `--evidence-output evidence.json`
 to `wairu research "TOPIC" --output report.md` to preserve imported passages
 after the run's temporary index is deleted. The receipt is private and

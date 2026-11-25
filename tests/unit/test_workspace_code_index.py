@@ -211,6 +211,102 @@ async def test_checkout_isolation_dirty_rename_and_verified_prompt(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("strategy", ["sparse", "vector", "hybrid"])
+async def test_ranked_search_fills_from_verified_candidates_and_pins_the_read(repositories, backend, monkeypatch, strategy):
+    from wairu.plugins.builtin import FilesPlugin
+
+    workspace, _ = repositories
+    source = workspace / "src"
+    source.mkdir()
+    for number in range(4):
+        (source / f"file_{number}.py").write_text(f"def reviewTag():\n    return {number}\n")
+    plugin, chat = await plugin_for(workspace, backend, monkeypatch, strategy=strategy)
+    build = await plugin.index_code("src", collection="review")
+    assert build["status"] == "success"
+
+    if strategy == "hybrid":
+        # Match the component rankings so the fused prefix stays stable
+        # when the requested candidate window changes.
+        from semantiscan.models.queries import RetrievalBatch
+        from semantiscan.retrieval.keyword_snapshot import KeywordSnapshot
+
+        from wairu.plugins.code_index import _keyword_path, default_journal
+
+        keywords = KeywordSnapshot(_keyword_path(default_journal(), build["generation"]))
+        dense_order = keywords.search("reviewTag", top_k=4, expected_count=build["chunks_stored"])
+
+        async def retrieve(_query, *, top_k, **_options):
+            return RetrievalBatch(results=dense_order[:top_k])
+
+        monkeypatch.setattr(backend, "retrieve", retrieve)
+
+    baseline = await plugin.search_code("reviewTag", collection="review", top_k=4, strategy=strategy)
+    changed, missing, current, lower = baseline["results"]
+    first = workspace / changed["file_path"]
+    first.write_text("Rewritten since indexing\n")
+    (workspace / missing["file_path"]).unlink()
+
+    report = await plugin.search_code("reviewTag", collection="review", top_k=1, strategy=strategy)
+    assert report["generation"] == build["generation"] and report["count"] == 1
+    assert [(item["file_path"], item["status"]) for item in report["withheld"]] == [
+        (changed["file_path"], "stale"), (missing["file_path"], "missing"),
+    ]
+    hit, = report["results"]
+    assert hit["file_path"] == current["file_path"] and hit["candidate_rank"] == 3
+    assert report["degradation"] == []
+    context = await plugin.get_context("reviewTag", collection="review", top_k=1)
+    assert context["chunks_used"] == 1 and context["sources"][0]["file_path"] == current["file_path"]
+    prompt = chat.await_args.args[0]
+    assert current["file_path"] in prompt and str(workspace) not in prompt
+    assert changed["file_path"] not in prompt and missing["file_path"] not in prompt
+
+    files = FilesPlugin({"allowed_dirs": [str(source)]})
+    await files.initialize()
+    args = hit["next_read"]
+    assert args["expected_revision"] == hit["file_revision"]
+    path = workspace / current["file_path"]
+    assert args["path"] == str(path)
+    read = await files.read_file_lines(**args)
+    assert read["lines"][0] == "1|def reviewTag():"
+    path.write_text("Second rewrite\n")
+    assert "revision changed" in (await files.read_file_lines(**args))["error"].lower()
+    saturated = await plugin.search_code("reviewTag", collection="review", top_k=1, strategy=strategy)
+    assert not saturated["results"] and len(saturated["withheld"]) == 3
+    assert saturated["degradation"] == ["verification_candidate_limit"]
+    wider = await plugin.search_code("reviewTag", collection="review", top_k=2, strategy=strategy)
+    assert [item["file_path"] for item in wider["results"]] == [lower["file_path"]]
+
+
+@pytest.mark.asyncio
+async def test_ranked_read_maps_index_lines_to_numbered_rows(repositories):
+    from semantiscan.models.queries import RetrievalResult
+
+    from wairu.plugins.builtin import FilesPlugin
+    from wairu.plugins.code_index import WorkspaceCodeIndex
+
+    workspace, _ = repositories
+    source = workspace / "rows.txt"
+    data = "header\u2028continued\r\nstart\fend\r\n".encode()
+    source.write_bytes(data)
+    chunk = RetrievalResult(
+        chunk_id="rows",
+        content="start\fend",
+        score=1.0,
+        strategy="vector",
+        metadata={"file_path": "rows.txt", "source_revision": byte_revision(data), "start_line": 2, "end_line": 2},
+    )
+    index = WorkspaceCodeIndex(workspace, workspace, (str(workspace),))
+    evidence = index._verify(workspace, chunk)
+    files = FilesPlugin({"allowed_dirs": [str(workspace)]})
+    await files.initialize()
+
+    assert (evidence["start_line"], evidence["end_line"]) == (2, 2)
+    readback = await files.read_file_lines(**evidence["next_read"])
+    assert readback["revision"] == evidence["file_revision"]
+    assert readback["lines"] == ["3|start", "4|end"]
+
+
+@pytest.mark.asyncio
 async def test_keyword_only_candidates_survive_hybrid_ranking_and_vector_outages(
     repositories,
     backend,

@@ -268,6 +268,15 @@ def indexed_lines(data: bytes) -> list[str]:
     return text.removesuffix("\n").split("\n")
 
 
+def indexed_read_coordinates(lines: list[str], start: int, end: int) -> tuple[int, int]:
+    """Convert inclusive index lines to a numbered-read offset and limit."""
+    # CR and LF already separate index lines. Numbered reads also split the
+    # Unicode and control separators that can still occur inside those lines.
+    before = sum(1 for line in lines[:start - 1] for _ in _LINE_BREAK.finditer(line))
+    inside = sum(1 for line in lines[start - 1:end] for _ in _LINE_BREAK.finditer(line))
+    return start + before, end - start + 1 + inside
+
+
 def line_match(path: Path, line: int, text: str, revision: str, column: int, end_column: int) -> dict:
     """Make the same bounded, revision-pinned line preview for each live search route."""
     width = 500

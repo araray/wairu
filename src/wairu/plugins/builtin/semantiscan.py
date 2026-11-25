@@ -337,7 +337,7 @@ class SemantiscanPlugin(WairuPlugin):
     ) -> dict[str, Any]:
         """Search indexed code for relevant chunks.
 
-        Returns the top-k code chunks for the selected ranking strategy.
+        Returns up to top-k code chunks for the selected ranking strategy.
 
         Args:
             query: Natural language search query.
@@ -348,7 +348,8 @@ class SemantiscanPlugin(WairuPlugin):
         Returns:
             Dict with ``status``, ``query``, ``results`` list, and
             ``count``.  Each result has ``content``, ``file_path``,
-            ``score``, ``start_line``, ``end_line``.
+            ``score``, ``start_line``, ``end_line``. Verified working-tree
+            hits also carry ``next_read`` arguments for the exact revision.
         """
         target = collection or self.collection
         requested = strategy or self.strategy

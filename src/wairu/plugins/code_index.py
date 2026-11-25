@@ -24,6 +24,7 @@ from wairu.plugins.lexical_search import (
     SearchBudget,
     SearchPageError,
     indexed_lines,
+    indexed_read_coordinates,
     inherited_ignore_rules,
 )
 from wairu.plugins.text_edits import byte_revision
@@ -47,6 +48,7 @@ _CATEGORY = "workspace-code-index"
 _MAX_FILE_BYTES = 4 * 1024 * 1024
 _MAX_EXCERPT_BYTES = 48 * 1024
 _MAX_HITS = 50
+_CANDIDATES_PER_HIT = 3
 _GENERATION = re.compile(r"[a-f0-9]{32}")
 _REVISION = re.compile(r"sha256:[0-9a-f]{64}")
 _COLLECTION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
@@ -825,12 +827,13 @@ class WorkspaceCodeIndex:
         if not active.chunks:
             return report
         limit = max(1, min(top_k, _MAX_HITS))
+        candidate_limit = min(active.chunks, _CANDIDATES_PER_HIT * limit)
         results = await self._rank(
             journal,
             active,
             api,
             query,
-            limit,
+            candidate_limit,
             strategy,
             retrieval_config,
             report,
@@ -841,7 +844,7 @@ class WorkspaceCodeIndex:
         )
         budget = _MAX_EXCERPT_BYTES
         seen = set()
-        for rank, chunk in enumerate(results[:limit], 1):
+        for rank, chunk in enumerate(results, 1):
             evidence = await asyncio.to_thread(self._verify, source_root, chunk)
             if evidence["status"] != "current":
                 report["withheld"].append(evidence)
@@ -863,7 +866,11 @@ class WorkspaceCodeIndex:
                 continue
             budget -= cost
             report["results"].append(evidence)
+            if len(report["results"]) == limit:
+                break
         report["count"] = len(report["results"])
+        if report["count"] < limit and len(results) == candidate_limit < active.chunks:
+            report["degradation"].append("verification_candidate_limit")
         return report
 
     async def _rank(
@@ -884,7 +891,6 @@ class WorkspaceCodeIndex:
 
         components = report["retrieval_components"]
         degraded = report["degradation"]
-        fetch = 3 * limit if strategy == "hybrid" else limit
         keywords = []
         if strategy in ("sparse", "hybrid"):
             if active.keyword_index:
@@ -893,7 +899,7 @@ class WorkspaceCodeIndex:
                     keywords = await asyncio.to_thread(
                         keyword_index.search,
                         query,
-                        top_k=fetch,
+                        top_k=limit,
                         expected_count=active.chunks,
                     )
                     components.append("bm25")
@@ -926,11 +932,11 @@ class WorkspaceCodeIndex:
                 batch = await api.retrieve(
                     query,
                     collection=active.physical_collection,
-                    top_k=fetch,
+                    top_k=limit,
                     strategy=dense_strategy,
                     retrieval_config=config,
                 )
-                dense = batch.results
+                dense = batch.results[:limit]
                 components.append(dense_strategy)
         except CollectionNotFoundError:
             degraded.append("generation_unavailable")
@@ -991,6 +997,7 @@ class WorkspaceCodeIndex:
         excerpt = "\n".join(lines[start - 1 : end])
         if excerpt.strip() != chunk.content.strip():
             return {**entry, "status": "unverifiable", "reason": "span_mismatch"}
+        read_offset, read_limit = indexed_read_coordinates(lines, start, end)
         citation = {
             "source": entry["file_path"],
             "start_line": start,
@@ -1011,6 +1018,13 @@ class WorkspaceCodeIndex:
             "source_kind": "working_tree",
             "excerpt_revision": byte_revision(excerpt.encode()),
             "citation": citation,
+            "next_read": {
+                "path": str(path),
+                "offset": read_offset,
+                "limit": read_limit,
+                "expected_revision": current,
+                "max_chars": 4096,
+            },
         }
         for field in ("chunk_type", "language"):
             if isinstance(metadata.get(field), str):
