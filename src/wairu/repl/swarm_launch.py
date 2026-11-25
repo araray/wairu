@@ -5,18 +5,16 @@ from __future__ import annotations
 import argparse
 import asyncio
 import shlex
-import sys
 from pathlib import Path
 from uuid import UUID, uuid4
 
 from llmcore.exceptions import LLMCoreError
 
-from wairu.sessions.journal import contract_digest, default_journal
+from wairu.sessions.journal import default_journal
+from wairu.sessions.operator_swarm_jobs import queue_operator_swarm, queue_swarm_follow
 from wairu.sessions.process_jobs import ProcessJobs
-from wairu.sessions.swarm_follow_up import bind_operator_follow, follow_arguments
 from wairu.sessions.swarm_submissions import (
     OperatorSubmission,
-    operator_manifest,
     read_submission,
     validate_submission,
 )
@@ -83,10 +81,8 @@ def follow_operator_swarm(arguments: str, *, owner: str, config_path) -> str:
     if not (len(fields) == 2 or (len(fields) == 4 and fields[2] == "--request-id")):
         raise ValueError(usage)
     request = _request_id(fields[3] if len(fields) == 4 else None)
-    args = follow_arguments(*fields[:2])
     jobs = ProcessJobs(default_journal(), Path.cwd(), owner)
-    budget, submission = bind_operator_follow(jobs.session_journal, jobs.workspace, args, request)
-    return _queue_operator_swarm(jobs, args, request, submission, config_path=config_path, budget=budget)
+    return _format_launch(queue_swarm_follow(jobs, *fields[:2], request, config_path=config_path))
 
 
 def launch_operator_swarm(arguments: str, *, owner: str, config_path, inherited_budget: str | None,
@@ -118,35 +114,14 @@ def launch_operator_swarm(arguments: str, *, owner: str, config_path, inherited_
         args = _inline_submission(flags, default_route)
     jobs = ProcessJobs(default_journal(), Path.cwd(), owner)
     submission = OperatorSubmission.bind(jobs.workspace, request, args, budget)
-    return _queue_operator_swarm(jobs, args, request, submission, config_path=config_path, budget=budget,
-                                 path=path, preset=flags.preset)
+    return _format_launch(queue_operator_swarm(jobs, args, request, submission, config_path=config_path, budget=budget,
+                                               path=path, preset=flags.preset))
 
 
-def _queue_operator_swarm(jobs, args, request, submission, *, config_path, budget, path=None, preset=None):
-    from wairu.config import llmcore_config_path
-    from wairu.plugins.swarm import GENERATION_SECONDS
-
-    batch = submission.batch
-    if operator_manifest(jobs.session_journal, jobs.workspace, batch, submission=submission):
+def _format_launch(receipt):
+    batch = receipt["batch_id"]
+    if receipt["state"] == "admitted":
         return f"Swarm {batch} is already admitted. Use /swarm status {batch}."
-
-    argv = [sys.executable, "-P", "-c", "from wairu.cli.main import main; main()"]
-    if profile := llmcore_config_path(config_path):
-        argv.extend(("--config", str(Path(profile).resolve())))
-    argv.extend(("swarm", "run"))
-    job_id = contract_digest({"workspace": jobs.workspace, "owner": jobs.owner, "swarm_request": request})[:32]
-    if path is None:
-        argv.extend((f"--local-job={job_id}", f"--local-owner={jobs.owner}"))
-    else:
-        argv.append(f"--manifest={path}")
-    argv.extend((f"--request-id={request}", f"--expected-submission={submission.sha256}"))
-    if path is not None and preset is not None:
-        argv.append(f"--preset={preset}")
-    if budget is not None:
-        argv.append(f"--budget={budget}")
-    job = jobs.start(
-        argv, label=f"Swarm review {batch}", timeout_seconds=GENERATION_SECONDS + 120, job_id=job_id,
-        swarm_review={"batch": batch, "sha256": submission.sha256}, swarm_input=args if path is None else None,
-    )
-    return (f"Background swarm {batch} · job {job['job_id']}\n"
-            f"Use /swarm status {batch} after admission. Use /jobs read {job['job_id']} stderr for launch errors.")
+    job = receipt["job_id"]
+    return (f"Background swarm {batch} · job {job}\n"
+            f"Use /swarm status {batch} after admission. Use /jobs read {job} stderr for launch errors.")

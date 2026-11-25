@@ -21,7 +21,13 @@ from wairu.sessions.journal import SessionJournal
 from wairu.sessions.process_jobs import JobError, ProcessJobs
 from wairu.sessions.swarm_job_results import wait_for_swarm
 from wairu.sessions.swarm_receipts import read_swarm
-from wairu.sessions.swarm_submissions import OperatorSubmission, operator_manifest, read_submission
+from wairu.sessions.swarm_submissions import (
+    OperatorSubmission,
+    operator_manifest,
+    operator_parent,
+    read_submission,
+)
+from wairu.sessions.tasks import ConversationTasks
 
 
 @pytest.mark.parametrize("inline", [False, True], ids=["manifest", "inline"])
@@ -159,6 +165,14 @@ def test_avui_background_swarm_transfers_no_parent_context_and_survives_quit(tmp
                 if inline:
                     worker = f"{batch}/1"
                     stale = {}
+                    tasks = ConversationTasks(journal, tmp_path, "owner", "provider-session", config_path=profile)
+                    [task] = tasks.rows()
+                    assert (task["kind"], task["id"], task["job_id"]) == ("swarm", batch, job["id"])
+                    address = tasks.swarm(batch)["follow_targets"][worker]
+                    stranger = ConversationTasks(journal, tmp_path, "other", operator_parent(workspace))
+                    assert not stranger.rows()
+                    with pytest.raises(ValueError, match="this conversation"):
+                        stranger.swarm(batch)
 
                     def capture_job(store, argv, **options):
                         stale.update(argv=argv, options=options)
@@ -170,12 +184,17 @@ def test_avui_background_swarm_transfers_no_parent_context_and_survives_quit(tmp
                         mock.setattr(ProcessJobs, "start", capture_job)
                         follow_operator_swarm(f"{worker} 'Obsolete follow-up'", owner="owner", config_path=profile)
 
-                    follow_request = uuid4().hex
-                    follow_batch = OperatorSubmission.bind(workspace, follow_request, {}, None).batch
-                    command_text = f'/swarm follow {worker} "{follow_instruction}" --request-id {follow_request}\r'
-                    peer.send(command_text.encode())
-                    peer.terminal(f"Background swarm {follow_batch}".encode())
-                    follow_job = next(row for row in jobs.list() if row["swarm_batch"] == follow_batch)
+                    peer.send(b"/tasks\r")
+                    peer.terminal(b"Esc chat")
+                    peer.send(b"\r")
+                    peer.terminal(b"f follow up")
+                    peer.send(b"\x1b[Bf")
+                    peer.terminal(b"Follow up with reviewer")
+                    peer.terminal(fast_result.encode())
+                    peer.send((follow_instruction + "\r").encode())
+                    peer.terminal(b"Follow-up queued")
+                    follow_job = next(row for row in jobs.list() if row["id"] != job["id"])
+                    follow_batch = follow_job["swarm_batch"]
                     deadline = time.monotonic() + 15
                     while jobs.inspect(follow_job["id"])["state"] in {"queued", "running"}:
                         assert time.monotonic() < deadline, script.failures
@@ -185,6 +204,17 @@ def test_avui_background_swarm_transfers_no_parent_context_and_survives_quit(tmp
                     opening = operator_manifest(journal, workspace, follow_batch)
                     [pin] = opening["operator_submission"]["source_pins"]
                     assert pin["source_id"] == worker and pin["generation"] == 1
+                    with pytest.raises(ValueError, match="reviewer advanced"):
+                        tasks.follow_worker(address, uuid4().hex, "Stale selection")
+
+                    peer.send(b"\x1b")
+                    peer.terminal(b"Esc chat")
+                    peer.send(b"\x1b")
+                    peer.terminal(b"turn 2")
+                    with jobs.journal.transaction() as db:
+                        argv = json.loads(db.execute("SELECT argv FROM local_jobs WHERE id=?", (follow_job["id"],)).fetchone()[0])
+                    follow_request = next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--request-id="))
+                    command_text = f'/swarm follow {worker} "{follow_instruction}" --request-id {follow_request}\r'
                     peer.send(command_text.encode())
                     peer.terminal(b"is already admitted")
 

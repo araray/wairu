@@ -42,12 +42,21 @@ def follow_arguments(worker, instruction):
     })
 
 
-def bind_operator_follow(journal, workspace, args, request_id):
+def _require_source(pin, expected):
+    if expected is not None and (pin is None or (pin["agent_id"], pin["source_id"], pin["generation"]) != (
+        expected.worker_id, expected.position, expected.generation,
+    )):
+        raise ValueError("The reviewer advanced. Refresh the roster and open its latest result before following up.")
+
+
+def bind_operator_follow(journal, workspace, args, request_id, *, expected=None):
     """Bind a follow-up to the saved scope, or reopen an already admitted request."""
     if request_id is not None:
         batch = OperatorSubmission.bind(workspace, request_id, args, None).batch
         if replay := operator_manifest(journal, workspace, batch):
             marker = replay["operator_submission"]
+            pins = marker.get("source_pins", [])
+            _require_source(pins[0] if len(pins) == 1 else None, expected)
             budget = replay.get("budget_id")
             return budget, OperatorSubmission.bind(
                 workspace, request_id, args, budget, readers=marker.get("readers"),
@@ -55,6 +64,7 @@ def bind_operator_follow(journal, workspace, args, request_id):
             )
     (agent,) = args["resume_agent_ids"]
     marker, budget, worker, pin = _settled_reviewer(journal, workspace, agent)
+    _require_source(pin, expected)
     if marker["version"] == 3:
         grants = _bound_follow_up([(marker, budget, worker, pin)])
         return grants.budget, grants.submission(workspace, request_id, args)

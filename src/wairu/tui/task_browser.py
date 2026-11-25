@@ -30,6 +30,8 @@ class TaskBrowser(Stack):
         self.stop_targets = {}
         self.message_targets = {}
         self.message_target = self.message_attempt = None
+        self.follow_targets = {}
+        self.follow_up = False
         self.retry_targets = {}
         self.retry_review = self.retry_attempt = None
         self.title = Label("Tasks")
@@ -93,7 +95,7 @@ class TaskBrowser(Stack):
                 self._start(self._close_output)
             elif self.message_target is not None:
                 if self.editor.submission_pending or (self.operation is not None and not self.operation.done()):
-                    self.hint.set_text("Sending message…")
+                    self.hint.set_text("Queuing follow-up…" if self.follow_up else "Sending message…")
                 else:
                     self._close_message()
             elif self.batch:
@@ -108,14 +110,17 @@ class TaskBrowser(Stack):
                 self.hint.set_text("Select a queued or running worker to stop.")
             elif not self._start(self._stop_worker, self.batch, target):
                 self.hint.set_text("Wait for the current roster operation, then press c again.")
-        elif key == "m" and self.batch:
-            target = self.message_targets.get(self._selected_worker())
+        elif key in ("m", "f") and self.batch:
+            follow = key == "f"
+            targets = self.follow_targets if follow else self.message_targets
+            target = targets.get(self._selected_worker())
             if target is None:
-                self.hint.set_text("Select a worker with an open inbox.")
+                self.hint.set_text("Select a settled reviewer with a saved conversation." if follow
+                                   else "Select a worker with an open inbox.")
             elif self.operation is not None and not self.operation.done():
-                self.hint.set_text("Wait for the current roster operation, then press m again.")
+                self.hint.set_text(f"Wait for the current roster operation, then press {key} again.")
             else:
-                self._open_message(target)
+                self._open_message(target, follow=follow)
         elif key == "t" and self.batch:
             selected = self._selected_worker()
             target = self.retry_targets.get(selected)
@@ -132,11 +137,14 @@ class TaskBrowser(Stack):
                 self._start(self._refresh_swarm, self.batch)
             else:
                 self._start(self._refresh_tasks)
-        elif key == "s" and not self.batch:
+        elif key in ("s", "o") and not self.batch:
             row = self.rows.get(self.selection.cursor_key)
-            if not row or row["kind"] != "job":
+            if not row:
                 return
-            self._start(self._follow, row["id"], "stderr")
+            job = row["id"] if row["kind"] == "job" else row.get("job_id")
+            if job is None:
+                return
+            self._start(self._follow, job, "stderr" if key == "s" else "stdout")
         else:
             return
         context.mark_handled()
@@ -183,13 +191,14 @@ class TaskBrowser(Stack):
         self.nodes = {}
         self.stop_targets = {}
         self.message_targets = {}
+        self.follow_targets = {}
         self.retry_targets = {}
         self.retry_attempt = None
         self.rows = {f"{row['kind']}:{row['id']}": row for row in rows}
         self.title.set_text("Tasks")
         self._menu([{"id": key, "label": task_label(row)} for key, row in self.rows.items()], previous)
         self._show_detail("" if rows else "No jobs or swarms in this conversation.")
-        self.hint.set_text("Enter opens · s shows job stderr · r refreshes · Esc returns to chat")
+        self.hint.set_text("Enter opens · o stdout · s stderr · r refreshes · Esc chat")
         self._focus(self.selection)
 
     async def _refresh_tasks(self):
@@ -204,8 +213,9 @@ class TaskBrowser(Stack):
         targets = view["stop_targets"]
         messages = view["message_targets"]
         retries = view["retry_targets"]
-        if following and (self.nodes, self.stop_targets, self.message_targets, self.retry_targets) == (
-            nodes, targets, messages, retries,
+        follows = view["follow_targets"]
+        if following and (self.nodes, self.stop_targets, self.message_targets, self.retry_targets, self.follow_targets) == (
+            nodes, targets, messages, retries, follows,
         ):
             return
         previous = self.selection.cursor_key if self.batch == batch else batch
@@ -216,6 +226,7 @@ class TaskBrowser(Stack):
         self.stop_targets = targets
         self.message_targets = messages
         self.retry_targets = retries
+        self.follow_targets = follows
         self._render_swarm(previous)
         if not following:
             self._focus(self.selection)
@@ -240,6 +251,8 @@ class TaskBrowser(Stack):
             actions.append("m message")
         if self.retry_targets:
             actions.append("t retry")
+        if self.follow_targets:
+            actions.append("f follow up")
         self.hint.set_text(" · ".join([*actions, "r refresh", "Esc tasks"]))
 
     async def _follow_swarm(self, batch):
@@ -257,16 +270,18 @@ class TaskBrowser(Stack):
             message += " · roster refresh unavailable"
         self.hint.set_text(message)
 
-    def _open_message(self, target):
+    def _open_message(self, target, *, follow=False):
         self.message_target = target
         self.message_attempt = None
+        self.follow_up = follow
         self.worker = target.position
-        self.title.set_text("Message to worker")
-        self._show_detail(
-            f"{self.nodes[target.position]['label']}\n"
-            f"Worker {target.worker_id}\nPosition {target.position} · generation {target.generation}",
-        )
-        self.hint.set_text("Enter queues the message · Esc discards draft")
+        self.title.set_text("Follow up with reviewer" if follow else "Message to worker")
+        node = self.nodes[target.position]
+        self._show_detail(node["detail"] if follow else (
+            f"{node['label']}\nWorker {target.worker_id}\nPosition {target.position} · generation {target.generation}"
+        ))
+        self.hint.set_text("Enter queues the follow-up · Esc discards draft" if follow
+                           else "Enter queues the message · Esc discards draft")
         self.selection.set_visibility(Visibility.HIDDEN)
         self.editor.set_text("")
         self.editor.set_visibility(Visibility.VISIBLE)
@@ -276,6 +291,7 @@ class TaskBrowser(Stack):
     def _close_message(self):
         position = self.message_target.position
         self.message_target = self.message_attempt = None
+        self.follow_up = False
         self.editor.set_visibility(Visibility.HIDDEN)
         self.editor.set_text("")
         self.selection.set_visibility(Visibility.VISIBLE)
@@ -284,18 +300,21 @@ class TaskBrowser(Stack):
 
     def _submit_message(self, draft, done):
         if self.message_target is None or not draft.strip():
-            done(False, "Enter a message for the selected worker.")
+            done(False, "Enter a follow-up for the selected reviewer." if self.follow_up
+                 else "Enter a message for the selected worker.")
             return
         if self.message_attempt is None or self.message_attempt[0] != draft:
             self.message_attempt = draft, uuid4().hex
         if self._start(self._send_message, self.message_target, self.message_attempt[1], draft, done):
-            self.hint.set_text("Sending message…")
+            self.hint.set_text("Queuing follow-up…" if self.follow_up else "Sending message…")
         else:
             done(False, "Wait for the current roster operation, then press Enter again.")
 
     async def _send_message(self, target, message_id, text, done):
+        follow = self.follow_up
+        operation = self.store.follow_worker if follow else self.store.message_worker
         try:
-            receipt = await asyncio.to_thread(self.store.message_worker, target, message_id, text)
+            receipt = await asyncio.to_thread(operation, target, message_id, text)
         except (OSError, ValueError, sqlite3.Error) as exc:
             error = plain_output(str(exc))
             self.hint.set_text(error)
@@ -303,6 +322,15 @@ class TaskBrowser(Stack):
             return
         done(True, "")
         self._close_message()
+        if follow:
+            batch = receipt["batch_id"]
+            status = f"Follow-up {receipt['state']} · swarm {batch}"
+            detail = f"{status}\n/swarm status {batch}"
+            if job := receipt.get("job_id"):
+                detail += f"\n/jobs read {job} stderr"
+            self._show_detail(detail)
+            self.hint.set_text(status)
+            return
         status = f"Queued message {receipt['sequence']} for worker {receipt['member']} · generation {receipt['generation']}"
         try:
             await self._refresh_swarm(receipt["batch_id"], True)

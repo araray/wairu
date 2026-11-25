@@ -1297,6 +1297,10 @@ background follow-up from that reviewer's latest settled result. The follow-up
 uses the original spending budget even if the parent chat has another one.
 If another follow-up has already advanced the reviewer, the queued job stops
 before sending the instruction. Inspect that job with `/jobs read JOB_ID stderr`.
+In AVUI, open `/tasks`, enter the background swarm, select a settled reviewer,
+and press `f` to write a follow-up. Enter queues it from the result you selected.
+The task list opens admitted background swarms as rosters. Use `o` or `s` on
+the task to read its job's stdout or stderr.
 Use `resume_agent_ids` in a fresh manifest to follow up with several reviewers
 or mix them with new assignments.
 

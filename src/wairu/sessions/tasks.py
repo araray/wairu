@@ -9,13 +9,15 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from wairu.sessions.journal import JournalWriter, default_journal
+from wairu.sessions.journal import JournalWriter, UninitializedJournal, default_journal
+from wairu.sessions.operator_swarm_jobs import queue_swarm_follow
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, ProcessJobs
 from wairu.sessions.swarm_addresses import submit_worker_message
-from wairu.sessions.swarm_continuations import WorkerAddress
+from wairu.sessions.swarm_continuations import WorkerAddress, member_ref
 from wairu.sessions.swarm_control import request_worker_stop
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import request_retry
+from wairu.sessions.swarm_submissions import operator_manifest, operator_parent
 from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
 
 _MAX_SWARMS = 16
@@ -35,12 +37,13 @@ def _label(text: str, limit: int = 150) -> str:
 
 
 class ConversationTasks:
-    def __init__(self, journal, workspace: Path, conversation: str, parent: str) -> None:
+    def __init__(self, journal, workspace: Path, conversation: str, parent: str, *, config_path=None) -> None:
         if not conversation or not parent:
             raise ValueError("No open Wairu conversation")
         self.journal = journal
         self.workspace = str(workspace.resolve())
         self.conversation, self.parent = conversation, parent
+        self.config_path = config_path
         self.jobs = ProcessJobs(journal, workspace, conversation)
 
     @classmethod
@@ -50,7 +53,7 @@ class ConversationTasks:
         swarm = getattr(session, "_swarm", None)
         journal = getattr(swarm, "journal", None) or default_journal()
         parent = getattr(session, "llmcore_session_id", None) or conversation
-        return cls(journal, Path.cwd(), conversation, parent)
+        return cls(journal, Path.cwd(), conversation, parent, config_path=getattr(session, "config_path", None))
 
     def _swarms(self, batch: str | None = None):
         try:
@@ -59,37 +62,70 @@ class ConversationTasks:
                     """SELECT s.id, s.created FROM streams s
                        JOIN events opened ON opened.stream=s.id AND opened.seq=1 AND opened.kind='batch.opened'
                        WHERE s.workspace=? AND s.parent=? AND s.category='swarm' AND (? IS NULL OR s.id=?)
+                       AND json_type(opened.body,'$.operator_submission') IS NULL
                        ORDER BY (SELECT e.kind FROM events e WHERE e.stream=s.id
                                  AND e.kind IN ('batch.opened','batch.resumed','batch.closed')
                                  ORDER BY e.seq DESC LIMIT 1) = 'batch.closed', s.created DESC, s.id
                        LIMIT ?""",
                     (self.workspace, self.parent, batch, batch, _MAX_SWARMS),
                 ).fetchall()
-        except FileNotFoundError:
+        except (FileNotFoundError, UninitializedJournal):
             return []
 
+    def _owns_background_swarm(self, batch, *, job_id=None):
+        try:
+            opening = operator_manifest(self.journal, self.workspace, batch)
+        except ValueError:
+            return False
+        if opening is None or (marker := opening["operator_submission"])["version"] == 2:
+            return False
+        if job_id is not None:
+            return self.jobs.swarm_review(job_id) == {"batch": batch, "sha256": marker["sha256"]}
+        return self.jobs.owns_swarm_review(batch, marker["sha256"])
+
+    def _batch_parent(self, batch):
+        if self._swarms(batch):
+            return self.parent
+        if self._owns_background_swarm(batch):
+            return operator_parent(self.workspace)
+        raise ValueError("No matching swarm in this conversation")
+
+    def _batch_row(self, batch, created, *, job_id=None):
+        roster = read_swarm(self.journal, self.workspace, batch)
+        active = roster["state"] == "open"
+        state = roster["state"].replace("_", " ")
+        if active:
+            coordinator = JournalWriter(self.journal, self.workspace, roster["session_id"], "swarm", batch)
+            state = "running" if coordinator.claimed() else "needs recovery"
+        return {
+            "kind": "swarm", "id": batch, "state": state, "created": created, "active": active,
+            "label": _label(roster["description"]) or "Swarm", "generation": roster["generation"],
+            "workers": dict(Counter(member["state"] for member in roster["members"])),
+            **({"job_id": job_id} if job_id is not None else {}),
+        }
+
     def rows(self) -> list[dict]:
-        rows = [{
-            "kind": "job", "id": job["id"], "label": _label(job["label"]) or "Shell job",
-            "state": job["state"].replace("_", " "),
-            "active": job["state"] in ACTIVE_JOB_STATES or job["state"] == "unknown",
-            "created": job["created"], "returncode": job["returncode"],
-        } for job in self.jobs.list()]
+        rows, reviews = [], set()
+        for job in self.jobs.list():
+            if (batch := job.get("swarm_batch")) and batch not in reviews:
+                try:
+                    if self._owns_background_swarm(batch, job_id=job["id"]):
+                        rows.append(self._batch_row(batch, job["created"], job_id=job["id"]))
+                        reviews.add(batch)
+                        continue
+                except (OSError, ValueError, sqlite3.Error):
+                    pass
+            rows.append({
+                "kind": "job", "id": job["id"], "label": _label(job["label"]) or "Shell job",
+                "state": job["state"].replace("_", " "),
+                "active": job["state"] in ACTIVE_JOB_STATES or job["state"] == "unknown",
+                "created": job["created"], "returncode": job["returncode"],
+            })
         for row in self._swarms():
             batch = row["id"]
             created = datetime.fromisoformat(row["created"]).timestamp()
             try:
-                roster = read_swarm(self.journal, self.workspace, batch)
-                active = roster["state"] == "open"
-                state = roster["state"].replace("_", " ")
-                if active:
-                    coordinator = JournalWriter(self.journal, self.workspace, self.parent, "swarm", batch)
-                    state = "running" if coordinator.claimed() else "needs recovery"
-                rows.append({
-                    "kind": "swarm", "id": batch, "state": state, "created": created, "active": active,
-                    "label": _label(roster["description"]) or "Swarm", "generation": roster["generation"],
-                    "workers": dict(Counter(member["state"] for member in roster["members"])),
-                })
+                rows.append(self._batch_row(batch, created))
             except (OSError, ValueError, sqlite3.Error):
                 rows.append({
                     "kind": "swarm", "id": batch, "state": "unavailable", "created": created, "active": False,
@@ -98,9 +134,9 @@ class ConversationTasks:
         return sorted(rows, key=lambda row: (not row["active"], -row["created"], row["id"]))
 
     def swarm(self, batch: str) -> dict:
-        if not self._swarms(batch):
-            raise ValueError("No matching swarm in this conversation")
+        self._batch_parent(batch)
         roster = read_swarm_roster(self.journal, self.workspace, batch)
+        background = roster.get("submission") == "operator"
         view = project_swarm_view(batch, roster)
         generation = view["generation"]
         active = {
@@ -114,27 +150,43 @@ class ConversationTasks:
         }
         steering = roster.get("steering") == 1 and time.time() < roster.get("generation_deadline", 0)
         view["message_targets"] = active if steering else {}
-        view["retry_targets"] = {
+        view["retry_targets"] = {} if background else {
             position: WorkerRetry(batch, ordinal, generation, view["through_seq"], unknown)
             for position, (ordinal, unknown) in view["retryable"].items()
         }
         view["retry_pending"] = any(request["state"] == "queued" for request in roster["retry_requests"])
+        view["follow_targets"] = {
+            member["id"]: WorkerAddress(member["agent_id"], member["id"], member.get("generation", 1))
+            for member in roster["members"] if background and member["state"] in {"completed", "failed"}
+            and (member.get("result") or {}).get("transcript") and not member.get("continued_as")
+            and not member.get("stop_requested_at") and all(m["state"] == "delivered" for m in member.get("messages", []))
+        }
         return view
 
     def stop_worker(self, target: WorkerAddress) -> dict:
-        return request_worker_stop(self.journal, self.workspace, self.parent, target)
+        parent = self._batch_parent(member_ref(target.position)[0])
+        return request_worker_stop(self.journal, self.workspace, parent, target)
 
     def message_worker(self, target: WorkerAddress, message_id: str, text: str) -> dict:
+        parent = self._batch_parent(member_ref(target.position)[0])
         return submit_worker_message(
-            self.journal, self.workspace, self.parent, target.worker_id, target.position, target.generation,
+            self.journal, self.workspace, parent, target.worker_id, target.position, target.generation,
             message_id, text,
         )
 
     def retry_worker(self, target: WorkerRetry, request_id: str) -> dict:
+        if not self._swarms(target.batch):
+            raise ValueError("No matching interactive swarm in this conversation")
         return request_retry(
             self.journal, self.workspace, self.parent, target.batch, target.generation, target.cursor,
             [target.ordinal], target.unknown, request_id,
         )
+
+    def follow_worker(self, target: WorkerAddress, request_id: str, text: str) -> dict:
+        if not self._owns_background_swarm(member_ref(target.position)[0]):
+            raise ValueError("Use a saved background reviewer from this conversation")
+        return queue_swarm_follow(self.jobs, target.worker_id, text, request_id, config_path=self.config_path,
+                                  expected=target)
 
 
 def task_label(row: dict) -> str:
@@ -150,5 +202,5 @@ def task_label(row: dict) -> str:
 def format_tasks(rows: list[dict]) -> str:
     if not rows:
         return "No jobs or swarms in this conversation."
-    lines = [f"{row['id']}  {task_label(row)}" for row in rows]
+    lines = [f"{row['id']}  {task_label(row)}" + (f" · job {row['job_id']}" if "job_id" in row else "") for row in rows]
     return "\n".join([*lines, "", "/jobs read ID for job output · /swarm timeline ID for worker receipts"])
