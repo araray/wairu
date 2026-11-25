@@ -58,23 +58,24 @@ def _card(llm, provider, model):
     return llm.get_model_card(provider.get_name(), model)
 
 
-def route_candidates(session, provider: str | None = None, *, draft_client=None) -> list[str]:
+def route_candidates(session, provider: str | None = None, *, draft_client=None, configured=None) -> list[str]:
     """Read configured providers, bundled text cards and the latest explicit refresh."""
     from wairu.credentials import configured_providers
 
     llm = draft_client if draft_client is not None else getattr(session, "_llmcore", None)
     current_instances = set(llm.get_available_providers()) if llm is not None else set()
     if provider is None:
-        available = current_instances | configured_providers(session).keys()
+        inventory = configured_providers(session) if configured is None else configured
+        available = current_instances | inventory.keys()
         current = current_route(session).provider
         return sorted(available, key=lambda name: (name != current, name))
     if provider not in current_instances:
         from llmcore.model_cards import get_model_card_registry
 
-        configured = configured_providers(session)
-        if provider not in configured:
+        inventory = configured_providers(session) if configured is None else configured
+        if provider not in inventory:
             raise ValueError("Unknown provider instance. Configure it in llmcore or select one with /provider.")
-        entry = configured[provider]
+        entry = inventory[provider]
         registry = get_model_card_registry()
         adapter = entry.get("type") or provider
         cards_by_id = {card.model_id: card for name in dict.fromkeys((adapter, provider))
@@ -245,14 +246,20 @@ def _effort_choices(llm, provider: str, model: str, *, advertised=None) -> tuple
     return ("default", *(value for value in EFFORTS if value in levels))
 
 
-def parse_model_reference(session, reference: str) -> tuple[str | None, str]:
+def split_model_reference(reference: str, providers) -> tuple[str | None, str, str]:
     """Unqualified registry IDs may contain slash or colon characters."""
-    providers = route_candidates(session)
+    from wairu.credentials import provider_instance_name
+
     for delimiter in (":", "/"):
         before, sep, after = reference.partition(delimiter)
-        if sep and before in providers:
-            return before, after
-    return None, reference
+        if sep and (name := provider_instance_name(before)) in providers:
+            return name, delimiter, after
+    return None, "", reference
+
+
+def parse_model_reference(session, reference: str) -> tuple[str | None, str]:
+    provider, _, model = split_model_reference(reference, route_candidates(session))
+    return provider, model
 
 
 async def apply_route(session, *, provider: str | None = None, model: str | None = None,

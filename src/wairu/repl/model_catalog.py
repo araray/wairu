@@ -82,7 +82,9 @@ def _current_catalog(session, name, client):
     snapshot = getattr(session, "_model_catalogs", {}).get(name)
     if snapshot is not None:
         client = client if client is not None else getattr(session, "_llmcore", None)
-        if snapshot.scope == provider_config_scope(client, name):
+        scope = (provider_config_scope(client, name) if client is not None
+                 else getattr(session, "_completion_catalog_scopes", {}).get(name))
+        if snapshot.scope == scope:
             return snapshot
     return None
 
@@ -198,6 +200,9 @@ async def refresh_catalogs(session, name: str | None = None, *, client=None) -> 
         raise ValueError("Unknown configured provider instance.")
     if not config:
         raise ValueError("No provider instances are configured.")
+    if getattr(session, "_llmcore", None) is None:
+        session._completion_catalog_scopes = {provider: _catalog_scope(provider, settings)
+                                              for provider, settings in config.items()}
     states = await asyncio.to_thread(credential_states, session)
     batches = asyncio.Semaphore(_PARALLEL_DISCOVERIES)
     catalogs = session._model_catalogs

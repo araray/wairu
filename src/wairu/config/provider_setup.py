@@ -256,6 +256,8 @@ async def add_provider(session, source: ProviderSetup | Sequence[str]) -> str:
         saved, settings = await asyncio.to_thread(_write_provider, session.config_path, setup, occupied)
         if isinstance(providers, MutableMapping):
             providers.setdefault(setup.name, settings)
+        if (completion := getattr(session, "_completion_providers", None)) is not None:
+            completion[setup.name] = {key: settings[key] for key in ("type", "default_model")}
         return saved
 
     task = asyncio.create_task(save())

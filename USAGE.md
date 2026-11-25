@@ -3944,6 +3944,10 @@ Type `/model` to choose a provider, a chat model and its supported reasoning
 effort. A typed route uses `INSTANCE:MODEL`, so slashes in model IDs are
 preserved. The older `INSTANCE/MODEL` spelling also works for configured
 instances.
+Tab completes configured instances, model IDs and supported effort levels
+from the local catalog. In a draft such as `/model openrouter:thinking`, Tab
+uses the model name within that provider. `/provider`, `/provider refresh`,
+`/login`, `/logout` and the instance field of `/auth` also accept Tab completion.
 
 Use `/provider refresh INSTANCE` to fetch that configured provider's model
 list. Omit the instance to refresh ready providers that support live listing.

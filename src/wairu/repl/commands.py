@@ -179,6 +179,7 @@ class CommandRegistry:
 
     _specs: list[CommandSpec] = field(default_factory=list)
     _lookup: dict[str, CommandSpec] = field(default_factory=dict)
+    _argument_options: Callable[[str, str], list[tuple[str, str]]] | None = None
 
     def register(self, spec: CommandSpec) -> bool:
         """Register a command spec.
@@ -223,10 +224,11 @@ class CommandRegistry:
             if spec is None:
                 return []
             options = tuple(self._lookup) if spec.name == "help" else spec.options
-            return [
-                (f"{lead}/{token} {name}", "")
-                for name in options if name.startswith(suffix.lower())
-            ]
+            choices = {name: "" for name in options if name.startswith(suffix.lower())}
+            if spec.source == "builtin" and self._argument_options is not None:
+                for name, hint in self._argument_options(spec.name, suffix):
+                    choices.setdefault(name, hint)
+            return [(f"{lead}/{token} {name}", hint) for name, hint in choices.items()]
         rows = []
         for name, spec in self._lookup.items():
             if name.startswith(token.lower()) and (token or name == spec.name):
@@ -257,11 +259,20 @@ class REPLCommandHandler:
 
     def __init__(self, session: "REPLSession"):
         self.session = session
-        self.registry = CommandRegistry()
+        self.registry = CommandRegistry(_argument_options=self._route_argument_options)
         # Most recent /resume listing — indexes given to ``/resume <n>``
         # resolve against it.
         self._resume_listing: Optional[list[Any]] = None
         self._register_builtin_commands()
+
+    def _route_argument_options(self, command: str, suffix: str) -> list[tuple[str, str]]:
+        from wairu.repl.route_completion import route_argument_completions
+
+        try:
+            return route_argument_completions(self.session, command, suffix)
+        except Exception as exc:
+            logger.debug("Route argument completion unavailable (%s)", type(exc).__name__)
+            return []
 
     def _register_builtin_commands(self) -> None:
         """Collect ``@command``-decorated methods in definition order."""

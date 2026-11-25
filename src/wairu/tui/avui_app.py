@@ -20,6 +20,7 @@ from uuid import uuid4
 from avui import Application, LifecycleError
 from avui.core import Visibility
 from avui.layout import Length
+from avui.text import grapheme_count
 from avui.widget import WidgetConfig
 from avui.widgets import (
     DEFAULT_COMPOSER_PASTE_BYTES,
@@ -1576,15 +1577,17 @@ class WairuAvui:
                     self._open_file_picker, *match, self.composer.value, self.composer.cursor,
                 )
                 return
-            candidates = self._slash_candidates()
             draft = self.composer.value
+            at_end = ("\n" not in draft and "\r" not in draft and not self.composer.has_selection
+                      and self.composer.cursor.grapheme == grapheme_count(draft))
+            candidates = self._slash_candidates() if at_end else []
             if candidates:
                 prefix = os.path.commonprefix([value for value, _ in candidates])
-                if len(candidates) == 1 or candidates[0][0] == draft:
+                if (len(candidates) == 1 or candidates[0][0] == draft) and not prefix.endswith(":"):
                     prefix += " "
                 if prefix != draft and len(prefix) >= len(draft):
                     self.composer.set_text(prefix)
-                    self.composer.set_cursor(replace(self.composer.cursor, grapheme=len(prefix)))
+                    self.composer.set_cursor(replace(self.composer.cursor, grapheme=grapheme_count(prefix)))
                     context.mark_handled()
                     context.prevent_default()
                     context.stop_propagation()

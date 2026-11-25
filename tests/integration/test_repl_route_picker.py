@@ -615,7 +615,12 @@ def test_installed_repl_switches_from_offline_startup_with_exported_key(
                 peer.send(b"/provider refresh openrouter\r")
                 peer.terminal(b"1 listed by provider")
                 peer.terminal(b"wairu [")
-            peer.send(f"/model {provider}{separator}{model}\r".encode())
+            partial = f"/model {provider}{separator}{model[:-1]}".encode()
+            peer.send(partial)
+            peer.terminal(partial)
+            peer.send(b"\t\x0c")
+            peer.terminal(f"/model {provider}{separator}{model}".encode())
+            peer.send(b"\r")
             peer.terminal(b"Route selected")
             peer.terminal(b"wairu [")
             peer.send(b"Hello from the installed terminal.\r")
@@ -678,7 +683,14 @@ def test_provider_key_storage_and_hidden_input_in_terminal(tmp_path, monkeypatch
         )
         with Peer(command, env, tmp_path, 90, transcript) as peer:
             peer.terminal(ready)
-            peer.send(b"/provider openai\r")
+            peer.send(b"/provider opena")
+            if backend == "classic":
+                peer.terminal(b"/provider opena")
+                peer.send(b"\t\x0c")
+                peer.terminal(b"/provider openai")
+                peer.send(b"\r")
+            else:
+                peer.send(b"\t\r")
             peer.terminal(b"Keyring")
             peer.send(b"\x1b")
             peer.terminal(b"Credential setup cancelled")
@@ -820,7 +832,7 @@ async def test_reasoning_effort_reaches_each_tool_round(tmp_path, monkeypatch, r
 def picker_session(monkeypatch):
     from wairu import credentials
 
-    monkeypatch.setattr(credentials, "configured_providers", lambda session: {"missing": {"type": "openai"}})
+    monkeypatch.setattr(credentials, "configured_providers", lambda session, **kwargs: {"missing": {"type": "openai"}})
     monkeypatch.setattr(credentials, "credential_states", lambda session: {
         "openrouter": "environment", "missing": "missing",
     })
@@ -909,7 +921,7 @@ async def test_bulk_refresh_and_classic_picker_limit_requests_to_eligible_provid
 
 def test_model_parser_preserves_namespaces_and_tags(monkeypatch):
     session = picker_session(monkeypatch)
-    assert parse_model_reference(session, "openrouter:thinkingmachines/inkling-2-mini") == (
+    assert parse_model_reference(session, "OpenRouter:thinkingmachines/inkling-2-mini") == (
         "openrouter", "thinkingmachines/inkling-2-mini",
     )
     assert parse_model_reference(session, "openrouter/thinkingmachines/inkling-2-mini") == (
@@ -993,6 +1005,24 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         assert host.route_picker.list.activate_cursor()
         await until(lambda: host.route_picker is None)
         assert session.model == "thinkingmachines/inkling-2-mini" and session.reasoning_effort == "high"
+
+        def tab():
+            backend.push_event(emitter.emit("input.key.pressed", {"key": "Tab", "repeat": False}))
+
+        host.composer.set_text("")
+        assert host.composer.insert("/model openr")
+        tab()
+        await until(lambda: host.composer.value == "/model openrouter:")
+        assert host.composer.insert("thinking")
+        tab()
+        await until(lambda: host.composer.value == "/model openrouter:thinkingmachines/inkling-2-mini ")
+        assert host.composer.insert("--e")
+        tab()
+        await until(lambda: host.composer.value.endswith("--effort "))
+        assert host.composer.insert("hi")
+        tab()
+        await until(lambda: host.composer.value.endswith("--effort high "))
+        fetch.assert_awaited_once()
 
         from wairu.sessions.swarm_routes import MemberRoute
 

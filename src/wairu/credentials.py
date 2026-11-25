@@ -393,10 +393,11 @@ def _provider_entries(config: Any) -> dict[str, dict[str, Any]]:
     return items
 
 
-def _provider_settings(session: Any) -> dict[str, dict[str, Any]]:
+def _provider_settings(session: Any, *, config=None) -> dict[str, dict[str, Any]]:
     from llmcore.providers.manager import PROVIDER_MAP
 
-    return {name: settings for name, settings in _provider_entries(_load_provider_config(session)).items()
+    effective = _load_provider_config(session) if config is None else config
+    return {name: settings for name, settings in _provider_entries(effective).items()
             if settings["type"] in PROVIDER_MAP}
 
 
@@ -418,11 +419,11 @@ def provider_inventory(session: Any, *, instance: str | None = None) -> dict[str
     }
 
 
-def configured_providers(session: Any) -> dict[str, dict[str, str]]:
+def configured_providers(session: Any, *, config=None) -> dict[str, dict[str, str]]:
     """Names and default models from the effective config, even before a client starts."""
     try:
-        providers = _provider_settings(session)
-    except CredentialError:
+        providers = _provider_settings(session, config=config)
+    except (CredentialError, ImportError):
         return {}
     return {
         name: {key: settings[key] for key in ("type", "default_model") if isinstance(settings.get(key), str)}

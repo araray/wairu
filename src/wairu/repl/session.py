@@ -291,6 +291,8 @@ class REPLSession:
         # Components initialized in initialize()
         self._llmcore: Optional[Any] = None  # LLMCore instance (handles confy config)
         self._model_catalogs = {}
+        self._completion_providers = {}
+        self._completion_catalog_scopes = {}
         self._config: Optional[Any] = None
         self._config_snapshot: EffectiveConfig | None = None
         self._agent_state: Optional[Any] = None
@@ -475,6 +477,10 @@ class REPLSession:
 
         # Initialize command handler (builtin commands + plugin-contributed
         # commands via the WairuPlugin.get_commands() hook, F2).
+        if self._llmcore is None:
+            from wairu.credentials import configured_providers
+
+            self._completion_providers = await asyncio.to_thread(configured_providers, self)
         self._command_handler = REPLCommandHandler(self)
         if self._plugin_registry is not None:
             try:

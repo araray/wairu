@@ -1,0 +1,87 @@
+"""Controller-local completions for provider, model and effort arguments."""
+
+from __future__ import annotations
+
+from wairu.credentials import configured_providers, provider_instance_name
+from wairu.repl.model_catalog import MODEL_ID, discovered_models
+from wairu.repl.route_picker import (
+    current_route,
+    effort_choices,
+    route_candidates,
+    split_model_reference,
+)
+
+_ROUTE_COMMANDS = {"auth", "effort", "login", "logout", "model", "provider", "secondary-model"}
+
+
+def _model_token(value):
+    return bool(value and value.isprintable() and MODEL_ID.fullmatch(value) and not any(c in value for c in "\"'\\"))
+
+
+def _model_options(session, fragment, providers, configured, *, main):
+    provider, delimiter, model_prefix = split_model_reference(fragment, providers)
+    if provider is None and main:
+        provider = current_route(session).provider
+    if not delimiter:
+        yield from ((f"{name}:", "Choose a model on this provider") for name in providers)
+    if provider not in providers:
+        return
+    listed = discovered_models(session, provider)
+    for model in route_candidates(session, provider, configured=configured):
+        if not _model_token(model) or not model.casefold().startswith(model_prefix.casefold()):
+            continue
+        if delimiter:
+            candidate = f"{provider}{delimiter}{model}"
+        elif (model.casefold() in {"auto", "default", "pick", "show"}
+              or split_model_reference(model, providers)[1]):
+            candidate = f"{provider}:{model}"
+        else:
+            candidate = model
+        yield candidate, "Provider-listed model" if model in listed else "Configured or bundled model"
+
+
+def _model_flags(session, context, providers, configured):
+    route, *flags = context
+    if route.casefold() in {"auto", "default", "pick", "show"}:
+        return []
+    provider, _, model = split_model_reference(route, providers)
+    provider = provider or current_route(session).provider
+    if (provider not in providers or not _model_token(model)
+            or model not in route_candidates(session, provider, configured=configured)):
+        return []
+    if not flags:
+        return [("--effort", "Choose reasoning effort")]
+    if flags == ["--effort"]:
+        return [(level, "Reasoning effort") for level in effort_choices(session, provider, model)]
+    return []
+
+
+def route_argument_completions(session, command, suffix):
+    """Use only public provider definitions and already-loaded model metadata."""
+    if command not in _ROUTE_COMMANDS or not callable(getattr(session, "get_session_info", None)):
+        return []
+    stem, space, fragment = suffix.rpartition(" ")
+    context = stem.split()
+    client = getattr(session, "_llmcore", None)
+    configured = {
+        **getattr(session, "_completion_providers", {}),
+        **configured_providers(session, config=getattr(client, "config", None) or {}),
+    }
+    providers = [name for name in route_candidates(session, configured=configured) if provider_instance_name(name) == name]
+    loaded = set(client.get_available_providers()) if client is not None else set()
+    if ((command in {"provider", "login", "logout"} and not context)
+            or (command == "provider" and [word.casefold() for word in context] == ["refresh"])
+            or (command == "auth" and context in (["add"], ["session"], ["remove"]))):
+        reserved = {"add", "list", "pick", "refresh"} if command == "provider" and not context else set()
+        options = ((name, "Provider client loaded" if name in loaded else "Configured provider")
+                   for name in providers if name not in reserved)
+    elif command in {"model", "secondary-model"} and not context:
+        options = _model_options(session, fragment, providers, configured, main=command == "model")
+    elif command == "model" and len(context) in (1, 2):
+        options = _model_flags(session, context, providers, configured)
+    elif command == "effort" and not context:
+        route = current_route(session)
+        options = ((level, "Reasoning effort") for level in effort_choices(session, route.provider, route.model))
+    else:
+        return []
+    return [(stem + space + value, hint) for value, hint in options if value.casefold().startswith(fragment.casefold())]

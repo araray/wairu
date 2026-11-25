@@ -55,6 +55,60 @@ async def test_malformed_credential_command_never_reaches_the_auth_handler(capsy
     assert "hidden prompt" in printed and marker not in printed
 
 
+def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
+    from wairu import credentials
+    from wairu.repl.model_catalog import ModelCatalog, provider_config_scope
+
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError("Completion should not reload config or check credentials")
+
+    monkeypatch.setattr(credentials, "_load_provider_config", unexpected)
+    monkeypatch.setattr(credentials, "credential_states", unexpected)
+    route = "thinkingmachines/inkling-2-mini"
+    instance = SimpleNamespace(default_model="fixture-default", get_supported_parameters=lambda model: {
+        "effort": {}, "reasoning_effort": {},
+    })
+    client = SimpleNamespace(
+        config={"providers": {"openrouter": {"type": "openrouter", "api_key": "fixture-private-key"}}},
+        get_available_providers=lambda: ["openrouter"], get_provider=lambda name: instance,
+        list_chat_model_cards=lambda instance: [], get_chat_model_card=lambda instance, model: None,
+    )
+    session = SimpleNamespace(
+        _llmcore=client, _completion_providers={"other": {"type": "deepseek"}},
+        _model_catalogs={"openrouter": ModelCatalog(provider_config_scope(client, "openrouter"), {route: ("none", "high")})},
+        get_session_info=lambda: {"provider": "openrouter", "model": route},
+    )
+    complete = REPLCommandHandler(session).registry.complete
+    assert [text for text, _ in complete("/provider refresh op")] == ["/provider refresh openrouter"]
+    assert [text for text, _ in complete("/auth session ot")] == ["/auth session other"]
+    assert not complete("/auth add openrouter fixture-private-key")
+    assert [text for text, _ in complete("/model openr")] == ["/model openrouter:"]
+    assert complete("/models openrouter:think") == [(f"/models openrouter:{route}", "Provider-listed model")]
+    assert [text for text, _ in complete("/model openrouter/think")] == [f"/model openrouter/{route}"]
+    assert [text for text, _ in complete("/model thinkingmachines/in")] == [f"/model {route}"]
+    assert [text for text, _ in complete("/model openrouter:" + route + " --effort h")] == [
+        f"/model openrouter:{route} --effort high",
+    ]
+    assert [text for text, _ in complete("/effort n")] == ["/effort none"]
+    assert not complete("/model openrouter:fixture-private-key --e")
+
+    client.config["providers"]["openrouter"]["base_url"] = "https://different.example/v1"
+    session.get_session_info = lambda: {"provider": "openrouter", "model": "fixture-default"}
+    assert not complete("/model openrouter:think")
+    assert not complete("/model openrouter:" + route + " --effort h")
+
+    scope = provider_config_scope(client, "openrouter")
+    session._llmcore = None
+    session._completion_providers["openrouter"] = {"type": "openrouter"}
+    session._completion_catalog_scopes = {"openrouter": scope}
+    session._model_catalogs["openrouter"] = ModelCatalog(scope, {"fixture-only/special": None})
+    assert complete("/model openrouter:fixture-only/") == [
+        ("/model openrouter:fixture-only/special", "Provider-listed model"),
+    ]
+    session._completion_catalog_scopes.clear()
+    assert not complete("/model openrouter:fixture-only/")
+
+
 def test_file_history_ignores_potential_secret_input(tmp_path):
     path = tmp_path / "history"
     FileHistory(str(path)).append_string("/login openai old-unsafe-entry")
