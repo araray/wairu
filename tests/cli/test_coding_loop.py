@@ -115,7 +115,7 @@ def coding_cli(tmp_path, monkeypatch):
 
 def test_legacy_feedback_closes_tool_catalog(coding_cli):
     provider, run = coding_cli
-    output = run('[wairu.protocol]\ntool_role = "auto"\n')
+    output = run('[wairu.protocol]\ntool_role = "auto"\ntool_loop = "legacy"\n')
     assert provider.calls == ["read_file_lines"]
     assert provider.schemas[-1] == set()
     assert output["response"] == "Cannot continue without patch_file."
@@ -127,7 +127,7 @@ def test_legacy_feedback_closes_tool_catalog(coding_cli):
 def test_coding_feedback_can_read_edit_and_verify(coding_cli, protocol, expected_value, answer):
     provider, run = coding_cli
     result = run(
-        f'[wairu.protocol]\ntool_role = "{protocol}"\ntool_loop = "coding"\n',
+        f'[wairu.protocol]\ntool_role = "{protocol}"\n',
         expected_value=expected_value,
     )
     assert provider.calls == ["read_file_lines", "patch_file", "run_command"]

@@ -1,6 +1,8 @@
 """Exercise the production headless entry point and llmcore down to the provider boundary."""
 
 import json
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -75,7 +77,6 @@ def test_real_llmcore_preserves_tool_evidence_and_metering(tmp_path, monkeypatch
     config = tmp_path / "fixture.toml"
     config.write_text(
         '[wairu]\ndefault_provider="fixture"\ndefault_model="review-model"\n'
-        '[wairu.protocol]\ntool_loop="coding"\n'
         '[llmcore]\ndefault_provider="fixture"\ndefault_model="review-model"\n'
         '[storage.vector]\ntype=""\n'
         f'[storage.session]\ntype="json"\npath={json.dumps(str(tmp_path / "sessions"))}\n'
@@ -100,6 +101,59 @@ def test_real_llmcore_preserves_tool_evidence_and_metering(tmp_path, monkeypatch
     assert [c["name"] for c in output["tool_calls"]] == ["read_file_lines", "patch_file"]
     assert output["tokens_used"] > 0
     assert (tmp_path / "input.txt").read_text() == "updated\n"
+
+
+@pytest.mark.parametrize("backend", ["classic", "avui"])
+def test_installed_lite_uses_dependent_steps_with_the_shipped_profile(tmp_path, monkeypatch, backend):
+    if backend == "avui":
+        pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    workspace = tmp_path / "workspace"
+    executions = workspace / "verifier-count"
+    fixture.seed(workspace, verifier_counter=executions)
+    script = fixture.CodingScript("wairu", workspace)
+    with fixture.serve(script) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1",
+                   TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share" / "tiktoken"))
+        profile = tmp_path / "wairu.toml"
+        config = profile.read_text().replace('[wairu.protocol]\ntool_loop="coding"\n', "")
+        assert "tool_loop" not in config
+        profile.write_text(config)
+        command = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--session", "owner",
+                   "--provider", "deepseek", "--model", fixture.MODEL]
+        if backend == "avui":
+            command.extend(["--tui-backend", "avui"])
+        with Peer(command, env, workspace, 90, tmp_path / "terminal.log") as peer:
+            peer.terminal(b"wairu [owner]" if backend == "classic" else b"Enter sends")
+            peer.send(b"/status\r")
+            peer.terminal(b"Tool loop")
+            peer.terminal(b"Coding")
+            if backend == "classic":
+                peer.terminal(b"wairu [owner]")
+            peer.send(fixture.PROMPT.encode() + b"\r")
+            peer.terminal(b"Approve edit_file?" if backend == "classic" else b"/allow 1")
+            assert (workspace / "quote.py").read_text() == fixture.ORIGINAL
+            peer.send(b"y\r" if backend == "classic" else b"/allow 1\r")
+            peer.terminal(b"Approve run_command?" if backend == "classic" else b"/allow 2")
+            assert (workspace / "quote.py").read_text() == fixture.EXPECTED
+            assert not executions.exists()
+            peer.send(b"y\r" if backend == "classic" else b"/allow 2\r")
+            peer.terminal(fixture.FINAL.encode())
+            if backend == "classic":
+                peer.terminal(b"wairu [owner]")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    assert not script.failures and script.checks == list(fixture.MAIN_STEPS)
+    assert executions.read_text().splitlines() == ["verified"]
+    assert (workspace / "legacy.py").read_text() == fixture.ORIGINAL.replace("def quote(", "def legacy_quote(")
 
 
 def test_headless_darwin_rejects_text_activity_outside_the_tool_bridge(tmp_path, monkeypatch):

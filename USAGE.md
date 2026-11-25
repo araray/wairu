@@ -70,17 +70,20 @@ wairu run --provider deepseek --model deepseek-chat          # interactive
 
 ### Dependent tool calls and local review swarms
 
-For lite sessions that need to inspect a file, revise it and run a verifier in one turn,
-enable the coding loop in the effective Wairu configuration.
+Lite uses the coding loop by default so the model can inspect a file, revise it
+and run a verifier in one turn. `/status` shows the effective tool loop. For
+unrecorded turns, select the legacy profile for a single tool round followed
+by a model response with the tools disabled.
 
 ```toml
 [wairu.protocol]
-tool_loop = "coding"
+tool_loop = "legacy"
 ```
 
-Each step receives the permitted tools until the round limit. The last model request
-receives the remaining evidence for its answer. A failed verifier appears as
-`ok: false` in headless JSON. The default profile remains `legacy`.
+Recording a turn or setting a schema token budget enables the coding loop.
+In the coding loop, each step receives the permitted tools until the round
+limit. The last model request receives the remaining evidence for its answer.
+A failed verifier appears as `ok: false` in headless JSON.
 
 On a compatible llmcore build, native tool results attach to the assistant
 message that requested them. A reviewer can read a file, read it again after

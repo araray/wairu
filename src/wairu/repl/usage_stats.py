@@ -132,6 +132,9 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     if started := _timestamp(getattr(session, "_started_at", None)):
         rows.append(("Session age", _duration((datetime.now(timezone.utc) - started).total_seconds())))
     if dispatcher is not None:
+        loop = getattr(dispatcher, "coding_loop", None)
+        if info.get("engine") == "lite" and type(loop) is bool:
+            rows.append(("Tool loop", "Coding" if loop else "Legacy"))
         rows.append(("Tool approval", "Prompt for tools requiring approval"))
     if persona := _text(getattr(getattr(session, "active_persona", None), "name", None)):
         rows.append(("Persona", _display(persona)))

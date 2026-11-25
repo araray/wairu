@@ -212,7 +212,7 @@ tool_role = "auto"
 # "coding" keeps approved tools available on intermediate feedback requests
 # for tasks such as read → edit → test. The final request at the round cap
 # has no tools. "legacy" preserves the original feedback-only request.
-tool_loop = "legacy"
+tool_loop = "coding"
 
 # A positive schema token budget enables the Lite coding loop and loads
 # additional tools through find_tools.

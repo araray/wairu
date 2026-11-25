@@ -362,8 +362,9 @@ class TestToolDispatchLoop:
         assert result["goal_complete"] is True
 
     @pytest.mark.asyncio
-    async def test_unknown_tool_produces_error_result(self):
-        """LLM calls a tool that doesn't exist → error in results."""
+    @pytest.mark.parametrize("legacy", [False, True], ids=["default-coding", "explicit-legacy"])
+    async def test_unknown_tool_without_a_catalog(self, tmp_path, legacy):
+        """Expect single-round compatibility feedback only under the legacy profile."""
         llm = MockLLMCore(
             tool_call_response={
                 "message": {
@@ -383,11 +384,17 @@ class TestToolDispatchLoop:
 
         session = _build_session(llm, [])  # no tools registered
         session._iteration = 1
+        if legacy:
+            profile = tmp_path / "legacy.toml"
+            profile.write_text('[wairu.protocol]\ntool_loop = "legacy"\n')
+            session._manager.config_path = profile
 
-        await session._run_llmcore_iteration()
+        result = await session._run_llmcore_iteration()
 
-        # The follow-up message should have been sent with error
-        assert llm._call_count >= 2  # initial + follow-up
+        assert not result["tools_executed"]
+        assert llm._call_count == (2 if legacy else 1)
+        if not legacy:
+            assert not result["goal_complete"]
 
     @pytest.mark.asyncio
     async def test_handler_exception_produces_error_result(self):
