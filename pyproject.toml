@@ -97,6 +97,7 @@ all = [
 
 [project.scripts]
 wairu = "wairu.cli.main:main"
+wairu-next = "wairu.cli.main:next_main"
 wairu-preview-check = "wairu.preview_check:main"
 
 [project.urls]

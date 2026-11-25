@@ -3857,8 +3857,16 @@ wairu run --persona reviewer                     # start under a persona (F7)
 
 #### Save an interactive profile
 
+`/av/venvs/wairu/bin/wairu-next` starts Lite with recoverable turns and opens
+AVUI when launched in a terminal. If AVUI is unavailable it opens the classic
+terminal. It uses the same configuration, credentials, and saved routes as
+`wairu`. Add `--continue` to reopen the latest recorded conversation, or
+`run --no-tui` for the classic terminal. `run --no-record-turns` disables
+recording for one session. Commands such as `-p`, `session`, and `acp` keep
+their usual options and defaults.
+
 Put these settings in your user config or an explicitly selected TOML profile
-to start in AVUI with recoverable Lite turns.
+to give the regular `wairu` command the same interactive defaults.
 
 ```toml
 [wairu.interactive]

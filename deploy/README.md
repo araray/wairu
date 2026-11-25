@@ -17,7 +17,7 @@ under `/av/repos`. The builder uses the Python that will run Wairu. It needs
         --python /av/venvs/wairu/bin/python
     /av/venvs/wairu/bin/python deploy/preview.py install-existing "$preview_root/bundle"
 )
-/av/venvs/wairu/bin/wairu run --engine lite --tui-backend avui --record-turns
+/av/venvs/wairu/bin/wairu-next
 ```
 
 The bundle contains the installer, source commit manifest, SHA-256 lock,

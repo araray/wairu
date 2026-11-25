@@ -19,6 +19,7 @@ import asyncio
 import importlib.util
 import logging
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Any, Optional
 
@@ -76,9 +77,13 @@ def _resolve_textual_launch(tui: Optional[bool], early_config: dict[str, Any]) -
     return bool(interactive.get("tui", False)) if isinstance(interactive, dict) else False
 
 
-def record_turns_enabled(config: dict[str, Any], override: bool | None) -> bool:
+def record_turns_enabled(
+    config: dict[str, Any], override: bool | None, *, next_profile: bool = False, engine: str | None = None,
+) -> bool:
     if override is not None:
         return override
+    if next_profile:
+        return engine is None or normalize_engine(engine) == "lite"
     wairu = config.get("wairu", {})
     interactive = wairu.get("interactive", {}) if isinstance(wairu, dict) else {}
     return isinstance(interactive, dict) and interactive.get("record_turns") is True
@@ -106,6 +111,7 @@ def run_command(
     trace_worker_http_bodies: int | None = None,
     continue_session: bool = False,
     resume_session: str | None = None,
+    next_profile: bool = False,
 ) -> None:
     """
     Start Wairu in interactive REPL mode.
@@ -129,6 +135,7 @@ def run_command(
         record_turns: Override the interactive profile's Lite recording setting.
         continue_session: Reopen the latest recorded conversation in this workspace.
         resume_session: Reopen a recorded conversation by ID in this workspace.
+        next_profile: Default to Lite recording and AVUI when attached to a terminal.
     """
     if continue_session or resume_session is not None:
         from wairu.sessions.journal import default_journal
@@ -169,17 +176,22 @@ def run_command(
     # Use provided early_config or load fresh (for direct invocation without CLI)
     if early_config is None:
         early_config = _load_config_early(config)
-    record_turns = record_turns_enabled(early_config, record_turns)
+    record_turns = record_turns_enabled(early_config, record_turns, next_profile=next_profile, engine=engine)
+    if next_profile and engine is None:
+        engine = "lite"
     if budget is not None and (not record_turns or resume_turn is not None):
         raise ConfigurationError("--budget requires --record-turns or profile recording for a new interactive run.")
     if pool is not None and (not pool.strip() or budget is None or provider is not None or model is not None):
         raise ConfigurationError("--pool requires --budget and selects the route for recorded lite turns.")
 
     interactive = early_config.get("wairu", {}).get("interactive", {})
-    backend = tui_backend or interactive.get("tui_backend") or "textual"
+    backend = tui_backend or ("avui" if next_profile else interactive.get("tui_backend") or "textual")
     if tui_backend and tui is False:
         raise ConfigurationError("--tui-backend conflicts with --no-tui.")
-    fullscreen = bool(tui_backend) or _resolve_textual_launch(tui, early_config)
+    automatic_avui = next_profile and tui is None and tui_backend is None
+    fullscreen = bool(tui_backend) or (
+        sys.stdin.isatty() and sys.stdout.isatty() if automatic_avui else _resolve_textual_launch(tui, early_config)
+    )
     if fullscreen and backend not in ("avui", "textual"):
         raise ConfigurationError("Choose the avui or textual TUI backend.")
     launch_textual = fullscreen and backend == "textual"
@@ -188,9 +200,12 @@ def run_command(
         try:
             from wairu.tui.avui_app import WairuAvui  # noqa: F401
         except ImportError as exc:
-            raise ConfigurationError(
-                "Install the AVUI Python wheel and its dependencies in Wairu's environment."
-            ) from exc
+            if not automatic_avui:
+                raise ConfigurationError(
+                    "Install the AVUI Python wheel and its dependencies in Wairu's environment."
+                ) from exc
+            console.print("[yellow]AVUI is unavailable. Opening the classic terminal.[/yellow]")
+            launch_avui = False
     # Rich streaming stays on unless the user explicitly passed --no-tui (the
     # full-screen app also relies on the streaming callbacks being wired).
     enable_streaming = tui is not False

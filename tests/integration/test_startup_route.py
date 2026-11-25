@@ -14,6 +14,50 @@ from wairu.repl.route_picker import RouteChoice
 from wairu.sessions.journal import SessionJournal
 
 
+def test_installed_next_defaults_to_recorded_avui_and_reopens_the_conversation(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires a Wairu package installed with its NEXT entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    fixture = Script()
+    with replacement.serve(fixture) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", WAIRU_NEXT_FIXTURE_KEY=replacement.KEY)
+        profile = tmp_path / "wairu.toml"
+        model = "deepseek-chat"
+        profile.write_text(
+            profile.read_text().replace(f'api_key="{replacement.KEY}"', 'api_key_env_var="WAIRU_NEXT_FIXTURE_KEY"')
+            + '\n[wairu.interactive]\ntui=false\nrecord_turns=false\n'
+        )
+        original = profile.read_bytes()
+        call = [str(entry), "--config", str(profile)]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        with Peer([*call, "--provider", "deepseek", "--model", model], env, tmp_path, 65,
+                  tmp_path / "next.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Check the installed NEXT path.\r")
+            peer.terminal(b"Wairu route verified.")
+            peer.terminal(b"turn 1")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        [turn] = journal.streams(str(tmp_path), "coding")
+        closed = [event["body"] for event in journal.replay(str(tmp_path), "coding", turn["id"])
+                  if event["kind"] == "turn.closed"]
+        assert len(closed) == 1 and closed[0]["response"] == "Wairu route verified."
+        with Peer([*call, "--continue"], env, tmp_path, 65, tmp_path / "next-reopen.log") as peer:
+            peer.terminal(b"Wairu route verified.")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    [request] = fixture.requests
+    assert request["body"]["model"] == model
+    assert not fixture.failures and profile.read_bytes() == original
+
+
 def test_startup_route_is_scoped_to_the_config_profile_and_can_be_cleared(tmp_path, monkeypatch):
     journal = SessionJournal(tmp_path / "journal")
     monkeypatch.setattr(startup_route, "default_journal", lambda: journal)

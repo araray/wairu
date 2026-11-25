@@ -439,13 +439,15 @@ def main_callback(
         # Import here to avoid circular imports
         from wairu.cli.commands.run import run_command
 
+        next_profile = ctx.obj.get("next_profile", False)
         run_command(
             config=config,
-            provider=None,
-            model=None,
+            provider=provider if next_profile else None,
+            model=model if next_profile else None,
             session=None,
             tui=None,
             early_config=ctx.obj["early_config"],
+            **({"next_profile": True, "engine": engine} if next_profile else {}),
             **({"continue_session": True} if continue_session else {}),
             **({"resume_session": resume_session} if resume_session is not None else {}),
         )
@@ -778,7 +780,8 @@ def run(
 
     config_path = ctx.obj.get("config_path") if ctx.obj else None
     early_config = ctx.obj.get("early_config", {}) if ctx.obj else {}
-    recording = record_turns_enabled(early_config, record_turns)
+    next_profile = (ctx.obj or {}).get("next_profile", False)
+    recording = record_turns_enabled(early_config, record_turns, next_profile=next_profile, engine=engine)
     reopening_conversation = continue_session or resume_session is not None
     if record_turns is False and resume_turn is not None:
         raise typer.BadParameter("--no-record-turns conflicts with --resume-turn.")
@@ -802,6 +805,7 @@ def run(
         persona=persona,
         engine=engine,
         record_turns=record_turns,
+        **({"next_profile": True} if next_profile else {}),
         **({"resume_turn": resume_turn} if resume_turn else {}),
         **({"continue_session": True} if continue_session else {}),
         **({"resume_session": resume_session} if resume_session is not None else {}),
@@ -1608,20 +1612,15 @@ def host_command(
         raise typer.Exit(1)
 
 
-def main() -> None:
-    """
-    Main entry point for the CLI.
-
-    This function is called when running `wairu` from the command line.
-    It wraps the Typer app with error handling.
-    """
+def _main(*, next_profile: bool = False) -> None:
+    """Run the packaged CLI with the selected interactive defaults."""
     # A prepared virtual environment can provide tokenizers without a
     # download on the first provider selection. Respect explicit overrides.
     tokenizer_cache = Path(sys.prefix) / "share" / "tiktoken"
     if tokenizer_cache.is_dir() and "DATA_GYM_CACHE_DIR" not in os.environ:
         os.environ.setdefault("TIKTOKEN_CACHE_DIR", str(tokenizer_cache))
     try:
-        app()
+        app(obj={"next_profile": True} if next_profile else None)
     except WairuError as e:
         console.print(f"[red]Error:[/red] {e}")
         logger.debug("Wairu error details", exc_info=True)
@@ -1633,6 +1632,14 @@ def main() -> None:
         console.print(f"[red]Unexpected error:[/red] {e}")
         logger.exception("Unexpected error")
         sys.exit(1)
+
+
+def main() -> None:
+    _main()
+
+
+def next_main() -> None:
+    _main(next_profile=True)
 
 
 if __name__ == "__main__":

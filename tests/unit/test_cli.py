@@ -5,6 +5,7 @@ Unit tests for Wairu CLI module.
 Tests the CLI entry point, command parsing, and basic functionality.
 """
 
+import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -105,6 +106,47 @@ class TestGoalCommand:
 
 class TestRunCommand:
     """Test run command (interactive mode)."""
+
+    @pytest.mark.parametrize(("flags", "engine", "recorded"), [
+        (["--provider", "fixture", "--model", "team/model"], "lite", True),
+        (["run", "--no-tui", "--budget", "workspace"], "lite", True),
+        (["run", "--no-tui", "--no-record-turns"], "lite", False),
+        (["run", "--no-tui", "--engine", "darwin"], "darwin", False),
+    ])
+    def test_next_entry_point_selects_recording_and_honors_flags(self, tmp_path, monkeypatch, flags, engine, recorded):
+        run = AsyncMock(return_value=None)
+        monkeypatch.setattr("wairu.cli.commands.run._run_interactive", run)
+        profile = tmp_path / "profile.toml"
+        profile.write_text('[wairu.interactive]\nrecord_turns=false\ntui=true\ntui_backend="textual"\n')
+
+        result = runner.invoke(app, ["--config", str(profile), *flags], obj={"next_profile": True},
+                               catch_exceptions=False)
+
+        assert result.exit_code == 0, result.output
+        run.assert_awaited_once()
+        options = run.await_args.kwargs
+        assert options["engine"] == engine and options.get("record_turns", False) is recorded
+        assert not options.get("launch_avui") and not options.get("launch_textual")
+        if "--provider" in flags:
+            assert (options["provider"], options["model"]) == ("fixture", "team/model")
+        if "--budget" in flags:
+            assert options["budget"] == "workspace"
+
+    def test_next_entry_point_falls_back_to_classic_when_avui_is_unavailable(self, monkeypatch, capsys):
+        from wairu.cli.commands.run import run_command
+
+        run = AsyncMock(return_value=None)
+        monkeypatch.setattr("wairu.cli.commands.run._run_interactive", run)
+        monkeypatch.setitem(sys.modules, "wairu.tui.avui_app", None)
+        monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+        monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+
+        run_command(early_config={}, next_profile=True)
+
+        run.assert_awaited_once()
+        assert run.await_args.kwargs["record_turns"] is True
+        assert not run.await_args.kwargs.get("launch_avui")
+        assert "Opening the classic terminal" in capsys.readouterr().out
 
     @pytest.mark.parametrize(("setting", "flags", "recorded"), [
         ("false", [], False),
