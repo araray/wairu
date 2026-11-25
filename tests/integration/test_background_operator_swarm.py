@@ -12,10 +12,11 @@ import pytest
 
 from benchmarks import replacement
 from tests.integration.test_repl_route_picker import Script
+from wairu.repl.swarm_launch import launch_operator_swarm
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.swarm_receipts import read_swarm
-from wairu.sessions.swarm_submissions import OperatorSubmission
+from wairu.sessions.swarm_submissions import OperatorSubmission, read_submission
 
 
 def test_avui_background_manifest_transfers_no_parent_context_and_survives_quit(tmp_path, monkeypatch):
@@ -27,6 +28,7 @@ def test_avui_background_manifest_transfers_no_parent_context_and_survives_quit(
     from replacement_interactive import Peer
 
     held, release = threading.Event(), threading.Event()
+    parent_context = "Save this parent-only context for the next chat."
     operator_prompt = "Keep working independently in this conversation."
     fast_result = "Fast reviewer completed its assigned check."
     slow_result = "Slow reviewer completed its assigned check."
@@ -35,9 +37,13 @@ def test_avui_background_manifest_transfers_no_parent_context_and_survives_quit(
         def answer(self, body):
             messages = body["messages"]
             request = messages[-1]["content"]
+            if request == parent_context:
+                return "The parent context is saved."
             if request == operator_prompt:
+                if not any(message["content"] == parent_context for message in messages):
+                    raise ValueError("The parent lost its earlier chat context")
                 return "The parent conversation is still responsive."
-            if any(operator_prompt in (message["content"] or "") for message in messages):
+            if any(parent_context in (message["content"] or "") for message in messages):
                 raise ValueError("A detached worker received the parent prompt")
             names = {schema["function"]["name"] for schema in body.get("tools", [])}
             if not names or names - {"list_dir", "grep", "glob", "read_file", "read_file_lines"}:
@@ -73,6 +79,9 @@ def test_avui_background_manifest_transfers_no_parent_context_and_survives_quit(
         with Peer([*command, "--tui-backend", "avui"], env, tmp_path, 70, tmp_path / "launch.log") as peer:
             try:
                 peer.terminal(b"Enter sends")
+                peer.send((parent_context + "\r").encode())
+                peer.terminal(b"The parent context is saved.")
+                peer.terminal(b"turn 1")
                 peer.send(launch)
                 peer.terminal(f"Background swarm {batch}".encode())
                 assert held.wait(15)
@@ -92,7 +101,7 @@ def test_avui_background_manifest_transfers_no_parent_context_and_survives_quit(
 
                 peer.send((operator_prompt + "\r").encode())
                 peer.terminal(b"The parent conversation is still responsive.")
-                peer.terminal(b"turn 1")
+                peer.terminal(b"turn 2")
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
                 assert jobs.inspect(job["id"])["state"] == "running"
@@ -112,7 +121,7 @@ def test_avui_background_manifest_transfers_no_parent_context_and_survives_quit(
             peer.terminal(b"wairu [")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
-    assert len(script.requests) == 3 and not script.failures
+    assert len(script.requests) == 4 and not script.failures
 
 
 def test_supervised_swarm_refuses_changed_manifest_before_admission(tmp_path):
@@ -135,3 +144,34 @@ def test_supervised_swarm_refuses_changed_manifest_before_admission(tmp_path):
         assert result.returncode == 2 and "manifest changed after launch" in " ".join(result.stderr.split())
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         assert not journal.path.exists() and not script.requests
+
+
+@pytest.mark.parametrize("override", [None, "explicit-budget"])
+def test_launch_carries_the_effective_budget_and_pins_a_namespaced_model(tmp_path, monkeypatch, override):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    manifest = tmp_path / "review.json"
+    spec = {"description": "Review", "prompt_template": "Inspect {{item}}.", "items": ["one", "two"],
+            "member_models": ["openrouter:thinkingmachines/inkling-2-mini", "deepseek/deepseek-chat"]}
+    manifest.write_text(json.dumps(spec))
+    effective = override or "conversation-budget"
+    request = uuid4().hex
+    args = f"--manifest review.json --request-id {request}"
+    if override:
+        args += f" --budget {override}"
+    calls = []
+
+    def start(store, argv, **options):
+        calls.append((store.owner, argv, options))
+        return {"job_id": options["job_id"]}
+
+    monkeypatch.setattr(ProcessJobs, "start", start)
+    for _ in range(2):
+        launch_operator_swarm(args, owner="conversation", config_path=None, inherited_budget="conversation-budget")
+    assert calls[0] == calls[1]
+    owner, argv, _ = calls[0]
+    assert owner == "conversation" and f"--budget={effective}" in argv
+    canonical = read_submission(manifest)
+    assert canonical["member_models"] == ["openrouter/thinkingmachines/inkling-2-mini", "deepseek/deepseek-chat"]
+    digest = OperatorSubmission.bind(str(tmp_path.resolve()), request, canonical, effective).sha256
+    assert f"--expected-submission={digest}" in argv

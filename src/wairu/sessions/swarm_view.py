@@ -8,8 +8,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
+from wairu.sessions.journal import JournalWriter, default_journal
 from wairu.sessions.spending import BudgetLedger, format_usd
-from wairu.sessions.journal import default_journal
 from wairu.sessions.swarm_peer_groups import read_peer_group
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import (
@@ -189,6 +189,13 @@ def swarm_batch_report(action: str, arguments: str) -> str:
     roster = read_swarm(journal, workspace, batch)
     if action == "status":
         rows = [f"Swarm {batch} · generation {roster['generation']} · {roster['state']}"]
+        interrupted = roster["state"] == "open" and not JournalWriter(
+            journal, workspace, roster["session_id"], "swarm", batch,
+        ).claimed()
+        if interrupted:
+            rows.append("Coordinator unavailable. Started workers may have unconfirmed outcomes.")
+        if budget := roster.get("budget_id"):
+            rows.append(f"Workspace budget {budget}")
         for member in roster["members"]:
             route = member.get("requested_route", {}).get("grant")
             detail = f" · {route}" if route else ""

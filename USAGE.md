@@ -1115,7 +1115,8 @@ environment, configuration, or system vault. Use the same `--request-id UUID`
 for a repeated launch. The worker process checks the manifest against its
 launch digest before admitting it. Inspect startup errors with
 `/jobs read JOB_ID stderr` and recover an admitted interrupted batch with
-`wairu swarm resume`.
+`wairu swarm resume`. Use `/jobs stop JOB_ID` to stop the whole launch, or
+`wairu swarm stop BATCH_ID --member N` to stop one worker.
 
 To use a [named roster](#reuse-named-swarm-workers), set `"preset": "audit"`
 in the manifest or pass `--preset audit` on the command line. Use `worker` for
