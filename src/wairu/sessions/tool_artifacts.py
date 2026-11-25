@@ -353,7 +353,7 @@ class ArtifactExpired(ValueError):
 
 
 def publish_snapshot(
-    directory: Path, record: dict, payload: bytes, quota: WorkspaceOutputQuota,
+    directory: Path, record: dict, payload: bytes | bytearray, quota: WorkspaceOutputQuota,
 ) -> None:
     """Publish one exact, caller-identified snapshot under the owning stream lease."""
     if (

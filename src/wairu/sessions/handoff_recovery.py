@@ -61,7 +61,8 @@ def capture_footer(turn):
             continue
         for sequence, record in reversed(list(source.output_receipts())):
             identifier, size = record.get("artifact_id"), record["retained_bytes"]
-            if not identifier or identifier in seen or verify_bytes + size > _MAX_VERIFIED_BYTES:
+            if (record["stream"] not in {"stdout", "stderr"} or not identifier or identifier in seen
+                    or verify_bytes + size > _MAX_VERIFIED_BYTES):
                 continue
             verify_bytes += size
             try:
@@ -130,7 +131,8 @@ def read_handoff_output(turn, artifact_id, offset, limit):
         or source.opened.get("llmcore_session_id") != session_id or source.closed.get("session_id") != session_id):
         raise ValueError("The historical output source is unavailable")
     for sequence, record in source.output_receipts():
-        if sequence == grant["sequence"] and record.get("artifact_id") == artifact_id:
+        if (record["stream"] in {"stdout", "stderr"} and sequence == grant["sequence"]
+                and record.get("artifact_id") == artifact_id):
             if _output_reference(source.id, sequence, record) != grant:
                 raise ValueError("The historical output receipt changed")
             data = read_artifact(source.output_directory, record, offset, limit)

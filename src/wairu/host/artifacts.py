@@ -27,7 +27,7 @@ _COMMON = ("artifact_id", "sha256", "retained_bytes", "expires_at", "step")
 _FIELDS = {
     **dict.fromkeys(PRODUCED_KINDS, (*_COMMON, "label", "media_type")),
     "workflow": (*_COMMON, "label", "source", "media_type", "item", "map_step"),
-    "turn": (*_COMMON, "stream", "observed_bytes", "gap", "call_id"),
+    "turn": (*_COMMON, "stream", "observed_bytes", "gap", "call_id", "media_type", "label", "tool"),
 }
 
 

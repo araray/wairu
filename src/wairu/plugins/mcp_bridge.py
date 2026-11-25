@@ -652,6 +652,13 @@ class MCPToolSource:
             return None
         return definitions
 
+    def has_current_tool_contract(self, name: str, contract: str) -> bool:
+        """Check an already discovered tool without issuing a new MCP request."""
+        epoch, version, catalog = self._epoch, self._listed_version, self._catalog
+        tool = catalog.get(name)
+        return bool(tool and tool.contract == contract and self.catalog_ready
+                    and epoch == self._epoch and version == self._catalog_version and catalog is self._catalog)
+
     def get_tool_definitions(self) -> list[ToolDefinition]:
         """List this server's tools, connecting lazily on first use.
 

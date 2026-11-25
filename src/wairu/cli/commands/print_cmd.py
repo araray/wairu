@@ -67,6 +67,7 @@ from wairu.sessions.coding_receipts import (
 )
 from wairu.sessions.deferred_tools import tool_schema_budget_from_config
 from wairu.sessions.journal import contract_digest, default_journal
+from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE, ResponseSchema
 from wairu.sessions.spending import BudgetLedger, bind_coding_spend, guarded_turn_schedule
 from wairu.sessions.swarm_scheduling import recorded_capacity_schedule
@@ -429,7 +430,8 @@ def print_command(
                             **({"pool_name": pool} if pool is not None else {}),
                             **({"response_schema": response_schema.record} if response_schema else {}),
                             **({"output_reader": OUTPUT_READER_VERSION,
-                                "shell_output_excerpt": SHELL_OUTPUT_EXCERPT_VERSION}
+                                "shell_output_excerpt": SHELL_OUTPUT_EXCERPT_VERSION,
+                                "mcp_output": MCP_OUTPUT_VERSION}
                                if CODING_RECEIPT_VERSION > 1 else {}),
                             **({"headless_mcp": True} if mcp_sources else {}),
                             local_skills=GRIMOIRE_SKILLDOC_PROFILE,

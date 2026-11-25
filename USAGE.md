@@ -7214,6 +7214,28 @@ resources. The namespaced list tools return up to 20 entries and a
 inventory or reconnects. The read tool takes either a listed `uri` or a
 listed `uri_template` with a `variables` object.
 
+#### Read a retained MCP result
+
+New recorded Lite turns return normalized MCP results inline up to 8 KiB of
+UTF-8 JSON. A larger reply supplies short opening and closing excerpts, byte
+counts, and an artifact ID when Wairu can retain the full JSON. The per-result
+limit is 16 MiB. The artifact shares the turn and workspace output quotas and
+expires after 24 hours. If the size limit or storage prevents retention, the
+feedback names the gap and keeps the excerpts. A reported tool error remains
+an error after projection.
+
+The model can use `read_mcp_output` with an artifact ID, byte offset, and a
+limit up to 4 KiB. Each page verifies the bytes against the settled result.
+The reader checks that the original MCP tool and its catalog contract are
+still authorized in the same turn. It reads local bytes without invoking the
+server tool again. A restricted persona needs both the producer and the
+reader in its tool allowlist. If the schema budget defers the reader, the
+model can look it up with `find_tools`.
+
+From the original workspace, use `wairu turn artifacts TURN_ID --tui` to
+browse the result in AVUI or `wairu turn output TURN_ID ARTIFACT_ID` to read
+its bytes. Access starts when the result receipt commits and survives process loss.
+
 ### Server — expose wairu's tools
 
 ```bash

@@ -33,6 +33,7 @@ from wairu.sessions.journal import (
     UninitializedJournal,
     contract_digest,
 )
+from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION, valid_mcp_output
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, mutation_target_path
 from wairu.sessions.batch_patch import PATCH_FILES, valid_patch_manifest, valid_patch_proof
 from wairu.sessions.managed_jobs import START_MANAGED_JOB, valid_admission, valid_review
@@ -568,6 +569,11 @@ class CodingReceipts(JournalWriter):
                 or body["shell_output_excerpt"] != SHELL_OUTPUT_EXCERPT_VERSION
             ):
                 raise ValueError("Unsupported recorded shell output excerpt")
+            if "mcp_output" in body and (
+                self.stream_category != "coding" or version == 1
+                or type(body["mcp_output"]) is not int or body["mcp_output"] != MCP_OUTPUT_VERSION
+            ):
+                raise ValueError("Unsupported recorded MCP output profile")
             if "headless_mcp" in body and (
                 body["headless_mcp"] is not True
                 or self.stream_category != "coding" or self.parent or body.get("parent_session")
@@ -1299,6 +1305,11 @@ class CodingReceipts(JournalWriter):
                                for call in self.steps.get(step, {}).get("calls", ()))
                 ):
                     raise ValueError("Invalid recorded local read binding")
+            if isinstance(proof, dict) and "mcp_contract" in proof and (
+                self.opened.get("mcp_output") != MCP_OUTPUT_VERSION or set(proof) != {"mcp_contract"}
+                or not _valid_digest(proof["mcp_contract"])
+            ):
+                raise ValueError("Invalid recorded MCP tool contract")
             if isinstance(proof, dict) and "job_wait_until" in proof:
                 wait = next((call for call in self.steps.get(body.get("step"), {}).get("calls", ())
                              if call["id"] == body["call_id"] and call["name"] in JOB_WAIT_TOOLS), None)
@@ -1315,6 +1326,16 @@ class CodingReceipts(JournalWriter):
         elif kind == "tool.result":
             result = body["result"]
             key = self.call_key(body.get("step"), result["call_id"])
+            if "mcp_output" in result and (
+                self.opened.get("mcp_output") != MCP_OUTPUT_VERSION or not self.step_scoped
+                or key not in self.effects or key in self.results or body.get("executed") is not True
+                or body.get("pending") is not None or result.get("success") is not True
+                or not any(call["id"] == result["call_id"] and call["name"] == result["tool_name"]
+                           for call in self.steps.get(body.get("step"), {}).get("calls", ()))
+                or not valid_mcp_output(result["mcp_output"], result.get("result"))
+                or self.effects[key].get("proof") != {"mcp_contract": result["mcp_output"]["source_contract"]}
+            ):
+                raise ValueError("MCP output does not match its settled tool result")
             if "provider_tool_usage" in body:
                 tool, _ = read_tool_usage(body)
                 if (not self.step_scoped or key not in self.effects or key in self.results or not any(
@@ -1830,6 +1851,7 @@ class CodingReceipts(JournalWriter):
             output_reader=(HANDOFF_OUTPUT_READER_VERSION if (pin or body.get("compaction")) and "plan_policy" not in body
                            else OUTPUT_READER_VERSION),
             shell_output_excerpt=SHELL_OUTPUT_EXCERPT_VERSION,
+            mcp_output=MCP_OUTPUT_VERSION,
             **({"history_handoff": pin} if pin else {}),
             **({"submission_id": submission.command_id} if submission is not None else {}), **body,
         )
@@ -2259,16 +2281,23 @@ class CodingReceipts(JournalWriter):
     def output_receipts(self):
         for key, event in self.results.items():
             result = event["result"]
-            if not event["executed"] or result["tool_name"] != "run_command" or not result["success"]:
+            if not event["executed"] or not result["success"]:
+                continue
+            if artifact := result.get("mcp_output"):
+                yield self.result_sequences[key], {
+                    **artifact, "stream": "mcp", "tool": result["tool_name"], "label": f"{result['tool_name']}.json",
+                    "step": event.get("step"), "call_id": result["call_id"],
+                }
+            if result["tool_name"] != "run_command":
                 continue
             for name, record in result.get("output_artifacts", {}).items():
                 yield self.result_sequences[key], {
                     **record, "stream": name, "step": event.get("step"), "call_id": result["call_id"],
                 }
 
-    def read_output(self, artifact_id: str, offset: int, limit: int) -> tuple[dict[str, Any], bytes]:
+    def read_output(self, artifact_id: str, offset: int, limit: int, *, streams=None) -> tuple[dict[str, Any], bytes]:
         for record in self.output_records():
-            if record.get("artifact_id") == artifact_id:
+            if record.get("artifact_id") == artifact_id and (streams is None or record["stream"] in streams):
                 return public_output_record(record), read_artifact(self.output_directory, record, offset, limit)
         raise OutputNotLinked("Tool output is not linked to a settled result in this turn")
 
@@ -2412,7 +2441,7 @@ def _public_provider_retry(retry: dict[str, Any]) -> dict[str, Any]:
 
 def public_output_record(record: dict[str, Any]) -> dict[str, Any]:
     """Expose locations and byte counts in status without command output text."""
-    return {k: v for k, v in record.items() if k not in {"head", "tail"}}
+    return {k: v for k, v in record.items() if k not in {"head", "tail", "source_contract"}}
 
 
 class OutputNotLinked(ValueError):
@@ -2455,7 +2484,7 @@ class RecordedOutputReader:
 
     def _read_output(self, artifact_id, offset, limit):
         try:
-            return self.turn.read_output(artifact_id, offset, limit)
+            return self.turn.read_output(artifact_id, offset, limit, streams=("stdout", "stderr"))
         except OutputNotLinked:
             if self.turn.opened.get("output_reader") != HANDOFF_OUTPUT_READER_VERSION:
                 raise

@@ -74,6 +74,130 @@ class ScriptedLLMCore:
 
 
 class TestMCPEndToEnd:
+    @pytest.mark.parametrize("committed", [True, False], ids=["settled", "unsettled"])
+    def test_oversized_native_result_reopens_without_reinvoking_mcp(self, tmp_path, committed):
+        from benchmarks import replacement
+        from tests.integration.test_repl_route_picker import Script
+        from wairu.host.client import connect_host
+        from wairu.sessions.coding_receipts import CodingReceipts, RecordedOutputReader
+        from wairu.sessions.journal import SessionJournal
+        from wairu.sessions.mcp_output import RecordedMCPOutputReader
+
+        content = {"document": "START é " + "l" * 12000 + "middle result ✅" + "r" * 12000 + " FINISH"}
+        exact = json.dumps(content, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+        match = "middle result ✅".encode()
+        page_at = exact.index(match)
+        calls = tmp_path / "mcp-calls"
+        server = tmp_path / "document_server.py"
+        server.write_text(
+            'from pathlib import Path\nfrom mcp.server.fastmcp import FastMCP\n'
+            'mcp = FastMCP("fixture-document")\n@mcp.tool()\n'
+            'def document() -> dict[str, str]:\n'
+            f'    with Path({str(calls)!r}).open("a") as out: out.write("called\\n")\n'
+            f'    return {content!r}\n'
+            'mcp.run("stdio")\n'
+        )
+        source = "docs__document"
+
+        class Document(Script):
+            def answer(self, body):
+                feedback = [row for row in body["messages"] if row["role"] == "tool"]
+                definitions = {tool["function"]["name"] for tool in body.get("tools") or ()}
+                if not feedback:
+                    assert source in definitions and "read_mcp_output" in definitions
+                    return "document", source, {}
+                if feedback[-1]["tool_call_id"] == "document":
+                    summary = json.loads(feedback[-1]["content"])
+                    assert summary["observed_bytes"] == summary["retained_bytes"] == len(exact)
+                    assert "START é" in summary["head"] and " FINISH" in summary["tail"]
+                    assert len(feedback[-1]["content"]) < 2000 and match.decode() not in feedback[-1]["content"]
+                    assert "read_mcp_output" in definitions
+                    return "page", "read_mcp_output", {"artifact_id": summary["artifact_id"],
+                                                      "offset": page_at, "limit": len(match)}
+                page = json.loads(feedback[-1]["content"])
+                assert page["data"] == match.decode() and page["next_offset"] == page_at + len(match)
+                return "Read the exact middle of the retained document."
+
+        stop_at_commit = """
+import os
+import sys
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+committed = sys.argv.pop(1) == 'settled'
+add_call = CodingReceipts.add_call
+async def checkpoint(self, kind, step, wire_id, **body):
+    cutoff = kind == 'tool.result' and body['result']['tool_name'] == 'docs__document'
+    if cutoff and not committed:
+        os._exit(75)
+    await add_call(self, kind, step, wire_id, **body)
+    if cutoff:
+        os._exit(75)
+CodingReceipts.add_call = checkpoint
+main()
+"""
+        fixture = Document()
+        with replacement.serve(fixture) as endpoint:
+            env, _ = replacement.configure("wairu", tmp_path, endpoint)
+            config = tmp_path / "wairu.toml"
+            with config.open("a") as profile:
+                profile.write(f'\n[wairu.mcp.servers.docs]\ncommand={json.dumps(sys.executable)}\n'
+                              f'args={json.dumps([str(server)])}\n')
+            entry = Path(sys.executable).with_name("wairu")
+            if not entry.is_file():
+                pytest.skip("Requires the installed Wairu entry point")
+            root = ["--config", str(config)]
+            flags = ["--provider", "deepseek", "--model", replacement.MODEL, "--allowed-tools", source,
+                     "--output-format", "json"]
+            code, timed_out, _, error = replacement.invoke(
+                sys.executable, ["-c", stop_at_commit, "settled" if committed else "unsettled",
+                                 *root, *flags, "--record-turn", "-p", "Read the document."],
+                env, tmp_path, 45,
+            )
+            assert not timed_out and code == 75, error.decode()
+            assert calls.read_text().splitlines() == ["called"] and len(fixture.requests) == 1
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+            [row] = journal.streams(str(tmp_path), "coding")
+            turn = CodingReceipts(journal, str(tmp_path), row["id"])
+            turn.load()
+            if not committed:
+                [published] = turn.output_directory.glob("*.bin")
+                assert not turn.status().get("tool_output")
+                with pytest.raises(ValueError, match="not linked"):
+                    turn.read_output(published.stem, 0, 1)
+                code, timed_out, output, error = replacement.invoke(
+                    entry, [*root, *flags, "--resume-turn", turn.id], env, tmp_path, 45,
+                )
+                assert not timed_out and code == 1, error.decode()
+                assert json.loads(output)["state"] == "outcome_unknown"
+                assert calls.read_text().splitlines() == ["called"] and len(fixture.requests) == 1
+                return
+            [artifact] = turn.status()["tool_output"]
+            assert artifact["tool"] == source and artifact["stream"] == "mcp"
+            identifier = artifact["artifact_id"]
+            assert turn.read_output(identifier, page_at, len(match))[1] == match
+
+            async def check_reads():
+                with pytest.raises(ValueError, match="access was withdrawn"):
+                    await RecordedMCPOutputReader(turn, lambda _: False).read(identifier)
+                with pytest.raises(ValueError, match="not linked"):
+                    await RecordedOutputReader(turn, lambda: True).read(identifier)
+                async with connect_host(tmp_path, command=(str(entry), "host"), env=env, read_only=True) as client:
+                    [record] = (await client.artifacts("turn", turn.id))["artifacts"]
+                    assert record["label"] == f"{source}.json" and record["state"] == "available"
+                    assert record["media_type"] == "application/json" and "source_contract" not in record
+                    _, payload = await client.open_artifact("turn", turn.id, identifier, offset=page_at, limit=len(match))
+                    assert payload == match
+
+            asyncio.run(check_reads())
+
+            code, timed_out, output, error = replacement.invoke(
+                entry, [*root, *flags, "--resume-turn", turn.id], env, tmp_path, 45,
+            )
+            assert not timed_out and code == 0, error.decode()
+            assert json.loads(output)["response"] == "Read the exact middle of the retained document."
+        assert calls.read_text().splitlines() == ["called"] and len(fixture.requests) == 3 and not fixture.failures
+
     async def test_expired_http_session_reconnects_for_fresh_calls(self):
         sessions = []
         expired = set()

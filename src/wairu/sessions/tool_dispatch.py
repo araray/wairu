@@ -97,6 +97,7 @@ from wairu.sessions.editor_line_reader import (
     is_editor_line_reader,
 )
 from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR, build_post_tool_summary
+from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION, READ_MCP_OUTPUT, RecordedMCPOutputReader, retain_mcp_output
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.journal import CoordinatorBusy, JournalConflict, contract_digest
 from wairu.sessions.live_response import (
@@ -1893,6 +1894,12 @@ class ToolDispatcher:
         allowed = self._output_reader_guard(entries)
         return RecordedOutputReader(receipts, allowed) if allowed else None
 
+    def _mcp_output_sources(self, entries):
+        if not self._is_tool_allowed(READ_MCP_OUTPUT) or any(td.name == READ_MCP_OUTPUT for td, _ in entries):
+            return {}
+        return {td.name: source for td, source in entries
+                if isinstance(source, MCPToolSource) and self._is_tool_allowed(td.name)}
+
     def _editor_line_reader(self, entries, workspace):
         if (not self.coding_loop or not callable(self.editor_document_reader)
                 or not self._is_tool_allowed("read_file_lines") or not self._is_tool_allowed(READ_EDITOR_TOOL)
@@ -2053,6 +2060,8 @@ class ToolDispatcher:
                 entries.append((RecordedOutputReader.tool_definition(
                     RecordedOutputReader.read, handoff=bool(handoff or automatic_handoff),
                 ), None))
+            if self._mcp_output_sources(entries):
+                entries.append((RecordedMCPOutputReader.tool_definition(RecordedMCPOutputReader.read), None))
             if self._program_config is not None:
                 omissions.append("The program tool requires sandbox admission at send time")
             if (patch := self._patch_tool(entries, workspace, editor_mode=self._editor_patch_mode())) is not None:
@@ -2344,6 +2353,21 @@ class ToolDispatcher:
         output_reader = None if planning else self._output_reader(receipts, tool_entries)
         if output_reader:
             tool_entries.append((output_reader.definition(), None))
+        if receipts and not planning and receipts.opened.get("mcp_output") == MCP_OUTPUT_VERSION:
+            mcp_sources = self._mcp_output_sources(tool_entries)
+            if mcp_sources:
+                owner = self._session_id
+
+                def allowed_mcp_output(record):
+                    name = record["tool"]
+                    source = mcp_sources.get(name)
+                    return (self._session_id == owner and source is not None and source in self._sources
+                            and self._is_tool_allowed(name)
+                            and self._is_tool_allowed(READ_MCP_OUTPUT)
+                            and source.has_current_tool_contract(name, record["source_contract"]))
+
+                mcp_output = RecordedMCPOutputReader(receipts, allowed_mcp_output)
+                tool_entries.append((mcp_output.tool_definition(mcp_output.read), None))
         if receipts and (profile := receipts.program_profile):
             from wairu.sessions.coding_program import (
                 CodingProgram,
@@ -4759,7 +4783,7 @@ class ToolDispatcher:
                     recorded_swarm = swarm_effect(receipts, step, call)
             # A scoped read can restart before its result receipt if no external hook ran.
             pure_output_read = (
-                tool_source is None and type(handler_owner) is RecordedOutputReader
+                tool_source is None and type(handler_owner) in (RecordedOutputReader, RecordedMCPOutputReader)
                 and handler_owner.turn is receipts and not has_tool_hooks
             )
             pure_catalog_read = (
@@ -4797,6 +4821,8 @@ class ToolDispatcher:
                 # A pre/post hook can have its own external effects. In that case
                 # file bytes alone cannot establish the outcome of the invocation.
                 proof = {"swarm": recorded_swarm} if recorded_swarm else None
+                if isinstance(tool_source, MCPToolSource) and receipts.opened.get("mcp_output") == MCP_OUTPUT_VERSION:
+                    proof = {"mcp_contract": tool_def.handler.mcp_contract}
                 if (
                     self.coding_loop and receipts.step_scoped and receipts.stream_category == "coding"
                     and self._local_read_eligible(tool_def, tool_source)
@@ -4981,6 +5007,11 @@ class ToolDispatcher:
                 # unchanged from its pre-image.
                 await asyncio.to_thread(self._undo_manager.discard_if_unchanged, undo_snapshot)
             # F3: post_tool hook gets a result summary; exit ignored.
+            if (receipts and isinstance(tool_source, MCPToolSource) and exec_result["success"]
+                    and receipts.opened.get("mcp_output") == MCP_OUTPUT_VERSION):
+                exec_result = await asyncio.to_thread(
+                    retain_mcp_output, receipts, call["name"], tool_def.handler.mcp_contract, exec_result,
+                )
             if not planning_read:
                 await self._run_post_tool_hook(tool_def, exec_result)
             ok = tool_effect_ok(call["name"], exec_result)

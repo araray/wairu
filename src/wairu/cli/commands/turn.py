@@ -139,7 +139,7 @@ def turn_artifacts(
     turn_id: str, socket_path: ArtifactSocket = None, tui: ArtifactTui = False,
     after: ArtifactAfter = None, through: ArtifactThrough = None,
 ) -> None:
-    """List verified shell artifacts linked to settled calls in this turn."""
+    """List retained shell and MCP artifacts linked to settled calls in this turn."""
     show_artifact_catalog("turn", turn_id, socket_path, tui, after, through)
 
 

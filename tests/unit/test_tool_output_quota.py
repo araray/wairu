@@ -132,3 +132,28 @@ def test_workflow_snapshots_and_shell_share_the_workspace_quota(tmp_path, monkey
         spill.append(1, b"123456789")
         assert spill.publish((True, False))["stdout"]["retained_bytes"] == 6
     assert quota.reclaim()["used_or_reserved_bytes"] == 12
+
+
+@pytest.mark.parametrize("cause", ["size_limit", "storage_unavailable"])
+def test_oversized_mcp_error_settles_a_bounded_result_when_it_cannot_be_retained(tmp_path, monkeypatch, cause):
+    from wairu.sessions import mcp_output
+    from wairu.sessions.tool_outcomes import tool_outcome_ok
+
+    monkeypatch.setattr(artifacts, "ensure_output_reaper", lambda _root: None)
+    if cause == "size_limit":
+        monkeypatch.setattr(mcp_output, "MCP_ARTIFACT_BYTES", 9000)
+    else:
+        monkeypatch.setattr(artifacts, "TURN_LIMIT", 9000)
+    turn = open_turn(SessionJournal(tmp_path / "journal"), tmp_path)
+    tool = "notes__find"
+    result = {"success": True, "result": {"error": "OPEN " + "☃" * 3500 + " END"}}
+    with turn.claim():
+        saved = mcp_output.retain_mcp_output(turn, tool, "a" * 64, result)
+
+    summary = saved["result"]
+    assert saved["success"] and not tool_outcome_ok(tool, saved)
+    assert summary["gap"] == cause and summary["truncated"] is True and summary["retained_bytes"] == 0
+    assert "OPEN" in summary["head"] and "END" in summary["tail"]
+    original = json.dumps(result["result"], ensure_ascii=False, separators=(",", ":")).encode()
+    assert summary["sha256"] == hashlib.sha256(original).hexdigest()
+    assert "artifact_id" not in summary and not list(turn.output_directory.glob("*.bin"))

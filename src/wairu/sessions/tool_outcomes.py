@@ -40,7 +40,8 @@ def failed_tool_round(calls: list[dict], results: list[dict]) -> str | None:
     entries = []
     for call, result in zip(calls, results, strict=True):
         name = call["name"]
-        if result.get("call_id") != call["id"] or tool_effect_ok(name, result) or result.get("output_artifacts"):
+        if (result.get("call_id") != call["id"] or tool_effect_ok(name, result)
+                or result.get("output_artifacts") or result.get("mcp_output")):
             return None
         payload = result.get("result")
         if name == "run_command" and isinstance(payload, dict):
