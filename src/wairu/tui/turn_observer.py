@@ -93,6 +93,7 @@ class TurnObserver:
         self.artifact_browser = None
         self.job_output = None
         self.job_notices = JobNotices()
+        self.review_notices = JobNotices(reviewers=True)
         self.jobs = HostJobAccess(self._connected, turn_id, conversation=conversation)
         self.model = AgentTranscriptModel()
         self.transcript = AgentTranscript(WidgetConfig("turn-transcript", tab_index=2), model=self.model)
@@ -275,6 +276,8 @@ class TurnObserver:
                                 await self._refresh_question(client, reconnect=changed)
                             if "job.completions" in methods and not self.action:
                                 await self.job_notices.poll(self.jobs, self.notices.job_completed)
+                            if "job.review-completions" in methods and not self.action:
+                                await self.review_notices.poll(self.jobs, self.notices.review_completed)
                             if self.submission and self.submission["state"] == "queued" and not self.action:
                                 current = await client.turn_submission(self.turn_id, self.submission["command_id"])
                                 if current != self.submission:

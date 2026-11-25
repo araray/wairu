@@ -24,6 +24,7 @@ from wairu.host.service import HostService
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, ProcessJobs
 from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.swarm_submissions import operator_parent
 from wairu.sessions.trace import inspect_trace
 from wairu.sessions.trace_links import inspect_effect_link
 
@@ -168,8 +169,9 @@ async def test_acp_job_completion_goes_only_to_the_subscribed_session(plan_host)
         await _initialize(other)
         await other.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
         jobs = ProcessJobs(journal, workspace, session)
+        batch, digest = uuid4().hex, "c" * 64
         job = (await asyncio.to_thread(jobs.start, [PYTHON, "-c", "print('build log'); raise SystemExit(3)"],
-                                       label="Build docs"))["job_id"]
+                                       label="Build docs", swarm_review={"batch": batch, "sha256": digest}))["job_id"]
         await asyncio.wait_for(informed.background_notice.wait(), timeout=10)
         observed = [(sid, item) for sid, item in informed.updates if item.session_update == "notice"]
         [(destination, notice)] = observed
@@ -185,6 +187,23 @@ async def test_acp_job_completion_goes_only_to_the_subscribed_session(plan_host)
         await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
         await asyncio.sleep(1.15)
         assert len([item for _, item in informed.updates if item.session_update == "notice"]) == 1
+        review_stream = {"stream": batch, "workspace": str(workspace), "category": "swarm",
+                         "parent": operator_parent(str(workspace))}
+        await asyncio.to_thread(
+            journal.append, **review_stream, expected_tail=0, command="open", kind="batch.opened",
+            body={"operator_submission": {"version": 1, "sha256": digest}, "items": ["one", "two"]},
+        )
+        informed.background_notice.clear()
+        await asyncio.to_thread(
+            journal.append, **review_stream, expected_tail=1, command="one", kind="member.result",
+            body={"generation": 1, "ordinal": 1, "result": {"ok": True, "summary": "Private finding"}},
+        )
+        await asyncio.wait_for(informed.background_notice.wait(), timeout=10)
+        [review] = [item for sid, item in informed.updates if sid == session and item.session_update == "notice"
+                    and "wairu.dev/swarmReviewCompletion" in (item.field_meta or {})]
+        receipt = review.field_meta["wairu.dev/swarmReviewCompletion"]
+        assert (receipt["job_id"], receipt["batch_id"], receipt["member"], receipt["generation"]) == (job, batch, 1, 1)
+        assert "Private finding" not in review.title and "summary" not in receipt
         assert not silent.background_notice.is_set() and not model.requests
 
 

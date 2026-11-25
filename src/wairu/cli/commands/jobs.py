@@ -170,6 +170,8 @@ def wait_jobs(
 def completions(
     session: str = typer.Option(..., "--session", help="Conversation ID, or local for CLI-owned jobs."),
     after: int | None = typer.Option(None, "--after", min=0, help="Resume an earlier cursor. Omit to read the current tip."),
+    reviewers: bool = typer.Option(False, "--reviewers", help="Read individual background swarm reviewer results."),
 ):
     """Read committed job completions for a conversation cursor."""
-    _print(_store(session).completions, after)
+    jobs = _store(session)
+    _print(jobs.review_completions if reviewers else jobs.completions, after)

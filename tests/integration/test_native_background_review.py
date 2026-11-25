@@ -126,7 +126,17 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                     "deny": "The parent respected the denied review.",
                     "change-profile": "The parent received the job handle.",
                 }[decision].encode()
-                assert peer.terminal(expected, b"The request to the model failed", error) == expected, script.failures
+                if allowed:
+                    ready = b"Reviewer 1 completed"
+                    first = peer.terminal(expected, ready, b"The request to the model failed", error)
+                    assert first in (expected, ready), script.failures
+                    if first == expected:
+                        # The status line may arrive before the async notice.
+                        peer.terminal(ready)
+                    else:
+                        peer.terminal(expected)
+                else:
+                    assert peer.terminal(expected, b"The request to the model failed", error) == expected, script.failures
                 peer.terminal(b"turn 1")
                 if allowed:
                     [launch] = launches

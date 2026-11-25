@@ -27,6 +27,9 @@ class LocalJobAccess:
     async def completions(self, after):
         return await asyncio.to_thread(self.store.completions, after)
 
+    async def review_completions(self, after):
+        return await asyncio.to_thread(self.store.review_completions, after)
+
 
 class HostJobAccess:
     def __init__(self, connection, anchor, *, conversation):
@@ -53,20 +56,32 @@ class HostJobAccess:
             self.anchor, conversation=self.conversation, after=after,
         )
 
+    async def review_completions(self, after):
+        return await self.connection("job.review-completions").review_completions(
+            self.anchor, conversation=self.conversation, after=after,
+        )
+
 
 class JobNotices:
     """Advance only after the client has displayed each committed completion."""
 
-    def __init__(self):
+    def __init__(self, *, reviewers=False):
         self.cursor = None
+        self.reviewers = reviewers
+
+    def _page(self, access, after):
+        return (access.review_completions if self.reviewers else access.completions)(after)
+
+    async def prime(self, access):
+        self.cursor = (await self._page(access, None))["next_after"]
 
     async def poll(self, access, display):
         try:
-            page = await access.completions(self.cursor)
+            page = await self._page(access, self.cursor)
         except (HostError, JobCursorError) as exc:
             if isinstance(exc, HostError) and exc.error["code"] != "cursor_ahead":
                 raise
-            self.cursor = (await access.completions(None))["next_after"]
+            await self.prime(access)
             await display(None)
             return
         for row in page["records"]:
@@ -87,6 +102,15 @@ def job_notice(row):
     if row is None:
         return "Job completion history changed. Use /jobs to see the available results."
     return f"Job {job_state(row)} · {row['label']} · {row['id']}"
+
+
+def review_notice(row):
+    from wairu.sessions.swarm_job_notices import review_result_command
+
+    if row is None:
+        return "Reviewer completion history changed. Use /swarm status to inspect the batch."
+    state = row["state"].replace("_", " ")
+    return f"Reviewer {row['member']} {state} · {review_result_command(row)}"
 
 
 def plain_output(text):

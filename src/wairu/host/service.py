@@ -72,7 +72,7 @@ from wairu.sessions.turn_submissions import queue_submission, submission_status,
 from wairu.sessions.user_questions import question_status, resolve_question
 
 _READ = ("session.list", "session.load", "session.read", "session.transcript", "session.transcript.text",
-         "job.list", "job.read", "job.completions",
+         "job.list", "job.read", "job.completions", "job.review-completions",
          "artifact.list", "artifact.open", "artifact.transfer", "artifact.transfer.page", "workflow.view", "workflow.view.page",
          "workflow.approval.read", "workflow.approval.status", "workflow.timeline",
          "conversation.transcript", "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
@@ -608,7 +608,7 @@ class HostService:
                 return self._artifact(method, params)
             case "artifact.transfer.page":
                 return self._artifact_transfer_page(params)
-            case "job.list" | "job.read" | "job.completions" | "job.stop" | "job.detach":
+            case "job.list" | "job.read" | "job.completions" | "job.review-completions" | "job.stop" | "job.detach":
                 return self._job(method, params)
             case "workflow.view" | "workflow.approval.read" | "workflow.approval.status" | "workflow.approval.decide" | "workflow.timeline":
                 return self._workflow(method, params)
@@ -827,6 +827,7 @@ class HostService:
         required, optional = {
             "job.list": ((), ()),
             "job.completions": ((), ("after", "limit")),
+            "job.review-completions": ((), ("after", "limit")),
             "job.read": (("job_id",), ("stream", "offset", "limit")),
             "job.stop": (("job_id",), ()),
             "job.detach": (("job_id",), ()),
@@ -842,10 +843,13 @@ class HostService:
         jobs = ProcessJobs(self.journal, self.workspace, owner)
         if method == "job.list":
             return {"jobs": jobs.list()}
-        if method == "job.completions":
+        if method in ("job.completions", "job.review-completions"):
             after = _number(params["after"], "after", 0) if "after" in params else None
+            limit = _number(params.get("limit", COMPLETION_LIMIT), "limit", 1, COMPLETION_LIMIT)
             try:
-                return jobs.completions(after, _number(params.get("limit", COMPLETION_LIMIT), "limit", 1, COMPLETION_LIMIT))
+                if method == "job.review-completions":
+                    return jobs.review_completions(after, limit)
+                return jobs.completions(after, limit)
             except JobCursorError as exc:
                 raise HostError("cursor_ahead", str(exc), through=exc.through) from exc
         job = _stream_id(params["job_id"], "job_id")

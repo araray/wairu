@@ -1400,13 +1400,15 @@ class WairuAvui:
             access = self._job_access()
         except ValueError:
             return
-        notices = JobNotices()
+        jobs = JobNotices()
+        reviews = JobNotices(reviewers=True)
 
         while True:
-            try:
-                await notices.poll(access, self.notices.job_completed)
-            except (OSError, ValueError, sqlite3.Error):
-                pass
+            for notices, display in ((jobs, self.notices.job_completed), (reviews, self.notices.review_completed)):
+                try:
+                    await notices.poll(access, display)
+                except (OSError, ValueError, sqlite3.Error):
+                    pass
             await asyncio.sleep(0.4)
 
     def _background_enabled(self):

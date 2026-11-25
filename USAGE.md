@@ -1139,6 +1139,13 @@ can use `wait_swarm` to collect results. The parent’s history stays with the
 parent session. Use `/swarm status`, `/swarm result` and `wairu swarm resume`
 with the returned batch ID.
 
+AVUI and ACP editors that support notices show each completed reviewer as its
+result is saved. In AVUI, `/notices` shows the full result command, including
+the member and generation. The batch can still be running when that notice
+appears. To read the same history from a shell, run
+`wairu jobs completions --reviewers --session CONVERSATION_ID --after 0`.
+Use the returned `next_after` cursor for the next page.
+
 To use a [named roster](#reuse-named-swarm-workers), set `"preset": "audit"`
 in the manifest or pass `--preset audit` on the command line. Use `worker` for
 one profile across all fresh items or `member_workers` for one name per item,

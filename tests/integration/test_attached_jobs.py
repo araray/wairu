@@ -15,7 +15,8 @@ from tests.integration.test_companion_socket import local_host, ready_socket
 from tests.integration.test_process_jobs import PYTHON, settled
 from wairu.host.protocol import HostError
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.process_jobs import ProcessJobs
+from wairu.sessions.process_jobs import JobCursorError, ProcessJobs
+from wairu.sessions.swarm_submissions import operator_parent
 
 pytestmark = pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="requires Linux peer credentials")
 
@@ -50,7 +51,14 @@ def test_avui_follows_exact_job_bytes_and_notices_across_listener_loss(tmp_path)
         f"os.write(1, {second!r})\n"
         "os.write(2,b'warning on stderr'); raise SystemExit(5)\n"
     )
-    identifier = jobs.start([PYTHON, "-c", command], label="Fixture job", timeout_seconds=60)["job_id"]
+    batch = uuid4().hex
+    digest = "a" * 64
+    identifier = jobs.start([PYTHON, "-c", command], label="Fixture job", timeout_seconds=60,
+                            swarm_review={"batch": batch, "sha256": digest})["job_id"]
+    review_stream = {"stream": batch, "workspace": str(workspace), "category": "swarm",
+                     "parent": operator_parent(str(workspace))}
+    journal.append(**review_stream, expected_tail=0, command="open", kind="batch.opened",
+                   body={"operator_submission": {"version": 1, "sha256": digest}, "items": ["one", "two"]})
     try:
         with TemporaryDirectory(prefix="wairu-job-socket-") as directory, ExitStack() as stack:
             endpoint = Path(directory) / "host.sock"
@@ -67,6 +75,7 @@ def test_avui_follows_exact_job_bytes_and_notices_across_listener_loss(tmp_path)
                         await client.stop_job(turn, identifier, conversation=True)
                     assert denied.value.error["code"] == "forbidden"
                     assert (await client.job_completions(turn, conversation=True))["next_after"] == 0
+                    assert (await client.review_completions(turn, conversation=True))["next_after"] == 0
 
             asyncio.run(baseline())
 
@@ -78,6 +87,10 @@ def test_avui_follows_exact_job_bytes_and_notices_across_listener_loss(tmp_path)
             def replace_listener():
                 nonlocal successor
                 successor = stack.enter_context(local_host(workspace, owner_home, endpoint))
+                journal.append(
+                    **review_stream, expected_tail=1, command="first", kind="member.result",
+                    body={"generation": 1, "ordinal": 1, "result": {"ok": True, "summary": "private finding"}},
+                )
                 (workspace / "release-job").touch()
                 return b""
 
@@ -93,13 +106,20 @@ def test_avui_follows_exact_job_bytes_and_notices_across_listener_loss(tmp_path)
                     (b"Waiting for job output", replace_listener),
                     ("😀 second stdout".encode(), b"\x1b"),
                     (b"Run the build.", b"/notices\r"),
-                    (b"Job exited", b"\x11"),
+                    (b"Job exited", b""),
+                    (b"Reviewer 1 completed", b"\x11"),
                 ],
                 cwd=workspace, dimensions=(26, 100), line_input=False,
             )
             assert successor is not None
 
             controlled = jobs.start([PYTHON, "-c", "import time; time.sleep(30)"], timeout_seconds=10)["job_id"]
+            unbound = ProcessJobs(journal, workspace, "other-conversation")
+            unbound_id = unbound.start([PYTHON, "-c", "pass"], label=f"Swarm review {batch}",
+                                       swarm_review={"batch": batch, "sha256": "b" * 64})["job_id"]
+            journal.append(**review_stream, expected_tail=2, command="resumed", kind="batch.resumed", body={"generation": 2})
+            journal.append(**review_stream, expected_tail=3, command="second", kind="member.result",
+                           body={"generation": 2, "ordinal": 2, "result": {"ok": False, "recovery_state": "pending"}})
 
             async def replay():
                 async with ready_socket(successor, endpoint, workspace) as client:
@@ -111,6 +131,19 @@ def test_avui_follows_exact_job_bytes_and_notices_across_listener_loss(tmp_path)
                     [row] = replayed["records"]
                     assert (row["id"], row["sequence"], row["returncode"]) == (identifier, 1, 5)
                     assert not (await client.job_completions(turn, conversation=True, after=1))["records"]
+                    reviews = await client.review_completions(turn, conversation=True, after=0, limit=1)
+                    [review] = reviews["records"]
+                    assert review == {"sequence": reviews["next_after"], "job_id": identifier, "batch_id": batch,
+                                      "member": 1, "generation": 1, "state": "completed"}
+                    assert reviews["has_more"]
+                    second_review = await client.review_completions(turn, conversation=True, after=reviews["next_after"])
+                    [review] = second_review["records"]
+                    assert (review["member"], review["generation"], review["state"]) == (2, 2, "needs_recovery")
+                    assert not second_review["has_more"]
+                    assert not (await client.review_completions(foreign, conversation=True, after=0))["records"]
+                    with pytest.raises(JobCursorError) as stale:
+                        jobs.review_completions(second_review["through"] + 1)
+                    assert stale.value.through == second_review["through"]
                     with pytest.raises(HostError) as wrong:
                         await client.read_job(foreign, identifier, conversation=True)
                     assert wrong.value.error["code"] == "job_unavailable"
@@ -123,6 +156,7 @@ def test_avui_follows_exact_job_bytes_and_notices_across_listener_loss(tmp_path)
                 assert settled(jobs, controlled)["state"] == "cancelled"
             finally:
                 jobs.stop(controlled)
+                settled(unbound, unbound_id)
     finally:
         (workspace / "release-job").touch()
         settled(jobs, identifier)

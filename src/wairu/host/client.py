@@ -24,6 +24,7 @@ from wairu.host.artifacts import (
 from wairu.host.protocol import MAJOR, MAX_FRAME, MAX_VIEW_BYTES, MINOR, VIEW_CHUNK, HostError
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, COMPLETION_LIMIT, STREAMS
+from wairu.sessions.swarm_job_notices import REVIEW_STATES
 from wairu.sessions.swarm_usage import SWARM_USAGE
 from wairu.sessions.tool_artifacts import TRANSFER_CHUNK, TURN_LIMIT
 
@@ -46,6 +47,9 @@ def _validate_job(row, identifier=None):
         or not isinstance(row.get("label"), str) or not isinstance(row.get("owner"), str)
         or any(type(row.get(key)) is not int or row[key] < 0 for key in ("stdout_bytes", "stderr_bytes"))
         or (row.get("returncode") is not None and type(row["returncode"]) is not int)
+        or ("swarm_batch" in row and (
+            not isinstance(row["swarm_batch"], str) or not _HANDLE.fullmatch(row["swarm_batch"])
+        ))
         or ("attachment" in row and (
             row["attachment"] not in ("foreground", "detached")
             or not isinstance(row.get("turn_id"), str) or not _HANDLE.fullmatch(row["turn_id"])
@@ -365,6 +369,31 @@ class HostClient:
             _validate_job(row)
             if row["state"] not in _TERMINAL_JOBS or row.get("sequence") != sequence:
                 raise HostConnectionError("Invalid job completion order")
+        return reply
+
+    async def review_completions(self, turn_id, *, conversation=False, after=None, limit=COMPLETION_LIMIT):
+        args = _job_scope(turn_id, conversation)
+        if after is not None:
+            args["after"] = after
+        reply = await self.call("job.review-completions", **args, limit=limit)
+        rows, cursor, through = (reply.get(key) for key in ("records", "next_after", "through"))
+        baseline = through if after is None else after
+        if (type(cursor) is not int or type(through) is not int or not 0 <= baseline <= cursor <= through
+                or not isinstance(rows, list) or len(rows) > limit or reply.get("has_more") is not (cursor < through)
+                or (after is None and rows) or (not rows and cursor != through)):
+            raise HostConnectionError("Invalid reviewer completion cursor")
+        position = baseline
+        for row in rows:
+            if (not isinstance(row, dict) or row.keys() != {"sequence", "job_id", "batch_id", "generation", "member", "state"}
+                    or type(row["sequence"]) is not int or not position < row["sequence"] <= cursor
+                    or any(not isinstance(row[key], str) or not _HANDLE.fullmatch(row[key]) for key in ("job_id", "batch_id"))
+                    or not isinstance(row["state"], str) or row["state"] not in REVIEW_STATES
+                    or type(row["member"]) is not int or not 1 <= row["member"] <= 128
+                    or type(row["generation"]) is not int or row["generation"] < 1):
+                raise HostConnectionError("Invalid reviewer completion receipt")
+            position = row["sequence"]
+        if position != cursor:
+            raise HostConnectionError("Invalid reviewer completion page boundary")
         return reply
 
     async def submit_turn(self, anchor_turn_id: str, command_id: str, *, at: int, text: str) -> dict[str, Any]:

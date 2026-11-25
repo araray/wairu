@@ -68,6 +68,7 @@ class ProcessJobs:
     """Store job facts next to the session journal in a separate SQLite database."""
 
     def __init__(self, journal: SessionJournal, workspace: Path | str, owner: str | None = None):
+        self.session_journal = journal
         self.journal = SessionJournal(journal.path.parent / "process-jobs")
         self.workspace = str(Path(workspace).resolve())
         self.owner = owner
@@ -377,6 +378,13 @@ class ProcessJobs:
         cursor = rows[-1]["sequence"] if rows else through
         return {"records": [{**self._view(row), "sequence": row["sequence"]} for row in rows],
                 "next_after": cursor, "through": through, "has_more": cursor < through}
+
+    def review_completions(self, after=None, limit=COMPLETION_LIMIT):
+        from wairu.sessions.swarm_job_notices import review_completions
+
+        if self.owner is None:
+            raise JobError("A review completion cursor belongs to one conversation")
+        return review_completions(self.session_journal, self, after, limit)
 
     def read(self, job_id, stream, offset, limit):
         if not isinstance(stream, str) or stream not in STREAMS:

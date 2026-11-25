@@ -631,6 +631,7 @@ class WairuAcp:
         self.inbox_monitor = None
         self.noticed_followups = {}
         self.job_notices = {}
+        self.review_notices = {}
         self.goal_drivers = {}
         self.goal_notices = False
         self.closing = False
@@ -933,12 +934,14 @@ class WairuAcp:
             return
         from wairu.host.job_access import JobNotices
 
-        notices = self.job_notices[session_id] = JobNotices()
-        try:
-            tip = await self._job_access(session_id).completions(None)
-        except (OSError, ValueError, sqlite3.Error):
-            return
-        notices.cursor = tip["next_after"]
+        self.job_notices[session_id] = JobNotices()
+        self.review_notices[session_id] = JobNotices(reviewers=True)
+        access = self._job_access(session_id)
+        for notices in (self.job_notices[session_id], self.review_notices[session_id]):
+            try:
+                await notices.prime(access)
+            except (OSError, ValueError, sqlite3.Error):
+                continue
 
     async def _job_notice(self, session_id, row):
         from wairu.host.job_access import job_notice
@@ -953,16 +956,30 @@ class WairuAcp:
             return True
         return False
 
+    async def _review_notice(self, session_id, row):
+        from wairu.host.job_access import review_notice
+
+        if session_id in self.sessions and not self.closing:
+            await self.connection.session_update(session_id, SessionUpdateNotice(
+                severity="info",
+                title=review_notice(row),
+                field_meta={"wairu.dev/swarmReviewCompletion": row} if row is not None else None,
+            ))
+            return True
+        return False
+
     async def _watch_inbox(self):
         # Advisory only. Prompt and load handlers read the durable queue again.
         while True:
             await asyncio.sleep(1)
             for session_id in tuple(self.sessions):
-                if notices := self.job_notices.get(session_id):
-                    try:
-                        await notices.poll(self._job_access(session_id), partial(self._job_notice, session_id))
-                    except (OSError, ValueError, RequestError, sqlite3.Error):
-                        continue
+                access = self._job_access(session_id)
+                for monitors, display in ((self.job_notices, self._job_notice), (self.review_notices, self._review_notice)):
+                    if notices := monitors.get(session_id):
+                        try:
+                            await notices.poll(access, partial(display, session_id))
+                        except (OSError, ValueError, RequestError, sqlite3.Error):
+                            continue
             for session_id in tuple(self.sessions - self.active.keys()):
                 try:
                     answer = await self._next_background(session_id)
