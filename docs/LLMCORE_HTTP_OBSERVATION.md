@@ -161,3 +161,18 @@ All 720 paired captures contained the expected records and response byte
 counts. The newer recorder improved the median trial p95 by 4.3% relative to
 the earlier recorder. This comparison measures the change in the recording
 path under a constant capture mode.
+
+The full 1,080-turn run at `a7185a6` compared all three capture modes. The
+metadata mode met the 5% p95 overhead target in two trials. The third still
+exceeded it.
+
+| Trial | Disabled closed-turn p95 | Metadata closed-turn p95 | Metadata overhead | Private-body closed-turn p95 |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 637.3 ms | 666.3 ms | 4.5% | 726.7 ms |
+| 2 | 602.9 ms | 617.3 ms | 2.4% | 774.3 ms |
+| 3 | 581.0 ms | 679.3 ms | 16.9% | 746.1 ms |
+
+All 720 traces and 720 retained body directions passed the fixture checks.
+Peak client RSS was 471 MiB with either metadata or capture disabled, and
+475 MiB with body retention. The repeat demonstrates lower recording cost
+in the paired comparison and leaves the sustained p95 gate open.
