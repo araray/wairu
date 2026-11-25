@@ -59,3 +59,19 @@ proposal or automatic resend. The SDK and HTTP transports share the same
 normalizer. Chat Completions uses llmcore's native terminal-choice validation.
 The fixture verifies both Responses transports, the buffered profile and
 all three failures through the installed Wairu entry point.
+
+## Reasoning effort on recorded streams
+
+The local stream capability check accepts a target containing an exact
+configured instance and model. It checks the loaded adapter without invoking
+route planning or creating a provider. An explicit effort on a recorded
+stream requires that target and the same adapter at dispatch. The explicit
+target bypasses default pools and classifiers. Routing hints that can change
+the target keep the buffered path.
+
+The recorded request keeps its selected effort across tool feedback rounds
+and recovery. The OpenAI adapter sends an explicitly selected effort without
+applying learned parameter rewrites. An upstream rejection leaves the
+original attempt pending for inspection. The fixtures exercise the exact
+effort after a restart, a competing default pool and a rejection that would
+otherwise have retried at another level.

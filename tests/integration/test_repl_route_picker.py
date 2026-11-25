@@ -687,9 +687,16 @@ async def test_reasoning_effort_reaches_each_tool_round(tmp_path, monkeypatch, r
     def with_reasoning(body, answer):
         mime, payload = original_completion(body, answer)
         if isinstance(answer, tuple):
-            reply = json.loads(payload)
-            reply["choices"][0]["message"]["reasoning_content"] = "Fixture reasoning for the retained tool request."
-            payload = json.dumps(reply)
+            reasoning = "Fixture reasoning for the retained tool request."
+            if body.get("stream"):
+                first, rest = payload.split("\n\n", 1)
+                reply = json.loads(first.removeprefix("data: "))
+                reply["choices"][0]["delta"]["reasoning_content"] = reasoning
+                payload = f"data: {json.dumps(reply)}\n\n{rest}"
+            else:
+                reply = json.loads(payload)
+                reply["choices"][0]["message"]["reasoning_content"] = reasoning
+                payload = json.dumps(reply)
         return mime, payload
 
     monkeypatch.setattr(replacement, "completion", with_reasoning)
@@ -705,7 +712,18 @@ async def test_reasoning_effort_reaches_each_tool_round(tmp_path, monkeypatch, r
         await session.initialize()
         try:
             if record:
-                assert session._llmcore.can_record_tool_stream("fixture")
+                client = session._llmcore
+                model = "deepseek-v4-flash"
+                assert client.can_record_tool_stream("fixture")
+                assert client.can_record_tool_stream("fixture", target=f"fixture:{model}#fixture", model_name=model)
+                assert not client.can_record_tool_stream("fixture", target=f"fixture:{model}", model_name=model)
+                assert not client.can_record_tool_stream("fixture", target=f"fixture:{model}#missing", model_name=model)
+                assert not client.can_record_tool_stream("fixture", target=f"fixture:other#fixture", model_name=model)
+                pin = await client.get_session_input_pin(session.llmcore_session_id)
+                with pytest.raises(ValueError, match="Recorded effort requires one pinned provider instance and model"):
+                    await client.chat(message="Do not send this.", session_id=session.llmcore_session_id, stream=True,
+                                      effort="max", session_input_pin=pin, completion_key="0" * 32)
+                assert not fake.requests
             assert effort_choices(session, "fixture", "deepseek-v4-flash") == ("default", "none", "high", "max")
             selected = await apply_route(session, effort="max")
             assert selected.effort == "max"
@@ -717,7 +735,7 @@ async def test_reasoning_effort_reaches_each_tool_round(tmp_path, monkeypatch, r
     assert fake.failures == []
     assert len(fake.requests) == 2
     for request in fake.requests:
-        assert request["body"].get("stream") is not True
+        assert (request["body"].get("stream") is True) is record
         assert request["body"]["model"] == "deepseek-v4-flash"
         assert request["body"]["thinking"] == {"type": "enabled"}
         assert request["body"]["reasoning_effort"] == "max"
@@ -733,6 +751,7 @@ async def test_reasoning_effort_reaches_each_tool_round(tmp_path, monkeypatch, r
         assert receipts.opened["options"]["manual_route"] is True
         assert receipts.opened["options"]["effort"] == "max"
         assert len({step["runtime"] for step in receipts.steps.values()}) == 1
+        assert [step["stream_finish_reason"] for step in receipts.steps.values()] == ["tool_calls", "stop"]
 
 
 def picker_session(monkeypatch):

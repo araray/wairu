@@ -3487,12 +3487,18 @@ class ToolDispatcher:
         # llmcore uses the same adapter predicate for terminal text and tool receipts.
         preview = getattr(self._llmcore, "can_record_tool_stream", None)
         route = options.get("route_options") or {}
+        if not callable(preview) or any(
+            route.get(key) is not None for key in ("pool", "lane", "profile", "complexity", "routing")
+        ):
+            return False
+        provider = options.get("provider") or self._provider
+        target = route.get("target")
+        if target is not None and _accepts_kwarg(preview, "target") and _accepts_kwarg(preview, "model_name"):
+            model = options.get("model") or self._model
+            return preview(provider, target=target, model_name=model) is True
         return (
-            callable(preview)
-            and not any(route.get(key) is not None for key in (
-                "pool", "lane", "profile", "complexity", "effort", "reasoning_effort", "routing",
-            ))
-            and preview(options.get("provider") or self._provider) is True
+            route.get("effort") is None and route.get("reasoning_effort") is None
+            and preview(provider) is True
         )
 
     async def _initial_provider_input(self, receipts):

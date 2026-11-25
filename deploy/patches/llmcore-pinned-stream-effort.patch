@@ -1,0 +1,95 @@
+--- a/src/llmcore/api.py
++++ b/src/llmcore/api.py
+@@ -1760,8 +1760,18 @@
+                 or (stream and native_search)
+             ):
+                 raise ValueError("Saved completions require pinned, persistent chat with retained tools and a supported transport")
++        effort_provider = None
++        if stream and completion_key is not None and not guarded_stream and (
++            effort is not None or provider_kwargs.get("reasoning_effort") is not None
++        ):
++            effort_provider = self._recorded_stream_provider(target, provider_name, model_name)
++            if effort_provider is None or any(
++                value is not None for value in (pool, lane, profile, complexity, routing)
++            ):
++                raise ValueError("Recorded effort requires one pinned provider instance and model")
+         if keyed_tool_stream and (
+-            any(value is not None for value in (pool, lane, profile, complexity, effort, routing))
++            any(value is not None for value in (pool, lane, profile, complexity, routing))
++            or (effort is not None and effort_provider is None)
+             or (target is None and self._uses_default_routing(self._routing_manager.settings))
+         ):
+             raise ValueError("A recorded tool stream requires a direct configured route")
+@@ -1845,6 +1855,8 @@
+             actual_model = model_name or active_provider.default_model
+
+         stream_receipt = stream and completion_key is not None and self._can_seal_native_stream(active_provider)
++        if effort_provider is not None and (not stream_receipt or active_provider is not effort_provider):
++            raise ValueError("The original pinned effort route cannot save a stream receipt")
+         if keyed_tool_stream and not stream_receipt:
+             raise ValueError("A recorded tool stream requires an adapter with terminal stream receipts")
+         if guarded_stream:
+@@ -2461,8 +2473,32 @@
+     def _uses_default_routing(settings: RoutingSettings) -> bool:
+         return bool(settings.enabled and (settings.default_pool or settings.default_lane or settings.classifier_chain))
+
+-    def can_record_tool_stream(self, provider_name: str | None = None) -> bool:
+-        """Check the direct route used by ordinary chat, without planning or dispatching."""
++    def _recorded_stream_provider(
++        self, target: str | None, provider_name: str | None, model_name: str | None,
++    ) -> BaseProvider | None:
++        if target is None:
++            return None
++        try:
++            pinned = Target.parse(target)
++        except (AttributeError, TypeError, ValueError):
++            return None
++        if (
++            not pinned.instance or not pinned.model or pinned.params
++            or (provider_name and provider_name != pinned.instance)
++            or (model_name and model_name != pinned.model)
++            or pinned.instance not in self._provider_manager.get_available_providers()
++        ):
++            return None
++        provider = self._provider_manager.get_provider(pinned.instance)
++        return provider if pinned.provider in (pinned.instance, adapter_name(provider)) else None
++
++    def can_record_tool_stream(
++        self, provider_name: str | None = None, *, target: str | None = None, model_name: str | None = None,
++    ) -> bool:
++        """Check direct stream receipts without planning, dispatching or provisioning a target."""
++        if target is not None:
++            provider = self._recorded_stream_provider(target, provider_name, model_name)
++            return provider is not None and self._can_seal_native_stream(provider)
+         return (
+             not self._uses_default_routing(self._routing_manager.settings)
+             and self._can_seal_native_stream(self._provider_manager.get_provider(provider_name))
+--- a/src/llmcore/providers/openai_provider.py
++++ b/src/llmcore/providers/openai_provider.py
+@@ -1169,10 +1169,15 @@
+             # parameter this provider does not know.
+             raise ValueError(f"Unsupported parameter '{unknown[0]}' for OpenAI provider.")
+         stream_options = {"verify_stream_terminal": True} if verify_stream_terminal else {}
+-        attempts = 3 if self._adaptive_params else 1
++        reasoning = kwargs.get("reasoning")
++        exact_effort = verify_stream_terminal and (
++            kwargs.get("effort") is not None or kwargs.get("reasoning_effort") is not None
++            or (isinstance(reasoning, Mapping) and reasoning.get("effort") is not None)
++        )
++        attempts = 3 if self._adaptive_params and not exact_effort else 1
+         last_error: ProviderError | None = None
+         for _attempt in range(attempts):
+-            call_kwargs = self._apply_model_rules(model_name, dict(kwargs))
++            call_kwargs = dict(kwargs) if exact_effort else self._apply_model_rules(model_name, dict(kwargs))
+             use_responses = self._use_responses(model_name, call_kwargs, context, prefer)
+             try:
+                 if use_responses:
+@@ -1197,7 +1202,7 @@
+                 raise
+             except ProviderError as exc:
+                 last_error = exc
+-                if not self._learn_from_error(model_name, exc, call_kwargs, use_responses):
++                if exact_effort or not self._learn_from_error(model_name, exc, call_kwargs, use_responses):
+                     raise
+         assert last_error is not None
+         raise last_error

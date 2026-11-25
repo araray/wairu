@@ -69,13 +69,17 @@ def responses_completion(body, answer, *, truncate_edit=False, stream_fault=None
 
 
 class ResponsesCodingScript(replacement.CodingScript):
-    def __init__(self, workspace, *, stream=False):
+    def __init__(self, workspace, *, stream=False, effort=None, reject_effort=False):
         super().__init__("wairu", workspace)
         self.stream = stream
+        self.effort = effort
+        self.reject_effort = reject_effort
 
     def answer(self, body):
         if bool(body.get("stream")) is not self.stream or body.get("store") is not False or body.get("previous_response_id"):
             raise ValueError("Unexpected transport or server storage in the Responses request")
+        if (body.get("reasoning") or {}).get("effort") != self.effort:
+            raise ValueError("The request did not use the selected reasoning effort")
         items = body["input"]
         for call_id, (name, arguments) in zip(self.call_ids[:len(self.checks)], self.steps):
             positions = [index for index, row in enumerate(items)
@@ -101,7 +105,13 @@ class ResponsesCodingScript(replacement.CodingScript):
                 messages.append({"role": "tool", "tool_call_id": item["call_id"], "content": item["output"]})
             elif "role" in item:
                 messages.append(item)
-        return super().answer({**body, "messages": messages})
+        answer = super().answer({**body, "messages": messages})
+        if self.reject_effort and len(self.checks) == 2:
+            return replacement.HttpFailure(400, {
+                "type": "invalid_request_error", "code": "unsupported_value",
+                "message": f"Unsupported value: 'high' is not supported with the '{MODEL}' model. Supported values are: 'low'.",
+            })
+        return answer
 
 
 def configure_responses(root, endpoint, *, stream=False, transport="sdk"):
@@ -113,7 +123,7 @@ def configure_responses(root, endpoint, *, stream=False, transport="sdk"):
         'default_provider="deepseek"', 'default_provider="unavailable-startup"',
     ).replace('[providers.deepseek]', '[providers.openai]').replace(
         f'api_key="{replacement.KEY}"\n', "",
-    ).replace('thinking="disabled"', f'responses_api="auto"\ntransport="{transport}"').replace(
+    ).replace('thinking="disabled"', f'responses_api="auto"\ntransport="{transport}"\nparam_policy="adapt"').replace(
         "[wairu.protocol]\n", f"[wairu.protocol]\nstream_tools={str(stream).lower()}\n",
     ) + (
         '\n[wairu.interactive]\nrecord_turns=true\ntui=true\ntui_backend="avui"\n'
@@ -161,9 +171,11 @@ def test_responses_stream_binds_interleaved_arguments_to_their_output_items(cros
     ]
 
 
-@pytest.mark.parametrize(("transport", "stream"), [("sdk", False), ("sdk", True), ("httpx", True)])
+@pytest.mark.parametrize(("transport", "stream", "effort"), [
+    ("sdk", False, None), ("sdk", True, None), ("sdk", True, "high"), ("httpx", True, "low"),
+])
 def test_installed_responses_replays_native_feedback_after_a_pending_approval_restart(
-    tmp_path, monkeypatch, transport, stream,
+    tmp_path, monkeypatch, transport, stream, effort,
 ):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
@@ -177,16 +189,21 @@ def test_installed_responses_replays_native_feedback_after_a_pending_approval_re
     executions = workspace / "verifier-count"
     replacement.seed(workspace, verifier_counter=executions)
     baseline = replacement.snapshot(workspace)
-    script = ResponsesCodingScript(workspace, stream=stream)
+    script = ResponsesCodingScript(workspace, stream=stream, effort=effort)
     captures = tmp_path / "traces"
     captures.mkdir()
     with replacement.serve(script, responses=responses_completion) as endpoint:
         env, profile = configure_responses(tmp_path, endpoint, stream=stream, transport=transport)
+        if effort == "high":
+            with profile.open("a") as config:
+                config.write('\n[routing]\nenabled=true\ndefault_pool="other"\n'
+                             '[routing.pools.other]\ntargets=["openai:gpt-4.1-mini#openai"]\n')
         command = [str(entry), "--config", str(profile)]
         with Peer([*command, "run", "--session", "owner", "--trace-dir", str(captures)],
                   env, workspace, 90, tmp_path / "before.log") as peer:
             peer.terminal(b"Enter sends")
-            peer.send(f"/model openai:{MODEL}\r".encode())
+            selection = f"/model openai:{MODEL}" + (f" --effort {effort}" if effort else "")
+            peer.send((selection + "\r").encode())
             peer.terminal(b"Route selected")
             peer.send(replacement.PROMPT.encode() + b"\r")
             peer.terminal(b"/allow 1")
@@ -219,6 +236,7 @@ def test_installed_responses_replays_native_feedback_after_a_pending_approval_re
     journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
     [turn] = journal.streams(str(workspace), "coding")
     events = journal.events(str(workspace), "coding", turn["id"])
+    assert events[0]["body"]["options"].get("effort") == effort
     assert sum(event["kind"] == "effect.started" for event in events) == 3
     attempts = [event["body"]["completion"] for event in events if event["kind"] == "attempt.started"]
     assert len(attempts) == 4
@@ -259,7 +277,7 @@ def test_incomplete_responses_edit_never_becomes_a_tool_proposal(tmp_path, monke
     assert [step["step"] for step in settled] == [0]
 
 
-@pytest.mark.parametrize("fault", ["disconnect", "conflict", "output-cap"])
+@pytest.mark.parametrize("fault", ["disconnect", "conflict", "output-cap", "reject-effort"])
 def test_streamed_responses_keep_an_unverified_edit_pending(tmp_path, monkeypatch, fault):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
@@ -271,7 +289,9 @@ def test_streamed_responses_keep_an_unverified_edit_pending(tmp_path, monkeypatc
     monkeypatch.setattr(replacement, "MODEL", MODEL)
     workspace = tmp_path / "checkout"
     replacement.seed(workspace)
-    script = ResponsesCodingScript(workspace, stream=True)
+    reject_effort = fault == "reject-effort"
+    script = ResponsesCodingScript(workspace, stream=True, effort="high" if reject_effort else None,
+                                   reject_effort=reject_effort)
     responder = partial(responses_completion, truncate_edit=fault == "output-cap", stream_fault=fault)
     with replacement.serve(script, responses=responder) as endpoint:
         env, profile = configure_responses(tmp_path, endpoint, stream=True)
@@ -279,8 +299,11 @@ def test_streamed_responses_keep_an_unverified_edit_pending(tmp_path, monkeypatc
         with Peer([*command, "run", "--session", "owner", "--provider", "openai", "--model", MODEL],
                   env, workspace, 60, tmp_path / "first.log") as peer:
             peer.terminal(b"Enter sends")
+            if reject_effort:
+                peer.send(f"/model openai:{MODEL} --effort high\r".encode())
+                peer.terminal(b"Route selected")
             peer.send(replacement.PROMPT.encode() + b"\r")
-            peer.terminal(b"provider_outcome_unknown")
+            peer.terminal(b"Unsupported value" if reject_effort else b"provider_outcome_unknown")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
         with Peer([*command, "--resume", "owner"], env, workspace, 60, tmp_path / "resume.log") as peer:

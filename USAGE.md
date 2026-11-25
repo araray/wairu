@@ -715,10 +715,11 @@ stream_tools = false
 
 Only text is shown while the provider assembles a tool call. The whole call
 group must be saved and validated before the first approval or effect. Direct
-feedback rounds reuse the saved calls and provider replay data. Buffered
-dispatch covers adapters without completion receipts, explicit reasoning
-effort and reactive context recovery. Guarded pools use their own admitted
-streaming profile.
+feedback rounds reuse the saved calls and provider replay data. A reasoning
+effort selected with `/model` or `/effort` can stream on a direct route with
+completion receipts. Wairu pins the provider instance, model and effort for
+that turn. Buffered dispatch covers adapters without completion receipts and
+reactive context recovery. Guarded pools use their own admitted streaming profile.
 
 If resume reports `provider_outcome_unknown`, inspect `turn show`. When it
 reports `provider_retry_eligible`, authorize a resend at the displayed
