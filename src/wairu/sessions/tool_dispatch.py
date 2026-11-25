@@ -547,8 +547,10 @@ def _legacy_search_names(tools) -> set[str]:
 
 
 def _historical_coding_catalogs(advertised, system_prompt, job_waits):
+    from wairu.plugins.builtin.jobs import PRE_MIXED_SWARM_DESCRIPTION
     from wairu.plugins.builtin.managed_jobs import PRE_ARTIFACT_START_DESCRIPTION, PRE_WORKSPACE_START_DESCRIPTION
     from wairu.plugins.registry import format_tool_for_prompt
+    from wairu.sessions.process_jobs import START_SWARM_REVIEW
 
     catalogs = [(advertised, system_prompt)]
     new_jobs = [td for td in advertised if td.name in SWARM_JOB_APPROVAL_TOOLS | {START_CODE_INDEX}
@@ -567,6 +569,18 @@ def _historical_coding_catalogs(advertised, system_prompt, job_waits):
                     prompt = before + after
             catalogs.append((prior, prompt))
             yield prior, prompt
+    for active, prompt in tuple(catalogs):
+        start = next((td for td in active if td.name == START_SWARM_REVIEW and _native_job_plugin(td, td.name)), None)
+        if start is None or "resume_agent_ids" not in start.parameters:
+            continue
+        old = replace(start, description=PRE_MIXED_SWARM_DESCRIPTION, parameters={
+            name: schema for name, schema in start.parameters.items()
+            if name not in {"resume_agent_ids", "role", "member_roles"}
+        })
+        prior = [old if td is start else td for td in active]
+        prompt = prompt.replace(format_tool_for_prompt(start), format_tool_for_prompt(old))
+        catalogs.append((prior, prompt))
+        yield prior, prompt
     for active, prompt in tuple(catalogs):
         start = next((td for td in active if td.name == START_MANAGED_JOB and _native_managed_plugin(td)), None)
         if start is None or "artifacts" not in start.parameters:

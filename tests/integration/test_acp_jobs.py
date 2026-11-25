@@ -85,6 +85,16 @@ def previous_swarm_wait_catalog(self, current_catalog=ProcessJobsPlugin.get_tool
 ProcessJobsPlugin.get_tools = previous_swarm_wait_catalog
 """
 
+_PRE_MIXED_SWARM_CATALOG = """
+from dataclasses import replace
+from wairu.plugins.builtin.jobs import PRE_MIXED_SWARM_DESCRIPTION, ProcessJobsPlugin
+def previous_review_catalog(self, current_catalog=ProcessJobsPlugin.get_tools):
+    return [replace(tool, description=PRE_MIXED_SWARM_DESCRIPTION,
+                    parameters={k:v for k,v in tool.parameters.items() if k not in ('resume_agent_ids', 'role', 'member_roles')})
+            if tool.name == 'start_swarm_review' else tool for tool in current_catalog(self)]
+ProcessJobsPlugin.get_tools = previous_review_catalog
+"""
+
 _BEFORE_FIRST_STEP = """
 import asyncio
 from pathlib import Path
@@ -321,6 +331,8 @@ async def test_recover_approved_swarm_job_from_the_original_turn(plan_host, stag
     model.answer = answer
     editor = EditorClient(workspace)
     barrier = {"after-approval": _INDEX_APPROVED, "before-admission": _SWARM_APPROVED, "after-admission": _CUT}[stage]
+    if stage == "before-admission":
+        barrier = _PRE_MIXED_SWARM_CATALOG + barrier
     async with acp.spawn_agent_process(
         editor, PYTHON, "-c", barrier, *command[1:], "acp", cwd=workspace, env=env, use_unstable_protocol=True,
     ) as (connection, process):

@@ -1171,6 +1171,15 @@ share the same reader scope and budget. The chat tool follows reviewers from
 that conversation's background jobs. Use `wairu swarm follow` with a stable
 reviewer ID to follow a reviewer from the shell.
 
+To continue reviewers and add fresh ones in the same background job, pass
+`resume_agent_ids` alongside `items` and `prompt_template` to `start_swarm_review`.
+For independent assignments use `prompt_template: "{{item}}"` and put each
+assignment in `items`. Continued reviewers appear first. The whole batch uses
+their original reader scope and budget. Fresh reviewers can use a different
+configured model and a Grimoire `role` or one `member_roles` entry per fresh
+item. Use `null` for an ordinary reviewer. Approval shows the pinned role
+revisions. `wairu swarm roles` lists the configured review roles.
+
 To use a [named roster](#reuse-named-swarm-workers), set `"preset": "audit"`
 in the manifest or pass `--preset audit` on the command line. Use `worker` for
 one profile across all fresh items or `member_workers` for one name per item,

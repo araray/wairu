@@ -17,9 +17,12 @@ from wairu.sessions.swarm_job_results import wait_for_swarm
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_submissions import operator_manifest
 
+REGRESSION = "wairu/subagents/roles/regression"
+
 
 @pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
-async def test_scoped_follow_up_keeps_worker_history_and_rejects_a_moved_source(plan_host):
+@pytest.mark.parametrize("mixed", [False, True], ids=["follow-only", "mixed"])
+async def test_scoped_follow_up_keeps_worker_history_and_rejects_a_moved_source(plan_host, mixed):
     workspace, connect, model, transport, command, env = plan_host
     profile = Path(command[-1])
     config = await asyncio.to_thread(profile.read_text)
@@ -39,10 +42,13 @@ async def test_scoped_follow_up_keeps_worker_history_and_rejects_a_moved_source(
     native_assignment = "Recheck your earlier native file read."
     cli_assignment = "Check your saved recheck once more."
     stale_assignment = "This obsolete follow-up must not reach a reviewer."
+    fresh = "Review Gamma for regression coverage."
+    refused_fresh = "This obsolete fresh assignment must stay undispatched."
     first_finding = "Alpha verified the file."
     admitted, worker_requests = {}, []
     reviewed, proceed = asyncio.Event(), asyncio.Event()
     agent = None
+    follow_tool = "start_swarm_review" if mixed else "follow_swarm_review"
 
     def answer(body):
         messages = body["messages"]
@@ -58,8 +64,13 @@ async def test_scoped_follow_up_keeps_worker_history_and_rejects_a_moved_source(
         for prompt, wire, assignment in ((follow, "follow", native_assignment), (foreign, "foreign", native_assignment),
                                          (stale, "stale", stale_assignment)):
             if last.endswith(prompt):
-                assert agent and "follow_swarm_review" in names
-                return wire, "follow_swarm_review", {"resume_agent_ids": {agent: assignment}}
+                assert agent and follow_tool in names
+                args = {"resume_agent_ids": {agent: assignment}}
+                if mixed:
+                    args.update(description="Continue Alpha and test a fresh reviewer", prompt_template="{{item}}",
+                                items=[refused_fresh if wire == "stale" else fresh],
+                                model=f"deepseek:{transport.MODEL}", member_roles=[REGRESSION])
+                return wire, follow_tool, args
         for wire in ("stale", "foreign", "follow", "start"):
             if len(feedback := transport.native_feedback(messages, wire)) == 2:
                 if wire == "foreign":
@@ -70,9 +81,16 @@ async def test_scoped_follow_up_keeps_worker_history_and_rejects_a_moved_source(
                 return "Review job admitted."
 
         worker_requests.append(last)
-        assert model.requests[-1]["path"] == "/review/v1/chat/completions" and body["model"] == transport.MODEL
         assert names == {"read_file_lines"}
         assert all(prompt not in json.dumps(messages) for prompt in (original, follow, stale, foreign))
+        assert body["model"] == transport.MODEL
+        if last == f"Task: {fresh}":
+            assert model.requests[-1]["path"] == "/v1/chat/completions"
+            assert not transport.native_feedback(messages, "source")
+            assert first_finding not in json.dumps(messages)
+            assert "Trace the changed behavior from an existing caller" in messages[0]["content"]
+            return "Gamma checked regression coverage. GOAL_COMPLETE"
+        assert refused_fresh not in last and model.requests[-1]["path"] == "/review/v1/chat/completions"
         if last == "Task: Inspect Beta.":
             return "Beta finished. GOAL_COMPLETE"
         if last == "Task: Inspect Alpha.":
@@ -94,7 +112,7 @@ async def test_scoped_follow_up_keeps_worker_history_and_rejects_a_moved_source(
         hold = False
 
         async def request_permission(self, session_id, tool_call, options, **kwargs):
-            if self.hold and tool_call.title == "follow_swarm_review":
+            if self.hold and tool_call.title == follow_tool:
                 reviewed.set()
                 await proceed.wait()
             return await super().request_permission(session_id, tool_call, options, **kwargs)
@@ -125,6 +143,14 @@ async def test_scoped_follow_up_keeps_worker_history_and_rejects_a_moved_source(
         [source] = opening["continuations"]
         assert source["source_id"] == agent and source["generation"] == 1
         assert opening["policy"]["readers"] == {"read_file_lines": [str(workspace)]}
+        if mixed:
+            [current, newcomer] = read_swarm(journal, str(workspace), successor["batch_id"])["members"]
+            assert current["agent_id"] == agent and "role" not in current
+            assert newcomer["agent_id"] == f"{successor['batch_id']}/2"
+            role = newcomer["role"]
+            assert role["id"] == REGRESSION and newcomer["result"]["summary"] == "Gamma checked regression coverage."
+            preview = json.loads(editor.permissions[-1].content[0].content.text)
+            assert preview["role_revisions"] == {REGRESSION: f"{REGRESSION}@{role['sha256']}"}
 
         editor.hold = True
         waiting = asyncio.create_task(_prompt(connection, session, stale))
@@ -145,7 +171,7 @@ async def test_scoped_follow_up_keeps_worker_history_and_rejects_a_moved_source(
         refused = admitted["stale"]
         assert (await asyncio.to_thread(settled, jobs, refused["job_id"]))["returncode"] != 0
         assert operator_manifest(journal, str(workspace), refused["batch_id"]) is None
-        assert not any(stale_assignment in call for call in worker_requests)
+        assert not any(stale_assignment in call or refused_fresh in call for call in worker_requests)
         [current] = read_swarm(journal, str(workspace), cli_admission["batch_id"])["members"]
         assert current["agent_id"] == agent and current["result"]["summary"] == "Alpha preserved both review turns."
 
@@ -156,4 +182,4 @@ async def test_scoped_follow_up_keeps_worker_history_and_rejects_a_moved_source(
         code, timeout, _, stderr = await asyncio.to_thread(cli, "Changed follow-up")
         assert code != 0 and not timeout and b"different swarm submission" in stderr
 
-    assert [request.title for request in editor.permissions] == ["start_swarm_review", "follow_swarm_review", "follow_swarm_review"]
+    assert [request.title for request in editor.permissions] == ["start_swarm_review", follow_tool, follow_tool]

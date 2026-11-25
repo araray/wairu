@@ -24,6 +24,12 @@ from wairu.sessions.process_jobs import (
 job_binding: ContextVar[str | None] = ContextVar("background_job_binding", default=None)
 job_wait_steering: ContextVar[Callable[[], bool] | None] = ContextVar("job_wait_steering", default=None)
 
+PRE_MIXED_SWARM_DESCRIPTION = (
+    "Propose two or more independent read-only background reviews. Put {{item}} in the prompt "
+    "template. Choose one configured INSTANCE:MODEL or a member_models list, or inherit the serving model. "
+    "After approval, use the returned job ID with wait_swarm. The reviews can outlive this turn."
+)
+
 
 class ProcessJobsPlugin(WairuPlugin):
     name = "jobs"
@@ -168,9 +174,11 @@ class ProcessJobsPlugin(WairuPlugin):
         return await asyncio.to_thread(launch.start, jobs, job_id=job_binding.get())
 
     @tool(
-        description="Propose two or more independent read-only background reviews. Put {{item}} in the prompt "
-        "template. Choose one configured INSTANCE:MODEL or a member_models list, or inherit the serving model. "
-        "After approval, use the returned job ID with wait_swarm. The reviews can outlive this turn.",
+        description="Propose independent read-only background reviews. Put {{item}} in the prompt template. "
+        "Use two or more fresh items, or combine one or more fresh items with resume_agent_ids from wait_swarm. "
+        "Continued reviewers come first and keep their history and route. For fresh items choose one configured "
+        "INSTANCE:MODEL or member_models, and optionally one Grimoire role or member_roles in item order. "
+        "A null member role uses the ordinary reviewer. After approval, use the job ID with wait_swarm.",
         requires_approval=True,
         risk_level="high",
         execution_target="local",
@@ -178,6 +186,8 @@ class ProcessJobsPlugin(WairuPlugin):
     async def start_swarm_review(
         self, description: str, prompt_template: str, items: list[str],
         model: str | None = None, member_models: list[str] | None = None,
+        resume_agent_ids: dict[str, str] | None = None,
+        role: str | None = None, member_roles: list[str | None] | None = None,
     ) -> dict:
         raise JobError("A background swarm launch requires its recorded Lite approval")
 
