@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import math
 import secrets
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
@@ -16,6 +18,7 @@ from wairu.sessions.trace_http import HttpProjection, http_fields
 from wairu.sessions.trace_provider import provider_fields
 
 _active: ContextVar[ThrottleProbe | None] = ContextVar("recorded_throttle_probe", default=None)
+logger = logging.getLogger(__name__)
 
 
 class ThrottleProbe:
@@ -126,7 +129,9 @@ def throttle_observation_options(method, options):
     return {**options, "attempt_context": policy, "attempt_observer": observe_attempt}
 
 
-async def wait_for_throttle_retry(retry_at_ms: int, policy: RetryPolicy) -> None:
+async def wait_for_throttle_retry(
+    retry_at_ms: int, policy: RetryPolicy, *, on_wait: Callable[[str], None] | None = None,
+) -> None:
     from wairu.sessions.coding_receipts import UnsettledTurn
 
     # Check the wall-clock deadline again after a wake or clock adjustment.
@@ -135,6 +140,12 @@ async def wait_for_throttle_retry(retry_at_ms: int, policy: RetryPolicy) -> None
             raise UnsettledTurn(
                 "provider_rate_limited", f"Provider cooldown has {math.ceil(delay):,} seconds left. Resume after it expires.",
             )
+        if on_wait is not None:
+            try:
+                on_wait(f"Provider cooldown · {throttle_retry_status(retry_at_ms)}")
+            except Exception as exc:
+                logger.debug("Provider cooldown notice unavailable (%s)", type(exc).__name__)
+            on_wait = None
         await asyncio.sleep(delay)
 
 

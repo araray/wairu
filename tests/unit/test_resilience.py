@@ -111,13 +111,27 @@ async def test_long_recorded_cooldown_parks_until_the_saved_deadline(monkeypatch
     from wairu.sessions import recorded_throttle as throttle
     from wairu.sessions.coding_receipts import UnsettledTurn
 
+    notices = []
     now = 100
     monkeypatch.setattr(throttle, "time", SimpleNamespace(time=lambda: now))
     with pytest.raises(UnsettledTurn, match="90 seconds") as error:
-        await throttle.wait_for_throttle_retry(190_000, RetryPolicy())
+        await throttle.wait_for_throttle_retry(190_000, RetryPolicy(), on_wait=notices.append)
     assert error.value.state == "provider_rate_limited"
     now = 190
-    await throttle.wait_for_throttle_retry(190_000, RetryPolicy())
+    await throttle.wait_for_throttle_retry(190_000, RetryPolicy(), on_wait=notices.append)
+    assert notices == []
+
+    now, delays = 185, []
+
+    async def sleep(delay):
+        nonlocal now
+        delays.append(delay)
+        now = 187 if len(delays) == 1 else 190
+
+    monkeypatch.setattr(throttle, "asyncio", SimpleNamespace(sleep=sleep))
+    await throttle.wait_for_throttle_retry(190_000, RetryPolicy(), on_wait=notices.append)
+    assert delays == [5, 3]
+    assert notices == ["Provider cooldown · HTTP 429 · retry in 5s"]
 
 
 # =========================================================================

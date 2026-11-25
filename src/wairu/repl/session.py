@@ -1995,6 +1995,7 @@ class REPLSession:
                 # surface one-line tool-activity entries as tools execute.
                 on_token=self._on_stream_token if self.enable_tui else None,
                 on_tool_activity=self._on_tool_activity,
+                on_provider_wait=self._recorded_notice,
                 provider_attempts=self._provider_attempts,
                 undo_manager=self._undo_manager,
                 # F3: [wairu.hooks] pre/post-tool commands (None = disabled).

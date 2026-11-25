@@ -77,7 +77,10 @@ def _legacy_prefix_matches(prefix, expected):
 
 def _unconfirmed(turn):
     model_step = turn.inflight
-    if pending := turn.pending_provider_retry:
+    pending = turn.pending_provider_retry
+    # An owner-authorized resend can still leave the earlier outcome unknown.
+    # A proved no-send or HTTP rejection has no unknown model outcome.
+    if pending and pending.get("source") not in {"capacity_queue", "spend_ledger", "rate_limit"}:
         model_step = pending["step"]
     return {
         "model_step": model_step,

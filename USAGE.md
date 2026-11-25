@@ -778,10 +778,13 @@ with `history_changed` and leaves the session intact.
 An unbudgeted recorded Lite step on a direct native route can retry once
 after a confirmed HTTP 429. Wairu requires complete rejection evidence from
 llmcore and a verifiable original request. The retry keeps the original
-conversation input, tool results and transport. `/status` shows the cooldown,
-which honors `Retry-After` and survives a restart. A cooldown longer than the
-interactive wait limit leaves the turn pending. Resume it when the cooldown
-has elapsed. Partial responses and ambiguous delivery use normal recovery.
+conversation input, tool results and transport. The terminal announces an
+automatic retry while it waits. `/status` shows the remaining cooldown, which
+honors `Retry-After` across a restart. In AVUI, `/cancel` archives the turn and
+stops the scheduled retry. Completed edits and tool receipts are preserved.
+A cooldown longer than the interactive wait limit
+leaves the turn pending. Resume it when the cooldown has elapsed. Partial
+responses and ambiguous delivery use normal recovery.
 
 `benchmarks/replacement.py --cut post-edit-429` compares the public headless
 entry points against a loopback provider. After the model receives the edit

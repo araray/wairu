@@ -1368,6 +1368,7 @@ class ToolDispatcher:
             the dispatcher — ``"start"`` just before execution, then
             ``"success"``/``"error"``, or ``"denied"`` for approval-denied
             calls.  Sync or async; errors are swallowed (logged).
+        on_provider_wait: Optional callback for a recorded provider cooldown.
         undo_manager: Optional :class:`~wairu.sessions.undo.UndoManager`
             (F3).  When set, the pre-image of every executed mutating file
             tool (``patch_file``/``edit_file``/``write_file``) is
@@ -1425,6 +1426,7 @@ class ToolDispatcher:
         on_token: Optional[TokenCallback] = None,
         on_stream_preview: Callable[[str], None] | None = None,
         on_tool_activity: Optional[ToolActivityCallback] = None,
+        on_provider_wait: Callable[[str], None] | None = None,
         undo_manager: Optional["UndoManager"] = None,
         hooks: Optional["HookRunner"] = None,
         tool_role: str = "auto",
@@ -1521,6 +1523,7 @@ class ToolDispatcher:
         self._on_token = on_token
         self._on_stream_preview = on_stream_preview
         self._on_tool_activity = on_tool_activity
+        self._on_provider_wait = on_provider_wait
         self.editor_buffer_check = None
         self.editor_document_reader = None
         self.editor_handoff = None
@@ -3207,7 +3210,7 @@ class ToolDispatcher:
         while True:
             retry_at_ms = (receipts.pending_provider_retry or {}).get("retry_at_ms")
             if retry_at_ms is not None:
-                await wait_for_throttle_retry(retry_at_ms, self._retry_policy)
+                await wait_for_throttle_retry(retry_at_ms, self._retry_policy, on_wait=self._on_provider_wait)
             if not projection and receipts.rejections.get(step) and options.get("required_tool_result_ids"):
                 projection = await asyncio.to_thread(
                     self._compact_recorded_feedback, receipts, step, options,

@@ -707,12 +707,14 @@ def test_headless_retries_an_http_429_on_native_tool_feedback(tmp_path, schedule
         assert asyncio.run(inspect_rejected()) == rejected
 
 
-@pytest.mark.parametrize("before_stream", [True, False], ids=["http-rejection", "stream-error"])
-def test_avui_recovers_only_a_rate_limit_before_the_stream_opens(tmp_path, monkeypatch, before_stream):
+@pytest.mark.parametrize(("before_stream", "cancel"), [(True, False), (False, False), (True, True)],
+                         ids=["http-rejection", "stream-error", "cancel-cooldown"])
+def test_avui_recovers_only_a_rate_limit_before_the_stream_opens(tmp_path, monkeypatch, before_stream, cancel):
     pytest.importorskip("avui")
     from llmcore.api import LLMCore
 
     from benchmarks import replacement
+    from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.swarm_scheduling import RouteScheduler
 
@@ -725,10 +727,15 @@ def test_avui_recovers_only_a_rate_limit_before_the_stream_opens(tmp_path, monke
 
     def respond(request, wire):
         started.append(time.monotonic())
-        if len(started) == 1 and before_stream:
+        if cancel and len(started) == 1:
+            args = {"path": "fixture.py", "edits": [{"old": "answer = 0\n", "new": "answer = 1\n"}]}
+            mime, text = replacement.completion(wire, ("edit", "edit_file", args))
+            body = text.encode()
+            request.send_response(200)
+        elif before_stream and len(started) == (2 if cancel else 1):
             body = b'{"error":{"message":"Rate limit","type":"rate_limit_error"}}'
             request.send_response(429)
-            request.send_header("Retry-After", "8")
+            request.send_header("Retry-After", "20" if cancel else "8")
             mime = "application/json"
         elif len(started) == 1:
             request.send_response(200)
@@ -756,6 +763,9 @@ def test_avui_recovers_only_a_rate_limit_before_the_stream_opens(tmp_path, monke
                   tmp_path / "before-retry.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"Check the saved cooldown.\r")
+            if cancel:
+                peer.terminal(b"/allow 1")
+                peer.send(b"/allow 1\r")
             if not before_stream:
                 peer.terminal(b"provider_outcome_unknown")
                 peer.send(b"/status\r")
@@ -775,6 +785,24 @@ def test_avui_recovers_only_a_rate_limit_before_the_stream_opens(tmp_path, monke
                     break
                 assert time.monotonic() < deadline
                 time.sleep(.025)
+            peer.terminal("Provider cooldown · HTTP 429 · retry in".encode())
+            if cancel:
+                peer.send(b"/cancel\r")
+                peer.terminal(b"Turn cancelled and archived")
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+                [entry] = records
+                turn = CodingReceipts(journal, workspace, entry["id"], parent="owner")
+                turn.load()
+                assert turn.cancelled and turn.archived
+                assert turn.archived["unconfirmed"] == {"model_step": None, "effects": [], "session_hook": False}
+                assert len(harness.calls) == 2 and harness.source.read_text() == harness.updated
+                exchange = replacement.native_feedback(harness.calls[1]["messages"], "edit")
+                assert len(exchange) == 2 and exchange[0] == ("call", "edit_file") and exchange[1][2] is False
+                assert turn.call_key(0, "edit") in turn.results
+                events = journal.events(workspace, "coding", turn.id)
+                assert sum(row["kind"] == "attempt.started" for row in events) == 2
+                return
             peer.send(b"/status\r")
             peer.terminal("Provider recovery · HTTP 429 · retry in".encode())
             assert len(harness.calls) == 1

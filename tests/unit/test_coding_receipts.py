@@ -8,7 +8,7 @@ import pytest
 from wairu.plugins.builtin.files import FilesPlugin
 from wairu.plugins.builtin.shell import ShellPlugin
 from wairu.plugins.text_edits import byte_revision
-from wairu.sessions.coding_archive import _prefix
+from wairu.sessions.coding_archive import _prefix, _unconfirmed
 from wairu.sessions.coding_receipts import (
     CodingReceipts,
     UnsettledTurn,
@@ -20,6 +20,15 @@ from wairu.sessions.coding_receipts import (
 from wairu.sessions.journal import JournalConflict, SessionJournal
 from wairu.sessions.mutation_preview import compute_mutation_preview
 from wairu.sessions.tool_dispatch import tool_outcome_ok
+
+
+@pytest.mark.parametrize(("source", "unknown_step"), [
+    (None, 2), ("capacity_queue", None), ("spend_ledger", None), ("rate_limit", None),
+])
+def test_archive_counts_only_unconfirmed_provider_retries(source, unknown_step):
+    pending = {"step": 2, **({"source": source} if source else {})}
+    turn = SimpleNamespace(inflight=None, pending_provider_retry=pending, effects={}, session_hook=None)
+    assert _unconfirmed(turn) == {"model_step": unknown_step, "effects": [], "session_hook": False}
 
 
 def test_versioned_editor_offer_matches_the_approved_postimage(tmp_path):
