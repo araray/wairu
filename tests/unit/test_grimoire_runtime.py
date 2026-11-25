@@ -186,6 +186,12 @@ class TestUserOverlay:
         assert root.exists()
         assert runtime.grimoire.layers == [LLMCORE_LAYER, WAIRU_LAYER, USER_LAYER]
 
+    def test_read_only_inspection_does_not_scaffold_missing_overlay(self, tmp_path):
+        root = tmp_path / "missing-overlay"
+        with pytest.raises(ConfigurationError):
+            build_grimoire_runtime({"user_repo_path": str(root)}, validate=False, overlay_writable=False)
+        assert not root.exists()
+
     def test_unparseable_overlay_spell_fails_startup(self, tmp_path):
         root = _scaffold_user_repo(tmp_path)
         bad = root / "spells" / "broken.spell.md"

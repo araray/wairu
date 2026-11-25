@@ -1224,6 +1224,13 @@ to return to the draft. Choices follow the exact assignment text when you
 reorder it. If you change an assignment's text, it uses the launch defaults
 until you select new choices. A worker preset supplies its own routes and roles.
 
+For `/swarm launch --preset NAME`, **F2** shows the named profiles and their
+routes and roles. Enter on a worker selects one of those profiles. Unassigned
+workers use the preset default. The draft binds the preset revision it
+displays. If the preset changes before launch, press **F5** in the draft to
+reload it and **F2** to review the updated profiles. An explicit `NAME@SHA256`
+continues to require that revision when you reload.
+
 Each `--task` supplies one worker's full assignment. By default they use the
 conversation's selected model route. Pass `--model INSTANCE:MODEL` once for
 all tasks, or repeat it once per task in the same order. `--role ROLE` applies

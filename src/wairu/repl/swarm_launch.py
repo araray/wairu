@@ -73,7 +73,8 @@ def _conversation_route(session) -> str | None:
     return None
 
 
-def _inline_submission(flags, default_route, tasks, *, member_models=None, member_roles=None):
+def _inline_submission(flags, default_route, tasks, *, member_models=None, member_roles=None,
+                       reviewed_preset=None, member_workers=None):
     args = {"description": "Operator review", "prompt_template": "{{item}}", "items": list(tasks)}
     if member_roles is not None:
         args["member_roles"] = member_roles
@@ -88,7 +89,12 @@ def _inline_submission(flags, default_route, tasks, *, member_models=None, membe
         if route is None:
             raise ValueError("Choose a model with --model INSTANCE:MODEL or a worker preset with --preset NAME.")
         args["model"] = route
-    return validate_submission(args, preset=flags.preset)
+    if member_workers is not None:
+        args["member_workers"] = member_workers
+    preset = flags.preset
+    if reviewed_preset is not None:
+        preset = f"{reviewed_preset['name']}@{reviewed_preset['sha256']}"
+    return validate_submission(args, preset=preset)
 
 
 def _request_id(value):
@@ -162,6 +168,7 @@ class OperatorSwarmLaunch:
         self.default_route = default_route
         self.budget = self.flags.budget or inherited_budget
         self.session = session
+        self.reviewed_preset = None
 
     @classmethod
     def for_session(cls, session, arguments):
@@ -180,9 +187,13 @@ class OperatorSwarmLaunch:
             return list(self.flags.model)
         return [(self.flags.model or [self.default_route])[0]] * count
 
-    def queue(self, assignments=None, *, member_models=None, member_roles=None) -> str:
+    def review_preset(self):
+        if self.guided and self.flags.preset is not None:
+            self.reviewed_preset = _configured_preset(self.config_path, self.workspace, self.flags.preset)
+
+    def queue(self, assignments=None, *, member_models=None, member_roles=None, member_workers=None) -> str:
         if (assignments is not None) != self.guided or (
-            not self.guided and (member_models is not None or member_roles is not None)
+            not self.guided and any(value is not None for value in (member_models, member_roles, member_workers))
         ):
             raise ValueError(_LAUNCH_USAGE)
         path = None
@@ -193,12 +204,21 @@ class OperatorSwarmLaunch:
             args = read_submission(path, preset=self.flags.preset)
         else:
             tasks = assignments if self.guided else self.flags.task
-            args = _inline_submission(self.flags, self.default_route, tasks, member_models=member_models, member_roles=member_roles)
+            args = _inline_submission(
+                self.flags, self.default_route, tasks, member_models=member_models, member_roles=member_roles,
+                reviewed_preset=self.reviewed_preset, member_workers=member_workers,
+            )
         jobs = ProcessJobs(default_journal(), self.workspace, self.owner)
         submission = OperatorSubmission.bind(jobs.workspace, self.request, args, self.budget)
 
         def preflight():
-            require_detached_credentials(self.session, lambda: _operator_route_grants(self.session, jobs, args))
+            preset = None
+            if self.reviewed_preset is not None:
+                preset = _configured_preset(self.config_path, self.workspace, args["preset"])
+                profiles = {worker["name"] for worker in preset["workers"]}
+                if any(name not in profiles for name in args.get("member_workers", ())):
+                    raise ValueError("Choose worker profiles from the reviewed preset.")
+            require_detached_credentials(self.session, lambda: _operator_route_grants(self.session, jobs, args, preset))
 
         receipt = queue_operator_swarm(
             jobs, args, self.request, submission, config_path=self.config_path, budget=self.budget,
@@ -207,7 +227,21 @@ class OperatorSwarmLaunch:
         return _format_launch(receipt, budget=self.budget)
 
 
-def _operator_route_grants(session, jobs, args):
+def _configured_preset(path, workspace, selector):
+    from wairu.config.resolver import resolve_config
+    from wairu.exceptions import ConfigurationError
+    from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+    from wairu.sessions.swarm_presets import resolve_swarm_preset
+
+    settings = resolve_config(path, scope="runtime", workspace=workspace).values.get("wairu", {})
+    try:
+        runtime = build_grimoire_runtime(settings.get("grimoire", {}), validate=False, overlay_writable=False)
+    except ConfigurationError as exc:
+        raise ValueError(str(exc)) from None
+    return resolve_swarm_preset(settings.get("swarm", {}), runtime, selector)
+
+
+def _operator_route_grants(session, jobs, args, compiled_preset=None):
     from wairu.config.resolver import resolve_config
     from wairu.sessions.swarm_submissions import continuation_routes, fresh_routes
 
@@ -220,12 +254,11 @@ def _operator_route_grants(session, jobs, args):
         )
 
         runtime = getattr(session, "_grimoire_runtime", None)
-        if runtime is None:
-            routes = []
-        else:
+        preset = compiled_preset
+        if preset is None and runtime is not None:
             settings = resolve_config(path, scope="runtime", workspace=Path(jobs.workspace)).values.get("wairu", {})
             preset = resolve_swarm_preset(settings.get("swarm", {}), runtime, selector)
-            routes, _ = preset_grants(worker_profiles(preset))
+        routes = preset_grants(worker_profiles(preset))[0] if preset is not None else []
     else:
         config = {} if args.keys() & {"model", "member_models"} else resolve_config(
             path, scope="cli", workspace=Path(jobs.workspace),

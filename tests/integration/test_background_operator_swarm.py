@@ -318,7 +318,8 @@ def test_avui_background_swarm_transfers_no_parent_context_and_survives_quit(tmp
     assert len(script.requests) == (7 if inline else 6) and not script.failures
 
 
-def test_avui_guided_swarm_picks_each_workers_route_and_role_in_the_draft(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["explicit", "preset"])
+def test_avui_guided_swarm_picks_each_workers_route_and_role_in_the_draft(tmp_path, monkeypatch, mode):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
     if not entry.is_file():
@@ -346,31 +347,56 @@ def test_avui_guided_swarm_picks_each_workers_route_and_role_in_the_draft(tmp_pa
                 f'base_url="{alternate_base}/v1"\napi_key="{replacement.KEY}"\n'
                 f'default_model="{replacement.MODEL}"\nthinking="disabled"\n'
             )
+            if mode == "preset":
+                settings.write(
+                    '\n[wairu.swarm.presets.audit]\ndefault="plain"\n'
+                    '[wairu.swarm.presets.audit.workers.plain]\n'
+                    f'route="review-backend/{replacement.MODEL}"\n'
+                    '[wairu.swarm.presets.audit.workers.regression]\n'
+                    f'route="deepseek/{replacement.MODEL}"\nrole="{ROLE}"\n'
+                )
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         jobs = ProcessJobs(journal, tmp_path, "owner")
         command = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--session", "owner",
                    "--provider", "deepseek", "--model", replacement.MODEL, "--tui-backend", "avui"]
         with Peer(command, env, tmp_path, 100, tmp_path / "guided-workers.log") as peer:
             peer.terminal(b"Enter sends")
-            peer.send(f"/swarm launch --model review-backend:{replacement.MODEL}\r".encode())
+            options = "--preset audit" if mode == "preset" else f"--model review-backend:{replacement.MODEL}"
+            peer.send(f"/swarm launch {options}\r".encode())
             peer.terminal(b"Launch review swarm")
             peer.send(b"\x1b[200~Check the parser\n\nCheck the serializer\x1b[201~")
             peer.terminal(b"Check the serializer")
             peer.send(b"\x1bOQ")  # F2
             peer.terminal(b"Review swarm workers")
             peer.send(b"\r")
-            peer.terminal(b"Choose a worker provider")
-            peer.send(b"\r")
-            peer.terminal(b"model on deepseek")
-            peer.send(b"\r")
-            peer.terminal(f"1 \u00b7 deepseek:{replacement.MODEL}".encode())
-            peer.send(b"\x1bOR")  # F3
-            peer.terminal(b"Choose role for worker 1")
-            peer.send(b"\x1b[B\x1b[B\r")
+            if mode == "preset":
+                peer.terminal(b"Choose profile for worker 1")
+                peer.send(b"\x1b[B\r")
+            else:
+                peer.terminal(b"Choose a worker provider")
+                peer.send(b"\r")
+                peer.terminal(b"model on deepseek")
+                peer.send(b"\r")
+                peer.terminal(f"1 \u00b7 deepseek:{replacement.MODEL}".encode())
+                peer.send(b"\x1bOR")  # F3
+                peer.terminal(b"Choose role for worker 1")
+                peer.send(b"\x1b[B\x1b[B\r")
             peer.terminal(b"Review swarm workers")
             peer.send(b"\x1b")
             peer.terminal(b"1 with worker choices")
             assert not jobs.list() and not primary.requests and not alternative.requests
+            if mode == "preset":
+                updated_role = "wairu/subagents/roles/recovery"
+                profile.write_text(profile.read_text().replace(f'role="{ROLE}"', f'role="{updated_role}"'))
+                peer.send(b"\r")
+                peer.terminal(b"Swarm preset changed since inspection")
+                assert not jobs.list() and not primary.requests and not alternative.requests
+                peer.send(b"\x1b[15~")  # F5
+                peer.terminal(b"Preset reloaded")
+                peer.send(b"\x1bOQ")  # F2
+                peer.terminal(updated_role.encode())
+                peer.send(b"\x1b")
+                peer.terminal(b"Launch review swarm")
             peer.send(b"\r")
             peer.terminal(b"Background swarm")
             [job] = jobs.list()
@@ -386,6 +412,16 @@ def test_avui_guided_swarm_picks_each_workers_route_and_role_in_the_draft(tmp_pa
             assert first["role"]["id"] in {ROLE, "wairu/subagents/roles/recovery"}
             assert len(first["role"]["sha256"]) == 64 and "role" not in second
             assert all(member["state"] == "completed" for member in roster["members"])
+            if mode == "preset":
+                assert first["role"]["id"] == updated_role
+                opening = operator_manifest(journal, jobs.workspace, job["swarm_batch"])
+                assert opening["member_profiles"] == ["regression", "plain"]
+                preset = opening["worker_preset"]
+                with jobs.journal.transaction() as db:
+                    (encoded,) = db.execute("SELECT swarm_input FROM local_jobs WHERE id=?", (job["id"],)).fetchone()
+                submitted = json.loads(encoded)
+                assert submitted["preset"] == f"audit@{preset['sha256']}"
+                assert submitted["member_workers"] == ["regression", "plain"]
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
     assert len(primary.requests) == len(alternative.requests) == 1

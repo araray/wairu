@@ -746,7 +746,7 @@ async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_e
             await wait_for(lambda: "Choose role for worker 1" in backend.plain_text())
             view.roster.move_cursor(2)
             key("Enter")
-            await wait_for(lambda: "pack/roles/reviewer" in backend.plain_text() and view.role_target is None)
+            await wait_for(lambda: "pack/roles/reviewer" in backend.plain_text() and view.choice_worker is None)
             key("Esc")
             await wait_for(lambda: host.surface.tree.focused_widget is view.editor)
             assert view.editor.value == draft

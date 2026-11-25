@@ -356,6 +356,7 @@ def build_grimoire_runtime(
     section: Any,
     *,
     validate: bool = True,
+    overlay_writable: bool = True,
 ) -> GrimoireRuntime:
     """Compose the shared layered Grimoire runtime from ``[wairu.grimoire]``.
 
@@ -377,6 +378,8 @@ def build_grimoire_runtime(
             is treated as ``{}``).
         validate: Run :meth:`GrimoireRuntime.validate_startup` before
             returning (default; tests may skip it).
+        overlay_writable: Allow creating and writing the user layer. Read-only
+            inspectors set this to False.
 
     Returns:
         A ready :class:`GrimoireRuntime`.
@@ -420,7 +423,7 @@ def build_grimoire_runtime(
         (WAIRU_LAYER, get_bundled_prompts_path(), False),
     ]
     if user_repo_path:
-        roots.append((USER_LAYER, Path(user_repo_path).expanduser(), True))
+        roots.append((USER_LAYER, Path(user_repo_path).expanduser(), overlay_writable))
 
     try:
         grimoire = Grimoire.layered(roots, strict=strict, load_strict=True)

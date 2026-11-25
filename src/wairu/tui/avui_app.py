@@ -2041,6 +2041,8 @@ class WairuAvui:
             if action == "launch":
                 launch = OperatorSwarmLaunch.for_session(self.session, args)
                 if launch.guided:
+                    if launch.flags.preset is not None:
+                        await asyncio.to_thread(launch.review_preset)
                     self._open_swarm_launch(launch)
                     return
                 report = await asyncio.to_thread(launch.queue)

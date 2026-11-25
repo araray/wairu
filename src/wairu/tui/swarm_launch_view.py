@@ -25,10 +25,11 @@ class SwarmLaunchView(Stack):
         self.task = None
         self.model_picker = self._picker_cleanup = None
         self.worker_tasks = ()
-        self.role_target = None
-        self.role_choices = []
+        self.choice_worker = None
+        self.choice_values = []
         self.model_overrides = {}
         self.role_overrides = {}
+        self.profile_overrides = {}
         self._router = self._keys = self._observer = None
         self.editor = AgentComposer(
             WidgetConfig("review-assignments", focusable=True, tab_index=1),
@@ -38,12 +39,10 @@ class SwarmLaunchView(Stack):
         self.count = Label("0 assignments")
         self.status = Label(self._editor_hint())
         routes = launch.flags.model or [launch.default_route or "Choose with F2"]
-        selection = f"Worker preset {launch.flags.preset}" if launch.flags.preset else "Models · " + ", ".join(routes)
-        if launch.flags.role:
-            selection += f" · Role {launch.flags.role}"
+        self.selection = Label(self._selection_text(routes))
         budget = f"Workspace budget {launch.budget}" if launch.budget else "No workspace budget selected"
         self.compose = Stack(
-            Label("Launch review swarm"), Label(plain_output(selection)), Label(plain_output(budget)),
+            Label("Launch review swarm"), self.selection, Label(plain_output(budget)),
             Label("Separate at least two distinct reviewer assignments with a blank line."),
             self.count, self.editor, self.status, id="review-composer",
         )
@@ -58,8 +57,16 @@ class SwarmLaunchView(Stack):
         self.set_tracks([Length.fill(), Length.cells(0)])
 
     def _editor_hint(self):
-        workers = " · F2 worker models & roles" if not self.launch.flags.preset else ""
-        return f"Ctrl+J newline · Enter launches{workers} · Esc cancels"
+        workers = "F2 worker profiles · F5 reload preset" if self.launch.reviewed_preset else "F2 worker models & roles"
+        return f"Ctrl+J newline · Enter launches · {workers} · Esc cancels"
+
+    def _selection_text(self, routes=()):
+        if preset := self.launch.reviewed_preset:
+            return f"Worker preset {preset['name']} · default {preset['default']} · {preset['sha256'][:12]}"
+        selection = "Models · " + ", ".join(routes)
+        if self.launch.flags.role:
+            selection += f" · Role {self.launch.flags.role}"
+        return plain_output(selection)
 
     def _show_page(self, page, focus):
         children = [self.compose, self.options]
@@ -78,7 +85,8 @@ class SwarmLaunchView(Stack):
             self.status.set_text(f"Enter 2 to {MAX_MEMBERS} distinct assignments before choosing workers.")
             return
         try:
-            self.launch.models_for(len(tasks))
+            if self.launch.reviewed_preset is None:
+                self.launch.models_for(len(tasks))
         except ValueError as exc:
             self.status.set_text(str(exc))
         else:
@@ -89,27 +97,49 @@ class SwarmLaunchView(Stack):
         defaults = self.launch.models_for(len(tasks))
         return [self.model_overrides.get(task, default) for task, default in zip(tasks, defaults, strict=True)]
 
-    def _show_workers(self, selected=0):
-        self.role_target = None
-        self.roster_title.set_text("Review swarm workers")
-        self.roster_hint.set_text("Enter model · F3 role · Delete resets selection · Esc assignments")
-        routes = self._selected_models(self.worker_tasks)
-        rows = []
-        for index, (task, route) in enumerate(zip(self.worker_tasks, routes, strict=True)):
+    def _selected_profiles(self, tasks):
+        default = self.launch.reviewed_preset["default"]
+        return [self.profile_overrides.get(task, default) for task in tasks]
+
+    @staticmethod
+    def _profile_label(profile):
+        role = profile["role"]
+        return f"{profile['name']} · {profile['route']} · {role.split('@', 1)[0] if role else 'No role'}"
+
+    def _worker_labels(self):
+        if preset := self.launch.reviewed_preset:
+            profiles = {worker["name"]: worker for worker in preset["workers"]}
+            return [self._profile_label(profiles[name]) for name in self._selected_profiles(self.worker_tasks)]
+        labels = []
+        for task, route in zip(self.worker_tasks, self._selected_models(self.worker_tasks), strict=True):
             role = self.role_overrides.get(task, self.launch.flags.role)
-            summary = " ".join(task.split())[:90]
-            label = f"{index + 1} · {route or 'Choose model'} · {role.split('@', 1)[0] if role else 'No role'} · {summary}"
-            rows.append({"id": index, "label": plain_output(label)})
+            labels.append(f"{route or 'Choose model'} · {role.split('@', 1)[0] if role else 'No role'}")
+        return labels
+
+    def _show_workers(self, selected=0):
+        self.choice_worker = None
+        action = "Enter profile" if self.launch.reviewed_preset else "Enter model · F3 role"
+        hint = f"{action} · Delete resets selection · Esc assignments"
+        labels = [f"{index} · {worker} · {' '.join(task.split())[:90]}"
+                  for index, (task, worker) in enumerate(zip(self.worker_tasks, self._worker_labels(), strict=True), 1)]
+        self._show_options("Review swarm workers", hint, labels, selected)
+        self._show_page(self.options, self.roster)
+
+    def _show_options(self, title, hint, labels, selected=0):
+        self.roster_title.set_text(title)
+        self.roster_hint.set_text(hint)
         self.roster.clear_filter()
-        self.roster.model.replace_all(rows)
+        self.roster.model.replace_all([{"id": index, "label": plain_output(label)}
+                                      for index, label in enumerate(labels)])
         self.roster.move_cursor_edge(False)
         if selected:
             self.roster.move_cursor(selected)
-        self._show_page(self.options, self.roster)
 
     def _choose_worker(self, index):
-        if self.role_target is not None:
-            self._set_role(index)
+        if self.choice_worker is not None:
+            self._apply_worker_choice(index)
+        elif self.launch.reviewed_preset is not None:
+            self._open_profiles(index)
         elif self._picker_cleanup is None or self._picker_cleanup.done():
             self._open_model_picker(index)
 
@@ -140,23 +170,31 @@ class SwarmLaunchView(Stack):
         except ValueError as exc:
             self.roster_hint.set_text(plain_output(str(exc)))
             return
-        self.role_target = index
-        self.role_choices = [("Use launch role", None), ("No role", None)]
-        self.role_choices.extend((role["id"], role["id"]) for role in roles)
-        self.roster_title.set_text(f"Choose role for worker {index + 1}")
-        self.roster_hint.set_text("Enter selects role · Esc worker list")
-        self.roster.clear_filter()
-        self.roster.model.replace_all([
-            {"id": row, "label": plain_output(label)} for row, (label, _) in enumerate(self.role_choices)
-        ])
-        self.roster.move_cursor_edge(False)
+        self.choice_worker = index
+        self.choice_values = [None, None, *(role["id"] for role in roles)]
+        self._show_options(f"Choose role for worker {index + 1}", "Enter selects role · Esc worker list",
+                           ["Use launch role", "No role", *self.choice_values[2:]])
 
-    def _set_role(self, index):
+    def _open_profiles(self, index):
+        profiles = self.launch.reviewed_preset["workers"]
+        self.choice_worker = index
+        self.choice_values = [profile["name"] for profile in profiles]
+        self._show_options(f"Choose profile for worker {index + 1}", "Enter selects profile · Esc worker list",
+                           [self._profile_label(profile) for profile in profiles])
+
+    def _apply_worker_choice(self, index):
+        worker = self.choice_worker
+        task = self.worker_tasks[worker]
+        if self.launch.reviewed_preset is not None:
+            self.profile_overrides[task] = self.choice_values[index]
+        elif not self._set_role(task, index):
+            return
+        self._show_workers(worker)
+
+    def _set_role(self, task, index):
         from wairu.sessions.swarm_roles import bind_worker
 
-        worker = self.role_target
-        task = self.worker_tasks[worker]
-        _, role = self.role_choices[index]
+        role = self.choice_values[index]
         if index == 0:
             self.role_overrides.pop(task, None)
         elif role is None:
@@ -166,9 +204,9 @@ class SwarmLaunchView(Stack):
                 bound = bind_worker(getattr(self.launch.session, "_grimoire_runtime", None), role)
             except ValueError as exc:
                 self.roster_hint.set_text(plain_output(str(exc)))
-                return
+                return False
             self.role_overrides[task] = f"{bound.descriptor.id}@{bound.sha256}"
-        self._show_workers(worker)
+        return True
 
     def on_mount(self):
         super().on_mount()
@@ -188,7 +226,8 @@ class SwarmLaunchView(Stack):
     def _changed(self, _change):
         tasks = _assignments(self.editor.value)
         count = len(tasks)
-        selected = sum(task in self.model_overrides or task in self.role_overrides for task in tasks)
+        selected = sum(task in self.model_overrides or task in self.role_overrides or task in self.profile_overrides
+                       for task in tasks)
         choices = f" · {selected} with worker choices" if selected else ""
         self.count.set_text(f"{count} {'assignment' if count == 1 else 'assignments'}{choices}")
 
@@ -197,19 +236,21 @@ class SwarmLaunchView(Stack):
         if key in ("Esc", "Escape"):
             if self.model_picker is not None:
                 action = partial(self.model_picker.close, None)
-            elif self.role_target is not None:
-                action = partial(self._show_workers, self.role_target)
+            elif self.choice_worker is not None:
+                action = partial(self._show_workers, self.choice_worker)
             elif self.worker_tasks:
                 action = self._return_to_editor
             elif self.task is not None:
-                action = partial(self.status.set_text, "Queueing review swarm…")
+                action = None
             else:
                 action = partial(self.close, self)
-        elif key == "F2" and not self.launch.flags.preset and not self.worker_tasks and self.task is None:
+        elif key == "F2" and not self.worker_tasks and self.task is None:
             action = self._open_workers
-        elif (self.worker_tasks and self.model_picker is None and self.role_target is None
+        elif key == "F5" and self.launch.reviewed_preset and not self.worker_tasks and self.task is None:
+            action = self._reload_preset
+        elif (self.worker_tasks and self.model_picker is None and self.choice_worker is None
               and isinstance(index := self.roster.cursor_key, int)):
-            if key == "F3":
+            if key == "F3" and self.launch.reviewed_preset is None:
                 action = partial(self._open_roles, index)
             elif key == "Delete":
                 action = partial(self._reset_worker, index)
@@ -220,13 +261,35 @@ class SwarmLaunchView(Stack):
         context.mark_handled()
         context.prevent_default()
         context.stop_propagation()
-        asyncio.get_running_loop().call_soon(action)
+        if action is not None:
+            asyncio.get_running_loop().call_soon(action)
 
     def _reset_worker(self, index):
         task = self.worker_tasks[index]
         self.model_overrides.pop(task, None)
         self.role_overrides.pop(task, None)
+        self.profile_overrides.pop(task, None)
         self._show_workers(index)
+
+    def _reload_preset(self):
+        self.status.set_text("Reloading worker preset…")
+        self.task = asyncio.create_task(self._read_preset())
+
+    async def _read_preset(self):
+        try:
+            await asyncio.to_thread(self.launch.review_preset)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.status.set_text(plain_output(str(exc)))
+        else:
+            names = {profile["name"] for profile in self.launch.reviewed_preset["workers"]}
+            missing = set(self.profile_overrides.values()) - names
+            self.profile_overrides = {task: name for task, name in self.profile_overrides.items() if name in names}
+            self.selection.set_text(self._selection_text())
+            self._changed(None)
+            change = "Unavailable choices use the preset default" if missing else "Preset reloaded"
+            self.status.set_text(f"{change} · F2 reviews worker profiles")
+        finally:
+            self.task = None
 
     def _return_to_editor(self):
         self.worker_tasks = ()
@@ -241,7 +304,7 @@ class SwarmLaunchView(Stack):
     def _submit(self, draft, done):
         tasks = _assignments(draft)
         if self.task is not None:
-            self._reject(done, "Queueing review swarm…")
+            self._reject(done, "Wait for the current draft action.")
         elif self.editor.paste_region and self.editor.paste_region.transport_truncated:
             self._reject(done, "The terminal truncated the paste. Use a smaller draft or --manifest.")
         elif len(tasks) < 2:
@@ -260,6 +323,8 @@ class SwarmLaunchView(Stack):
                 options["member_models"] = models
             if any(task in self.role_overrides for task in tasks):
                 options["member_roles"] = [self.role_overrides.get(task, self.launch.flags.role) for task in tasks]
+            if any(task in self.profile_overrides for task in tasks):
+                options["member_workers"] = self._selected_profiles(tasks)
             report = await asyncio.to_thread(self.launch.queue, tasks, **options)
         except (OSError, ValueError, sqlite3.Error) as exc:
             self._reject(done, plain_output(str(exc)))

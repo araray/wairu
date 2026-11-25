@@ -1711,7 +1711,7 @@ class REPLCommandHandler:
             "/swarm launch --manifest PATH [--preset NAME]\n"
             '/swarm launch --task "PROMPT" --task "PROMPT" [--model INSTANCE:MODEL ...] [--role ROLE]\n'
             "/swarm launch [--model INSTANCE:MODEL ... | --preset NAME]    Open an AVUI assignment draft\n"
-            "Press F2 in the draft to choose each worker's model and role when using explicit routes.\n"
+            "In AVUI, F2 chooses models and roles or named preset profiles. F5 reloads the preset.\n"
             "All launch forms accept --budget ID and --request-id UUID. The AVUI draft also accepts --role ROLE.\n"
             '/swarm follow WORKER "INSTRUCTION" [--request-id UUID]\n'
             "/swarm retry BATCH --generation G --member N [--retry-unknown]    Retry owned background workers\n"
