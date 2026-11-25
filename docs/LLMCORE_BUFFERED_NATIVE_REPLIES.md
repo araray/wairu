@@ -98,6 +98,16 @@ one verifier run after reopening. The failure fixtures use a named OpenRouter
 instance and verify that the interrupted proposal has no approval or effect.
 [Installed integration tests](../tests/integration/test_openrouter_stream_recovery.py)
 
+### Bind discovery to the OpenRouter endpoint
+
+An OpenRouter instance with a configured gateway uses that gateway's
+authenticated OpenAI-compatible model listing. This rule applies to context
+preparation when chat starts as well as explicit model discovery. The default
+OpenRouter endpoint keeps its public, paginated catalog and rich reasoning
+metadata. A listing entry with no declared context window stays visible with
+an unknown window. For context sizing, the adapter can still use a valid local
+card, a cached reported window, or its existing numeric fallback.
+
 ## Provider-reported usage on saved replies
 
 The serving adapter can declare the default denomination of its response's

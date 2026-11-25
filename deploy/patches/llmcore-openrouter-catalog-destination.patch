@@ -1,0 +1,54 @@
+--- a/src/llmcore/providers/openrouter_provider.py
++++ b/src/llmcore/providers/openrouter_provider.py
+@@ -263,6 +263,9 @@
+         Returns:
+             List of ``ModelDetails`` populated with OpenRouter metadata.
+         """
++        if self._direct_base_url() != OPENROUTER_BASE_URL:
++            return await super().get_models_details()
++
+         details_list = []
+         try:
+             models_data = await self._fetch_models()
+@@ -271,7 +274,9 @@
+                 if not model_id:
+                     continue
+
+-                context_length = model.get("context_length") or self.get_max_context_length(model_id)
++                context_length = model.get("context_length")
++                if type(context_length) is not int or context_length < 1:
++                    context_length = None
+                 top_provider = model.get("top_provider", {}) or {}
+                 max_output = top_provider.get("max_completion_tokens")
+                 architecture = model.get("architecture", {}) or {}
+@@ -303,7 +308,7 @@
+                 details = ModelDetails(
+                     id=model_id,
+                     display_name=model.get("name"),
+-                    context_length=int(context_length),
++                    context_length=context_length,
+                     max_output_tokens=int(max_output) if max_output else None,
+                     supports_streaming=True,
+                     supports_tools=supports_tools,
+@@ -399,15 +404,16 @@
+
+             registry = get_model_card_registry()
+             card = registry.get("openrouter", model_name)
+-            if card is not None:
+-                return card.get_context_length()
++            window = card.get_context_length() if card is not None else None
++            if type(window) is int and window > 0:
++                return window
+         except Exception:
+             pass
+
+         # 2. Cached models from API
+-        cached = self._listed(model_name)
+-        if cached and cached.get("context_length"):
+-            return int(cached["context_length"])
++        window = (self._listed(model_name) or {}).get("context_length")
++        if type(window) is int and window > 0:
++            return window
+
+         # 3. Fallback
+         return 128000

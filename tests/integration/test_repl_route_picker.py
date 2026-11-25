@@ -259,6 +259,65 @@ async def test_session_key_reaches_the_installed_http_adapter(tmp_path, monkeypa
         assert not fake.failures
 
 
+@pytest.mark.parametrize("transport", ["sdk", "httpx"])
+async def test_openrouter_chat_uses_the_catalog_of_its_configured_gateway(tmp_path, monkeypatch, transport):
+    from llmcore.providers.openrouter_provider import OpenRouterProvider
+
+    catalogs = []
+    public_catalog = AsyncMock(side_effect=AssertionError("A configured gateway must use its own catalog"))
+    monkeypatch.setattr(OpenRouterProvider, "_fetch_models", public_catalog)
+
+    class Handler(replacement.BaseHTTPRequestHandler):
+        def parse_request(self):
+            if not super().parse_request():
+                return False
+            if self.command != "GET":
+                return True
+            catalogs.append((self.path, self.headers.get("Authorization")))
+            model = {"id": "gateway/chat", "object": "model", "owned_by": "fixture", "created": 1}
+            self.send(200, "application/json", json.dumps({"object": "list", "data": [model]}))
+            return False
+
+    monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
+    script = Script()
+    with replacement.serve(script) as base:
+        config = setup_workspace(tmp_path, monkeypatch, base, startup="gateway", name="gateway",
+                                 adapter="openrouter", model="gateway/chat")
+        config.write_text(config.read_text().replace('thinking="disabled"', f'transport="{transport}"'))
+        session = REPLSession(config_path=config, provider="gateway", model="gateway/chat", enable_tui=False)
+        await session.initialize()
+        try:
+            assert await session._run_cognitive_cycle("Use the configured gateway.") == "Wairu route verified."
+        finally:
+            await session.cleanup()
+    assert catalogs == [("/v1/models", "Bearer test-key-loopback-only")]
+    public_catalog.assert_not_awaited()
+    assert not script.failures and len(script.requests) == 1
+
+
+async def test_openrouter_official_catalog_preserves_models_with_unknown_context_windows(monkeypatch):
+    from llmcore.model_cards import registry
+    from llmcore.providers.openrouter_provider import OpenRouterProvider
+
+    provider = OpenRouterProvider({"api_key": "test-key-loopback-only"})
+    provider._models_cache = [
+        {"id": "fixture/no-window", "context_length": None},
+        {"id": "fixture/chat", "context_length": 32768},
+    ]
+    missing_window = SimpleNamespace(get_context_length=lambda: None)
+    monkeypatch.setattr(registry, "get_model_card_registry",
+                        lambda: SimpleNamespace(get=lambda *_: missing_window))
+    try:
+        details = await provider.get_models_details()
+        assert [(row.id, row.context_length) for row in details] == [
+            ("fixture/no-window", None), ("fixture/chat", 32768),
+        ]
+        assert provider.get_max_context_length("fixture/no-window") > 0
+        assert provider.get_max_context_length("fixture/chat") == 32768
+    finally:
+        await provider.close()
+
+
 @pytest.mark.parametrize("source", ["environment", "vault", "public"])
 async def test_catalog_refresh_uses_the_bound_provider_and_retains_failed_inventory(tmp_path, monkeypatch, capsys, source):
     from wairu import credentials
