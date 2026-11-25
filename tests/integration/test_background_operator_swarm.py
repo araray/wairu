@@ -291,6 +291,88 @@ def test_avui_background_swarm_transfers_no_parent_context_and_survives_quit(tmp
 
 
 @pytest.mark.parametrize("backend", ["avui", "classic"])
+def test_background_launch_inherits_the_active_swarm_budget_before_dispatch(tmp_path, monkeypatch, backend):
+    if backend == "avui":
+        pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    from wairu.sessions.spending import BudgetLedger
+
+    class Reviews(Script):
+        def answer(self, body):
+            assert body.get("max_tokens") == 25
+            assert "Funded review" in body["messages"][-1]["content"]
+            return "Reviewed the funded assignment. GOAL_COMPLETE"
+
+    with replacement.serve(script := Reviews()) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1")
+        workspace = str(tmp_path.resolve())
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        ledger = BudgetLedger(journal, workspace)
+        limited, funded = ledger.create(1, 25), ledger.create(10_000_000_000, 25)
+        jobs = ProcessJobs(journal, workspace, "owner")
+        command = [str(entry), "--config", str(tmp_path / "wairu.toml"), "run", "--engine", "lite", "--session", "owner"]
+        command.extend(["--tui-backend", "avui"] if backend == "avui" else ["--no-tui"])
+        ready = b"Enter sends" if backend == "avui" else b"wairu ["
+
+        def result(request):
+            batch = OperatorSubmission.bind(workspace, request, {}, None).batch
+            deadline = time.monotonic() + 35
+            while True:
+                job = next((row for row in jobs.list() if row.get("swarm_batch") == batch), None)
+                if job and job["state"] not in ACTIVE_JOB_STATES:
+                    assert job["returncode"] == 0, jobs.read(job["id"], "stderr", 0, 4096)
+                    return read_swarm(journal, workspace, batch)
+                assert time.monotonic() < deadline, job
+                time.sleep(0.025)
+
+        with Peer(command, env, tmp_path, 120, tmp_path / "budget-terminal.log") as peer:
+            peer.terminal(ready)
+            peer.send(f"/swarm on --budget {limited}\r".encode())
+            peer.terminal(b"Worker spending is charged to budget")
+            if backend == "classic":
+                peer.terminal(ready)
+            peer.send(b"/status\r")
+            peer.terminal(b"Background swarm budget")
+            if backend == "classic":
+                peer.terminal(ready)
+
+            request = uuid4().hex
+            if backend == "avui":
+                peer.send(f"/swarm launch --request-id {request}\r".encode())
+                peer.terminal(f"Workspace budget {limited}".encode())
+                peer.send(b"\x1b[200~Unfunded review A\n\nUnfunded review B\x1b[201~\r")
+            else:
+                peer.send(f'/swarm launch --task "Unfunded review A" --task "Unfunded review B" --request-id {request}\r'.encode())
+            peer.terminal(b"Background swarm ")
+            denied = result(request)
+            assert denied["budget_id"] == limited and denied["state"] == "partial"
+            assert [row["state"] for row in denied["members"]] == ["failed", "failed"]
+            assert all(row["result"]["error"].startswith("budget_denied:") for row in denied["members"])
+            assert not script.requests and ledger.status(limited)["available"] == 1
+            if backend == "classic":
+                peer.terminal(ready)
+
+            request = uuid4().hex
+            peer.send((f'/swarm launch --task "Funded review A" --task "Funded review B" '
+                       f'--budget {funded} --request-id {request}\r').encode())
+            completed = result(request)
+            assert completed["budget_id"] == funded and completed["state"] == "completed"
+            assert len(script.requests) == 2 and not script.failures
+            assert ledger.status(funded)["settled"] > 0 and ledger.status(funded)["held"] == 0
+            assert ledger.status(limited)["available"] == 1
+            if backend == "classic":
+                peer.terminal(ready)
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+
+@pytest.mark.parametrize("backend", ["avui", "classic"])
 def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_path, monkeypatch, backend):
     if backend == "avui":
         pytest.importorskip("avui")

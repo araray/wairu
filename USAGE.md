@@ -1225,9 +1225,13 @@ with its own model and role. Inline assignments are retained in the local job
 journal and limited to 16 KiB in total. Use a manifest for larger submissions
 or saved worker continuations.
 
-The launch inherits the conversation's workspace budget when one is active.
-Select another budget with `--budget ID`. Detached workers use keys from the
-environment, configuration, or system vault. Use the same `--request-id UUID`
+The launch uses the budget from an active `/swarm on --budget ID` grant,
+falling back to the conversation's workspace budget. Use `--budget ID` to
+choose another budget for that launch. AVUI drafts keep the budget resolved
+when they open. `/status` and `/usage run` show a separate balance when the
+default background-review budget differs from the conversation's budget.
+Detached workers use keys from the environment, configuration, or system
+vault. Use the same `--request-id UUID`
 for a repeated launch. The worker process checks the assignments against their
 launch digest before admitting it. Inspect startup errors with
 `/jobs read JOB_ID stderr` and recover an admitted interrupted batch with

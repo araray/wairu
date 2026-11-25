@@ -486,6 +486,32 @@ async def test_status_shows_selected_and_saved_served_routes_and_recorded_runtim
 
 
 @pytest.mark.asyncio
+async def test_status_and_run_usage_keep_swarm_and_conversation_balances_separate(tmp_path, monkeypatch):
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.spending import BudgetLedger
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    ledger = BudgetLedger(default_journal(), str(tmp_path))
+    conversation = ledger.create(1_000_000, 250)
+    review = ledger.create(2_000_000, 250)
+    swarm = SimpleNamespace(enabled=True, budget_id=review)
+    current = session(_swarm=swarm, _recorded_budget=conversation)
+
+    for report in (await status_rows(current), await usage_rows(current, "run")):
+        rows = dict(report)
+        assert rows["Background swarm budget"] == review
+        assert rows["Workspace spending · USD"].startswith("$0.001 available")
+        assert rows["Swarm workspace spending · USD"].startswith("$0.002 available")
+
+    swarm.budget_id = conversation
+    assert "Swarm workspace spending · USD" not in dict(await usage_rows(current, "run"))
+    swarm.budget_id = review
+    swarm.enabled = False
+    assert "Background swarm budget" not in dict(await status_rows(current))
+
+
+@pytest.mark.asyncio
 async def test_stats_are_safe_without_live_or_saved_usage():
     current = session()
     rows = dict(await usage_rows(current))

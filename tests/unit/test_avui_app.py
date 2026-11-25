@@ -680,13 +680,14 @@ async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_e
     class Session(ReviewSession):
         session_id = "guided-owner"
         config_path = None
-        _recorded_budget = "inherited-budget"
+        _recorded_budget = "conversation-budget"
         model = "thinkingmachines/inkling-2-mini"
 
         def get_session_info(self):
             return {"provider": "openrouter", "model": self.model}
 
     session = Session()
+    session._swarm = SimpleNamespace(enabled=True, budget_id="inherited-budget")
     backend = HeadlessBackend(HeadlessConfig(Size(100, 24)))
     host = WairuAvui(session, backend)
     run = asyncio.create_task(host.run())
@@ -699,6 +700,7 @@ async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_e
         assert "openrouter:thinkingmachines/inkling-2-mini" in backend.plain_text()
         assert not calls
         session._recorded_budget = "later-budget"
+        session._swarm.budget_id = "later-swarm-budget"
         session.model = "different-model"
 
         assignments = ("Inspect 'quoted input'.\nCheck the next line too.", "Review 検証 in src/one file.py.")

@@ -77,6 +77,8 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
     rows.extend(live)
     if budget:
         rows.extend(await _workspace_budget_rows(budget))
+    if scope in {"", "run"}:
+        rows.extend(await _background_swarm_budget_rows(session, budget))
     if scope in {"", "session"}:
         rows.append(("Last context", await _last_context(client, saved_id, workspace, _text(parent))))
         rows.append(("Provider quota", "Unavailable in local usage"))
@@ -170,9 +172,11 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     swarm = getattr(session, "_swarm", None)
     if swarm is not None:
         rows.append(("Swarm", "On" if getattr(swarm, "enabled", False) is True else "Off"))
-    if budget := _text(getattr(session, "_recorded_budget", None)):
+    budget = _text(getattr(session, "_recorded_budget", None))
+    if budget:
         rows.append(("Spending budget", _display(budget)))
         rows.extend(await _workspace_budget_rows(budget))
+    rows.extend(await _background_swarm_budget_rows(session, budget))
     capacity, recovery, turn_phase, observed_route = None, None, None, None
     if recorded:
         plan, pending = await asyncio.gather(
@@ -414,12 +418,21 @@ async def budget_balance(budget: str) -> str:
     return _format_balance(await _read_budget(budget))
 
 
-async def _workspace_budget_rows(budget: str) -> Rows:
+async def _workspace_budget_rows(budget: str, scope: str = "Workspace") -> Rows:
     balance = await _read_budget(budget)
-    rows = [("Workspace spending · USD", _format_balance(balance))]
+    rows = [(f"{scope} spending · USD", _format_balance(balance))]
     if balance is not None:
-        rows.extend(_hold_rows(balance["holds"], "Workspace"))
+        rows.extend(_hold_rows(balance["holds"], scope))
     return rows
+
+
+async def _background_swarm_budget_rows(session, conversation_budget) -> Rows:
+    from wairu.repl.swarm_launch import background_swarm_budget
+
+    budget = _text(background_swarm_budget(session))
+    if budget is None or budget == conversation_budget:
+        return []
+    return [("Background swarm budget", _display(budget)), *await _workspace_budget_rows(budget, "Swarm workspace")]
 
 
 async def _read(owner, method: str, *args):

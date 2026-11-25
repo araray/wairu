@@ -27,10 +27,8 @@ from wairu.sessions.swarm_submissions import (
 
 async def operator_swarm_command(session, action: str, arguments: str) -> str:
     if action == "launch":
-        return await asyncio.to_thread(
-            launch_operator_swarm, arguments, owner=session.session_id, config_path=session.config_path,
-            inherited_budget=session._recorded_budget, default_route=_conversation_route(session),
-        )
+        launch = OperatorSwarmLaunch.for_session(session, arguments)
+        return await asyncio.to_thread(launch.queue)
     if action == "follow":
         return await asyncio.to_thread(
             follow_operator_swarm, arguments, owner=session.session_id, config_path=session.config_path,
@@ -42,6 +40,15 @@ async def operator_swarm_command(session, action: str, arguments: str) -> str:
     from wairu.sessions.swarm_view import swarm_batch_report
 
     return await asyncio.to_thread(swarm_batch_report, action, arguments)
+
+
+def background_swarm_budget(session) -> str | None:
+    """Default budget for newly launched reviews in this conversation."""
+    swarm = getattr(session, "_swarm", None)
+    if getattr(swarm, "enabled", False) is True:
+        if budget := getattr(swarm, "budget_id", None):
+            return budget
+    return getattr(session, "_recorded_budget", None)
 
 
 def _conversation_route(session) -> str | None:
@@ -150,7 +157,7 @@ class OperatorSwarmLaunch:
     @classmethod
     def for_session(cls, session, arguments):
         return cls(arguments, owner=session.session_id, config_path=session.config_path,
-                   inherited_budget=session._recorded_budget, default_route=_conversation_route(session))
+                   inherited_budget=background_swarm_budget(session), default_route=_conversation_route(session))
 
     @property
     def guided(self):
@@ -170,10 +177,11 @@ class OperatorSwarmLaunch:
             args = _inline_submission(self.flags, self.default_route, tasks)
         jobs = ProcessJobs(default_journal(), self.workspace, self.owner)
         submission = OperatorSubmission.bind(jobs.workspace, self.request, args, self.budget)
-        return _format_launch(queue_operator_swarm(
+        receipt = queue_operator_swarm(
             jobs, args, self.request, submission, config_path=self.config_path, budget=self.budget,
             path=path, preset=self.flags.preset,
-        ))
+        )
+        return _format_launch(receipt, budget=self.budget)
 
 
 def launch_operator_swarm(arguments: str, *, owner: str, config_path, inherited_budget: str | None,
@@ -182,10 +190,11 @@ def launch_operator_swarm(arguments: str, *, owner: str, config_path, inherited_
                                inherited_budget=inherited_budget, default_route=default_route).queue()
 
 
-def _format_launch(receipt):
+def _format_launch(receipt, *, budget=None):
     batch = receipt["batch_id"]
+    binding = f"\nWorkspace budget {budget}." if budget else ""
     if receipt["state"] == "admitted":
-        return f"Swarm {batch} is already admitted. Use /swarm status {batch}."
+        return f"Swarm {batch} is already admitted. Use /swarm status {batch}.{binding}"
     job = receipt["job_id"]
-    return (f"Background swarm {batch} · job {job}\n"
+    return (f"Background swarm {batch} · job {job}{binding}\n"
             f"Use /swarm status {batch} after admission. Use /jobs read {job} stderr for launch errors.")
