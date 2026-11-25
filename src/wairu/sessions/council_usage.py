@@ -7,7 +7,7 @@ import re
 from collections import Counter, defaultdict
 from uuid import UUID
 
-from wairu.sessions.conversation_index import INTERACTIVE_TURN
+from wairu.sessions.council_history import conversation_councils_in
 from wairu.sessions.journal import UninitializedJournal
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.usage import UsageRoute
@@ -18,38 +18,6 @@ _OWNER = re.compile(
 )
 _HELD = frozenset({"reserved", "started", "unknown"})
 _UNCONFIRMED = frozenset({"started", "unknown"})
-_CONVERSATION_COUNCILS = f"""
-    WITH coding AS MATERIALIZED (
-        SELECT s.id, s.parent, json_extract(opening.body,'$.llmcore_session_id') AS history
-        FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
-        WHERE s.workspace=:workspace AND {INTERACTIVE_TURN}
-    ), bindings AS MATERIALIZED (
-        SELECT parent, history FROM coding WHERE history IS NOT NULL
-        UNION
-        SELECT coding.parent, json_extract(archived.body,'$.destination_session') AS history
-        FROM coding JOIN events archived ON archived.stream=coding.id AND archived.kind='turn.archived'
-    ), identities AS (
-        SELECT :parent AS history
-        UNION SELECT history FROM bindings WHERE parent=:parent
-    ), legacy_owners AS (
-        SELECT history FROM identities i WHERE history IS NOT NULL AND NOT EXISTS (
-            SELECT 1 FROM bindings b WHERE b.history=i.history AND b.parent<>:parent
-        )
-    )
-    SELECT s.id, json_extract(opening.body,'$.budget_id') AS budget
-    FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1 AND opening.kind='council.opened'
-    WHERE s.workspace=:workspace AND s.category='council' AND (
-        json_extract(opening.body,'$.conversation_id')=:parent OR (
-            json_type(opening.body,'$.conversation_id') IS NULL
-            AND json_type(opening.body,'$.workflow') IS NULL AND json_type(opening.body,'$.finding_review') IS NULL
-            AND coalesce(json_extract(opening.body,'$.owner_parent'),s.parent)=s.parent AND (
-                (s.parent NOT IN ('operator','local-cli') AND s.parent IN (SELECT history FROM legacy_owners))
-                OR s.parent IN (SELECT 'session/' || history FROM legacy_owners)
-            )
-        )
-    )
-    ORDER BY opening.rowid
-"""
 
 
 def council_owner_prefix(council_id: str) -> str:
@@ -191,7 +159,7 @@ def read_conversation_council_usage(journal, workspace: str, parent: str) -> dic
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
-            councils = db.execute(_CONVERSATION_COUNCILS, {"workspace": workspace, "parent": parent}).fetchall()
+            councils = conversation_councils_in(db, workspace, parent)
             for council in councils:
                 if budget := council["budget"]:
                     billed.extend(_ledger_activity(db, journal, workspace, budget, council["id"]))

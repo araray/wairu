@@ -7,6 +7,7 @@ import pytest
 
 from wairu.sessions import coding_receipts
 from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.council_history import read_council_history
 from wairu.sessions.council_plan import council_plan
 from wairu.sessions.journal import JournalConflict, SessionJournal
 from wairu.sessions.session_plans import (
@@ -20,6 +21,52 @@ from wairu.sessions.session_plans import (
     validate_plan_criteria,
 )
 from wairu.sessions.verified_goals import _bind_criteria
+
+
+def test_latest_council_plan_uses_the_current_conversations_newest_sealed_decision(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    workspace, session = str(tmp_path), "owner"
+
+    def open_council(owner, question, *, location=workspace):
+        ident = uuid4().hex
+        scope = dict(stream=ident, workspace=location, parent=owner, category="council")
+        journal.append(**scope, expected_tail=0, command="open", kind="council.opened",
+                       body={"conversation_id": owner, "question": question})
+        return scope
+
+    def close(scope, question, *, status="advisory"):
+        journal.append(**scope, expected_tail=1, command="seal", kind="round.sealed", body={"round": 1})
+        journal.append(**scope, expected_tail=2, command="close", kind="council.closed", body={
+            "council_id": scope["stream"], "status": status, "recommendation": "ship" if status == "advisory" else None,
+            "question": question, "options": ["ship", "wait"], "seats": [],
+        })
+
+    older = open_council(session, "Older question revisited")
+    newer = open_council(session, "Newer question")
+    close(newer, "Newer question")
+    close(older, "Reviewed after the newer question")
+    unfinished = open_council(session, "Open decision")
+    close(open_council(session, "Owner ended the discussion"), "Ended discussion", status="ended")
+    close(open_council("neighbor", "Another conversation"), "Another conversation")
+    close(open_council(session, "Same name in another checkout", location=str(tmp_path / "other")), "Other checkout")
+
+    rows = read_council_history(journal, workspace, parent=session)
+    assert len(rows) == 4
+    assert any(row["id"] == unfinished["stream"] and row["state"] == "open" and not row["rounds"] for row in rows)
+    preview = council_plan(journal, workspace, session, "latest")
+    assert preview["council"]["id"] == older["stream"]
+    assert "Reviewed after the newer question" in preview["markdown"]
+    with pytest.raises(ValueError, match="exact council ID"):
+        council_plan(journal, workspace, session, "latest", at=preview["council"]["memo_seq"])
+    with pytest.raises(ValueError, match="No closed council decision belongs"):
+        council_plan(journal, workspace, "absent", "latest")
+    split = open_council(session, "Split vote")
+    close(split, "Split vote", status="unresolved")
+    with pytest.raises(ValueError, match="Choose an option explicitly"):
+        council_plan(journal, workspace, session, "latest")
+    chosen = council_plan(journal, workspace, session, "latest", option="wait")
+    assert (chosen["council"]["id"], chosen["council"]["option"]) == (split["stream"], "wait")
+    assert read_plan(journal, workspace, session)["state"] == "inactive"
 
 
 async def test_council_plan_requires_an_explicit_choice_and_current_replacement_cursor(tmp_path):

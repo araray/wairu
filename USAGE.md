@@ -2778,7 +2778,9 @@ facilitator leaves its outcome in the memo and the next round uses the shared
 ballots. Pass `--budget ID` to charge supported routes to one workspace limit.
 
 In AVUI, `/council list` and `/council show COUNCIL_ID` can inspect a recorded
-council while the models are responding. `/cancel` interrupts the running turn.
+council while the models are responding. The list shows the question, sealed
+rounds, and any final recommendation. Use `--session SESSION` to look up the
+councils belonging to one Wairu conversation. `/cancel` interrupts the running turn.
 A started request with no recorded reply has an unconfirmed outcome. Opening
 that record again makes zero model calls. The next chat message uses the
 existing parent session.
@@ -2917,13 +2919,15 @@ output.
 
 In a recorded Lite terminal or an ACP editor, use `/council plan ID` to
 preview a closed council's recommendation, objections and proposed checks as a
-plan. If the council was unresolved, supply `--option OPTION` to choose from
-the sealed brief. The preview gives you the command to stage the reviewed
+plan. `/council plan latest` selects the most recently closed decision owned
+by the current conversation. If the council was unresolved, supply
+`--option OPTION` to choose from the sealed brief. The preview gives you the
+exact council ID and command to stage the reviewed
 memo, including the destination plan cursor when the session already has a
 plan.
 
 ```sh
-wairu council plan ID --session SESSION
+wairu council plan latest --session SESSION
 wairu council plan ID --session SESSION --at MEMO_SEQUENCE
 ```
 

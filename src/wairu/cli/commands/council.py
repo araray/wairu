@@ -27,6 +27,7 @@ from wairu.sessions.council import (
 )
 from wairu.sessions.council_decision import method_rounds, terminal_seal, validate_method_inputs
 from wairu.sessions.council_evidence_requests import read_requests
+from wairu.sessions.council_history import read_council_history
 from wairu.sessions.council_memo import format_council_memo, read_council_memo
 from wairu.sessions.council_plan import council_plan
 from wairu.sessions.council_polls import list_polls, poll_id, prepare_poll, read_poll_question
@@ -157,11 +158,25 @@ def preview_evidence(evidence: dict | None, packet: dict | None) -> dict:
     return result
 
 
-def recorded_councils() -> list[dict]:
-    try:
-        return default_journal().streams(str(Path.cwd().resolve()), "council")
-    except FileNotFoundError:
-        return []
+def recorded_councils(*, session: str | None = None, limit: int = 50) -> list[dict]:
+    return read_council_history(default_journal(), str(Path.cwd().resolve()), parent=session, limit=limit)
+
+
+def _format_council_list(rows: list[dict]) -> str:
+    def label(value, limit):
+        return " ".join("".join(char if char.isprintable() else " " for char in str(value)).split())[:limit]
+
+    lines = []
+    for row in rows:
+        rounds = row["rounds"]
+        state = label(row["state"] or "closed", 32)
+        summary = f"{row['id']} · {state} · {rounds} sealed {'round' if rounds == 1 else 'rounds'}"
+        if option := row["recommendation"]:
+            summary += " · recommends " + label(option, 80)
+        lines.append(summary)
+        if question := row["question_preview"]:
+            lines.append("  " + label(question, 140))
+    return "\n".join(lines)
 
 
 def recorded_memo(council_id: str) -> dict:
@@ -176,10 +191,13 @@ def recorded_memo(council_id: str) -> dict:
 
 
 @app.command("list")
-def list_councils() -> None:
+def list_councils(
+    session: str | None = typer.Option(None, "--session", help="List decisions owned by this Wairu conversation."),
+    limit: int = typer.Option(50, "--limit", min=1, max=500),
+) -> None:
     """List locally recorded councils for this working directory."""
     try:
-        typer.echo(json.dumps(recorded_councils()))
+        typer.echo(json.dumps(recorded_councils(session=session, limit=limit)))
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
@@ -1883,7 +1901,7 @@ async def council_command(
             "Use --method single, self-critique, paired or facilitated to select a fixed decision method. "
             "Use /council usage ID to inspect spend and token usage for one council. "
             "Use /council memo ID [--shareable] to export a closed decision. "
-            "Use /council plan ID to preview a sealed decision as a reviewable session plan. "
+            "Use /council plan ID or /council plan latest to preview a sealed decision as a reviewable session plan. "
             "Add --evidence-requests to a run and use /council requests ID to reopen its sealed requests. "
             "Use /council workgroup PARENT NAME --member SEAT --invite NAME=PROVIDER/MODEL to appoint future voters. "
             "/council workgroups PARENT lists them. Use --workgroup NAME when opening a poll. "
@@ -1913,8 +1931,9 @@ async def council_command(
         if verb == "roles":
             return json.dumps(_role_info(session._require_grimoire_runtime(), context.params["role_id"]), ensure_ascii=False, indent=2)
         if verb == "list":
-            rows = await asyncio.to_thread(recorded_councils)
-            return "\n".join(row["id"] for row in rows) or "No recorded councils in this workspace."
+            rows = await asyncio.to_thread(recorded_councils, **context.params)
+            scope = "for this conversation" if context.params["session"] else "in this workspace"
+            return _format_council_list(rows) or f"No recorded councils {scope}."
         if verb == "polls":
             rows = await asyncio.to_thread(_workspace_polls, **context.params)
             return "\n".join(f"{row['poll']['name']} · {row['state']} · {row['council_id']}" for row in rows) or "No follow-up polls."

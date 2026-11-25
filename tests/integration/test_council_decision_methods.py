@@ -244,6 +244,12 @@ def test_avui_stages_a_pinned_self_critique_before_dispatch(comparison):
         peer.terminal(b"replay-writes")
         peer.terminal(b"Council ID")
         [row] = cli("council", "list")
+        assert cli("council", "list", "--session", "method-owner") == [row]
+        assert row["question_preview"] == QUESTION and row["rounds"] == 2
+        assert row["state"] == "advisory" and row["recommendation"] == "replay-writes"
+        peer.send(b"/council list --session method-owner\r")
+        peer.terminal(b"2 sealed rounds")
+        peer.terminal(QUESTION.encode())
         memo = cli("council", "memo", row["id"], "--format", "json", "--shareable")
         peer.send(f"/council memo {row['id']} --shareable\r".encode())
         peer.terminal(memo["sha256"].encode())
@@ -251,7 +257,7 @@ def test_avui_stages_a_pinned_self_critique_before_dispatch(comparison):
         peer.terminal(b"Council usage")
         peer.terminal(b"Known tokens")
         preview = cli("council", "plan", row["id"], "--session", "method-owner")
-        peer.send(f"/council plan {row['id']}\r".encode())
+        peer.send(b"/council plan latest\r")
         peer.terminal(b"Stage for plan review")
         peer.send(f"/council plan {row['id']} --at {preview['council']['memo_seq']}\r".encode())
         peer.terminal(b"Plan ready for review.")

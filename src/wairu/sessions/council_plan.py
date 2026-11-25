@@ -3,6 +3,7 @@
 import json
 import re
 
+from wairu.sessions.council_history import latest_council_decision_in
 from wairu.sessions.council_memo import closed_council_row_in
 from wairu.sessions.journal import JournalConflict, contract_digest
 from wairu.sessions.session_plans import publish_council_plan_in, read_plan_in
@@ -91,14 +92,21 @@ def _sealed_memo(db, workspace, council_id):
 
 def council_plan(journal, workspace, session, council_id, *, option=None, at=None, plan_at=None):
     """Preview or publish one revision from a verified local memo in the same transaction."""
-    if (not isinstance(council_id, str) or not _ID.fullmatch(council_id)
+    latest = council_id == "latest"
+    if (not isinstance(council_id, str) or (not latest and not _ID.fullmatch(council_id))
             or not isinstance(session, str) or not _SESSION.fullmatch(session)):
         raise ValueError("Supply a recorded council ID and destination session")
+    if latest and at is not None:
+        raise ValueError("Stage the plan using the exact council ID printed by the preview.")
     if at is None and plan_at is not None:
         raise ValueError("--plan-at is used when publishing with --at")
     with journal.transaction(write=at is not None) as db:
         if at is None:
             db.execute("BEGIN")
+        if latest:
+            council_id = latest_council_decision_in(db, workspace, session)
+            if council_id is None:
+                raise ValueError("No closed council decision belongs to this conversation.")
         row, seal = _sealed_memo(db, workspace, council_id)
         if at is not None and at != row["seq"]:
             raise JournalConflict("Council memo changed. Preview the current council plan.")
