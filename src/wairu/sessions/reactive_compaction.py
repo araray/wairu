@@ -23,7 +23,7 @@ from wairu.sessions.handoff_recovery import capture_footer, render_footer, requi
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
 
 
-def require_reactive_context(client, *, targeted=False, image_limits=False):
+def require_reactive_context(client, *, targeted=False, image_limits=False, guarded=False):
     try:
         from llmcore.context import ContextRecovery
 
@@ -31,13 +31,15 @@ def require_reactive_context(client, *, targeted=False, image_limits=False):
             all("context_recovery" in inspect.signature(getattr(client, name)).parameters
                 for name in ("chat", "chat_with_usage"))
             and (not image_limits or hasattr(ContextRecovery, "image_limits"))
+            and (not guarded or getattr(client, "supports_guarded_context_recovery", False) is True)
             and (not targeted or (hasattr(ContextRecovery, "target")
                                   and callable(getattr(client, "preview_context_retry_target", None))))
         ):
             return ContextRecovery
     except (ImportError, AttributeError, TypeError, ValueError):
         pass
-    raise UnsettledTurn("context_recovery_unavailable", "Reactive compaction requires llmcore native context recovery")
+    mode = "guarded native stream" if guarded else "native"
+    raise UnsettledTurn("context_recovery_unavailable", f"Reactive compaction requires llmcore {mode} context recovery")
 
 
 def pin_retry_target(client, target):

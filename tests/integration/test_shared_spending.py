@@ -162,7 +162,7 @@ def routes(tmp_path, monkeypatch, request):
                     }
                 ],
             }
-            usage = None
+            usage = calls.usage_override
         if calls.scripted_reply:
             message = await calls.scripted_reply(payload, message)
         if calls.stream_workers and payload.get("stream"):

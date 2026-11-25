@@ -112,7 +112,7 @@ _INTERACTIVE_VERSIONS = (
 )
 _BUDGETED_INTERACTIVE_PROFILES = (
     INTERACTIVE_RECEIPT_VERSION, HANDOFF_RECEIPT_VERSION, FILE_INSTRUCTION_RECEIPT_VERSION,
-    COMPACTION_RECEIPT_VERSION,
+    COMPACTION_RECEIPT_VERSION, REACTIVE_CONTEXT_RECEIPT_VERSION,
 )
 OUTPUT_READER_VERSION = 1
 HANDOFF_OUTPUT_READER_VERSION = 2
@@ -507,6 +507,11 @@ class CodingReceipts(JournalWriter):
                 profile = body.get("profile_version")
                 if type(profile) is not int or profile not in _BUDGETED_INTERACTIVE_PROFILES:
                     raise ValueError("Invalid budgeted interactive profile")
+                guarded_recovery = profile == REACTIVE_CONTEXT_RECEIPT_VERSION
+                if guarded_recovery and (version == POOLED_INTERACTIVE_RECEIPT_VERSION or any(
+                    key in body.get("compaction", {}) for key in ("max_request_images", "max_encoded_image_bytes")
+                )):
+                    raise ValueError("Budgeted context recovery requires one direct text route")
                 if version == POOLED_INTERACTIVE_RECEIPT_VERSION:
                     from wairu.sessions.coding_pool import CodingPool
 
@@ -519,9 +524,13 @@ class CodingReceipts(JournalWriter):
                     self.pool = CodingPool.from_record(body["pool_name"], body.get("budget_pool"))
                 else:
                     route = body.get("budget_route")
+                    fields = {"grant", "provider", "instance"}
+                    if guarded_recovery:
+                        fields.add("destination_revision")
                     if (
                         "budget_pool" in body or not isinstance(route, dict)
-                        or set(route) != {"grant", "provider", "instance"} or not route["instance"]
+                        or set(route) != fields or not route["instance"]
+                        or (guarded_recovery and not route["destination_revision"])
                         or MemberRoute(**route).grant.split("/", 1)[0] != route["instance"]
                     ):
                         raise ValueError("Invalid budgeted interactive route")
@@ -857,6 +866,12 @@ class CodingReceipts(JournalWriter):
             rejection = body.get("rejection")
             if type(step) is not int or step != self.inflight or not isinstance(rejection, dict):
                 raise ValueError("Invalid native context rejection receipt")
+            if self.budget_id:
+                route = MemberRoute(**self.opened["budget_route"])
+                if (rejection.get("provider"), rejection.get("instance"), rejection.get("model")) != (
+                    route.provider, route.instance, route.model,
+                ):
+                    raise ValueError("The context rejection differs from the recorded budgeted route")
             if "limits" in rejection or "request_not_sent" in body:
                 if (body.get("request_not_sent") is not True or not self.image_limits
                         or rejection.get("limits") != self.image_limits):
@@ -1679,7 +1694,7 @@ class CodingReceipts(JournalWriter):
             version = HANDOFF_RECEIPT_VERSION if pin else INTERACTIVE_RECEIPT_VERSION
         if "budget_id" in body:
             if version not in _BUDGETED_INTERACTIVE_PROFILES:
-                raise UnsettledTurn("contract_changed", "Budgeted native streams do not support reactive compaction")
+                raise UnsettledTurn("contract_changed", "The requested context policy is incompatible with budgeted streams")
             body["profile_version"] = version
             version = POOLED_INTERACTIVE_RECEIPT_VERSION if "budget_pool" in body else BUDGETED_INTERACTIVE_RECEIPT_VERSION
         if "swarm_scope" in body:
@@ -1859,7 +1874,7 @@ class CodingReceipts(JournalWriter):
 
     @property
     def reactive_context(self) -> bool:
-        return self.version in _REACTIVE_VERSIONS
+        return self.opened.get("profile_version", self.version) in _REACTIVE_VERSIONS
 
     @property
     def image_limits(self):

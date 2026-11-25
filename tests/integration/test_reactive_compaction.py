@@ -10,11 +10,20 @@ import pytest
 
 from tests.integration.test_automatic_compaction import prepare, run
 from tests.integration.test_interactive_handoff import _command
+from tests.integration.test_shared_spending import create
 from tests.integration.test_shared_spending import routes as sdk_routes
 from wairu.repl.context_recovery import inspect_context_recovery
 from wairu.sessions.coding_handoff import CATEGORY
 
 routes = sdk_routes
+
+
+class _ExitPrompt:
+    def __init__(self, **kwargs):
+        pass
+
+    async def prompt_async(self, label):
+        return "/quit"
 
 
 def prepare_reactive(
@@ -257,17 +266,75 @@ def test_second_overflow_stops_and_untyped_error_keeps_uncertainty(routes, monke
         assert len(calls) == 2
 
 
-@pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
-@pytest.mark.parametrize("retry_target", [None, "deepseek:deepseek-fixture"])
+@pytest.mark.parametrize("routes", ["budgeted"], indirect=True)
+@pytest.mark.parametrize(("provider", "code", "limit", "result"), [
+    ("kimi", "context_length_exceeded", "0.001", "settled"),
+    ("deepseek", "context_length_exceeded", "0.001", "settled"),
+    ("deepseek", "invalid_request_error", "0.001", "budget_unconfirmed"),
+    ("kimi", "context_length_exceeded", "0.000032036", "budget_denied"),
+])
+def test_guarded_context_retry_keeps_each_spending_receipt(routes, monkeypatch, provider, code, limit, result):
+    from llmcore.api import LLMCore
+
+    from wairu.repl import session
+
+    if not getattr(LLMCore, "supports_guarded_context_recovery", False):
+        pytest.skip("requires llmcore guarded context recovery")
+    profile, start, calls, source, _, _ = prepare_reactive(routes, monkeypatch, provider=provider, code=code)
+    calls.stream_workers = True
+    calls.usage_override = {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}
+    budget = create(limit)
+    terminal = run([*start, "--budget", budget])
+    requests = [wire for _, wire in calls]
+    rows = _command(["turn", "list"])
+    turn = rows[-2]["id"]
+    status = _command(["turn", "show", turn])
+    balance = _command(["budget", "show", budget, "--attempts"])
+    assert len(requests) == len(balance["attempts"]) == (4 if result == "settled" else 2)
+    assert all(wire["stream"] is True and wire["model"] == f"{provider}-fixture" for wire in requests)
+    assert len(set(calls.hosts)) == 1
+    unknown, = [a for a in balance["attempts"] if a["state"] == "unknown"]
+    assert unknown["owner"] == f"coding/{turn}" and balance["held"] == unknown["ceiling"] > 0
+    assert len([a for a in balance["attempts"] if a["state"] == "settled"]) == len(requests) - 1
+    assert bool(status.get("last_context_rejection")) == (code == "context_length_exceeded")
+    if result == "settled":
+        assert "Checked." in terminal and status["closed"]
+        assert _tool_projection(requests[1]) == _tool_projection(requests[2])
+        assert len(json.dumps(requests[2]["messages"])) < len(json.dumps(requests[1]["messages"]))
+        assert len(status["calls"]) == 1
+        assert status["context_retry"]["rejection_sequence"] == status["last_context_rejection"]["sequence"]
+        assert source.journal.streams(source.workspace, CATEGORY)
+        monkeypatch.setattr(session, "PromptSession", _ExitPrompt)
+        assert "Checked." in run([*profile, "--resume-turn", turn]) and len(calls) == 4
+    else:
+        assert result in terminal and not status["closed"]
+        assert bool(status.get("context_retry")) == (result == "budget_denied")
+        assert not source.journal.streams(source.workspace, CATEGORY)
+
+
+@pytest.mark.parametrize(("routes", "retry_target", "guarded"), [
+    ("unbudgeted", None, False),
+    ("unbudgeted", "deepseek:deepseek-fixture", False),
+    ("budgeted", None, True),
+], indirect=["routes"])
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX process kill")
-def test_restart_reuses_the_saved_retry_after_a_process_kill(routes, monkeypatch, retry_target):
+def test_restart_reuses_the_saved_retry_after_a_process_kill(routes, monkeypatch, retry_target, guarded):
+    from llmcore.api import LLMCore
+
     from wairu.repl import session
     from wairu.sessions import reactive_compaction
     from wairu.sessions.journal import JournalWriter
 
+    if guarded and not getattr(LLMCore, "supports_guarded_context_recovery", False):
+        pytest.skip("requires llmcore guarded context recovery")
     profile, start, calls, source, _, _ = prepare_reactive(
-        routes, monkeypatch, retry_target=retry_target, recovery=True, historical_image=retry_target is None,
+        routes, monkeypatch, retry_target=retry_target, recovery=True, historical_image=retry_target is None and not guarded,
     )
+    budget = create("0.001") if guarded else None
+    if budget:
+        calls.stream_workers = True
+        calls.usage_override = {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}
+        start.extend(["--budget", budget])
     context = multiprocessing.get_context("fork")
     reached = context.Event()
     record = JournalWriter.record
@@ -304,16 +371,16 @@ def test_restart_reuses_the_saved_retry_after_a_process_kill(routes, monkeypatch
         assert footer["task_revision"] == 1 and footer["tasks"][0]["status"] == "in_progress"
         assert [record["artifact_id"] for record in footer["output"]] == [output["artifact_id"]]
 
-    class ExitPrompt:
-        def __init__(self, **kwargs):
-            pass
-
-        async def prompt_async(self, label):
-            return "/quit"
-
-    monkeypatch.setattr(session, "PromptSession", ExitPrompt)
+    monkeypatch.setattr(session, "PromptSession", _ExitPrompt)
     monkeypatch.setattr(JournalWriter, "record", record)
     monkeypatch.setattr(reactive_compaction, "_candidate", AsyncMock(side_effect=AssertionError("Repeated compaction")))
+    if budget:
+        from llmcore.providers.kimi_provider import KimiProvider
+
+        with monkeypatch.context() as changed:
+            changed.setattr(KimiProvider, "chat_destination_revision", lambda _self: "a" * 64)
+            assert "configured budgeted route changed" in run([*profile, "--resume-turn", turn])
+        assert not calls
     assert "Checked." in run([*profile, "--resume-turn", turn])
     [(_, wire)] = calls
     before, after = json.loads(rejected_wire.read_text()), _tool_projection(wire)
@@ -322,12 +389,18 @@ def test_restart_reuses_the_saved_retry_after_a_process_kill(routes, monkeypatch
         _assert_native_exchange_preserved(before, after)
     else:
         assert prepared["handoff"]["text"] in [m["content"] for m in wire["messages"]]
-        [image] = prepared["handoff"]["offloaded_images"]
-        assert image["index"] == 0 and image["media_type"] == "image/png"
+        if not guarded:
+            [image] = prepared["handoff"]["offloaded_images"]
+            assert image["index"] == 0 and image["media_type"] == "image/png"
         assert not any(isinstance(message["content"], list) for message in wire["messages"])
         assert before == after
     status = _command(["turn", "show", turn])
     assert status["closed"] and len(status["calls"]) == 1
+    if budget:
+        assert wire["stream"] is True
+        balance = _command(["budget", "show", budget, "--attempts"])
+        assert sorted(a["state"] for a in balance["attempts"]) == ["settled", "settled", "unknown"]
+        assert balance["held"] == sum(a["ceiling"] for a in balance["attempts"] if a["state"] == "unknown")
 
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)

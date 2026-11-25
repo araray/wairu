@@ -658,6 +658,13 @@ preserves the active tool exchange and uses the rejected route. The provider
 adapter sends the retry only when the prepared native input is smaller.
 `turn show` lists the rejection, the saved comparison, and any stop reason.
 
+With `wairu run --budget`, the same recovery works for recorded text turns on
+a direct, pinned Kimi or DeepSeek destination. A confirmed context rejection
+ends that request. Its reservation stays held as unknown until billing is
+confirmed. The smaller retry needs a fresh reservation in the same budget.
+If it cannot reserve enough, Wairu leaves the turn pending and sends no retry.
+The budgeted option uses the original route and applies to text only.
+
 To authorize a larger recovery route, also set `retry_target` to an exact
 configured native Chat Completions target, such as
 `"deepseek:deepseek-chat#deepseek-long"`. This uses the single retry on that route

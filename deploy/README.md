@@ -32,10 +32,19 @@ An explicit destination can select another existing virtual environment.
 `install BUNDLE ENV` creates a new environment at the selected path.
 `use BUNDLE PROFILE` selects an offline release under an explicit profile path.
 
-The preview checks the bundled council verifier role, the guarded llmcore APIs,
-scheduled native streams and tool-call validation, the AVUI workflow client, indexed evidence and
-MCP. It also negotiates an ACP v1 handshake with editor file-read support.
+The preview checks the bundled council verifier role, the guarded llmcore APIs
+including context recovery, scheduled native streams and tool-call validation,
+the AVUI workflow client, indexed evidence and MCP. It also negotiates an ACP
+v1 handshake with editor file-read support.
 Use `/av/venvs/wairu/bin/wairu acp` as the editor’s stdio command.
+
+The llmcore guarded context recovery patch enables `ContextRecovery` for a
+saved stream on one exact Kimi or DeepSeek destination. The adapter measures
+the serialized native messages and tool schemas before spending admission.
+It recognizes the SDK HTTP 400 `context_length_exceeded` code before a stream
+opens. That receipt permits a smaller request on the same destination. The
+old spending attempt stays unknown, and each retry requires a separate
+reservation. A partial stream or other error follows ordinary guarded recovery.
 
 ## Quick Start
 

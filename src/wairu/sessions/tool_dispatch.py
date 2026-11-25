@@ -3162,7 +3162,9 @@ class ToolDispatcher:
                 recovery_options, require_reactive_context, stop_context_retry,
             )
 
-            require_reactive_context(self._llmcore, targeted="context_retry_target" in receipts.opened)
+            require_reactive_context(
+                self._llmcore, targeted="context_retry_target" in receipts.opened, guarded=bool(receipts.budget_id),
+            )
             from llmcore.context import ContextRequestRejected, ContextRetryRefused
 
         while True:
@@ -5724,6 +5726,11 @@ class ToolDispatcher:
                     except RequiredContextOverflow:
                         raise
                     except Exception as exc:
+                        if "context_recovery" in kwargs:
+                            from llmcore.context import ContextRequestRejected, ContextRetryRefused
+
+                            if isinstance(exc, (ContextRequestRejected, ContextRetryRefused)):
+                                raise
                         if keyed:
                             if self._spend_guard and (status := self._spend_guard.failure_status(exc)):
                                 raise UnsettledTurn(status, str(exc)) from exc

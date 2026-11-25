@@ -1281,8 +1281,13 @@ class REPLSession:
             if self._recorded_budget is not None:
                 if options.get("attachments"):
                     raise UnsettledTurn("contract_changed", "Budgeted interactive turns require text-only input")
-                if compaction and compaction.get("reactive"):
-                    raise UnsettledTurn("contract_changed", "Budgeted native streams do not support reactive compaction")
+                reactive = bool(compaction and compaction.get("reactive"))
+                if reactive and (self.recorded_pool_name or any(
+                    key in compaction for key in ("retry_target", "max_request_images", "max_encoded_image_bytes")
+                )):
+                    raise UnsettledTurn(
+                        "context_recovery_unavailable", "Budgeted context recovery requires one direct text route",
+                    )
                 budget_fields["budget_id"] = self._recorded_budget
                 if self.recorded_pool_name:
                     spending = await prepare_coding_pool(
@@ -1294,6 +1299,7 @@ class REPLSession:
                     spending = await bind_coding_spend(
                         self._llmcore, receipts, self._recorded_budget,
                         provider=options.get("provider") or self.provider, model=options.get("model") or self.model,
+                        reactive=reactive,
                     )
                     budget_fields["budget_route"] = spending[1].record()
                 if compaction and compaction["auto"] == "model" and "summary_budget" not in compaction:
@@ -1527,6 +1533,7 @@ class REPLSession:
                 spending = await bind_coding_spend(
                     self._llmcore, receipts, receipts.budget_id,
                     provider=options.get("provider") or self.provider, model=options.get("model") or self.model,
+                    reactive=receipts.reactive_context,
                 )
             if spending[1].record() != opened["budget_route"]:
                 raise UnsettledTurn("contract_changed", "The configured budgeted route changed")

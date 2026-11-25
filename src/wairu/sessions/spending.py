@@ -85,7 +85,7 @@ def require_guarded_chat(client: Any, *, stream: bool = False, scheduled: bool =
         raise ValueError("This llmcore build lacks scheduled guarded text streams")
 
 
-async def bind_coding_spend(client, receipts, budget_id: str, *, provider=None, model=None):
+async def bind_coding_spend(client, receipts, budget_id: str, *, provider=None, model=None, reactive=False):
     from wairu.sessions.coding_receipts import UnsettledTurn
     from wairu.sessions.swarm_routes import MemberRoute
 
@@ -102,7 +102,21 @@ async def bind_coding_spend(client, receipts, budget_id: str, *, provider=None, 
     )
     if not selected.instance:
         raise UnsettledTurn("contract_changed", "The budgeted model has no configured instance")
-    return guard, MemberRoute(f"{selected.instance}/{selected.model}", selected.provider, selected.instance)
+    revision = None
+    if reactive:
+        from llmcore.exceptions import LLMCoreError
+
+        from wairu.sessions.reactive_compaction import require_reactive_context
+
+        require_reactive_context(client, guarded=True)
+        try:
+            client.preview_context_retry_target(selected.spec(), guarded=True)
+            revision = client.preview_chat_destination(selected.spec()).revision
+        except (LLMCoreError, ValueError) as exc:
+            raise UnsettledTurn("context_recovery_unavailable", "The budgeted route cannot recover guarded context") from exc
+        if not revision:
+            raise UnsettledTurn("context_recovery_unavailable", "The budgeted context retry requires a pinned destination")
+    return guard, MemberRoute(f"{selected.instance}/{selected.model}", selected.provider, selected.instance, revision)
 
 
 async def guarded_turn_schedule(
