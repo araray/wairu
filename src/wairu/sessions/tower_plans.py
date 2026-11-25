@@ -476,6 +476,32 @@ def list_plans(tower):
     return []
 
 
+def plan_retirement_blockers(tower, target: str, head: str | None, assignments: set[str]) -> dict[str, str]:
+    """Keep plan worktrees until an exact landing satisfies their dependencies."""
+    if not assignments:
+        return {}
+    missions = {}
+    with suppress(FileNotFoundError, UninitializedJournal), tower.journal.transaction() as db:
+        rows = db.execute("""SELECT s.id,e.body FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
+            WHERE s.workspace=? AND s.parent=? AND s.category=? AND e.kind=? AND json_extract(e.body,'$.target')=?""",
+                          (tower.workspace, tower.coordinator.id, _CATEGORY, _PUBLISHED, target))
+        for row in rows:
+            identifier, plan = row["id"], json.loads(row["body"])
+            matched = {_assignment(identifier, mission["id"]): mission["id"]
+                       for mission in plan["missions"] if "path" in mission}
+            relevant = assignments.intersection(matched)
+            if relevant and _plan_id(tower, contract_digest(plan)) != identifier:
+                raise ValueError("The Tower plan contract could not be verified")
+            for assignment in relevant:
+                missions[assignment] = (identifier, matched[assignment])
+    if not missions:
+        return {}
+    progress = landing_progress(tower)
+    return {assignment: f"Mission {mission} in Tower plan {identifier} still needs this checkout"
+            for assignment, (identifier, mission) in missions.items()
+            if _landed(tower, assignment, progress, head) is None}
+
+
 def plans_for_finding(tower, identifier):
     with tower.journal.transaction() as db:
         rows = db.execute("""SELECT s.id,e.body FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1

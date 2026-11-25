@@ -127,28 +127,40 @@ class Tower:
             return row
 
     def preview_teardown(self):
+        from wairu.sessions.tower_plans import plan_retirement_blockers
+
         state, owners = self._snapshot()
-        if not state["base"]:
+        base = state["base"]
+        if not base:
             raise ValueError("Choose a Tower base with /tower on first")
+        head = self.worktrees._ref(base)
+        rows = self._assignments(owners)
+        assignments = {row["assignment"] for row in rows if row.get("target") == base and row["state"] != "retired"}
+        blockers = plan_retirement_blockers(self, base, head, assignments)
         candidates, skipped = [], []
-        for row in self._assignments(owners):
+        for row in rows:
             if row["state"] == "unavailable":
                 skipped.append({"assignment": row["assignment"], "reason": row["reason"]})
                 continue
-            if row.get("target") != state["base"] or row["state"] == "retired":
-                continue
             assignment = row["assignment"]
+            if assignment not in assignments:
+                continue
+            if reason := blockers.get(assignment):
+                skipped.append({"assignment": assignment, "path": row["path"], "reason": reason})
+                continue
             try:
                 candidates.append(self.worktrees.retirement_candidate(assignment))
             except (ValueError, OSError, sqlite3.Error) as exc:
                 skipped.append({"assignment": assignment, "path": row["path"], "reason": str(exc)})
         proposal = {
-            "version": 1, "tower": self.coordinator.id, "base": state["base"],
-            "base_head": self.worktrees._ref(state["base"]), "at": state["through_seq"], "checkouts": candidates,
+            "version": 1, "tower": self.coordinator.id, "base": base, "base_head": head,
+            "at": state["through_seq"], "checkouts": candidates,
         }
         return {"proposal": proposal, "digest": contract_digest(proposal) if candidates else None, "skipped": skipped}
 
     def apply_teardown(self, digest: str, *, stop=None):
+        from wairu.sessions.tower_plans import plan_retirement_blockers
+
         if not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise ValueError("Use the exact digest from /tower teardown")
         stream = uuid5(NAMESPACE_URL, f"{self.coordinator.id}:{digest}").hex
@@ -175,16 +187,22 @@ class Tower:
                 )
             if contract_digest(proposal) != digest:
                 raise ValueError("The recorded teardown digest changed")
+            base = proposal["base"]
+            blockers = plan_retirement_blockers(
+                self, base, self.worktrees._ref(base), {item["assignment"] for item in proposal["checkouts"]},
+            )
             outcomes = []
             for entry in proposal["checkouts"]:
                 if stop is not None and stop.is_set():
                     break
                 assignment = entry["assignment"]
                 try:
+                    if assignment in blockers and self.worktrees.show(assignment)["state"] != "retired":
+                        raise ValueError(blockers[assignment])
                     retired = self.worktrees.retire(assignment, entry["at"], entry["head"])
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     outcomes.append({**entry, "state": "retained", "reason": str(exc)})
                 else:
                     outcomes.append({**entry, "state": "retired", "ref": retired["retirement"]["ref"]})
-            return {"base": proposal["base"], "digest": digest, "outcomes": outcomes,
+            return {"base": base, "digest": digest, "outcomes": outcomes,
                     "remaining": len(proposal["checkouts"]) - len(outcomes)}

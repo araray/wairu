@@ -54,6 +54,61 @@ def test_tower_plan_rejects_cycles_and_unknown_dependencies_before_admission(tmp
     assert tower.status()["assignments"] == []
 
 
+def test_teardown_replay_keeps_a_reserved_plan_checkout(tmp_path, monkeypatch):
+    origin = repo(tmp_path / "source")
+    monkeypatch.chdir(origin)
+    journal = SessionJournal(tmp_path / "journal")
+    tower = Tower(Worktrees(journal, origin))
+    tower.set_mode(True)
+    budget = BudgetLedger(journal, str(origin)).create(1_000_000_000, 320)
+    proposal = specification(tmp_path, budget, "deepseek-flash")
+    identifier, _, digest = tower_plans.prepare_plan(tower, proposal)
+    tower_plans.admit_prepared_plan(tower, digest, lambda: tower_plans.prepare_plan(tower, proposal))
+
+    def interrupt_before_binding(*args, **options):
+        raise RuntimeError("cut before binding the wave")
+
+    with monkeypatch.context() as cut:
+        cut.setattr(tower_plans, "_preview_launch", interrupt_before_binding)
+        with pytest.raises(RuntimeError, match="before binding"):
+            tower_plans.next_wave(tower, identifier)
+
+    [reserved] = tower.status()["assignments"]
+    checkout = Path(reserved["path"])
+    candidate = tower.worktrees.retirement_candidate(reserved["assignment"])
+    assert candidate["head"] == reserved["head"]
+    tower_plans.set_paused(tower, identifier)
+    manual = tower.assign(tmp_path / "manual", [])
+
+    preview = tower.preview_teardown()
+    assert [row["assignment"] for row in preview["proposal"]["checkouts"]] == [manual["assignment"]]
+    [protected] = preview["skipped"]
+    assert protected["assignment"] == reserved["assignment"]
+    assert f"parser in Tower plan {identifier}" in protected["reason"]
+    assert checkout.is_dir()
+
+    # A checkout set admitted by an older Wairu can still be replayed. The
+    # current coordinator must recheck the remaining checkouts individually.
+    with monkeypatch.context() as previous_build:
+        previous_build.setattr(tower_plans, "plan_retirement_blockers", lambda *args: {})
+        previous = tower.preview_teardown()
+
+        def interrupted(*args):
+            raise RuntimeError("cut after saving the teardown admission")
+
+        previous_build.setattr(tower.worktrees, "retire", interrupted)
+        with pytest.raises(RuntimeError, match="after saving"):
+            tower.apply_teardown(previous["digest"])
+
+    restarted = Tower(Worktrees(journal, origin))
+    outcomes = restarted.apply_teardown(previous["digest"])["outcomes"]
+    assert {row["assignment"]: row["state"] for row in outcomes} == {
+        manual["assignment"]: "retired", reserved["assignment"]: "retained",
+    }
+    assert checkout.is_dir() and not Path(manual["path"]).exists()
+    assert tower_plans.plan_status(restarted, identifier)["missions"][0]["state"] == "provisioning"
+
+
 def test_installed_tower_watches_for_landing_then_launches_the_dependent_mission(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
@@ -168,6 +223,9 @@ def test_installed_tower_watches_for_landing_then_launches_the_dependent_mission
             peer.send(f"/tower run {identifier} --watch\r".encode())
             peer.terminal(b"watching for ready missions")
             parser_review, parser_head = prepare(parser, "left.txt")
+            preview = tower.preview_teardown()
+            assert preview["digest"] is None
+            assert [row["assignment"] for row in preview["skipped"]] == [parser["assignment"]]
             assert tower_plans.plan_status(tower, identifier)["missions"][1]["blocked_by"] == ["parser"]
             assert git(origin, "rev-parse", "HEAD") == original and not Path(guide["path"]).exists()
             peer.send(f"/tower pause {identifier}\r".encode())
@@ -175,6 +233,12 @@ def test_installed_tower_watches_for_landing_then_launches_the_dependent_mission
             land(parser, parser_review)
             assert tower_plans.plan_status(tower, identifier)["paused"]
             assert model.calls["guide"] == 0 and not Path(guide["path"]).exists()
+            preview = tower.preview_teardown()
+            [eligible] = preview["proposal"]["checkouts"]
+            assert (eligible["assignment"], eligible["head"]) == (parser["assignment"], parser_head)
+            peer.send(f"/tower teardown --apply {preview['digest']}\r".encode())
+            peer.terminal(f"Retired {parser['assignment']}".encode())
+            assert not Path(parser["path"]).exists()
             peer.send(f"/tower run {identifier} --watch\r".encode())
             peer.terminal(b"Starting Tower batch")
             peer.terminal(b"watching for ready missions")

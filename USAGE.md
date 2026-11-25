@@ -6085,7 +6085,10 @@ tracked contents when the rebased commit has yet to publish.
 `/tower teardown` previews the eligible enrolled checkouts for the selected
 base. Run its printed apply command to retire those exact revisions. Active
 workers, pending handoffs, active schedules, and dirty checkouts can block
-retirement. Branches, committed changes, and receipts stay available. In AVUI,
+retirement. Tower keeps a plan's checkout until its exact landed commit is
+verified on the target. This also covers reserved waves and paused plans.
+The preview names the mission that still needs the checkout. Branches,
+committed changes, and receipts stay available. In AVUI,
 `/cancel` stops teardown between checkouts. Retry the same digest after an
 interruption to finish the approved set.
 
