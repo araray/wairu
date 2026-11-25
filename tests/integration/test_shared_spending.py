@@ -288,6 +288,47 @@ def create(limit):
     return cli(["budget", "create", "--usd", limit, "--max-output-tokens", "25"])["budget_id"]
 
 
+@pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
+def test_blind_swarm_runs_through_the_native_sdk_without_sending_worker_attribution(routes):
+    config, calls = routes
+    manifest = config.parent / "review.json"
+    manifest.write_text(json.dumps({
+        "description": "Review the change", "prompt_template": "Inspect {{item}}",
+        "items": ["private parser task", "private storage task"], "member_models": [KIMI, DEEP],
+    }))
+
+    async def respond(payload, default):
+        text = payload["messages"][-1]["content"]
+        if not text.startswith("{"):
+            finding = "The parser preserves the delimiter." if "parser" in text else "The saved offset stays bounded."
+            return {**default, "content": f"{finding} GOAL_COMPLETE"}
+        brief = json.loads(text)
+        evidence = brief["review_evidence"]
+        assert all(row.keys() == {"id", "summary"} for row in evidence["findings"])
+        assert {row["summary"] for row in evidence["findings"]} == {
+            "The parser preserves the delimiter.", "The saved offset stays bounded.",
+        }
+        assert not any(label in text for label in ("private parser", "private storage", KIMI, DEEP, batch["batch_id"]))
+        return default
+
+    calls.scripted_reply = respond
+    args = ["--config", str(config)]
+    batch = cli([*args, "swarm", "run", "--manifest", str(manifest)])
+    assert [row["state"] for row in batch["members"]] == ["completed", "completed"]
+    after_swarm = len(calls)
+
+    memo = cli([*args, "council", "run", "--question", "Ship?", "--option", "A", "--option", "B",
+                "--seat", f"reader={KIMI}", "--seat", f"critic={DEEP}", "--max-rounds", "2",
+                "--swarm-evidence", batch["batch_id"], "--blind-swarm"])
+    assert memo["status"] == "advisory" and len(memo["rounds"]) == 2
+    ballots = [payload for path, payload in calls[after_swarm:] if path == "/v1/chat/completions"]
+    assert len(ballots) == 4 and {payload["model"] for payload in ballots} == {"deepseek-fixture", "kimi-fixture"}
+    council_wire = json.dumps(calls[after_swarm:])
+    assert not any(label in council_wire for label in ("private parser", "private storage", batch["batch_id"]))
+    assert memo["blind_swarm"]["batch_id"] == batch["batch_id"]
+    assert {row["last_service"]["configured_instance"] for row in memo["blind_swarm"]["members"]} == {"deepseek", "kimi"}
+
+
 def council(config, budget, expected=0, question="Which change?", *, facilitator=None, guarded_stream=False):
     brief = config.parent / "question.md"
     brief.write_text(question)

@@ -3392,6 +3392,15 @@ Use `--member 1 --member 3` to send only those members' summaries and states
 to the selected routes. The memo identifies the receipt sequence and packet
 digest. Worker findings retain their status as unverified source claims.
 
+Add `--blind-swarm` to review selected completed findings under anonymous
+IDs. Each voter and the facilitator receive the finding text in a separate,
+reproducible order. Wairu sends the summaries verbatim and keeps the worker
+IDs, assignments, routes, and roles in the private record. The recorded
+request can replay the same order after a restart. The private memo maps
+finding IDs back to worker positions. `council memo --shareable` omits that
+mapping. Use `--preview-roster` and `--expect-evidence` to pin the reviewed
+selection before dispatch. The same flags work with `/council run` in AVUI.
+
 Add `--record` to retain the brief, seat responses, round cutoffs and final memo
 in the private local journal. From the same working directory, `wairu council list`
 finds prior requests and `wairu council show COUNCIL_ID` reopens a memo or shows

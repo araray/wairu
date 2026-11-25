@@ -2188,6 +2188,8 @@ class WairuAvui:
         if swarm := evidence.get("swarm"):
             members = ", ".join(f"{row['id'].rsplit('/', 1)[-1]} ({row['state']})" for row in swarm["members"])
             lines.append(f"All voters · swarm {swarm['batch_id']} through #{swarm['through_seq']} · members {members}")
+            if swarm.get("blind"):
+                lines.append("Blind findings · separate order per seat · attribution in the saved memo")
         sources = evidence.get("sources") or {}
         if commit := sources.get("commit"):
             lines.append(f"Git · {commit}")

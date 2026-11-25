@@ -6,6 +6,7 @@ import hashlib
 import re
 from dataclasses import dataclass
 
+from wairu.sessions.council_blind import BLIND_SWARM_PROTOCOL, passage_protocol, validate_blind_swarm
 from wairu.sessions.council_decision import (
     active_seats,
     method_calls,
@@ -214,9 +215,16 @@ class CouncilReview:
                 or (preset and (preset.get("order") != opened["order"] or preset.get("knowledge") != knowledge))
             ):
                 raise ValueError("Recorded council has an invalid ordered roster")
-        version = self.opened.get("source_protocol") if self.live else self.opened["version"]
+        wire_protocol = self.opened.get("source_protocol") if self.live else self.opened["version"]
+        if (wire_protocol == BLIND_SWARM_PROTOCOL) != ("blind_swarm" in self.opened):
+            raise ValueError("Invalid blind swarm council protocol")
+        version = passage_protocol(self.opened) if self.live else wire_protocol
         if self.live and version not in range(3, WORKSPACE_SOURCE_PROTOCOL + 1):
             raise ValueError("Recorded council is missing its source protocol")
+        if wire_protocol == BLIND_SWARM_PROTOCOL:
+            if not self.live or type(self.opened.get("pause_between_rounds")) is not bool:
+                raise ValueError("Blind swarm evidence requires a recorded review policy")
+            validate_blind_swarm(self.opened.get("review_evidence"), self.opened["blind_swarm"])
         if transport := self.stream_transport:
             roster = self.opened.get("roster_preview")
             if (
@@ -347,7 +355,8 @@ class CouncilReview:
     @property
     def automatic(self) -> bool:
         return self.workflow_owned or self.profiled_worktree or self.finding_owned or (
-            (self.pooled or self.ordered or "evidence_requests" in self.opened) and not self.opened["pause_between_rounds"]
+            (self.pooled or self.ordered or "evidence_requests" in self.opened or "blind_swarm" in self.opened)
+            and not self.opened["pause_between_rounds"]
         )
 
     @property
@@ -528,7 +537,7 @@ class CouncilReview:
         if "evidence_requests" in self.opened:
             result["evidence_requests"] = sealed_requests(self.council_id, seals)
         for key in ("preset", "roster_preview", "review_evidence", "voter_roles", "ballot_instructions", "transport",
-                    "workflow", "finding_review", "poll", "decision_method"):
+                    "workflow", "finding_review", "poll", "decision_method", "blind_swarm"):
             if key in self.opened:
                 result[key] = self.opened[key]
         for key in ("budget", "spend"):

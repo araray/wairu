@@ -57,6 +57,10 @@ def read_council_memo(journal, workspace: str, council_id: str, *, shareable: bo
         memo.get(key) != rounds[-1].get(key) for key in ("question", "options", "seats", "status", "recommendation")
     ):
         raise ValueError("The council recommendation differs from its final seal")
+    if "blind_swarm" in memo:
+        from wairu.sessions.council_blind import validate_blind_swarm
+
+        validate_blind_swarm(memo.get("review_evidence"), memo["blind_swarm"])
     try:
         report = _project(memo, rounds, seals, shareable=shareable)
     except (KeyError, TypeError, AttributeError):
@@ -116,6 +120,9 @@ def _project(memo, rounds, seals, *, shareable):
         report["interrupted_round"] = {"round": number, "unconfirmed": len(interrupted.get("unconfirmed", ()))}
     if not shareable:
         report["question"] = memo["question"]
+        if rounds and "blind_swarm" in memo:
+            report["blind_swarm"] = memo["blind_swarm"]
+            report["blind_findings"] = memo["review_evidence"]["findings"]
         if spend := memo.get("spend"):
             report["local_spend"] = {key: spend[key] for key in ("settled", "held", "unconfirmed_hold")}
             if spend.get("usage_samples"):
@@ -206,6 +213,13 @@ def format_council_memo(report: dict) -> str:
         lines.extend((f"**Council** `{source['id']}` · memo #{source['memo_seq']}",
                       "", "## Decision question", "", _md(report["question"])))
     lines.extend(("", "## Options", "", *(f"{n}. {label}" for n, label in options.items())))
+    if attribution := report.get("blind_swarm"):
+        lines.extend(("", "## Blind swarm attribution", ""))
+        findings = {row["id"]: row["summary"] for row in report["blind_findings"]}
+        for row in attribution["members"]:
+            identifier = row["finding_id"]
+            lines.append(f"- `{identifier}` · worker {_md(row['id'])} · generation {row['generation']}")
+            lines.append(f"  - {_md(findings[identifier])}")
     for decision in report["rounds"]:
         lines.extend(("", f"## Round {decision['round']} · brief {decision['brief_revision']}", ""))
         if "seal_seq" in decision:

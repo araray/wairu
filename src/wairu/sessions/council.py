@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from wairu.sessions.coding_pool import CodingPool, checked_destination
+from wairu.sessions.council_blind import BLIND_SWARM_PROTOCOL, blind_material, validate_blind_swarm
 from wairu.sessions.council_decision import (
     active_seats,
     decision_stage,
@@ -619,11 +620,17 @@ async def deliberate(
     evidence_requests: bool = False,
     decision_method: str | None = None,
     conversation_id: str | None = None,
+    blind_swarm: dict | None = None,
 ) -> dict:
     from wairu.sessions.council_polls import require_poll_parent, require_poll_voters
 
     poll = previous.opened.get("poll") if previous else poll
     decision_method = previous.opened.get("decision_method") if previous else decision_method
+    blind_swarm = previous.opened.get("blind_swarm") if previous else blind_swarm
+    if blind_swarm is not None:
+        if writer is None:
+            raise ValueError("Blind swarm evidence requires a recorded council")
+        validate_blind_swarm(evidence, blind_swarm)
     evidence_requests = previous.opened.get("evidence_requests") == REQUEST_PROTOCOL if previous else evidence_requests
     if evidence_requests and writer is None:
         raise ValueError("Evidence requests require a recorded council")
@@ -665,12 +672,15 @@ async def deliberate(
         or review_between_rounds or intent or source_packet
     ):
         raise ValueError("A workflow council requires its original guarded roster and brief")
-    owner_review = evidence_requests or review_between_rounds or pooled or profiled or workflow_owned or finding_owned or (
-        ordered and writer is not None
+    owner_review = (
+        evidence_requests or review_between_rounds or pooled or profiled or workflow_owned or finding_owned
+        or blind_swarm is not None or (ordered and writer is not None)
     )
     pause_between_rounds = (
         False if profiled or workflow_owned or finding_owned
-        else previous.opened["pause_between_rounds"] if previous and (previous.pooled or previous.ordered or evidence_requests)
+        else previous.opened["pause_between_rounds"] if previous and (
+            previous.pooled or previous.ordered or evidence_requests or blind_swarm is not None
+        )
         else review_between_rounds
     )
     transport = previous.stream_transport if previous else (
@@ -853,7 +863,7 @@ async def deliberate(
                 returned[row["seat"]] = row
                 if latest and event["kind"] == "seat.returned":
                     return_sequences[row["seat"]] = event["seq"]
-            elif (latest or choose_order) and event["kind"] == "seat.started":
+            elif (latest or choose_order or blind_swarm is not None) and event["kind"] == "seat.started":
                 previous_starts[event["body"]["seat"]] = event["body"]
             elif event["kind"] == "facilitator.returned":
                 prior_agenda = event["body"]
@@ -1028,6 +1038,7 @@ async def deliberate(
                 **({"poll": poll} if poll else {}),
                 **({"decision_method": decision_method} if decision_method else {}),
                 **({"evidence_requests": REQUEST_PROTOCOL} if evidence_requests else {}),
+                **({"blind_swarm": blind_swarm, "passage_protocol": review_version} if blind_swarm is not None else {}),
                 **({"order": order, "base_version": base_version} if ordered and owner_review else {}),
                 **({"knowledge": knowledge} if latest else {}),
                 **({"workflow": workflow_effect} if workflow_owned else {}),
@@ -1036,14 +1047,15 @@ async def deliberate(
                 **(
                     {
                         "owner_parent": writer.parent,
-                        "source_protocol": review_version,
+                        "source_protocol": BLIND_SWARM_PROTOCOL if blind_swarm is not None else review_version,
                         "brief_encoding": "sorted-json-v1",
                         "seat_seconds": seat_seconds,
                         "voter_system": system,
                         "facilitator_system": facilitator_system,
                         "pinned_seats": [s.record() for s in seats],
                         "pinned_facilitator": facilitator.record() if facilitator else None,
-                        **({"pause_between_rounds": pause_between_rounds} if pooled or ordered or evidence_requests else {}),
+                        **({"pause_between_rounds": pause_between_rounds}
+                           if pooled or ordered or evidence_requests or blind_swarm is not None else {}),
                     }
                     if owner_review
                     else {}
@@ -1210,12 +1222,12 @@ async def deliberate(
         if decision_method:
             material["decision_stage"] = decision_stage(decision_method, number)
         brief = json.dumps(material, ensure_ascii=False, sort_keys=sort_brief_keys)
-        seat_material = {
-            seat.name: scoped_material(material, source_packet, source_packet["seats"][seat.name])
-            if source_packet
-            else material
-            for seat in current_seats
-        }
+        seat_material = {}
+        for seat in current_seats:
+            scoped = blind_material(material, blind_swarm, f"seat/{seat.name}")
+            if source_packet:
+                scoped = scoped_material(scoped, source_packet, source_packet["seats"][seat.name])
+            seat_material[seat.name] = scoped
         if answer_request:
             name = answer_request["seat"]
             seat_material[name] = {**seat_material[name], "evidence_request": {
@@ -1226,7 +1238,7 @@ async def deliberate(
                 value["removed_source_outcomes"] = source_refresh["removed"][name]
         briefs = {
             name: json.dumps(value, ensure_ascii=False, sort_keys=sort_brief_keys)
-            if source_packet
+            if source_packet or blind_swarm is not None
             else brief
             for name, value in seat_material.items()
         }
@@ -1236,7 +1248,7 @@ async def deliberate(
         if number > 1 and facilitator and not source_refresh:
             moderator_attempt = attempts.get(("facilitator", None), 1)
             suffix = f"/attempt/{moderator_attempt}" if moderator_attempt > 1 else ""
-            moderator_material = material
+            moderator_material = blind_material(material, blind_swarm, "facilitator")
             if source_packet:
                 grants = source_packet["seats"]
                 common = [
@@ -1244,7 +1256,7 @@ async def deliberate(
                     for key in grants[seats[0].name]
                     if all(key in allowed for allowed in grants.values())
                 ]
-                moderator_material = scoped_material(material, source_packet, common)
+                moderator_material = scoped_material(moderator_material, source_packet, common)
             agenda = prior_agenda or await _facilitate(
                 llm,
                 facilitator,
@@ -1360,7 +1372,7 @@ async def deliberate(
             decision["facilitation"] = agenda
         if decision_method:
             record_method_outcome(decision, decision_method, number, agenda)
-        if agenda or source_packet or latest:
+        if agenda or source_packet or latest or blind_swarm is not None:
             decision["seat_brief_sha256"] = {
                 name: hashlib.sha256(value.encode()).hexdigest()
                 for name, value in briefs.items()

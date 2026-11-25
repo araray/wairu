@@ -138,10 +138,15 @@ def swarm_evidence(batch: str, ordinals: list[int]) -> dict:
     return {**packet, "sha256": hashlib.sha256(encoded).hexdigest()}
 
 
-def preview_evidence(evidence: dict | None, packet: dict | None) -> dict:
+def preview_evidence(evidence: dict | None, packet: dict | None, *, blind_swarm: dict | None = None) -> dict:
     """Identify the prepared inputs without printing passage or summary text."""
-    result: dict = {"sha256": contract_digest({"version": 1, "swarm": evidence, "sources": packet})}
-    if evidence is not None:
+    inputs = {"version": 1, "swarm": evidence, "sources": packet}
+    if blind_swarm is not None:
+        inputs["blind_swarm"] = blind_swarm
+    result: dict = {"sha256": contract_digest(inputs)}
+    if blind_swarm is not None:
+        result["swarm"] = {**blind_swarm, "blind": True}
+    elif evidence is not None:
         members = [{key: value for key, value in row.items() if key != "summary"} for row in evidence["members"]]
         result["swarm"] = {
             **evidence, "members": members,
@@ -636,11 +641,14 @@ async def consult_options(
     knowledge: str | None = None,
     evidence_requests: bool = False,
     decision_method: str | None = None,
+    blind_swarm: bool = False,
 ) -> dict:
     worktrees = None
     policy = None
     if decision_method is not None and (preset or worktree is not None or review_between_rounds or order or knowledge):
         raise ValueError("A decision method supplies its own stages and order. Supply explicit seats and options.")
+    if blind_swarm and not swarm:
+        raise ValueError("--blind-swarm requires --swarm-evidence")
     if trace_context and (trace_file is None or preview_only):
         raise ValueError("--trace-context requires a traced council run")
     if trace_http and (trace_file is None or preview_only):
@@ -723,6 +731,11 @@ async def consult_options(
     if source_workspace and (source_ref is not None or not (cite or cite_read or cite_json)):
         raise ValueError("Use --source-workspace with --cite, --cite-read or --cite-json and without --source-ref")
     evidence = await asyncio.to_thread(swarm_evidence, swarm, member) if swarm else None
+    anonymous_sources = None
+    if blind_swarm:
+        from wairu.sessions.council_blind import freeze_blind_swarm
+
+        evidence, anonymous_sources = freeze_blind_swarm(evidence)
     source_packet = (
         await scan_evidence_in_thread(
             freeze_evidence, cite, cite_read, cite_index, [s.name for s in seats], source_ref or "HEAD",
@@ -735,7 +748,7 @@ async def consult_options(
     if decision_method is not None:
         validate_method_inputs(decision_method, source_packet, seats, moderator)
     evidence_preview = (
-        preview_evidence(evidence, source_packet)
+        preview_evidence(evidence, source_packet, blind_swarm=anonymous_sources)
         if (preview_only or expected_evidence is not None) and (evidence is not None or source_packet is not None)
         else None
     )
@@ -780,7 +793,7 @@ async def consult_options(
         )
     parent = (
         review_owner(session)
-        if evidence_requests or review_between_rounds or pooled or order != "concurrent"
+        if evidence_requests or review_between_rounds or pooled or order != "concurrent" or blind_swarm
         else (getattr(session, "llmcore_session_id", None) or "operator")
     )
     if policy:
@@ -788,7 +801,7 @@ async def consult_options(
     else:
         writer = (
             JournalWriter(default_journal(), str(Path.cwd().resolve()), parent, "council")
-            if decision_method or evidence_requests or record or review_between_rounds or source_packet
+            if decision_method or evidence_requests or record or review_between_rounds or source_packet or blind_swarm
             or guarded_stream or worktree is not None
             or getattr(session, "_record_coding_turns", False) is True
             else None
@@ -798,13 +811,14 @@ async def consult_options(
         source_packet=source_packet, budget_id=budget, facilitator=moderator,
         preset=selected.snapshot() if selected else None, expected_roster=expected_roster, role_selectors=selectors,
         review_between_rounds=review_between_rounds, guarded_stream=guarded_stream,
-        order=order, knowledge=knowledge,
+        order=order, knowledge=knowledge, blind_swarm=anonymous_sources,
         evidence_requests=evidence_requests, decision_method=decision_method,
         reviewer_prompts_sha256=policy["prompts_sha256"] if policy else None,
     )
     with (
         writer.claim()
-        if writer and (evidence_requests or review_between_rounds or guarded_stream or worktree is not None or order != "concurrent")
+        if writer and (evidence_requests or review_between_rounds or guarded_stream or blind_swarm
+                       or worktree is not None or order != "concurrent")
         else nullcontext()
     ):
         if not policy or not await asyncio.to_thread(_has_council, writer):
@@ -1514,6 +1528,7 @@ def run(
     swarm: str | None = typer.Option(
         None, "--swarm-evidence", help="Send the selected local swarm summaries to every seat."
     ),
+    blind_swarm: bool = typer.Option(False, "--blind-swarm", help="Send anonymous findings in a per-seat order and save attribution locally."),
     member: list[int] = typer.Option(
         [], "--member", help="Include this swarm ordinal. Repeat to select a subset."
     ),
@@ -1700,6 +1715,10 @@ def format_memo(report: dict) -> str:
     if report.get("knowledge") == "latest":
         lines.append("Ballot visibility · earlier voters in this round")
     evidence = report.get("review_evidence") or {}
+    if attribution := report.get("blind_swarm"):
+        lines.append(f"Blind swarm findings · {attribution['batch_id']} through #{attribution['through_seq']}")
+        lines.extend(f"  {row['finding_id']} · worker {row['id']} · generation {row['generation']}"
+                     for row in attribution["members"])
     if evidence.get("schema") == WORKTREE_REVIEW_SCHEMA:
         lines.extend((
             f"Worktree {evidence['assignment']}",
@@ -1906,7 +1925,7 @@ async def council_command(
             "Use /council workgroup PARENT NAME --member SEAT --invite NAME=PROVIDER/MODEL to appoint future voters. "
             "/council workgroups PARENT lists them. Use --workgroup NAME when opening a poll. "
             "Use --worktree ID --base SHA --head SHA --verification SEQ for a pinned patch review. "
-            "--swarm-evidence and --member also work. --trace-file FILE captures timing and outcomes. Use --cite SEAT=PATH:FIRST-LAST for source lines or --cite-json SEAT=PATH#POINTER for a JSON value. /council reads BATCH lists worker reads for --cite-read SEAT=BATCH/#SEQUENCE or SEAT=BATCH/READ_ID. /council index-search INDEX_ID --allow-source PATH --vector-file FILE records hits for --cite-search SEAT=SEARCH_ID/RANK. /council index-search-revoke SEARCH_ID withdraws future admission. /council sources ID --allow-source PATH checks it against HEAD. /council inspect ID --allow-source PATH opens the evidence view in AVUI. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
+            "Use --swarm-evidence BATCH with --member and optional --blind-swarm. --trace-file FILE captures timing and outcomes. Use --cite SEAT=PATH:FIRST-LAST for source lines or --cite-json SEAT=PATH#POINTER for a JSON value. /council reads BATCH lists worker reads for --cite-read SEAT=BATCH/#SEQUENCE or SEAT=BATCH/READ_ID. /council index-search INDEX_ID --allow-source PATH --vector-file FILE records hits for --cite-search SEAT=SEARCH_ID/RANK. /council index-search-revoke SEARCH_ID withdraws future admission. /council sources ID --allow-source PATH checks it against HEAD. /council inspect ID --allow-source PATH opens the evidence view in AVUI. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
         )
     if tokens[0] == "index-register":
         raise ValueError("Run wairu council index-register from the workspace terminal")

@@ -1,0 +1,73 @@
+"""Freeze anonymous swarm findings and keep their attribution local to the council."""
+
+from wairu.sessions.journal import contract_digest
+
+# Older hosts must refuse to replay a brief whose order they cannot reproduce.
+BLIND_SWARM_PROTOCOL = 11
+_SCHEMA = "wairu.council.blind-swarm.v1"
+_PROVENANCE = "Worker-reported findings. Refer to findings by ID. Source freshness is unverified."
+
+
+def passage_protocol(opening):
+    version = opening.get("source_protocol", opening.get("version"))
+    return opening.get("passage_protocol") if version == BLIND_SWARM_PROTOCOL else version
+
+
+def _finding_id(seed, member):
+    return "finding-" + contract_digest({"seed": seed, "member": member})[:16]
+
+
+def freeze_blind_swarm(packet):
+    """Split the sealed swarm snapshot into wire evidence and private attribution."""
+    members = packet["members"]
+    if not members or any(row["state"] != "completed" or not isinstance(row.get("summary"), str)
+                          or not row["summary"].strip() for row in members):
+        raise ValueError("Use --member to select completed reviewers with saved findings for blind review")
+    seed = contract_digest({"schema": _SCHEMA, "source_sha256": packet["sha256"]})
+    findings, attribution = [], []
+    for row in members:
+        identifier = _finding_id(seed, row["id"])
+        findings.append({"id": identifier, "summary": row["summary"]})
+        attribution.append({"finding_id": identifier, **{key: value for key, value in row.items() if key != "summary"}})
+    evidence = {"schema": _SCHEMA, "findings": findings, "provenance": _PROVENANCE}
+    private = {
+        "seed": seed, "batch_id": packet["batch_id"], "through_seq": packet["through_seq"],
+        "source_sha256": packet["sha256"], "members": attribution,
+    }
+    sealed = {**private, "sha256": contract_digest({"evidence": evidence, "attribution": private})}
+    validate_blind_swarm(evidence, sealed)
+    return evidence, sealed
+
+
+def validate_blind_swarm(evidence, private):
+    try:
+        members = private["members"]
+        seed = contract_digest({"schema": _SCHEMA, "source_sha256": private["source_sha256"]})
+        findings = evidence["findings"]
+        pairs = [
+            entry["id"] == member["finding_id"] == _finding_id(seed, member["id"])
+            and entry.keys() == {"id", "summary"} and isinstance(entry["summary"], str) and entry["summary"].strip()
+            for entry, member in zip(findings, members, strict=True)
+        ]
+        if (
+            evidence.keys() == {"schema", "findings", "provenance"}
+            and evidence["schema"] == _SCHEMA and evidence["provenance"] == _PROVENANCE
+            and pairs and all(pairs) and len({entry["id"] for entry in findings}) == len(pairs)
+            and private["seed"] == seed and private["sha256"] == contract_digest({
+                "evidence": evidence, "attribution": {key: value for key, value in private.items() if key != "sha256"},
+            })
+        ):
+            return
+    except (AttributeError, KeyError, TypeError, ValueError):
+        pass
+    raise ValueError("The recorded blind swarm evidence differs from its sealed attribution")
+
+
+def blind_material(material, private, recipient):
+    if private is None:
+        return material
+    evidence = material["review_evidence"]
+    findings = sorted(evidence["findings"], key=lambda row: contract_digest({
+        "seed": private["seed"], "recipient": recipient, "finding": row["id"],
+    }))
+    return {**material, "review_evidence": {**evidence, "findings": findings}}

@@ -557,6 +557,8 @@ def _packet(commit, order, entries, seats, origins=None, *, index=None, schema=N
 
 
 def packet_at(events, through):
+    from wairu.sessions.council_blind import passage_protocol
+
     packet = events[0]["body"].get("source_packet")
     for event in reversed(events):
         if (
@@ -567,7 +569,7 @@ def packet_at(events, through):
             packet = event["body"]["applied_sources"]["packet"]
             break
     opening = events[0]["body"]
-    version = opening.get("source_protocol", opening.get("version"))
+    version = passage_protocol(opening)
     expected = {7: INDEX_SCHEMA, 8: MIXED_SCHEMA, WORKSPACE_SOURCE_PROTOCOL: WORKSPACE_SCHEMA}.get(version)
     schemas = {INDEX_SCHEMA, MIXED_SCHEMA, WORKSPACE_SCHEMA}
     if version == 9 or expected or (packet and packet.get("schema") in schemas):
