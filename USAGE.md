@@ -3695,9 +3695,18 @@ saved turn uses the effort from its original admission.
 /effort default
 ```
 
-These switches apply to the current session. `/model ... --effort LEVEL`
-selects an explicit supported effort in Lite. A route can be selected
-locally before its availability is verified on the first provider request.
+These switches apply to the current conversation. `/model ... --effort LEVEL`
+selects an explicit supported effort in Lite. Wairu remembers explicit route
+choices and the `/model auto` setting for that conversation in the same
+workspace and config profile. Reopen with `wairu run --session ID`, `--resume`,
+`--continue` or `/sessions` to use that preference for new prompts. Explicit
+launch flags apply to that launch. Interrupted turns and `--resume-turn` use
+their saved admission. Budgeted and pooled reopens use their recorded routes.
+
+Wairu validates the saved provider's adapter and destination on reopen. If
+the binding changes or the route becomes unavailable, choose a route with
+`/model` before sending another prompt. A first new request can recheck effort
+levels that came from a provider catalog.
 
 Use `/model default save` to use the selected provider, model and effort in
 future interactive launches of this config profile. `/model default` shows

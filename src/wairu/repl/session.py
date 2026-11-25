@@ -231,6 +231,7 @@ class REPLSession:
         trace_worker_http_bodies: int | None = None,
         startup_route: Optional["StartupRoute"] = None,
         provider_keys: SessionProviderKeys | None = None,
+        restore_session_route: bool = False,
     ):
         self.config_path = config_path
         self._owns_provider_keys = provider_keys is None
@@ -244,6 +245,7 @@ class REPLSession:
         self.reasoning_effort: str | None = saved_route.get("effort")
         self.listed_effort_required = saved_route.get("listed_effort") is True
         self._startup_route = startup_route
+        self._restore_session_route = restore_session_route
         self.startup_route_notice = ""
         # F5 smart router: built in initialize() from [wairu.router] +
         # [wairu.model_tiers]; None until then (or on any build failure).
@@ -3259,6 +3261,9 @@ class REPLSession:
             build_grimoire_runtime, self._wairu_config_section("grimoire")
         )
 
+        if self._restore_session_route and await self._apply_session_route():
+            return
+
         if self._startup_route is not None:
             from wairu.repl.startup_route import apply_startup_route
 
@@ -3277,6 +3282,52 @@ class REPLSession:
         except Exception as e:
             logger.warning(f"Failed to initialize LLMCore: {e}")
             self._llmcore = None
+
+    async def _apply_session_route(self) -> bool:
+        from wairu.repl.startup_route import apply_startup_route, read_session_route
+
+        if await self._pending_recorded_turn():
+            return False
+        try:
+            saved = await asyncio.to_thread(
+                read_session_route, self.config_path, str(Path.cwd().resolve()), self.session_id,
+            )
+        except (OSError, KeyError, TypeError, ValueError, sqlite3.Error):
+            self.startup_route_notice = "Could not read the saved conversation route. Choose a route with /model."
+            return True
+        if saved is None:
+            return False
+        if saved.selected is None:
+            self._router_enabled_override = saved.automatic
+            self.manual_route = False
+            self.reasoning_effort = None
+            self.listed_effort_required = False
+            return False
+        problem = await apply_startup_route(self, saved.selected, listed_effort=saved.listed_effort)
+        if problem:
+            route = saved.selected.choice
+            self.provider, self.model = route.provider, route.model
+            self.startup_route_notice = f"Could not restore the conversation route. {problem} Choose a route with /model."
+        return True
+
+    async def remember_route(self, choice=None, *, automatic: bool | None = None) -> None:
+        """Keep an operator's route choice with this conversation and configuration profile."""
+        from wairu.repl.model_catalog import provider_config_scope
+        from wairu.repl.startup_route import SessionRoute, StartupRoute, write_session_route
+
+        if choice is None:
+            selection = SessionRoute(automatic=automatic)
+        else:
+            scope = provider_config_scope(self._llmcore, choice.provider)
+            if scope is None:
+                return
+            selection = SessionRoute(StartupRoute(choice, scope), listed_effort=self.listed_effort_required)
+        try:
+            await asyncio.to_thread(
+                write_session_route, self.config_path, str(Path.cwd().resolve()), self.session_id, selection,
+            )
+        except (OSError, ValueError, sqlite3.Error):
+            self._recorded_notice("Route changed for this launch. Could not save the conversation route.")
 
     async def _build_route_client(self, provider: str | None, model: str | None) -> Any:
         """Build a candidate client with the same configuration as session startup."""

@@ -210,6 +210,7 @@ def run_command(
                 **({"launch_avui": True} if launch_avui else {}),
                 **({"record_turns": True} if record_turns else {}),
                 **({"resume_turn": resume_turn} if resume_turn else {}),
+                **({"conversation_resume": True} if continue_session or resume_session is not None else {}),
                 **({"budget": budget} if budget is not None else {}),
                 **({"pool": pool} if pool is not None else {}),
                 **({"trace_dir": trace_dir, "trace_context": trace_context} if trace_dir is not None else {}),
@@ -240,7 +241,8 @@ async def _run_conversations(**options) -> None:
                 return
             options.pop("fresh", None)
             options.update(session_id=selection.session_id, resume_turn=selection.turn_id, record_turns=True,
-                           engine="lite", provider=None, model=None, persona=None, budget=None, pool=None)
+                           engine="lite", provider=None, model=None, persona=None, budget=None, pool=None,
+                           conversation_resume=True)
             if selection.turn_id is None:
                 options.update(launch_route)
     finally:
@@ -270,6 +272,7 @@ async def _run_interactive(
     trace_worker_http_bodies: int | None = None,
     fresh: FreshConversation | None = None,
     provider_keys: SessionProviderKeys | None = None,
+    conversation_resume: bool = False,
 ) -> SessionSelection | FreshConversation | None:
     """
     Run the interactive session.
@@ -287,6 +290,7 @@ async def _run_interactive(
         provider, model, persona, engine = fresh.provider, fresh.model, fresh.persona, fresh.engine
         record_turns, budget, pool = fresh.record_turns, fresh.budget, fresh.pool
 
+    explicit_launch_route = provider is not None or model is not None
     receipts = None
     if resume_turn:
         from wairu.sessions.coding_receipts import CodingReceipts
@@ -369,11 +373,16 @@ async def _run_interactive(
         or llmcore_config.get("default_model")
         or "default"
     )
+    restore_session_route = bool(
+        session_id is not None and fresh is None and not explicit_launch_route and budget is None and not pool
+        and (receipts is None or (conversation_resume and receipts.closed is not None and receipts.budget_id is None))
+    )
 
     # Display welcome banner with actual values. Skipped for the full-screen
     # app — it renders its own header, and a rich banner would flash then be
     # cleared when the alternate screen takes over.
-    if startup_route is None and not (launch_textual or launch_avui):
+    display_after_initialize = startup_route is not None or restore_session_route
+    if not display_after_initialize and not (launch_textual or launch_avui):
         display_welcome(
             version=__version__,
             provider="pool" if pool else effective_provider,
@@ -395,6 +404,7 @@ async def _run_interactive(
         persona=persona,
         engine=engine,
         provider_keys=provider_keys,
+        **({"restore_session_route": True} if restore_session_route else {}),
         **({"startup_route": startup_route} if startup_route else {}),
         **({"record_turns": True} if record_turns else {}),
         **({"resume_turn": receipts} if receipts else {}),
@@ -410,8 +420,8 @@ async def _run_interactive(
     try:
         # Initialize session (loads config, creates agent)
         await repl_session.initialize()
-        if startup_route is not None:
-            startup_notice = repl_session.startup_route_notice
+        if display_after_initialize:
+            startup_notice = repl_session.startup_route_notice or startup_notice
             if not (launch_textual or launch_avui):
                 info = repl_session.get_session_info()
                 display_welcome(

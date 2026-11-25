@@ -307,6 +307,8 @@ async def apply_route(session, *, provider: str | None = None, model: str | None
     router = getattr(session, "_router", None)
     if router is not None:
         router.enabled = False
+    if remember := getattr(type(session), "remember_route", None):
+        await remember(session, choice)
     return choice
 
 

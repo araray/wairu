@@ -1,4 +1,4 @@
-"""A profile-scoped startup route in the local operator journal."""
+"""Startup and conversation route preferences in the local operator journal."""
 
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ from wairu.sessions.journal import UninitializedJournal, default_journal
 _CATEGORY = "startup-route"
 _OWNER = "@wairu-operator"
 _PARENT = "interactive-preferences"
+_SESSION_CATEGORY = "session-route"
 
 
 @dataclass(frozen=True)
@@ -34,16 +35,23 @@ class StartupRoute:
     scope: str
 
 
+@dataclass(frozen=True)
+class SessionRoute:
+    selected: StartupRoute | None = None
+    automatic: bool | None = None
+    listed_effort: bool = False
+
+
 def _stream(config_path):
     path = Path(config_path) if config_path is not None else get_user_config_path()
     return uuid5(NAMESPACE_URL, f"wairu:startup-route:{path.resolve()}").hex
 
 
-def _latest(db, stream):
+def _latest(db, stream, workspace=_OWNER, parent=_PARENT, category=_CATEGORY):
     return db.execute("""SELECT s.tail,e.body FROM streams s
         JOIN events e ON e.stream=s.id AND e.seq=s.tail
         WHERE s.id=? AND s.workspace=? AND s.category=? AND s.parent=?""",
-        (stream, _OWNER, _CATEGORY, _PARENT)).fetchone()
+        (stream, workspace, category, parent)).fetchone()
 
 
 def read_startup_route(config_path: str | Path | None) -> StartupRoute | None:
@@ -55,6 +63,10 @@ def read_startup_route(config_path: str | Path | None) -> StartupRoute | None:
         return None
     if row is None or (body := json.loads(row["body"])) == {}:
         return None
+    return _exact_route(body)
+
+
+def _exact_route(body):
     choice = RouteChoice(**body["choice"])
     scope = body["scope"]
     if (not isinstance(choice.provider, str) or not _INSTANCE.fullmatch(choice.provider)
@@ -69,18 +81,53 @@ def _write(config_path, selection):
     journal = default_journal()
     if selection is None and not journal.path.is_file():
         return
-    stream = _stream(config_path)
-    body = asdict(selection) if selection is not None else {}
+    _write_route(journal, _stream(config_path), _OWNER, _PARENT, _CATEGORY,
+                 asdict(selection) if selection is not None else {})
+
+
+def _write_route(journal, stream, workspace, parent, category, body):
     with journal.transaction(write=True) as db:
-        row = _latest(db, stream)
+        row = _latest(db, stream, workspace, parent, category)
         if (json.loads(row["body"]) if row is not None else {}) == body:
             return
         at = row["tail"] if row is not None else 0
+        prefix = "startup" if category == _CATEGORY else "session"
         journal.append_in_transaction(
-            db, stream=stream, workspace=_OWNER, parent=_PARENT, category=_CATEGORY,
-            expected_tail=at, command=f"startup:{at + 1}",
-            kind="startup.route_saved" if selection else "startup.route_cleared", body=body,
+            db, stream=stream, workspace=workspace, parent=parent, category=category,
+            expected_tail=at, command=f"{prefix}:{at + 1}",
+            kind=f"{prefix}.route_saved" if body else f"{prefix}.route_cleared", body=body,
         )
+
+
+def _session_stream(config_path, workspace, parent):
+    return uuid5(NAMESPACE_URL, json.dumps([_SESSION_CATEGORY, _stream(config_path), workspace, parent])).hex
+
+
+def read_session_route(config_path, workspace, parent) -> SessionRoute | None:
+    stream = _session_stream(config_path, workspace, parent)
+    try:
+        with default_journal().transaction() as db:
+            row = _latest(db, stream, workspace, parent, _SESSION_CATEGORY)
+    except (FileNotFoundError, UninitializedJournal):
+        return None
+    if row is None:
+        return None
+    body = json.loads(row["body"])
+    if not isinstance(body, dict):
+        raise ValueError("Invalid saved conversation route")
+    if set(body) == {"automatic"} and type(body["automatic"]) is bool:
+        return SessionRoute(automatic=body["automatic"])
+    if set(body) == {"selected", "listed_effort"} and type(body["listed_effort"]) is bool:
+        route = _exact_route(body["selected"])
+        if not body["listed_effort"] or route.choice.effort is not None:
+            return SessionRoute(selected=route, listed_effort=body["listed_effort"])
+    raise ValueError("Invalid saved conversation route")
+
+
+def write_session_route(config_path, workspace, parent, selection: SessionRoute) -> None:
+    body = ({"automatic": selection.automatic} if selection.selected is None else
+            {"selected": asdict(selection.selected), "listed_effort": selection.listed_effort})
+    _write_route(default_journal(), _session_stream(config_path, workspace, parent), workspace, parent, _SESSION_CATEGORY, body)
 
 
 async def startup_route_command(session, tokens) -> str:
@@ -113,7 +160,7 @@ async def startup_route_command(session, tokens) -> str:
     raise ValueError("Use /model default [show|save|clear].")
 
 
-async def apply_startup_route(session, saved: StartupRoute) -> str | None:
+async def apply_startup_route(session, saved: StartupRoute, *, listed_effort: bool = False) -> str | None:
     """Use a validated exact route, or return a diagnostic before the configured fallback."""
     route = saved.choice
     if route.effort is not None and (reason := _effort_unavailable(session)):
@@ -125,9 +172,14 @@ async def apply_startup_route(session, saved: StartupRoute) -> str | None:
     try:
         if provider_config_scope(client, route.provider) != saved.scope:
             return "The saved provider configuration changed. Select the route and save it again."
-        _validate_route(session, client, route, route.provider, route.model, route.effort)
+        _validate_route(session, client, route, route.provider, route.model, "default" if listed_effort else route.effort)
+        if listed_effort:
+            from wairu.repl.route_picker import route_request
+
+            route_request(client, route.provider, route.model, route.effort, listed_effort=True)
         session.provider, session.model, session.reasoning_effort = route.provider, route.model, route.effort
         session.manual_route = True
+        session.listed_effort_required = listed_effort
         session._explicit_model = True
         session._llmcore = client
     except ValueError as exc:

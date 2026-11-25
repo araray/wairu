@@ -1,6 +1,8 @@
 """Save an operator route in AVUI and use it in a fresh CLI process."""
 
+import re
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -29,6 +31,49 @@ def test_startup_route_is_scoped_to_the_config_profile_and_can_be_cleared(tmp_pa
     assert startup_route.read_startup_route(profile) is None
     [stream] = journal.streams(startup_route._OWNER, startup_route._CATEGORY)
     assert stream["tail"] == 2
+
+
+def test_session_route_is_scoped_and_saves_automatic_preference(tmp_path, monkeypatch):
+    journal = SessionJournal(tmp_path / "journal")
+    monkeypatch.setattr(startup_route, "default_journal", lambda: journal)
+    profile, workspace, parent = tmp_path / "profile.toml", str(tmp_path), "recorded-session"
+    args = (profile, workspace, parent)
+    exact = startup_route.StartupRoute(RouteChoice("openrouter", "team/model", "high"), "a" * 64)
+    choice = startup_route.SessionRoute(exact, listed_effort=True)
+    assert startup_route.read_session_route(*args) is None and not journal.path.exists()
+    startup_route.write_session_route(*args, choice)
+    startup_route.write_session_route(*args, choice)
+    assert startup_route.read_session_route(*args) == choice
+    assert startup_route.read_session_route(profile, str(tmp_path / "elsewhere"), parent) is None
+    assert startup_route.read_session_route(tmp_path / "other.toml", workspace, parent) is None
+    assert startup_route.read_session_route(profile, workspace, "another-session") is None
+    assert startup_route.read_startup_route(profile) is None
+    for enabled in (True, False):
+        preference = startup_route.SessionRoute(automatic=enabled)
+        startup_route.write_session_route(*args, preference)
+        assert startup_route.read_session_route(*args) == preference
+    [stream] = journal.streams(workspace, "session-route")
+    assert stream["tail"] == 3
+
+
+async def test_pending_turn_takes_precedence_over_the_conversation_route(tmp_path, monkeypatch):
+    from wairu.repl.session import REPLSession
+    from wairu.sessions.journal import default_journal
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    profile, parent = tmp_path / "profile.toml", "owner"
+    workspace = str(tmp_path.resolve())
+    journal = default_journal()
+    startup_route.write_session_route(profile, workspace, parent, startup_route.SessionRoute(automatic=True))
+    turn = {"workspace": workspace, "parent": parent, "category": "coding", "stream": "b" * 32}
+    journal.append(**turn, expected_tail=0, command="open", kind="turn.opened", body={})
+    session = REPLSession(config_path=profile, session_id=parent, record_turns=True, restore_session_route=True)
+    assert await session._apply_session_route() is False
+    assert session._router_enabled_override is None
+    journal.append(**turn, expected_tail=1, command="closed", kind="turn.closed", body={})
+    assert await session._apply_session_route() is False
+    assert session._router_enabled_override is True
 
 
 def test_installed_avui_saves_an_exact_route_and_effort_for_fresh_starts(tmp_path, monkeypatch):
@@ -134,3 +179,97 @@ def test_installed_avui_saves_an_exact_route_and_effort_for_fresh_starts(tmp_pat
     assert request["body"]["model"] == chosen_model
     assert request["body"]["reasoning_effort"] == "max" and request["body"]["thinking"] == {"type": "enabled"}
     assert not fixture.failures and profile.read_bytes() == original
+
+
+def test_installed_conversation_uses_its_latest_explicit_route_after_reopen(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    model = Script()
+    with replacement.serve(model) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1",
+                   TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        profile = tmp_path / "wairu.toml"
+        configured, chosen = "deepseek-chat", "deepseek-v4-flash"
+        profile.write_text(profile.read_text().replace(replacement.MODEL, configured) +
+                           '\n[providers.reviewed]\ntype="deepseek"\n'
+                           f'base_url="{base}/reviewed/v1"\ndefault_model="{chosen}"\n'
+                           f'api_key="{replacement.KEY}"\nthinking="disabled"\n'
+                           f'\n[wairu]\ndefault_provider="deepseek"\ndefault_model="{configured}"\n')
+        original = profile.read_bytes()
+        run = [str(entry), "--config", str(profile), "run", "--engine", "lite"]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        workspace = str(tmp_path.resolve())
+
+        def terminal(label, *flags):
+            return Peer([*run, *flags], env, tmp_path, 70, tmp_path / f"{label}.log")
+
+        def quit_peer(peer):
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        def settled_turn(peer):
+            [stream] = journal.streams(workspace, "coding", limit=1)
+            deadline = time.monotonic() + 15
+            while not any(row["kind"] == "turn.closed" for row in journal.replay(workspace, "coding", stream["id"])):
+                assert peer.process.poll() is None and time.monotonic() < deadline
+                time.sleep(.02)
+            return stream
+
+        with terminal("original", "--record-turns", "--session", "owner") as peer:
+            peer.terminal(b"wairu [")
+            peer.send(b"Record the original route.\r")
+            peer.terminal(b"Wairu route verified.")
+            peer.terminal(b"wairu [")
+            turn = settled_turn(peer)
+            quit_peer(peer)
+
+        with terminal("select", "--tui-backend", "avui", "--record-turns", "--session", "owner") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(f"/model reviewed:{chosen} --effort max\r".encode())
+            peer.terminal(b"Route selected")
+            peer.terminal(f"reviewed:{chosen}".encode())
+            peer.kill()
+
+        with terminal("resume", "--resume", "owner", "--tui-backend", "avui") as peer:
+            peer.terminal(b"Wairu route verified.")
+            peer.send(b"/model show\r")
+            peer.terminal(f"reviewed:{chosen} · effort max".encode())
+            assert len(model.requests) == 1
+            peer.send(b"Continue the review.\r")
+            peer.terminal(b"Wairu route verified.")
+            assert settled_turn(peer)["id"] != turn["id"]
+            quit_peer(peer)
+
+        for label, flags, expected in (
+            ("named", ("--session", "owner"), f"reviewed:{chosen} · effort max"),
+            ("override", ("--session", "owner", "--provider", "deepseek", "--model", configured), f"deepseek:{configured}"),
+            ("literal", ("--resume-turn", turn["id"]), f"deepseek:{configured}"),
+        ):
+            with terminal(label, *flags) as peer:
+                peer.terminal(b"wairu [")
+                peer.send(b"/model show\r")
+                peer.terminal(b"Current route")
+                peer.terminal(b"wairu [")
+                transcript = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", peer.log.read_text())
+                assert f"Current route · {expected}" in transcript
+                quit_peer(peer)
+
+        profile.write_bytes(original.replace(b"/reviewed/v1", b"/moved/v1"))
+        with terminal("changed", "--session", "owner", "--tui-backend", "avui") as peer:
+            peer.terminal(b"The saved provider configuration changed")
+            peer.send(b"This would go to the restored provider.\r")
+            peer.terminal(b"No language model is configured")
+            quit_peer(peer)
+        profile.write_bytes(original)
+
+    first, second = model.requests
+    assert first["body"]["model"] == configured and second["body"]["model"] == chosen
+    assert second["path"] == "/reviewed/v1/chat/completions" and second["body"]["reasoning_effort"] == "max"
+    assert "Record the original route." in [row["content"] for row in second["body"]["messages"]]
+    assert not model.failures and profile.read_bytes() == original
