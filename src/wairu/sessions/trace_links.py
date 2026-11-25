@@ -13,6 +13,7 @@ from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS
 from wairu.sessions.process_jobs import (
     JOB_WAIT_TOOLS,
     START_TERMINAL,
+    STEER_SWARM,
     SWARM_JOB_START_TOOLS,
     SWARM_REVIEW_RECONCILED,
     TERMINAL_ADOPTED,
@@ -233,6 +234,17 @@ def verify_effect_link(event, link):
     if (name in SWARM_JOB_START_TOOLS and isinstance(payload, dict) and result.get("success") is True
             and approval and approval.get("swarm_job")):
         detail.update(disposition="Swarm review admitted", job_id=payload["job_id"], batch_id=payload["batch_id"])
+    if name == STEER_SWARM and result.get("success") is True:
+        from wairu.sessions.swarm_job_control import valid_steering_receipt
+
+        effect = predecessors.get("effect_sequence") or {}
+        operation = (effect.get("proof") or {}).get("swarm_message")
+        review = (approval or {}).get("swarm_message")
+        args = next(call.get("arguments") for call in calls if isinstance(call, dict) and call.get("id") == wire)
+        if not operation or not review or not valid_steering_receipt(payload, args, review, operation):
+            raise ValueError("Tool link does not match the reviewer inbox admission")
+        detail.update(disposition="Reviewer instruction queued", job_id=payload["job_id"], batch_id=payload["batch_id"],
+                      member=payload["member"], generation=payload["generation"], inbox_sequence=payload["sequence"])
     if name in JOB_WAIT_TOOLS and isinstance(payload, dict) and payload.get("interrupted") == "steering":
         detail["disposition"] = "Job wait interrupted by steering"
     if shell_detached(name, result):
@@ -310,6 +322,8 @@ def format_effect_link(detail):
         lines.append(f"Effect start · journal #{detail['effect_sequence']}")
     if "job_id" in detail:
         lines.append(f"Job ID · {detail['job_id']}")
+    if "inbox_sequence" in detail:
+        lines.append(f"Reviewer {detail['member']} · generation {detail['generation']} · inbox #{detail['inbox_sequence']}")
     if detail.get("detach_reason") == "foreground_deadline":
         lines.append("Foreground wait expired")
     if "exit_code" in detail:

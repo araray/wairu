@@ -79,9 +79,9 @@ ProcessJobsPlugin.get_tools = previous_terminal_catalog
 
 _PRE_SWARM_WAIT_CATALOG = """
 from wairu.plugins.builtin.jobs import ProcessJobsPlugin
-from wairu.sessions.process_jobs import SWARM_JOB_START_TOOLS
+from wairu.sessions.process_jobs import SWARM_JOB_APPROVAL_TOOLS
 def previous_swarm_wait_catalog(self, current_catalog=ProcessJobsPlugin.get_tools):
-    return [tool for tool in current_catalog(self) if tool.name not in {*SWARM_JOB_START_TOOLS, 'wait_swarm'}]
+    return [tool for tool in current_catalog(self) if tool.name not in {*SWARM_JOB_APPROVAL_TOOLS, 'wait_swarm'}]
 ProcessJobsPlugin.get_tools = previous_swarm_wait_catalog
 """
 

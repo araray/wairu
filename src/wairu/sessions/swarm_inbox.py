@@ -105,7 +105,7 @@ def _operator_target(db, journal, batch, member, generation, admission):
     require_nested_message_target(db, journal, batch)
 
 
-def _store_operator_message(db, journal, batch, member, generation, message_id, text, admission):
+def _store_operator_message(db, journal, batch, member, generation, message_id, text, admission, *, before_insert=None):
     prior = db.execute(
         "SELECT * FROM swarm_messages WHERE batch=? AND message_id=?", (batch, message_id)
     ).fetchone()
@@ -114,6 +114,8 @@ def _store_operator_message(db, journal, batch, member, generation, message_id, 
             raise ValueError("Message ID already used for a different submission")
         return prior["seq"]
     _operator_target(db, journal, batch, member, generation, admission)
+    if before_insert is not None:
+        before_insert()
     return db.execute(
         """INSERT INTO swarm_messages(batch,member,origin,message_id,text)
            VALUES(?,?,?,?,?)""",

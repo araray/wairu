@@ -1153,6 +1153,14 @@ Wairu starts tracking notices with the first eligible recorded request and
 carries pending notices across turns in that conversation. The notices use
 normal model steps. If a notice will not fit, Wairu defers it to a later step.
 
+While a chat-launched reviewer is running, ask the parent to send it an instruction.
+`steer_swarm` uses the job ID, member number and current generation from
+`wait_swarm`. Approval shows the text and the original model route and budget.
+The receipt confirms the instruction was queued. The reviewer picks it up at
+a model boundary and keeps its saved tool results. `/swarm status BATCH_ID`
+shows the message's delivery state. The trace links to the inbox sequence
+without including the instruction text.
+
 Ask the parent to give one or more settled chat-launched reviewers a follow-up.
 It proposes `follow_swarm_review` with each stable `agent_id` from `wait_swarm`
 and the new instruction. The usual tool approval shows the source position and

@@ -192,6 +192,17 @@ class ProcessJobsPlugin(WairuPlugin):
     async def follow_swarm_review(self, resume_agent_ids: dict[str, str]) -> dict:
         raise JobError("A background reviewer follow-up requires its recorded Lite approval")
 
+    @tool(
+        description="Propose an instruction for one running background reviewer in this conversation. "
+        "Use the job ID, member number and current batch generation from wait_swarm. After approval the "
+        "instruction is queued for the next safe model boundary. For a settled reviewer use follow_swarm_review.",
+        requires_approval=True,
+        risk_level="high",
+        execution_target="local",
+    )
+    async def steer_swarm(self, job_id: str, member: int, generation: int, instruction: str) -> dict:
+        raise JobError("A background reviewer instruction requires its recorded Lite approval")
+
     @tool(description="List recent local jobs owned by this conversation.", idempotent=True)
     async def list_jobs(self) -> dict:
         jobs = self.jobs

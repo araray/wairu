@@ -122,6 +122,8 @@ from wairu.sessions.process_jobs import (
     MAX_JOB_WAIT_SECONDS,
     START_CODE_INDEX,
     START_TERMINAL,
+    STEER_SWARM,
+    SWARM_JOB_APPROVAL_TOOLS,
     SWARM_JOB_START_TOOLS,
     SWARM_REVIEW_RECONCILED,
     TERMINAL_ADOPTED,
@@ -549,7 +551,7 @@ def _historical_coding_catalogs(advertised, system_prompt, job_waits):
     from wairu.plugins.registry import format_tool_for_prompt
 
     catalogs = [(advertised, system_prompt)]
-    new_jobs = [td for td in advertised if td.name in SWARM_JOB_START_TOOLS | {START_CODE_INDEX}
+    new_jobs = [td for td in advertised if td.name in SWARM_JOB_APPROVAL_TOOLS | {START_CODE_INDEX}
                 and _native_job_plugin(td, td.name)]
     terminal = tuple(td for td in advertised if td.name in TERMINAL_TOOLS and _native_job_plugin(td, td.name))
     managed = tuple(td for td in advertised if td.name in MANAGED_JOB_TOOLS and _native_managed_plugin(td))
@@ -2219,7 +2221,7 @@ class ToolDispatcher:
             )
         ]
         tool_entries = [(td, source) for td, source in tool_entries
-                        if td.name not in SWARM_JOB_START_TOOLS or not _native_job_plugin(td, td.name)
+                        if td.name not in SWARM_JOB_APPROVAL_TOOLS or not _native_job_plugin(td, td.name)
                         or (source is None and self.coding_loop and _recorded_swarm_job_store(td, receipts, self._hooks))]
         job_waits = [td for td, source in tool_entries if source is None and td.name in JOB_WAIT_TOOLS
                      and _native_job_plugin(td, td.name)]
@@ -4057,6 +4059,12 @@ class ToolDispatcher:
                     "tool_name": call["name"], "call_id": call_id, "success": True,
                     "result": admitted, "recovery": MANAGED_ADOPTED,
                 }
+            elif "swarm_message" in proof:
+                jobs = _recorded_swarm_job_store(definition, receipts, self._hooks)
+                if jobs is None or call["name"] != STEER_SWARM:
+                    raise UnsettledTurn("outcome_unknown", "Current policy blocks reviewer instruction recovery")
+                execution = await self._send_recorded_swarm_instruction(receipts, step, call, jobs)
+                result = {"tool_name": call["name"], "call_id": call_id, **execution}
             elif job_id := proof.get("process_job"):
                 jobs = _recorded_job_store(definition, receipts, call["name"])
                 if jobs is None or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool)):
@@ -4166,6 +4174,20 @@ class ToolDispatcher:
         tools_executed.extend(executed)
         pending_approvals.extend(pending)
         return result
+
+    async def _send_recorded_swarm_instruction(self, receipts, step, call, jobs):
+        from wairu.sessions.swarm_job_control import send_approved_steering
+
+        decision = receipts.approvals[receipts.call_key(step, call["id"])]
+        try:
+            accepted = await asyncio.to_thread(
+                send_approved_steering, receipts, step, call, decision["swarm_message"], jobs, self._llmcore,
+            )
+        except ValueError as exc:
+            return tool_failure("stale_target", str(exc))
+        except (OSError, sqlite3.Error) as exc:
+            raise UnsettledTurn("outcome_unknown", "Could not verify the reviewer inbox admission") from exc
+        return {"success": True, "result": accepted}
 
     async def _recorded_swarm_call(self, source, receipts, call, effect, *, retry=None):
         if (source.recorded_scope() != receipts.opened["swarm_scope"] or source.journal.path != receipts.journal.path
@@ -4358,8 +4380,9 @@ class ToolDispatcher:
             index_launch = None
             index_review = {}
             swarm_launch = None
+            swarm_message = None
             swarm_jobs = _recorded_swarm_job_store(tool_def, receipts, self._hooks) if (
-                tool_source is None and call["name"] in SWARM_JOB_START_TOOLS
+                tool_source is None and call["name"] in SWARM_JOB_APPROVAL_TOOLS
             ) else None
             managed_scope = _recorded_managed_scope(tool_def, receipts) if (
                 tool_source is None and call["name"] in MANAGED_JOB_TOOLS
@@ -4400,7 +4423,7 @@ class ToolDispatcher:
                         continue
                     index_review = {"index_job": index_launch.review}
             review_binding = {"managed_job": managed_review} if managed_review is not None else index_review
-            if swarm_jobs:
+            if swarm_jobs and call["name"] in SWARM_JOB_START_TOOLS:
                 from wairu.sessions.swarm_job_launch import prepare_review_launch
 
                 try:
@@ -4415,6 +4438,20 @@ class ToolDispatcher:
                                           "result": None, "error": str(exc)})
                     continue
                 review_binding = {"swarm_job": swarm_launch.approval}
+            elif swarm_jobs and call["name"] == STEER_SWARM:
+                from wairu.sessions.swarm_job_control import prepare_steering
+
+                try:
+                    swarm_message = await asyncio.to_thread(
+                        prepare_steering, receipts, step, call, swarm_jobs, self._llmcore,
+                    )
+                except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
+                    if receipts.call_key(step, call["id"]) in receipts.requests:
+                        raise UnsettledTurn("approval_changed", "The approved reviewer instruction changed") from exc
+                    round_results.append({"tool_name": STEER_SWARM, "call_id": call["id"],
+                                          **tool_failure("stale_target", str(exc))})
+                    continue
+                review_binding = {"swarm_message": swarm_message}
             batch = bound_patch(tool_def)
             plan = token = None
             editor_mode = receipts.opened.get("editor_patch") if receipts else None
@@ -4448,6 +4485,10 @@ class ToolDispatcher:
                     from wairu.sessions.swarm_job_launch import review_arguments as swarm_job_review_arguments
 
                     context.review_arguments = swarm_job_review_arguments(review_binding["swarm_job"])
+                if swarm_message is not None:
+                    from wairu.sessions.swarm_job_control import steering_preview
+
+                    context.review_arguments = steering_preview(call["arguments"], swarm_message)
                 if managed_review is not None:
                     context.review_arguments = review_arguments(managed_review)
                 if (preview and preview.revision is not None and tool_source is None
@@ -4659,6 +4700,10 @@ class ToolDispatcher:
                         proof["command_sha256"] = index_review["index_job"]["command_sha256"]
                     if swarm_launch is not None:
                         proof["command_sha256"] = review_binding["swarm_job"]["command_sha256"]
+                if swarm_message is not None:
+                    from wairu.sessions.swarm_job_control import steering_operation
+
+                    proof = {"swarm_message": steering_operation(receipts.id, step, call["id"])}
                 if managed_review is not None and not has_tool_hooks:
                     proof = {"managed_job": contract_digest(managed_review)}
                 if foreground and not has_tool_hooks:
@@ -4743,6 +4788,8 @@ class ToolDispatcher:
                 exec_result = await _run_tool_invocation(
                     lambda: asyncio.to_thread(swarm_launch.start, swarm_jobs), call["name"],
                 )
+            elif swarm_message is not None:
+                exec_result = await self._send_recorded_swarm_instruction(receipts, step, call, swarm_jobs)
             elif managed_review is not None:
                 from llmcore.agents.sandbox.managed import ManagedStartUnknown
 
