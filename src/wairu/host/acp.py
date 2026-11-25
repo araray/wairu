@@ -145,6 +145,10 @@ def _provider_recovery_hint(snapshot, *, blocked=False):
         return f"Model step {step}, request #{attempt}, waited for capacity before sending. Enter `resume` to continue."
     if recovery["state"] == "unadmitted" or recovery.get("source") == "spend_ledger":
         return f"Model step {step}, request #{attempt}, has no spending admission. Enter `resume` to continue."
+    if recovery.get("source") == "rate_limit":
+        from wairu.sessions.recorded_throttle import throttle_retry_status
+
+        return f"Model step {step}, request #{attempt} · {throttle_retry_status(recovery['retry_at_ms'])}. Enter `resume` to continue."
     if recovery["state"] == "authorized":
         return f"A resend is authorized for model step {step}, request #{attempt}. Enter `resume` to continue this turn."
     hint = (f"Wairu could not verify a completed reply for model step {step}, request #{attempt}." if blocked else
@@ -1609,10 +1613,10 @@ class WairuAcp:
                 return PromptResponse(stop_reason="end_turn", field_meta=meta)
             snapshot = receipts.provider_recovery_status()
             if snapshot["recovery"] and blocked.get("state") in {
-                "provider_outcome_unknown", "history_changed", "history_unavailable", "provider_retry_changed",
+                "provider_outcome_unknown", "provider_rate_limited", "history_changed", "history_unavailable", "provider_retry_changed",
             }:
                 self.replayed_tools[bridge.session_id] = bridge.tools
-                if blocked["state"] == "provider_outcome_unknown":
+                if blocked["state"] in {"provider_outcome_unknown", "provider_rate_limited"}:
                     hint = _provider_recovery_hint(snapshot, blocked=True)
                 else:
                     hint = "The recorded input could not be verified. Restore the original Wairu profile and session, then enter `resume`."

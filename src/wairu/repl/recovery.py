@@ -72,6 +72,10 @@ class TurnRecovery:
                 lines.append("The spending ledger has no admission for this request or its pool routes.")
             elif recovery.get("source") in {"capacity_queue", "spend_ledger"}:
                 lines.append("Wairu verified that the original request was never sent.")
+            elif recovery.get("source") == "rate_limit":
+                from wairu.sessions.recorded_throttle import throttle_retry_status
+
+                lines.append(throttle_retry_status(recovery["retry_at_ms"]))
             elif recovery["state"] == "authorized":
                 lines.append(f"Resend authorized at #{recovery['authorization_sequence']}.")
             elif recovery["retry_eligible"] and not live:

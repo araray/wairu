@@ -3152,6 +3152,8 @@ class ToolDispatcher:
         tool_inventory: list[dict] | None = None, review_jobs=None,
     ) -> Any:
         """Admit an exact request, using a smaller projection after a proved no-send."""
+        from wairu.sessions.recorded_throttle import ThrottleProbe, wait_for_throttle_retry
+
         projection = receipts.compact_feedback.get(step)
         refusal = None
         reactive = receipts.reactive_context
@@ -3164,6 +3166,9 @@ class ToolDispatcher:
             from llmcore.context import ContextRequestRejected, ContextRetryRefused
 
         while True:
+            retry_at_ms = (receipts.pending_provider_retry or {}).get("retry_at_ms")
+            if retry_at_ms is not None:
+                await wait_for_throttle_retry(retry_at_ms, self._retry_policy)
             if not projection and receipts.rejections.get(step) and options.get("required_tool_result_ids"):
                 projection = await asyncio.to_thread(
                     self._compact_recorded_feedback, receipts, step, options,
@@ -3249,6 +3254,12 @@ class ToolDispatcher:
             if owner_retry and (step != owner_retry["step"] or replay_pin != owner_retry["replay_pin"]):
                 raise UnsettledTurn("provider_retry_changed", "The authorized model input or provider configuration changed")
             capacity = self._recorded_capacity if completion and replay_pin else None
+            throttle = ThrottleProbe() if (
+                receipts.category == "coding" and not receipts.budget_id and completion and replay_pin
+                and self._retry_policy.max_attempts > 1 and owner_retry is None
+                and not receipts.throttle_retry_used(step) and not prepared_options.get("context_recovery")
+                and self._supports_chat_field("attempt_context") and self._can_seal_direct_stream(prepared_options)
+            ) else None
             ancestry = None
             if self._recorder and self._recorder.captures_ancestry and prepared_options.get("history_handoff") is not None:
                 ancestry = await asyncio.to_thread(self._recorder.capture_ancestry, receipts)
@@ -3316,14 +3327,14 @@ class ToolDispatcher:
                         self.recorded_capacity(replace(capacity, generation=receipts.tail, track_dispatch=True))
                         if capacity is not None else nullcontext()
                     )
-                    with tracked_capacity:
+                    with tracked_capacity, throttle.tracking() if throttle else nullcontext():
                         async with live:
                             answer = await self._chat(
                                 attempt_text, system_prompt,
                                 **prepared_options,
                                 **({"completion_key": completion["key"]} if completion else {}),
                                 **({"recorded_transport": transport} if transport is not None else {}),
-                                **({"single_attempt": True} if owner_retry or streaming else {}),
+                                **({"single_attempt": True} if owner_retry or streaming or throttle else {}),
                             )
                     if (
                         (worker_turn and not worker_turn.worker.guarded)
@@ -3363,6 +3374,12 @@ class ToolDispatcher:
                     raise UnsettledTurn("context_feedback_overflow", str(exc)) from exc
                 refusal = exc
             except Exception as exc:
+                if throttle and receipts.provider_retry_eligible and (retry_at_ms := throttle.retry_at(exc, self._retry_policy)):
+                    await receipts.add(
+                        "attempt.throttled_retry", str(receipts.tail), step=step, attempt_sequence=receipts.provider_attempt["sequence"],
+                        replay_pin=replay_pin, observed_sequence=receipts.tail, retry_at_ms=retry_at_ms,
+                    )
+                    continue
                 if isinstance(receipts, RecordedWorkerTurn) and isinstance(exc, UnsettledTurn) and exc.state == "budget_denied":
                     try:
                         await asyncio.to_thread(receipts.note_budget_denied)
@@ -5805,7 +5822,10 @@ class ToolDispatcher:
         return result
 
     def _provider_trace_options(self, method):
+        from wairu.sessions.recorded_throttle import throttle_observation_options
+
         options = self._recorder.provider_options(method) if self._recorder else {}
+        options = throttle_observation_options(method, options)
         if self._provider_attempts is not None:
             return self._provider_attempts.options(method, options)
         return options

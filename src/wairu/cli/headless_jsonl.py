@@ -136,6 +136,9 @@ class HeadlessJsonl:
                 self.attempt = at
                 self.visible = VisibleResponse()
             self.emit("model.started", step=body["step"], **origin)
+        elif kind == "attempt.throttled_retry":
+            self.emit("model.retry_scheduled", step=body["step"], status_code=429,
+                      retry_at_ms=body["retry_at_ms"], previous_attempt=body["attempt_sequence"], **origin)
         elif kind in {"attempt.settled", "attempt.reconciled"}:
             step = body["step"]
             self.emit("model.settled", step=step, recovered=kind == "attempt.reconciled", **origin)

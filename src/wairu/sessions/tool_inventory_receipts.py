@@ -119,7 +119,7 @@ def _event_body(event) -> dict:
 
 
 def _selected_outcome(db, turn: str, selected: int, step: int) -> dict:
-    related = (*_NOT_SENT, *_REPLY, "attempt.context_rejected")
+    related = (*_NOT_SENT, *_REPLY, "attempt.context_rejected", "attempt.throttled_retry")
     kinds = ",".join("?" for _ in related)
     event = db.execute(
         f"SELECT seq, kind, digest, body FROM events WHERE stream=? AND seq>? AND kind IN ({kinds}) "
@@ -132,6 +132,8 @@ def _selected_outcome(db, turn: str, selected: int, step: int) -> dict:
     body = _event_body(event)
     if event["kind"] in _REPLY:
         outcome = "reply recorded"
+    elif event["kind"] == "attempt.throttled_retry":
+        outcome = "rate limited"
     elif event["kind"] in _NOT_SENT or body.get("request_not_sent") is True:
         outcome = "not sent"
     else:

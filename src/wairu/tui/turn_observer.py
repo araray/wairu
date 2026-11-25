@@ -552,6 +552,10 @@ class TurnObserver:
             detail += "\nThe request waited for capacity before sending. Resume from the owner client."
         elif recovery["state"] == "unadmitted" or recovery.get("source") == "spend_ledger":
             detail += "\nThe request has no spending admission. Resume from the owner client."
+        elif recovery.get("source") == "rate_limit":
+            from wairu.sessions.recorded_throttle import throttle_retry_status
+
+            detail += f"\n{throttle_retry_status(recovery['retry_at_ms'])}. Resume from the owner client."
         elif recovery["state"] == "authorized":
             detail += "\nResend authorized. Resume from the owner client."
         elif recovery["retry_eligible"] and "turn.provider_retry.authorize" in client.hello["capabilities"]:

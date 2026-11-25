@@ -629,6 +629,153 @@ def test_recorded_turn_recovers_only_a_proved_capacity_wait(tmp_path, cut):
         assert harness.cli(*resume)["response"] == result["response"] and len(harness.calls) == 1
 
 
+@pytest.mark.parametrize("scheduled", [True, False], ids=["scheduled-deepseek", "ungrouped-kimi"])
+def test_headless_retries_an_http_429_on_native_tool_feedback(tmp_path, scheduled):
+    from benchmarks import replacement
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.swarm_scheduling import RouteScheduler
+
+    source = tmp_path / "fixture.py"
+    feedback = []
+    # An ungrouped OpenAI SDK client makes its normal two retries before
+    # handing the error back. The host must account for all three requests.
+    rejections = 1 if scheduled else 3
+    provider, model = ("deepseek", "deepseek-chat") if scheduled else ("kimi", "moonshot-v1-8k")
+
+    def respond(request, wire):
+        code, headers = 200, {}
+        if any(row["role"] == "tool" for row in wire["messages"]):
+            feedback.append((time.monotonic(), wire))
+            assert source.read_text() == "answer = 1\n"
+            if len(feedback) <= rejections:
+                code, headers = 429, {"Retry-After": "1.1"}
+                mime, body = "application/json", '{"error":{"message":"Rate limit","type":"rate_limit_error"}}'
+            else:
+                mime, body = replacement.completion(wire, "Finished after the cooldown.")
+        else:
+            args = {"path": "fixture.py", "edits": [{"old": "answer = 0\n", "new": "answer = 1\n"}]}
+            mime, body = replacement.completion(wire, ("edit", "edit_file", args))
+        data = body.encode()
+        request.send_response(code)
+        request.send_header("Content-Type", mime)
+        request.send_header("Content-Length", str(len(data)))
+        for name, value in headers.items():
+            request.send_header(name, value)
+        request.end_headers()
+        request.wfile.write(data)
+
+    with guarded_coding(tmp_path, provider, model, respond=respond) as harness:
+        journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+        workspace = str(tmp_path)
+        if scheduled:
+            RouteScheduler(journal, workspace).set_capacity("team", 1, [provider])
+        trace = tmp_path / "throttle.jsonl"
+        process = subprocess.run([
+            *harness.exe, "--engine", "lite", "--record-turn", "--allowed-tools", "edit_file",
+            "--output-format", "jsonl", "--trace-file", str(trace), "--trace-http", "-p", "Set the answer to one.",
+        ], cwd=tmp_path, env=harness.env, capture_output=True, text=True, timeout=35)
+        assert process.returncode == 0, process.stderr
+        frames = [json.loads(line) for line in process.stdout.splitlines()]
+        [retry] = [frame for frame in frames if frame["type"] == "model.retry_scheduled"]
+        assert retry["step"] == 1 and retry["status_code"] == 429
+        assert frames[-1]["result"]["response"] == "Finished after the cooldown."
+        assert len(harness.calls) == rejections + 2
+        last_at, last_wire = feedback[-1]
+        assert last_at - feedback[-2][0] >= 1.1
+        assert all(wire == last_wire for _, wire in feedback[:-1])
+        [turn] = journal.streams(workspace, "coding")
+        events = journal.events(workspace, "coding", turn["id"])
+        assert sum(row["kind"] == "effect.started" for row in events) == 1
+        [confirmed] = [row for row in events if row["kind"] == "attempt.throttled_retry"]
+        assert confirmed["seq"] == retry["at"]
+
+
+@pytest.mark.parametrize("before_stream", [True, False], ids=["http-rejection", "stream-error"])
+def test_avui_recovers_only_a_rate_limit_before_the_stream_opens(tmp_path, monkeypatch, before_stream):
+    pytest.importorskip("avui")
+    from llmcore.api import LLMCore
+
+    from benchmarks import replacement
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.swarm_scheduling import RouteScheduler
+
+    if not getattr(LLMCore, "supports_scheduled_recorded_streams", False):
+        pytest.skip("requires llmcore scheduled recorded streams")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    started = []
+
+    def respond(request, wire):
+        started.append(time.monotonic())
+        if len(started) == 1 and before_stream:
+            body = b'{"error":{"message":"Rate limit","type":"rate_limit_error"}}'
+            request.send_response(429)
+            request.send_header("Retry-After", "8")
+            mime = "application/json"
+        elif len(started) == 1:
+            request.send_response(200)
+            mime = "text/event-stream"
+            body = (
+                b'data: {"id":"partial","object":"chat.completion.chunk","model":"deepseek-chat",'
+                b'"choices":[{"index":0,"delta":{"content":"Partial answer."},"finish_reason":null}]}\n\n'
+                b'data: {"error":{"message":"Rate limit","type":"rate_limit_error","code":429}}\n\n'
+            )
+        else:
+            mime, text = replacement.completion(wire, "Finished the recovered stream.")
+            body = text.encode()
+            request.send_response(200)
+        request.send_header("Content-Type", mime)
+        request.send_header("Content-Length", str(len(body)))
+        request.end_headers()
+        request.wfile.write(body)
+
+    with guarded_coding(tmp_path, "deepseek", "deepseek-chat", respond=respond) as harness:
+        journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+        workspace = str(tmp_path)
+        RouteScheduler(journal, workspace).set_capacity("team", 1, ["deepseek"])
+        argv = [*harness.exe, "run", "--engine", "lite", "--tui-backend", "avui"]
+        with Peer([*argv, "--record-turns", "--session", "owner"], harness.env, tmp_path, 35,
+                  tmp_path / "before-retry.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Check the saved cooldown.\r")
+            if not before_stream:
+                peer.terminal(b"provider_outcome_unknown")
+                peer.send(b"/status\r")
+                peer.terminal("Provider recovery · Reply unconfirmed".encode())
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+                assert len(harness.calls) == 1
+                [turn] = journal.streams(workspace, "coding")
+                assert all(row["kind"] != "attempt.throttled_retry"
+                           for row in journal.events(workspace, "coding", turn["id"]))
+                return
+            deadline = time.monotonic() + 15
+            while True:
+                records = journal.streams(workspace, "coding")
+                if records and any(row["kind"] == "attempt.throttled_retry"
+                                   for row in journal.events(workspace, "coding", records[0]["id"])):
+                    break
+                assert time.monotonic() < deadline
+                time.sleep(.025)
+            peer.send(b"/status\r")
+            peer.terminal("Provider recovery · HTTP 429 · retry in".encode())
+            assert len(harness.calls) == 1
+            peer.kill()
+        [turn] = records
+        with Peer([*argv, "--resume-turn", turn["id"]], harness.env, tmp_path, 35,
+                  tmp_path / "after-retry.log") as peer:
+            peer.terminal(b"Finished the recovered stream.")
+            peer.terminal(b"turn 1")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        assert len(harness.calls) == 2 and harness.calls[0] == harness.calls[1]
+        assert started[1] - started[0] >= 8
+        events = journal.events(workspace, "coding", turn["id"])
+        assert sum(row["kind"] == "attempt.throttled_retry" for row in events) == 1
+        assert events[-1]["kind"] == "turn.closed"
+
+
 CUT_SCRIPT = """
 import asyncio
 import os

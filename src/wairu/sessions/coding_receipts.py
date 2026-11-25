@@ -810,7 +810,7 @@ class CodingReceipts(JournalWriter):
             self.inflight = body["step"]
             self.provider_attempt = {**body, "sequence": sequence}
             self.pending_provider_retry = None
-        elif kind in {"attempt.owner_retry", "attempt.capacity_retry", "attempt.undispatched_retry"}:
+        elif kind in {"attempt.owner_retry", "attempt.capacity_retry", "attempt.undispatched_retry", "attempt.throttled_retry"}:
             attempt = self.provider_attempt or {}
             if (
                 not self.provider_retry_eligible or body["step"] != self.inflight
@@ -821,6 +821,12 @@ class CodingReceipts(JournalWriter):
                 or (kind == "attempt.undispatched_retry" and (
                     self.category != "coding" or not self.budget_id or not (attempt.get("completion") or {}).get("spend")
                 ))
+                or (kind == "attempt.throttled_retry" and (
+                    self.category != "coding" or self.budget_id or not attempt.get("completion")
+                    or attempt.get("owner_retry_sequence") is not None
+                    or self.throttle_retry_used(body["step"])
+                    or type(body.get("retry_at_ms")) is not int or not 0 < body["retry_at_ms"] <= 2**63 - 1
+                ))
             ):
                 raise ValueError("Invalid provider retry authorization")
             retry = {**body, "sequence": sequence}
@@ -828,6 +834,8 @@ class CodingReceipts(JournalWriter):
                 retry["source"] = "capacity_queue"
             elif kind == "attempt.undispatched_retry":
                 retry["source"] = "spend_ledger"
+            elif kind == "attempt.throttled_retry":
+                retry["source"] = "rate_limit"
             self.provider_retries[body["observed_sequence"]] = retry
             self.pending_provider_retry = retry
             self.inflight = None
@@ -2060,6 +2068,9 @@ class CodingReceipts(JournalWriter):
                 ))
             return _public_provider_retry(self.provider_retries[observed_sequence])
 
+    def throttle_retry_used(self, step: int) -> bool:
+        return any(retry.get("source") == "rate_limit" and retry["step"] == step for retry in self.provider_retries.values())
+
     def _provider_no_send_source(self, db=None) -> str | None:
         attempt = self.provider_attempt
         if not self.provider_retry_eligible or self.category != "coding":
@@ -2117,7 +2128,8 @@ class CodingReceipts(JournalWriter):
             if retry := self.pending_provider_retry:
                 recovery = {"state": "authorized", "step": retry["step"], "attempt_sequence": retry["attempt_sequence"],
                             "authorization_sequence": retry["sequence"], "retry_eligible": False,
-                            **({"source": retry["source"]} if "source" in retry else {})}
+                            **({"source": retry["source"]} if "source" in retry else {}),
+                            **({"retry_at_ms": retry["retry_at_ms"]} if retry.get("source") == "rate_limit" else {})}
             elif self.inflight is not None and self.provider_attempt is not None:
                 source = self._provider_no_send_source(db)
                 state = {"capacity_queue": "capacity_queued", "spend_ledger": "unadmitted"}.get(source, "unsettled")
@@ -2134,7 +2146,9 @@ class CodingReceipts(JournalWriter):
         key = f"{step}/{generation}" if generation else str(step)
         retry = self.last_provider_retry
         if retry and retry["step"] == step:
-            source = {"capacity_queue": "capacity", "spend_ledger": "unsent"}.get(retry.get("source"), "owner")
+            source = {"capacity_queue": "capacity", "spend_ledger": "unsent", "rate_limit": "throttle"}.get(
+                retry.get("source"), "owner",
+            )
             return f"{key}/{source}/{retry['sequence']}"
         return key
 

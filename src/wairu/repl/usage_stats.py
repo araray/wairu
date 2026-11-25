@@ -193,6 +193,10 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
         }[state]
         if recovery.get("source") in {"capacity_queue", "spend_ledger"}:
             value = "Unsent request verified · /resume-turn"
+        elif recovery.get("source") == "rate_limit":
+            from wairu.sessions.recorded_throttle import throttle_retry_status
+
+            value = throttle_retry_status(recovery["retry_at_ms"])
         provider_rows.append(("Provider recovery", value))
     if not capacity or capacity["state"] != "queued":
         # A pool may have moved on while the journal was read off-thread.
@@ -223,8 +227,16 @@ def _recorded_provider_state(workspace, parent, turn_id):
         if pending_interactive_in(db, workspace, parent) != turn_id:
             return None, None
         turn = CodingReceipts(journal, workspace, turn_id, parent=parent)
-        if turn.claimed():
-            return RouteScheduler(journal, workspace).live_turn_capacity(db, turn_id), None
+        live = turn.claimed()
+        if live:
+            if capacity := RouteScheduler(journal, workspace).live_turn_capacity(db, turn_id):
+                return capacity, None
+            latest = db.execute(
+                """SELECT kind FROM events WHERE stream=? AND kind IN ('attempt.started','attempt.throttled_retry')
+                ORDER BY seq DESC LIMIT 1""", (turn_id,),
+            ).fetchone()
+            if latest is None or latest["kind"] != "attempt.throttled_retry":
+                return None, None
         turn.load_in(db)
         return None, turn.provider_recovery_status(db)["recovery"]
 

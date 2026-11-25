@@ -45,6 +45,7 @@ _CODING_LABELS = {
     "attempt.not_sent": "Model request refused before send",
     "attempt.context_rejected": "Provider rejected context",
     "attempt.owner_retry": "Owner authorized provider retry",
+    "attempt.throttled_retry": "Confirmed HTTP 429 · provider retry scheduled",
     "attempt.capacity_retry": "Recovered request that never left the quota queue",
     "attempt.undispatched_retry": "Retry cleared by absence of spending admission",
     "attempt.settled": "Model response settled",
@@ -209,10 +210,13 @@ def project_coding_timeline(rows, needed=()):
                 for field in ("image_count", "image_encoded_bytes", "offload_count"):
                     if type(rejection.get(field)) is int and 0 <= rejection[field] <= 2**63 - 1:
                         entry[field] = rejection[field]
-        if kind in ("attempt.reconciled", "attempt.owner_retry", "attempt.undispatched_retry", "attempt.capacity_retry"):
+        if kind in ("attempt.reconciled", "attempt.owner_retry", "attempt.undispatched_retry", "attempt.capacity_retry",
+                    "attempt.throttled_retry"):
             source = body.get("attempt_sequence")
             if _same_model_start(entries, source, step):
                 entry["original_attempt_sequence"] = source
+                if kind == "attempt.throttled_retry" and type(body.get("retry_at_ms")) is int:
+                    entry["retry_at_ms"] = body["retry_at_ms"]
         if kind == "context.pressure":
             for field in ("outcome", "summary_outcome"):
                 if body.get(field) in (
@@ -233,7 +237,8 @@ def project_coding_timeline(rows, needed=()):
             retry_sequence = body.get("owner_retry_sequence")
             if type(retry_sequence) is int:
                 retry = entries.get(retry_sequence, {})
-                if (retry.get("kind") in ("attempt.owner_retry", "attempt.undispatched_retry", "attempt.capacity_retry")
+                if (retry.get("kind") in ("attempt.owner_retry", "attempt.undispatched_retry", "attempt.capacity_retry",
+                                           "attempt.throttled_retry")
                     and retry.get("step") == step and "original_attempt_sequence" in retry):
                     entry["retry_sequence"] = retry_sequence
                     entry["prior_start_sequence"] = retry["original_attempt_sequence"]

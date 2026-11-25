@@ -11,6 +11,7 @@ _BOUNDARIES = """
 """
 PROTECTED_ADMISSIONS = frozenset({
     "attempt.started", "attempt.owner_retry", "attempt.capacity_retry", "attempt.undispatched_retry",
+    "attempt.throttled_retry",
     "effect.started", "session_hook.started",
     "approval.requested", "approval.decided", "question.requested", "question.form.requested",
     "question.background.requested", "plan.proposed", "turn.closed",

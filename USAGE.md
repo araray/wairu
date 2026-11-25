@@ -752,6 +752,14 @@ resend also loses its response, inspect the new cursor before deciding again.
 An older reply or a session change without matching completion evidence stops
 with `history_changed` and leaves the session intact.
 
+An unbudgeted recorded Lite step on a direct native route can retry once
+after a confirmed HTTP 429. Wairu requires complete rejection evidence from
+llmcore and a verifiable original request. The retry keeps the original
+conversation input, tool results and transport. `/status` shows the cooldown,
+which honors `Retry-After` and survives a restart. A cooldown longer than the
+interactive wait limit leaves the turn pending. Resume it when the cooldown
+has elapsed. Partial responses and ambiguous delivery use normal recovery.
+
 From the owner terminal, `/recovery` shows the pending turn, request and cursor.
 Use `/resume-turn` to reopen it in the same terminal and check for a saved
 reply. If a resend is eligible, `/retry-provider CURSOR` saves one
