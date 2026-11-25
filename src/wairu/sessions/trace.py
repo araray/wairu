@@ -421,7 +421,10 @@ class TraceRecorder:
                 self._http_bodies.submit(observation)
             if (observation.direction == "request" and observation.offset == 0
                     and isinstance(data := observation.data, bytes) and 0 < len(data) <= MAX_WIRE_REQUEST):
-                wire_requests[observation.attempt_id, observation.exchange] = (len(data), wire_probe(data))
+                endpoint = getattr(observation, "endpoint", None)
+                wire_requests[observation.attempt_id, observation.exchange] = (
+                    len(data), endpoint, wire_probe(data, endpoint=endpoint),
+                )
 
         def observe_http(observation):
             try:
@@ -430,8 +433,13 @@ class TraceRecorder:
                 return False
             if wire_probe is not None and fields["http_phase"] == "request":
                 candidate = wire_requests.pop((fields["provider_attempt"], fields["exchange"]), None)
-                fields[WIRE_PASSAGES] = (candidate[1] if candidate and candidate[0] == fields.get("byte_count")
-                                         else {"state": "incomplete_body"})
+                endpoint = fields.get("endpoint")
+                if candidate is None or candidate[0] != fields.get("byte_count"):
+                    fields[WIRE_PASSAGES] = {"state": "incomplete_body"}
+                elif candidate[1] == endpoint or (candidate[1] is None and endpoint == "chat_completions"):
+                    fields[WIRE_PASSAGES] = candidate[2]
+                else:
+                    fields[WIRE_PASSAGES] = {"state": "unsupported_request"}
             return self._event(HTTP_KIND, **context, **fields)
 
         policy = probe = None

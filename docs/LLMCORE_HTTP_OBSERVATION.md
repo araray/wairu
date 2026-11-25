@@ -92,6 +92,40 @@ shareable export includes lifecycle evidence while withholding endpoint
 labels, byte measurements, fingerprints, and body contents.
 [Installed Anthropic fixtures](../tests/integration/test_anthropic_stream_recovery.py)
 
+### Council passages on the wire
+
+A source-granted council recorded with `--trace-context --trace-http` can
+compare its admitted passages with the outgoing Chat Completions, Claude
+Messages, or OpenAI Responses request. The body callback and HTTP metadata
+carry the same fixed endpoint category. The recorder checks that category,
+the provider attempt, exchange number, and complete request length before
+publishing a result. Older unlabeled body callbacks can still supply legacy
+Chat Completions evidence.
+
+The probe reads the one user text slot. It accepts inline text or a single
+native text block in the endpoint's message list. Responses can also carry a
+bare text input. Multiple user slots, mixed content blocks, an inconsistent
+endpoint, or a truncated body yield an unavailable comparison. The probe
+checks the scoped brief identity before comparing individual passage
+identities and content. [Claude Messages content](https://platform.claude.com/docs/en/api/http/messages/create) · [OpenAI Responses input](https://developers.openai.com/api/reference/resources/responses/methods/create)
+
+`wairu trace inputs FILE ATTEMPT` reports both the prepared adapter input
+match and the observed positions for each admitted passage at the HTTP
+boundary. The probe checks up to 24 admitted passages in a request no larger
+than 1 MiB. It retains the outcomes and positions in the private trace.
+Temporary request bytes stay at the callback boundary. Shareable exports
+omit the passage evidence.
+
+The mixed-council fixture records a Claude seat, an OpenAI Responses seat,
+and a Claude facilitator. Direct calls use the output-cap parameter declared
+by the selected adapter. Requests to both providers carry the 1,200-token cap.
+The fixture changes and reorders the facilitator's serialized passages after
+preparation, then removes one. Offline inspection
+reports a matching prepared query and the distinct matched, changed, and
+absent wire outcomes. Both seats keep their original grants, and the
+facilitator sees only common passages.
+[Mixed-council fixture](../tests/integration/test_council_native_wire.py)
+
 ## Sustained trace load
 
 Run the benchmark with the installed preview and its populated tokenizer cache.

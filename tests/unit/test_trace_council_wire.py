@@ -33,6 +33,39 @@ def test_wire_passages_refuse_ambiguous_slots_and_distinguish_missing_grants():
         })
 
 
+@pytest.mark.parametrize(("endpoint", "field", "block_type"), [
+    ("chat_completions", "messages", "text"),
+    ("messages", "messages", "text"),
+    ("responses", "input", "input_text"),
+])
+def test_wire_probes_match_one_endpoint_specific_user_text_slot(endpoint, field, block_type):
+    passages = [{"entry_id": name, "text": name} for name in ("first", "second", "third")]
+    brief = {"question": "Proceed?", "options": ["yes", "no"], "source_passages": passages}
+    probe = make_wire_probe(b"fixture-context-key", json.dumps(brief), 3)
+    edited = {**brief, "source_passages": [{**passages[1], "text": "modified"}, passages[0]]}
+    [first, second] = [json.dumps(value) for value in (brief, edited)]
+    block = {"type": block_type, "text": second}
+    user = {"role": "user", "content": [block]}
+
+    def observe(request):
+        return probe(json.dumps(request).encode(), endpoint=endpoint)
+
+    assert observe({field: [user]}) == {
+        "state": "observed", "wire_count": 2, "passages": [
+            {"status": "matched", "position": 2}, {"status": "changed", "position": 1}, {"status": "absent"},
+        ],
+    }
+    for mixed in ([user, {**user, "content": first}], [{**user, "content": [block, block]}],
+                  [{**user, "content": [{"type": "audio", "text": first}]}]):
+        assert observe({field: mixed}) == {"state": "unsupported_request"}
+    assert observe({"messages": [user], "input": [user]}) == {"state": "unsupported_request"}
+    if endpoint == "responses":
+        assert observe({"input": first})["passages"] == [
+            {"status": "matched", "position": position} for position in range(1, 4)
+        ]
+        assert observe({"input": [{**user, "type": "function_call_output"}]}) == {"state": "unsupported_request"}
+
+
 def test_a_parseable_request_prefix_does_not_prove_a_passage_match(tmp_path):
     from wairu.sessions.trace import TraceRecorder
 
@@ -56,21 +89,31 @@ def test_a_parseable_request_prefix_does_not_prove_a_passage_match(tmp_path):
             participant="seat", round=1, brief_revision=1, seat=1, attempt=1,
         )
         policy = options["attempt_context"]
-        for exchange, remainder in ((1, 1), (2, 0)):
+        for exchange, (remainder, body_endpoint, metadata_endpoint) in enumerate([
+            (1, None, None),
+            (0, None, None),
+            (0, None, "chat_completions"),
+            (0, "messages", "chat_completions"),
+            (0, None, "messages"),
+            (0, "messages", "messages"),
+        ], 1):
             policy.http_body_observer(SimpleNamespace(
                 attempt_id="b" * 32, exchange=exchange, direction="request", offset=0, data=data,
+                endpoint=body_endpoint,
             ))
             assert policy.http_observer(SimpleNamespace(
                 request_id="c" * 32, attempt_id="b" * 32, sequence=exchange, dropped_before=0,
                 elapsed_ns=exchange, exchange=exchange, phase="request", byte_count=len(data) + remainder, fragments=1,
+                endpoint=metadata_endpoint,
             ))
     finally:
         recorder.close(0)
     saved = path.read_text()
     evidence = [record["council_wire_passages"] for line in saved.splitlines()
                 if (record := json.loads(line))["kind"] == "provider.transport"]
+    matched = {"state": "observed", "wire_count": 1, "passages": [{"status": "matched", "position": 1}]}
     assert evidence == [
         {"state": "incomplete_body"},
-        {"state": "observed", "wire_count": 1, "passages": [{"status": "matched", "position": 1}]},
+        matched, matched, {"state": "unsupported_request"}, {"state": "unsupported_request"}, matched,
     ]
     assert "fixture grant" not in saved

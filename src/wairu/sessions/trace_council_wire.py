@@ -1,4 +1,4 @@
-"""Compare admitted passages with a bounded outgoing Chat Completions body."""
+"""Compare admitted council passages with a bounded outgoing model request."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ WIRE_PASSAGES = "council_wire_passages"
 MAX_WIRE_REQUEST = 1024 * 1024
 _UNAVAILABLE = ("unsupported_request", "unrecognized_brief", "incomplete_body")
 _POSITIONED = ("matched", "changed")
+_TEXT_BLOCK = {"chat_completions": "text", "messages": "text", "responses": "input_text"}
 
 
 def _unique_object(pairs):
@@ -33,6 +34,33 @@ def _entry_id(row):
     return value
 
 
+def _request_user_text(request, endpoint):
+    if not isinstance(request, dict) or ("messages" in request and "input" in request):
+        raise ValueError("Unknown HTTP request layout")
+    if endpoint == "responses":
+        messages = request["input"]
+        if isinstance(messages, str):
+            return messages
+    elif endpoint in (None, "chat_completions", "messages"):
+        messages = request["messages"]
+    else:
+        raise ValueError("Unknown HTTP endpoint")
+    if not isinstance(messages, list) or not all(isinstance(row, dict) for row in messages):
+        raise ValueError("Unknown HTTP message layout")
+    [user] = [row for row in messages if row.get("role") == "user"]
+    if endpoint == "responses" and user.get("type", "message") != "message":
+        raise ValueError("The user slot is not a Responses message")
+    content = user["content"]
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list) and len(content) == 1:
+        [block] = content
+        if (endpoint is not None and isinstance(block, dict) and block.get("type") == _TEXT_BLOCK[endpoint]
+                and isinstance(text := block.get("text"), str)):
+            return text
+    raise ValueError("Council briefs require one user text slot")
+
+
 def make_wire_probe(key, brief, admitted_count):
     """Keep only the scoped brief and passage expectations needed for an exact match."""
     def digest(value):
@@ -48,14 +76,10 @@ def make_wire_probe(key, brief, admitted_count):
     if len({entry for entry, _ in expected}) != len(expected):
         raise ValueError("Duplicate admitted passage")
 
-    def compare(body):
+    def compare(body, *, endpoint=None):
         try:
             request = json.loads(body, object_pairs_hook=_unique_object)
-            messages = request["messages"]
-            if not isinstance(messages, list) or not all(isinstance(row, dict) for row in messages):
-                raise ValueError("Unknown HTTP message layout")
-            [user] = [row["content"] for row in messages if row.get("role") == "user"]
-            actual = json.loads(user, object_pairs_hook=_unique_object)
+            actual = json.loads(_request_user_text(request, endpoint), object_pairs_hook=_unique_object)
             if not hmac.compare_digest(digest(_brief_identity(actual)), scope):
                 return {"state": "unrecognized_brief"}
             observed = actual.get("source_passages", [])
