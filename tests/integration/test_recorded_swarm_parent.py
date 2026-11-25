@@ -14,6 +14,7 @@ import pytest
 
 import wairu
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.swarm_usage import read_conversation_swarm_usage, read_swarm_usage
 
 FAULT_HOST = """
 import asyncio
@@ -255,6 +256,10 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                     peer.terminal(f"turn {fork_warmup + 1}".encode())
                 peer.send(b"/swarm status\r")
                 peer.terminal(b"Local swarm off.")
+                if replay:
+                    peer.send(b"/usage session\r")
+                    peer.terminal(b"Saved swarm")
+                    peer.terminal(b"1 batch")
                 if browse_effect:
                     (trace,) = traces.glob("*.jsonl")
                     peer.send(f'/trace browse "{trace}"\r'.encode())
@@ -568,6 +573,12 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         [seal] = [event["body"]["coding_result"] for event in journal.replay(str(workspace), "swarm", batch)
                   if event["kind"] == "batch.closed" and "coding_result" in event["body"]]
         assert feedback[1][1] == json.dumps(seal, indent=2)
+        swarm_usage = read_swarm_usage(journal, str(workspace), batch)
+        conversation_usage = read_conversation_swarm_usage(journal, str(workspace), "owner")
+        assert conversation_usage["batches"] == 1
+        for key in ("states", "usage_entries", "usage_samples", "input_tokens", "output_tokens"):
+            assert conversation_usage[key] == swarm_usage[key]
+        assert read_conversation_swarm_usage(journal, str(workspace), "other") is None
         reopen(replay=True)
         assert len(script.requests) == expected
         if council:

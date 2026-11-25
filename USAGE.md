@@ -3658,6 +3658,14 @@ requests made by tools. Direct media requests without comparable token counts
 appear as unmetered. `/usage` and `/status` list the provider tools involved.
 Saved conversation usage follows the saved chat messages.
 
+`/usage session` also shows saved swarm usage from batches admitted by the
+conversation, including nested reviews and linked reviewer wakes. It shows
+observed tokens by serving route, the number of receipts with token counts,
+and settled or held amounts for guarded workers. Swarm usage has its own rows
+alongside chat-message usage. Copied chat history in a fork carries its chat
+usage, and new worker batches are attributed to the conversation that admits
+them.
+
 `/usage account [INSTANCE]` explicitly queries an account balance through
 the named DeepSeek, Moonshot API or Poe provider. Omit the instance on a direct
 route to use the selected provider. The report shows provider-reported

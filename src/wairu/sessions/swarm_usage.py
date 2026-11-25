@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
 from collections import Counter, defaultdict
 from pathlib import Path
 from uuid import UUID
 
-from wairu.sessions.journal import default_journal
+from wairu.sessions.conversation_index import INTERACTIVE_TURN
+from wairu.sessions.journal import UninitializedJournal, default_journal
 from wairu.sessions.spending import BudgetLedger, format_usd
+from wairu.sessions.swarm_nested import nested_parent_start
+from wairu.sessions.swarm_parent import coding_parent_start
 from wairu.sessions.swarm_timeline import swarm_batch_events, swarm_reader, swarm_worker_turns
+from wairu.sessions.swarm_wake import recorded_wake_source
+from wairu.sessions.usage import UsageRoute
 
 SWARM_USAGE = "wairu.swarm.usage.v1"
 _OWNER = re.compile(r"generation/([1-9][0-9]*)/member/([1-9][0-9]*)")
@@ -26,6 +32,24 @@ _BUFFERED_END = {
     "attempt.context_rejected": "context_rejected",
     "attempt.owner_retry": "unconfirmed",
 }
+_CONVERSATION_SWARMS = f"""
+    WITH roots AS MATERIALIZED (
+        SELECT DISTINCT batch.id, batch.parent
+        FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
+        JOIN events effect ON effect.stream=s.id AND effect.kind='effect.started'
+        JOIN streams batch ON batch.id=json_extract(effect.body,'$.proof.swarm.batch')
+          AND batch.workspace=s.workspace AND batch.category='swarm'
+        WHERE s.workspace=:workspace AND s.parent=:parent AND {INTERACTIVE_TURN}
+    )
+    SELECT batch.id, opening.body, roots.id AS root
+    FROM streams batch JOIN events opening ON opening.stream=batch.id AND opening.seq=1
+    JOIN roots ON roots.parent=batch.parent AND roots.id=coalesce(
+        json_extract(opening.body,'$.parent_effect.root_batch'),
+        json_extract(opening.body,'$.wake_ancestry.root_batch'), batch.id
+    )
+    WHERE batch.workspace=:workspace AND batch.category='swarm' AND opening.kind='batch.opened'
+    ORDER BY opening.rowid
+"""
 
 
 def _token_pair(usage, input_field, output_field):
@@ -142,21 +166,26 @@ def _totals(rows: list[dict], metered: bool) -> dict:
     }
 
 
+def _batch_usage_in(db, receipt, member=None, generation=None):
+    events, manifest, roster, starts = swarm_batch_events(db, receipt, member)
+    latest = roster[-1]["generation"]
+    if generation is not None and (type(generation) is not int or not 1 <= generation <= latest):
+        raise ValueError("Unknown generation in this swarm")
+    budget = manifest.get("budget_id")
+    rows = (
+        list(_ledger_rows(db, receipt, budget, starts)) if budget is not None else
+        [*_buffered_rows(db, receipt, manifest, starts, member), *_legacy_rows(events, roster, starts)]
+    )
+    return {"through_seq": roster[-1]["sequence"], "current_generation": latest, "budget_id": budget}, rows
+
+
 def read_swarm_usage(journal, workspace: str, batch: str, *, member=None, generation=None, details=False) -> dict:
     batch = UUID(batch).hex
     with journal.transaction() as db:
         db.execute("BEGIN")
         receipt = swarm_reader(journal, db, workspace, batch)
-        events, manifest, roster, starts = swarm_batch_events(db, receipt, member)
-        latest = roster[-1]["generation"]
-        if generation is not None and (type(generation) is not int or not 1 <= generation <= latest):
-            raise ValueError("Unknown generation in this swarm")
-        budget = manifest.get("budget_id")
-        metered = budget is not None
-        rows = (
-            list(_ledger_rows(db, receipt, budget, starts)) if metered else
-            [*_buffered_rows(db, receipt, manifest, starts, member), *_legacy_rows(events, roster, starts)]
-        )
+        identity, rows = _batch_usage_in(db, receipt, member, generation)
+    metered = identity["budget_id"] is not None
     groups = defaultdict(list)
     selected = []
     for row in rows:
@@ -164,15 +193,50 @@ def read_swarm_usage(journal, workspace: str, batch: str, *, member=None, genera
             groups[row["member"], row["generation"]].append(row)
             selected.append(row)
     return {
-        "schema": SWARM_USAGE, "batch_id": batch, "through_seq": roster[-1]["sequence"],
-        "current_generation": latest, "member": member, "generation": generation,
-        "budget_id": budget, "metered": metered, "unit": "nanoUSD" if metered else None,
+        "schema": SWARM_USAGE, "batch_id": batch, **identity, "member": member, "generation": generation,
+        "metered": metered, "unit": "nanoUSD" if metered else None,
         **_totals(selected, metered),
         "members": [
             {"member": ordinal, "generation": version, **_totals(entries, metered)}
             for (ordinal, version), entries in sorted(groups.items())
         ],
         **({"attempts": selected} if details else {}),
+    }
+
+
+def read_conversation_swarm_usage(journal, workspace: str, parent: str) -> dict | None:
+    """Read worker usage from the review trees admitted by this conversation."""
+    rows, batches = [], set()
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            for row in db.execute(_CONVERSATION_SWARMS, {"workspace": workspace, "parent": parent}):
+                receipt = swarm_reader(journal, db, workspace, row["id"])
+                opening = json.loads(row["body"])
+                if receipt.id == row["root"]:
+                    coding_parent_start(db, receipt, opening["parent_effect"], opened=opening)
+                elif "wake_ancestry" in opening:
+                    recorded_wake_source(db, receipt, opening)
+                else:
+                    nested_parent_start(db, receipt, opening["parent_effect"])
+                _, attempts = _batch_usage_in(db, receipt)
+                rows.extend(attempts)
+                batches.add(receipt.id)
+    except (FileNotFoundError, UninitializedJournal):
+        return None
+    if not batches:
+        return None
+    by_route = defaultdict(list)
+    ledger = []
+    for row in rows:
+        route = UsageRoute.observed(row.get("provider"), row.get("model"), row.get("configured_instance"))
+        by_route[route].append(row)
+        if row["source"] == "ledger":
+            ledger.append(row)
+    return {
+        "batches": len(batches), **_totals(rows, False),
+        "spending": _totals(ledger, True) if ledger else None,
+        "routes": {route: _totals(attempts, False) for route, attempts in by_route.items()},
     }
 
 

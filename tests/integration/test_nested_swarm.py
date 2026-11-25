@@ -1251,6 +1251,8 @@ def test_native_peer_wake_recovers_the_parked_cousin_under_the_live_root(tmp_pat
     import replacement as fixture
     from replacement_interactive import Peer
 
+    from wairu.sessions.swarm_usage import read_conversation_swarm_usage, read_swarm_usage
+
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     (workspace / "sample.txt").write_text(ORIGINAL + "\n")
@@ -1307,6 +1309,7 @@ def test_native_peer_wake_recovers_the_parked_cousin_under_the_live_root(tmp_pat
                     cli("swarm", "revoke-peer-wake", group, grant["id"], "--parent", "owner")
                     (workspace / "continue-after-revocation").touch()
                     peer.terminal(FINAL.encode())
+                    peer.terminal(b"turn 1")
                     peer.send(b"/quit\r")
                     assert peer.process.wait(timeout=10) == 0
                     assert len(journal.streams(str(workspace), "swarm")) == 3 and script.deliveries == []
@@ -1328,6 +1331,7 @@ def test_native_peer_wake_recovers_the_parked_cousin_under_the_live_root(tmp_pat
             peer.terminal(b"swarm_pending")
             peer.send(f"/swarm recover {root['batch_id']} --generation 1 --member 1\r".encode())
             peer.terminal(FINAL.encode())
+            peer.terminal(b"turn 1")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
         assert len(script.deliveries) == len(script.wakes) == 2 and not script.failures
@@ -1349,6 +1353,13 @@ def test_native_peer_wake_recovers_the_parked_cousin_under_the_live_root(tmp_pat
         by_activation = cli("swarm", "tree", second["destination"])
         assert by_activation == {**by_root, "selected_batch": second["destination"]}
         assert by_root["nested_limit"] == by_root["nested_used"] == 2
+        usage = read_conversation_swarm_usage(journal, str(workspace), "owner")
+        parts = [read_swarm_usage(journal, str(workspace), node["batch_id"]) for node in by_root["nodes"]]
+        assert usage["batches"] == len(parts) == 5
+        for key in ("usage_entries", "usage_samples", "input_tokens", "output_tokens"):
+            assert usage[key] == sum(part[key] or 0 for part in parts)
+        for key in ("settled", "held", "unconfirmed_hold"):
+            assert usage["spending"][key] == sum(part[key] for part in parts)
         initial, *delegations, accepted, repeated = by_root["nodes"]
         assert initial["batch_id"] == root_id and len(delegations) == 2
         assert accepted["wake"]["parked"] == recipient and accepted["generation"] == 2

@@ -213,6 +213,36 @@ async def test_usage_scopes_keep_live_worker_tally_out_of_saved_history():
     assert (await usage_rows(session(client), "last"))[0][1] == "No live usage in this process"
 
 
+async def test_saved_swarm_usage_is_visible_after_reopen_beside_chat_usage(tmp_path, monkeypatch):
+    from wairu.sessions import swarm_usage
+
+    scope = []
+
+    def read_workers(_journal, workspace, parent):
+        scope.append((workspace, parent))
+        usage = {"input_tokens": 40, "output_tokens": 10, "usage_samples": 2, "usage_entries": 3, "partial_entries": 0}
+        return {
+            "batches": 2, **usage, "states": {"settled": 2, "unknown": 1},
+            "routes": {UsageRoute("alpha", "worker", "lab"): usage},
+            "spending": {"settled": 1_000_000, "held": 3_000_000, "unconfirmed_hold": 2_000_000},
+        }
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(swarm_usage, "read_conversation_swarm_usage", read_workers)
+    chat = SimpleNamespace(messages=[assistant(provider="alpha", model="parent", prompt_tokens=16, completion_tokens=4)])
+    current = session(StoredUsage(chat), _record_coding_turns=True)
+    rows = dict(await usage_rows(current, "session"))
+
+    assert scope == [(str(tmp_path.resolve()), "owner")]
+    assert rows["Recorded input / output"] == "16 / 4 tokens · 20 total"
+    assert rows["Saved swarm"] == "2 batches · 40 in / 10 out · 2/3 records"
+    assert rows["Saved swarm · lab/worker"] == "40 in / 10 out · 2/3 records"
+    assert rows["Saved swarm unresolved"] == "1 record"
+    assert rows["Saved swarm spending · USD"] == "$0.001 settled · $0.003 held ($0.002 unconfirmed)"
+    assert "Saved swarm" not in dict(await usage_rows(current, "run"))
+    assert len(scope) == 1
+
+
 async def test_usage_keeps_the_live_slice_and_context_identity_when_storage_yields():
     tally = UsageTally()
     tally.begin_turn()
