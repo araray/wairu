@@ -144,6 +144,55 @@ class TestRunCommand:
         assert result.exit_code == 2 and "--no-record-turns conflicts with --resume-turn" in result.output
         run.assert_awaited_once()
 
+    @pytest.mark.parametrize("subcommand", [[], ["run"]])
+    def test_continue_selects_the_latest_recorded_parent_in_this_workspace(self, tmp_path, monkeypatch, subcommand):
+        from tests.unit.test_session_history import add_turn
+        from wairu.sessions.journal import default_journal
+
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.chdir(tmp_path)
+        journal = default_journal()
+        workspace = str(tmp_path.resolve())
+        add_turn(journal, "older", "Older", "Previous reply", workspace=workspace)
+        pending = add_turn(journal, "pending", "Current request", workspace=workspace)
+        add_turn(journal, "foreign", "Foreign request", workspace=str(tmp_path / "other"))
+        run = AsyncMock(return_value=None)
+        monkeypatch.setattr("wairu.cli.commands.run._run_interactive", run)
+
+        result = runner.invoke(app, [*subcommand, "--continue"], catch_exceptions=False)
+
+        assert result.exit_code == 0, result.output
+        run.assert_awaited_once()
+        options = run.await_args.kwargs
+        assert (options["session_id"], options["resume_turn"]) == ("pending", pending)
+        assert options["engine"] == "lite" and options["record_turns"] is True
+
+    def test_continue_in_an_empty_workspace_stops_before_launch(self, tmp_path, monkeypatch):
+        from wairu.sessions.journal import default_journal
+
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.chdir(tmp_path)
+        run = AsyncMock(return_value=None)
+        monkeypatch.setattr("wairu.cli.commands.run._run_interactive", run)
+
+        result = runner.invoke(app, ["--continue"])
+
+        assert result.exit_code == 1 and "No recorded conversations in this workspace" in str(result.exception)
+        run.assert_not_awaited()
+        assert not default_journal().path.exists()
+
+    @pytest.mark.parametrize(("flags", "message"), [
+        (["--continue", "-p", "new task"], "Use wairu --continue on its own"),
+        (["run", "--continue", "--session", "named"], "--continue conflicts with --session"),
+        (["run", "--continue", "--no-record-turns"], "--continue requires recorded Lite"),
+        (["run", "--continue", "--engine", "darwin"], "--continue requires recorded Lite"),
+        (["run", "--continue", "--model", "auto"], "Omit route, persona, and budget options"),
+    ])
+    def test_continue_rejects_overrides_incompatible_with_the_saved_turn(self, flags, message):
+        result = runner.invoke(app, flags)
+
+        assert result.exit_code != 0 and message in f"{result.output}\n{result.exception}"
+
 
 class TestFlyCommand:
     """Test fly command (autonomous mode)."""

@@ -168,11 +168,19 @@ Down to scroll the text, Esc to return to the list, or Enter to reopen. If the
 conversation has an unfinished turn, Wairu opens its saved recovery point.
 
 ```sh
+wairu --continue
 wairu session list --limit 20
 wairu session search 'parser update' --role assistant --since 2026-01-01
 wairu session show "$session_id"
 wairu run --engine lite --tui-backend avui --resume-turn "$resume_turn_id"
 ```
+
+`--continue` opens the newest recorded conversation in the current workspace.
+It restores the original pending turn and any saved approval, or shows the
+settled reply from the journal. It uses the saved Lite conversation's route
+and spending settings. Use `wairu run --continue` to pass options such as
+`--tui-backend avui` or `--trace-dir`. If this workspace has no recorded
+conversations, start one with `wairu run --record-turns`.
 
 Search matches settled user and assistant text. Each result includes the
 latest match and the current `resume_turn_id`. `--since` includes that UTC
@@ -3534,6 +3542,7 @@ subcommand runs it).
 wairu run                                        # defaults from config
 wairu run -p deepseek -m deepseek-chat
 wairu run -s headless-1a2b3c4d                   # resume a session by id
+wairu run --continue                             # reopen the newest recorded conversation
 wairu run --no-tui                               # plain-text mode
 wairu run --persona reviewer                     # start under a persona (F7)
 ```

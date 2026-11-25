@@ -5,6 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 from threading import Lock
+from time import monotonic, sleep
 
 import pytest
 
@@ -18,6 +19,7 @@ def test_avui_reopens_settled_history_and_pending_approval_in_place(tmp_path, mo
 
     import wairu
     from tests.unit.test_session_history import add_turn
+    from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.journal import SessionJournal
 
     workspace = tmp_path / "checkout"
@@ -138,6 +140,12 @@ def test_avui_reopens_settled_history_and_pending_approval_in_place(tmp_path, mo
             assert record.read_text() == "before\n" and script.calls == ["start", "offer", "continue"]
             peer.send(b"/allow 1\r")
             peer.terminal(edited.encode())
+            receipt = CodingReceipts(journal, str(workspace), pending["resume_turn_id"], parent="review")
+            receipt.load()
+            while receipt.closed is None:
+                assert peer.process.poll() is None and monotonic() < peer.deadline
+                sleep(0.02)
+                receipt.load()
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
         assert record.read_text() == "approved\n"

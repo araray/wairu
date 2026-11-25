@@ -156,15 +156,8 @@ def test_installed_lite_uses_dependent_steps_with_the_shipped_profile(tmp_path, 
             if recorded:
                 command.append("--record-turns")
         profile.write_text(config)
-        with Peer(command, env, workspace, 90, tmp_path / "terminal.log") as peer:
-            peer.terminal(b"wairu [owner]" if backend == "classic" else b"Enter sends")
-            peer.send(b"/status\r")
-            peer.terminal(b"Tool loop")
-            peer.terminal(b"Coding")
-            if backend == "classic":
-                peer.terminal(b"wairu [owner]")
-            peer.send(fixture.PROMPT.encode() + b"\r")
-            peer.terminal(b"Approve edit_file?" if backend == "classic" else b"/allow 1")
+
+        def settle_after_approval(peer):
             assert (workspace / "quote.py").read_text() == fixture.ORIGINAL
             peer.send(b"y\r" if backend == "classic" else b"/allow 1\r")
             peer.terminal(b"Approve run_command?" if backend == "classic" else b"/allow 2")
@@ -178,6 +171,31 @@ def test_installed_lite_uses_dependent_steps_with_the_shipped_profile(tmp_path, 
                 peer.terminal(b"turn 1")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
+
+        with Peer(command, env, workspace, 90, tmp_path / "terminal.log") as peer:
+            peer.terminal(b"wairu [owner]" if backend == "classic" else b"Enter sends")
+            peer.send(b"/status\r")
+            peer.terminal(b"Tool loop")
+            peer.terminal(b"Coding")
+            if backend == "classic":
+                peer.terminal(b"wairu [owner]")
+            peer.send(fixture.PROMPT.encode() + b"\r")
+            peer.terminal(b"Approve edit_file?" if backend == "classic" else b"/allow 1")
+            if transport == "profile-stream":
+                peer.kill()
+            else:
+                settle_after_approval(peer)
+
+        if transport == "profile-stream":
+            before = len(script.requests)
+            with Peer([*command, "--continue"], env, workspace, 90, tmp_path / "continued.log") as peer:
+                peer.terminal(b"/allow 1")
+                assert len(script.requests) == before == 2
+                settle_after_approval(peer)
+            with Peer([*command, "run", "--continue"], env, workspace, 90, tmp_path / "replayed.log") as peer:
+                peer.terminal(fixture.FINAL.encode())
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
 
     assert not script.failures and script.checks == list(fixture.MAIN_STEPS)
     assert executions.read_text().splitlines() == ["verified"]

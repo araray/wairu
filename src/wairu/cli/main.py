@@ -281,6 +281,9 @@ def main_callback(
     resume_turn: Optional[str] = typer.Option(
         None, "--resume-turn", help="Continue a recorded coding turn by ID in the same workspace."
     ),
+    continue_session: bool = typer.Option(
+        False, "--continue", help="Reopen the latest recorded conversation in this workspace.",
+    ),
     trace_file: Optional[Path] = typer.Option(
         None, "--trace-file", help="Record a private metadata trace for a headless lite run."
     ),
@@ -360,6 +363,11 @@ def main_callback(
     # Also store loaded config to avoid re-loading
     ctx.obj["early_config"] = early_config
 
+    if continue_session and any(value is not None for value in (
+        ctx.invoked_subcommand, print_prompt, resume_turn, provider, model, engine,
+    )):
+        raise typer.BadParameter("Use wairu --continue on its own, or wairu run --continue with run options.")
+
     # Headless one-shot mode (F11): wairu -p "PROMPT" [--output-format json]
     if record_turn and print_prompt is None:
         raise typer.BadParameter("--record-turn requires --print.")
@@ -430,6 +438,7 @@ def main_callback(
             session=None,
             tui=None,
             early_config=ctx.obj["early_config"],
+            **({"continue_session": True} if continue_session else {}),
         )
 
 
@@ -715,6 +724,9 @@ def run(
         help="Override the profile setting for recording recoverable Lite conversation turns.",
     ),
     resume_turn: str | None = typer.Option(None, "--resume-turn", help="Reopen a recorded interactive turn."),
+    continue_session: bool = typer.Option(
+        False, "--continue", help="Reopen the latest recorded conversation in this workspace.",
+    ),
     budget: str | None = typer.Option(None, "--budget", help="Workspace budget for recorded lite model rounds."),
     pool: str | None = typer.Option(None, "--pool", help="Explicit llmcore pool for budgeted recorded lite turns."),
     trace_dir: Path | None = typer.Option(
@@ -756,15 +768,15 @@ def run(
     recording = record_turns_enabled(early_config, record_turns)
     if record_turns is False and resume_turn is not None:
         raise typer.BadParameter("--no-record-turns conflicts with --resume-turn.")
-    if budget is not None and (not recording or resume_turn is not None):
+    if budget is not None and (not recording or resume_turn is not None or continue_session):
         raise typer.BadParameter("--budget requires --record-turns or profile recording for a new interactive run.")
     if pool is not None and (not pool.strip() or budget is None or provider is not None or model is not None):
         raise typer.BadParameter("--pool requires --budget and selects the route for recorded lite turns.")
     trace_options = _interactive_trace_options(
         trace_dir, trace_context, trace_workers, trace_http, trace_http_bodies, trace_worker_http_bodies,
     )
-    if trace_dir is not None and not (recording or resume_turn):
-        raise typer.BadParameter("--trace-dir requires --record-turns, profile recording, or --resume-turn.")
+    if trace_dir is not None and not (recording or resume_turn or continue_session):
+        raise typer.BadParameter("--trace-dir requires recording or a saved conversation to reopen.")
     run_command(
         config=config_path,
         provider=provider,
@@ -777,6 +789,7 @@ def run(
         engine=engine,
         record_turns=record_turns,
         **({"resume_turn": resume_turn} if resume_turn else {}),
+        **({"continue_session": True} if continue_session else {}),
         **({"budget": budget} if budget is not None else {}),
         **({"pool": pool} if pool is not None else {}),
         **trace_options,

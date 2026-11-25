@@ -27,7 +27,7 @@ from rich.markup import escape
 from rich.text import Text
 
 from wairu.exceptions import ConfigurationError, SessionError
-from wairu.repl.session import FreshConversation, REPLSession
+from wairu.repl.session import FreshConversation, REPLSession, normalize_engine
 from wairu.sessions.session_history import SessionSelection
 from wairu.tui.components import display_error, display_welcome
 
@@ -103,6 +103,7 @@ def run_command(
     trace_http: bool = False,
     trace_http_bodies: int | None = None,
     trace_worker_http_bodies: int | None = None,
+    continue_session: bool = False,
 ) -> None:
     """
     Start Wairu in interactive REPL mode.
@@ -124,7 +125,26 @@ def run_command(
             "auto". None defers to the config default ([wairu.darwin]
             repl_routing → auto, else lite). Switchable at runtime via /engine.
         record_turns: Override the interactive profile's Lite recording setting.
+        continue_session: Reopen the latest recorded conversation in this workspace.
     """
+    if continue_session:
+        from wairu.sessions.journal import default_journal
+        from wairu.sessions.session_history import browse_sessions
+
+        if session is not None or resume_turn is not None:
+            raise ConfigurationError("--continue conflicts with --session and --resume-turn.")
+        if record_turns is False or (engine is not None and normalize_engine(engine) != "lite"):
+            raise ConfigurationError("--continue requires recorded Lite. Omit --no-record-turns and choose the Lite engine.")
+        if any(value is not None for value in (provider, model, persona, budget, pool)):
+            raise ConfigurationError("--continue loads the saved conversation. Omit route, persona, and budget options.")
+        workspace = str(Path.cwd().resolve())
+        recent = browse_sessions(default_journal(), workspace, limit=1)["sessions"]
+        if not recent:
+            raise ConfigurationError("No recorded conversations in this workspace. Start with wairu run --record-turns.")
+        [selected] = recent
+        session, resume_turn = selected["session_id"], selected["resume_turn_id"]
+        engine, record_turns = "lite", True
+
     if record_turns is False and resume_turn is not None:
         raise ConfigurationError("--no-record-turns conflicts with --resume-turn.")
     # Use provided early_config or load fresh (for direct invocation without CLI)
@@ -236,7 +256,7 @@ async def _run_interactive(
     importable, the full-screen Textual app (F2 "Full") instead.
     """
     from wairu import __version__
-    from wairu.repl.session import VALID_ENGINES, normalize_engine
+    from wairu.repl.session import VALID_ENGINES
     from wairu.router import is_auto_model
 
     if fresh is not None:
