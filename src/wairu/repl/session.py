@@ -819,8 +819,7 @@ class REPLSession:
             if renderer is not None:
                 renderer.stop()
             if detail := provider_failure(e, self._provider_attempts.since(previous_attempt), self.provider):
-                self._recorded_notice(detail)
-                logger.warning("%s", detail)
+                await self._report_provider_failure(detail)
                 return False
             if self._ui is not None:
                 self._ui.error(f"Agent error: {e}")
@@ -1055,13 +1054,24 @@ class REPLSession:
         else:
             self._ui.system(message)
 
+    def _provider_recovery_hint(self) -> str:
+        command = "/recovery pick" if getattr(self._ui, "has_recovery_picker", False) is True else "/recovery"
+        return f"Use {command} to inspect the saved request."
+
+    async def _report_provider_failure(self, detail: str) -> None:
+        logger.warning("%s", detail)
+        if self._record_coding_turns:
+            with suppress(OSError, ValueError, sqlite3.Error):
+                if await self._pending_recorded_turn():
+                    detail += "\n" + self._provider_recovery_hint()
+        self._recorded_notice(detail)
+
     def _recorded_error(self, error: UnsettledTurn, *, attempt: ProviderAttempt | None = None) -> None:
         detail = str(error)
         if error.state == "provider_outcome_unknown":
             if attempt and attempt.status_code is not None and attempt.status_code >= 400:
                 detail = self._format_llm_error(error, attempt)
-            command = "/recovery pick" if getattr(self._ui, "has_recovery_picker", False) is True else "/recovery"
-            detail += f" Use {command} to inspect the saved request."
+            detail += "\n" + self._provider_recovery_hint()
         elif error.state == "outcome_unknown":
             detail += " Use /archive-review to inspect the verified prefix and outstanding effects."
         message = f"{error.state}: {detail}"
@@ -1683,8 +1693,7 @@ class REPLSession:
             detail = provider_failure(exc, self._provider_attempts.since(previous_attempt), self.provider)
             if detail is None:
                 raise
-            self._recorded_notice(detail)
-            logger.warning("%s", detail)
+            await self._report_provider_failure(detail)
         return False
 
     async def _run_cognitive_cycle(
