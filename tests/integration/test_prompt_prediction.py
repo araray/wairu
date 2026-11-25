@@ -35,6 +35,8 @@ async def test_prediction_keeps_provider_and_composer_authority_separate(routes,
 
     class Conversation(REPLSession):
         async def _run_cognitive_cycle(self, text, **kwargs):
+            if outcome == "escape":
+                self._transcript.append({"role": "assistant", "kind": "tool_text", "content": "Preparing a tool call."})
             return "The code is ready."
 
     async def fixture_reply(payload, message):
@@ -44,7 +46,7 @@ async def test_prediction_keeps_provider_and_composer_authority_separate(routes,
         context = payload["messages"][-1]["content"]
         assert context.endswith(_QUERY)
         assert "Fix the build and run the tests." in context and "The code is ready." in context
-        assert "Prior chat" not in context
+        assert "Prior chat" not in context and "Preparing a tool call." not in context
         return {**message, "content": "/quit" if outcome == "unsafe" else "Run the tests."}
 
     calls.scripted_reply = fixture_reply

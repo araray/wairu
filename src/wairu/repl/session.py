@@ -1412,9 +1412,31 @@ class REPLSession:
         )
         if request is not None:
             await self._finish_recorded_cancel(receipts, request)
-        elif receipts.closed and receipts.steering_steps:
-            await self._record_delivered_steering(receipts)
+        elif receipts.closed:
+            await self._record_tool_text(receipts)
+            if receipts.steering_steps:
+                await self._record_delivered_steering(receipts)
         return response
+
+    async def _record_tool_text(self, receipts: CodingReceipts) -> None:
+        from wairu.repl.transcript import tool_text_row
+        from wairu.sessions.transcript_tool_text import settled_tool_texts
+
+        if not any(step.get("stream_finish_reason") == "tool_calls" and step["calls"] for step in receipts.steps.values()):
+            return
+
+        def read():
+            with receipts.journal.transaction() as db:
+                return settled_tool_texts(db, receipts.workspace, [receipts.id]).get(receipts.id, ())
+
+        try:
+            messages = await asyncio.to_thread(read)
+        except (OSError, sqlite3.Error) as exc:
+            logger.debug("Could not load settled tool text for %s: %s", receipts.id, exc)
+            return
+        known = {row["sequence"] for row in self._transcript
+                 if row.get("turn_id") == receipts.id and row.get("kind") == "tool_text"}
+        self._transcript.extend(tool_text_row(row, receipts.id) for row in messages if row["seq"] not in known)
 
     async def _record_delivered_steering(self, receipts: CodingReceipts) -> None:
         from wairu.repl.transcript import steering_row
@@ -1429,7 +1451,8 @@ class REPLSession:
         except (OSError, sqlite3.Error) as exc:
             logger.debug("Could not load delivered steering for %s: %s", receipts.id, exc)
             return
-        known = {row["command_id"] for row in self._transcript if row.get("turn_id") == receipts.id}
+        known = {row["command_id"] for row in self._transcript
+                 if row.get("turn_id") == receipts.id and row.get("kind") == "steering"}
         for message in messages:
             if message["command_id"] in known:
                 continue
@@ -3169,7 +3192,7 @@ class REPLSession:
                 (
                     t["content"]
                     for t in reversed(self._transcript)
-                    if t.get("role") == "assistant"
+                    if t.get("role") == "assistant" and t.get("kind") != "tool_text"
                 ),
                 "",
             )

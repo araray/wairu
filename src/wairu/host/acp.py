@@ -78,6 +78,7 @@ from wairu.sessions.process_jobs import START_TERMINAL, TERMINAL_CONTROL_TOOLS, 
 from wairu.sessions.session_plans import format_plan, plan_address, plan_command, read_plan
 from wairu.sessions.swarm_parent import coding_swarm_effects
 from wairu.sessions.tool_outcomes import tool_effect_ok
+from wairu.sessions.transcript_tool_text import TOOL_TEXT_KIND
 from wairu.sessions.turn_cancellation import queue_cancel
 from wairu.sessions.turn_submissions import (
     TurnSubmission,
@@ -778,7 +779,7 @@ class WairuAcp:
 
     async def _replay(self, session_id, anchor):
         bridge = EditorTurn(self.connection, session_id, self.workspace, self.read_buffer)
-        args = {"anchor_turn_id": anchor, "limit": 80}
+        args = {"anchor_turn_id": anchor, "limit": 80, "include_tool_text": True}
         projected, latest = set(), {}
         swarm_turn = None
         swarm_calls = {}
@@ -786,15 +787,16 @@ class WairuAcp:
             page = await asyncio.to_thread(self.host.call, "conversation.transcript", args)
             for row in page["records"]:
                 turn, seq, kind = row["turn_id"], row["seq"], row["kind"]
-                if kind in ("turn.opened", "turn.closed"):
+                if kind in ("turn.opened", "turn.closed", TOOL_TEXT_KIND):
                     for entry in row.get("steering", ()):
                         await bridge.send_steering(turn, entry["command_id"], entry["text"])
                     text = row["text"]
                     if len(text.encode()) < row["text_bytes"]:
-                        text = await self._full_text(turn, seq)
+                        text = await self._full_text(turn, seq, include_tool_text=kind == TOOL_TEXT_KIND)
                     if row.get("background_reply"):
                         text = background_answer_text(text)
-                    await bridge.send_text(text, user=kind == "turn.opened", message_id=f"{turn}/{kind}")
+                    address = f"attempt/{row['attempt_seq']}" if kind == TOOL_TEXT_KIND else kind
+                    await bridge.send_text(text, user=kind == "turn.opened", message_id=f"{turn}/{address}")
                 elif kind in ("approval.requested", "tool.result") and "step" in row and "call_id" in row:
                     identifier = _tool_id(turn, row["step"], row["call_id"])
                     status = ("pending" if kind == "approval.requested" else
@@ -841,11 +843,12 @@ class WairuAcp:
         except (ValueError, OSError, sqlite3.Error):
             return {}
 
-    async def _full_text(self, turn, seq):
+    async def _full_text(self, turn, seq, *, include_tool_text=False):
         content, offset = bytearray(), 0
         while offset is not None:
             part = await asyncio.to_thread(self.host.call, "session.transcript.text",
-                                           {"turn_id": turn, "seq": seq, "offset": offset})
+                                           {"turn_id": turn, "seq": seq, "offset": offset,
+                                            "include_tool_text": include_tool_text})
             content.extend(b64decode(part["base64"]))
             offset = part["next_offset"]
         return content.decode()

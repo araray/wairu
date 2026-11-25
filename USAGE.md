@@ -6561,8 +6561,11 @@ uses a supported recorded streaming profile. Native tool rounds stream by
 default on supported direct routes in the owner's TUI. Buffered routes
 continue through the committed transcript.
 The panel follows the producing attempt, including through a socket listener
-restart. A paused panel marks previously viewed text as partial. The saved
-response appears in the main transcript when the turn closes.
+restart. A paused panel marks previously viewed text as partial. Once a
+streamed tool round settles, its visible assistant text appears in the
+transcript before the tool entries. ACP replays that text under the original
+attempt's message ID. The final response appears when the turn closes. The
+owner's saved history and `/export` include the settled round text as well.
 
 In the Python example above, replace `connect_host(Path.cwd(), read_only=True)`
 with `attach_host(socket_path, workspace=Path.cwd())` and import `attach_host`
@@ -6578,6 +6581,11 @@ the Base64 ranges before decoding the resulting text as UTF-8.
 follow=True)` continues across turns until cancelled. Save the latest
 `next_after` as a conversation cursor. Each record also carries its source
 `turn_id` and `seq` for exact text or approval requests.
+Pass `include_tool_text=True` to either paging method to include settled
+`assistant.tool_text` rows on a host that advertises `transcript_tool_text`
+in its hello response. Each row carries its producing `attempt_seq`. Pass
+`include_tool_text=True` to `session.transcript.text` for the full text of a
+clipped tool-round preview.
 `HostClient.read_live_response(turn_id)` reads one transient snapshot.
 Pass `conversation=True` to follow the active turn under that anchor.
 Use the snapshot's `turn_id`, `attempt_seq` and UTF-8 byte `offset` to decide

@@ -99,6 +99,7 @@ class HostConnection:
                     "major": MAJOR, "minor": MINOR, "instance_id": self.instance,
                     "max_frame": MAX_FRAME, "capabilities": self.service.capabilities,
                     "workspace": self.service.workspace,
+                    "transcript_tool_text": 1,
                 }
                 self.negotiated = True
             elif self.negotiated:

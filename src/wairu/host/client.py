@@ -233,10 +233,11 @@ class HostClient:
         self.hello = hello
 
     def transcript_pages(
-        self, turn_id: str, *, after_seq: int = 0, limit: int = 50, follow: bool = False,
+        self, turn_id: str, *, after_seq: int = 0, limit: int = 50, follow: bool = False, include_tool_text: bool = False,
     ) -> AsyncIterator[dict[str, Any]]:
         """Read an immutable committed prefix, optionally following later commits."""
-        return self._transcript_pages(UUID(turn_id).hex, after_seq, limit, follow, conversation=False)
+        return self._transcript_pages(UUID(turn_id).hex, after_seq, limit, follow,
+                                      conversation=False, include_tool_text=include_tool_text)
 
     async def turn_tools(self, turn_id: str, *, attempt: int | None = None) -> dict[str, Any]:
         """Read prepared tool definitions and source readiness for a saved model attempt."""
@@ -266,9 +267,11 @@ class HostClient:
 
     def conversation_pages(
         self, anchor_turn_id: str, *, after_position: int = 0, limit: int = 50, follow: bool = False,
+        include_tool_text: bool = False,
     ) -> AsyncIterator[dict[str, Any]]:
         """Read or follow a recorded conversation across turn boundaries."""
-        return self._transcript_pages(UUID(anchor_turn_id).hex, after_position, limit, follow, conversation=True)
+        return self._transcript_pages(UUID(anchor_turn_id).hex, after_position, limit, follow,
+                                      conversation=True, include_tool_text=include_tool_text)
 
     async def read_live_response(self, turn_id: str, *, conversation: bool = False) -> dict[str, Any]:
         """Inspect a transient snapshot separately from the committed cursor."""
@@ -484,7 +487,7 @@ class HostClient:
         return await self.call("question.background.withdraw", turn_id=turn_id, question_id=question_id,
                                command_id=command_id, at=at)
 
-    async def _transcript_pages(self, turn, after, limit, follow, *, conversation):
+    async def _transcript_pages(self, turn, after, limit, follow, *, conversation, include_tool_text):
         method = "conversation.transcript" if conversation else "session.transcript"
         identity = "anchor_turn_id" if conversation else "turn_id"
         position = "position" if conversation else "seq"
@@ -492,6 +495,8 @@ class HostClient:
         through = None
         while True:
             params = {identity: turn, after_field: after, "limit": limit}
+            if include_tool_text and self.hello.get("transcript_tool_text") == 1:
+                params["include_tool_text"] = True
             if through is not None:
                 params[through_field] = through
             page = await self.call(method, **params)

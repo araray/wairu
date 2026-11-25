@@ -58,7 +58,7 @@ class PromptPrediction:
     def capture(self):
         if not self.enabled or self.unavailable:
             return None
-        pair = self.session.get_transcript()[-2:]
+        pair = [row for row in self.session.get_transcript() if row.get("kind") != "tool_text"][-2:]
         if [row["role"] for row in pair] != ["user", "assistant"]:
             return None
         messages = []

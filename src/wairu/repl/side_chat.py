@@ -31,8 +31,9 @@ def validate_question(text: str) -> str:
 
 def _completed_history(transcript):
     # The parent records its current user prompt before dispatch. Omit that
-    # open suffix and never copy system text, tool results, or attachments.
-    rows = [row for row in transcript if row.get("role") in ("user", "assistant") and row.get("content")]
+    # open suffix and skip intermediate tool output and narration.
+    rows = [row for row in transcript if row.get("role") in ("user", "assistant")
+            and row.get("content") and row.get("kind") != "tool_text"]
     while rows and rows[-1]["role"] != "assistant":
         rows.pop()
     return [(row["role"], row["content"][:_QUESTION_LIMIT]) for row in rows[-_WINDOW.max_history_turns:]]

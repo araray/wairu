@@ -24,6 +24,11 @@ def steering_row(message: dict, turn_id: str) -> dict:
             "kind": "steering", "turn_id": turn_id, "command_id": message["command_id"]}
 
 
+def tool_text_row(message: dict, turn_id: str) -> dict:
+    return {**_row("assistant", message["text"], message["at"]),
+            "kind": "tool_text", "turn_id": turn_id, "sequence": message["seq"]}
+
+
 def count_prompts(rows) -> int:
     return sum(row["role"] == "user" and row.get("kind") != "steering" for row in rows)
 
@@ -31,6 +36,8 @@ def count_prompts(rows) -> int:
 def recorded_turn_rows(turn: dict) -> Iterable[dict]:
     prompt = background_answer_text(turn["prompt"]) if turn["background"] else turn["prompt"]
     yield _row("user", prompt, turn["asked_at"])
+    for message in turn.get("tool_texts", ()):
+        yield tool_text_row(message, turn["turn_id"])
     for message in turn.get("steering", ()):
         yield steering_row(message, turn["turn_id"])
     if turn["response"]:

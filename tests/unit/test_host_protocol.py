@@ -191,6 +191,68 @@ def test_transcript_projects_only_approved_fields_and_keeps_a_fixed_prefix(tmp_p
     assert gap["error"]["code"] == "cursor_gone"
 
 
+def test_transcript_replays_only_visible_text_from_settled_streamed_tool_rounds(tmp_path):
+    from wairu.sessions.transcript_tool_text import settled_tool_texts
+
+    journal = SessionJournal(tmp_path / "journal")
+    workspace, turn = str(tmp_path), uuid4().hex
+    expected = "é😀" * 2_000
+    tool_round = {
+        "step": 0, "stream_finish_reason": "tool_calls",
+        "text": f"<thinking>hidden reasoning</thinking>{expected}<thi",
+        "calls": [{"arguments": "private tool arguments"}],
+    }
+    events = [
+        ("turn.opened", {"parent_session": "owner", "prompt": "Review this file"}),
+        ("attempt.started", {"step": 0}),
+        ("attempt.settled", tool_round),
+        ("attempt.started", {"step": 1}),
+        ("attempt.reconciled", {**tool_round, "step": 1, "attempt_sequence": 4, "text": "Checking one more file."}),
+        ("attempt.started", {"step": 2}),
+        ("attempt.settled", {"step": 2, "text": "Buffered tool text", "calls": tool_round["calls"]}),
+        ("attempt.reconciled", {**tool_round, "step": 3, "attempt_sequence": 4, "text": "Unbound tool text"}),
+        ("turn.closed", {"response": "Done"}),
+    ]
+    for index, (kind, body) in enumerate(events):
+        journal.append(
+            stream=turn, category="coding", parent="owner", workspace=workspace, expected_tail=index,
+            command=str(index), kind=kind, body=body,
+        )
+
+    service = HostService(journal, workspace, read_only=True)
+    hello, old, new, conversation, old_text, bad_text, first, last = _responses(
+        service, HELLO,
+        _request("old", "session.transcript", turn_id=turn),
+        _request("new", "session.transcript", turn_id=turn, include_tool_text=True),
+        _request("conversation", "conversation.transcript", anchor_turn_id=turn, include_tool_text=True),
+        _request("old-text", "session.transcript.text", turn_id=turn, seq=3),
+        _request("bad-text", "session.transcript.text", turn_id=turn, seq=8, include_tool_text=True),
+        _request("first", "session.transcript.text", turn_id=turn, seq=3, limit=3, include_tool_text=True),
+        _request("last", "session.transcript.text", turn_id=turn, seq=3, offset=3, include_tool_text=True),
+    )
+    assert hello["result"]["transcript_tool_text"] == 1
+    assert [row["seq"] for row in old["result"]["records"]] == [1, 9]
+    assert old["result"]["next_after"] == new["result"]["next_after"] == 9
+    opened, streamed, reconciled, closed = rows = new["result"]["records"]
+    assert (opened["kind"], streamed["kind"], reconciled["kind"], closed["kind"]) == (
+        "turn.opened", "assistant.tool_text", "assistant.tool_text", "turn.closed",
+    )
+    assert (streamed["seq"], streamed["attempt_seq"], streamed["step"]) == (3, 2, 0)
+    assert (reconciled["seq"], reconciled["attempt_seq"], reconciled["step"]) == (5, 4, 1)
+    assert reconciled["text"] == "Checking one more file."
+    assert streamed["text_bytes"] == len(expected.encode())
+    assert expected.startswith(streamed["text"]) and 0 < len(streamed["text"].encode()) <= 8192
+    assert conversation["result"]["records"] == [row | {"position": row["seq"], "turn_id": turn} for row in rows]
+    assert old_text["error"]["code"] == bad_text["error"]["code"] == "not_found"
+    assert first["result"]["next_offset"] == 3 and last["result"]["next_offset"] is None
+    assert b"".join(b64decode(reply["result"]["base64"], validate=True) for reply in (first, last)) == expected.encode()
+    assert "private tool arguments" not in json.dumps([new, conversation])
+
+    with journal.transaction() as db:
+        [streamed, reconciled] = settled_tool_texts(db, workspace, [turn])[turn]
+    assert (streamed["text"], reconciled["text"]) == (expected, "Checking one more file.")
+
+
 def test_transcript_page_stops_at_the_wire_budget_and_advances(tmp_path):
     journal = SessionJournal(tmp_path / "journal")
     workspace, turn = str(tmp_path), uuid4().hex

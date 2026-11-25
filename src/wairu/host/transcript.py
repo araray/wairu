@@ -15,6 +15,12 @@ from wairu.sessions.tool_outcomes import (
     shell_detached,
     tool_outcome_ok,
 )
+from wairu.sessions.transcript_tool_text import (
+    TOOL_TEXT_ATTEMPT,
+    TOOL_TEXT_EVENT,
+    TOOL_TEXT_KIND,
+    visible_tool_text,
+)
 from wairu.sessions.turn_steering import delivered_steering
 
 TEXT_RANGE_LIMIT = 64 * 1024
@@ -25,10 +31,11 @@ _TURN_STATES = {
     "turn.cancelled": "archiving", "archive.requested": "archiving", "turn.archived": "archived",
     "turn.closed": "closed",
 }
-_TEXT_COLUMN = """
-    CASE kind WHEN 'turn.opened' THEN
+_TEXT_COLUMN = f"""
+    CASE WHEN kind='turn.opened' THEN
         COALESCE(json_extract(body,'$.display_prompt'), json_extract(body,'$.prompt'))
-        WHEN 'turn.closed' THEN json_extract(body,'$.response') END
+        WHEN kind='turn.closed' THEN json_extract(body,'$.response')
+        WHEN {TOOL_TEXT_EVENT} THEN json_extract(body,'$.text') END
 """
 _RECORD_COLUMNS = f"""
     seq, at, kind, {_TEXT_COLUMN} AS text,
@@ -38,8 +45,9 @@ _RECORD_COLUMNS = f"""
          THEN json_extract(body,'$.request_id') END AS request_id,
     CASE WHEN kind='approval.requested' THEN json_extract(body,'$.tool') END AS tool,
     CASE WHEN kind='approval.decided' THEN json_extract(body,'$.approved') END AS approved,
-    CASE WHEN kind IN ('approval.requested','approval.decided','tool.result')
+    CASE WHEN kind IN ('approval.requested','approval.decided','tool.result') OR ({TOOL_TEXT_EVENT})
          THEN json_extract(body,'$.step') END AS step,
+    CASE WHEN {TOOL_TEXT_EVENT} THEN ({TOOL_TEXT_ATTEMPT}) END AS attempt_seq,
     CASE WHEN kind IN ('approval.requested','approval.decided') THEN json_extract(body,'$.call_id')
          WHEN kind='tool.result' THEN json_extract(body,'$.result.call_id') END AS call_id,
     CASE WHEN kind='tool.result' THEN body END AS outcome,
@@ -95,7 +103,7 @@ def _record(row):
     return record
 
 
-def read_page(db, workspace, turn, after, through, limit):
+def read_page(db, workspace, turn, after, through, limit, *, include_tool_text=False):
     """Project a contiguous journal interval inside the host's read transaction."""
     state = db.execute(
         "SELECT kind FROM events WHERE stream=? AND seq<=? "
@@ -104,17 +112,17 @@ def read_page(db, workspace, turn, after, through, limit):
     ).fetchone()
     end = min(through, after + limit)
     rows = db.execute(
-        f"SELECT {_RECORD_COLUMNS} FROM events WHERE stream=? AND seq>? AND seq<=? ORDER BY seq",
+        f"SELECT {_RECORD_COLUMNS} FROM events e WHERE stream=? AND seq>? AND seq<=? ORDER BY seq",
         (turn, after, end),
     )
     return {
         "turn_id": turn, "through_seq": through,
         "turn_state": _TURN_STATES[state["kind"]] if state else "open",
-        **_project(db, workspace, rows, after, end, through, turn=turn),
+        **_project(db, workspace, rows, after, end, through, turn=turn, include_tool_text=include_tool_text),
     }
 
 
-def read_conversation(db, workspace, anchor, after, through, limit):
+def read_conversation(db, workspace, anchor, after, through, limit, *, include_tool_text=False):
     """Follow a recorded parent across turns, including after an archive."""
     parent = conversation_parent(db, workspace, anchor)
     if parent is None:
@@ -126,32 +134,43 @@ def read_conversation(db, workspace, anchor, after, through, limit):
     through = tail if through is None else through
     end = min(through, after + limit)
     rows = db.execute(
-        f"""SELECT position,turn_id,{_RECORD_COLUMNS}
+        f"""SELECT position,stream AS turn_id,{_RECORD_COLUMNS}
             FROM (
-                SELECT p.position,p.stream AS turn_id,e.seq,e.at,e.kind,e.body
+                SELECT p.position,p.stream,e.seq,e.at,e.kind,e.body
                 FROM ({selection}) p
                 LEFT JOIN events e ON e.stream=p.stream AND e.seq=p.seq
                 WHERE p.position>? AND p.position<=?
-            )
+            ) e
             ORDER BY position""",
         (*scope, after, end),
     )
     return {
         "anchor_turn_id": anchor, "through_position": through,
-        **_project(db, workspace, rows, after, end, through),
+        **_project(db, workspace, rows, after, end, through, include_tool_text=include_tool_text),
     }
 
 
-def _project(db, workspace, rows, cursor, end, through, *, turn=None):
+def _tool_text_record(row):
+    if row["attempt_seq"] is None or not (text := visible_tool_text(row["text"])):
+        return None
+    raw = text.encode("utf-8")
+    return {"seq": row["seq"], "at": row["at"], "kind": TOOL_TEXT_KIND, "step": row["step"],
+            "attempt_seq": row["attempt_seq"], "text": raw[:_PREVIEW_LIMIT].decode("utf-8", errors="ignore"),
+            "text_bytes": len(raw)}
+
+
+def _project(db, workspace, rows, cursor, end, through, *, turn=None, include_tool_text=False):
     records, used = [], 0
     position_key = "seq" if turn is not None else "position"
     for row in rows:
         position = row[position_key]
         if position != cursor + 1 or row["kind"] is None:
             raise HostError("cursor_gone", "Committed events are missing from the requested range")
+        turn_id = turn if turn is not None else row["turn_id"]
         record = _record(row)
+        if include_tool_text and record is None:
+            record = _tool_text_record(row)
         if record is not None:
-            turn_id = turn if turn is not None else row["turn_id"]
             if turn is None:
                 record.update(position=position, turn_id=turn_id)
             if record["kind"] == "turn.closed":
@@ -169,14 +188,19 @@ def _project(db, workspace, rows, cursor, end, through, *, turn=None):
     return {"next_after": cursor, "has_more": cursor < through, "records": records}
 
 
-def read_text(db, turn, seq, offset, limit):
+def read_text(db, turn, seq, offset, limit, *, include_tool_text=False):
     row = db.execute(
-        f"SELECT {_TEXT_COLUMN} AS text FROM events WHERE stream=? AND seq=? "
-        "AND kind IN ('turn.opened','turn.closed')", (turn, seq),
+        f"SELECT {_RECORD_COLUMNS} FROM events e WHERE stream=? AND seq=? "
+        f"AND (kind IN ('turn.opened','turn.closed') OR (? AND ({TOOL_TEXT_EVENT})))", (turn, seq, include_tool_text),
     ).fetchone()
     if row is None:
         raise HostError("not_found", "No transcript text at this sequence")
-    raw = row["text"].encode("utf-8") if isinstance(row["text"], str) else b""
+    text = row["text"]
+    if row["kind"] in ("attempt.settled", "attempt.reconciled"):
+        text = visible_tool_text(text)
+        if not text or row["attempt_seq"] is None:
+            raise HostError("not_found", "No transcript text at this sequence")
+    raw = text.encode("utf-8") if isinstance(text, str) else b""
     if offset > len(raw):
         raise HostError("invalid_params", "Offset exceeds transcript text length", text_bytes=len(raw))
     data = raw[offset:offset + limit]

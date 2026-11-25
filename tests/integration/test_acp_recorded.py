@@ -273,7 +273,18 @@ async def test_acp_applies_one_approved_edit_and_replays_after_restart(workspace
     turn = _turn(workspace, session_id)
     assert turn.opened["editor_buffer_guard"] is True and turn.closed["response"] == "Verified the edit."
     assert client.buffer_reads == [str(workspace / "answer.py")]
-    assert _messages(client, "agent_message_chunk") == "Verified the edit."
+
+    def assistant_rows(editor):
+        rows = {}
+        for _, update in editor.updates:
+            if update.session_update == "agent_message_chunk":
+                rows[update.message_id] = rows.get(update.message_id, "") + update.content.text
+        return list(rows.items())
+
+    *prefaces, (_, final) = assistant_rows(client)
+    assert final == "Verified the edit."
+    assert len(prefaces) == 3 and all(text == "Preparing a tool call. " for _, text in prefaces)
+    assert all(identity.startswith(f"{turn.id}/attempt/") for identity, _ in prefaces)
     assert (workspace / "answer.py").read_text() == "value = 2\n"
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
     patch_call = next(tool.tool_call_id for tool in client.permissions if tool.title == "patch_file")
@@ -285,7 +296,11 @@ async def test_acp_applies_one_approved_edit_and_replays_after_restart(workspace
         await _initialize(connection)
         await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
     assert _messages(replay, "user_message_chunk") == PROMPT
-    assert _messages(replay, "agent_message_chunk") == "Verified the edit."
+    assert assistant_rows(replay) == [*prefaces, (f"{turn.id}/turn.closed", "Verified the edit.")]
+    order = [update.session_update for _, update in replay.updates if update.session_update in {
+        "agent_message_chunk", "tool_call",
+    }]
+    assert order == ["agent_message_chunk", "tool_call"] * 3 + ["agent_message_chunk"]
     assert not replay.permissions and (workspace / "requests").read_text().splitlines() == ["request"] * 4
 
 
@@ -300,7 +315,7 @@ async def test_acp_reports_unavailable_trace_without_interrupting_the_turn(works
     assert result.stop_reason == "end_turn"
     assert result.field_meta["wairu.dev/trace"] == {"state": "unavailable"}
     assert _turn(workspace, session_id).closed["response"] == "Verified the edit."
-    assert _messages(client, "agent_message_chunk") == "Verified the edit."
+    assert _messages(client, "agent_message_chunk") == "Preparing a tool call. " * 3 + "Verified the edit."
 
 
 async def test_editor_dirty_buffer_is_checked_even_after_other_client_approves(workspace):

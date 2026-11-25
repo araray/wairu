@@ -24,6 +24,7 @@ from wairu.host.client import attach_host
 from wairu.host.job_access import HostJobAccess, JobNotices, run_job_command
 from wairu.host.protocol import HostError
 from wairu.sessions.coding_archive import describe_archive
+from wairu.sessions.transcript_tool_text import TOOL_TEXT_KIND
 from wairu.sessions.turn_cancellation import describe_cancellation
 from wairu.sessions.turn_steering import describe_steering
 from wairu.sessions.user_questions import (
@@ -164,6 +165,8 @@ class TurnObserver:
         if kind == "recovery.blocked" and row.get("state") == "turn_cancelled":
             kind = "turn.cancelled"
         turn_id = row.get("turn_id", self.turn_id)
+        if kind == TOOL_TEXT_KIND and self.live_key == (turn_id, row["attempt_seq"]):
+            self._show_live()
         if (
             self.live_key and self.live_key[0] == turn_id
             and kind in ("turn.closed", "turn.cancelled", "archive.requested", "turn.archived", "recovery.blocked")
@@ -173,7 +176,7 @@ class TurnObserver:
             self.pending = {key: request for key, request in self.pending.items()
                             if request.get("turn_id", self.turn_id) != turn_id}
         role, status = TranscriptRole.SYSTEM, TranscriptStatus.COMPLETE
-        if kind in ("turn.opened", "turn.closed"):
+        if kind in ("turn.opened", "turn.closed", TOOL_TEXT_KIND):
             role = TranscriptRole.USER if kind == "turn.opened" else TranscriptRole.ASSISTANT
             if row.get("tool_stop"):
                 status = TranscriptStatus.FAILED
@@ -218,8 +221,8 @@ class TurnObserver:
 
     def _pages(self, client):
         if self.conversation:
-            return client.conversation_pages(self.turn_id, after_position=self.cursor, follow=True)
-        return client.transcript_pages(self.turn_id, after_seq=self.cursor, follow=True)
+            return client.conversation_pages(self.turn_id, after_position=self.cursor, follow=True, include_tool_text=True)
+        return client.transcript_pages(self.turn_id, after_seq=self.cursor, follow=True, include_tool_text=True)
 
     async def _follow(self):
         method = "conversation.transcript" if self.conversation else "session.transcript"

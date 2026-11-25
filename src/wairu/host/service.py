@@ -227,7 +227,7 @@ class HostService:
                 limit = _number(params.get("limit", 50), "limit", 1, 100)
                 return self._page(category, stream, after, limit)
             case "session.transcript":
-                require_fields(params, ("turn_id",), ("after_seq", "through_seq", "limit"))
+                require_fields(params, ("turn_id",), ("after_seq", "through_seq", "limit", "include_tool_text"))
                 turn = _stream_id(params["turn_id"], "turn_id")
                 after = _number(params.get("after_seq", 0), "after_seq", 0)
                 limit = _number(params.get("limit", 50), "limit", 1, 100)
@@ -237,9 +237,12 @@ class HostService:
                     tail = self._scope_in(db, "coding", turn)["tail"]
                     if after > tail or (through is not None and through > tail):
                         raise HostError("cursor_ahead", "Cursor is ahead of the committed stream", through_seq=tail)
-                    return read_transcript_page(db, self.workspace, turn, after, tail if through is None else through, limit)
+                    return read_transcript_page(
+                        db, self.workspace, turn, after, tail if through is None else through, limit,
+                        include_tool_text=_boolean(params.get("include_tool_text", False), "include_tool_text"),
+                    )
             case "conversation.transcript":
-                require_fields(params, ("anchor_turn_id",), ("after_position", "through_position", "limit"))
+                require_fields(params, ("anchor_turn_id",), ("after_position", "through_position", "limit", "include_tool_text"))
                 anchor = _stream_id(params["anchor_turn_id"], "anchor_turn_id")
                 after = _number(params.get("after_position", 0), "after_position", 0)
                 limit = _number(params.get("limit", 50), "limit", 1, 100)
@@ -249,9 +252,12 @@ class HostService:
                 )
                 with self.journal.transaction() as db:
                     db.execute("BEGIN")
-                    return read_conversation(db, self.workspace, anchor, after, through, limit)
+                    return read_conversation(
+                        db, self.workspace, anchor, after, through, limit,
+                        include_tool_text=_boolean(params.get("include_tool_text", False), "include_tool_text"),
+                    )
             case "session.transcript.text":
-                require_fields(params, ("turn_id", "seq"), ("offset", "limit"))
+                require_fields(params, ("turn_id", "seq"), ("offset", "limit", "include_tool_text"))
                 turn = _stream_id(params["turn_id"], "turn_id")
                 seq = _number(params["seq"], "seq", 1)
                 offset = _number(params.get("offset", 0), "offset", 0)
@@ -259,7 +265,8 @@ class HostService:
                 with self.journal.transaction() as db:
                     db.execute("BEGIN")
                     self._scope_in(db, "coding", turn)
-                    return read_text(db, turn, seq, offset, limit)
+                    return read_text(db, turn, seq, offset, limit,
+                                     include_tool_text=_boolean(params.get("include_tool_text", False), "include_tool_text"))
             case "session.live" if live_response_supported():
                 require_fields(params, optional=("turn_id", "anchor_turn_id"))
                 if len(params) != 1:

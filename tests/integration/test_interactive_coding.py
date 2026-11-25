@@ -1196,6 +1196,31 @@ def test_saved_interactive_patch_still_requires_approval(workspace, monkeypatch,
         assert reconciled["step"] == 1 and reconciled["sequence"] < request["sequence"]
         if stream_tools:
             assert reconciled["stream_finish_reason"] == "tool_calls"
+
+            async def replay():
+                async with connect_host(workspace, command=HOST, read_only=True) as client:
+                    return [row async for page in client.conversation_pages(turn.id, include_tool_text=True)
+                            for row in page["records"]]
+
+            rows = asyncio.run(replay())
+            prefaces = [row for row in rows if row["kind"] == "assistant.tool_text"]
+            assert [row["text"] for row in prefaces] == ["Preparing a tool call. "] * 2
+            assert prefaces[1]["attempt_seq"] == reconciled["attempt_sequence"]
+            assert prefaces[1]["seq"] == reconciled["sequence"] < request["sequence"]
+
+            if hasattr(socket, "SO_PEERCRED"):
+                from tests.unit.test_avui_app import run_terminal_case
+
+                with TemporaryDirectory(prefix="wairu-replay-") as directory:
+                    endpoint = Path(directory) / "host.sock"
+                    with local_host(workspace, workspace, endpoint, "--read-only"):
+                        run_terminal_case(
+                            [sys.executable, "-c", "from wairu.cli.main import main; main()", "turn", "attach",
+                             turn.id, "--socket", str(endpoint), "--conversation"],
+                            {**os.environ, "TERM": "xterm-256color"},
+                            [(b"Preparing a tool call.", b"\x11")],
+                            cwd=workspace, dimensions=(26, 80), line_input=False,
+                        )
         assert (workspace / "answer.py").read_text() == "value = 1\n"
         assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
         decide_interactive_approval(
@@ -1212,6 +1237,12 @@ def test_saved_interactive_patch_still_requires_approval(workspace, monkeypatch,
         turn.load()
         assert [s["stream_finish_reason"] for s in turn.steps.values()] == ["tool_calls"] * 3 + ["stop"]
         assert len({step["request_id"] for step in turn.steps.values() if step["calls"]}) == 3
+        _complete(workspace, ["run", "--engine", "lite", "--no-tui", "--session", "owner"],
+                  initial="/export transcript.md")
+        exported = (workspace / "transcript.md").read_text()
+        assert exported.count("Preparing a tool call.") == 3
+        assert exported.index("Preparing a tool call.") < exported.index("Verified the edit.")
+        assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
 
 
 @pytest.mark.parametrize("case", ["hard-kill", "schema"])
@@ -1240,6 +1271,9 @@ def test_streamed_tool_proposals_need_a_complete_valid_group(workspace, case):
                     async with connect_host(
                         workspace, command=HOST, read_only=True, env={**os.environ, "HOME": str(workspace)},
                     ) as client:
+                        rows = [row async for page in client.transcript_pages(active.id, include_tool_text=True)
+                                for row in page["records"]]
+                        assert [row["kind"] for row in rows] == ["turn.opened"]
                         return await client.read_live_response(active.id)
 
                 assert asyncio.run(preview()) == {

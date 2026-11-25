@@ -13,6 +13,7 @@ from uuid import uuid4
 from wairu.sessions.conversation_index import INTERACTIVE_TURN
 from wairu.sessions.journal import UninitializedJournal, contract_digest
 from wairu.sessions.session_forks import FORK_CATEGORY
+from wairu.sessions.transcript_tool_text import settled_tool_texts
 from wairu.sessions.turn_steering import delivered_steering
 
 _VISIBLE = "'turn.opened','turn.closed','turn.archived'"
@@ -384,8 +385,11 @@ def recorded_display_turns(journal, workspace: str, parent: str, session_id: str
                   AND (:before IS NULL OR closing.rowid<:before)
                 ORDER BY opening.rowid
             """, {**scope, "before": before}).fetchall()
-            steering = delivered_steering(db, workspace, [row["turn_id"] for row in rows])
-            return [{**dict(row), "steering": steering.get(row["turn_id"], ())} for row in rows]
+            turns = [row["turn_id"] for row in rows]
+            steering = delivered_steering(db, workspace, turns)
+            tool_texts = settled_tool_texts(db, workspace, turns)
+            return [{**dict(row), "steering": steering.get(row["turn_id"], ()),
+                     "tool_texts": tool_texts.get(row["turn_id"], ())} for row in rows]
     except (FileNotFoundError, UninitializedJournal):
         return []
 
@@ -420,8 +424,12 @@ def recorded_transcript_ranges(journal, workspace: str, parent: str, session_id:
                 ORDER BY opening.rowid
             """, (workspace, parent, session_id, session_id))
             ranges = [dict(row) for row in rows]
-            steering = delivered_steering(db, workspace, [row["turn_id"] for row in ranges])
+            turns = [row["turn_id"] for row in ranges]
+            steering = delivered_steering(db, workspace, turns)
+            tool_texts = settled_tool_texts(db, workspace, turns)
             for turn in ranges:
+                if text := tool_texts.get(turn["turn_id"]):
+                    turn["tool_texts"] = text
                 if messages := steering.get(turn["turn_id"]):
                     turn["steering"] = messages
             return ranges
