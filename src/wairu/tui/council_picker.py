@@ -63,7 +63,7 @@ class _Menu(ListView):
 
 
 class CouncilPicker:
-    def __init__(self, session, section, close, *, read_batch=None, source_ref=None, source_workspace=False):
+    def __init__(self, session, section, close, *, read_batch=None, source_ref=None, source_workspace=False, findings=None):
         self.session = session
         self.llm = session._llmcore
         self.section = section
@@ -85,7 +85,7 @@ class CouncilPicker:
         self.cite_reads = []
         self.finding_batch = read_batch
         self.finding_rows = {}
-        self.findings = {}
+        self.findings = dict(findings or {})
         self.pending = None
         self.title = Label("")
         self.list = _Menu()

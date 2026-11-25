@@ -21,6 +21,24 @@ def completed_finding(row):
     return row["state"] == "completed" and isinstance(row.get("summary"), str) and bool(row["summary"].strip())
 
 
+def swarm_finding(member):
+    """Project the exact member fields used by the council evidence packet."""
+    result = member.get("result") or {}
+    return {
+        "id": member["id"],
+        "item": member["item"],
+        "state": member["state"],
+        "generation": member.get("generation", 1),
+        "summary": result.get("summary"),
+        **({key: member[key] for key in ("agent_id", "source_id", "source_generation")}
+           if member.get("source_id") else {}),
+        **({"requested_route": member["requested_route"]} if "requested_route" in member else {}),
+        **({"worker_role": {key: member["role"][key] for key in
+             ("id", "version", "layer", "sha256", "system_sha256")}} if member.get("role") else {}),
+        **({"last_service": result["last_service"]} if "last_service" in result else {}),
+    }
+
+
 def freeze_blind_swarm(packet):
     """Split the sealed swarm snapshot into wire evidence and private attribution."""
     members = packet["members"]

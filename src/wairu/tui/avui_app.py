@@ -37,7 +37,7 @@ from avui.widgets import (
 )
 from rich.text import Text
 
-from wairu.host.job_access import JobNotices, LocalJobAccess, run_job_command
+from wairu.host.job_access import JobNotices, LocalJobAccess, plain_output, run_job_command
 from wairu.repl.command_input import (
     command_token,
     credential_command_has_extra_input,
@@ -1358,7 +1358,7 @@ class WairuAvui:
             store = ConversationTasks.for_session(self.session)
             rows = await asyncio.to_thread(store.rows)
             if not self._closing:
-                browser = TaskBrowser(store, rows, self._close_tasks)
+                browser = TaskBrowser(store, rows, self._close_tasks, self._tasks_council)
                 self._mount_view(browser, browser.selection)
                 self.task_browser = browser
         except (OSError, ValueError, sqlite3.Error) as exc:
@@ -1371,6 +1371,18 @@ class WairuAvui:
         if self.task_browser is browser and self.surface.tree is not None:
             self.task_browser = None
             self._unmount_view(browser)
+
+    def _tasks_council(self, browser, batch, ordinal, digest):
+        if self._closing or self.task_browser is not browser:
+            return
+        if ((self.turn is not None and not self.turn.done()) or (self.pending is not None and not self.pending.done())
+                or (self.pending_question is not None and not self.pending_question[1].done()) or self._queue_busy()):
+            browser.hint.set_text("Wait for the current turn before opening a council.")
+            return
+        if getattr(self.session, "_llmcore", None) is None:
+            browser.hint.set_text("Choose a model in chat before opening a council.")
+            return
+        self.turn = asyncio.create_task(self._open_picker(read_args=batch, findings={ordinal: digest}, from_tasks=browser))
 
     async def _job_command(self, args):
         from wairu.tui.job_output import open_job_output
@@ -1717,7 +1729,7 @@ class WairuAvui:
         if arguments:
             self.composer.set_text(shlex.join(["/council", *arguments]))
 
-    async def _open_picker(self, prior=None, reason=None, *, read_args="") -> None:
+    async def _open_picker(self, prior=None, reason=None, *, read_args="", findings=None, from_tasks=None) -> None:
         from wairu.cli.main import _load_toml_config
         from wairu.tui.council_picker import CouncilPicker
 
@@ -1745,13 +1757,21 @@ class WairuAvui:
             config = await asyncio.to_thread(_load_toml_config, self.session.config_path)
             section = config.get("wairu", {}).get("council", {})
             picker = CouncilPicker(self.session, section, self._close_picker, read_batch=batch, source_ref=source_ref,
-                                   source_workspace=source_workspace)
+                                   source_workspace=source_workspace, findings=findings)
             if prior is not None:
                 picker.restore(prior, reason)
+            if from_tasks is not None:
+                if self._closing or self.task_browser is not from_tasks or from_tasks.batch != batch:
+                    return
+                self._finish_tasks(from_tasks)
             self._mount_view(picker.root, picker.list)
             self.picker = picker
         except Exception as exc:
-            self.error(f"Could not open council picker. {exc}")
+            message = f"Could not open council picker. {exc}"
+            if from_tasks is not None and self.task_browser is from_tasks:
+                from_tasks.hint.set_text(plain_output(message))
+            else:
+                self.error(message)
 
     def _close_picker(self, command: str | None, *, draft: bool = False) -> None:
         if self.picker is not None:

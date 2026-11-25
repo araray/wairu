@@ -597,6 +597,9 @@ async def test_tasks_opens_worker_and_live_job_output_during_an_approval(tmp_pat
             "ordinal": 1, "result": {"ok": True, "summary": "Worker found a missing return."},
         })
         await wait_for(lambda: "Worker found a missing return." in backend.plain_text())
+        text("v")
+        await wait_for(lambda: "Wait for the current turn before opening a council." in backend.plain_text())
+        assert host.picker is None and not approval.done()
         worker_id = f"{swarm.id}/2"
         choose(view, worker_id, view.nodes)
         text("m")

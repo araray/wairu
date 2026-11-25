@@ -3120,6 +3120,13 @@ retries can add calls. The spending ledger tracks transport attempts and charges
 
 ### Choose a council in AVUI
 
+To ask a council about a swarm finding, open its completed reviewer in
+`/tasks` and press `v`. The council picker starts with that exact finding
+selected. Choose a roster, enter the question and options, and preview the
+council before starting a vote. To include more findings from the same
+batch, open **Blind swarm findings** in the brief. If the selected finding
+changes before preview, open it again to review the updated result.
+
 Start `wairu run --tui-backend avui` and enter `/council` or `/council pick`.
 Choose a saved preset or **Build a custom roster**. For each voting seat, choose
 a configured instance, choose a text-capable model from its local cards or enter

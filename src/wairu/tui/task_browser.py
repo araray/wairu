@@ -19,8 +19,9 @@ from wairu.tui.trace_browser import TraceEntryList
 
 
 class TaskBrowser(Stack):
-    def __init__(self, store, rows, close):
+    def __init__(self, store, rows, close, open_council):
         self.store, self.close = store, close
+        self.open_council = open_council
         self.batch = self.worker = self.output = self.operation = None
         self.watch = None
         self.output_scroll = 0
@@ -34,6 +35,7 @@ class TaskBrowser(Stack):
         self.follow_targets = {}
         self.follow_up = False
         self.retry_targets = {}
+        self.council_targets = {}
         self.retry_review = self.retry_attempt = self.retry_job = None
         self.title = Label("Tasks")
         self.hint = Label("")
@@ -135,6 +137,13 @@ class TaskBrowser(Stack):
                 self._review_retry(selected, target)
             else:
                 self._request_retry(target)
+        elif key == "v" and self.batch:
+            if self.operation is not None and not self.operation.done():
+                self.hint.set_text("Wait for the roster to finish updating, then press v again.")
+            elif target := self.council_targets.get(self._selected_worker()):
+                self.open_council(self, self.batch, *target)
+            else:
+                self.hint.set_text("Select a completed reviewer with a saved finding.")
         elif key == "r":
             if self.batch:
                 self._start(self._refresh_swarm, self.batch)
@@ -196,6 +205,7 @@ class TaskBrowser(Stack):
         self.message_targets = {}
         self.follow_targets = {}
         self.retry_targets = {}
+        self.council_targets = {}
         self.retry_attempt = self.retry_job = None
         self.rows = {f"{row['kind']}:{row['id']}": row for row in rows}
         self.title.set_text("Tasks")
@@ -225,10 +235,11 @@ class TaskBrowser(Stack):
         messages = view["message_targets"]
         retries = view["retry_targets"]
         follows = view["follow_targets"]
+        findings = view["council_targets"]
         if following and finished_retry is None and (
-            self.nodes, self.stop_targets, self.message_targets, self.retry_targets, self.follow_targets,
+            self.nodes, self.stop_targets, self.message_targets, self.retry_targets, self.follow_targets, self.council_targets,
         ) == (
-            nodes, targets, messages, retries, follows,
+            nodes, targets, messages, retries, follows, findings,
         ):
             return
         previous = self.selection.cursor_key if self.batch == batch else batch
@@ -240,6 +251,7 @@ class TaskBrowser(Stack):
         self.message_targets = messages
         self.retry_targets = retries
         self.follow_targets = follows
+        self.council_targets = findings
         self._render_swarm(previous)
         if not following:
             self._focus(self.selection)
@@ -270,6 +282,8 @@ class TaskBrowser(Stack):
             actions.append("t retry")
         if self.follow_targets:
             actions.append("f follow up")
+        if self.council_targets:
+            actions.append("v council")
         self.hint.set_text(" · ".join([*actions, "r refresh", "Esc tasks"]))
 
     async def _follow_swarm(self, batch):

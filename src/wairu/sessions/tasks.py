@@ -9,7 +9,13 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from wairu.sessions.journal import JournalWriter, UninitializedJournal, default_journal
+from wairu.sessions.council_blind import completed_finding, swarm_finding
+from wairu.sessions.journal import (
+    JournalWriter,
+    UninitializedJournal,
+    contract_digest,
+    default_journal,
+)
 from wairu.sessions.operator_swarm_jobs import queue_swarm_follow, queue_swarm_retry
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, ProcessJobs
 from wairu.sessions.swarm_addresses import submit_worker_message
@@ -160,6 +166,10 @@ class ConversationTasks:
             for member in roster["members"] if background and member["state"] in {"completed", "failed"}
             and (member.get("result") or {}).get("transcript") and not member.get("continued_as")
             and not member.get("stop_requested_at") and all(m["state"] == "delivered" for m in member.get("messages", []))
+        }
+        view["council_targets"] = {
+            row["id"]: (member["ordinal"], contract_digest(row))
+            for member in roster["members"] if completed_finding(row := swarm_finding(member))
         }
         return view
 

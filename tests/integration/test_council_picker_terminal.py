@@ -172,8 +172,11 @@ def require_metered_streams():
         pytest.skip("requires llmcore scheduled guarded streams")
 
 
-@pytest.mark.parametrize("drift", ["none", "before-preview", "after-preview"])
-def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp_path, council_http, drift):
+@pytest.mark.parametrize(("source", "drift"), [
+    ("picker", "none"), ("picker", "before-preview"), ("picker", "after-preview"),
+    ("tasks", "none"), ("tasks", "before-preview"),
+])
+def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp_path, council_http, source, drift):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case
     from wairu.sessions.journal import SessionJournal
@@ -220,15 +223,26 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
             move_worker()
         return down + enter
 
-    actions = [
-        (b"Enter sends", b"/council\r"), (b"Preset", enter), (b"enter question", enter),
+    if source == "tasks":
+        actions = [
+            (b"Enter sends", b"/tasks\r"), (b"Esc chat", enter), (b"v council", down + enter),
+            (b"Original rollback finding.", b"v"),
+        ]
+    else:
+        actions = [(b"Enter sends", b"/council\r")]
+    actions.extend([
+        (b"Preset", enter), (b"enter question", enter),
         (b"Decision question", b"Which path should we pick?\r"), (b"Council brief", down + enter),
         (b"Decision option", b"A\r"), (b"Council brief", down * 2 + enter), (b"Decision option", b"B\r"),
-        (b"Blind swarm findings", down * 8 + enter), (batch.encode(), enter),
-        (b"Worker 1", enter), (b"Original rollback finding.", enter), (b"Remove", down + enter),
-        (b"Worker 1", down + enter), (b"Compatibility finding.", enter), (b"Remove", down * 2 + enter),
-        (b"2 selected", preview),
-    ]
+    ])
+    if source == "picker":
+        actions.extend([
+            (b"Blind swarm findings", down * 8 + enter), (batch.encode(), enter),
+            (b"Worker 1", enter), (b"Original rollback finding.", enter), (b"Remove", down + enter),
+            (b"Worker 1", down + enter), (b"Compatibility finding.", enter), (b"Remove", down * 2 + enter),
+        ])
+    selected_count = b"1 selected" if source == "tasks" else b"2 selected"
+    actions.append((selected_count, preview))
     if drift != "before-preview":
         actions.append((b"Start recorded vote", vote))
     if drift != "none":
@@ -240,13 +254,13 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
 
         actions.extend([
             (staged_error, review_changed), (b"review again", enter), (b"Updated rollback finding.", enter),
-            (b"Remove", down * 2 + enter), (b"2 selected", down * 5 + enter),
+            (b"Remove", down * 2 + enter), (selected_count, down * 5 + enter),
             (b"Start recorded vote", down + enter),
         ])
     actions.append((b"Recommendation", b"/quit\r"))
     run_terminal_case(
         [*council_http.exe, "run", "--tui-backend", "avui", "--engine", "lite",
-         "--provider", "aa-kimi", "--model", "moonshot-v1-8k"],
+         "--provider", "aa-kimi", "--model", "moonshot-v1-8k", "--session", "worker-parent"],
         council_http.env, actions, cwd=tmp_path, dimensions=(28, 95), line_input=False,
     )
 
@@ -254,16 +268,19 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
     memo = council_http.cli("council", "show", record["id"])
     assert memo["options"] == ["A", "B"] and memo["question"] == "Which path should we pick?"
     assert memo["blind_swarm"]["batch_id"] == batch
-    assert [row["generation"] for row in memo["blind_swarm"]["members"]] == [1 if drift == "none" else 2, 1]
+    generations = [1 if drift == "none" else 2]
+    expected_findings = {"Original rollback finding." if drift == "none" else "Updated rollback finding."}
+    if source == "picker":
+        generations.append(1)
+        expected_findings.add("Compatibility finding.")
+    assert [row["generation"] for row in memo["blind_swarm"]["members"]] == generations
     assert len(council_http.calls) == 2
     hidden = (batch, "private task", "private-review-route", "Unselected finding.")
     assert all(value not in json.dumps(council_http.estimates) for value in hidden)
     for _, wire in council_http.calls:
         brief = wire["messages"][-1]["content"]
         findings = json.loads(brief)["review_evidence"]["findings"]
-        assert {row["summary"] for row in findings} == {
-            "Original rollback finding." if drift == "none" else "Updated rollback finding.", "Compatibility finding.",
-        }
+        assert {row["summary"] for row in findings} == expected_findings
         assert all(row.keys() == {"id", "summary"} for row in findings)
         assert all(value not in brief for value in hidden)
 

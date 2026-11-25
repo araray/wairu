@@ -26,6 +26,7 @@ from wairu.sessions.council import (
     parse_seats,
 )
 from wairu.sessions.council_decision import method_rounds, terminal_seal, validate_method_inputs
+from wairu.sessions.council_blind import swarm_finding
 from wairu.sessions.council_evidence_requests import read_requests
 from wairu.sessions.council_history import read_council_history
 from wairu.sessions.council_memo import format_council_memo, read_council_memo
@@ -100,24 +101,7 @@ class CouncilEvidenceChanged(ValueError):
 
 def swarm_evidence_rows(batch: str) -> tuple[int, dict[int, dict]]:
     roster = read_swarm(default_journal(), str(Path.cwd().resolve()), batch)
-    members = {}
-    for member in roster["members"]:
-        result = member.get("result") or {}
-        members[member["ordinal"]] = {
-            "id": member["id"],
-            "item": member["item"],
-            "state": member["state"],
-            "generation": member.get("generation", 1),
-            "summary": result.get("summary"),
-            **({k: member[k] for k in ("agent_id", "source_id", "source_generation")}
-               if member.get("source_id") else {}),
-            **({"requested_route": member["requested_route"]} if "requested_route" in member else {}),
-            **({"worker_role": {key: member["role"][key] for key in
-                 ("id", "version", "layer", "sha256", "system_sha256")}}
-               if member.get("role") else {}),
-            **({"last_service": result["last_service"]} if "last_service" in result else {}),
-        }
-    return roster["through_seq"], members
+    return roster["through_seq"], {member["ordinal"]: swarm_finding(member) for member in roster["members"]}
 
 
 def swarm_evidence(batch: str, ordinals: list[int]) -> dict:
