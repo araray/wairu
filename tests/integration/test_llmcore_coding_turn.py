@@ -108,6 +108,7 @@ def test_real_llmcore_preserves_tool_evidence_and_metering(tmp_path, monkeypatch
 @pytest.mark.parametrize(("backend", "transport"), [
     ("classic", "unrecorded"), ("avui", "unrecorded"), ("avui", "default-stream"),
     ("avui", "buffered-profile"), ("avui", "buffered-adapter"), ("avui", "profile-stream"),
+    ("avui", "streamed-adapter"), ("avui", "streamed-http"),
 ])
 def test_installed_lite_uses_dependent_steps_with_the_shipped_profile(tmp_path, monkeypatch, backend, transport):
     if backend == "avui":
@@ -122,7 +123,7 @@ def test_installed_lite_uses_dependent_steps_with_the_shipped_profile(tmp_path, 
     from wairu.sessions.journal import SessionJournal
 
     recorded = transport != "unrecorded"
-    provider = "openai" if transport == "buffered-adapter" else "deepseek"
+    provider = "openai" if transport in ("buffered-adapter", "streamed-adapter", "streamed-http") else "deepseek"
     if provider == "openai":
         monkeypatch.setattr(fixture, "MODEL", "gpt-4.1-mini")
     workspace = tmp_path / "workspace"
@@ -139,9 +140,12 @@ def test_installed_lite_uses_dependent_steps_with_the_shipped_profile(tmp_path, 
         if transport == "buffered-profile":
             config += '\n[wairu.protocol]\nstream_tools=false\n'
         if provider == "openai":
+            policy = "never" if transport == "buffered-adapter" else "auto"
             config = config.replace('default_provider="deepseek"', 'default_provider="openai"').replace(
                 '[providers.deepseek]', '[providers.openai]',
-            ).replace('thinking="disabled"', 'responses_api="never"')
+            ).replace('thinking="disabled"', f'responses_api="{policy}"')
+            if transport == "streamed-http":
+                config = config.replace('[providers.openai]', '[providers.openai]\ntransport="httpx"')
         command = [str(entry), "--config", str(profile)]
         if transport == "profile-stream":
             config += (
@@ -221,7 +225,7 @@ def test_installed_lite_uses_dependent_steps_with_the_shipped_profile(tmp_path, 
     assert executions.read_text().splitlines() == ["verified"]
     assert (workspace / "legacy.py").read_text() == fixture.ORIGINAL.replace("def quote(", "def legacy_quote(")
     if recorded:
-        streamed = transport in ("default-stream", "profile-stream")
+        streamed = transport in ("default-stream", "profile-stream", "streamed-adapter", "streamed-http")
         assert len(script.requests) == 4
         assert all((request["body"].get("stream") is True) == streamed for request in script.requests)
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")

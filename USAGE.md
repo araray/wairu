@@ -692,8 +692,9 @@ recover a reply saved for the exact recorded attempt. Any tools in
 the reply still go through catalog validation and the original turn's approval
 policy. `turn show` lists these recoveries in `reconciled_model_steps`.
 
-The native Kimi and DeepSeek Chat Completions adapters also support recovery
-of a text-only stream in a recorded interactive turn. A persona with
+The native Kimi and DeepSeek Chat Completions adapters and the direct OpenAI
+adapter with `responses_api = "auto"` or `"always"` also support recovery of a
+text-only stream in a recorded interactive turn. A persona with
 `tool_allow = []` leaves the tool catalog empty. Wairu settles the reply after
 checking the saved terminal completion. Routes without a verified stream
 capability use buffered replies with saved completions. Interrupting the
@@ -702,7 +703,8 @@ retry. An authorized retry uses the saved request's transport, including if
 you reopen it with `--no-tui` or have changed your streaming preference.
 
 Recorded interactive coding streams native tool rounds by default on supported
-direct routes, including Kimi and DeepSeek Chat Completions. Start with
+direct routes, including OpenAI Responses and Kimi and DeepSeek Chat Completions.
+Start with
 `wairu run --engine lite --record-turns --tui-backend avui`. To use buffered
 tool requests on an unbudgeted route, set:
 

@@ -1,0 +1,355 @@
+--- a/src/llmcore/providers/openai_responses.py
++++ b/src/llmcore/providers/openai_responses.py
+@@ -441,11 +441,43 @@
+         ResponsesFailed: On ``response.failed`` or an ``error`` event.
+     """
+
+-    def __init__(self) -> None:
++    def __init__(self, *, verify_terminal: bool = False) -> None:
+         self.response_id: str | None = None
+         self.model: str | None = None
+         self._tool_index: dict[int, int] = {}
+         self._text: list[str] = []
++        self._verify_terminal = verify_terminal
++        self._finished = False
++        self._calls: list[tuple[str, str, str, list[str]]] = []
++
++    def _unconfirmed(self, message: str) -> ResponsesFailed:
++        return ResponsesFailed({"message": message}, partial="".join(self._text) or None)
++
++    def _verify_identity(self, response: Mapping[str, Any]) -> None:
++        for key, previous in (("id", self.response_id), ("model", self.model)):
++            value = response.get(key)
++            if not isinstance(value, str) or not value or (previous is not None and value != previous):
++                raise self._unconfirmed("Responses stream identity changed or was missing")
++
++    def _verify_output(self, kind: str, response: Mapping[str, Any], message: Mapping[str, Any]) -> None:
++        self._verify_identity(response)
++        status = "completed" if kind == "response.completed" else "incomplete"
++        if response.get("status") != status or not isinstance(response.get("output"), list):
++            raise self._unconfirmed("Responses stream had an invalid terminal snapshot")
++        calls = [
++            (item.get("id"), item.get("call_id"), item.get("name"), item.get("arguments"))
++            for item in response["output"] if isinstance(item, Mapping) and item.get("type") == "function_call"
++        ]
++        if (
++            (message.get("content") or "") != "".join(self._text)
++            or calls != [(item, call, name, "".join(args)) for item, call, name, args in self._calls]
++            or message.get("refusal")
++            or (status == "incomplete" and calls)
++        ):
++            raise self._unconfirmed("Responses terminal output did not verify the streamed reply")
++        self.response_id = response["id"]
++        self.model = response["model"]
++        self._finished = True
+
+     def _chunk(self, delta: dict[str, Any], finish: str | None = None, **extra: Any) -> dict[str, Any]:
+         chunk: dict[str, Any] = {
+@@ -459,8 +491,12 @@
+
+     def feed(self, event: Mapping[str, Any]) -> list[dict[str, Any]]:
+         kind = event.get("type")
++        if self._verify_terminal and self._finished:
++            raise self._unconfirmed("Responses stream contained an event after its terminal snapshot")
+         if kind in ("response.created", "response.in_progress"):
+             resp = event.get("response") or {}
++            if self._verify_terminal:
++                self._verify_identity(resp)
+             self.response_id = resp.get("id") or self.response_id
+             self.model = resp.get("model") or self.model
+             return []
+@@ -478,7 +514,21 @@
+             if item.get("type") != "function_call":
+                 return []
+             index = len(self._tool_index)
+-            self._tool_index[int(event.get("output_index", index))] = index
++            output_index = event.get("output_index", index)
++            call_id, name = item.get("call_id") or item.get("id"), item.get("name")
++            arguments = ""
++            if self._verify_terminal:
++                arguments = item.get("arguments", "")
++                item_id = item.get("id")
++                if (
++                    type(output_index) is not int or output_index < 0 or output_index in self._tool_index
++                    or not isinstance(item_id, str) or not item_id
++                    or not isinstance(item.get("call_id"), str) or not call_id
++                    or not isinstance(name, str) or not name or not isinstance(arguments, str)
++                ):
++                    raise self._unconfirmed("Responses stream had an invalid function call")
++                self._calls.append((item_id, call_id, name, [arguments]))
++            self._tool_index[int(output_index)] = index
+             return [
+                 self._chunk(
+                     {
+@@ -486,23 +536,33 @@
+                         "tool_calls": [
+                             {
+                                 "index": index,
+-                                "id": item.get("call_id") or item.get("id"),
++                                "id": call_id,
+                                 "type": "function",
+-                                "function": {"name": item.get("name"), "arguments": ""},
++                                "function": {"name": name, "arguments": arguments},
+                             }
+                         ],
+                     }
+                 )
+             ]
+         if kind == "response.function_call_arguments.delta":
+-            index = self._tool_index.get(int(event.get("output_index", -1)))
++            output_index = event.get("output_index", -1)
++            if self._verify_terminal and type(output_index) is not int:
++                raise self._unconfirmed("Responses stream had an invalid function output index")
++            index = self._tool_index.get(int(output_index))
++            arguments = event.get("delta", "")
++            if self._verify_terminal:
++                if index is None or event.get("item_id") != self._calls[index][0] or not isinstance(arguments, str):
++                    raise self._unconfirmed("Responses stream had an unmatched function argument delta")
++                self._calls[index][3].append(arguments)
++            else:
++                arguments = arguments or ""
+             if index is None:
+                 return []
+             return [
+                 self._chunk(
+                     {
+                         "role": "assistant",
+-                        "tool_calls": [{"index": index, "function": {"arguments": event.get("delta") or ""}}],
++                        "tool_calls": [{"index": index, "function": {"arguments": arguments}}],
+                     }
+                 )
+             ]
+@@ -510,6 +570,8 @@
+             resp = event.get("response") or {}
+             final = normalize_response(resp)
+             message = final["choices"][0]["message"]
++            if self._verify_terminal:
++                self._verify_output(kind, resp, message)
+             delta: dict[str, Any] = {"role": "assistant", "content": ""}
+             if message.get("reasoning_items"):
+                 delta["reasoning_items"] = message["reasoning_items"]
+--- a/src/llmcore/providers/openai_provider.py
++++ b/src/llmcore/providers/openai_provider.py
+@@ -28,7 +28,7 @@
+     httpx_available = False
+     httpx = None  # type: ignore
+ from collections.abc import AsyncGenerator, Mapping, Sequence
+-from contextlib import asynccontextmanager
++from contextlib import aclosing, asynccontextmanager, nullcontext
+ from typing import TYPE_CHECKING, Any, ClassVar
+
+ try:
+@@ -497,6 +497,14 @@
+     _adaptive_params: bool = False
+     _model_rules: dict[str, _ModelRules] | None = None
+
++    @property
++    def supports_stream_completion_receipts(self) -> bool:
++        # Older profiles for compatible gateways keep their buffered path.
++        return type(self) is OpenAIProvider and self._responses_policy in ("auto", "always")
++
++    def stream_receipt_options(self) -> dict[str, Any]:
++        return {"verify_stream_terminal": True}
++
+     def __init__(self, config: dict[str, Any], log_raw_payloads: bool = False):
+         super().__init__(config, log_raw_payloads)
+         if not openai_available:
+@@ -710,6 +718,8 @@
+         messages_payload: list[dict[str, Any]],
+         stream: bool,
+         api_kwargs: dict[str, Any],
++        *,
++        verify_stream_terminal: bool = False,
+     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
+         """Run a chat completion over the direct transport.
+
+@@ -751,10 +761,10 @@
+                 )
+             return response_dict
+
+-        return self._stream_via_httpx(client, body, model_name)
++        return self._stream_via_httpx(client, body, model_name, verify_stream_terminal=verify_stream_terminal)
+
+     async def _stream_via_httpx(
+-        self, client: Any, body: dict[str, Any], model_name: str
++        self, client: Any, body: dict[str, Any], model_name: str, *, verify_stream_terminal: bool = False,
+     ) -> AsyncGenerator[dict[str, Any], None]:
+         """Yield chunk dicts from a server-sent-event stream."""
+         try:
+@@ -773,6 +783,8 @@
+                     try:
+                         chunk = json.loads(payload)
+                     except ValueError:
++                        if verify_stream_terminal:
++                            raise ProviderError(self.get_name(), "Invalid Chat Completions stream event") from None
+                         logger.warning("Skipping unparseable SSE chunk from %s.", self.get_name())
+                         continue
+                     if self.log_raw_payloads_enabled and logger.isEnabledFor(logging.DEBUG):
+@@ -1111,6 +1123,7 @@
+         tools: list[Tool] | None = None,
+         tool_choice: str | None = None,
+         native_search: bool = False,
++        verify_stream_terminal: bool = False,
+         **kwargs: Any,
+     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
+         """Send a chat request over Chat Completions or the Responses API.
+@@ -1155,6 +1168,7 @@
+             # Checked before routing, so neither route sends anything for a
+             # parameter this provider does not know.
+             raise ValueError(f"Unsupported parameter '{unknown[0]}' for OpenAI provider.")
++        stream_options = {"verify_stream_terminal": True} if verify_stream_terminal else {}
+         attempts = 3 if self._adaptive_params else 1
+         last_error: ProviderError | None = None
+         for _attempt in range(attempts):
+@@ -1163,11 +1177,11 @@
+             try:
+                 if use_responses:
+                     result = await self._responses_completion(
+-                        context, model_name, stream, tools, tool_choice, native_search, **call_kwargs
++                        context, model_name, stream, tools, tool_choice, native_search, **stream_options, **call_kwargs
+                     )
+                 else:
+                     result = await self._chat_completions_once(
+-                        context, model_name, stream, tools, tool_choice, native_search, **call_kwargs
++                        context, model_name, stream, tools, tool_choice, native_search, **stream_options, **call_kwargs
+                     )
+                 if not use_responses and not self._is_openai_itself():
+                     if stream:
+@@ -1331,10 +1345,11 @@
+             first = None
+
+         async def replay() -> AsyncGenerator[dict[str, Any], None]:
+-            if first is not None:
+-                yield first
+-            async for chunk in stream:
+-                yield chunk
++            async with aclosing(stream):
++                if first is not None:
++                    yield first
++                async for chunk in stream:
++                    yield chunk
+
+         return replay()
+
+@@ -1442,6 +1457,8 @@
+         tools: list[Tool] | None,
+         tool_choice: str | None,
+         native_search: bool,
++        *,
++        verify_stream_terminal: bool = False,
+         **kwargs: Any,
+     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
+         """One call to ``POST /responses``, normalized to the Chat shape."""
+@@ -1472,9 +1489,9 @@
+             )
+         if self._transport == "httpx":
+             if stream:
+-                return self._responses_stream_httpx(body, model_name)
++                return self._responses_stream_httpx(body, model_name, verify_stream_terminal=verify_stream_terminal)
+             return await self._responses_httpx(body, model_name)
+-        return await self._responses_sdk(body, model_name, stream)
++        return await self._responses_sdk(body, model_name, stream, verify_stream_terminal=verify_stream_terminal)
+
+     async def _responses_httpx(self, body: dict[str, Any], model_name: str) -> dict[str, Any]:
+         try:
+@@ -1499,9 +1516,9 @@
+             raise self._responses_failed(exc, model_name) from None
+
+     async def _responses_stream_httpx(
+-        self, body: dict[str, Any], model_name: str
++        self, body: dict[str, Any], model_name: str, *, verify_stream_terminal: bool = False,
+     ) -> AsyncGenerator[dict[str, Any], None]:
+-        normalizer = rsp.ResponsesStreamNormalizer()
++        normalizer = rsp.ResponsesStreamNormalizer(verify_terminal=verify_stream_terminal)
+         try:
+             async with self._get_http().stream("POST", "/responses", json=body) as resp:
+                 self._on_http_response(resp)
+@@ -1517,6 +1534,8 @@
+                     try:
+                         event = json.loads(payload)
+                     except ValueError:
++                        if verify_stream_terminal:
++                            raise ProviderError(self.get_name(), "Invalid Responses stream event") from None
+                         logger.warning("Skipping unparseable Responses event from %s.", self.get_name())
+                         continue
+                     try:
+@@ -1536,7 +1555,7 @@
+     _SDK_RESPONSES_KWARGS: ClassVar[frozenset[str]] = rsp.SDK_RESPONSES_KWARGS
+
+     async def _responses_sdk(
+-        self, body: dict[str, Any], model_name: str, stream: bool
++        self, body: dict[str, Any], model_name: str, stream: bool, *, verify_stream_terminal: bool = False,
+     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
+         sdk_kwargs = {k: v for k, v in body.items() if k in self._SDK_RESPONSES_KWARGS}
+         extra = {k: v for k, v in body.items() if k not in self._SDK_RESPONSES_KWARGS}
+@@ -1570,19 +1589,20 @@
+                 return rsp.normalize_response(result.model_dump(exclude_none=True))
+             except rsp.ResponsesFailed as exc:
+                 raise self._responses_failed(exc, model_name) from None
+-        return self._responses_stream_sdk(result, model_name)
++        return self._responses_stream_sdk(result, model_name, verify_stream_terminal=verify_stream_terminal)
+
+     async def _responses_stream_sdk(
+-        self, events: Any, model_name: str
++        self, events: Any, model_name: str, *, verify_stream_terminal: bool = False,
+     ) -> AsyncGenerator[dict[str, Any], None]:
+-        normalizer = rsp.ResponsesStreamNormalizer()
+-        async for event in events:
+-            try:
+-                chunks = normalizer.feed(event.model_dump(exclude_none=True))
+-            except rsp.ResponsesFailed as exc:
+-                raise self._responses_failed(exc, model_name) from None
+-            for chunk in chunks:
+-                yield chunk
++        normalizer = rsp.ResponsesStreamNormalizer(verify_terminal=verify_stream_terminal)
++        async with events if hasattr(events, "__aenter__") else nullcontext():
++            async for event in events:
++                try:
++                    chunks = normalizer.feed(event.model_dump(exclude_none=True))
++                except rsp.ResponsesFailed as exc:
++                    raise self._responses_failed(exc, model_name) from None
++                for chunk in chunks:
++                    yield chunk
+
+     # ------------------------------------------------------------------
+     # Chat Completions
+@@ -1596,6 +1616,7 @@
+         tools: list[Tool] | None = None,
+         tool_choice: str | None = None,
+         native_search: bool = False,
++        verify_stream_terminal: bool = False,
+         **kwargs: Any,
+     ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
+         """One Chat Completions call (no routing, no adaptation)."""
+@@ -1668,7 +1689,9 @@
+             # Every request-shaping decision above is transport-independent, so
+             # the direct path picks up native search, reasoning-model parameter
+             # renaming and tool payloads unchanged.
+-            return await self._chat_via_httpx(model_name, messages_payload, stream, api_kwargs)
++            return await self._chat_via_httpx(
++                model_name, messages_payload, stream, api_kwargs, verify_stream_terminal=verify_stream_terminal,
++            )
+
+         if self._vendor is not None and self._vendor.extra_params:
+             # The OpenAI SDK has no keyword for these; it sends extra_body.
+--- a/src/llmcore/api.py
++++ b/src/llmcore/api.py
+@@ -1846,7 +1846,7 @@
+
+         stream_receipt = stream and completion_key is not None and self._can_seal_native_stream(active_provider)
+         if keyed_tool_stream and not stream_receipt:
+-            raise ValueError("A recorded tool stream requires a native Chat Completions adapter")
++            raise ValueError("A recorded tool stream requires an adapter with terminal stream receipts")
+         if guarded_stream:
+             self._require_guarded_stream_provider(active_provider)
+             if completion_key is not None and not stream_receipt:
+@@ -1884,6 +1884,9 @@
+             settings=routing_settings,
+             from_pool=bool(_guarded_pool_member or (routing_plan is not None and routing_plan.pool)),
+         )
++
++        if stream_receipt and (receipt_options := getattr(active_provider, "stream_receipt_options", None)):
++            provider_kwargs.update(receipt_options())
+
+         guarded_attempt = None
+         if spend_guard is not None:

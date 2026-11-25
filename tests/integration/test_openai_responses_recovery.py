@@ -23,7 +23,7 @@ def function_arguments(arguments):
     return json.dumps(arguments, sort_keys=True, separators=(", ", " : "))
 
 
-def responses_completion(body, answer, *, truncate_edit=False):
+def responses_completion(body, answer, *, truncate_edit=False, stream_fault=None):
     truncated = False
     if isinstance(answer, str):
         output = [{"type": "message", "id": "msg_answer", "role": "assistant", "status": "completed",
@@ -35,17 +35,47 @@ def responses_completion(body, answer, *, truncate_edit=False):
             "type": "function_call", "id": f"fc_{call_id}", "status": "completed",
             "call_id": call_id, "name": name, "arguments": function_arguments(arguments),
         }]
-    return "application/json", json.dumps({
+    response = {
         "id": "resp_fixture", "object": "response", "created_at": 1, "model": body["model"], "status": "completed",
         "output": output, "usage": {"input_tokens": 20, "output_tokens": 5, "total_tokens": 25},
         **({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}} if truncated else {}),
-    })
+    }
+    if not body.get("stream"):
+        return "application/json", json.dumps(response)
+    events = [{"type": "response.created", "response": {**response, "status": "in_progress", "output": []}}]
+    fault = None
+    if isinstance(answer, str):
+        events.extend({"type": "response.output_text.delta", "output_index": 0, "content_index": 0,
+                       "item_id": "msg_answer", "delta": piece} for piece in (answer[:8], answer[8:]))
+    else:
+        function = output[1]
+        events.append({"type": "response.output_item.added", "output_index": 0, "item": output[0]})
+        events.append({"type": "response.output_item.added", "output_index": 1, "item": {
+            **function, "arguments": "", "status": "in_progress",
+        }})
+        arguments = function["arguments"]
+        events.extend({"type": "response.function_call_arguments.delta", "output_index": 1,
+                       "item_id": function["id"], "delta": piece} for piece in (arguments[:5], arguments[5:]))
+        if function["name"] == "edit_file":
+            fault = stream_fault
+    if fault == "conflict":
+        response["output"][1]["arguments"] += " "
+    if fault != "disconnect":
+        events.append({"type": f"response.{response['status']}", "response": response})
+    return "text/event-stream", "".join(
+        f"event: {event['type']}\ndata: {json.dumps({**event, 'sequence_number': i})}\n\n"
+        for i, event in enumerate(events)
+    )
 
 
 class ResponsesCodingScript(replacement.CodingScript):
+    def __init__(self, workspace, *, stream=False):
+        super().__init__("wairu", workspace)
+        self.stream = stream
+
     def answer(self, body):
-        if body.get("stream") or body.get("store") is not False or body.get("previous_response_id"):
-            raise ValueError("Expected a buffered, locally replayable Responses request")
+        if bool(body.get("stream")) is not self.stream or body.get("store") is not False or body.get("previous_response_id"):
+            raise ValueError("Unexpected transport or server storage in the Responses request")
         items = body["input"]
         for call_id, (name, arguments) in zip(self.call_ids[:len(self.checks)], self.steps):
             positions = [index for index, row in enumerate(items)
@@ -74,7 +104,7 @@ class ResponsesCodingScript(replacement.CodingScript):
         return super().answer({**body, "messages": messages})
 
 
-def configure_responses(root, endpoint):
+def configure_responses(root, endpoint, *, stream=False, transport="sdk"):
     env, _ = replacement.configure("wairu", root, endpoint)
     env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", OPENAI_API_KEY=replacement.KEY,
                TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share" / "tiktoken"))
@@ -83,13 +113,58 @@ def configure_responses(root, endpoint):
         'default_provider="deepseek"', 'default_provider="unavailable-startup"',
     ).replace('[providers.deepseek]', '[providers.openai]').replace(
         f'api_key="{replacement.KEY}"\n', "",
-    ).replace('thinking="disabled"', 'responses_api="auto"') + (
+    ).replace('thinking="disabled"', f'responses_api="auto"\ntransport="{transport}"').replace(
+        "[wairu.protocol]\n", f"[wairu.protocol]\nstream_tools={str(stream).lower()}\n",
+    ) + (
         '\n[wairu.interactive]\nrecord_turns=true\ntui=true\ntui_backend="avui"\n'
     ))
     return env, profile
 
 
-def test_installed_responses_replays_native_feedback_after_a_pending_approval_restart(tmp_path, monkeypatch):
+@pytest.mark.parametrize("crossed_item", [False, True])
+def test_responses_stream_binds_interleaved_arguments_to_their_output_items(crossed_item):
+    from llmcore.providers.openai_responses import ResponsesFailed, ResponsesStreamNormalizer
+    from llmcore.sessions.completion import NativeStreamEvidence
+
+    envelope = {"id": "resp_interleaved", "model": MODEL}
+    calls = [
+        {"type": "function_call", "id": "fc_a", "call_id": "a", "name": "read_file_lines", "arguments": '{"path":"a"}'},
+        {"type": "function_call", "id": "fc_b", "call_id": "b", "name": "read_file_lines", "arguments": '{"path":"b"}'},
+    ]
+    normalizer = ResponsesStreamNormalizer(verify_terminal=True)
+    evidence = NativeStreamEvidence(allow_tools=True)
+
+    def feed(event):
+        for chunk in normalizer.feed(event):
+            evidence.observe(chunk, "")
+
+    feed({"type": "response.created", "response": envelope})
+    for index, call in zip((1, 3), calls, strict=True):
+        feed({"type": "response.output_item.added", "output_index": index, "item": {**call, "arguments": ""}})
+    first = {"type": "response.function_call_arguments.delta", "output_index": 1, "item_id": "fc_a", "delta": '{"path":'}
+    if crossed_item:
+        with pytest.raises(ResponsesFailed, match="unmatched function argument delta"):
+            feed({**first, "item_id": "fc_b"})
+        return
+
+    feed(first)
+    feed({**first, "output_index": 3, "item_id": "fc_b"})
+    feed({**first, "delta": '"a"}'})
+    feed({**first, "output_index": 3, "item_id": "fc_b", "delta": '"b"}'})
+    feed({"type": "response.completed", "response": {**envelope, "status": "completed", "output": [
+        reasoning_item("a"), calls[0], reasoning_item("b"), calls[1],
+    ]}})
+    finish, group = evidence.require_terminal()
+    assert finish == "tool_calls"
+    assert [(call["id"], call["function"]["arguments"]) for call in group] == [
+        ("a", '{"path":"a"}'), ("b", '{"path":"b"}'),
+    ]
+
+
+@pytest.mark.parametrize(("transport", "stream"), [("sdk", False), ("sdk", True), ("httpx", True)])
+def test_installed_responses_replays_native_feedback_after_a_pending_approval_restart(
+    tmp_path, monkeypatch, transport, stream,
+):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
     if not entry.is_file():
@@ -102,11 +177,11 @@ def test_installed_responses_replays_native_feedback_after_a_pending_approval_re
     executions = workspace / "verifier-count"
     replacement.seed(workspace, verifier_counter=executions)
     baseline = replacement.snapshot(workspace)
-    script = ResponsesCodingScript("wairu", workspace)
+    script = ResponsesCodingScript(workspace, stream=stream)
     captures = tmp_path / "traces"
     captures.mkdir()
     with replacement.serve(script, responses=responses_completion) as endpoint:
-        env, profile = configure_responses(tmp_path, endpoint)
+        env, profile = configure_responses(tmp_path, endpoint, stream=stream, transport=transport)
         command = [str(entry), "--config", str(profile)]
         with Peer([*command, "run", "--session", "owner", "--trace-dir", str(captures)],
                   env, workspace, 90, tmp_path / "before.log") as peer:
@@ -145,8 +220,12 @@ def test_installed_responses_replays_native_feedback_after_a_pending_approval_re
     [turn] = journal.streams(str(workspace), "coding")
     events = journal.events(str(workspace), "coding", turn["id"])
     assert sum(event["kind"] == "effect.started" for event in events) == 3
-    assert all("stream" not in event["body"]["completion"]
-               for event in events if event["kind"] == "attempt.started")
+    attempts = [event["body"]["completion"] for event in events if event["kind"] == "attempt.started"]
+    assert len(attempts) == 4
+    assert all(bool(attempt.get("tool_stream")) is stream and bool(attempt.get("stream")) is stream for attempt in attempts)
+    if stream:
+        settled = [event["body"] for event in events if event["kind"] == "attempt.settled"]
+        assert [step["stream_finish_reason"] for step in settled] == ["tool_calls"] * 3 + ["stop"]
 
 
 def test_incomplete_responses_edit_never_becomes_a_tool_proposal(tmp_path, monkeypatch):
@@ -156,7 +235,7 @@ def test_incomplete_responses_edit_never_becomes_a_tool_proposal(tmp_path, monke
     monkeypatch.setattr(replacement, "MODEL", MODEL)
     workspace = tmp_path / "checkout"
     replacement.seed(workspace)
-    script = ResponsesCodingScript("wairu", workspace)
+    script = ResponsesCodingScript(workspace)
     responder = partial(responses_completion, truncate_edit=True)
     with replacement.serve(script, responses=responder) as endpoint:
         env, profile = configure_responses(tmp_path, endpoint)
@@ -174,6 +253,45 @@ def test_incomplete_responses_edit_never_becomes_a_tool_proposal(tmp_path, monke
 
     assert not script.failures and script.checks == list(replacement.MAIN_STEPS[:2])
     assert len(script.requests) == 2 and (workspace / "quote.py").read_text() == replacement.ORIGINAL
+    events = journal.events(str(workspace), "coding", turn["id"])
+    assert not any(event["kind"] == "approval.requested" for event in events)
+    settled = [event["body"] for event in events if event["kind"] in ("attempt.settled", "attempt.reconciled")]
+    assert [step["step"] for step in settled] == [0]
+
+
+@pytest.mark.parametrize("fault", ["disconnect", "conflict", "output-cap"])
+def test_streamed_responses_keep_an_unverified_edit_pending(tmp_path, monkeypatch, fault):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    monkeypatch.setattr(replacement, "MODEL", MODEL)
+    workspace = tmp_path / "checkout"
+    replacement.seed(workspace)
+    script = ResponsesCodingScript(workspace, stream=True)
+    responder = partial(responses_completion, truncate_edit=fault == "output-cap", stream_fault=fault)
+    with replacement.serve(script, responses=responder) as endpoint:
+        env, profile = configure_responses(tmp_path, endpoint, stream=True)
+        command = [str(entry), "--config", str(profile)]
+        with Peer([*command, "run", "--session", "owner", "--provider", "openai", "--model", MODEL],
+                  env, workspace, 60, tmp_path / "first.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(replacement.PROMPT.encode() + b"\r")
+            peer.terminal(b"provider_outcome_unknown")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        with Peer([*command, "--resume", "owner"], env, workspace, 60, tmp_path / "resume.log") as peer:
+            peer.terminal(b"provider_outcome_unknown")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    assert not script.failures and script.checks == list(replacement.MAIN_STEPS[:2])
+    assert len(script.requests) == 2 and (workspace / "quote.py").read_text() == replacement.ORIGINAL
+    journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+    [turn] = journal.streams(str(workspace), "coding")
     events = journal.events(str(workspace), "coding", turn["id"])
     assert not any(event["kind"] == "approval.requested" for event in events)
     settled = [event["body"] for event in events if event["kind"] in ("attempt.settled", "attempt.reconciled")]

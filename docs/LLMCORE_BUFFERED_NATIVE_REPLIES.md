@@ -1,4 +1,4 @@
-# llmcore buffered native replies
+# llmcore native reply recovery
 
 Wairu uses the selected adapter's native assistant replay metadata in buffered
 tool loops. For an OpenAI Responses request with `store: false`, that metadata
@@ -26,10 +26,11 @@ original call and its result with the reasoning that preceded it.
 
 ## Preview build and verification
 
-The preview applies `deploy/patches/llmcore-buffered-native-replies.patch` to
-its pinned llmcore source archive. The bundle records the llmcore source
-revision, patch digest and final wheel digest. Once the producer changes land
-upstream, advance the llmcore pin and remove this patch.
+The preview applies the llmcore patches in `deploy/patches` in filename order
+to its pinned source archive. The bundle records that source revision, the
+digest of the ordered patch contents and the final wheel digest. Once these
+producer changes land upstream, advance the llmcore pin and remove the
+corresponding patches.
 
 The installed acceptance test selects `openai:gpt-6-luna` with an exported
 fixture key and a loopback Responses endpoint. The fixture checks the exact
@@ -39,3 +40,22 @@ leave the file unchanged until approval and run the verifier once. The
 incomplete-response case supplies a syntactically valid edit at the token
 cap and requires recovery to stop at the original incomplete request.
 See [the installed integration tests](../tests/integration/test_openai_responses_recovery.py).
+
+## OpenAI stream receipts
+
+The direct OpenAI adapter advertises terminal receipt support with
+`responses_api = "auto"` or `"always"`. Its Responses normalizer compares the
+terminal response identity, visible text and exact function arguments against
+the stream. It binds each argument delta to its output item. Once the snapshot
+verifies, llmcore includes the terminal reasoning items in the completion seal.
+llmcore requests this verification for calls with saved completion keys. The
+host waits for a clean drain and a matching saved completion before showing a
+tool for approval.
+[OpenAI streaming event reference](https://developers.openai.com/api/reference/resources/responses/streaming-events)
+
+Disconnects, conflicting terminal arguments and incomplete responses with
+proposed calls leave the original attempt pending. They produce no executable
+proposal or automatic resend. The SDK and HTTP transports share the same
+normalizer. Chat Completions uses llmcore's native terminal-choice validation.
+The fixture verifies both Responses transports, the buffered profile and
+all three failures through the installed Wairu entry point.

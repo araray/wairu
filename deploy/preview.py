@@ -343,11 +343,14 @@ def _source_tree(repository: Path, source: Source, output: Path) -> str:
 
 
 def _patch_llmcore(source: Path, wairu_source: Path) -> str | None:
-    patch = wairu_source / "deploy/patches/llmcore-buffered-native-replies.patch"
-    if not patch.is_file():
+    patches = sorted((wairu_source / "deploy/patches").glob("llmcore-*.patch"))
+    if not patches:
         return None
-    _run(["git", "apply", "--whitespace=error-all", patch], cwd=source)
-    return hashlib.sha256(patch.read_bytes()).hexdigest()
+    digest = hashlib.sha256()
+    for patch in patches:
+        _run(["git", "apply", "--whitespace=error-all", patch], cwd=source)
+        digest.update(patch.read_bytes())
+    return digest.hexdigest()
 
 
 def build(repositories: Path, destination: Path, python: str, wairu_ref: str) -> dict:
