@@ -1183,10 +1183,24 @@ terminal while it runs. Use `/swarm status BATCH_ID` to check the roster and
 result as soon as it settles. The foreground conversation and worker histories
 are separate. A completed job posts a link to its batch in AVUI.
 
+For a quick review, put the exact assignments in the command.
+
+```text
+/swarm launch --task "Check retry behavior in src/parser.py" --task "Review error messages in src/formatter.py"
+```
+
+Each `--task` supplies one worker's full assignment. By default they use the
+conversation's selected model route. Pass `--model INSTANCE:MODEL` once for
+all tasks, or repeat it once per task in the same order. `--role ROLE` applies
+one Grimoire role to every task. `--preset NAME` selects a configured preset
+with its own model and role. Inline assignments are retained in the local job
+journal and limited to 16 KiB in total. Use a manifest for larger submissions
+or saved worker continuations.
+
 The launch inherits the conversation's workspace budget when one is active.
 Select another budget with `--budget ID`. Detached workers use keys from the
 environment, configuration, or system vault. Use the same `--request-id UUID`
-for a repeated launch. The worker process checks the manifest against its
+for a repeated launch. The worker process checks the assignments against their
 launch digest before admitting it. Inspect startup errors with
 `/jobs read JOB_ID stderr` and recover an admitted interrupted batch with
 `wairu swarm resume`. Use `/jobs stop JOB_ID` to stop the whole launch, or

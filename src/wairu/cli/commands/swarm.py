@@ -10,6 +10,7 @@ import typer
 
 from wairu.cli.commands.swarm_board import app as board_app
 from wairu.sessions.journal import default_journal
+from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.swarm_addresses import (
     inspect_worker_address,
     read_worker_message,
@@ -175,18 +176,35 @@ def _submit_operator(ctx, journal, workspace, args, budget, request_id, *, expec
 @app.command("run")
 def run_swarm(
     ctx: typer.Context,
-    manifest: Path = typer.Option(..., "--manifest", exists=True, dir_okay=False),
+    manifest: Path | None = typer.Option(None, "--manifest", exists=True, dir_okay=False),
     budget: str | None = typer.Option(None, "--budget", help="Use this workspace budget with native guarded streaming."),
     request_id: str | None = typer.Option(None, "--request-id", help="Reuse this UUID to read the same batch."),
     preset: str | None = typer.Option(None, "--preset", help="Use a configured worker preset, optionally pinned as NAME@SHA256."),
     expected_submission: str | None = typer.Option(None, "--expected-submission", hidden=True),
+    local_job: str | None = typer.Option(None, "--local-job", hidden=True),
+    local_owner: str | None = typer.Option(None, "--local-owner", hidden=True),
 ) -> None:
     """Run the exact read-only assignments in a JSON manifest without a parent model call."""
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
-        args = read_submission(manifest, preset=preset)
+        submission = None
+        if local_job is not None or local_owner is not None:
+            if (manifest is not None or preset is not None
+                    or not all((local_job, local_owner, request_id, expected_submission))):
+                raise ValueError("Invalid inline swarm launch")
+            batch = OperatorSubmission.bind(workspace, request_id, {}, budget).batch
+            binding = {"batch": batch, "sha256": expected_submission}
+            payload = ProcessJobs(journal, workspace, local_owner).swarm_input(local_job, binding=binding)
+            args = validate_submission(payload)
+            submission = OperatorSubmission.bind(workspace, request_id, args, budget)
+            if submission.sha256 != expected_submission:
+                raise ValueError("The inline swarm assignments differ from the original launch")
+        elif manifest is not None:
+            args = read_submission(manifest, preset=preset)
+        else:
+            raise ValueError("Supply --manifest PATH.")
         report = _submit_operator(ctx, journal, workspace, args, budget, request_id,
-                                  expected_submission=expected_submission)
+                                  expected_submission=expected_submission, submission=submission)
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(report))

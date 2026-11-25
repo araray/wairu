@@ -1677,6 +1677,7 @@ class REPLCommandHandler:
         help=(
             "Review with parallel workers in one turn. /swarm TASK\n"
             "/swarm launch --manifest PATH [--budget ID] [--preset NAME] [--request-id UUID]\n"
+            '/swarm launch --task "PROMPT" --task "PROMPT" [--model INSTANCE:MODEL ...] [--role ROLE]\n'
             "/swarm status [BATCH] | result BATCH MEMBER [--generation N]\n"
             "/swarm usage BATCH [--member N] [--generation G] [--attempts]\n"
             "/swarm timeline BATCH [--member N] [--capture FILE ...]\n"

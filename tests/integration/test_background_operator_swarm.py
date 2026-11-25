@@ -2,12 +2,14 @@
 
 import asyncio
 import json
+import shlex
 import subprocess
 import sys
 import threading
 import time
 from inspect import signature
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -22,7 +24,8 @@ from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_submissions import OperatorSubmission, read_submission
 
 
-def test_avui_background_manifest_transfers_no_parent_context_and_survives_quit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("inline", [False, True], ids=["manifest", "inline"])
+def test_avui_background_swarm_transfers_no_parent_context_and_survives_quit(tmp_path, monkeypatch, inline):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
     if not entry.is_file():
@@ -90,15 +93,19 @@ def test_avui_background_manifest_transfers_no_parent_context_and_survives_quit(
         (tmp_path / "independent.txt").write_text(independent_line + "\n")
         spec = {"description": "Independent fixture reviews", "prompt_template": "Inspect {{item}}.",
                 "items": ["fast-check", "slow-check"], "model": f"deepseek:{replacement.MODEL}"}
-        manifest = tmp_path / "review items.json"
-        manifest.write_text(json.dumps(spec))
+        if inline:
+            arguments = '--task "Inspect fast-check." --task "Inspect slow-check."'
+        else:
+            manifest = tmp_path / "review items.json"
+            manifest.write_text(json.dumps(spec))
+            arguments = f"--manifest {shlex.quote(manifest.name)}"
         request = uuid4().hex
         workspace = str(tmp_path.resolve())
         batch = OperatorSubmission.bind(workspace, request, spec, None).batch
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         jobs = ProcessJobs(journal, workspace, "owner")
         command = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--session", "owner", "--record-turns"]
-        launch = f'/swarm launch --manifest "{manifest.name}" --request-id {request}\r'.encode()
+        launch = f"/swarm launch {arguments} --request-id {request}\r".encode()
         with Peer([*command, "--tui-backend", "avui"], env, tmp_path, 70, tmp_path / "launch.log") as peer:
             try:
                 peer.terminal(b"Enter sends")
@@ -168,25 +175,48 @@ def test_avui_background_manifest_transfers_no_parent_context_and_survives_quit(
     assert len(script.requests) == 6 and not script.failures
 
 
-def test_supervised_swarm_refuses_changed_manifest_before_admission(tmp_path):
+@pytest.mark.parametrize("inline", [False, True], ids=["manifest", "inline"])
+def test_supervised_swarm_refuses_changed_assignments_before_admission(tmp_path, monkeypatch, inline):
     entry = Path(sys.executable).with_name("wairu")
     if not entry.is_file():
         pytest.skip("Requires the installed Wairu entry point")
     with replacement.serve(script := Script()) as base:
         env, _ = replacement.configure("wairu", tmp_path, base)
-        manifest = tmp_path / "review.json"
         workspace = str(tmp_path.resolve())
-        spec = {"description": "Review", "prompt_template": "Inspect {{item}}.", "items": ["one", "two"]}
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         request = uuid4().hex
-        admission = OperatorSubmission.bind(workspace, request, spec, None)
-        manifest.write_text(json.dumps({**spec, "items": ["one", "replacement"]}))
+        spec = {"description": "Review", "prompt_template": "Inspect {{item}}.", "items": ["one", "two"]}
+        changed = {**spec, "items": ["one", "replacement"]}
+        submission = OperatorSubmission.bind(workspace, request, spec, None)
+        if inline:
+            jobs = ProcessJobs(journal, workspace, "owner")
+            binding = {"batch": submission.batch, "sha256": submission.sha256}
+            job_id = uuid4().hex
+            with monkeypatch.context() as mock:
+                mock.setattr("wairu.sessions.process_jobs.subprocess.Popen",
+                             lambda *_a, **_kw: SimpleNamespace(wait=lambda: None))
+                jobs.start(["/bin/true"], job_id=job_id, swarm_review=binding, swarm_input=spec)
+            with pytest.raises(JobError, match="running job"):
+                jobs.swarm_input(job_id, binding=binding)
+            assert jobs.begin(job_id) is not None
+            assert jobs.swarm_input(job_id, binding=binding) == spec
+            with pytest.raises(JobError, match="in this scope"):
+                ProcessJobs(journal, workspace, "other").swarm_input(job_id, binding=binding)
+            with jobs.journal.transaction(write=True) as db:
+                db.execute("UPDATE local_jobs SET swarm_input=? WHERE id=?", (json.dumps(changed), job_id))
+            arguments = ["--local-job", job_id, "--local-owner", "owner"]
+            error = "inline swarm assignments differ"
+        else:
+            manifest = tmp_path / "review.json"
+            manifest.write_text(json.dumps(changed))
+            arguments = ["--manifest", str(manifest)]
+            error = "manifest changed after launch"
         result = subprocess.run(
-            [str(entry), "--config", str(tmp_path / "wairu.toml"), "swarm", "run", "--manifest", str(manifest),
-             "--request-id", request, "--expected-submission", admission.sha256],
+            [str(entry), "--config", str(tmp_path / "wairu.toml"), "swarm", "run", *arguments,
+             "--request-id", request, "--expected-submission", submission.sha256],
             cwd=tmp_path, env=env, capture_output=True, text=True, timeout=25,
         )
-        assert result.returncode == 2 and "manifest changed after launch" in " ".join(result.stderr.split())
-        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        assert result.returncode == 2 and error in " ".join(result.stderr.split())
         assert not journal.path.exists() and not script.requests
 
 
@@ -314,6 +344,35 @@ def test_launch_carries_the_effective_budget_and_pins_a_namespaced_model(tmp_pat
     submission = OperatorSubmission.bind(str(tmp_path.resolve()), request, canonical, effective)
     assert f"--expected-submission={submission.sha256}" in argv
     assert options["swarm_review"] == {"batch": submission.batch, "sha256": submission.sha256}
+
+
+def test_inline_launch_uses_exact_tasks_and_does_not_put_them_in_process_arguments(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    calls = []
+
+    def start(store, argv, **options):
+        calls.append((argv, options))
+        return {"job_id": options["job_id"]}
+
+    monkeypatch.setattr(ProcessJobs, "start", start)
+    request = uuid4().hex
+    args = (f"--request-id {request} --task 'Inspect 実装' --task 'Check 検証' "
+            "--model openrouter:thinkingmachines/inkling-2-mini --model deepseek:deepseek-chat")
+    for _ in range(2):
+        launch_operator_swarm(args, owner="owner", config_path=None, inherited_budget="review-budget")
+    assert calls[0] == calls[1]
+    argv, options = calls[0]
+    assert all("Inspect" not in part and "Check" not in part for part in argv)
+    assert options["swarm_input"] == {
+        "description": "Operator review", "prompt_template": "{{item}}", "items": ["Inspect 実装", "Check 検証"],
+        "member_models": ["openrouter/thinkingmachines/inkling-2-mini", "deepseek/deepseek-chat"],
+    }
+    assert f"--local-job={options['job_id']}" in argv and "--budget=review-budget" in argv
+    with pytest.raises(ValueError, match="per fresh item"):
+        launch_operator_swarm(f"{args} --model deepseek:deepseek-chat", owner="owner", config_path=None,
+                              inherited_budget=None)
+    assert len(calls) == 2
 
 
 async def test_local_job_label_does_not_authorize_swarm_results(tmp_path, monkeypatch):

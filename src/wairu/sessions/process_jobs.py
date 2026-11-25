@@ -43,6 +43,7 @@ START_GRACE = 10
 MAX_ACTIVE = 4
 MAX_JOB_WAIT_SECONDS = 10
 COMPLETION_LIMIT = 24
+MAX_SWARM_INPUT_BYTES = 16 * 1024
 ACTIVE_JOB_STATES = frozenset(("queued", "running", "stopping"))
 _ID = re.compile(r"[a-f0-9]{32}")
 _ACTIVE = frozenset(("queued", "running"))
@@ -97,7 +98,7 @@ class ProcessJobs:
                         stdout_bytes INTEGER NOT NULL DEFAULT 0, stderr_bytes INTEGER NOT NULL DEFAULT 0,
                         foreground_turn TEXT, detached_at REAL,
                         detach_after_seconds INTEGER NOT NULL DEFAULT 0, detach_reason TEXT,
-                        terminal INTEGER NOT NULL DEFAULT 0, swarm_review TEXT
+                        terminal INTEGER NOT NULL DEFAULT 0, swarm_review TEXT, swarm_input TEXT
                     ) WITHOUT ROWID
                 """)
                 columns = {row["name"] for row in db.execute("PRAGMA table_info(local_jobs)")}
@@ -113,6 +114,8 @@ class ProcessJobs:
                     db.execute("ALTER TABLE local_jobs ADD COLUMN terminal INTEGER NOT NULL DEFAULT 0")
                 if "swarm_review" not in columns:
                     db.execute("ALTER TABLE local_jobs ADD COLUMN swarm_review TEXT")
+                if "swarm_input" not in columns:
+                    db.execute("ALTER TABLE local_jobs ADD COLUMN swarm_input TEXT")
                 db.execute("""
                     CREATE INDEX IF NOT EXISTS local_jobs_scope ON local_jobs(workspace, owner, created DESC, id)
                 """)
@@ -210,7 +213,7 @@ class ProcessJobs:
 
     def start(
         self, argv, *, cwd=".", label="", timeout_seconds=1800, blocked=(), job_id=None,
-        foreground_turn=None, detach_after_seconds=0, terminal=False, swarm_review=None,
+        foreground_turn=None, detach_after_seconds=0, terminal=False, swarm_review=None, swarm_input=None,
     ):
         if os.name != "posix":
             raise JobError("Persistent local jobs require POSIX process groups")
@@ -225,6 +228,12 @@ class ProcessJobs:
                     or not isinstance(swarm_review["sha256"], str) or not re.fullmatch(r"[a-f0-9]{64}", swarm_review["sha256"])):
                 raise JobError("Invalid background swarm binding")
             swarm_review = json.dumps(swarm_review, sort_keys=True)
+        if swarm_input is not None:
+            if swarm_review is None or not isinstance(swarm_input, dict):
+                raise JobError("Inline assignments require a bound background swarm")
+            swarm_input = json.dumps(swarm_input, ensure_ascii=False, allow_nan=False)
+            if len(swarm_input.encode()) > MAX_SWARM_INPUT_BYTES:
+                raise JobError("Inline assignments must fit within 16 KiB. Use --manifest for larger reviews.")
         if (not isinstance(argv, list) or not 1 <= len(argv) <= 128
                 or any(not isinstance(part, str) or "\0" in part for part in argv) or not argv[0]):
             raise JobError("Supply a nonempty executable and argument array")
@@ -253,8 +262,9 @@ class ProcessJobs:
             if previous:
                 row = self._row(db, job_id)
                 if (row["argv"], row["cwd"], row["label"], row["seconds"], row["foreground_turn"],
-                    row["detach_after_seconds"], row["terminal"], row["swarm_review"]) != (
-                    args, requested, label, timeout_seconds, foreground_turn, detach_after_seconds, terminal, swarm_review,
+                    row["detach_after_seconds"], row["terminal"], row["swarm_review"], row["swarm_input"]) != (
+                    args, requested, label, timeout_seconds, foreground_turn, detach_after_seconds, terminal,
+                    swarm_review, swarm_input,
                 ):
                     raise JobError("The job ID already refers to different arguments")
                 return self._admission(row)
@@ -271,10 +281,10 @@ class ProcessJobs:
                 raise JobError(f"This workspace already has {MAX_ACTIVE} active local jobs")
             db.execute("""INSERT INTO local_jobs (
                             id,workspace,owner,argv,cwd,label,seconds,state,created,foreground_turn,
-                            detach_after_seconds,terminal,swarm_review
-                          ) VALUES (?,?,?,?,?,?,?,'queued',?,?,?,?,?)""",
+                            detach_after_seconds,terminal,swarm_review,swarm_input
+                          ) VALUES (?,?,?,?,?,?,?,'queued',?,?,?,?,?,?)""",
                        (job_id, self.workspace, self.owner, args, requested, label, timeout_seconds,
-                        time.time(), foreground_turn, detach_after_seconds, terminal, swarm_review))
+                        time.time(), foreground_turn, detach_after_seconds, terminal, swarm_review, swarm_input))
         try:
             proc = subprocess.Popen(
                 [sys.executable, "-P", "-m", "wairu.sessions.job_worker", str(self.journal.path.parent), job_id],
@@ -357,6 +367,20 @@ class ProcessJobs:
                 """, (self.workspace, self.owner, batch, digest)).fetchone() is not None
         except FileNotFoundError:
             return False
+
+    def swarm_input(self, job_id, *, binding):
+        """Load the exact assignments for a scoped supervisor admission."""
+        if self.owner and isinstance(job_id, str) and _ID.fullmatch(job_id):
+            try:
+                with self._db() as db:
+                    row = self._row(db, job_id)
+                    if ("swarm_input" in row.keys() and row["swarm_input"] is not None
+                            and row["state"] == "running" and not row["cancel_requested"]
+                            and row["swarm_review"] is not None and json.loads(row["swarm_review"]) == binding):
+                        return json.loads(row["swarm_input"])
+            except FileNotFoundError:
+                pass
+        raise JobError("No matching inline swarm input is available for this running job")
 
     def inspect_many(self, job_ids):
         try:
