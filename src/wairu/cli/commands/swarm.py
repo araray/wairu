@@ -120,11 +120,12 @@ async def _coordinate_operator(
         preset = await asyncio.to_thread(resolve_swarm_preset, settings.get("swarm", {}), runtime, preset_selector)
         routes, _ = preset_grants(worker_profiles(preset))
     provider, model = bootstrap_route(routes)
+    grants = [route if isinstance(route, str) else route.grant for route in routes]
     try:
         client = await _create_llmcore(options.get("config_path"), provider, model, grimoire_instance=runtime.grimoire)
         try:
             swarm = await operator_swarm(
-                client, journal, workspace, config, runtime, routes=routes, budget=budget,
+                client, journal, workspace, config, runtime, routes=grants, budget=budget,
                 roles=roles or None, worker_preset=preset,
                 reader_grants=reader_grants,
             )
@@ -243,8 +244,8 @@ def resume_swarm(
     reviewed_at: int | None = typer.Option(None, "--at", min=1, hidden=True),
 ) -> None:
     """Recover a manifest-submitted batch from its saved route, role and reader scope."""
-    from wairu.sessions.swarm_retry import retry_candidate
-    from wairu.sessions.swarm_routes import operator_recovery_routes
+    from wairu.sessions.swarm_retry import retry_candidate, select_retry_members
+    from wairu.sessions.swarm_routes import OPERATOR_REPLAY_SCOPE, operator_recovery_routes
 
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
@@ -278,12 +279,18 @@ def resume_swarm(
             ))
             typer.echo(json.dumps(report))
             return
+        if restart and not member:
+            raise ValueError("A fresh worker restart requires individual --member selections")
         recovering_preset = "worker_preset" in opening
-        routes = [route.grant for route in operator_recovery_routes(opening)]
+        selected = select_retry_members(roster, member or None, retry_unknown)
+        ordinals = [row["ordinal"] for row in selected]
+        routes = operator_recovery_routes(opening, selected)
+        if opening.get("worker_replay_scope") != OPERATOR_REPLAY_SCOPE:
+            routes = [route.grant for route in routes]
 
         async def recover(swarm):
-            return await swarm.resume(batch, generation=generation, members=member or None,
-                                      retry_unknown=retry_unknown, restart=restart, reviewed_at=reviewed_at)
+            return await swarm.resume(batch, generation=generation, members=ordinals,
+                                      retry_unknown=retry_unknown, restart=restart, reviewed_at=roster["through_seq"])
 
         result = asyncio.run(_coordinate_operator(
             ctx, journal, workspace, routes, opening.get("budget_id"), recover,

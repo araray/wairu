@@ -89,6 +89,7 @@ class RecordedWorker:
     nested_peers: int | None = None
     nested_peer_group: str | None = None
     nested_peer_wakes: int | None = None
+    scoped_replay: bool = False
 
     @property
     def review_depth(self) -> int:

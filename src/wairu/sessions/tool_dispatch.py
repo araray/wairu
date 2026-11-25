@@ -159,7 +159,7 @@ from wairu.sessions.swarm_streams import (
     RecordedWorkerTurn,
     observed_worker_provider_usage,
 )
-from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError
+from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError, worker_replay_config
 from wairu.sessions.swarm_scheduling import MemberSchedule
 from wairu.sessions.tool_artifacts import (
     MODEL_SPILL_MINIMUM,
@@ -3765,13 +3765,16 @@ class ToolDispatcher:
                                  or not (continuation or options.get("required_tool_result_ids")))
         ):
             return None
+        config = {key: self._llmcore.config.get(key, {}) for key in
+                  ("providers", "routing", "context_management", "llmcore")}
+        if isinstance(receipts, RecordedWorkerTurn) and receipts.worker.scoped_replay:
+            config = worker_replay_config(config, receipts.worker.route)
         return contract_digest({
             "input": request_fingerprint(request, runtime, options),
             "history": initial if initial is not None else previous["history"],
             "tools": [tool.model_dump(mode="json") for tool in options.get("tools") or ()],
             "route": [options.get("provider"), options.get("model")],
-            "config": {key: self._llmcore.config.get(key, {}) for key in
-                       ("providers", "routing", "context_management", "llmcore")},
+            "config": config,
             "handoff": receipts.active_handoff,
             "context_retry": (receipts.context_retry or {}).get("sequence"),
         })

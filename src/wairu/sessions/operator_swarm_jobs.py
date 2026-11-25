@@ -152,7 +152,7 @@ def queue_swarm_retry(jobs, batch, generation, members, retry_unknown, request, 
         raise ValueError("Stale swarm cursor or generation. Inspect the current roster before retrying.")
     if not coordinator_available(journal, workspace, batch):
         raise ValueError("This swarm still has an active coordinator")
-    select_retry_members(roster, members, retry_unknown)
-    require_detached_credentials(credential_session, lambda: operator_recovery_routes(opening))
+    selected = select_retry_members(roster, members, retry_unknown)
+    require_detached_credentials(credential_session, lambda: operator_recovery_routes(opening, selected))
     job = jobs.start(argv, label=label, timeout_seconds=seconds, job_id=job_id)
     return {"batch_id": batch, "job_id": job["job_id"], "state": "queued"}

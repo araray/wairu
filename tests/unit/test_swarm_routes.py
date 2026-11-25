@@ -5,7 +5,16 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError, manifest_routes
+from wairu.sessions.coding_pool import CodingPool
+from wairu.sessions.swarm_routes import (
+    OPERATOR_REPLAY_SCOPE,
+    MemberRoute,
+    RouteEvidenceError,
+    manifest_routes,
+    operator_recovery_routes,
+    worker_replay_config,
+)
+from wairu.sessions.swarm_submissions import bootstrap_route
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
 
@@ -17,6 +26,37 @@ def test_historical_swarm_route_receipts():
         manifest_routes({"version": 2, "items": items, "member_routes": [record, record]})
         == [MemberRoute("cfg/org/model:1", "adapter")] * 2
     )
+
+
+def test_selected_retry_routes_preserve_legacy_bootstrap_order():
+    first = MemberRoute("original/alpha", "adapter", "original")
+    second = MemberRoute("review/org/beta:2", "adapter", "review")
+    opening = {"version": 2, "items": ["first", "retry"], "member_routes": [first.record(), second.record()]}
+    selected = {"ordinal": 2, "requested_route": second.record()}
+    assert operator_recovery_routes(opening, [selected]) == [first, second]
+    scoped = operator_recovery_routes({**opening, "worker_replay_scope": OPERATOR_REPLAY_SCOPE}, [selected])
+    assert scoped == [second]
+    assert bootstrap_route(scoped) == ("review", "org/beta:2")
+
+
+def test_pool_only_retry_bootstraps_from_a_saved_offer():
+    pool = CodingPool("reviews", [{"instance": "review-pool", "model": "org/model"}], "saved-policy")
+    assert bootstrap_route([pool]) == ("review-pool", "org/model")
+
+
+def test_worker_retry_binds_selected_provider_and_shared_context_settings():
+    route = MemberRoute("review/org/beta:2", "adapter", "review")
+    config = {"llmcore": {"default_provider": "original", "default_model": "alpha", "mode": "chat"},
+              "providers": {"original": {"key_ref": "source"}, "review": {"thinking": "disabled"}},
+              "context_management": {"max_context_tokens": 4000}, "routing": {"enabled": True}}
+    switched = {**config, "llmcore": {**config["llmcore"], "default_provider": "review", "default_model": "org/beta:2"},
+                "providers": {"review": config["providers"]["review"]}}
+    original = worker_replay_config(config, route)
+    assert worker_replay_config(switched, route) == original
+    changed_route = {**switched, "providers": {"review": {"thinking": "enabled"}}}
+    assert worker_replay_config(changed_route, route) != original
+    changed_context = {**switched, "context_management": {"max_context_tokens": 2000}}
+    assert worker_replay_config(changed_context, route) != original
 
 
 def test_inherited_routes_require_one_matching_configured_parent():

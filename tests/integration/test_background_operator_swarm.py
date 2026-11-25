@@ -38,13 +38,13 @@ from wairu.sessions.swarm_submissions import (
 from wairu.sessions.tasks import ConversationTasks
 
 
-def _session_only_reviewer(monkeypatch, profile, journal, base):
-    settings = {"type": "deepseek", "base_url": f"{base}/v1"}
-    monkeypatch.setattr(credentials, "_provider_settings", lambda _session: {"deepseek": settings})
+def _session_only_reviewer(monkeypatch, profile, journal, base, *, instance="deepseek", endpoint="/v1"):
+    settings = {"type": "deepseek", "base_url": f"{base}{endpoint}"}
+    monkeypatch.setattr(credentials, "_provider_settings", lambda _session: {instance: settings})
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     monkeypatch.delenv("DEEPSEEK_BASE_URL", raising=False)
     keys = credentials.SessionProviderKeys()
-    keys.put(credentials._binding("deepseek", "deepseek", settings), "fixture-session-reviewer")
+    keys.put(credentials._binding(instance, "deepseek", settings), "fixture-session-reviewer")
     return SimpleNamespace(session_id="owner", config_path=profile, _session_provider_keys=keys,
                            _swarm=SimpleNamespace(journal=journal))
 
@@ -526,7 +526,8 @@ def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_p
     manifest = tmp_path / "reviews.json"
     manifest.write_text(json.dumps({
         "description": "Background recovery", "prompt_template": "Inspect {{item}} for review.",
-        "items": ["alpha.txt", "beta.txt"], "model": f"deepseek/{replacement.MODEL}",
+        "items": ["alpha.txt", "beta.txt"],
+        "member_models": [f"deepseek/{replacement.MODEL}", f"review-plain/{replacement.MODEL}"],
         "member_roles": [ROLE, None],
     }))
     retry_started, release_retry = threading.Event(), threading.Event()
@@ -545,7 +546,7 @@ def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_p
 
             return hold_retry
 
-    script = BackgroundReviews(named=False)
+    script = BackgroundReviews(named=True)
 
     def wait_until(read, seconds=25):
         deadline = time.monotonic() + seconds
@@ -559,6 +560,9 @@ def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_p
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1",
                    TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
         profile = tmp_path / "wairu.toml"
+        with profile.open("a") as config:
+            config.write(f'\n[providers.review-plain]\ntype="deepseek"\napi_key="{replacement.KEY}"\n'
+                         f'base_url="{base}/plain/v1"\ndefault_model="{replacement.MODEL}"\nthinking="disabled"\n')
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         owner, other = (ConversationTasks(journal, tmp_path, name, name, config_path=profile)
                         for name in ("owner", "other"))
@@ -596,15 +600,25 @@ def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_p
                 with pytest.raises(ValueError, match="No matching background swarm"):
                     retry_operator_swarm(f"{batch} --generation 1 --member 2 --retry-unknown", owner=other.conversation,
                                          config_path=profile)
-                credential_session = _session_only_reviewer(env_mock, profile, journal, base)
+                credential_session = _session_only_reviewer(
+                    env_mock, profile, journal, base, instance="review-plain", endpoint="/plain/v1",
+                )
                 guarded_tasks = ConversationTasks.for_session(credential_session)
-                with pytest.raises(ValueError, match="/auth save deepseek"):
+                with pytest.raises(ValueError, match="/auth save review-plain"):
                     guarded_tasks.retry_worker(target, uuid4().hex)
-                with pytest.raises(ValueError, match="/auth save deepseek"):
+                with pytest.raises(ValueError, match="/auth save review-plain"):
                     asyncio.run(operator_swarm_command(
                         credential_session, "retry", f"{batch} --generation 1 --member 2 --retry-unknown",
                     ))
+                sibling_session = _session_only_reviewer(env_mock, profile, journal, base)
+                sibling_tasks = ConversationTasks.for_session(sibling_session)
+                env_mock.setattr(sibling_tasks.jobs, "start", lambda _argv, *, job_id, **_opts: {"job_id": job_id})
+                assert sibling_tasks.retry_worker(target, uuid4().hex)["state"] == "queued"
             assert len(jobs.list()) == 1 and len(script.requests) == 4
+            profile.write_text(profile.read_text().replace(
+                f'[providers.deepseek]\napi_key="{replacement.KEY}"',
+                '[providers.deepseek]\napi_key_env_var="OFFLINE_SWARM_SETTLED_KEY"',
+            ))
 
             if backend == "avui":
                 peer.send(b"/tasks\r")

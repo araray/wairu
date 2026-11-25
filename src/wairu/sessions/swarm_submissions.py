@@ -10,6 +10,7 @@ from copy import copy
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.journal import UninitializedJournal, contract_digest
 from wairu.sessions.swarm_continuations import (
     continuation_records,
@@ -17,7 +18,14 @@ from wairu.sessions.swarm_continuations import (
     current_member,
     member_ref,
 )
-from wairu.sessions.swarm_routes import MemberRoute, manifest_routes, pool_grant, split_route
+from wairu.sessions.swarm_routes import (
+    OPERATOR_REPLAY_SCOPE,
+    MemberRoute,
+    manifest_routes,
+    pinned_route,
+    pool_grant,
+    split_route,
+)
 
 _FIELDS = {
     "description", "prompt_template", "items", "resume_agent_ids",
@@ -157,6 +165,12 @@ def valid_reader_grants(workspace, readers):
 
 
 def operator_admission(body, workspace):
+    if "worker_replay_scope" in body and (
+        type(body["worker_replay_scope"]) is not int or body["worker_replay_scope"] != OPERATOR_REPLAY_SCOPE
+        or not isinstance(body.get("operator_submission"), dict) or body["operator_submission"].get("version") not in (1, 3)
+        or not (routes := manifest_routes(body)) or not all(pinned_route(route) for route in routes)
+    ):
+        raise ValueError("Invalid route-scoped worker replay admission")
     if "operator_submission" not in body:
         return None
     marker = body["operator_submission"]
@@ -336,5 +350,14 @@ async def operator_swarm(client, journal, workspace, config, runtime, *, routes,
 
 def bootstrap_route(routes):
     """Use an admitted native route to initialize llmcore without sending a request."""
-    direct = [split_route(route) for route in routes if not pool_grant(route)]
-    return direct[0] if direct else (None, None)
+    pooled = None
+    for route in routes:
+        if isinstance(route, MemberRoute):
+            return route.instance or split_route(route.grant)[0], route.model
+        if isinstance(route, CodingPool):
+            if pooled is None:
+                offer = route.offers[0]
+                pooled = offer["instance"], offer["model"]
+        elif not pool_grant(route):
+            return split_route(route)
+    return pooled or (None, None)

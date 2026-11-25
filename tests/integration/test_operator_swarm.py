@@ -191,7 +191,18 @@ def test_operator_swarm_reuses_submission_and_recovers_only_the_selected_worker(
         assert "in this workspace" in cli("resume", batch, "--generation", "1", ok=False, cwd=tmp_path)
         assert len(script.requests) == before
 
-        after = cli("resume", batch, "--generation", "1", "--member", "2", "--retry-unknown")
+        if named:
+            # The first preset route served the completed sibling. Its key is
+            # unavailable in this host, while the selected route is unchanged.
+            config.write_text(no_preset.replace(
+                f'[providers.deepseek]\napi_key="{fixture.KEY}"',
+                '[providers.deepseek]\napi_key_env_var="OFFLINE_SWARM_SETTLED_KEY"',
+            ))
+        try:
+            after = cli("resume", batch, "--generation", "1", "--member", "2", "--retry-unknown")
+        finally:
+            if named:
+                config.write_text(no_preset)
         assert after["generation"] == 2 and after["state"] == "completed"
         assert after["members"][0] == first["members"][0]
         assert after["members"][1]["result"]["summary"] == "Verified beta.txt."

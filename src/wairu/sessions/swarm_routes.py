@@ -12,6 +12,7 @@ from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.journal import contract_digest
 
 SWARM_POOL_VERSION = 5
+OPERATOR_REPLAY_SCOPE = 1
 
 class RouteEvidenceError(ValueError):
     """A completion lacks the route evidence required for its tool calls and answer."""
@@ -144,11 +145,26 @@ def manifest_routes(opened: dict) -> list[WorkerRoute | None]:
     return routes
 
 
-def operator_recovery_routes(opening: dict) -> list[WorkerRoute]:
-    """Keep the original preset route order for the worker request fingerprint."""
+def operator_recovery_routes(opening: dict, selected: list[dict]) -> list[WorkerRoute]:
+    """Use the original bootstrap for batches with whole-configuration pins."""
+    if opening.get("worker_replay_scope") == OPERATOR_REPLAY_SCOPE:
+        return [read_member_route(member["requested_route"]) for member in selected]
     if "worker_preset" in opening:
         return [read_member_route(route) for route in opening["worker_preset_routes"]]
     return [route for route in manifest_routes(opening) if route is not None]
+
+
+def worker_replay_config(config: dict, route: WorkerRoute) -> dict:
+    """Bind model, provider and shared request settings for a pinned worker."""
+    instances = {offer["instance"] for offer in route.offers} if isinstance(route, CodingPool) else {route.instance}
+    return {
+        **config,
+        "providers": {name: value for name, value in config["providers"].items() if name.lower() in instances},
+        "llmcore": {key: value for key, value in config["llmcore"].items()
+                    if key not in {"default_provider", "default_model"}},
+        "worker_route": route.record(),
+        "worker_replay_scope": OPERATOR_REPLAY_SCOPE,
+    }
 
 
 class RoutedWorkerSlots:

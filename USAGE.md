@@ -1337,6 +1337,9 @@ fails. `swarm resume` reads the admitted workers from the journal, including
 when the preset catalog has changed. Inspect the current `generation` and
 select unfinished members explicitly or use `--failed`. `--retry-unknown`
 authorizes a retry when a previous request may already have reached the provider.
+New swarms with pinned routes check the selected workers' configured instances
+and destinations. A selected pool retains its original route offers. Older
+recordings may require the provider configuration that was active at launch.
 
 To give one settled operator reviewer a new assignment, copy its `agent_id`
 from the roster and run this from the same workspace.

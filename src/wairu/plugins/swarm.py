@@ -70,7 +70,14 @@ from wairu.sessions.swarm_roles import (
     worker_info,
 )
 from wairu.sessions.swarm_routes import (
-    SWARM_POOL_VERSION, MemberRoute, WorkerRoute, pinned_route, pool_grant, read_member_route, split_route,
+    OPERATOR_REPLAY_SCOPE,
+    SWARM_POOL_VERSION,
+    MemberRoute,
+    WorkerRoute,
+    pinned_route,
+    pool_grant,
+    read_member_route,
+    split_route,
 )
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.swarm_streams import (
@@ -1257,6 +1264,7 @@ class LocalSwarm:
                     wake=bool(_wake_request), native_wakes=bool(wake_tools), broadcast=bool(group), tree_wakes=tree_wakes,
                 ) if steering else None
                 route_records = [route.record() if route else None for route in routes]
+                scoped_replay = bool(_operator_submission and not tower_launch and routes and all(map(pinned_route, routes)))
                 nested = {}
                 if nested_limit or nested_parent:
                     nested["nested_reader_catalog"] = reader_catalog(scoped)
@@ -1317,6 +1325,7 @@ class LocalSwarm:
                         **({"wake_ancestry": wake_scope} if wake_scope else {}),
                         **({"parent_effect": _parent_effect} if _parent_effect else {}),
                         **({"operator_submission": _operator_submission.record()} if _operator_submission else {}),
+                        **({"worker_replay_scope": OPERATOR_REPLAY_SCOPE} if scoped_replay else {}),
                         **preset_admission,
                         **({"worker_checkpoint": worker_checkpoint} if worker_checkpoint else {}),
                         **({"worker_compaction": compaction, "worker_compaction_binding": contract_digest(compaction)}
@@ -1357,6 +1366,7 @@ class LocalSwarm:
                     budget_id=budget_id,
                     stream_origins=dict.fromkeys(ordinals, receipt.generation) if guarded or worker_checkpoint else None,
                     buffered_checkpoint=bool(worker_checkpoint),
+                    scoped_replay=scoped_replay,
                     worker_compaction=compaction,
                     nested_reviewers=nested.get("nested_reviewers"),
                     nested_depth=nested.get("nested_depth"),
@@ -1719,6 +1729,7 @@ class LocalSwarm:
                         for m in selected
                     } if guarded or checkpoint else None,
                     buffered_checkpoint=bool(checkpoint),
+                    scoped_replay=manifest.get("worker_replay_scope") == OPERATOR_REPLAY_SCOPE,
                     worker_compaction=manifest.get("worker_compaction"),
                     nested_reviewers=manifest.get("nested_reviewers"),
                     nested_depth=manifest.get("nested_depth"),
@@ -2019,6 +2030,7 @@ class LocalSwarm:
         budget_id: str | None = None,
         stream_origins: dict[int, int] | None = None,
         buffered_checkpoint: bool = False,
+        scoped_replay: bool = False,
         worker_compaction=None,
         nested_reviewers: int | None = None,
         nested_depth: int | None = None,
@@ -2136,6 +2148,7 @@ class LocalSwarm:
                     nested_peers=nested_peers,
                     nested_peer_group=nested_peer_group,
                     nested_peer_wakes=nested_peer_wakes,
+                    scoped_replay=scoped_replay,
                 )
                 for ordinal, route, prefix in zip(
                     ordinals, routes or [None] * len(items), histories or [history] * len(items), strict=True,
