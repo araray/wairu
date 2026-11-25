@@ -2669,11 +2669,12 @@ the buffered request size before transport, the HTTP status, observed response
 bytes and whether the HTTP reader reached end of body. It keeps a captured
 prefix visible when an interrupted attempt has no terminal observation.
 
-The OpenAI adapter records both Chat Completions and Responses over the SDK and
-direct HTTP transports. DeepSeek and Kimi record native Chat Completions. Kimi
-parameter negotiation appears as separate HTTP exchanges under the same provider
-attempt. Other paths still provide semantic traces with their HTTP coverage
-marked unavailable or unsupported.
+The OpenAI adapter records Chat Completions and Responses over the SDK and
+direct HTTP transports. OpenRouter Chat Completions works with the
+OpenAI-compatible SDK, direct HTTP and the native OpenRouter SDK. DeepSeek and
+Kimi record native Chat Completions. Kimi parameter negotiation appears as
+separate HTTP exchanges under the same provider attempt. Other paths still
+provide semantic traces with their HTTP coverage marked unavailable or unsupported.
 
 The private trace shows the endpoint family, byte counts, timings, keyed body
 fingerprints, and a fixed response content coding category when observed. A new

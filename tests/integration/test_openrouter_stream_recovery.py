@@ -1,14 +1,22 @@
 """Run the installed recorded Lite loop against OpenRouter-shaped SSE."""
 
 import json
+import subprocess
 import sys
+import time
 from functools import partial
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Event, Lock, Thread
 
 import pytest
 
 from benchmarks import replacement
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.trace import inspect_trace
+from wairu.sessions.trace_bodies import inspect_http_body
+from wairu.sessions.trace_export import export_shareable_trace
+from wairu.sessions.trace_http import inspect_http
 
 MODEL = "google/gemini-3.5-flash"
 
@@ -123,11 +131,14 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
     provider = "gateway" if fault else "openrouter"
     effort = None if fault else "high"
     script = OpenRouterCodingScript(workspace, backend, effort)
+    captures = tmp_path / "traces"
+    captures.mkdir()
 
     with replacement.serve(script) as endpoint:
         env, profile = configure(tmp_path, endpoint, provider, backend)
         argv = [str(entry), "--config", str(profile)]
-        with Peer([*argv, "run", "--session", "owner"], env, workspace, 90, tmp_path / "before.log") as peer:
+        launch = [*argv, "run", "--session", "owner", "--trace-dir", str(captures), "--trace-http"]
+        with Peer(launch, env, workspace, 90, tmp_path / "before.log") as peer:
             peer.terminal(b"Enter sends")
             selection = f"/model {provider}:{MODEL}" + (f" --effort {effort}" if effort else "")
             peer.send((selection + "\r").encode())
@@ -162,6 +173,25 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
     assert script.failures == []
     assert [request["path"] for request in script.requests] == ["/v1/chat/completions"] * (2 if fault else 4)
     assert all(b"opaque-fixture-" not in log.read_bytes() for log in tmp_path.glob("*.log"))
+    [capture] = captures.glob("*.jsonl")
+    evidence = inspect_trace(capture)
+    assert len(evidence["provider_attempts"]) == 2
+    for selector in ("1", "2"):
+        http = inspect_http(evidence, selector)
+        assert http["status"] == "observed"
+        [exchange] = http["exchanges"]
+        assert exchange["request"]["endpoint"] == "chat_completions"
+        assert exchange["request"]["byte_count"] > 0
+        assert exchange["response"]["status_code"] == 200
+        assert exchange["response"]["byte_count"] > 0
+        assert exchange["response"]["state"] in ("eof", "closed")
+    private = capture.read_bytes()
+    assert all(value not in private for value in (b"opaque-fixture-", replacement.KEY.encode(), replacement.PROMPT.encode()))
+    assert "http_bodies" not in evidence
+    portable = tmp_path / "portable.json"
+    export_shareable_trace(capture, portable)
+    public = portable.read_bytes()
+    assert all(value not in public for value in (b'"byte_count"', b'"fingerprint"', b'"endpoint"'))
     journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
     [turn] = journal.streams(str(workspace), "coding")
     events = journal.events(str(workspace), "coding", turn["id"])
@@ -176,6 +206,162 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
     else:
         assert settled == ["tool_calls"] * 3 + ["stop"]
         assert executions.read_text().splitlines() == ["verified"]
+
+
+def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    pytest.importorskip("openrouter")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    answer = "Receiving the first fragment."
+    frame = {"id": "gen-held", "object": "chat.completion.chunk", "created": 1, "model": MODEL, "choices": [
+        {"index": 0, "delta": {"role": "assistant", "content": answer}, "finish_reason": None},
+    ]}
+    prefix = f"data: {json.dumps(frame)}\n\n".encode()
+    release = Event()
+    requests = []
+
+    class HeldResponse(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            requests.append((self.path, len(body), json.loads(body).get("stream")))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(prefix) + len(b"data: [DONE]\n\n")))
+            self.end_headers()
+            self.wfile.write(prefix)
+            self.wfile.flush()
+            release.wait(30)
+
+    workspace = tmp_path / "checkout"
+    replacement.seed(workspace)
+    captures = tmp_path / "traces"
+    captures.mkdir()
+    with ThreadingHTTPServer(("127.0.0.1", 0), HeldResponse) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.start()
+        try:
+            monkeypatch.setattr(replacement, "MODEL", MODEL)
+            env, profile = configure(tmp_path, f"http://127.0.0.1:{server.server_port}", "openrouter", "native")
+            launch = [str(entry), "--config", str(profile), "run", "--session", "owner",
+                      "--provider", "openrouter", "--model", MODEL, "--trace-dir", str(captures),
+                      "--trace-http-bodies", "1"]
+            with monkeypatch.context() as workspace_environment, Peer(
+                launch, env, workspace, 60, tmp_path / "held.log",
+            ) as peer:
+                workspace_environment.chdir(workspace)
+                workspace_environment.setenv("HOME", env["HOME"])
+                workspace_environment.setenv("XDG_DATA_HOME", env["XDG_DATA_HOME"])
+                peer.terminal(b"Enter sends")
+                peer.send(replacement.PROMPT.encode() + b"\r")
+                peer.terminal(answer.encode())
+                [capture] = captures.glob("*.jsonl")
+                deadline = time.monotonic() + 5
+                while True:
+                    trace = inspect_trace(capture)
+                    if trace["provider_attempts"]:
+                        exchanges = inspect_http(trace, "1")["exchanges"]
+                        if (exchanges and exchanges[0]["samples"]
+                                and inspect_http_body(capture, "1", 1, "request")["state"] == "complete"):
+                            break
+                    assert peer.process.poll() is None and time.monotonic() < deadline
+                    time.sleep(0.01)
+                peer.kill()
+        finally:
+            release.set()
+            server.shutdown()
+            thread.join()
+
+    [capture] = captures.glob("*.jsonl")
+    report = inspect_trace(capture)
+    assert not report["closed"]
+    [exchange] = inspect_http(report, "1")["exchanges"]
+    assert requests == [("/v1/chat/completions", exchange["request"]["byte_count"], True)]
+    assert exchange["response"]["status_code"] == 200
+    assert exchange["response"]["state"] == "unconfirmed"
+    assert exchange["response"]["byte_count"] == len(prefix)
+    assert "fingerprint" not in exchange["response"]
+
+    with monkeypatch.context() as workspace_environment:
+        workspace_environment.chdir(workspace)
+        workspace_environment.setenv("HOME", env["HOME"])
+        workspace_environment.setenv("XDG_DATA_HOME", env["XDG_DATA_HOME"])
+        assert inspect_http_body(capture, "1", 1, "request")["state"] == "complete"
+        assert inspect_http_body(capture, "1", 1, "response")["state"] == "unsealed"
+
+
+@pytest.mark.parametrize("status", [200, 400, 503])
+def test_native_openrouter_trace_records_buffered_http_status(tmp_path, monkeypatch, status):
+    pytest.importorskip("openrouter")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.setattr(replacement, "MODEL", MODEL)
+
+    class BufferedResponse:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests = []
+            self.failures = []
+
+        def answer(self, body):
+            if body.get("stream"):
+                raise ValueError("Expected one buffered request")
+            if status == 400 or (status == 503 and len(self.requests) == 1):
+                return replacement.HttpFailure(status, {"code": status, "message": "Rejected fixture request"})
+            return "Buffered fixture response."
+
+    capture = tmp_path / "buffered.jsonl"
+    script = BufferedResponse()
+    with replacement.serve(script) as endpoint:
+        env, profile = configure(tmp_path, endpoint, "openrouter", "native")
+        text_response = replacement.completion
+
+        def native_buffered_response(body, answer):
+            mime, raw = text_response(body, answer)
+            return mime, json.dumps({**json.loads(raw), "system_fingerprint": "fixture"})
+
+        monkeypatch.setattr(replacement, "completion", native_buffered_response)
+        command = [str(entry), "--config", str(profile), "--engine", "lite",
+                   "--provider", "openrouter", "--model", MODEL, "--trace-file", str(capture), "--trace-http",
+                   "-p", "Return a brief response."]
+        result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=40)
+    assert (result.returncode == 0) is (status != 400)
+    expected = [503, 200] if status == 503 else [status]
+    assert len(script.requests) == len(expected) and not script.failures
+    trace = inspect_trace(capture)
+    [attempt] = trace["provider_attempts"]
+    assert attempt["outcome"] == ("failed" if status == 400 else "returned")
+    exchanges = attempt["http"]["exchanges"]
+    assert [exchange["response"]["status_code"] for exchange in exchanges] == expected
+    for exchange in exchanges:
+        assert exchange["request"]["endpoint"] == "chat_completions"
+        assert exchange["response"]["byte_count"] > 0
+        assert exchange["response"]["state"] == "eof"
+    if status == 503:
+        first, second = exchanges
+        assert first["request"]["fingerprint"] == second["request"]["fingerprint"]
+        assert first["response"]["fingerprint"] != second["response"]["fingerprint"]
+
+
+async def test_openrouter_closes_the_native_http_client_it_supplies_to_the_sdk():
+    pytest.importorskip("openrouter")
+    from llmcore.providers.openrouter_provider import OpenRouterProvider
+
+    provider = OpenRouterProvider({"api_key": replacement.KEY, "backend": "sdk"})
+    client = provider._openrouter_http
+    try:
+        assert client is not None and not client.is_closed
+    finally:
+        await provider.close()
+    assert client.is_closed
 
 
 @pytest.mark.parametrize(("default_currency", "extra", "expected"), [
