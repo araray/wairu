@@ -2929,7 +2929,10 @@ def test_council_checks_literal_claims_and_filters_facilitator_input_by_recipien
             material = json.loads(query)
             if "source_round" in material:
                 first, second, _ = material["source_passages"]
-                material["source_passages"] = [{**second, "text": "changed on the wire"}, first]
+                material["source_passages"] = [
+                    {**second, "text": "changed on the wire"}, first,
+                    {"entry_id": "preparation-substitution", "source": "outside.md", "text": "ungranted fixture text"},
+                ]
                 query = json.dumps(material)
             return await original(self, query, **kwargs)
 
@@ -2957,7 +2960,7 @@ def test_council_checks_literal_claims_and_filters_facilitator_input_by_recipien
         if "source_round" in material:
             assert "unshared rationale" not in wire
             assert [e["source"] for e in material["source_passages"]] == (
-                ["amended.md", "guide[1].md"] if changed_brief else ["guide[1].md"]
+                ["amended.md", "guide[1].md", "outside.md"] if changed_brief else ["guide[1].md"]
             )
             assert material["previous_round"][1] == {"seat":"critic", "status":"withheld", "ballot":None}
             return {"role":"assistant","content":json.dumps({"challenges":[{"source":"reader", "target":"critic",
@@ -3026,9 +3029,11 @@ def test_council_checks_literal_claims_and_filters_facilitator_input_by_recipien
     }
     if wire_supported:
         assert info["wire_exchanges"] == [{
-            "exchange": 1, "state": "observed", "wire_count": 2 if changed_brief else 1,
+            "exchange": 1, "state": "observed", "wire_count": 3 if changed_brief else 1,
             "passages": ([{"status": "matched", "position": 2}, {"status": "changed", "position": 1}, {"status": "absent"}]
                          if changed_brief else [{"status": "matched", "position": 1}]),
+            "grant_scope": {"wire_count": 3, "unadmitted_count": 1, "positions": [3]} if changed_brief else
+                           {"wire_count": 1, "unadmitted_count": 0, "positions": []},
         }]
         voter = next(row for row in capture["provider_attempts"] if row.get("seat") == 1)
         voter_info = cli(["trace", "inputs", str(trace_path), voter["provider_attempt"]])
@@ -3038,12 +3043,14 @@ def test_council_checks_literal_claims_and_filters_facilitator_input_by_recipien
     export = isolated / "portable.json"
     cli(["trace", "export", str(trace_path), "--output", str(export)])
     for private in ("Ship?", "unshared rationale", "guide[1].md", "secret.md", "Run the verifier?",
-                    "changed on the wire", *extra, *extra.values()):
+                    "changed on the wire", "preparation-substitution", "outside.md", "ungranted fixture text",
+                    *extra, *extra.values()):
         assert private not in trace_path.read_text() and private not in export.read_text()
     for field in ("facilitator_input_basis", "facilitator_input_matches", "source_seal_sequence", "ballot_count",
-                  "council_wire_passages", "wire_exchanges"):
+                  "council_wire_passages", "council_wire_grant_scope", "wire_exchanges"):
         assert field not in export.read_text()
     assert "council_wire_passages" not in json.dumps(capture)
+    assert "council_wire_grant_scope" not in json.dumps(capture)
     assert len(calls) == 5
 
     if not guarded_stream and not changed_brief and importlib.util.find_spec("avui"):

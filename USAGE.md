@@ -2652,12 +2652,17 @@ independent adapter-input checks. In the original workspace, `wairu trace
 timeline FILE --tree` follows the facilitator's start back to that source seal.
 
 Add `--trace-http` to the same recorded council to check individual passages
-in each supported native Chat Completions request. This works even when the
-full brief differs at adapter entry. The report labels each sampled grant
+in supported Chat Completions, Claude Messages and OpenAI Responses requests.
+This works even when the full brief differs at adapter entry. The report labels each sampled grant
 matched, changed, absent from the recognized passage list, or ambiguous due
 to a repeated entry ID. A match or change includes its one-based position in
 that request. It checks up to 24 grants per exchange and accepts buffered bodies
 up to 1 MiB. Incomplete or unsupported bodies get an unavailable outcome.
+The report also counts wire passages whose IDs are outside the complete set of
+admitted grants and shows their first 24 wire positions. This can flag a
+substitution even when the request has the expected passage count. The check
+also runs when the participant has zero grants. A known ID with modified
+content is still reported as a changed sampled passage.
 The check records positions and labels without retaining the request body.
 HTTP response status and provider outcomes remain separate observations.
 

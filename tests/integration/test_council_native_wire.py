@@ -33,8 +33,12 @@ async def change_facilitator(self, body, model, **options):
     [block] = user["content"]
     brief = json.loads(block["text"])
     if "source_round" in brief:
-        original_first, original_second, _ = brief["source_passages"]
-        brief["source_passages"] = [{**original_second, "text": "edited-at-serialization"}, original_first]
+        outside_grant = {"entry_id": "outside-grant", "source": "outside-brief.md", "text": "injected-on-wire"}
+        if brief["source_passages"]:
+            original_first, original_second, _ = brief["source_passages"]
+            brief["source_passages"] = [{**original_second, "text": "edited-at-serialization"}, original_first, outside_grant]
+        else:
+            brief["source_passages"] = [outside_grant]
         block["text"] = json.dumps(brief)
     return await original(self, body, model, **options)
 
@@ -88,7 +92,8 @@ class CouncilScript:
         })
 
 
-def test_installed_council_inspects_native_http_passages_without_retaining_bodies(tmp_path):
+@pytest.mark.parametrize("admit_common", [True, False], ids=["substitution", "empty-grant"])
+def test_installed_council_inspects_native_http_passages_without_retaining_bodies(tmp_path, admit_common):
     pytest.importorskip("anthropic")
     pytest.importorskip("semantiscan.indexing.passages")
     entry = Path(sys.executable).with_name("wairu")
@@ -97,7 +102,7 @@ def test_installed_council_inspects_native_http_passages_without_retaining_bodie
 
     workspace = tmp_path / "checkout"
     workspace.mkdir()
-    common = ("common-first.md", "common-second.md", "common-third.md")
+    common = ("common-first.md", "common-second.md", "common-third.md") if admit_common else ()
     private = "private-note.md"
     for ordinal, filename in enumerate((*common, private), 1):
         (workspace / filename).write_text(f"fixture-scope-text-{ordinal}\n")
@@ -142,8 +147,10 @@ def test_installed_council_inspects_native_http_passages_without_retaining_bodie
     assert not script.failures and len(script.requests) == 5
     assert sorted(request["path"] for request in script.requests) == ["/v1/messages"] * 3 + ["/v1/responses"] * 2
     [facilitator_brief] = [brief for _, brief in script.received if "source_round" in brief]
-    assert len(facilitator_brief["source_passages"]) == 2
-    assert facilitator_brief["source_passages"][0]["text"] == "edited-at-serialization"
+    assert len(facilitator_brief["source_passages"]) == (3 if admit_common else 1)
+    assert facilitator_brief["source_passages"][-1]["text"] == "injected-on-wire"
+    if admit_common:
+        assert facilitator_brief["source_passages"][0]["text"] == "edited-at-serialization"
 
     isolated = tmp_path / "offline"
     isolated.mkdir()
@@ -165,21 +172,25 @@ def test_installed_council_inspects_native_http_passages_without_retaining_bodie
         [wire] = inputs["wire_exchanges"]
         assert wire["state"] == "observed"
         if attempt["participant"] == "facilitator":
-            assert wire["wire_count"] == 2 and inputs["basis"]["passage_count"] == 3
-            assert wire["passages"] == [
+            count = 3 if admit_common else 1
+            assert inputs["basis"]["passage_count"] == len(common) and wire["wire_count"] == count
+            expected_passages = [
                 {"status": "matched", "position": 2}, {"status": "changed", "position": 1}, {"status": "absent"},
-            ]
+            ] if admit_common else []
+            assert wire["passages"] == expected_passages
+            assert wire["grant_scope"] == {"wire_count": count, "unadmitted_count": 1, "positions": [count]}
         else:
-            count = 3 if attempt["seat"] == 1 else 4
+            count = len(common) + int(attempt["seat"] == 2)
             assert inputs["basis"]["passage_count"] == wire["wire_count"] == count
             assert wire["passages"] == [{"status": "matched", "position": pos} for pos in range(1, count + 1)]
+            assert wire["grant_scope"] == {"wire_count": count, "unadmitted_count": 0, "positions": []}
 
     portable = isolated / "portable.json"
     inspect("export", str(trace_path), "--output", str(portable))
     trace_text, shareable_text = trace_path.read_text(), portable.read_text()
     for value in (*common, private, "Fixture council question?", "fixture-scope-text-", "edited-at-serialization",
-                  replacement.KEY):
+                  "outside-grant", "outside-brief.md", "injected-on-wire", replacement.KEY):
         assert value not in trace_text and value not in shareable_text
-    assert "council_wire_passages" not in shareable_text and '"endpoint"' not in shareable_text
+    assert all(field not in shareable_text for field in ("council_wire_passages", "council_wire_grant_scope", '"endpoint"'))
     assert "http_bodies" not in report
     assert len(script.requests) == 5

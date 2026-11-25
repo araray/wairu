@@ -38,7 +38,7 @@ from wairu.sessions.trace_context import (
     format_preparation_changes,
     manifest_fields,
 )
-from wairu.sessions.trace_council_wire import MAX_WIRE_REQUEST, WIRE_PASSAGES, make_wire_probe
+from wairu.sessions.trace_council_wire import MAX_WIRE_REQUEST, WIRE_GRANT_SCOPE, WIRE_PASSAGES, make_wire_probe
 from wairu.sessions.trace_http import (
     HTTP_KIND,
     HttpProjection,
@@ -437,7 +437,12 @@ class TraceRecorder:
                 if candidate is None or candidate[0] != fields.get("byte_count"):
                     fields[WIRE_PASSAGES] = {"state": "incomplete_body"}
                 elif candidate[1] == endpoint or (candidate[1] is None and endpoint == "chat_completions"):
-                    fields[WIRE_PASSAGES] = candidate[2]
+                    passage_matches, grant_scope = candidate[2]
+                    # Earlier readers require at least one row in an observed passage sample.
+                    if grant_scope is None or passage_matches["passages"]:
+                        fields[WIRE_PASSAGES] = passage_matches
+                    if grant_scope is not None:
+                        fields[WIRE_GRANT_SCOPE] = grant_scope
                 else:
                     fields[WIRE_PASSAGES] = {"state": "unsupported_request"}
             return self._event(HTTP_KIND, **context, **fields)
@@ -458,11 +463,10 @@ class TraceRecorder:
                     if "http_body_observer" in supported:
                         if council_inputs is not None and self._context_key is not None:
                             basis, _, brief = council_inputs
-                            if basis["passage_count"]:
-                                try:
-                                    wire_probe = make_wire_probe(self._context_key, brief, basis["passage_count"])
-                                except (KeyError, TypeError, ValueError, RecursionError):
-                                    pass  # Older or unsupported request layouts keep semantic evidence.
+                            try:
+                                wire_probe = make_wire_probe(self._context_key, brief, basis["passage_count"])
+                            except (KeyError, TypeError, ValueError, RecursionError):
+                                pass  # Older or unsupported request layouts keep semantic evidence.
                         if wire_probe is not None:
                             options["http_body_observer"] = observe_body
                         elif self._http_bodies is not None:
@@ -802,7 +806,7 @@ class TraceProjection:
         elif kind == HTTP_KIND:
             if ("participant" in row) != bool(self.council_id):
                 raise ValueError("Invalid HTTP observation host")
-            if WIRE_PASSAGES in row and not (self.context_comparison and self.council_id):
+            if {WIRE_PASSAGES, WIRE_GRANT_SCOPE} & row.keys() and not (self.context_comparison and self.council_id):
                 raise ValueError("Council HTTP passages require an opted-in council context trace")
             self.transport_projection.accept(row, validate_scope(row))
         if self.council_id and kind in {

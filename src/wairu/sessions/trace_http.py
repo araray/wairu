@@ -5,7 +5,13 @@ from __future__ import annotations
 import re
 
 from wairu.sessions.trace_context import _select_attempt
-from wairu.sessions.trace_council_wire import WIRE_PASSAGES, validate_wire_passages
+from wairu.sessions.trace_council_wire import (
+    MAX_WIRE_REQUEST,
+    WIRE_GRANT_SCOPE,
+    WIRE_PASSAGES,
+    validate_wire_grant_scope,
+    validate_wire_passages,
+)
 
 HTTP_KIND = "provider.transport"
 PHASES = ("request", "headers", "progress", "end", "exchange_limit")
@@ -113,6 +119,10 @@ class HttpProjection:
         attempt.update(sequence=sequence, elapsed_ns=elapsed, dropped=dropped,
                        missing_observations=attempt["missing_observations"] + gap)
         number, phase = event["exchange"], event["http_phase"]
+        if {WIRE_PASSAGES, WIRE_GRANT_SCOPE} & row.keys() and (
+            phase != "request" or scope.get("participant") not in ("seat", "facilitator")
+        ):
+            raise ValueError("Invalid council HTTP passage boundary")
         if attempt["exchange_limit"] or (attempt["exchanges"] and number < max(attempt["exchanges"])):
             raise ValueError("Inconsistent HTTP exchange ordering")
         if phase == "exchange_limit":
@@ -124,14 +134,19 @@ class HttpProjection:
         if phase == "request" and "headers" in exchange:
             raise ValueError("HTTP request observation followed response headers")
         fields = {key: event[key] for key in _OPTIONAL[phase] if key in event}
+        evidence = None
         if WIRE_PASSAGES in row:
-            if phase != "request" or scope.get("participant") not in ("seat", "facilitator"):
-                raise ValueError("Invalid council HTTP passage boundary")
             evidence = validate_wire_passages(row[WIRE_PASSAGES])
-            if evidence["state"] == "observed" and not event.get("byte_count"):
+            if evidence["state"] == "observed" and not 0 < event.get("byte_count", 0) <= MAX_WIRE_REQUEST:
                 raise ValueError("Passage matches require a buffered HTTP request")
             if self.include_context:
                 fields[WIRE_PASSAGES] = evidence
+        if WIRE_GRANT_SCOPE in row:
+            if not 0 < event.get("byte_count", 0) <= MAX_WIRE_REQUEST:
+                raise ValueError("Grant coverage requires a buffered HTTP request")
+            grant_scope = validate_wire_grant_scope(row[WIRE_GRANT_SCOPE], evidence)
+            if self.include_context:
+                fields[WIRE_GRANT_SCOPE] = grant_scope
         fields["elapsed_ns"] = elapsed
         samples = exchange["response_samples"]
         if phase in ("progress", "end") and samples:

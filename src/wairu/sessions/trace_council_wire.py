@@ -8,6 +8,7 @@ import json
 from wairu.sessions.trace_council_inputs import MAX_PASSAGES
 
 WIRE_PASSAGES = "council_wire_passages"
+WIRE_GRANT_SCOPE = "council_wire_grant_scope"
 MAX_WIRE_REQUEST = 1024 * 1024
 _UNAVAILABLE = ("unsupported_request", "unrecognized_brief", "incomplete_body")
 _POSITIONED = ("matched", "changed")
@@ -68,28 +69,38 @@ def make_wire_probe(key, brief, admitted_count):
         return hmac.digest(key, encoded, "sha256")
 
     material = json.loads(brief, object_pairs_hook=_unique_object)
-    passages = material["source_passages"]
+    passages = material.get("source_passages", [])
     if not isinstance(passages, list) or len(passages) != admitted_count:
         raise ValueError("The wire probe does not match its admitted passages")
     scope = digest(_brief_identity(material))
-    expected = [(_entry_id(row), digest(row)) for row in passages[:MAX_PASSAGES]]
-    if len({entry for entry, _ in expected}) != len(expected):
+    admitted = [digest(_entry_id(row)) for row in passages]
+    admitted_set = set(admitted)
+    if len(admitted_set) != len(admitted):
         raise ValueError("Duplicate admitted passage")
+    expected = dict(zip(admitted[:MAX_PASSAGES], (digest(row) for row in passages[:MAX_PASSAGES]), strict=True))
 
     def compare(body, *, endpoint=None):
         try:
             request = json.loads(body, object_pairs_hook=_unique_object)
             actual = json.loads(_request_user_text(request, endpoint), object_pairs_hook=_unique_object)
             if not hmac.compare_digest(digest(_brief_identity(actual)), scope):
-                return {"state": "unrecognized_brief"}
+                return {"state": "unrecognized_brief"}, None
             observed = actual.get("source_passages", [])
             if not isinstance(observed, list):
                 raise ValueError("Unknown passage layout")
             positions = {}
+            unadmitted = []
+            unadmitted_count = 0
             for index, row in enumerate(observed, 1):
-                positions.setdefault(_entry_id(row), []).append((index, row))
+                identity = digest(_entry_id(row))
+                if identity in expected:
+                    positions.setdefault(identity, []).append((index, row))
+                elif identity not in admitted_set:
+                    unadmitted_count += 1
+                    if len(unadmitted) < MAX_PASSAGES:
+                        unadmitted.append(index)
             results = []
-            for entry, pin in expected:
+            for entry, pin in expected.items():
                 found = positions.get(entry, ())
                 if len(found) == 1:
                     position, row = found[0]
@@ -97,9 +108,12 @@ def make_wire_probe(key, brief, admitted_count):
                     results.append({"status": "matched" if matches else "changed", "position": position})
                 else:
                     results.append({"status": "ambiguous" if found else "absent"})
-            return {"state": "observed", "wire_count": len(observed), "passages": results}
+            return (
+                {"state": "observed", "wire_count": len(observed), "passages": results},
+                {"wire_count": len(observed), "unadmitted_count": unadmitted_count, "positions": unadmitted},
+            )
         except (KeyError, TypeError, ValueError, RecursionError):
-            return {"state": "unsupported_request"}
+            return {"state": "unsupported_request"}, None
 
     return compare
 
@@ -135,3 +149,24 @@ def validate_wire_passages(value):
     if len(positions) + 2 * duplicates > value["wire_count"]:
         raise ValueError("HTTP passage outcomes exceed the wire passage count")
     return value
+
+
+def validate_wire_grant_scope(scope, passages):
+    if not isinstance(scope, dict) or scope.keys() != {"wire_count", "unadmitted_count", "positions"}:
+        raise ValueError("Invalid council HTTP grant coverage")
+    total, count, positions = scope["wire_count"], scope["unadmitted_count"], scope["positions"]
+    if (type(total) is not int or type(count) is not int or not 0 <= count <= total <= MAX_WIRE_REQUEST
+            or not isinstance(positions, list) or len(positions) != min(count, MAX_PASSAGES)
+            or any(type(pos) is not int or not 1 <= pos <= total for pos in positions)
+            or positions != sorted(set(positions))):
+        raise ValueError("Invalid council HTTP unadmitted passage positions")
+    if passages is None:
+        if count != total:
+            raise ValueError("A request without admitted passages has unmatched wire coverage")
+    else:
+        known = {row["position"] for row in passages.get("passages", ()) if "position" in row}
+        ambiguous = sum(row["status"] == "ambiguous" for row in passages.get("passages", ()))
+        if (passages["state"] != "observed" or passages["wire_count"] != total
+                or len(known) + 2 * ambiguous + count > total or known.intersection(positions)):
+            raise ValueError("Council HTTP grant coverage differs from passage observations")
+    return scope

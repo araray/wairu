@@ -153,7 +153,7 @@ def validate_council_input_matches(matches, message_count):
 
 
 def inspect_council_inputs(trace, selector: str) -> dict:
-    from wairu.sessions.trace_council_wire import WIRE_PASSAGES
+    from wairu.sessions.trace_council_wire import WIRE_GRANT_SCOPE, WIRE_PASSAGES
 
     number, attempt = _select_attempt(trace.get("provider_attempts", ()), selector)
     participant = attempt.get("participant")
@@ -173,13 +173,27 @@ def inspect_council_inputs(trace, selector: str) -> dict:
         status = "producer_match_unavailable"
     wire = []
     for exchange in attempt.get("http", {}).get("exchanges", ()):
-        if (evidence := exchange["request"].get(WIRE_PASSAGES)) is None:
+        request = exchange["request"]
+        evidence, grant_scope = request.get(WIRE_PASSAGES), request.get(WIRE_GRANT_SCOPE)
+        if evidence is None and grant_scope is None:
             continue
-        if evidence["state"] == "observed":
-            if basis is None:
-                evidence = {"state": "admission_unavailable"}
-            elif len(evidence["passages"]) != len(basis["passages"]):
-                raise ValueError("HTTP passage observations differ from the recorded grant coverage")
+        if evidence is not None and evidence["state"] != "observed":
+            wire.append({"exchange": exchange["exchange"], **evidence})
+            continue
+        if basis is None:
+            wire.append({"exchange": exchange["exchange"], "state": "admission_unavailable"})
+            continue
+        if evidence is None:
+            evidence = {"state": "observed", "wire_count": grant_scope["wire_count"], "passages": []}
+        passages = evidence["passages"]
+        if len(passages) != len(basis["passages"]):
+            raise ValueError("HTTP passage observations differ from the recorded grant coverage")
+        if grant_scope is not None:
+            if (len(passages) == basis["passage_count"] and all(row["status"] != "ambiguous" for row in passages)
+                    and sum("position" in row for row in passages) + grant_scope["unadmitted_count"]
+                    != evidence["wire_count"]):
+                raise ValueError("HTTP grant coverage leaves unaccounted wire passages")
+            evidence = {**evidence, "grant_scope": grant_scope}
         wire.append({"exchange": exchange["exchange"], **evidence})
     return {
         "provider_attempt_number": number,
@@ -240,4 +254,11 @@ def format_council_inputs(report: dict) -> str:
             for ordinal, row in enumerate(exchange["passages"], 1):
                 position = f" · wire position {row['position']}" if "position" in row else ""
                 lines.append(f"  Admitted passage {ordinal} · {row['status']}{position}")
+            if grant_scope := exchange.get("grant_scope"):
+                count, positions = grant_scope["unadmitted_count"], grant_scope["positions"]
+                lines.append(f"  Wire passages outside admitted grant IDs · {count}")
+                if positions:
+                    shown = ", ".join(str(pos) for pos in positions)
+                    more = f" · {count - len(positions)} more" if count > len(positions) else ""
+                    lines.append(f"    Wire positions {shown}{more}")
     return "\n".join(lines)
