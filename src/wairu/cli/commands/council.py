@@ -772,6 +772,7 @@ async def consult_options(
             JournalWriter(default_journal(), str(Path.cwd().resolve()), parent, "council")
             if decision_method or evidence_requests or record or review_between_rounds or source_packet
             or guarded_stream or worktree is not None
+            or getattr(session, "_record_coding_turns", False) is True
             else None
         )
     options_for_run = dict(
@@ -824,6 +825,9 @@ async def _drive(
 
     previous = round_options.get("previous")
     continuing = previous is not None
+    conversation = getattr(session, "session_id", None)
+    if writer and not continuing and isinstance(conversation, str) and conversation:
+        round_options["conversation_id"] = conversation
     refresh = round_options.get("source_refresh")
     active = refresh["review_seats"] if refresh else [s.name for s in seats]
     if continuing and (previous.needs_no_provider() or not active):

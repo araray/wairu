@@ -5,13 +5,17 @@ from uuid import uuid4
 import pytest
 from llmcore.routing.reservations import SpendQuote
 
-from wairu.sessions.council_usage import council_budget_snapshot, read_council_usage
+from wairu.sessions.council_usage import (
+    council_budget_snapshot,
+    read_conversation_council_usage,
+    read_council_usage,
+)
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger
 
 
-def append(journal, workspace, council, tail, kind, body):
-    return journal.append(stream=council, workspace=workspace, parent="local-cli", category="council",
+def append(journal, workspace, council, tail, kind, body, *, parent="local-cli"):
+    return journal.append(stream=council, workspace=workspace, parent=parent, category="council",
                           expected_tail=tail, command=f"test/{tail}", kind=kind, body=body)
 
 
@@ -79,3 +83,59 @@ def test_unmetered_history_counts_returned_usage_without_pricing_or_carries(tmp_
     assert not report["metered"] and report["settled"] is report["held"] is None
     assert [row["sequence"] for row in report["observations"]] == [2, 4]
     assert (report["input_tokens"], report["output_tokens"], report["usage_samples"]) == (11, 3, 1)
+
+
+def test_conversation_usage_joins_legacy_history_and_uses_one_source_per_council(tmp_path):
+    from wairu.sessions.usage import UsageRoute
+
+    workspace = str(tmp_path)
+    journal = SessionJournal(tmp_path / "journal")
+
+    def bind(parent, history, archive=None):
+        scope = {"stream": uuid4().hex, "workspace": workspace, "parent": parent, "category": "coding"}
+        journal.append(**scope, expected_tail=0, command="open", kind="turn.opened",
+                       body={"parent_session": parent, "llmcore_session_id": history})
+        if archive:
+            journal.append(**scope, expected_tail=1, command="archive", kind="turn.archived",
+                           body={"destination_session": archive})
+
+    bind("owner", "old-history", archive="archived-history")
+    bind("owner", "shared-history")
+    bind("other", "shared-history")
+    ledger = BudgetLedger(journal, workspace)
+    budget, current, legacy = ledger.create(10_000, 8), uuid4().hex, uuid4().hex
+    ballot = {"seat": "analyst", "status": "voted", "resolved": "fixture:team/model", "configured_instance": "lab",
+              "usage": {"prompt_tokens": 11, "completion_tokens": 3}}
+    append(journal, workspace, current, 0, "council.opened", {"conversation_id": "owner", "budget_id": budget},
+           parent="session/live-history")
+    append(journal, workspace, current, 1, "seat.returned", {"round": 1, "record": ballot}, parent="session/live-history")
+    append(journal, workspace, legacy, 0, "council.opened", {}, parent="session/archived-history")
+    append(journal, workspace, legacy, 1, "seat.returned", {"round": 1, "record": ballot}, parent="session/archived-history")
+    append(journal, workspace, legacy, 2, "seat.carried", {"round": 2, "record": ballot}, parent="session/archived-history")
+    for where, parent, metadata in (
+        (workspace, "owner", {"conversation_id": "other"}),
+        (workspace, "owner", {"workflow": {"workflow": "unrelated"}}),
+        (workspace, "owner", {"owner_parent": "other"}),
+        (workspace, "session/shared-history", {}),
+        (workspace, "operator", {}),
+        (str(tmp_path / "other"), "owner", {"conversation_id": "owner"}),
+    ):
+        decoy = uuid4().hex
+        append(journal, where, decoy, 0, "council.opened", metadata, parent=parent)
+        append(journal, where, decoy, 1, "seat.returned", {"round": 1, "record": ballot}, parent=parent)
+
+    quote = SpendQuote("fixture", "text", "price", 10, 8, 2, 3, "direct")
+    first = f"council/{current}/round/1/seat/analyst"
+    retry = f"{first}/attempt/2"
+    ledger.reserve(budget, first, "first", quote, dispatch=True)
+    ledger.finish(budget, first, "first", {"prompt_tokens": 5, "completion_tokens": 3}, "text")
+    ledger.reserve(budget, retry, "retry", quote, dispatch=True)
+    ledger.finish(budget, retry, "retry", None, None)
+
+    usage = read_conversation_council_usage(journal, workspace, "owner")
+    assert usage["councils"] == 2 and usage["usage_entries"] == 3
+    assert (usage["input_tokens"], usage["output_tokens"], usage["usage_samples"]) == (16, 6, 2)
+    assert usage["states"] == {"settled": 1, "unknown": 1, "voted": 1}
+    assert usage["spending"]["settled"] == 19
+    assert usage["spending"]["held"] == usage["spending"]["unconfirmed_hold"] == quote.ceiling_nusd
+    assert set(usage["routes"]) == {UsageRoute("fixture", "text", "direct"), UsageRoute("fixture", "team/model", "lab")}

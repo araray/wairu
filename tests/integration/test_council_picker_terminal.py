@@ -277,7 +277,8 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
                 if guarded_stream else [(b"brief", down * 6 + b"\r")]
             ),
             (b"Start recorded vote", vote),
-            (b"Recommendation", b"/quit\r"),
+            (b"Recommendation", b"/usage session\r"),
+            (b"20 in / 10 out", b"/quit\r"),
         ],
         cwd=tmp_path,
         dimensions=(24, 80),

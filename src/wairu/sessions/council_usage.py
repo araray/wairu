@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from uuid import UUID
 
+from wairu.sessions.conversation_index import INTERACTIVE_TURN
+from wairu.sessions.journal import UninitializedJournal
 from wairu.sessions.spending import BudgetLedger, format_usd
+from wairu.sessions.usage import UsageRoute
 
 _OWNER = re.compile(
     r"(?:revision/(?P<revision>[1-9][0-9]*)/)?round/(?P<round>[1-9][0-9]*)/"
@@ -15,6 +18,38 @@ _OWNER = re.compile(
 )
 _HELD = frozenset({"reserved", "started", "unknown"})
 _UNCONFIRMED = frozenset({"started", "unknown"})
+_CONVERSATION_COUNCILS = f"""
+    WITH coding AS MATERIALIZED (
+        SELECT s.id, s.parent, json_extract(opening.body,'$.llmcore_session_id') AS history
+        FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
+        WHERE s.workspace=:workspace AND {INTERACTIVE_TURN}
+    ), bindings AS MATERIALIZED (
+        SELECT parent, history FROM coding WHERE history IS NOT NULL
+        UNION
+        SELECT coding.parent, json_extract(archived.body,'$.destination_session') AS history
+        FROM coding JOIN events archived ON archived.stream=coding.id AND archived.kind='turn.archived'
+    ), identities AS (
+        SELECT :parent AS history
+        UNION SELECT history FROM bindings WHERE parent=:parent
+    ), legacy_owners AS (
+        SELECT history FROM identities i WHERE history IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM bindings b WHERE b.history=i.history AND b.parent<>:parent
+        )
+    )
+    SELECT s.id, json_extract(opening.body,'$.budget_id') AS budget
+    FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1 AND opening.kind='council.opened'
+    WHERE s.workspace=:workspace AND s.category='council' AND (
+        json_extract(opening.body,'$.conversation_id')=:parent OR (
+            json_type(opening.body,'$.conversation_id') IS NULL
+            AND json_type(opening.body,'$.workflow') IS NULL AND json_type(opening.body,'$.finding_review') IS NULL
+            AND coalesce(json_extract(opening.body,'$.owner_parent'),s.parent)=s.parent AND (
+                (s.parent NOT IN ('operator','local-cli') AND s.parent IN (SELECT history FROM legacy_owners))
+                OR s.parent IN (SELECT 'session/' || history FROM legacy_owners)
+            )
+        )
+    )
+    ORDER BY opening.rowid
+"""
 
 
 def council_owner_prefix(council_id: str) -> str:
@@ -43,7 +78,7 @@ def _activity(row: dict, owner_prefix: str) -> dict:
     }
 
 
-def _observations(db, council_id):
+def _observations(db, council_id, *, include_routes=False):
     events = db.execute(
         "SELECT seq, kind, body FROM events WHERE stream=? "
         "AND kind IN ('seat.returned', 'facilitator.returned') ORDER BY seq",
@@ -56,12 +91,17 @@ def _observations(db, council_id):
         else:
             record, number = body, body["for_round"]
         seat = record.get("seat")
-        yield {
+        entry = {
             "round": number, "brief_revision": body.get("brief_revision", 1), "seat": seat,
             "role": "facilitator" if seat is None else "seat", "sequence": event["seq"],
             "request_attempt": body.get("attempt", record.get("attempt", 1)),
             "state": record["status"], "usage": record.get("usage"),
         }
+        if include_routes and isinstance(resolved := record.get("resolved"), str):
+            provider, _, model = resolved.partition(":")
+            if provider and model:
+                entry.update(provider=provider, model=model, instance=record.get("configured_instance"))
+        yield entry
 
 
 def _total(rows: list[dict], metered: bool) -> dict:
@@ -106,6 +146,12 @@ def _metered(rows, budget: str, council_id: str, *, number=None, details=False) 
     return _summarize((_activity(row, prefix) for row in rows), budget, number=number, details=details)
 
 
+def _ledger_activity(db, journal, workspace, budget, council_id):
+    prefix = council_owner_prefix(council_id)
+    attempts = BudgetLedger(journal, workspace).status_in(db, budget, attempts=True, owner_prefix=prefix)["attempts"]
+    return (_activity(row, prefix) for row in attempts)
+
+
 def council_budget_snapshot(ledger: BudgetLedger, budget: str, council_id: str) -> dict:
     shared = ledger.status(budget, attempts=True, owner_prefix=council_owner_prefix(council_id))
     rows = shared.pop("attempts")
@@ -127,18 +173,43 @@ def read_council_usage(journal, workspace: str, council_id: str, *, number=None,
         if council is None:
             raise ValueError("Unknown council in this workspace")
         if budget := council["budget"]:
-            shared = BudgetLedger(journal, workspace).status_in(
-                db, budget, attempts=True, owner_prefix=council_owner_prefix(council_id),
-            )
-            usage = _metered(shared["attempts"], budget, council_id, number=number, details=details)
+            rows = _ledger_activity(db, journal, workspace, budget, council_id)
         else:
             rows = _observations(db, council_id)
-            usage = _summarize(rows, None, number=number, details=details)
+        usage = _summarize(rows, budget, number=number, details=details)
     return {
         "council_id": council_id, "through_seq": council["tail"],
         "closed": council["kind"] == "council.closed", "round": number,
         **({"decision_method": council["method"]} if council["method"] else {}),
         **usage,
+    }
+
+
+def read_conversation_council_usage(journal, workspace: str, parent: str) -> dict | None:
+    """Project council observations and bills admitted by the conversation."""
+    billed, observed = [], []
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            councils = db.execute(_CONVERSATION_COUNCILS, {"workspace": workspace, "parent": parent}).fetchall()
+            for council in councils:
+                if budget := council["budget"]:
+                    billed.extend(_ledger_activity(db, journal, workspace, budget, council["id"]))
+                else:
+                    observed.extend(_observations(db, council["id"], include_routes=True))
+    except (FileNotFoundError, UninitializedJournal):
+        return None
+    if not councils:
+        return None
+    rows = [*billed, *observed]
+    grouped = defaultdict(list)
+    for row in rows:
+        route = UsageRoute.observed(row.get("provider"), row.get("model"), row.get("instance"))
+        grouped[route].append(row)
+    return {
+        "councils": len(councils), "usage_entries": len(rows), **_total(rows, False),
+        "spending": _total(billed, True) if billed else None,
+        "routes": {route: {"usage_entries": len(group), **_total(group, False)} for route, group in grouped.items()},
     }
 
 

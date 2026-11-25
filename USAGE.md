@@ -2930,6 +2930,12 @@ Use `/council usage ID` in AVUI or the classic REPL. The report shows this
 council's settled charges, holds and known tokens. Add `--attempts` to see
 the routes and states of individual requests. [Spending contract](docs/COUNCIL_USAGE.md)
 
+`/usage session` totals the councils recorded by the open conversation. It
+shows known tokens by serving route and the settled and held ledger amounts
+for budgeted seats and facilitators. Recorded Lite profiles save the council
+automatically. Use `--record` on an individual run to save it from another
+profile. `/council usage ID` opens the individual receipts.
+
 ### Open a named follow-up poll
 
 Use a closed council as the parent. A poll freezes one question, the options,

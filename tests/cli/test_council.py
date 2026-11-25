@@ -697,24 +697,33 @@ def test_configured_moderator_instance_and_prior_round_cutoff(tmp_path, monkeypa
 async def test_classic_repl_run_and_offline_memo_reuse_the_parent(tmp_path, monkeypatch):
     from wairu.integrations.grimoire_runtime import bundled_runtime
     from wairu.repl.commands import REPLCommandHandler, console
+    from wairu.repl.usage_stats import usage_rows
+    from wairu.sessions.journal import default_journal
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     client = Provider({"p:a": ("A", "a"), "p:b": ("B", "b")})
     host = SimpleNamespace(_llmcore=client, _require_grimoire_runtime=bundled_runtime,
-                           llmcore_session_id="ongoing")
+                           llmcore_session_id="ongoing", session_id="owner", _record_coding_turns=True,
+                           get_session_info=lambda: {"session_id": "owner"})
     handler = REPLCommandHandler(host)
     with console.capture() as captured:
         assert await handler.handle('/council run --question "Which check?" --option A --option B '
-                                    '--seat first=p/a --seat second=p/b --record')
+                                    '--seat first=p/a --seat second=p/b')
     text = captured.get()
     assert "Which check?" in text and "Recommendation · unresolved" in text
     assert "Objection · Cost" in text and "Verify · Run the migration fixture." in text
     council_id = text.split("Council ID · ")[1].strip()
+    opening = default_journal().events(str(tmp_path), "council", council_id)[0]
+    assert opening["body"]["conversation_id"] == "owner"
     host._llmcore = None
+    host.llmcore_session_id = "new-history-binding"
     with console.capture() as captured:
         assert await handler.handle("/council show " + council_id)
     assert captured.get() == text
+    stats = dict(await usage_rows(host, "session"))
+    assert stats["Saved councils"] == "1 council · Tokens unavailable · 2 records"
+    assert "Saved councils · p/a" in stats and "Saved councils · p/b" in stats
     with console.capture() as captured:
         assert await handler.handle('/council run --question "unclosed')
     assert "No closing quotation" in captured.get()

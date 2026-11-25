@@ -40,3 +40,14 @@ Qualification includes two councils sharing a real local ledger, a killed
 synthesis, an authorized retry, a later settlement, an older unmetered
 journal and the AVUI inspection command. Provider responses in these cases
 come from local fixtures.
+
+## Conversation usage
+
+`/usage session` groups the open conversation's council receipts by serving
+route. A new council opening records the Wairu conversation ID even when its
+llmcore history later changes. Older records are attributed through a unique
+history binding or the original conversation ID in the same workspace.
+Archive destinations count as history bindings. The view uses a budgeted
+council's ledger attempts, or its returned ballots and facilitator replies
+when it has no budget. It reports the council subtotal separately from the
+shared workspace budget.

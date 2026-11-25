@@ -603,6 +603,7 @@ async def deliberate(
     poll: dict | None = None,
     evidence_requests: bool = False,
     decision_method: str | None = None,
+    conversation_id: str | None = None,
 ) -> dict:
     from wairu.sessions.council_polls import require_poll_parent, require_poll_voters
 
@@ -1008,6 +1009,7 @@ async def deliberate(
             "council.opened",
             {
                 "version": opening_version,
+                **({"conversation_id": conversation_id} if conversation_id is not None else {}),
                 **({"poll": poll} if poll else {}),
                 **({"decision_method": decision_method} if decision_method else {}),
                 **({"evidence_requests": REQUEST_PROTOCOL} if evidence_requests else {}),
