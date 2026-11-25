@@ -204,8 +204,11 @@ def test_avui_compact_queues_behind_a_native_tool_turn(tmp_path, monkeypatch, re
             if focused and not automatic:
                 peer.terminal(b"Proposed handoff for")
                 [draft] = journal.streams(str(workspace), REVIEW_CATEGORY)
-                [started, proposed] = journal.events(str(workspace), REVIEW_CATEGORY, draft["id"])
-                assert started["kind"] == "summary.started" and proposed["kind"] == "context.proposed"
+                events = journal.events(str(workspace), REVIEW_CATEGORY, draft["id"])
+                assert [event["kind"] for event in events] == [
+                    "summary.started", "summary.finished", "context.proposed",
+                ]
+                proposed = events[-1]
                 assert proposed["body"]["summary"]["projection"] == "model" and not journal.streams(*scope)
                 proposal = contract_digest(proposed["body"])
                 peer.send(f"/compact --commit {proposal} --keep-recent 3\r".encode())

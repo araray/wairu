@@ -633,9 +633,12 @@ covered user messages verbatim. An unavailable route during dispatch, invalid
 citation, or draft with no additional token savings returns the literal extract
 for review when it reduces the estimate. If neither version reduces it, the
 result has no proposal ID. A repeat of the same draft reopens its result. If the host
-was killed before recording a result, it offers the literal extract and marks
-the summary attempt interrupted. Committing a saved proposal uses its exact
-text and can run after the summary route has been removed.
+dies after recording the summary result and before the proposal is ready, rerun
+the same draft command. Wairu uses the recorded result and rechecks the current
+source and retained output without sending another request. If the host died
+before recording a result, Wairu marks the attempt interrupted and offers the
+literal extract when it reduces the estimate. Committing a saved proposal uses
+its exact text and can run after the summary route has been removed.
 
 For recorded lite sessions, set `auto = "literal"` in `[wairu.compaction]`
 to enable automatic handoffs before the first model request of a turn.

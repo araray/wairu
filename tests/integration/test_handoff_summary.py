@@ -12,7 +12,7 @@ from typer.testing import CliRunner
 from tests.integration.test_interactive_handoff import _closed_turn, _command, conversation
 from tests.integration.test_shared_spending import create
 from tests.integration.test_shared_spending import routes as sdk_routes
-from wairu.sessions.coding_handoff import CATEGORY, REVIEW_CATEGORY
+from wairu.sessions.coding_handoff import CATEGORY, REVIEW_CATEGORY, REVIEW_READY
 from wairu.sessions.handoff_summary import QUERY
 from wairu.sessions.journal import JournalWriter, contract_digest
 from wairu.sessions.swarm_scheduling import RouteScheduler
@@ -108,8 +108,11 @@ def test_model_handoff_keeps_exact_user_text_and_commits_without_the_summarizer(
     assert _command(summary) == proposal and len(calls) == sends
     assert turn.journal.streams(turn.workspace, CATEGORY) == []
     stream, = turn.journal.streams(turn.workspace, REVIEW_CATEGORY)
-    started, proposed = list(turn.journal.replay(turn.workspace, REVIEW_CATEGORY, stream["id"]))
-    assert started["kind"] == "summary.started" and proposed["kind"] == "context.proposed"
+    started, finished, proposed = list(turn.journal.replay(turn.workspace, REVIEW_CATEGORY, stream["id"]))
+    assert [e["kind"] for e in (started, finished, proposed)] == [
+        "summary.started", "summary.finished", REVIEW_READY,
+    ]
+    assert finished["body"]["outcome"] == outcome
     if shares_capacity:
         [slot] = scheduler.snapshot(stream["id"], 1)
         assert slot["provider"] == provider and slot["requests"] == 1
@@ -187,8 +190,8 @@ def test_model_handoff_keeps_exact_user_text_and_commits_without_the_summarizer(
 
 
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX process kill")
-@pytest.mark.parametrize("cut", ["queued", "transport"])
-def test_killed_summary_retires_slot_and_never_sends_again(routes, monkeypatch, cut):
+@pytest.mark.parametrize("cut", ["queued", "transport", "before_proposal"])
+def test_killed_summary_recovers_without_another_send(routes, monkeypatch, cut):
     from llmcore.api import LLMCore
     from llmcore.memory.manager import MemoryManager
 
@@ -216,14 +219,20 @@ def test_killed_summary_retires_slot_and_never_sends_again(routes, monkeypatch, 
     scheduler.set_capacity("team", 1, ["deepseek", "review-alias"])
     peer = JournalWriter(turn.journal, turn.workspace, "peer", "swarm")
 
-    async def stop_inside_transport(payload, message):
-        assert cut == "transport"
+    async def reply(payload, message):
         query = payload["messages"][-1]["content"]
         assert output["artifact_id"] not in query and "Recheck the saved calibration output." not in query
-        reached.set()
-        await asyncio.Event().wait()
+        if cut == "transport":
+            reached.set()
+            await asyncio.Event().wait()
+        assert cut == "before_proposal"
+        message["content"] = json.dumps({"entries": [{
+            "kind": "verification", "text": "The earlier verifier reported a result.",
+            "citations": [{"source": "result", "quote": "VERIFIED RESULT"}],
+        }]})
+        return message
 
-    calls.scripted_reply = stop_inside_transport
+    calls.scripted_reply = reply
     if cut == "queued":
         poll = RouteScheduler.poll
 
@@ -234,6 +243,17 @@ def test_killed_summary_retires_slot_and_never_sends_again(routes, monkeypatch, 
             return delay
 
         monkeypatch.setattr(RouteScheduler, "poll", observe_queue)
+    elif cut == "before_proposal":
+        record = JournalWriter.record
+
+        async def stop_before_proposal(self, command, kind, body, **kwargs):
+            if kind == REVIEW_READY and multiprocessing.parent_process() is not None:
+                (root / "proposal-before-kill").write_text(body["text"])
+                reached.set()
+                await asyncio.Event().wait()
+            return await record(self, command, kind, body, **kwargs)
+
+        monkeypatch.setattr(JournalWriter, "record", stop_before_proposal)
 
     process = context.Process(target=_command, args=(command,))
     with peer.claim():
@@ -246,12 +266,15 @@ def test_killed_summary_retires_slot_and_never_sends_again(routes, monkeypatch, 
             assert reached.wait(15), f"summary process never reached {cut}, exit code {process.exitcode}"
             _command(command, error="Another coordinator owns this stream")
             stream, = turn.journal.streams(turn.workspace, REVIEW_CATEGORY)
-            [started] = turn.journal.events(turn.workspace, REVIEW_CATEGORY, stream["id"])
-            assert started["kind"] == "summary.started"
+            events = turn.journal.events(turn.workspace, REVIEW_CATEGORY, stream["id"])
+            expected_events = ["summary.started"]
+            if cut == "before_proposal":
+                expected_events.append("summary.finished")
+            assert [e["kind"] for e in events] == expected_events
             assert turn.journal.streams(turn.workspace, CATEGORY) == []
             with turn.journal.transaction() as db:
                 [slot] = db.execute("SELECT state FROM swarm_slots WHERE batch=?", (stream["id"],))
-                assert slot["state"] == ("queued" if cut == "queued" else "active")
+                assert slot["state"] == {"queued": "queued", "transport": "active", "before_proposal": "completed"}[cut]
         finally:
             if process.is_alive():
                 process.kill()
@@ -267,17 +290,32 @@ def test_killed_summary_retires_slot_and_never_sends_again(routes, monkeypatch, 
 
     calls.scripted_reply = no_second_send
     recovered = _command(command)
-    assert recovered["summary"]["outcome"] == "interrupted"
+    finished = cut == "before_proposal"
+    assert recovered["summary"]["outcome"] == ("validated" if finished else "interrupted")
     with turn.journal.transaction() as db:
         [slot] = db.execute("SELECT state FROM swarm_slots WHERE batch=?", (stream["id"],))
-        assert slot["state"] == "abandoned"
+        assert slot["state"] == ("completed" if finished else "abandoned")
     assert recovered["recovery_footer"]["task_revision"] == 1 and recovered["recovery_footer"]["output"] == []
-    assert recovered["text"] == _command(base)["text"]
+    if finished:
+        assert recovered["summary"]["projection"] == "model"
+        assert recovered["summary"]["entries"] == events[-1]["body"]["entries"]
+        assert "The earlier verifier reported a result." in recovered["text"]
+        assert output["artifact_id"] not in recovered["text"]
+        before = (root / "proposal-before-kill").read_text()
+        assert before.split("\n\nContext recovery snapshot.")[0] == recovered["text"].split(
+            "\n\nContext recovery snapshot."
+        )[0]
+    else:
+        assert recovered["text"] == _command(base)["text"]
     assert recovered == _command(command) and calls == []
     assert _command([*base, "--commit", recovered["proposal"]])["sequence"] == 1
     budget_status = _command(["budget", "show", budget, "--attempts"])
     if cut == "queued":
         assert budget_status["attempts"] == [] and budget_status["held"] == 0
+    elif finished:
+        [attempt] = budget_status["attempts"]
+        assert attempt["state"] == "settled" and budget_status["held"] == 0
+        assert budget_status["settled"] == attempt["settled"] > 0
     else:
         [attempt] = budget_status["attempts"]
         assert attempt["state"] == "started" and budget_status["held"] == attempt["ceiling"] > 0

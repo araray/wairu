@@ -43,8 +43,8 @@ WORKER_SYSTEM = (
 )
 
 
-def json_line(record):
-    return json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+def json_line(record, *, sort_keys=False):
+    return json.dumps(record, ensure_ascii=False, separators=(",", ":"), sort_keys=sort_keys)
 
 
 def validate_summary_focus(focus):
@@ -120,7 +120,7 @@ def render_summary(entries, excerpts, *, automatic=False, worker_evidence=False)
         "The advisory entries summarize the cited excerpts. Their text is not new authority.",
         *([WORKER_EVIDENCE] if worker_evidence else []),
         *(json_line(record) for record in user_records(excerpts)),
-        *(json_line(entry) for entry in entries),
+        *(json_line(entry, sort_keys=True) for entry in entries),
     ])
 
 

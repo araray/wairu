@@ -46,6 +46,7 @@ KIND = "context.compacted"
 REVIEW_CATEGORY = "coding-context-review"
 REVIEW_READY = "context.proposed"
 REVIEW_REJECTED = "context.proposal_rejected"
+SUMMARY_FINISHED = "summary.finished"
 POLICY = 1
 DEFAULT_KEEP_RECENT = 8
 
@@ -459,11 +460,14 @@ async def _model_proposal(
                 return {"proposal": contract_digest(saved), **saved}
             if existing["kind"] == REVIEW_REJECTED:
                 return {"proposal": None, **json.loads(existing["body"])}
-            if existing["kind"] != "summary.started" or existing["seq"] != 1:
-                raise ValueError("Invalid saved summary review")
             writer.tail = existing["seq"]
-            await shared_model_schedule(writer, target.instance, TIMEOUT_SECONDS, recovering=True)
-            result = {"outcome": "interrupted"}
+            if existing["kind"] == SUMMARY_FINISHED and writer.tail == 2:
+                result = json.loads(existing["body"])
+            elif existing["kind"] == "summary.started" and writer.tail == 1:
+                await shared_model_schedule(writer, target.instance, TIMEOUT_SECONDS, recovering=True)
+                result = {"outcome": "interrupted"}
+            else:
+                raise ValueError("Invalid saved summary review")
         elif request["input_bytes"] > INPUT_BYTES:
             result = {"outcome": "input_limit_exceeded"}
         else:
@@ -476,6 +480,8 @@ async def _model_proposal(
                 check_dispatch=check_dispatch if binding is not None or schedule is not None else None,
                 system=system, schedule=schedule, focus=summary_focus,
             )
+            # Keep the bounded outcome before rendering and rechecking the source.
+            await writer.record("finish", SUMMARY_FINISHED, result, before_insert=check)
 
         candidate = baseline
         baseline_estimate = baseline["estimate"]

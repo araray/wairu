@@ -4,13 +4,14 @@ import asyncio
 import inspect
 import json
 import multiprocessing
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from typer.testing import CliRunner
 
 from tests.integration.test_handoff_summary import _closed_turn, _command, conversation, sdk_routes
-from wairu.sessions.coding_handoff import CATEGORY, KIND
+from wairu.sessions.coding_handoff import CATEGORY, KIND, REVIEW_CATEGORY, SUMMARY_FINISHED
 from wairu.sessions.handoff_summary import QUERY
 
 routes = sdk_routes
@@ -263,7 +264,9 @@ def test_available_input_uses_the_smallest_configured_lane_member(routes, monkey
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX process kill")
-def test_restart_reuses_cut_sealed_before_the_turn_could_bind_it(routes, monkeypatch):
+@pytest.mark.parametrize("cut", [SUMMARY_FINISHED, KIND])
+def test_restart_reuses_saved_compaction_before_the_turn_could_bind_it(routes, monkeypatch, cut):
+    from wairu.repl import session
     from wairu.sessions import automatic_compaction
     from wairu.sessions.journal import JournalWriter
 
@@ -277,7 +280,7 @@ def test_restart_reuses_cut_sealed_before_the_turn_could_bind_it(routes, monkeyp
 
     async def stop_after_commit(self, command, kind, body, **kwargs):
         sequence = await record(self, command, kind, body, **kwargs)
-        if kind == KIND and body.get("automatic"):
+        if kind == cut:
             reached.set()
             await asyncio.Event().wait()
         return sequence
@@ -290,8 +293,10 @@ def test_restart_reuses_cut_sealed_before_the_turn_could_bind_it(routes, monkeyp
         interrupted, _ = _command(["turn", "list"])
         events = _command(["turn", "show", interrupted["id"], "--events"])
         assert [event["kind"] for event in events] == ["turn.opened"]
-        stream, = previous.journal.streams(previous.workspace, CATEGORY)
-        [frozen] = previous.journal.events(previous.workspace, CATEGORY, stream["id"])
+        drafts = previous.journal.streams(previous.workspace, REVIEW_CATEGORY)
+        assert len(drafts) == 1 and drafts[0]["tail"] == (2 if cut == SUMMARY_FINISHED else 3)
+        handoffs = previous.journal.streams(previous.workspace, CATEGORY)
+        assert len(handoffs) == int(cut == KIND)
     finally:
         if host.is_alive():
             host.kill()
@@ -299,10 +304,17 @@ def test_restart_reuses_cut_sealed_before_the_turn_could_bind_it(routes, monkeyp
     assert host.exitcode == -9
 
     monkeypatch.setattr(JournalWriter, "record", record)
-    monkeypatch.setattr(automatic_compaction, "_measure", AsyncMock(side_effect=AssertionError("Repeated measurement")))
+    monkeypatch.setattr(session, "PromptSession", lambda **kwargs: SimpleNamespace(
+        prompt_async=AsyncMock(return_value="/quit"),
+    ))
+    if cut == KIND:
+        monkeypatch.setattr(automatic_compaction, "_measure", AsyncMock(side_effect=AssertionError("Repeated measurement")))
     assert "Checked." in run([*profile, "--resume-turn", interrupted["id"]])
     assert [req["model"] for _, req in calls] == ["kimi-fixture", "kimi-fixture"]
     replayed = _command(["turn", "show", interrupted["id"]])
     assert replayed["context_pressure"]["outcome"] == "compacted"
+    assert replayed["context_pressure"]["summary_outcome"] == "validated"
+    stream, = previous.journal.streams(previous.workspace, CATEGORY)
+    [frozen] = previous.journal.events(previous.workspace, CATEGORY, stream["id"])
+    assert frozen["body"]["summary"]["projection"] == "model"
     assert all(any(msg["content"] == frozen["body"]["text"] for msg in req["messages"]) for _, req in calls)
-    assert previous.journal.streams(previous.workspace, CATEGORY)[0]["tail"] == 1
