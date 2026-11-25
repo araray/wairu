@@ -89,6 +89,12 @@ from wairu.sessions.context_window import (
     elision_marker,
 )
 from wairu.sessions.deferred_tools import EAGER_CODING_TOOLS, FIND_TOOLS, DeferredTools, tool_schema_budget_from_config
+from wairu.sessions.editor_line_reader import (
+    EDITOR_READER_VERSION,
+    READ_EDITOR_TOOL,
+    EditorLineReader,
+    is_editor_line_reader,
+)
 from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR, build_post_tool_summary
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.journal import CoordinatorBusy, JournalConflict, contract_digest
@@ -1508,6 +1514,7 @@ class ToolDispatcher:
         self._on_stream_preview = on_stream_preview
         self._on_tool_activity = on_tool_activity
         self.editor_buffer_check = None
+        self.editor_document_reader = None
         self.editor_handoff = None
         self.program_editor = None
         # F3: pre-image snapshots for mutating file tools (None = disabled).
@@ -1874,6 +1881,25 @@ class ToolDispatcher:
         allowed = self._output_reader_guard(entries)
         return RecordedOutputReader(receipts, allowed) if allowed else None
 
+    def _editor_line_reader(self, entries, workspace):
+        if (not self.coding_loop or not callable(self.editor_document_reader)
+                or not self._is_tool_allowed("read_file_lines") or not self._is_tool_allowed(READ_EDITOR_TOOL)
+                or any(tool.name == READ_EDITOR_TOOL for tool, _ in entries)):
+            return None
+        tool, source = self._resolve_tool("read_file_lines", entries)
+        if source is not None or not _is_builtin_file_reader(tool):
+            return None
+        files = tool.handler.__self__
+        if getattr(files, "worker_checkout", None) is not None:
+            return None
+        return EditorLineReader(files, workspace, self.editor_document_reader)
+
+    def editor_reader_admission(self, workspace):
+        if self.editor_document_reader is None:
+            return None
+        entries = self._aggregate_tools(local_only=True)
+        return EDITOR_READER_VERSION if self._editor_line_reader(entries, workspace) else None
+
     def _output_reader_guard(self, entries: list) -> Callable[[], bool] | None:
         if not self._retains_tool_requests():
             return None
@@ -2008,6 +2034,8 @@ class ToolDispatcher:
                 tasks = {td.name: td for td in (TASK_READ, TASK_WRITE)}
                 entries = [(tasks.get(td.name, td) if source is None else td, source) for td, source in entries]
         entries.extend((td, None) for td in questions)
+        if recorded and (editor_reader := self._editor_line_reader(entries, workspace)):
+            entries.append((editor_reader.definition(), None))
         if recorded and not planning:
             if self._output_reader_guard(entries):
                 entries.append((RecordedOutputReader.tool_definition(
@@ -2294,6 +2322,11 @@ class ToolDispatcher:
             if not self.supports_interactive_questions() or any(td.name in names for td, _ in tool_entries):
                 raise UnsettledTurn("contract_changed", "The admitted question tool requires native feedback and no tool hooks or name collision")
             tool_entries.extend((tool, None) for tool in question_tools)
+        if receipts and receipts.opened.get("editor_reader") == EDITOR_READER_VERSION:
+            editor_reader = self._editor_line_reader(tool_entries, receipts.workspace)
+            if editor_reader is None:
+                raise UnsettledTurn("editor_buffer_unavailable", "Resume this turn from an ACP editor with the admitted file reads")
+            tool_entries.append((editor_reader.definition(), None))
         output_reader = None if planning else self._output_reader(receipts, tool_entries)
         if output_reader:
             tool_entries.append((output_reader.definition(), None))
@@ -4866,7 +4899,10 @@ class ToolDispatcher:
                     retry_policy=tool_retry,
                 )
             if (
-                receipts and tool_source is None and call["name"] == "read_file_lines" and _is_builtin_file_reader(tool_def)
+                receipts and tool_source is None and (
+                    (call["name"] == "read_file_lines" and _is_builtin_file_reader(tool_def))
+                    or (call["name"] == READ_EDITOR_TOOL and is_editor_line_reader(tool_def))
+                )
                 and exec_result["success"] and exec_result["result"].get("revision")
             ):
                 exec_result["file_page"] = True

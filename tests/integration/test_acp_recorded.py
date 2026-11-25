@@ -66,6 +66,7 @@ def _run_acp():
         from wairu.sessions.tool_dispatch import ToolDispatcher
 
         ToolDispatcher.editor_patch_admission = lambda self, workspace: None
+        ToolDispatcher.editor_reader_admission = lambda self, workspace: None
     _interactive_host(Path.cwd(), command, crash, reached, None, False, terminal=True)
 
 
@@ -457,6 +458,7 @@ async def test_acp_handoff_requires_the_saved_revision_even_when_a_companion_app
     turn.load()
     assert turn.opened["editor_edit_handoff"] == 1
     assert "editor_patch" not in turn.opened
+    assert "editor_reader" not in turn.opened
     assert not turn.closed and "1/patch_file" not in turn.results
     assert turn.effects["1/patch_file"]["proof"]["editor_handoff"]["request_id"] == request["request_id"]
     assert turn.status()["calls"][1]["editor_handoff"] == {

@@ -19,8 +19,14 @@ from urllib.request import url2pathname
 import regex
 
 from wairu.plugins.lexical_search import line_match
-from wairu.plugins.text_edits import byte_revision, decode_editable
 from wairu.plugins.workspace import resolve_workspace_path
+from wairu.sessions.document_snapshot import (
+    DOCUMENT_REVISION,
+    MAX_DOCUMENT_BYTES,
+    DocumentSnapshotError,
+    document_snapshot,
+    read_editor_snapshot,
+)
 from wairu.sessions.lsp_transport import LspError, StdioLanguageServer
 
 OPERATIONS = {
@@ -34,11 +40,8 @@ OPERATIONS = {
 _POSITIONAL = frozenset({"definition", "references", "implementation", "hover"})
 _LOCATION_QUERIES = _POSITIONAL - {"hover"}
 _EDITOR_TARGETS = 8
-_TEXT_BYTES = 1024 * 1024
-_NEWLINE = re.compile(r"\r\n|\r|\n")
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _SUFFIX = re.compile(r"\.[a-z0-9][a-z0-9_+-]{0,31}")
-_REVISION = re.compile(r"sha256:[0-9a-f]{64}")
 _ENCODINGS = ("utf-16", "utf-8", "utf-32")
 _WORKSPACE_SYMBOL_SERVERS = 4
 _EXTRA_SEARCH_NEWLINE = re.compile(r"[\v\f\x1c-\x1e\x85\u2028\u2029]")
@@ -81,31 +84,13 @@ def server_profiles(config):
     return profiles
 
 
-@dataclass(frozen=True)
-class _Document:
-    text: str
-    lines: list[str]
-    revision: str
-    source: str
-
-
-def _document(data, source):
-    if len(data) > _TEXT_BYTES:
-        raise LspError("too_large", "Language navigation accepts documents up to 1 MiB")
-    try:
-        text = decode_editable(data)
-    except ValueError as exc:
-        raise LspError("invalid_document", "Language navigation requires UTF-8 text") from exc
-    return _Document(text, _NEWLINE.split(text), byte_revision(data), source)
-
-
 def _disk_document(path):
     from wairu.sessions.workflow_artifacts import read_workflow_source
 
     try:
-        return _document(read_workflow_source(path, limit=_TEXT_BYTES), "disk")
-    except LspError:
-        raise
+        return document_snapshot(read_workflow_source(path, limit=MAX_DOCUMENT_BYTES), "disk")
+    except DocumentSnapshotError as exc:
+        raise LspError(exc.code, str(exc)) from exc
     except (OSError, ValueError) as exc:
         raise LspError("unreadable", "Could not snapshot a regular workspace file up to 1 MiB") from exc
 
@@ -270,13 +255,9 @@ class WorkspaceNavigator:
         if source == "disk":
             return await asyncio.to_thread(_disk_document, path)
         try:
-            text = await read_buffer(path)
-            if not isinstance(text, str):
-                raise ValueError("No editor text")
-            data = text.encode("utf-8")
-        except (OSError, ValueError) as exc:
-            raise LspError("buffer_unavailable", "The editor could not supply its current document") from exc
-        return _document(data, "editor")
+            return await read_editor_snapshot(path, read_buffer)
+        except DocumentSnapshotError as exc:
+            raise LspError(exc.code, str(exc)) from exc
 
     async def _server(self, profile):
         name = profile.name
@@ -440,7 +421,7 @@ class WorkspaceNavigator:
             raise LspError("invalid_operation", "Choose definition, references, implementation, hover, symbols or diagnostics")
         if source not in ("auto", "editor", "disk"):
             raise LspError("invalid_document", "Choose auto, editor or disk as the document source")
-        if not isinstance(expected_revision, str) or (expected_revision and not _REVISION.fullmatch(expected_revision)):
+        if not isinstance(expected_revision, str) or (expected_revision and not DOCUMENT_REVISION.fullmatch(expected_revision)):
             raise LspError("invalid_revision", "Use a sha256 document revision from a previous read")
         path = self._resolve(file_path)
         if symbol_lookup is not None and path != Path(file_path):
@@ -657,9 +638,15 @@ class WorkspaceNavigator:
             bounds = _range(raw_range, current, encoding)
             if symbol_lookup is not None:
                 return _symbol_match(path, current, bounds, symbol_lookup[0])
-            return {"path": path.relative_to(self.root).as_posix(), "range": bounds,
-                    "observed_revision": current.revision, "observed_source": current.source,
-                    **({"editor_range_conflict": True} if conflict else {})}
+            relative = path.relative_to(self.root).as_posix()
+            result = {"path": relative, "range": bounds, "observed_revision": current.revision, "observed_source": current.source,
+                      **({"editor_range_conflict": True} if conflict else {})}
+            if current.source == "editor" or not _EXTRA_SEARCH_NEWLINE.search(current.text):
+                start = bounds["start"]["line"]
+                result["next_read"] = {"path": relative, "offset": start,
+                                       "limit": min(100, bounds["end"]["line"] - start + 1),
+                                       "expected_revision": current.revision}
+            return result
 
         if operation == "symbols":
             def symbols(rows, depth=0):

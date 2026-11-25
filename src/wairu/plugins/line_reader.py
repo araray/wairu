@@ -1,4 +1,4 @@
-"""Bounded display windows over a single pass through the raw file bytes."""
+"""Bounded numbered pages for raw files and captured document snapshots."""
 
 from __future__ import annotations
 
@@ -217,6 +217,16 @@ def read_line_page(
     if open_row and page.first <= total <= page.last and not page.error and not page.continuation:
         page.add(total, "", complete=True)
     return page.result(path, revision, total, limit)
+
+
+def snapshot_line_page(path: Path, lines: list[str], revision: str, offset: int, limit: int, column: int, budget: int) -> dict:
+    """Page complete lines from an already verified document snapshot."""
+    page = _Page(offset, limit, column, budget)
+    for number in range(page.first, min(page.last, len(lines)) + 1):
+        page.add(number, lines[number - 1], complete=True)
+        if page.error or page.continuation:
+            break
+    return page.result(path, revision, len(lines), limit)
 
 
 def compact_line_page(page: dict) -> dict | None:

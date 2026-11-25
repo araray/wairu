@@ -681,12 +681,14 @@ class REPLSession:
         (which still controls whether streaming callbacks are wired at all).
         """
         self._ui = ui
+        read_buffer = getattr(ui, "read_navigation_buffer", None) if getattr(ui, "read_buffer", False) else None
         if self._tool_dispatcher is not None:
             self._tool_dispatcher.editor_buffer_check = getattr(ui, "check_editor_buffer", None)
+            self._tool_dispatcher.editor_document_reader = read_buffer
             self._tool_dispatcher.editor_handoff = getattr(ui, "confirm_editor_edit", None)
             self._tool_dispatcher.program_editor = ui if getattr(ui, "approve_program", None) else None
         if self._plugin_registry is not None and (lsp := self._plugin_registry.get("lsp")) is not None:
-            lsp.read_buffer = getattr(ui, "read_navigation_buffer", None) if getattr(ui, "read_buffer", False) else None
+            lsp.read_buffer = read_buffer
 
     async def _handle_command(self, command: str) -> None:
         """Handle a REPL command."""
@@ -1319,6 +1321,7 @@ class REPLSession:
             if version := self._interactive_question_version(planning):
                 questions = {"interactive_questions": True, "question_version": version}
             editor_guard = getattr(self._ui, "requires_editor_buffer_check", False) is True
+            editor_reader = self._tool_dispatcher.editor_reader_admission(receipts.workspace) if editor_guard else None
             editor_patch = self._tool_dispatcher.editor_patch_admission(receipts.workspace) if editor_guard and not planning else None
             program_profile = None if planning else await self._tool_dispatcher.program_admission(receipts.workspace)
             task_policy = None if planning else self._tool_dispatcher.recorded_task_policy()
@@ -1346,6 +1349,7 @@ class REPLSession:
                 **steering,
                 **questions,
                 **({"editor_buffer_guard": True} if editor_guard else {}),
+                **({"editor_reader": editor_reader} if editor_reader else {}),
                 **({"editor_patch": editor_patch} if editor_patch else {}),
                 **({"editor_edit_handoff": EDITOR_HANDOFF_VERSION}
                    if getattr(self._ui, "requires_editor_edit_handoff", False) is True else {}),

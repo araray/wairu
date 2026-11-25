@@ -2221,6 +2221,13 @@ If a server repeats saved coordinates that select different text in the editor,
 Wairu marks the saved location with `editor_range_conflict`. This helps identify
 which revision to reopen before acting on a location.
 
+For locations with `next_read`, use `read_editor_lines` for `observed_source`
+of `editor` and `read_file_lines` for `disk`. `read_editor_lines`
+is available in recorded ACP Lite sessions with editor file access and the
+built-in file reader enabled. Pass its `next_read` to the same tool for the
+next page. A changed buffer returns `stale_document`. Editor line and column
+offsets use the same text snapshot as `lsp`.
+
 Wairu starts the configured program on first use and keeps it warm for the
 session. Use an executable you trust with the workspace. Available operations
 depend on the server. Diagnostics require a full pull response or a push

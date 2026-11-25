@@ -192,8 +192,8 @@ async def test_reviewed_plan_survives_editor_restart_and_fences_native_effects(p
                 raise ValueError(f"Expected native feedback for {call_id}: {exchange}")
 
         if attempt <= 8:
-            if not {"submit_plan", "read_file_lines"}.issubset(names) or names - {
-                "list_dir", "glob", "grep", "read_file_lines", "submit_plan",
+            if not {"submit_plan", "read_file_lines", "read_editor_lines"}.issubset(names) or names - {
+                "list_dir", "glob", "grep", "read_file_lines", "read_editor_lines", "submit_plan",
             }:
                 raise ValueError(f"Unexpected planning tool catalog: {names}")
             if attempt == 1:
@@ -201,9 +201,9 @@ async def test_reviewed_plan_survives_editor_restart_and_fences_native_effects(p
             if attempt == 2:
                 return "The edit must wait for plan review."
             if attempt == 3:
-                return "read-answer", "read_file_lines", {"path": "answer.py"}
+                return "read-answer", "read_editor_lines", {"path": "answer.py"}
             if attempt == 4:
-                require_feedback("read-answer", "value = 1")
+                require_feedback("read-answer", "Unsaved planning evidence")
                 return "first-plan", "submit_plan", {"markdown": DRAFT}
             if attempt == 5:
                 require_feedback("first-plan", "revision")
@@ -237,7 +237,12 @@ async def test_reviewed_plan_survives_editor_restart_and_fences_native_effects(p
         assert result.field_meta["wairu.dev/plan"]["state"] == "drafting"
         assert not model.requests
 
-    reviewer = EditorClient(workspace)
+    class PlanningEditor(EditorClient):
+        async def read_text_file(self, session_id, path, **kwargs):
+            saved = await super().read_text_file(session_id, path, **kwargs)
+            return {"content": saved["content"] + "# Unsaved planning evidence\n"}
+
+    reviewer = PlanningEditor(workspace)
     async with connect(reviewer) as (connection, _):
         await _initialize(connection)
         await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
@@ -247,6 +252,7 @@ async def test_reviewed_plan_survives_editor_restart_and_fences_native_effects(p
         result = await _prompt(connection, session_id, "Plan an update to the answer.")
         first = result.field_meta["wairu.dev/plan"]
         assert first["state"] == "review" and not reviewer.permissions
+        assert reviewer.buffer_reads == [str(target)]
     journal = SessionJournal(workspace / ".local/share/wairu/journal")
     for response in (blocked, result):
         rejected = [

@@ -18,7 +18,7 @@ CRITERIA_PLAN_TURN_VERSION = 22
 PLAN_TURN_VERSIONS = (PLAN_TURN_VERSION, CRITERIA_PLAN_TURN_VERSION)
 _CATEGORY = "session-plan"
 _ACTIVE = frozenset({"drafting", "review", "changes_requested"})
-LOCAL_FILE_READS = frozenset({"list_dir", "glob", "grep", "read_file_lines"})
+LOCAL_FILE_READS = frozenset({"list_dir", "glob", "grep", "read_file_lines", "read_editor_lines"})
 _MAX_PLAN = 16 * 1024
 _MAX_FEEDBACK = 4096
 _MAX_CRITERIA = 16
@@ -134,9 +134,12 @@ def plan_document(view):
 
 def trusted_plan_read(definition):
     from wairu.plugins.builtin.files import FilesPlugin
+    from wairu.sessions.editor_line_reader import READ_EDITOR_TOOL, is_editor_line_reader
 
     if definition.name not in LOCAL_FILE_READS or definition.requires_approval:
         return False
+    if definition.name == READ_EDITOR_TOOL:
+        return definition.execution_target == "local" and is_editor_line_reader(definition)
     handler = definition.handler
     owner = getattr(handler, "__self__", None)
     return (

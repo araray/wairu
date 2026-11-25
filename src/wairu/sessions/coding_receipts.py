@@ -24,6 +24,7 @@ from wairu.sessions.coding_program_contract import (
     valid_profile,
 )
 from wairu.sessions.context_observation import valid_context_observation
+from wairu.sessions.editor_line_reader import EDITOR_READER_VERSION, READ_EDITOR_TOOL
 from wairu.sessions.journal import (
     JournalConflict,
     JournalWriter,
@@ -612,6 +613,11 @@ class CodingReceipts(JournalWriter):
                 version not in _INTERACTIVE_VERSIONS or body["editor_buffer_guard"] is not True
             ):
                 raise ValueError("Invalid recorded editor buffer guard")
+            if "editor_reader" in body and (
+                body.get("editor_buffer_guard") is not True or type(body["editor_reader"]) is not int
+                or body["editor_reader"] != EDITOR_READER_VERSION
+            ):
+                raise ValueError("Invalid recorded editor reader profile")
             if "editor_edit_handoff" in body and (
                 body.get("editor_buffer_guard") is not True
                 or type(body["editor_edit_handoff"]) is not int or body["editor_edit_handoff"] != EDITOR_HANDOFF_VERSION
@@ -1190,6 +1196,7 @@ class CodingReceipts(JournalWriter):
                     not self.step_scoped or self.stream_category != "coding" or self.planning or key in self.effects
                     or set(proof) != {"local_read"} or proof["local_read"] is not True
                     or not any(call["id"] == body["call_id"] and call["name"] in LOCAL_FILE_READS
+                               and (call["name"] != READ_EDITOR_TOOL or self.opened.get("editor_reader") == EDITOR_READER_VERSION)
                                for call in self.steps.get(step, {}).get("calls", ()))
                 ):
                     raise ValueError("Invalid recorded local read binding")

@@ -338,16 +338,23 @@ async def test_acp_cross_file_lookup_on_an_installed_language_server(plan_host, 
         "\n[wairu.plugins.lsp]\ntimeout = 18\n[wairu.plugins.lsp.servers.live]\n"
         f"command={json.dumps(argv)}\nlanguage={json.dumps(language)}\nextensions={json.dumps(extensions)}\n"
     ))
-    reports = []
+    reports, pages = [], []
 
     def answer(body):
         messages = body["messages"]
         if transport.TITLE in json.dumps(messages) and not body.get("tools"):
             return "Cross-file navigation"
+        if feedback := transport.native_feedback(messages, "reopen"):
+            pages.append(json.loads(feedback[1][1]))
+            return "The definition was reopened from its observed revision."
         if feedback := transport.native_feedback(messages, "locate"):
             assert feedback[0] == ("call", "lsp")
-            reports.append(json.loads(feedback[1][1]))
-            return "Navigation checked."
+            report = json.loads(feedback[1][1])
+            reports.append(report)
+            [location] = report["locations"]
+            tool = "read_editor_lines" if location["observed_source"] == "editor" else "read_file_lines"
+            assert tool in {row["function"]["name"] for row in body["tools"]}
+            return "reopen", tool, location["next_read"]
         return "locate", "lsp", {"operation": "definition", "file_path": source, "line": 2, "character": column}
 
     class UnsavedEditor(EditorClient):
@@ -362,9 +369,12 @@ async def test_acp_cross_file_lookup_on_an_installed_language_server(plan_host, 
         turn = await _prompt(connection, await _new(connection, workspace), "Find the definition across my open files.")
         assert turn.stop_reason == "end_turn"
     [report] = reports
+    [page] = pages
     assert report["document"]["revision"] == byte_revision(buffer.encode())
     [location] = report["locations"]
     assert location["path"] == target
+    assert page["revision"] == location["observed_revision"]
+    assert len(page["lines"]) == 1 and "locate()" in page["lines"][0]
     if language_server == "pyright" or location["observed_source"] == "editor":
         assert location["observed_source"] == "editor" and location["range"]["start"]["line"] == 3
         assert location["observed_revision"] == byte_revision(shifted.encode())
@@ -372,7 +382,8 @@ async def test_acp_cross_file_lookup_on_an_installed_language_server(plan_host, 
     else:
         assert location["observed_source"] == "disk" and location["range"]["start"]["line"] == 1
         assert location["observed_revision"] == byte_revision(saved.encode()) and location["editor_range_conflict"]
-    assert editor.buffer_reads.count(str(workspace / source)) == editor.buffer_reads.count(str(workspace / target)) == 2
+    assert editor.buffer_reads.count(str(workspace / source)) == 2
+    assert editor.buffer_reads.count(str(workspace / target)) == (3 if location["observed_source"] == "editor" else 2)
     assert not editor.permissions and (workspace / target).read_bytes() == saved.encode()
 
 
