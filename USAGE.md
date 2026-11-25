@@ -1791,8 +1791,13 @@ operator instructions and observations from other branches. Continued workers
 retain the link through the verified copy of their earlier messages. The view
 keeps message text private and works without a context capture.
 
-To read a saved observation, use its **Recipient batch** and the receipt number
-shown on the archived event, with the original parent session.
+In the local AVUI timeline or lineage view, select a handoff event with Enter
+and press `r` to open its archived inbox. If several receipts are available,
+select one with Enter. Wairu rechecks the receipt before showing the saved
+message. Esc returns to the same timeline row.
+
+From the shell, use the **Recipient batch** and receipt number shown on the
+archived event, with the original parent session.
 
 ```sh
 wairu swarm message RECIPIENT_BATCH --sequence RECEIPT_NUMBER --parent SESSION_ID

@@ -111,3 +111,40 @@ def test_capture_routes_stay_with_the_generation_and_cursor_that_admitted_them(t
     assert batch not in portable.read_text() and stream not in portable.read_text()
     with pytest.raises(ValueError, match="private traces"):
         inspect_swarm_timeline(journal, workspace, batch, captures=[portable])
+
+
+async def test_archived_inbox_choice_returns_to_the_selected_lineage_event(monkeypatch):
+    pytest.importorskip("avui")
+    from wairu.tui import trace_timeline_view
+
+    monkeypatch.setattr(trace_timeline_view, "_PAGE_SIZE", 2)
+    batch = "a" * 32
+    receipts = [{"sequence": n, "batch_id": batch, "member": 1, "turn_id": "turn",
+                 "attempt_sequence": n, "attempt_generation": 1} for n in (5, 7)]
+    opening = {"sequence": 1, "kind": "turn.opened", "member": 1, "origin": 1, "iteration": 0}
+    event = {**opening, "sequence": 2, "kind": "context.pressure", "archived_inputs": {
+        "entries": receipts, "unavailable": False,
+    }}
+    report = {"schema": "wairu.swarm.lineage.v1", "captures": [], "positions": [{
+        "batch_id": batch, "batch_events": [], "worker_events": [opening, event],
+        "number": 1, "member": 1, "continued_from": None, "journal_tail": 1,
+    }]}
+    calls = []
+
+    async def read(source_batch, selected, receipt):
+        calls.append((source_batch, selected, receipt))
+        return "Saved evidence\x1b[31m"
+
+    view = trace_timeline_view.TraceTimelineView(report, lambda: None, selected=2, inbox_reader=read)
+    assert view.selection.cursor_key == 2 and view.start == 2
+    view._open_inbox()
+    assert not calls and view.selection.cursor_key == 0
+    view.selection.move_cursor(1)
+    view.selection.activate_cursor()
+    await view.inbox_load
+    assert calls == [(batch, event, receipts[1])]
+    assert "Saved evidence\\x1b[31m" in view.details.buffer.text
+    view._close_inbox()
+    assert view.selection.cursor_key == 2 and view.start == 2
+    assert "History compaction decision" in view.details.buffer.text
+    assert "Saved evidence" not in view.details.buffer.text

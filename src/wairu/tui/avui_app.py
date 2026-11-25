@@ -1832,14 +1832,22 @@ class WairuAvui:
             self._mount_timeline(report, selected=selected)
 
     def _mount_timeline(self, report, *, selected=None) -> None:
+        from wairu.sessions.journal import default_journal
+        from wairu.sessions.swarm_timeline import read_archived_inbox_text
         from wairu.sessions.swarm_tree import SCHEMA, inspect_local_swarm_tree
         from wairu.tui.trace_timeline_view import TraceTimelineView
 
         async def load_tree(batch, *, before):
             return await asyncio.to_thread(inspect_local_swarm_tree, batch, before=before)
 
+        async def read_inbox(batch, event, receipt):
+            return await asyncio.to_thread(
+                read_archived_inbox_text, default_journal(), str(Path.cwd().resolve()), batch, event, receipt,
+            )
+
         view = TraceTimelineView(report, self._close_trace_browser, selected=selected,
-                                 tree_loader=load_tree if report["schema"] == SCHEMA else None)
+                                 tree_loader=load_tree if report["schema"] == SCHEMA else None,
+                                 inbox_reader=read_inbox)
         self._mount_view(view, view.selection)
         self.trace_browser = view
 

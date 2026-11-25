@@ -24,16 +24,22 @@ from wairu.sessions.trace_timeline import (
 from wairu.tui.trace_browser import TraceEntryList
 
 _PAGE_SIZE = 256
+_TIMELINE_KEYS = "↑↓ Choose · Enter inspect · Tab read · Esc close"
 
 
 class TraceTimelineView(Stack):
-    def __init__(self, report, close, *, selected=None, return_label="Return to chat", tree_loader=None):
+    def __init__(self, report, close, *, selected=None, return_label="Return to chat", tree_loader=None,
+                 inbox_reader=None):
         self.report = report
         self.close = close
         self.return_label = return_label
         self.start = 0
         self.tree_loader = tree_loader
         self.tree_load = None
+        self.inbox_reader = inbox_reader
+        self.archive = None
+        self.inbox_open = False
+        self.inbox_load = None
         schema = report["schema"]
         self.swarm = schema == "wairu.swarm.timeline.v1"
         self.lineage = schema == "wairu.swarm.lineage.v1"
@@ -51,14 +57,15 @@ class TraceTimelineView(Stack):
         else:
             self.count += len(report["events"])
             title = timeline_title(report)
-        self.router = self.key_handler = None
+        self.key_handlers = []
         self.selection = TraceEntryList(self.activate)
         self.details = TextView(WidgetConfig("trace-timeline-detail", focusable=True, tab_index=2), TextBuffer())
         self.details.set_wrap(TextWrap.WORD)
         self.details.set_selectable(True)
         self.title = Label(title)
+        self.instructions = Label(_TIMELINE_KEYS)
         super().__init__(
-            self.title, self.selection, Label("↑↓ Choose · Enter inspect · Tab read · Esc close"),
+            self.title, self.selection, self.instructions,
             self.details, id="trace-timeline",
         )
         if self.swarm_tree:
@@ -75,44 +82,64 @@ class TraceTimelineView(Stack):
     def on_mount(self):
         super().on_mount()
         self.router = self.tree.router
-        self.key_handler = self.router.add_handler(self, "input.key.pressed", self._on_key, capture=True)
+        self.key_handlers = [self.router.add_handler(self, event, self._on_key, capture=True)
+                             for event in ("input.key.pressed", "input.text")]
 
     def on_unmount(self):
-        if self.key_handler is not None:
-            self.router.remove_handler(self.key_handler)
+        for handler in self.key_handlers:
+            self.router.remove_handler(handler)
+        self.key_handlers.clear()
         if self.tree_load is not None:
             self.tree_load.cancel()
+        if self.inbox_load is not None:
+            self.inbox_load.cancel()
         super().on_unmount()
 
     def _on_key(self, context):
         payload = context.event.payload
-        if isinstance(payload, dict) and payload.get("key") == "Esc":
-            self.close()
-            context.mark_handled()
+        if not isinstance(payload, dict):
+            return
+        key = payload.get("key")
+        if key in ("Esc", "Escape"):
+            self._close_inbox() if self.inbox_open else self.close()
+        elif (key or payload.get("text")) in ("r", "R") and self.archive and not self.inbox_open:
+            self._open_inbox()
+        else:
+            return
+        context.mark_handled()
+        context.prevent_default()
 
-    def _text(self, index):
+    def _entry(self, index):
         if self.swarm_tree:
-            return format_swarm_tree_row(self.report, self.report["nodes"][index])
+            return format_swarm_tree_row(self.report, self.report["nodes"][index]), None
         captures = self.report["captures"]
         if index < len(captures):
-            return format_timeline_capture(captures[index])
+            return format_timeline_capture(captures[index]), None
         index -= len(captures)
         if self.lineage:
             for position in self.report["positions"]:
                 count = 1 + swarm_event_count(position)
                 if index < count:
-                    return format_lineage_row(position, index)
+                    return format_lineage_row(position, index), self._archive_at(position, index - 1)
                 index -= count
             raise IndexError("Lineage row outside the report")
         if self.swarm:
-            return format_swarm_event(self.report, index)
-        return format_timeline_entry(self.report["events"][index])
+            return format_swarm_event(self.report, index), self._archive_at(self.report, index)
+        return format_timeline_entry(self.report["events"][index]), None
+
+    def _archive_at(self, report, index):
+        index -= len(report["batch_events"]) + len(report.get("tower_events", ()))
+        if self.inbox_reader and 0 <= index < len(report["worker_events"]):
+            event = report["worker_events"][index]
+            if event.get("archived_inputs", {}).get("entries"):
+                return report["batch_id"], event
 
     def _populate(self):
         rows = [{"id": "previous", "label": "Previous entries"}] if self.start else []
         end = min(self.count, self.start + _PAGE_SIZE)
         for index in range(self.start, end):
-            rows.append({"id": index, "label": self._text(index).partition("\n")[0]})
+            label, _ = self._entry(index)
+            rows.append({"id": index, "label": label.partition("\n")[0]})
         if end < self.count:
             rows.append({"id": "next", "label": "Next entries"})
         if self.tree_loader and (page := self.report.get("wake_page")):
@@ -128,17 +155,75 @@ class TraceTimelineView(Stack):
         self.set_tracks([Length.cells(1), Length.cells(min(6, len(rows))), Length.cells(1), Length.fill()])
 
     def activate(self, key):
-        if key == "close":
+        if self.inbox_open:
+            if key == "back":
+                self._close_inbox()
+            else:
+                self._select_receipt(key)
+        elif key == "close":
             self.close()
         elif key in ("next", "previous"):
+            self.archive = None
+            self.instructions.set_text(_TIMELINE_KEYS)
             self.start += _PAGE_SIZE if key == "next" else -_PAGE_SIZE
             self._populate()
         elif key in ("older-wakes", "latest-wakes") and self.tree_load is None:
             before = self.report["wake_page"]["next_before"] if key == "older-wakes" else None
             self.tree_load = asyncio.create_task(self._load_tree(before))
         elif type(key) is int:
-            self.details.set_text(self._text(key))
+            text, archive = self._entry(key)
+            self.archive = (key, *archive) if archive else None
+            self.instructions.set_text(
+                "R Open inbox · ↑↓ Choose · Enter inspect · Esc close" if archive else _TIMELINE_KEYS,
+            )
+            self.details.set_text(text)
             self.details.scroll_to_line(0)
+
+    def _open_inbox(self):
+        _, _, event = self.archive
+        receipts = event["archived_inputs"]["entries"]
+        rows = [{"id": index, "label": f"Receipt #{receipt['sequence']} · recipient member {receipt['member']}"}
+                for index, receipt in enumerate(receipts)]
+        rows.append({"id": "back", "label": "Return to timeline"})
+        self.inbox_open = True
+        self.selection.model.replace_all(rows)
+        self.selection.move_cursor_edge(False)
+        self.set_tracks([Length.cells(1), Length.cells(min(6, len(rows))), Length.cells(1), Length.fill()])
+        self.instructions.set_text("↑↓ Choose receipt · Enter read · Tab select text · Esc back")
+        self.details.set_text("Choose an archived inbox receipt from this handoff.")
+        self.details.scroll_to_line(0)
+        if len(receipts) == 1:
+            self._select_receipt(0)
+
+    def _close_inbox(self):
+        if self.inbox_load is not None:
+            self.inbox_load.cancel()
+            self.inbox_load = None
+        key, _, _ = self.archive
+        self.inbox_open = False
+        self._populate()
+        self.selection.move_cursor(key - self.start)
+        self.activate(key)
+
+    def _select_receipt(self, index):
+        if self.inbox_load is not None:
+            self.inbox_load.cancel()
+        _, batch, event = self.archive
+        receipt = event["archived_inputs"]["entries"][index]
+        self.details.set_text(f"Reading archived inbox receipt #{receipt['sequence']}…")
+        self.inbox_load = asyncio.create_task(self._read_receipt(batch, event, receipt))
+
+    async def _read_receipt(self, batch, event, receipt):
+        from wairu.repl.commands import _escape_terminal_controls
+
+        try:
+            text = await self.inbox_reader(batch, event, receipt)
+        except (OSError, ValueError) as exc:
+            self.details.set_text(str(exc))
+        else:
+            self.details.set_text(f"Archived inbox receipt #{receipt['sequence']} · saved message\n\n"
+                                  + _escape_terminal_controls(text))
+        self.details.scroll_to_line(0)
 
     async def _load_tree(self, before):
         try:

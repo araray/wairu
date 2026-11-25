@@ -1594,7 +1594,7 @@ async def test_guarded_cross_batch_discovery_and_observation_share_a_budget(pinn
     from wairu.sessions.swarm_lineage import inspect_swarm_lineage
     from wairu.sessions.swarm_peer_groups import create_peer_group, link_peer_workers, revoke_peer_group
     from wairu.sessions.swarm_peers import PeerMessenger
-    from wairu.sessions.swarm_timeline import format_swarm_timeline, inspect_swarm_timeline
+    from wairu.sessions.swarm_timeline import format_swarm_timeline, inspect_swarm_timeline, read_archived_inbox_text
     from wairu.sessions.trace_capture import WorkerCapture
 
     if not getattr(LLMCore, "supports_saved_stream_tool_results", False):
@@ -1815,7 +1815,8 @@ async def test_guarded_cross_batch_discovery_and_observation_share_a_budget(pinn
             assert len(history) > 1
             assert [entry["status"] for entry in history] == ["replaced"] * (len(history) - 1) + ["matched"]
             report = inspect_swarm_timeline(journal, workspace, continued["batch_id"], 1)
-            [archived] = [event["archived_inputs"] for event in report["worker_events"] if "archived_inputs" in event]
+            [archived_event] = [event for event in report["worker_events"] if "archived_inputs" in event]
+            archived = archived_event["archived_inputs"]
             [receipt] = archived["entries"]
             assert not archived["unavailable"] and not archived["truncated"]
             assert receipt == {
@@ -1833,6 +1834,20 @@ async def test_guarded_cross_batch_discovery_and_observation_share_a_budget(pinn
             opened = cli(["swarm", "message", receipt["batch_id"], "--sequence", str(receipt["sequence"]),
                           "--parent", "owner"])
             assert opened["text"] == observation and opened["source"] == {**receipt["source"], "group_id": group}
+            args = (journal, workspace, continued["batch_id"], archived_event, receipt)
+            assert read_archived_inbox_text(*args) == observation
+            with pytest.raises(ValueError, match="could not be verified"):
+                read_archived_inbox_text(journal, str(config.parent / "foreign"), *args[2:])
+            with pytest.raises(ValueError, match="could not be verified"):
+                read_archived_inbox_text(*args[:-1], {**receipt, "batch_id": ids["sender"]})
+            with journal.transaction(write=True) as db:
+                db.execute("UPDATE swarm_messages SET text=? WHERE seq=?", ("Changed receipt", receipt["sequence"]))
+            try:
+                with pytest.raises(ValueError, match="could not be verified"):
+                    read_archived_inbox_text(*args)
+            finally:
+                with journal.transaction(write=True) as db:
+                    db.execute("UPDATE swarm_messages SET text=? WHERE seq=?", (observation, receipt["sequence"]))
 
             after = cli(["budget", "show", budget, "--attempts"])
             assert after["attempts"][:calls_before] == ledger["attempts"]

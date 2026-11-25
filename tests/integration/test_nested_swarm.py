@@ -1084,9 +1084,27 @@ def test_native_cross_branch_observations_stay_in_the_approved_tree(tmp_path, mo
             summary_at_cut = cli("budget", "show", summary_budget, "--attempts")["attempts"]
             assert len(summary_at_cut) == 1 and summary_at_cut[0]["state"] == "settled"
             [turn] = journal.streams(str(workspace), "coding", limit=1)
-            with Peer([*launch, "--resume-turn", turn["id"]], env, workspace, 45, tmp_path / "cross-recovered.log") as peer:
+            with Peer([*launch, "--resume-turn", turn["id"]], env, workspace, 75, tmp_path / "cross-recovered.log") as peer:
                 peer.terminal(b"swarm_pending")
                 peer.send(f"/swarm recover {root['batch_id']} --generation 1 --member 2\r".encode())
+                peer.terminal(FINAL.encode())
+                batch = recipient["batch_id"]
+                timeline = inspect_swarm_timeline(journal, str(workspace), batch, 1)
+                [pressure] = [i for i, event in enumerate(timeline["worker_events"]) if "archived_inputs" in event]
+                row = len(timeline["batch_events"]) + pressure
+                peer.send(f"/swarm timeline {batch} --member 1\r".encode())
+                peer.terminal(b"Swarm timeline")
+                peer.send(b"\x1b[B" * row + b"\r")
+                peer.terminal(b"R Open inbox")
+                peer.terminal(b"Archived peer")
+                assert PEER_NOTE.encode() not in peer.buffer
+                peer.send(b"r")
+                peer.terminal(b"saved message")
+                peer.terminal(PEER_NOTE.encode())
+                peer.send(b"\x1b")
+                peer.terminal(b"R Open inbox")
+                peer.terminal(b"Archived peer")
+                peer.send(b"\x1b")
                 peer.terminal(FINAL.encode())
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0

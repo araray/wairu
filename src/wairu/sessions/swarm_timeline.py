@@ -105,7 +105,7 @@ def _batch_timeline(rows, size, batch):
     return entries, starts
 
 
-def swarm_worker_turns(journal, db, receipt, manifest, starts, member, captures):
+def swarm_worker_turns(journal, db, receipt, manifest, starts, member, captures, *, turn_id=None):
     """Resolve worker streams against their original admitted batch positions."""
     from wairu.sessions.tower_surveys import worker_context
 
@@ -119,8 +119,9 @@ def swarm_worker_turns(journal, db, receipt, manifest, starts, member, captures)
         """SELECT s.id, e.body FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
            WHERE s.workspace=? AND s.category='swarm-turn' AND s.parent=? AND e.kind='turn.opened'
              AND json_extract(e.body,'$.worker.batch')=?
-             AND (? IS NULL OR json_extract(e.body,'$.worker.member')=?)""",
-        (receipt.workspace, receipt.parent, receipt.id, member, member),
+             AND (? IS NULL OR json_extract(e.body,'$.worker.member')=?)
+             AND (? IS NULL OR s.id=?)""",
+        (receipt.workspace, receipt.parent, receipt.id, member, member, turn_id, turn_id),
     ):
         opening = json.loads(row["body"])
         binding = opening["worker"]
@@ -198,16 +199,12 @@ def _project_worker(rows, starts, ordinal, origin, needed, db, owner, turn, work
                 child = nested_child_in(db, owner, effect, member=ordinal, origin=origin, turn=turn, start=row["seq"])
                 if child:
                     children[row["seq"]] = child
-            if row["kind"] in {"context.pressure", "turn.opened"}:
-                pressure = row["kind"] == "context.pressure"
-                pin = row["body"].get("handoff" if pressure else "history_handoff")
-                if pin:
-                    try:
-                        evidence = inspect_handoff_inputs(db, worker, manifest, pin, publishing_turn=turn if pressure else None)
-                    except (KeyError, TypeError, ValueError, sqlite3.Error):
-                        evidence = {"entries": [], "unavailable": True}
-                    if evidence is not None:
-                        archived[row["seq"]] = evidence
+            try:
+                evidence = _handoff_evidence(db, worker, manifest, turn, row["kind"], row["body"])
+            except (KeyError, TypeError, ValueError, sqlite3.Error):
+                evidence = {"entries": [], "unavailable": True}
+            if evidence is not None:
+                archived[row["seq"]] = evidence
             yield row
 
     entries, receipts, tail = project_coding_timeline(bound_rows(), needed)
@@ -218,6 +215,42 @@ def _project_worker(rows, starts, ordinal, origin, needed, db, owner, turn, work
     for sequence, evidence in archived.items():
         entries[sequence]["archived_inputs"] = evidence
     return entries, receipts, tail
+
+
+def _handoff_evidence(db, worker, manifest, turn, kind, body):
+    if kind == "context.pressure" and (pin := body.get("handoff")):
+        return inspect_handoff_inputs(db, worker, manifest, pin, publishing_turn=turn)
+    if kind == "turn.opened" and (pin := body.get("history_handoff")):
+        return inspect_handoff_inputs(db, worker, manifest, pin)
+    return None
+
+
+def read_archived_inbox_text(journal: SessionJournal, workspace: str, batch: str, event: dict,
+                             archived_receipt: dict) -> str:
+    """Resolve a displayed handoff receipt and its text in the same scoped snapshot."""
+    unavailable = "Archived inbox receipt could not be verified"
+    try:
+        member, turn = event["member"], event["turn_id"]
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            batch_scope = swarm_reader(journal, db, workspace, batch)
+            _, manifest, _, starts = swarm_batch_events(db, batch_scope, member)
+            [turn_record] = swarm_worker_turns(journal, db, batch_scope, manifest, starts, member, {}, turn_id=turn)
+            _, _, _, _, _, worker = turn_record
+            row = db.execute("SELECT kind,body FROM events WHERE stream=? AND seq=?", (turn, event["sequence"])).fetchone()
+            evidence = row and _handoff_evidence(db, worker, manifest, turn, row["kind"], json.loads(row["body"]))
+            if (not evidence or evidence["handoff_sequence"] != event["archived_inputs"]["handoff_sequence"]
+                    or archived_receipt not in evidence["entries"]):
+                raise ValueError(unavailable)
+            message = db.execute(
+                "SELECT text FROM swarm_messages WHERE batch=? AND member=? AND seq=?",
+                (archived_receipt["batch_id"], archived_receipt["member"], archived_receipt["sequence"]),
+            ).fetchone()
+            if message is None:
+                raise ValueError(unavailable)
+            return message["text"]
+    except (FileNotFoundError, KeyError, TypeError, ValueError, sqlite3.Error) as exc:
+        raise ValueError(unavailable) from exc
 
 
 def read_swarm_captures(captures):
