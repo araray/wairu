@@ -2216,7 +2216,7 @@ class WairuAvui:
         return "\n".join(lines)
 
     async def _council(self, command: str, picker=None) -> None:
-        from wairu.cli.commands.council import council_command
+        from wairu.cli.commands.council import CouncilEvidenceChanged, council_command
         from wairu.sessions.council import CouncilRosterChanged
 
         try:
@@ -2226,7 +2226,7 @@ class WairuAvui:
                 on_evidence_preview=lambda report, draft: self._present_council_evidence(report, draft, command),
             )
             self._show_report(text)
-        except CouncilRosterChanged as exc:
+        except (CouncilRosterChanged, CouncilEvidenceChanged) as exc:
             if picker is not None:
                 await self._open_picker(picker, exc)
             self.error(str(exc))

@@ -17,6 +17,7 @@ def council_http(tmp_path):
     pytest.importorskip("openai")
     pytest.importorskip("llmcore.routing.reservations")
     calls = []
+    estimates = []
     hold_prefix = threading.Event()
     prefix_seen = threading.Event()
     release_prefix = threading.Event()
@@ -27,8 +28,20 @@ def council_http(tmp_path):
         def log_message(self, *args):
             pass
 
+        def send_json(self, value):
+            body = json.dumps(value).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_POST(self):
             wire = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/east/v1/tokenizers/estimate-token-count":
+                estimates.append(wire)
+                self.send_json({"data": {"total_tokens": 25}})
+                return
             east = self.path == "/east/v1/chat/completions"
             calls.append((self.path, wire))
             if not east:
@@ -74,7 +87,7 @@ def council_http(tmp_path):
                 except (BrokenPipeError, ConnectionResetError):
                     pass
                 return
-            body = json.dumps(
+            self.send_json(
                 {
                     "id": "test-completion",
                     "object": "chat.completion",
@@ -89,12 +102,7 @@ def council_http(tmp_path):
                     ],
                     "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
                 }
-            ).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            )
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -113,6 +121,8 @@ def council_http(tmp_path):
     env = {
         "HOME": str(tmp_path),
         "XDG_CONFIG_HOME": str(tmp_path / "config"),
+        "TMPDIR": str(tmp_path),
+        "PYTHONDONTWRITEBYTECODE": "1",
         "PATH": os.environ["PATH"],
         "TERM": "xterm-256color",
         "LANG": "C.UTF-8",
@@ -122,8 +132,9 @@ def council_http(tmp_path):
         "HTTPS_PROXY": "http://127.0.0.1:9",
         "NO_PROXY": "127.0.0.1,localhost",
     }
-    if "PYTHONPATH" in os.environ:
-        env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+    for key in ("PYTHONPATH", "TIKTOKEN_CACHE_DIR"):
+        if key in os.environ:
+            env[key] = os.environ[key]
     # Use the package's console entry point under the interpreter being qualified.
     exe = [sys.executable, "-c", "from wairu.cli.main import main; main()", "--config", str(cfg)]
 
@@ -144,7 +155,7 @@ def council_http(tmp_path):
 
     try:
         yield SimpleNamespace(
-            exe=exe, env=env, cli=cli, calls=calls, hold_prefix=hold_prefix,
+            exe=exe, env=env, cli=cli, calls=calls, estimates=estimates, hold_prefix=hold_prefix,
             prefix_seen=prefix_seen, release_prefix=release_prefix, coordinate_cut=coordinate_cut,
         )
     finally:
@@ -159,6 +170,102 @@ def require_metered_streams():
 
     if not getattr(LLMCore, "supports_scheduled_guarded_streams", False):
         pytest.skip("requires llmcore scheduled guarded streams")
+
+
+@pytest.mark.parametrize("drift", ["none", "before-preview", "after-preview"])
+def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp_path, council_http, drift):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+    from wairu.sessions.journal import SessionJournal
+
+    with (tmp_path / "wairu.toml").open("a") as profile:
+        profile.write('\n[wairu.council.presets.pair]\nrevision=1\n'
+                      'seats=["reader=aa-kimi/moonshot-v1-8k","critic=ab-deep/deepseek-chat"]\n')
+    batch = "b" * 32
+    journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+    scope = {"stream": batch, "category": "swarm", "workspace": str(tmp_path), "parent": "worker-parent"}
+    tail = 0
+
+    def append(kind, body):
+        nonlocal tail
+        tail = journal.append(**scope, expected_tail=tail, command=str(tail), kind=kind, body=body)
+
+    def complete(ordinal, summary):
+        append("member.started", {"ordinal": ordinal})
+        append("member.result", {"ordinal": ordinal, "result": {"ok": True, "summary": summary,
+               "last_service": {"configured_instance": "private-review-route", "model": "private-review-model"}}})
+
+    append("batch.opened", {"version": 1, "session_id": "worker-parent", "description": "Check records",
+                            "items": ["private task Alpha", "private task Beta", "private task Gamma"],
+                            "prompt_template": "Review {{item}}"})
+    complete(1, "Original rollback finding.")
+    complete(2, "Compatibility finding.")
+    complete(3, "Unselected finding.")
+    append("batch.closed", {"state": "completed"})
+    down, enter = b"\x1b[B", b"\r"
+
+    def move_worker():
+        append("batch.resumed", {"generation": 2, "ordinals": [1]})
+        complete(1, "Updated rollback finding.")
+        append("batch.closed", {"state": "completed"})
+
+    def preview():
+        if drift == "before-preview":
+            move_worker()
+        return down * 5 + enter
+
+    def vote():
+        assert not council_http.calls and not council_http.estimates and council_http.cli("council", "list") == []
+        if drift == "after-preview":
+            move_worker()
+        return down + enter
+
+    actions = [
+        (b"Enter sends", b"/council\r"), (b"Preset", enter), (b"enter question", enter),
+        (b"Decision question", b"Which path should we pick?\r"), (b"Council brief", down + enter),
+        (b"Decision option", b"A\r"), (b"Council brief", down * 2 + enter), (b"Decision option", b"B\r"),
+        (b"Blind swarm findings", down * 8 + enter), (batch.encode(), enter),
+        (b"Worker 1", enter), (b"Original rollback finding.", enter), (b"Remove", down + enter),
+        (b"Worker 1", down + enter), (b"Compatibility finding.", enter), (b"Remove", down * 2 + enter),
+        (b"2 selected", preview),
+    ]
+    if drift != "before-preview":
+        actions.append((b"Start recorded vote", vote))
+    if drift != "none":
+        staged_error = (b"A selected swarm finding changed" if drift == "before-preview" else b"Council evidence changed")
+
+        def review_changed():
+            assert not council_http.calls and not council_http.estimates and council_http.cli("council", "list") == []
+            return down * 8 + enter
+
+        actions.extend([
+            (staged_error, review_changed), (b"review again", enter), (b"Updated rollback finding.", enter),
+            (b"Remove", down * 2 + enter), (b"2 selected", down * 5 + enter),
+            (b"Start recorded vote", down + enter),
+        ])
+    actions.append((b"Recommendation", b"/quit\r"))
+    run_terminal_case(
+        [*council_http.exe, "run", "--tui-backend", "avui", "--engine", "lite",
+         "--provider", "aa-kimi", "--model", "moonshot-v1-8k"],
+        council_http.env, actions, cwd=tmp_path, dimensions=(28, 95), line_input=False,
+    )
+
+    [record] = council_http.cli("council", "list")
+    memo = council_http.cli("council", "show", record["id"])
+    assert memo["options"] == ["A", "B"] and memo["question"] == "Which path should we pick?"
+    assert memo["blind_swarm"]["batch_id"] == batch
+    assert [row["generation"] for row in memo["blind_swarm"]["members"]] == [1 if drift == "none" else 2, 1]
+    assert len(council_http.calls) == 2
+    hidden = (batch, "private task", "private-review-route", "Unselected finding.")
+    assert all(value not in json.dumps(council_http.estimates) for value in hidden)
+    for _, wire in council_http.calls:
+        brief = wire["messages"][-1]["content"]
+        findings = json.loads(brief)["review_evidence"]["findings"]
+        assert {row["summary"] for row in findings} == {
+            "Original rollback finding." if drift == "none" else "Updated rollback finding.", "Compatibility finding.",
+        }
+        assert all(row.keys() == {"id", "summary"} for row in findings)
+        assert all(value not in brief for value in hidden)
 
 
 def test_terminal_previews_a_changed_json_value_before_drafting_approval(tmp_path, council_http):

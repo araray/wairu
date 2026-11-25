@@ -3401,6 +3401,14 @@ finding IDs back to worker positions. `council memo --shareable` omits that
 mapping. Use `--preview-roster` and `--expect-evidence` to pin the reviewed
 selection before dispatch. The same flags work with `/council run` in AVUI.
 
+In the AVUI `/council` picker, select **Blind swarm findings** in the brief.
+Choose a batch, open a worker's completed summary, and select **Add finding**.
+Repeat for the findings the voters should see. The final preview shows their
+anonymous IDs, worker ordinals, and original generations alongside the voter
+routes and price. If a selected finding changes, reopen it and choose
+**Select updated finding** to review that generation. **Worker reads** can
+still grant exact file passages to individual seats in the same council.
+
 Add `--record` to retain the brief, seat responses, round cutoffs and final memo
 in the private local journal. From the same working directory, `wairu council list`
 finds prior requests and `wairu council show COUNCIL_ID` reopens a memo or shows

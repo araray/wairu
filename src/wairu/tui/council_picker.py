@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shlex
+import sqlite3
 from functools import partial
 from pathlib import Path
 
@@ -17,16 +18,27 @@ from avui.widgets import (
     Label,
     ListView,
     Stack,
+    TextBuffer,
+    TextBufferConfig,
     TextView,
     TextWrap,
 )
 
-from wairu.cli.commands.council import preview_evidence, preview_roster
+from wairu.cli.commands.council import (
+    SWARM_EVIDENCE_BYTES,
+    CouncilEvidenceChanged,
+    preview_evidence,
+    preview_roster,
+    swarm_evidence,
+    swarm_evidence_rows,
+)
+from wairu.host.job_access import plain_output
 from wairu.sessions.council import TEXT_COUNCIL_TYPES, Seat, parse_seats
+from wairu.sessions.council_blind import completed_finding, freeze_blind_swarm
 from wairu.sessions.council_presets import preset_names, resolve_preset
 from wairu.sessions.council_roles import bind_voter, role_catalog, voter_system
 from wairu.sessions.council_sources import freeze_evidence, scan_evidence_in_thread
-from wairu.sessions.journal import default_journal
+from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.spending import format_usd
 from wairu.sessions.swarm_reads import inspect_read_evidence, read_confirmation_label, read_receipts
 from wairu.tui.worker_read_view import format_worker_read
@@ -71,10 +83,16 @@ class CouncilPicker:
         self.read_batch, self.source_ref = read_batch, source_ref
         self.source_workspace = source_workspace
         self.cite_reads = []
+        self.finding_batch = read_batch
+        self.finding_rows = {}
+        self.findings = {}
         self.pending = None
         self.title = Label("")
         self.list = _Menu()
-        self.details = TextView(WidgetConfig("council-brief", focusable=True, tab_index=2))
+        self.details = TextView(
+            WidgetConfig("council-brief", focusable=True, tab_index=2),
+            TextBuffer(TextBufferConfig(max_lines=SWARM_EVIDENCE_BYTES, max_line_bytes=SWARM_EVIDENCE_BYTES)),
+        )
         self.details.set_wrap(TextWrap.WORD)
         self.hint = Label("")
         self.editor = AgentComposer(
@@ -95,7 +113,11 @@ class CouncilPicker:
         self.knowledge = prior.knowledge
         self.seats, self.rounds, self.moderator = list(prior.seats), prior.rounds, prior.moderator
         self.cite_reads = list(prior.cite_reads)
-        if prior.selected is None:
+        self.finding_batch, self.findings = prior.finding_batch, dict(prior.findings)
+        if isinstance(reason, CouncilEvidenceChanged):
+            self.selected = prior.selected
+            self.brief()
+        elif prior.selected is None:
             self.custom()
         else:
             self.home()
@@ -121,6 +143,7 @@ class CouncilPicker:
         )
         self.list.move_cursor_edge(False)
         self.details.set_text(details)
+        self.details.scroll_to_line(0)
         self.details.set_visibility(Visibility.VISIBLE if details else Visibility.HIDDEN)
         self.editor.set_visibility(Visibility.VISIBLE if editing else Visibility.HIDDEN)
         self.root.set_tracks(
@@ -388,14 +411,15 @@ class CouncilPicker:
         choices.append(("Preview council", self.start_preview))
         choices.append(("Change roster", self.home if self.selected else self.custom))
         choices.append((f"Worker reads · {len(self.cite_reads)} selected",
-                        self.choose_reads if self.read_batch else self.choose_read_batch))
+                        self.choose_reads if self.read_batch else partial(self.choose_swarm_batch, self.select_read_batch)))
+        choices.append((f"Blind swarm findings · {len(self.findings)} selected", self.choose_findings))
         self.menu("Council brief", choices)
 
-    def choose_read_batch(self):
+    def choose_swarm_batch(self, select):
         self.menu("Loading recent swarms", [])
-        self.pending = asyncio.create_task(self.load_read_batches())
+        self.pending = asyncio.create_task(self.load_swarm_batches(select))
 
-    async def load_read_batches(self):
+    async def load_swarm_batches(self, select):
         try:
             batches = await asyncio.to_thread(default_journal().streams, str(Path.cwd().resolve()), "swarm", limit=30)
         except FileNotFoundError:
@@ -405,7 +429,7 @@ class CouncilPicker:
             self.hint.set_text(str(exc))
             return
         choices = [
-            (f"{batch['created'][:16].replace('T', ' ')} · {batch['id']}", partial(self.select_read_batch, batch["id"]))
+            (f"{batch['created'][:16].replace('T', ' ')} · {batch['id']}", partial(select, batch["id"]))
             for batch in batches
         ]
         self.menu("Recent swarms" if batches else "No recorded swarms", [*choices, ("Back to brief", self.brief)])
@@ -435,7 +459,8 @@ class CouncilPicker:
                 choices.append(("First reads", self.choose_reads))
             source = "current workspace" if self.source_workspace else self.source_ref or "Git HEAD"
             choices.append((f"Source · {source}", partial(self.toggle_source, after)))
-            choices.extend((("Change batch", self.choose_read_batch), ("Back to brief", self.brief)))
+            choices.extend((("Change batch", partial(self.choose_swarm_batch, self.select_read_batch)),
+                            ("Back to brief", self.brief)))
             self.menu("Worker reads" if rows else "No worker reads", choices)
         except Exception as exc:
             self.brief()
@@ -481,6 +506,76 @@ class CouncilPicker:
         else:
             self.cite_reads.append(grant)
         self.read_review(report, after)
+
+    def choose_findings(self):
+        if self.finding_batch is None:
+            self.choose_swarm_batch(self.select_finding_batch)
+            return
+        self.menu("Loading swarm findings", [])
+        self.pending = asyncio.create_task(self.load_findings())
+
+    def select_finding_batch(self, batch):
+        if batch != self.finding_batch:
+            self.findings.clear()
+        self.finding_batch = batch
+        self.choose_findings()
+
+    async def load_findings(self):
+        try:
+            _, self.finding_rows = await asyncio.to_thread(swarm_evidence_rows, self.finding_batch)
+            self.findings_menu()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.menu("Swarm findings unavailable", [
+                ("Change batch", partial(self.choose_swarm_batch, self.select_finding_batch)),
+                ("Back to brief", self.brief),
+            ])
+            self.hint.set_text(str(exc))
+
+    def findings_menu(self, focus=None):
+        choices = []
+        position = 0
+        for ordinal, row in self.finding_rows.items():
+            if ordinal == focus:
+                position = len(choices)
+            state = row["state"]
+            if selected := self.findings.get(ordinal):
+                state = "selected" if selected == contract_digest(row) else "changed · review again"
+            item = " ".join(plain_output(row["item"]).split())[:52]
+            choices.append((f"Worker {ordinal} · {state} · {item}", partial(self.open_finding, ordinal)))
+        if self.findings:
+            choices.append(("Clear selected findings", self.clear_findings))
+        batch_label = "Change batch and clear selection" if self.findings else "Change batch"
+        choices.extend(((batch_label, partial(self.choose_swarm_batch, self.select_finding_batch)),
+                        ("Refresh findings", self.choose_findings), ("Back to brief", self.brief)))
+        self.menu("Blind swarm findings", choices)
+        if position:
+            self.list.move_cursor(position)
+
+    def clear_findings(self):
+        self.findings.clear()
+        self.findings_menu()
+
+    def open_finding(self, ordinal):
+        row = self.finding_rows[ordinal]
+        digest = contract_digest(row)
+        selected = self.findings.get(ordinal)
+        choices = []
+        if completed_finding(row) and selected != digest:
+            label = "Select updated finding" if selected else "Add finding"
+            choices.append((label, partial(self.set_finding, ordinal, digest)))
+        if selected:
+            choices.append(("Remove finding", partial(self.set_finding, ordinal, None)))
+        choices.extend((("Back to findings", partial(self.findings_menu, ordinal)), ("Back to brief", self.brief)))
+        header = f"Worker {ordinal} · generation {row['generation']} · {row['state']} · {self.finding_batch}"
+        summary = plain_output(row["summary"]) if completed_finding(row) else "No completed finding is available."
+        self.menu("Review swarm finding", choices, details=f"{header}\n\n{summary}")
+
+    def set_finding(self, ordinal, digest):
+        if digest is None:
+            self.findings.pop(ordinal, None)
+        else:
+            self.findings[ordinal] = digest
+        self.open_finding(ordinal)
 
     def toggle_pause(self):
         self.pause_rounds = not self.pause_rounds
@@ -588,7 +683,7 @@ class CouncilPicker:
                 args.extend(("--budget", self.budget))
             if self.guarded_stream:
                 args.append("--guarded-stream")
-            packet = None
+            packet = swarm = blind = None
             if self.cite_reads:
                 packet = await scan_evidence_in_thread(
                     freeze_evidence, None, self.cite_reads, None, [seat.name for seat in seats],
@@ -600,7 +695,17 @@ class CouncilPicker:
                     args.append("--source-workspace")
                 elif self.source_ref:
                     args.extend(("--source-ref", self.source_ref))
-                args.extend(("--expect-evidence", preview_evidence(None, packet)["sha256"]))
+            if self.findings:
+                ordinals = sorted(self.findings)
+                selected = await asyncio.to_thread(swarm_evidence, self.finding_batch, ordinals)
+                if [contract_digest(row) for row in selected["members"]] != [self.findings[i] for i in ordinals]:
+                    raise CouncilEvidenceChanged("A selected swarm finding changed. Review it again under Blind swarm findings.")
+                swarm, blind = freeze_blind_swarm(selected)
+                args.extend(("--swarm-evidence", self.finding_batch, "--blind-swarm"))
+                for i in ordinals:
+                    args.extend(("--member", str(i)))
+            if swarm or packet:
+                args.extend(("--expect-evidence", preview_evidence(swarm, packet, blind_swarm=blind)["sha256"]))
             report = await preview_roster(
                 self.llm,
                 seats,
@@ -672,6 +777,10 @@ class CouncilPicker:
                 )
             if selectors:
                 lines.extend(["", "Common voting instructions", report["ballot_instructions"]])
+            if blind:
+                lines.extend(("", f"Blind swarm findings · {blind['batch_id']} through #{blind['through_seq']}"))
+                lines.extend(f"{row['finding_id']} · worker {row['id'].rsplit('/', 1)[-1]} · generation {row['generation']}"
+                             for row in blind["members"])
             if packet:
                 label = "workspace snapshot" if self.source_workspace else f"Git {packet['commit']}"
                 lines.extend(("", f"Worker evidence · {label}"))

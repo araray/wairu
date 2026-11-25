@@ -17,11 +17,14 @@ def _finding_id(seed, member):
     return "finding-" + contract_digest({"seed": seed, "member": member})[:16]
 
 
+def completed_finding(row):
+    return row["state"] == "completed" and isinstance(row.get("summary"), str) and bool(row["summary"].strip())
+
+
 def freeze_blind_swarm(packet):
     """Split the sealed swarm snapshot into wire evidence and private attribution."""
     members = packet["members"]
-    if not members or any(row["state"] != "completed" or not isinstance(row.get("summary"), str)
-                          or not row["summary"].strip() for row in members):
+    if not members or not all(completed_finding(row) for row in members):
         raise ValueError("Use --member to select completed reviewers with saved findings for blind review")
     seed = contract_digest({"schema": _SCHEMA, "source_sha256": packet["sha256"]})
     findings, attribution = [], []

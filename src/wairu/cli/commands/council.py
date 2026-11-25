@@ -91,49 +91,48 @@ if TYPE_CHECKING:
 
 
 app = typer.Typer(help="Consult an operator-selected council of model routes.")
+SWARM_EVIDENCE_BYTES = 64 * 1024
+
+
+class CouncilEvidenceChanged(ValueError):
+    """The operator's evidence preview no longer matches the current inputs."""
+
+
+def swarm_evidence_rows(batch: str) -> tuple[int, dict[int, dict]]:
+    roster = read_swarm(default_journal(), str(Path.cwd().resolve()), batch)
+    members = {}
+    for member in roster["members"]:
+        result = member.get("result") or {}
+        members[member["ordinal"]] = {
+            "id": member["id"],
+            "item": member["item"],
+            "state": member["state"],
+            "generation": member.get("generation", 1),
+            "summary": result.get("summary"),
+            **({k: member[k] for k in ("agent_id", "source_id", "source_generation")}
+               if member.get("source_id") else {}),
+            **({"requested_route": member["requested_route"]} if "requested_route" in member else {}),
+            **({"worker_role": {key: member["role"][key] for key in
+                 ("id", "version", "layer", "sha256", "system_sha256")}}
+               if member.get("role") else {}),
+            **({"last_service": result["last_service"]} if "last_service" in result else {}),
+        }
+    return roster["through_seq"], members
 
 
 def swarm_evidence(batch: str, ordinals: list[int]) -> dict:
-    roster = read_swarm(default_journal(), str(Path.cwd().resolve()), batch)
-    known = {member["ordinal"] for member in roster["members"]}
-    if len(set(ordinals)) != len(ordinals) or set(ordinals) - known:
+    through, members = swarm_evidence_rows(batch)
+    selected = set(ordinals)
+    if len(selected) != len(ordinals) or selected - members.keys():
         raise ValueError("Select each existing swarm ordinal at most once.")
-    members = []
-    for member in roster["members"]:
-        if ordinals and member["ordinal"] not in ordinals:
-            continue
-        result = member.get("result") or {}
-        members.append(
-            {
-                "id": member["id"],
-                "item": member["item"],
-                "state": member["state"],
-                "generation": member.get("generation", 1),
-                "summary": result.get("summary"),
-                **(
-                    {k: member[k] for k in ("agent_id", "source_id", "source_generation")}
-                    if member.get("source_id")
-                    else {}
-                ),
-                **(
-                    {"requested_route": member["requested_route"]}
-                    if "requested_route" in member
-                    else {}
-                ),
-                **({"worker_role": {key: member["role"][key] for key in
-                     ("id", "version", "layer", "sha256", "system_sha256")}}
-                   if member.get("role") else {}),
-                **({"last_service": result["last_service"]} if "last_service" in result else {}),
-            }
-        )
     packet = {
         "batch_id": batch,
-        "through_seq": roster["through_seq"],
-        "members": members,
+        "through_seq": through,
+        "members": [row for ordinal, row in members.items() if not selected or ordinal in selected],
         "provenance": "worker-reported; source freshness unverified",
     }
     encoded = json.dumps(packet, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
-    if len(encoded) > 65_536:
+    if len(encoded) > SWARM_EVIDENCE_BYTES:
         raise ValueError("Review evidence exceeds 64 KiB. Select fewer ordinals with --member.")
     return {**packet, "sha256": hashlib.sha256(encoded).hexdigest()}
 
@@ -730,12 +729,17 @@ async def consult_options(
         raise ValueError("--source-ref requires --cite, --cite-read or --cite-json")
     if source_workspace and (source_ref is not None or not (cite or cite_read or cite_json)):
         raise ValueError("Use --source-workspace with --cite, --cite-read or --cite-json and without --source-ref")
-    evidence = await asyncio.to_thread(swarm_evidence, swarm, member) if swarm else None
     anonymous_sources = None
-    if blind_swarm:
-        from wairu.sessions.council_blind import freeze_blind_swarm
+    try:
+        evidence = await asyncio.to_thread(swarm_evidence, swarm, member) if swarm else None
+        if blind_swarm:
+            from wairu.sessions.council_blind import freeze_blind_swarm
 
-        evidence, anonymous_sources = freeze_blind_swarm(evidence)
+            evidence, anonymous_sources = freeze_blind_swarm(evidence)
+    except ValueError as exc:
+        if expected_evidence is not None and blind_swarm:
+            raise CouncilEvidenceChanged(f"Council evidence changed since preview. {exc}") from exc
+        raise
     source_packet = (
         await scan_evidence_in_thread(
             freeze_evidence, cite, cite_read, cite_index, [s.name for s in seats], source_ref or "HEAD",
@@ -756,7 +760,7 @@ async def consult_options(
         if evidence_preview is None:
             raise ValueError("--expect-evidence requires swarm summaries or cited passages")
         if evidence_preview["sha256"] != expected_evidence:
-            raise ValueError("Council evidence changed since preview. Run --preview-roster again.")
+            raise CouncilEvidenceChanged("Council evidence changed since preview. Run --preview-roster again.")
     if preview_only:
         from wairu.cli.commands.print_cmd import _create_llmcore
 
