@@ -719,6 +719,8 @@ class WairuAvui:
             asyncio.get_running_loop().call_soon(self._open_route_picker)
         elif command.casefold().split() in (["/provider"], ["/providers"], ["/provider", "pick"]):
             asyncio.get_running_loop().call_soon(self._open_route_picker, True)
+        elif command.casefold().split() in (["/provider", "add"], ["/providers", "add"]):
+            asyncio.get_running_loop().call_soon(self._open_route_picker, True, False, True)
         elif command.casefold().split() in (["/secondary-model"], ["/secondary-model", "pick"]):
             asyncio.get_running_loop().call_soon(self._open_route_picker, False, True)
         elif command.split(maxsplit=1)[:1] == ["/context"]:
@@ -1235,15 +1237,17 @@ class WairuAvui:
         self.member_actions.add(cleanup)
         cleanup.add_done_callback(self.member_actions.discard)
 
-    def _open_route_picker(self, provider_only=False, worker=False):
+    def _open_route_picker(self, provider_only=False, worker=False, start_add=False):
         from wairu.tui.route_picker import RoutePicker
 
         if not worker and (pool := getattr(self.session, "recorded_pool_name", None)):
             self.system(f"Guarded model pool · {pool}")
             return
         try:
-            picker = RoutePicker(self.session, self._close_route_picker, provider_only=provider_only, worker=worker)
-            self._mount_view(picker.root, picker.list)
+            picker = RoutePicker(
+                self.session, self._close_route_picker, provider_only=provider_only, worker=worker, start_add=start_add,
+            )
+            self._mount_view(picker.root, picker.search if start_add else picker.list)
         except ValueError as exc:
             self.error(str(exc))
         else:

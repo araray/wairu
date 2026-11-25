@@ -926,6 +926,7 @@ class REPLCommandHandler:
             "/provider INSTANCE    Select that provider's default model\n"
             "/provider list        List configured providers\n"
             "/provider refresh [INSTANCE]    Fetch one provider's model list or all ready lists\n"
+            "/provider add                  Open guided endpoint setup\n"
             "/provider add NAME BASE_URL MODEL [--key-env VARIABLE | --no-key] [--context TOKENS]\n"
             "    Add an OpenAI-compatible endpoint"
         ),
@@ -937,9 +938,16 @@ class REPLCommandHandler:
         try:
             parts = shlex.split(args)
             if parts and parts[0].casefold() == "add":
-                from wairu.config.provider_setup import add_provider
+                from wairu.config.provider_setup import add_provider, prompt_provider_setup
 
-                console.print(Text(await add_provider(self.session, parts[1:])))
+                classic = getattr(self.session, "_ui", None) is None and getattr(self.session, "_prompt_session", None)
+                if len(parts) == 1 and classic:
+                    if setup := await prompt_provider_setup():
+                        console.print(Text(await add_provider(self.session, setup)))
+                        route = await apply_route(self.session, provider=setup.name, default_model=True, effort="default")
+                        console.print(f"Route selected · {route}", markup=False)
+                else:
+                    console.print(Text(await add_provider(self.session, parts[1:])))
             elif parts and parts[0].casefold() == "refresh":
                 if len(parts) > 2:
                     raise ValueError("Use /provider refresh [INSTANCE].")

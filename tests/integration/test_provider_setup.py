@@ -1,6 +1,7 @@
 """Add and use endpoint profiles through the installed operator commands."""
 
 import json
+import os
 import subprocess
 import sys
 import tomllib
@@ -66,6 +67,89 @@ def test_installed_status_reports_one_provider_offline(tmp_path):
     result = subprocess.run(command, cwd=tmp_path, env=env, check=True,
                             capture_output=True, text=True, timeout=30)
     assert "deepseek" in result.stdout and "reachability untested" in result.stdout
+
+
+@pytest.mark.parametrize("backend", ["avui", "classic"])
+def test_guided_provider_setup_keeps_the_key_off_disk(tmp_path, monkeypatch, backend):
+    if backend == "avui":
+        pytest.importorskip("avui")
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.syspath_prepend(str(root / "benchmarks"))
+    from replacement_interactive import Peer
+
+    script = Script()
+    authorizations = []
+    key = b"fixture-guided-private-key"
+
+    class Handler(replacement.BaseHTTPRequestHandler):
+        def parse_request(self):
+            parsed = super().parse_request()
+            if parsed and self.command == "POST":
+                authorizations.append(self.headers.get("Authorization"))
+            return parsed
+
+    monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
+    profile = tmp_path / "wairu.toml"
+    command = [sys.executable, "-B", "-c", (
+        "from tests.unit.test_provider_credentials import FakeKeyring; "
+        "from wairu import credentials; from wairu.cli.main import main; "
+        "vault = FakeKeyring(); vault.unavailable = True; credentials.SecretServiceKeyring = lambda: vault; main()"
+    ), "--config", str(profile), "run", "--engine", "lite", "--provider", "offline-startup"]
+    command.extend(["--tui-backend", "avui"] if backend == "avui" else ["--no-tui"])
+    ready = b"Enter sends" if backend == "avui" else b"wairu ["
+    with replacement.serve(script) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(
+            TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1",
+            PYTHONPATH=os.pathsep.join(filter(None, (str(root), os.environ.get("PYTHONPATH")))),
+            TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share" / "tiktoken"),
+        )
+        before = profile.read_bytes()
+        with Peer(command, env, tmp_path, 90, tmp_path / "terminal.log") as peer:
+            peer.terminal(ready)
+            peer.send(b"/provider add\r")
+            peer.terminal(b"Provider name")
+            peer.send(b"discarded\r")
+            peer.terminal(b"Base URL")
+            peer.send(b"\x1b" if backend == "avui" else b"\x03")
+            peer.terminal(b"@ Tab files" if backend == "avui" else ready)
+            assert profile.read_bytes() == before and not authorizations
+
+            peer.send(b"/provider add\r")
+            peer.terminal(b"Provider name")
+            peer.send(b"discovered\r")
+            peer.terminal(b"Base URL")
+            peer.send(f"{base}/v1\r".encode())
+            peer.terminal(b"Default chat model")
+            peer.send(b"team/custom-chat\r")
+            peer.terminal(b"Credential source")
+            peer.send(b"\r")
+            peer.terminal(b"Use adapter default" if backend == "avui" else b"Context window")
+            peer.send(b"\r")
+            peer.terminal(b"Save and select")
+            assert profile.read_bytes() == before and not authorizations
+            peer.send(b"\r" if backend == "avui" else b"y\r")
+            peer.terminal(b"Enter session-only key for discovered")
+            peer.send(key + b"\r")
+            peer.terminal(b"Route selected")
+            if backend == "classic":
+                peer.terminal(ready)
+            peer.send(b"Verify the new provider route.\r")
+            peer.terminal(b"Wairu route verified.")
+            if backend == "classic":
+                peer.terminal(ready)
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    providers = tomllib.loads(profile.read_text())["providers"]
+    assert "discarded" not in providers
+    assert providers["discovered"] == {
+        "type": "vllm", "transport": "httpx", "base_url": f"{base}/v1", "default_model": "team/custom-chat",
+        "api_key_env_var": "", "wairu_auth": "key",
+    }
+    assert authorizations == ["Bearer " + key.decode()]
+    assert script.requests[0]["body"]["model"] == "team/custom-chat"
+    assert all(key not in path.read_bytes() for path in tmp_path.rglob("*") if path.is_file() and not path.is_symlink())
 
 
 @pytest.mark.parametrize("backend", ["avui", "classic"])

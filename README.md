@@ -114,6 +114,11 @@ wairu run --provider deepseek --model deepseek-chat
 # /quit to exit.
 ```
 
+Use `/provider` to select a configured provider and `/model` to choose a
+provider, model, and reasoning effort. `/provider add` guides you through
+adding an OpenAI-compatible endpoint and selecting it. Wairu reads API keys
+through a hidden prompt. [Provider setup](docs/PROVIDER_SETUP.md)
+
 In the AVUI terminal, press Enter during a chat turn to queue a separate
 follow-up. `/queue` lists waiting prompts and their controls. Recorded Lite
 sessions keep their follow-ups across restarts. Use `/steer TEXT` to guide

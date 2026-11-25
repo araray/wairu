@@ -8,7 +8,7 @@ import os
 import re
 import stat
 import tomllib
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Mapping, MutableMapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,6 +47,99 @@ class _SetupParser(argparse.ArgumentParser):
         raise ValueError(_ADD_USAGE)
 
 
+def _provider_name(value: str) -> str:
+    name = value.lower()
+    if not _NAME.fullmatch(name) or name in {"add", "default", "list", "pick", "refresh"}:
+        raise ValueError("Choose a new provider name using letters, digits, hyphens or underscores.")
+    return name
+
+
+def _base_url(value: str) -> str:
+    try:
+        _origin(value)
+    except CredentialError as exc:
+        raise ValueError(str(exc)) from None
+    return value.rstrip("/")
+
+
+def _chat_model(value: str) -> str:
+    if not MODEL_ID.fullmatch(value) or not value.isprintable() or value.startswith("-"):
+        raise ValueError("Enter the provider's exact chat model ID.")
+    return value
+
+
+def _key_env(value: str) -> str:
+    if value and not _ENV.fullmatch(value):
+        raise ValueError("Enter an environment variable name.")
+    return value
+
+
+def _context_length(value: str | int | None) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        tokens = int(value)
+    except ValueError:
+        tokens = 0
+    if tokens <= 0:
+        raise ValueError("Enter a positive token count.")
+    return tokens
+
+
+def _guided_auth(value: str) -> tuple[bool, str]:
+    return (False, "") if value == "-" else (True, _key_env(value))
+
+
+GUIDED_FIELDS = (
+    ("Provider name", "Use letters, digits, hyphens or underscores.", _provider_name, ()),
+    ("Base URL", "Include the API path, such as /v1.", _base_url, ()),
+    ("Default chat model", "Use the provider's exact model ID.", _chat_model, ()),
+    ("Credential source", "Enter a variable name, - for no key, or leave blank for hidden key entry.", _guided_auth,
+     (("Enter key in a hidden prompt", ""), ("No key required", "-"))),
+    ("Context window", "Enter a token count or leave blank to use the adapter default.", _context_length,
+     (("Use adapter default", ""),)),
+)
+
+
+def guided_setup(values) -> ProviderSetup:
+    name, url, model, (requires_key, env), context = values
+    return ProviderSetup(name, url, model, env, requires_key=requires_key, context=context)
+
+
+def describe_provider_setup(setup: ProviderSetup) -> str:
+    key = setup.env or ("hidden key entry" if setup.requires_key else "no key")
+    return f"{setup.name}:{setup.model} · {setup.url} · {key}"
+
+
+async def prompt_provider_setup() -> ProviderSetup | None:
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.history import DummyHistory
+    from prompt_toolkit.validation import ValidationError, Validator
+
+    class FieldValidator(Validator):
+        def __init__(self, read):
+            self.read = read
+
+        def validate(self, document):
+            try:
+                self.read(document.text.strip())
+            except ValueError as exc:
+                raise ValidationError(message=str(exc), cursor_position=len(document.text)) from None
+
+    prompt = PromptSession(history=DummyHistory(), validate_while_typing=False)
+    values = []
+    try:
+        for label, hint, read, _ in GUIDED_FIELDS:
+            value = await prompt.prompt_async(f"{label} · {hint}\n> ", validator=FieldValidator(read))
+            values.append(read(value.strip()))
+        setup = guided_setup(values)
+        prompt.validator = None
+        answer = await prompt.prompt_async(f"{describe_provider_setup(setup)}\nSave and select? [y/N] ")
+        return setup if answer.strip().casefold() in {"y", "yes"} else None
+    except (EOFError, KeyboardInterrupt):
+        return None
+
+
 def parse_provider_setup(parts) -> ProviderSetup:
     parser = _SetupParser(add_help=False, allow_abbrev=False)
     for field in ("name", "url", "model"):
@@ -56,21 +149,10 @@ def parse_provider_setup(parts) -> ProviderSetup:
     auth.add_argument("--no-key", action="store_true")
     parser.add_argument("--context", type=int)
     options = parser.parse_args(parts)
-    name = options.name.lower()
-    if not _NAME.fullmatch(name) or name in {"add", "default", "list", "pick", "refresh"}:
-        raise ValueError("Choose a new provider name using letters, digits, hyphens or underscores.")
-    try:
-        _origin(options.url)
-    except CredentialError as exc:
-        raise ValueError(str(exc)) from None
-    if not MODEL_ID.fullmatch(options.model) or not options.model.isprintable() or options.model.startswith("-"):
-        raise ValueError("Enter the provider's exact chat model ID.")
-    if options.key_env and not _ENV.fullmatch(options.key_env):
-        raise ValueError("Use an environment variable name with --key-env.")
-    if options.context is not None and options.context <= 0:
-        raise ValueError("Use a positive token count with --context.")
-    return ProviderSetup(name, options.url.rstrip("/"), options.model, options.key_env,
-                         requires_key=not options.no_key, context=options.context)
+    return ProviderSetup(
+        _provider_name(options.name), _base_url(options.url), _chat_model(options.model),
+        _key_env(options.key_env), requires_key=not options.no_key, context=_context_length(options.context),
+    )
 
 
 def _read(filename):
@@ -161,8 +243,8 @@ def _write_provider(config_path, setup, occupied):
     return filename, settings
 
 
-async def add_provider(session, parts) -> str:
-    setup = parse_provider_setup(parts)
+async def add_provider(session, source: ProviderSetup | Sequence[str]) -> str:
+    setup = source if isinstance(source, ProviderSetup) else parse_provider_setup(source)
     client = getattr(session, "_llmcore", None)
     config = getattr(client, "config", None)
     providers = config.get("providers") if isinstance(config, MutableMapping) else None

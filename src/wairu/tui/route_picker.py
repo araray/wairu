@@ -65,7 +65,7 @@ class _DimRows:
 
 
 class RoutePicker:
-    def __init__(self, session, close, *, provider_only=False, worker=False):
+    def __init__(self, session, close, *, provider_only=False, worker=False, start_add=False):
         self.session = session
         self.close = close
         self.provider_only = provider_only
@@ -80,7 +80,10 @@ class RoutePicker:
             AgentComposerConfig(persist_history=False),
         )
         self.root = Stack(self.title, self.list, self.hint, self.search, id="route-picker")
-        self.providers()
+        if start_add:
+            self.add_endpoint()
+        else:
+            self.providers()
 
     def _focus(self, widget):
         if widget.tree is not None:
@@ -126,11 +129,64 @@ class RoutePicker:
             await self.close_draft()
             rows = await provider_choices(self.session)
             choices = [(str(row), partial(self.select_provider, row.name)) for row in rows]
+            if not self.worker:
+                choices.append(("Add OpenAI-compatible endpoint", self.add_endpoint))
             subdued = {i for i, row in enumerate(rows) if row.needs_key or row.credential == "external setup"}
             self._menu(f"Choose a {target} · {current}" if choices else "No configured providers · Check /auth",
                        choices, subdued=subdued)
         except ValueError as exc:
             self.hint.set_text(str(exc))
+        finally:
+            self.pending = None
+
+    def add_endpoint(self, values=()):
+        from wairu.config.provider_setup import GUIDED_FIELDS, describe_provider_setup, guided_setup
+
+        index = len(values)
+        back = partial(self.add_endpoint, values[:-1]) if index else self.providers
+        if index == len(GUIDED_FIELDS):
+            setup = guided_setup(values)
+            self._menu(f"Review · {describe_provider_setup(setup)}",
+                       [("Save and select", partial(self.save_endpoint, setup))], back=back)
+            return
+        label, hint, read, choices = GUIDED_FIELDS[index]
+
+        def submit(text, done):
+            try:
+                value = read(text.strip())
+            except ValueError as exc:
+                self.hint.set_text(str(exc))
+                done(False, str(exc))
+                return
+            done(True, "")
+            asyncio.get_running_loop().call_soon(self.add_endpoint, (*values, value))
+
+        self._menu(f"Add endpoint · {label}",
+                   [(name, partial(self.add_endpoint, (*values, read(raw)))) for name, raw in choices],
+                   search=submit, back=back)
+        self.hint.set_text(f"Tab to type · {hint}" if choices else f"Enter continues · {hint}")
+        if not choices:
+            self._focus(self.search)
+
+    def save_endpoint(self, setup):
+        self.hint.set_text("Saving endpoint…")
+        self.pending = asyncio.create_task(self._save_endpoint(setup))
+
+    async def _save_endpoint(self, setup):
+        from wairu.config.provider_setup import add_provider
+
+        try:
+            await add_provider(self.session, setup)
+        except ValueError as exc:
+            self.hint.set_text(str(exc))
+        else:
+            self._menu(f"Added provider {setup.name}",
+                       [(f"Select {setup.name}", partial(self.select_provider, setup.name))],
+                       back=self.providers)
+            if self.provider_only:
+                await self._apply(setup.name, None, "default")
+            else:
+                await self._prepare_provider(setup.name)
         finally:
             self.pending = None
 
