@@ -6221,9 +6221,9 @@ For example, add this entry to Zed's `agent_servers` settings and select
 }
 ```
 
-The ACP v1 profile accepts text and inline images in recorded Lite. It streams
-visible text, presents tool status and asks for one-time permission with the native
-proposal. For targeted file edits, Wairu compares the editor's current text
+The ACP v1 profile accepts text, inline images and resource context in recorded
+Lite. It streams visible text, presents tool status and asks for one-time
+permission with the native proposal. For targeted file edits, Wairu compares the editor's current text
 with the approved disk revision before starting the effect. Save or
 reconcile an unsaved conflicting buffer before retrying. This check requires
 the editor's `fs.readTextFile` capability. Wairu uses its local revision-checked
@@ -6250,6 +6250,23 @@ private journal for recovery. After reopening a pending turn, send `resume`
 without reattaching the images. The editor's saved transcript replay shows
 the prompt text. If the configured route lacks vision support, choose a
 compatible Wairu profile before sending the attachment.
+
+#### Mention files and attach editor text
+
+Use the editor's file mention or attachment control to send a resource link
+or an embedded text snapshot. Wairu resolves local file links within the
+workspace and includes their paths and any URI fragments. Other resource links
+carry their supplied URI. Wairu keeps each reference in its original position
+among the prompt's text blocks. A linked resource is opened only through the
+usual tools and permissions.
+[ACP resource blocks](https://agentclientprotocol.com/protocol/v1/content#embedded-resource)
+
+An embedded text snapshot uses the exact text the editor supplies, including
+unsaved changes. Wairu records it with the original model input and reuses it
+on recovery. The saved display transcript shows the prompt caption. Text and
+rendered resource context share the 32 KiB ACP prompt limit. Use a resource
+link for a larger file, or attach the relevant selection. Embedded PNG,
+JPEG, GIF and WebP data uses the vision route and image limits above.
 
 #### Recover an unanswered model request
 

@@ -39,6 +39,7 @@ from acp.schema import (
 )
 
 from wairu import __version__
+from wairu.host.acp_prompt import prepare_attachments
 from wairu.host.acp_questions import (
     BACKGROUND_ADDRESS,
     background_address,
@@ -72,7 +73,6 @@ from wairu.sessions.coding_archive import describe_archive, inspect_archive
 from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn, pending_interactive
 from wairu.sessions.conversation_index import conversation_parent
 from wairu.sessions.foreground_goals import ForegroundGoalDriver, format_goal_driver
-from wairu.sessions.handoff_images import MAX_IMAGES, encode_draft_image
 from wairu.sessions.journal import JournalConflict, contract_digest, default_journal
 from wairu.sessions.live_response import VisibleResponse
 from wairu.sessions.managed_jobs import START_MANAGED_JOB
@@ -93,7 +93,6 @@ from wairu.sessions.verified_goals import format_verified_goal, verified_goal_co
 
 _SESSION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
 _ACP_BUFFER = 16 * 1024 * 1024
-_ACP_IMAGE_BYTES = 10 * 1024 * 1024  # Leave room for base64 and JSON within the ACP frame.
 _REVIEW_BYTES = 128 * 1024
 _CHUNK_CHARS = 16 * 1024
 _BACKGROUND_PAGE_SIZE = 8
@@ -122,25 +121,6 @@ _COMMANDS = {
 
 def _invalid(message):
     return RequestError.invalid_params({"message": message})
-
-
-def _prompt_images(blocks):
-    if len(blocks) > MAX_IMAGES:
-        raise ValueError(f"An ACP prompt can include at most {MAX_IMAGES} images")
-    limit = _ACP_IMAGE_BYTES
-    images = []
-    for block in blocks:
-        if len(block.data) > 4 * ((limit + 2) // 3):
-            raise ValueError("ACP prompt images exceed 10 MiB in total")
-        try:
-            data = b64decode(block.data, validate=True)
-        except ValueError:
-            raise ValueError("ACP image data must be valid base64") from None
-        if len(data) > limit:
-            raise ValueError("ACP prompt images exceed 10 MiB in total")
-        images.append(encode_draft_image(data, expected_type=block.mime_type.lower()))
-        limit -= len(data)
-    return images
 
 
 def _prompt_submission(receipt):
@@ -694,7 +674,9 @@ class WairuAcp:
             self.inbox_monitor = asyncio.create_task(self._watch_inbox())
         return InitializeResponse(protocol_version=1,
                                   agent_capabilities=AgentCapabilities(
-                                      load_session=True, prompt_capabilities=PromptCapabilities(image=True),
+                                      load_session=True, prompt_capabilities=PromptCapabilities(
+                                          image=True, embedded_context=True,
+                                      ),
                                   ),
                                   agent_info=Implementation(name="wairu", title="Wairu", version=__version__),
                                   field_meta={"wairu.dev/swarmControl": {
@@ -1217,12 +1199,15 @@ class WairuAcp:
     async def prompt(self, session_id, prompt, **kwargs):
         if self.closing or session_id not in self.sessions or session_id in self.active:
             raise _invalid("Load or create an idle Wairu session before prompting")
-        if not prompt or any(item.type not in ("text", "image") for item in prompt):
-            raise _invalid("This ACP profile accepts text and inline image blocks")
+        if not prompt or any(item.type not in ("text", "image", "resource", "resource_link") for item in prompt):
+            raise _invalid("This ACP profile accepts text, inline images, and resource blocks")
         text = "\n".join(item.text for item in prompt if item.type == "text")
-        image_blocks = [item for item in prompt if item.type == "image"]
-        if image_blocks and not text.strip():
-            text = "Describe the attached image." if len(image_blocks) == 1 else "Describe the attached images."
+        attachments = [item for item in prompt if item.type != "text"]
+        if attachments and not text.strip():
+            if any(item.type != "image" for item in attachments):
+                text = "Inspect the attached resources."
+            else:
+                text = "Describe the attached image." if len(attachments) == 1 else "Describe the attached images."
         from wairu.repl.command_input import is_credential_command
 
         if is_credential_command(text):
@@ -1238,10 +1223,10 @@ class WairuAcp:
         try:
             parts = text.split(maxsplit=2)
             command = parts[0]
-            if image_blocks:
+            if attachments:
                 if (command.startswith("/") and command[1:] in _COMMANDS) or text.strip() == "resume":
-                    raise _invalid("Send ACP commands separately from image prompts")
-                # Captions may begin with a bare command word. An image prompt is a fresh model turn.
+                    raise _invalid("Send ACP commands separately from prompts with attachments")
+                # Captions may begin with a bare command word. Attachments belong to a fresh model turn.
                 command = ""
             name = command.removeprefix("/")
             swarm_task = False
@@ -1427,10 +1412,10 @@ class WairuAcp:
             opening = receipt.opened if receipt else {}
             if receipt and (editor_mode := opening.get("editor_patch") or receipt.program_editor_mode):
                 bridge.requires_editor_edit_handoff = editor_mode == "handoff"
-            images = None
-            if image_blocks:
+            images, model_prompt = None, None
+            if attachments:
                 try:
-                    images = await asyncio.to_thread(_prompt_images, image_blocks)
+                    images, model_prompt = await asyncio.to_thread(prepare_attachments, prompt, self.workspace, text)
                 except ValueError as exc:
                     raise _invalid(str(exc)) from exc
                 if bridge.cancel_id:
@@ -1460,7 +1445,8 @@ class WairuAcp:
                 await session.accept_attached_prompt(bridge.followup)
             else:
                 await session._chat(text, **({"swarm_task": True} if swarm_task else {}),
-                                    **({"draft_images": images} if images else {}))
+                                    **({"draft_images": images} if images else {}),
+                                    **({"model_prompt": model_prompt} if model_prompt else {}))
             return await self._finish_prompt(bridge)
         finally:
             try:

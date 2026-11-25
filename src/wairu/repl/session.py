@@ -706,7 +706,7 @@ class REPLSession:
                 logger.exception("Error handling slash command")
 
     async def _chat(self, message: str, *, submission=None, selected_skill=None, swarm_task=False,
-                    draft_images=None) -> bool:
+                    draft_images=None, model_prompt: str | None = None) -> bool:
         """
         Send a message through the cognitive cycle.
 
@@ -781,6 +781,7 @@ class REPLSession:
                     **({"selected_skill": selected_skill} if selected_skill is not None else {}),
                     **({"swarm_task": True} if swarm_task else {}),
                     **({"draft_images": draft_images} if draft_images else {}),
+                    **({"model_prompt": model_prompt} if model_prompt is not None else {}),
                     **({"listed_effort": listed_effort} if self.reasoning_effort is not None else {}),
                 )
 
@@ -1668,7 +1669,7 @@ class REPLSession:
 
     async def _run_cognitive_cycle(
         self, user_message: str, route: Optional[Any] = None, *, submission=None, selected_skill=None, swarm_task=False,
-        draft_images=None, listed_effort: bool | None = None,
+        draft_images=None, listed_effort: bool | None = None, model_prompt: str | None = None,
     ) -> str:
         """
         Run one iteration of the cognitive cycle.
@@ -1681,6 +1682,8 @@ class REPLSession:
             route: Optional F5 :class:`~wairu.router.RouteDecision` — when
                 set, THIS turn runs on the routed (provider, model) instead
                 of the session defaults.
+            model_prompt: Prompt with prepared attachments for the model. User-facing
+                history retains ``user_message``.
         """
         from wairu.credentials import released_provider_needs_key
 
@@ -1694,7 +1697,7 @@ class REPLSession:
         # ([wairu.darwin] repl_routing, default OFF).  ``None`` means
         # "handle normally" — gate off, turn not complex, or Darwin
         # unavailable during setup.
-        task = user_message
+        task = user_message if model_prompt is None else model_prompt
         self._last_memory_recall = None
         if selected_skill is not None:
             task += (

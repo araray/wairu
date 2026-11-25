@@ -14,6 +14,8 @@ import pytest
 
 from tests.integration.test_interactive_coding import (
     _ARCHIVE_HOST,
+    ACP_RESOURCE_FOLLOWUP,
+    ACP_RESOURCE_PROMPT,
     BACKGROUND_ANSWER,
     BACKGROUND_RESULT,
     BACKGROUND_TEXT,
@@ -190,6 +192,7 @@ async def _initialize(connection, *, forms=False, notices=False):
     ), timeout=10)
     assert init.protocol_version == 1 and init.agent_capabilities.load_session
     assert init.agent_capabilities.prompt_capabilities.image is True
+    assert init.agent_capabilities.prompt_capabilities.embedded_context is True
 
 
 async def _new(connection, workspace, *, forms=False, notices=False):
@@ -287,6 +290,98 @@ async def test_acp_rejects_invalid_attachments_and_incompatible_routes_before_ad
             with pytest.raises(acp.RequestError) as rejected:
                 await asyncio.wait_for(connection.prompt(session_id, files), timeout=20)
             assert rejected.value.code == -32602 and error in rejected.value.data["message"]
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    assert not journal.streams(str(workspace), "coding")
+    assert not (workspace / "owner-prompts").exists() and not (workspace / "requests").exists()
+
+
+@pytest.mark.parametrize("with_image", (False, True), ids=("text-context", "mixed-with-image-blob"))
+async def test_acp_recovers_resource_links_and_exact_embedded_text(workspace, with_image):
+    target = workspace / "linked module.py"
+    target.write_text("disk contents only\n")
+    snapshot = "unsaved = 'Café'\r\nvalue = 2\n"
+    source = (workspace.parent / "source outside the checkout.py").as_uri()
+    remote = "https://fixture.invalid/report?id=revision-1"
+    caption = f"{ACP_RESOURCE_PROMPT}\nCompare it with the unsaved version."
+    expected = [
+        {"kind": "link", "name": "Module", "path": target.name, "fragment": "L3"},
+        {"kind": "snapshot", "uri": source, "text": snapshot, "media_type": "text/x-python"},
+        {"kind": "link", "name": "Report", "uri": remote},
+    ]
+    (workspace / "expected-editor-context.json").write_text(json.dumps(expected))
+    blocks = [
+        schema.TextContentBlock(text=ACP_RESOURCE_PROMPT),
+        schema.ResourceContentBlock(name="Module", uri=target.as_uri() + "#L3"),
+        schema.TextContentBlock(text="Compare it with the unsaved version."),
+        schema.EmbeddedResourceContentBlock(resource=schema.TextResourceContents(
+            uri=source, mime_type="text/x-python", text=snapshot,
+        )),
+        schema.ResourceContentBlock(name="Report", uri=remote),
+    ]
+    if with_image:
+        (workspace / "queued-image-vision").touch()
+        blocks.append(schema.EmbeddedResourceContentBlock(resource=schema.BlobResourceContents(
+            uri="memory://editor/screenshot", blob=QUEUED_IMAGE,
+        )))
+    client = EditorClient(workspace)
+    async with _connection(workspace, client, "response-saved/0") as (connection, process):
+        session_id = await _new(connection, workspace)
+        work = asyncio.create_task(connection.prompt(session_id, blocks))
+        try:
+            await _wait_for_cut(work, workspace / "editor-response-saved-0")
+            turn = _turn(workspace, session_id)
+            assert turn.opened["display_prompt"] == caption
+            assert turn.opened["prompt"].splitlines()[:5] == [
+                ACP_RESOURCE_PROMPT, "[Attached resource 1]", "Compare it with the unsaved version.",
+                "[Attached resource 2]", "[Attached resource 3]",
+            ]
+            assert json.loads(turn.opened["prompt"].rsplit("\n", 1)[1]) == expected
+            assert not client.buffer_reads and "disk contents only" not in turn.opened["prompt"]
+            process.kill()
+            await process.wait()
+        finally:
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+
+    target.write_text("the linked file changed while Wairu was closed\n")
+    resumed = EditorClient(workspace)
+    async with _connection(workspace, resumed) as (connection, _):
+        await _initialize(connection)
+        await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        result = await _prompt(connection, session_id, "resume")
+        assert result.field_meta["wairu.dev/turnId"] == turn.id
+        assert (workspace / "owner-prompts").read_text().splitlines() == [ACP_RESOURCE_PROMPT]
+        assert _messages(resumed, "user_message_chunk") == caption
+        assert (await _prompt(connection, session_id, ACP_RESOURCE_FOLLOWUP)).stop_reason == "end_turn"
+    turn.load()
+    assert turn.closed["response"] == "Reviewed the exact editor snapshot." and 0 in turn.reconciled_attempts
+    assert (workspace / "owner-prompts").read_text().splitlines() == [ACP_RESOURCE_PROMPT, ACP_RESOURCE_FOLLOWUP]
+
+
+async def test_acp_checks_resource_scope_and_size_before_admission(workspace):
+    outside = workspace.parent / "outside.txt"
+    outside.write_text("outside fixture")
+    link = workspace / "linked-outside.txt"
+    link.symlink_to(outside)
+    async with _connection(workspace, EditorClient(workspace)) as (connection, _):
+        session_id = await _new(connection, workspace)
+        for uri, error in (
+            (outside.as_uri(), "inside this ACP workspace"),
+            (link.as_uri(), "inside this ACP workspace"),
+            ("file://other-host" + workspace.as_uri()[7:], "local path"),
+            ("https://private@example.invalid/doc", "without embedded credentials"),
+            ("https://example.invalid/%XX", "valid percent escapes"),
+        ):
+            with pytest.raises(acp.RequestError) as rejected:
+                await asyncio.wait_for(connection.prompt(session_id, [
+                    schema.ResourceContentBlock(name="Resource", uri=uri),
+                ]), timeout=20)
+            assert rejected.value.code == -32602 and error in rejected.value.data["message"]
+        with pytest.raises(acp.RequestError) as rejected:
+            await asyncio.wait_for(connection.prompt(session_id, [schema.EmbeddedResourceContentBlock(
+                resource=schema.TextResourceContents(uri="memory://editor/large", text="é" * 20_000),
+            )]), timeout=20)
+        assert rejected.value.code == -32602 and "exceed 32 KiB" in rejected.value.data["message"]
     journal = SessionJournal(workspace / ".local/share/wairu/journal")
     assert not journal.streams(str(workspace), "coding")
     assert not (workspace / "owner-prompts").exists() and not (workspace / "requests").exists()

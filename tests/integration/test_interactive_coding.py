@@ -44,6 +44,8 @@ NEXT_PROMPT = "Continue from the verified review."
 LOCAL_DRAFT = "Finish the local draft."
 QUEUED_IMAGE = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWioAAAAASUVORK5CYII="
 FRESH_ATTACHED = "Handle this fresh attached prompt."
+ACP_RESOURCE_PROMPT = "Review the embedded draft and its references."
+ACP_RESOURCE_FOLLOWUP = "Confirm which draft you reviewed."
 FIRST_STEER = "Include the verification result in your answer."
 SECOND_STEER = "Keep the answer to two sentences."
 QUESTION_PROMPT = "Prepare a release summary. Ask me which format to use."
@@ -117,6 +119,16 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
     async def fixture_reply(*, context, **kwargs):
         current = next(m for m in reversed(context) if m.role == "user")
         prior = [m for m in context[:context.index(current)] if m.role != "system"]
+        if current.content.startswith(ACP_RESOURCE_PROMPT) or current.content == ACP_RESOURCE_FOLLOWUP:
+            expected = json.loads((root / "expected-editor-context.json").read_text())
+            [source] = [row.content for row in context if row.role == "user" and row.content.startswith(ACP_RESOURCE_PROMPT)]
+            assert json.loads(source.rsplit("\n", 1)[1]) == expected
+            assert [image for row in context for image in row.metadata.get("inline_images", ())] == (
+                [{"data": QUEUED_IMAGE, "media_type": "image/png"}] if image_case else []
+            )
+            with (root / "owner-prompts").open("a") as log:
+                log.write(source.splitlines()[0] + "\n" if current.content == source else current.content + "\n")
+            return {"message": {"role": "assistant", "content": "Reviewed the exact editor snapshot."}}
         if any(m.role == "user" and m.content == PROVIDER_TOOL_PROMPT for m in context):
             feedback = next((m for m in context if m.role == "tool"), None)
             if feedback is not None:
