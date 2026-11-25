@@ -72,7 +72,8 @@ class MessagesCodingScript(replacement.CodingScript):
         if (body.get("output_config") or {}).get("effort") != "high":
             raise ValueError("The selected effort did not reach the Messages request")
         messages = body["messages"]
-        for call_id, (name, args) in zip(self.call_ids[:len(self.checks)], self.steps):
+        prior = len(self.checks)
+        for call_id, (name, args) in zip(self.call_ids[:prior], self.steps[:prior], strict=True):
             # The normal coding grader checks the matching result on the next
             # message. Also require the signed prefix and the exact native call.
             expected = [*signed_blocks(call_id), {"type": "tool_use", "id": call_id, "name": name, "input": args}]
@@ -216,7 +217,8 @@ async def test_rejected_signed_calls_stay_out_of_the_next_request(tmp_path, stre
     assert "fixture-signature-" not in repaired and "toolu_declined" not in repaired
 
 
-@pytest.mark.parametrize(("transport", "interrupted"), [("sdk", False), ("httpx", False), ("httpx", True)])
+@pytest.mark.parametrize("transport", ["sdk", "httpx"])
+@pytest.mark.parametrize("interrupted", [False, True])
 def test_installed_messages_stream_preserves_the_native_edit_boundary(tmp_path, monkeypatch, transport, interrupted):
     pytest.importorskip("avui")
     pytest.importorskip("anthropic")
