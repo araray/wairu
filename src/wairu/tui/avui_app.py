@@ -506,6 +506,11 @@ class WairuAvui:
             parts = command.split(maxsplit=1)
             args = parts[1] if len(parts) == 2 else ""
             self.inspection = asyncio.create_task(self._inspect_statistics(token, args))
+        elif token == "context" and command.split()[1:2] == ["--recovery"]:
+            if self.inspection is not None and not self.inspection.done():
+                done(False, "Inspection in progress")
+                return
+            self.inspection = asyncio.create_task(self._inspect_context_recovery(command.split(maxsplit=1)[1]))
         elif token == "tools":
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
@@ -1967,6 +1972,14 @@ class WairuAvui:
             lines = [title, *(f"{name} · {value}" for name, value in rows)]
             report, report_status = "\n".join(lines), TranscriptStatus.COMPLETE
         self._show_report(report, report_status)
+
+    async def _inspect_context_recovery(self, args: str) -> None:
+        try:
+            report = await self.session.inspect_context(args)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            self._show_report(str(exc), TranscriptStatus.FAILED)
+        else:
+            self._show_report(report)
 
     async def _inspect_tower(self, args: str) -> None:
         from wairu.repl.commands import _escape_terminal_controls

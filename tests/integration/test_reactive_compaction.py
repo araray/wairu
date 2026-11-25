@@ -11,6 +11,7 @@ import pytest
 from tests.integration.test_automatic_compaction import prepare, run
 from tests.integration.test_interactive_handoff import _command
 from tests.integration.test_shared_spending import routes as sdk_routes
+from wairu.repl.context_recovery import inspect_context_recovery
 from wairu.sessions.coding_handoff import CATEGORY
 
 routes = sdk_routes
@@ -153,6 +154,10 @@ def test_same_window_retry_never_reaches_the_authorized_route(routes, monkeypatc
     assert len(calls) == 2 and status["context_retry_stop"]["not_sent"]
     assert "no larger usable context window" in status["context_retry_stop"]["reason"]
     assert status["unsettled_model_step"] is None and source.journal.streams(source.workspace, CATEGORY) == []
+    report = inspect_context_recovery(source.journal, source.workspace, source.parent, source.parent)
+    assert f"Turn {status['turn_id']} · pending" in report
+    assert "Context retry stopped" in report and "retry request not sent" in report
+    assert "no larger usable context window" in report and "--resume-turn" not in report
 
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
@@ -188,6 +193,16 @@ def test_context_retry_preserves_open_exchange_and_publishes_the_successful_cut(
     published, = source.journal.events(source.workspace, CATEGORY, stream["id"])
     assert published["body"]["text"] in [m["content"] for m in following["messages"]]
     assert _command(["turn", "show", next_turn["id"]])["history_handoff"]["sequence"] == published["seq"]
+    report = inspect_context_recovery(source.journal, source.workspace, source.parent, source.parent)
+    assert f"Turn {retried['id']} · settled" in report
+    assert f"Provider rejected context · {provider}:{provider}-fixture · step 2 · receipt {proof['sequence']}" in report
+    assert "below watermark" in report and "Local token estimates" in report
+    assert "Context retry · settled · shorter history" in report
+    assert "published from this retry" in report and "larger log payload" not in report and "value = 42" not in report
+    with pytest.raises(ValueError, match="Unknown recorded turn"):
+        inspect_context_recovery(source.journal, source.workspace, "another-parent", source.parent, retried["id"])
+    with pytest.raises(ValueError, match="Unknown recorded turn"):
+        inspect_context_recovery(source.journal, source.workspace + "/elsewhere", source.parent, source.parent, retried["id"])
     traces = {
         (report := _command(["trace", "show", str(path)]))["turn_id"]: (path, report)
         for path in captures.glob("*.jsonl")
@@ -373,6 +388,9 @@ def test_serialized_image_limit_offloads_only_selected_older_history(routes, mon
         assert status["context_retry_stop"] and status["unsettled_model_step"] is None
         assert status["last_context_rejection"]["request_not_sent"] is True
         assert "context_retry" not in status
+        report = inspect_context_recovery(source.journal, source.workspace, source.parent, source.parent, pending["id"])
+        assert "Local image limit · request not sent" in report and "images 2" in report
+        assert "Provider rejected context" not in report
         return
 
     context = multiprocessing.get_context("fork")

@@ -24,6 +24,7 @@ def format_context(details: dict, *, tools=None, omissions=(), show_text=False) 
         rows.extend(_context_excerpt(details))
     if not preview:
         rows.append("Use /context DRAFT to preview the next prompt or /context --text DRAFT for excerpts.")
+        rows.append("Use /context --recovery to inspect recorded context decisions.")
     return "\n".join(rows)
 
 
@@ -33,6 +34,7 @@ def format_saved_context(details, observed_at):
     if details["context_truncation_applied"]:
         rows.append("Context was shortened to fit the message budget")
     rows.append("Use /context DRAFT to preview the next prompt or /context --text DRAFT for excerpts.")
+    rows.append("Use /context --recovery to inspect recorded context decisions.")
     return "\n".join(rows)
 
 

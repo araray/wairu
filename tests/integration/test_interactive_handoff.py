@@ -54,7 +54,8 @@ def _closed_turn(root, messages, parent="owner", provider="fixture", model="fixt
             **({"task_policy": {"version": 1, "max_items": 10}} if recovery else {}),
         )
         if recovery:
-            await _record_recovery_state(turn)
+            with turn.claim():
+                await _record_recovery_state(turn)
         step = 2 if recovery else 0
         await turn.add("attempt.settled", str(step), step=step, text=messages[-1].content, calls=[])
         await turn.add("turn.closed", "", response=messages[-1].content, session_id=parent)
@@ -750,6 +751,15 @@ def test_history_handoff_and_scoped_output_replay_together(workspace, monkeypatc
     assert not interrupted["closed"]
     status = _command(["turn", "show", turn_id])
     assert status["last_context_preflight"]["compacted_feedback"]
+    from wairu.repl.context_recovery import inspect_context_recovery
+
+    report = inspect_context_recovery(closed.journal, closed.workspace, closed.parent, "owner", turn_id)
+    assert "Local preflight" in report and "request not sent" in report
+    assert "Shortened tool feedback recorded" in report
+    refused = status["last_context_preflight"]
+    assert f"Required {refused['required_input_tokens']:,} tokens" in report
+    assert f"available {refused['available_input_tokens']:,} tokens" in report
+    assert f"--resume-turn {turn_id}" in report
     if automatic:
         pressure = status["context_pressure"]
         assert pressure["outcome"] == "compacted" and pressure["summary_outcome"] == "validated"

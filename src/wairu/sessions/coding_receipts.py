@@ -359,6 +359,7 @@ class CodingReceipts(JournalWriter):
         self.compact_feedback: dict[int, dict[str, str]] = {}
         self.compact_sequences: dict[int, int] = {}
         self.last_preflight: dict[str, Any] | None = None
+        self.last_preflight_sequence: int | None = None
         self.session_hook: str | None = None
         self.tool_stall: dict[str, Any] | None = None
         self.closed: dict[str, Any] | None = None
@@ -859,6 +860,7 @@ class CodingReceipts(JournalWriter):
             self.rejections[step] = self.rejections.get(step, 0) + 1
             self.inflight = None
             self.last_preflight = {"step": step, "required_input_tokens": required, "available_input_tokens": available}
+            self.last_preflight_sequence = sequence
             if source:
                 self.last_preflight["context_source"] = source
             if step in self.compact_feedback:
@@ -1455,8 +1457,14 @@ class CodingReceipts(JournalWriter):
     def load(self) -> None:
         # Interactive resume first reads the admission, then reloads under the
         # coordinator lease. Rebuild from the journal on both reads.
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            self.load_in(db)
+
+    def load_in(self, db) -> None:
+        """Project the turn within an existing read snapshot."""
         self._reset_projection()
-        for event in self.journal.replay(self.workspace, self.category, self.id):
+        for event in self.journal.replay_in(db, self.workspace, self.category, self.id):
             self._apply(event["kind"], event["body"], event["seq"])
             self.tail = event["seq"]
         if not self.opened:
@@ -1464,10 +1472,8 @@ class CodingReceipts(JournalWriter):
         if provenance := self.opened.get("background_reply"):
             from wairu.sessions.background_questions import verify_background_followup
 
-            with self.journal.transaction() as db:
-                db.execute("BEGIN")
-                verify_background_followup(db, self.workspace, self.opened["parent_session"], self.id,
-                                           self.opened["display_prompt"], provenance)
+            verify_background_followup(db, self.workspace, self.opened["parent_session"], self.id,
+                                       self.opened["display_prompt"], provenance)
 
     async def add(self, kind: str, key: str, *, before_insert=None, **body: Any) -> None:
         from wairu.sessions.turn_cancellation import PROTECTED_ADMISSIONS, require_no_cancel

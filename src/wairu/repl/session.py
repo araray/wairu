@@ -1125,9 +1125,16 @@ class REPLSession:
         return prompt
 
     async def inspect_context(self, arguments: str) -> str:
+        from wairu.repl.context_recovery import RECOVERY_OPTION, inspect_context_recovery
         from wairu.repl.context_view import format_context, format_pool_context, format_saved_context
 
         draft = arguments.strip()
+        fields = draft.split(maxsplit=1)
+        if fields[:1] == [RECOVERY_OPTION]:
+            return await asyncio.to_thread(
+                inspect_context_recovery, default_journal(), str(Path.cwd().resolve()),
+                self.session_id, self.llmcore_session_id, fields[1] if len(fields) == 2 else "",
+            )
         if not draft:
             from wairu.sessions.context_observation import read_live_context, read_saved_context
 
@@ -1136,7 +1143,8 @@ class REPLSession:
                 return format_context(details.model_dump())
             if saved := await read_saved_context(str(Path.cwd().resolve()), self.session_id, self.llmcore_session_id):
                 return format_saved_context(*saved)
-            return "No context from a completed interaction in this process. Use /context DRAFT to preview."
+            return ("No context from a completed interaction in this process. Use /context DRAFT to preview "
+                    "or /context --recovery to inspect recorded decisions.")
         show_text = draft.split(maxsplit=1)[0] == "--text"
         if show_text:
             draft = draft[len("--text"):].lstrip()

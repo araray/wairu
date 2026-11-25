@@ -1502,7 +1502,11 @@ class REPLCommandHandler:
             console.print(str(exc), markup=False, highlight=False)
         return True
 
-    @command("context", help="Show last context or preview a draft with /context [--text] DRAFT")
+    @command(
+        "context", options=("--text", "--recovery"),
+        help=("Show the last context, preview with /context [--text] DRAFT, "
+              "or inspect saved decisions with /context --recovery [TURN_ID]"),
+    )
     async def _cmd_context(self, args: str) -> bool:
         from llmcore.exceptions import LLMCoreError
 
