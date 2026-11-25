@@ -1081,10 +1081,19 @@ batch from the journal. A different manifest or preset selector under that ID
 fails. `swarm resume` reads the admitted workers from the journal, including
 when the preset catalog has changed. Inspect the current `generation` and
 select unfinished members explicitly or use `--failed`. `--retry-unknown`
-authorizes a retry when a previous request
-may already have reached the provider. A new assignment for an existing worker
-uses `resume_agent_ids` in a fresh manifest. Copy the `agent_id` from a prior
-operator batch in the same workspace and reuse its budget if it had one.
+authorizes a retry when a previous request may already have reached the provider.
+
+To give one settled operator reviewer a new assignment, copy its `agent_id`
+from the roster and run this from the same workspace.
+
+```sh
+wairu swarm follow "$agent_id" "Recheck the regression against the latest test output."
+```
+
+The worker keeps its saved history, role, route, and existing budget. Use
+`--request-id UUID` to reopen the same follow-up receipt on a repeated invocation.
+Use `resume_agent_ids` in a fresh manifest to follow up with several reviewers
+or mix them with new assignments.
 
 ### Give a previous reviewer a new assignment
 

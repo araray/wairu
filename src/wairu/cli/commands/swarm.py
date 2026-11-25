@@ -35,10 +35,12 @@ from wairu.sessions.swarm_submissions import (
     OperatorSubmission,
     bootstrap_route,
     continuation_routes,
+    follow_budget,
     fresh_routes,
     operator_manifest,
     operator_swarm,
     read_submission,
+    validate_submission,
 )
 from wairu.sessions.swarm_wake import list_wakes, read_wake, request_wake
 from wairu.sessions.swarm_wake_history import MAX_SEQUENCE, format_batch_wakes, read_batch_wakes
@@ -126,6 +128,41 @@ async def _coordinate_operator(
         raise ValueError("The review worker model client could not be used") from exc
 
 
+def _submit_operator(ctx, journal, workspace, args, budget, request_id):
+    submission = OperatorSubmission.bind(workspace, request_id, args, budget)
+    if operator_manifest(journal, workspace, submission.batch, submission=submission):
+        reused = True
+    else:
+        selector = args.pop("preset", None)
+        routes, roles = [], []
+        if selector is None:
+            config = (ctx.obj or {}).get("early_config", {})
+            routes = [
+                *fresh_routes(args, config),
+                *continuation_routes(journal, workspace, args.get("resume_agent_ids", {})),
+            ]
+            roles = [role for role in args.get("member_roles", [args.get("role")]) if role]
+            if not roles:
+                args.pop("member_roles", None)
+
+        async def launch(swarm):
+            pins = {selector.split("@", 1)[0]: selector for selector in swarm.role_grants}
+            if "role" in args:
+                args["role"] = pins[args["role"].split("@", 1)[0]]
+            elif "member_roles" in args:
+                args["member_roles"] = [pins[role.split("@", 1)[0]] if role else None for role in args["member_roles"]]
+            return await swarm.run(**args, _operator_submission=submission)
+
+        result = asyncio.run(_coordinate_operator(
+            ctx, journal, workspace, routes, budget, launch, roles=roles, preset_selector=selector,
+        ))
+        if not operator_manifest(journal, workspace, submission.batch, submission=submission):
+            raise ValueError(result.get("error", "Swarm submission was refused"))
+        reused = result.get("reused", False) or "batch_id" not in result
+    report = read_swarm(journal, workspace, submission.batch)
+    return {**report, "submission_reused": reused}
+
+
 @app.command("run")
 def run_swarm(
     ctx: typer.Context,
@@ -138,37 +175,30 @@ def run_swarm(
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
         args = read_submission(manifest, preset=preset)
-        submission = OperatorSubmission.bind(workspace, request_id, args, budget)
-        if operator_manifest(journal, workspace, submission.batch, submission=submission):
-            reused = True
-        else:
-            selector = args.pop("preset", None)
-            routes, roles = [], []
-            if selector is None:
-                config = (ctx.obj or {}).get("early_config", {})
-                routes = fresh_routes(args, config) + continuation_routes(journal, workspace, args.get("resume_agent_ids", {}))
-                roles = [role for role in args.get("member_roles", [args.get("role")]) if role]
-                if not roles:
-                    args.pop("member_roles", None)
-
-            async def launch(swarm):
-                pins = {selector.split("@", 1)[0]: selector for selector in swarm.role_grants}
-                if "role" in args:
-                    args["role"] = pins[args["role"].split("@", 1)[0]]
-                elif "member_roles" in args:
-                    args["member_roles"] = [pins[role.split("@", 1)[0]] if role else None for role in args["member_roles"]]
-                return await swarm.run(**args, _operator_submission=submission)
-
-            result = asyncio.run(_coordinate_operator(
-                ctx, journal, workspace, routes, budget, launch, roles=roles, preset_selector=selector,
-            ))
-            if not operator_manifest(journal, workspace, submission.batch, submission=submission):
-                raise ValueError(result.get("error", "Swarm submission was refused"))
-            reused = result.get("reused", False) or "batch_id" not in result
-        report = read_swarm(journal, workspace, submission.batch)
+        report = _submit_operator(ctx, journal, workspace, args, budget, request_id)
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
-    typer.echo(json.dumps({**report, "submission_reused": reused}))
+    typer.echo(json.dumps(report))
+
+
+@app.command("follow")
+def follow_worker(
+    ctx: typer.Context,
+    worker: str = typer.Argument(..., help="Stable agent_id from an operator swarm roster."),
+    instruction: str = typer.Argument(..., help="The new assignment, quoted as one argument."),
+    request_id: str | None = typer.Option(None, "--request-id", help="Reuse this UUID to read the same follow-up."),
+) -> None:
+    """Give one saved operator reviewer a new assignment under its original grant."""
+    try:
+        journal, workspace = default_journal(), str(Path.cwd().resolve())
+        args = validate_submission({
+            "description": "Follow up with a saved reviewer", "resume_agent_ids": {worker: instruction},
+        })
+        budget = follow_budget(journal, workspace, args, request_id)
+        report = _submit_operator(ctx, journal, workspace, args, budget, request_id)
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(report))
 
 
 @app.command("resume")

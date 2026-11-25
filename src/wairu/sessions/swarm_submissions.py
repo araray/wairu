@@ -49,9 +49,12 @@ def read_manifest(path: Path, label: str):
 
 
 def read_submission(path: Path, *, preset: str | None = None) -> dict:
+    return validate_submission(read_manifest(path, "swarm"), preset=preset)
+
+
+def validate_submission(args, *, preset: str | None = None) -> dict:
     from wairu.plugins.swarm import _review_inputs
 
-    args = read_manifest(path, "swarm")
     if not isinstance(args, dict) or args.keys() - _FIELDS:
         raise ValueError("Use a JSON object with supported swarm manifest fields: " + ", ".join(sorted(_FIELDS)))
     if "preset" in args and (not isinstance(args["preset"], str) or not args["preset"].strip()):
@@ -175,19 +178,36 @@ def fresh_routes(args, config):
     return [args["model"]]
 
 
-def continuation_routes(journal, workspace, instructions):
-    routes = []
+def _operator_worker(journal, workspace, worker):
     parent = operator_parent(workspace)
-    for worker in instructions:
+    try:
         batch, ordinal = member_ref(current_member(journal, workspace, parent, worker))
-        opening = operator_manifest(journal, workspace, batch)
-        if opening is None:
-            raise ValueError("No source operator swarm in this workspace")
-        choices = manifest_routes(opening)
-        if ordinal > len(choices) or not choices[ordinal - 1]:
-            raise ValueError("The source worker has no admitted route")
-        routes.append(choices[ordinal - 1].grant)
-    return routes
+    except (FileNotFoundError, UninitializedJournal):
+        raise ValueError("No source operator swarm in this workspace") from None
+    opening = operator_manifest(journal, workspace, batch)
+    if opening is None:
+        raise ValueError("No source operator swarm in this workspace")
+    choices = manifest_routes(opening)
+    if ordinal > len(choices) or not choices[ordinal - 1]:
+        raise ValueError("The source worker has no admitted route")
+    return opening, choices[ordinal - 1]
+
+
+def continuation_routes(journal, workspace, instructions):
+    return [_operator_worker(journal, workspace, worker)[1].grant for worker in instructions]
+
+
+def follow_budget(journal, workspace, args, request_id):
+    """Inherit the current worker's budget or reuse the original budget of a repeated request."""
+    if request_id is not None:
+        batch = OperatorSubmission.bind(workspace, request_id, args, None).batch
+        if replay := operator_manifest(journal, workspace, batch):
+            return replay.get("budget_id")
+    worker, = args["resume_agent_ids"]
+    opening, _ = _operator_worker(journal, workspace, worker)
+    if opening["operator_submission"]["version"] != 1:
+        raise ValueError("Use a read-only operator review worker with swarm follow")
+    return opening.get("budget_id")
 
 
 def _workspace_readers(config, workspace):

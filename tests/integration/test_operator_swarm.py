@@ -16,6 +16,7 @@ from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_receipts import read_swarm
 
 REQUEST_ID = "84a006c9-189a-47c6-84ff-6ca867226790"
+FOLLOW_ID = "941eebe7-fd61-4e74-93b5-c05a7a1a0637"
 ROLE = "wairu/subagents/roles/regression"
 
 
@@ -210,10 +211,25 @@ def test_operator_swarm_reuses_submission_and_recovers_only_the_selected_worker(
         assert len(script.requests) == before + 1
 
         alpha = after["members"][0]["agent_id"]
-        manifest.write_text(json.dumps({
-            "description": "Continue alpha", "resume_agent_ids": {alpha: "Recheck your original evidence and keep attribution."},
-        }))
-        continued = cli("run", "--manifest", str(manifest), *options)
+        instruction = "Recheck your original evidence and keep attribution."
+        if named:
+            follow = ("follow", alpha, instruction, "--request-id", FOLLOW_ID)
+            assert "in this workspace" in cli(*follow, ok=False, cwd=tmp_path)
+            assert "nonempty instruction" in cli("follow", alpha, " ", ok=False)
+            assert len(script.requests) == before + 1
+            continued = cli(*follow)
+            assert continued.get("budget_id") == after.get("budget_id")
+            assert not continued["submission_reused"]
+            config.write_text(config.read_text().replace(f'api_key="{fixture.KEY}"',
+                                                         'api_key_env_var="OFFLINE_SWARM_FOLLOW_KEY"'))
+            replay = cli(*follow)
+            assert replay == {**continued, "submission_reused": True}
+            assert "different swarm submission" in cli(
+                "follow", alpha, "This is different", "--request-id", FOLLOW_ID, ok=False,
+            )
+        else:
+            manifest.write_text(json.dumps({"description": "Continue alpha", "resume_agent_ids": {alpha: instruction}}))
+            continued = cli("run", "--manifest", str(manifest), *options)
         [reviewer] = continued["members"]
         assert reviewer["agent_id"] == alpha and reviewer["role"] == after["members"][0]["role"]
         assert reviewer["result"]["summary"] == "Alpha follow-up verified."
