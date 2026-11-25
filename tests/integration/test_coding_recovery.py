@@ -168,6 +168,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         print_cmd.CODING_RECEIPT_VERSION = 1
         tool_dispatch.ToolDispatcher._retains_tool_requests = lambda self: False
     historic_reader = workspace / "historic-reader"
+    historic_shell = (workspace / "historic-shell-excerpt").exists()
     historic_search = workspace / "historic-search"
     search_version = historic_search.read_text() if historic_search.exists() else None
     reader_version = historic_reader.read_text() if historic_reader.exists() else None
@@ -398,6 +399,10 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     return {"message": {"role": "assistant", "content": "Verifier timed out."}}
                 if Path("shell-nonzero").exists():
                     assert "Exit code: 7" in last.content
+                    if Path("shell-excerpt").exists():
+                        assert "verification start" in last.content and "AssertionError: résumé ✖" in last.content
+                        assert "metric summary: one failure" in last.content
+                        assert last.content.count("chars omitted") == 2
                     return {"message": {"role": "assistant", "content": "Verifier exited with code 7."}}
                 assert "Exit code: 0" in last.content
                 if spill_fixture:
@@ -484,7 +489,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     load_race = workspace / "initial-load-race"
     feedback_race = workspace / "feedback-load-race"
     saved_step = int(crash.split("/")[1]) if crash and crash.startswith("response-saved/") else None
-    if load_race.exists() or feedback_race.exists() or crash in {
+    if historic_shell or load_race.exists() or feedback_race.exists() or crash in {
         "attempt.not_sent", "feedback.compacted", "shell-before-receipt", "shell-receipt-error", "attempt.reconciled",
         "response.repair_requested", "attempt.settled", "tool.result",
         "tools.stalled",
@@ -493,6 +498,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         add = CodingReceipts.add
 
         async def checkpoint(self, kind, *args, **kwargs):
+            if historic_shell and kind == "turn.opened":
+                kwargs.pop("shell_output_excerpt", None)
             if saved_step is not None and kind == "attempt.settled" and kwargs["step"] == saved_step:
                 reached.set()
                 await asyncio.Event().wait()
@@ -954,6 +961,78 @@ def test_uncommitted_shell_spill_is_inaccessible_after_a_hard_kill(workspace):
     assert (workspace / "checks").read_text() == "file checked\n"
 
 
+def test_installed_next_delivers_the_verifier_tail_in_first_feedback(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    from benchmarks import replacement
+    from tests.integration.test_repl_route_picker import Script
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    verifier = tmp_path / "noisy_verifier.py"
+    verifier.write_text(
+        'import sys\n'
+        'sys.stderr.write("Fixture verifier started\\n" + "progress\\n" * 10000 + "assertion at item 27\\n")\n'
+        'raise SystemExit(7)\n'
+    )
+
+    class NoisyVerifier(Script):
+        def answer(self, body):
+            feedback = [row["content"] for row in body["messages"] if row["role"] == "tool"]
+            if not feedback:
+                return "verifier", "run_command", {"command": shlex.join([sys.executable, str(verifier)])}
+            [content] = feedback
+            assert "Exit code: 7" in content and "Fixture verifier started" in content
+            assert "assertion at item 27" in content and "chars omitted" in content
+            assert "Use read_tool_output with artifact" in content and len(content) < 1000
+            return "Verifier found an assertion at item 27."
+
+    fixture = NoisyVerifier()
+    with replacement.serve(fixture) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color")
+        profile = tmp_path / "wairu.toml"
+        with profile.open("a") as config:
+            config.write("\n[wairu.plugins.shell]\nmax_output=256\n")
+        command = [str(entry), "--config", str(profile), "--provider", "deepseek", "--model", replacement.MODEL]
+        with Peer(command, env, tmp_path, 65, tmp_path / "verifier.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Run the fixture verifier and report the failure.\r")
+            peer.terminal(b"/allow 1")
+            peer.send(b"/allow 1\r")
+            peer.terminal(b"Verifier found an assertion at item 27.")
+            peer.terminal(b"turn 1")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+    assert len(fixture.requests) == 2 and not fixture.failures
+
+
+def test_pending_shell_call_from_an_older_recording_keeps_its_inline_prefix(workspace):
+    profile = workspace / "historic-shell-excerpt"
+    profile.touch()
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write("max_output=128\n")
+    with (workspace / "verify.py").open("a") as script:
+        script.write('print("progress " * 100 + "historical tail")\n')
+
+    turn = interrupted(workspace, "response-saved/2")
+    assert "shell_output_excerpt" not in turn.opened and not (workspace / "checks").exists()
+    profile.unlink()
+
+    code, response, _ = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 0 and response["response"] == "Verified the edit."
+    turn.load()
+    result = turn.results[turn.call_key(2, "run_command")]["result"]
+    assert "(truncated at 128 chars)" in result["result"]["stdout"]
+    assert "historical tail" not in result["result"]["stdout"]
+    artifact = result["output_artifacts"]["stdout"]["artifact_id"]
+    assert turn.read_output(artifact, 0, 4096)[1].endswith(b"historical tail\n")
+    assert (workspace / "checks").read_text() == "file checked\n"
+
+
 @pytest.mark.parametrize(
     ("mode", "returncode", "response"),
     [("success", 0, "Verified the edit."), ("nonzero", 7, "Verifier exited with code 7."),
@@ -966,7 +1045,15 @@ def test_shell_exit_is_committed_before_the_handler_returns(workspace, mode, ret
         script.write_text(script.read_text() + 'import time\nprint("timing out", flush=True)\ntime.sleep(30)\n')
     elif mode == "nonzero":
         (workspace / "shell-nonzero").touch()
-        script.write_text(script.read_text() + "raise SystemExit(7)\n")
+        (workspace / "shell-excerpt").touch()
+        with (workspace / "fixture.toml").open("a") as config:
+            config.write("max_output=128\n")
+        script.write_text(script.read_text() + (
+            'import sys\n'
+            'print("é" * 240 + "\\nmetric summary: one failure")\n'
+            'sys.stderr.write("verification start\\n" + "é" * 240 + "\\nAssertionError: résumé ✖\\n")\n'
+            'raise SystemExit(7)\n'
+        ))
     elif mode == "success":
         script.write_text(script.read_text() + 'print("x " * 30000 + "tail")\n')
     else:
@@ -986,6 +1073,15 @@ def test_shell_exit_is_committed_before_the_handler_returns(workspace, mode, ret
         record, = turn.output_records()
         _, tail = turn.read_output(record["artifact_id"], record["retained_bytes"] - 5, 5)
         assert tail == b"tail\n"
+    elif mode == "nonzero":
+        suffix = "AssertionError: résumé ✖\n".encode()
+        exact = b"verification start\n" + "é".encode() * 240 + b"\n" + suffix
+        assert result["stderr"].endswith(suffix.decode()) and "verification start" in result["stderr"]
+        assert len(result["stderr"]) < 164 and "chars omitted" in result["stderr"]
+        assert "metric summary: one failure" in result["stdout"]
+        record = saved["result"]["output_artifacts"]["stderr"]
+        assert record["observed_bytes"] == record["retained_bytes"] == len(exact)
+        assert turn.read_output(record["artifact_id"], 0, len(exact))[1] == exact
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
     trace = workspace / "resumed.jsonl"
     code, outcome, _ = run_host(workspace, ["--resume-turn", turn.id, "--trace-file", str(trace)])

@@ -773,6 +773,24 @@ class TestShellPlugin:
         assert result["stdout"] == "éééé\n... (truncated at 4 chars)"
         assert result["stderr"] == "1234\n... (truncated at 4 chars)"
 
+    @pytest.mark.parametrize(("limit", "expected"), [
+        (12, "ab😀cdefgh�Z"),
+        (8, "ab\n... (3 chars omitted) ...\nefgh�Z"),
+        (1, "... (10 chars omitted) ...\nZ"),
+        (0, "... (11 chars omitted) ..."),
+    ])
+    def test_shell_excerpt_counts_decoded_characters_across_pipe_reads(self, limit, expected):
+        from wairu.sessions.local_process import _OutputPreview
+
+        data = "ab😀cdefgh".encode()
+        capture = _OutputPreview(limit, excerpt=True)
+        capture.append(data[:4])
+        capture.append(data[4:] + b"\xff")
+        capture.append(b"Z")
+
+        assert capture.finish() == expected
+        assert capture.truncated is (limit < 11)
+
     async def test_spill_retains_64_mib_before_the_display_cap(self, shell, tmp_path):
         from wairu.plugins.builtin.shell import shell_output_sink
         from wairu.sessions.tool_artifacts import STREAM_LIMIT, ShellOutputSpill, read_artifact

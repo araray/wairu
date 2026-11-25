@@ -5084,7 +5084,7 @@ class ToolDispatcher:
         self, tool, arguments, receipts: CodingReceipts, retry_policy: RetryPolicy | None,
         *, step: int, call_id: str, checkpoint: bool,
     ) -> dict[str, Any]:
-        from wairu.plugins.builtin.shell import shell_exit_receipt, shell_output_sink
+        from wairu.plugins.builtin.shell import shell_exit_receipt, shell_output_excerpt, shell_output_sink
 
         if not _is_builtin_shell(tool):
             return await execute_tool(tool, arguments, retry_policy=retry_policy)
@@ -5110,9 +5110,11 @@ class ToolDispatcher:
         async with ShellOutputSpill(receipts.output_directory, minimum=minimum, quota=quota).open() as spill:
             token = shell_output_sink.set(spill)
             exit_token = shell_exit_receipt.set(record_exit if eligible else None)
+            excerpt_token = shell_output_excerpt.set(receipts.shell_output_excerpt)
             try:
                 result = await execute_tool(tool, arguments, retry_policy=retry_policy if not eligible else None)
             finally:
+                shell_output_excerpt.reset(excerpt_token)
                 shell_exit_receipt.reset(exit_token)
                 shell_output_sink.reset(token)
         if saw_exit:

@@ -46,6 +46,7 @@ _DEFAULT_MAX_READ: int = 1_000_000  # characters
 shell_exit_receipt: ContextVar[Callable[[dict[str, Any]], Awaitable[None]] | None] = ContextVar(
     "shell_exit_receipt", default=None,
 )
+shell_output_excerpt: ContextVar[bool] = ContextVar("shell_output_excerpt", default=False)
 
 
 class ShellPlugin(WairuPlugin):
@@ -132,6 +133,7 @@ class ShellPlugin(WairuPlugin):
         try:
             result = await run_local_command(
                 command, timeout_seconds=effective_timeout, output_limit=self.max_output,
+                output_excerpt=shell_output_excerpt.get(),
             )
         except Exception as e:
             logger.error("run_command failed: %s", e)

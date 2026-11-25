@@ -869,6 +869,13 @@ route can hold the input. Wairu reuses the recorded tool results.
 Ordinary protected feedback calls use the buffered routing path. A recorded
 budgeted pool uses the guarded native stream path for the same tool exchange.
 
+When the built-in shell clips stdout or stderr in a new recorded Lite turn,
+the inline excerpt keeps the beginning and end within the configured
+per-stream character cap. The marker gives the number of omitted decoded
+characters. This keeps final verifier diagnostics in the tool feedback.
+Output within the cap is returned in full. On resume, a settled tool result
+supplies the same excerpt and exit status.
+
 When the built-in shell's display cap clips a stream in a recorded turn,
 `wairu turn show TURN_ID` lists it under `tool_output`. From the same workspace,
 read the original bytes using the listed artifact ID.

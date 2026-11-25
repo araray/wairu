@@ -21,38 +21,51 @@ class ShellOutputSink(Protocol):
 shell_output_sink: ContextVar[ShellOutputSink | None] = ContextVar("shell_output_sink", default=None)
 
 
-class _OutputPrefix:
-    """Keep a character-limited UTF-8 prefix while draining the entire pipe."""
+class _OutputPreview:
+    """Keep bounded UTF-8 text while draining the entire pipe."""
 
-    def __init__(self, limit: int) -> None:
+    def __init__(self, limit: int, *, excerpt: bool) -> None:
         self.limit = max(0, limit)
         self.remaining = self.limit
         self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.parts: list[str] = []
         self.truncated = False
+        self.excerpt = excerpt
+        self.tail_limit = self.limit - self.limit // 4 if excerpt else 0
+        self.tail = ""
+        self.observed = 0
 
     def append(self, data: bytes, *, final: bool = False) -> None:
-        if self.truncated:
+        if self.truncated and not self.excerpt:
             return
         decoded = self.decoder.decode(data, final=final)
+        if self.excerpt:
+            self.observed += len(decoded)
+        if self.tail_limit and decoded:
+            self.tail = (self.tail + decoded[-self.tail_limit:])[-self.tail_limit:]
         prefix = decoded[: self.remaining]
         if prefix:
             self.parts.append(prefix)
             self.remaining -= len(prefix)
-        self.truncated = len(decoded) > len(prefix)
+        self.truncated |= len(decoded) > len(prefix)
 
     def finish(self) -> str:
         self.append(b"", final=True)
         text = "".join(self.parts)
         if self.truncated:
+            if self.excerpt:
+                head = text[:self.limit - self.tail_limit]
+                omitted = self.observed - self.limit
+                marker = f"... ({omitted} chars omitted) ..."
+                return "\n".join(part for part in (head, marker, self.tail) if part)
             return text + f"\n... (truncated at {self.limit} chars)"
         return text
 
 
 class _CommandCapture(asyncio.SubprocessProtocol):
-    def __init__(self, limit: int) -> None:
-        self.stdout = _OutputPrefix(limit)
-        self.stderr = _OutputPrefix(limit)
+    def __init__(self, limit: int, *, excerpt: bool) -> None:
+        self.stdout = _OutputPreview(limit, excerpt=excerpt)
+        self.stderr = _OutputPreview(limit, excerpt=excerpt)
         self.sink = shell_output_sink.get()
         self.closed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
 
@@ -109,13 +122,14 @@ async def run_local_command(
     *,
     timeout_seconds: float,
     output_limit: int,
+    output_excerpt: bool = False,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
     termination_grace: float = 0,
     on_started: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Run shell text or exact argv with bounded output and process-group cancellation."""
-    capture = _CommandCapture(output_limit)
+    capture = _CommandCapture(output_limit, excerpt=output_excerpt)
     loop = asyncio.get_running_loop()
     options = {
         "cwd": cwd, "env": env, "stdout": asyncio.subprocess.PIPE, "stderr": asyncio.subprocess.PIPE,

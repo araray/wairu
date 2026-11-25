@@ -119,6 +119,7 @@ _BUDGETED_INTERACTIVE_PROFILES = (
 OUTPUT_READER_VERSION = 1
 HANDOFF_OUTPUT_READER_VERSION = 2
 OUTPUT_READER_TOOL = "read_tool_output"
+SHELL_OUTPUT_EXCERPT_VERSION = 1
 GRIMOIRE_SKILLDOC_PROFILE = 2
 
 
@@ -561,6 +562,12 @@ class CodingReceipts(JournalWriter):
                     or not (body.get("history_handoff") or body.get("compaction"))
                 ):
                     raise ValueError("Historical tool output requires an interactive handoff profile")
+            if "shell_output_excerpt" in body and (
+                self.stream_category != "coding" or version == 1 or "output_reader" not in body
+                or type(body["shell_output_excerpt"]) is not int
+                or body["shell_output_excerpt"] != SHELL_OUTPUT_EXCERPT_VERSION
+            ):
+                raise ValueError("Unsupported recorded shell output excerpt")
             if "headless_mcp" in body and (
                 body["headless_mcp"] is not True
                 or self.stream_category != "coding" or self.parent or body.get("parent_session")
@@ -1822,6 +1829,7 @@ class CodingReceipts(JournalWriter):
             parent_session=self.parent, before_insert=require_idle,
             output_reader=(HANDOFF_OUTPUT_READER_VERSION if (pin or body.get("compaction")) and "plan_policy" not in body
                            else OUTPUT_READER_VERSION),
+            shell_output_excerpt=SHELL_OUTPUT_EXCERPT_VERSION,
             **({"history_handoff": pin} if pin else {}),
             **({"submission_id": submission.command_id} if submission is not None else {}), **body,
         )
@@ -2239,6 +2247,10 @@ class CodingReceipts(JournalWriter):
     @property
     def output_reader_enabled(self) -> bool:
         return self.step_scoped and self.opened.get("output_reader") in (OUTPUT_READER_VERSION, HANDOFF_OUTPUT_READER_VERSION)
+
+    @property
+    def shell_output_excerpt(self) -> bool:
+        return self.opened.get("shell_output_excerpt") == SHELL_OUTPUT_EXCERPT_VERSION
 
     def output_records(self) -> Iterator[dict[str, Any]]:
         for _, record in self.output_receipts():
