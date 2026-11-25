@@ -12,6 +12,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent.parent / "src"))
 
 from wairu.plugins.builtin.web import WebPlugin, decide_search_route
+from wairu.sessions.tool_routes import ToolRoute, provider_tool_scope
 
 
 @pytest.fixture
@@ -218,6 +219,39 @@ class TestModelSupportsNativeSearch:
 
 
 class TestNativeSearchRouting:
+    async def test_native_search_pins_the_serving_instance_and_model(self, initialized_plugin):
+        llmcore = _llmcore_with_support(True)
+        llmcore.get_available_providers.return_value = ["default", "search-relay"]
+        llmcore.chat = AsyncMock(return_value="Grounded fixture answer")
+        initialized_plugin.set_llmcore(llmcore)
+
+        with provider_tool_scope(ToolRoute("search-relay", "team/search-model")):
+            result = await initialized_plugin.web_search("fixture")
+
+        assert result["mode"] == "native"
+        llmcore.get_provider.assert_called_once_with("search-relay")
+        llmcore.get_provider.return_value.supports_native_search.assert_called_once_with("team/search-model")
+        request = llmcore.chat.await_args.kwargs
+        assert request["provider_name"] == "search-relay" and request["model_name"] == "team/search-model"
+        assert request["target"] == "search-relay:team/search-model#search-relay"
+
+    async def test_guarded_turn_keeps_native_search_outside_the_chat_route(self, monkeypatch):
+        plugin = WebPlugin(config={"native_search": "on"})
+        await plugin.initialize()
+        llmcore = _llmcore_with_support(True)
+        llmcore.get_available_search_providers.return_value = []
+        llmcore.chat = AsyncMock()
+        plugin.set_llmcore(llmcore)
+        search = AsyncMock(return_value={"status": "success", "provider": "fixture-search", "results": []})
+        monkeypatch.setattr(plugin, "_fallback_duckduckgo", search)
+
+        with provider_tool_scope(ToolRoute("search-relay", "team/search-model"), guarded=True):
+            result = await plugin.web_search("fixture")
+
+        search.assert_awaited_once()
+        llmcore.chat.assert_not_awaited()
+        assert result["provider"] == "fixture-search"
+
     async def test_default_mode_is_auto(self, initialized_plugin):
         assert initialized_plugin.native_search_mode == "auto"
 

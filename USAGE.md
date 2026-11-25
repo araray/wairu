@@ -6669,6 +6669,13 @@ bridges vision and media tools onto the tool bus. Read-only tools
 never crash. Generation tools (`generate_image`, `generate_speech`) write files
 and always stay behind approval.
 
+In Lite turns, media tools use the configured provider instance that served
+the tool request. Image descriptions and native web search also use the exact
+chat model. Image and speech generation use that instance's dedicated media
+models. Recorded turns keep the provider and model with the tool request for
+recovery. In budget-admitted turns, media tools report that auxiliary provider
+calls need their own admission. Web search uses its external search path.
+
 To keep a private copy of the bytes from approved image and speech generation,
 set `retain_artifacts = true` under `[wairu.plugins.media]`. Wairu retains the
 copy for 24 hours under the shared workspace quota, even if the generated

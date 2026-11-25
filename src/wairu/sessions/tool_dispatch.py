@@ -159,6 +159,7 @@ from wairu.sessions.tool_outcomes import (
     tool_failure,
     tool_outcome_ok,
 )
+from wairu.sessions.tool_routes import ToolRoute, provider_tool_problem, provider_tool_scope
 from wairu.sessions.tower_findings import (
     FINDING_INBOX,
     FINDING_TOOL,
@@ -2750,6 +2751,20 @@ class ToolDispatcher:
                     rejected_round = True
                     if strict and host_tool_validation:
                         tool_rejection = {"reason": HOST_TOOL_REJECTION, "repair": False}
+            tool_route = None
+            if tool_calls:
+                if cached and "tool_route" in cached:
+                    tool_route = ToolRoute.from_receipt(cached["tool_route"])
+                else:
+                    if not cached:
+                        service = (
+                            {key: getattr(reply.usage, key, None) for key in ("configured_instance", "model")}
+                            if reply else self.last_service or {}
+                        )
+                        tool_route = ToolRoute.observed(service)
+                    if manual_route:
+                        pinned = ToolRoute.from_receipt({"instance": provider, "model": model})
+                        tool_route = pinned if tool_route is None or tool_route == pinned else None
             if receipts and not cached:
                 binding = {}
                 history = None
@@ -2773,6 +2788,8 @@ class ToolDispatcher:
                     else:
                         service = self.last_service or {}
                     binding["swarm_service"] = {key: service[key] for key in fields if service.get(key)}
+                if tool_calls:
+                    binding["tool_route"] = tool_route.receipt() if tool_route else None
                 if worker_turn and not guarded_worker:
                     binding["worker_usage"] = worker_turn.usage_record(reply.usage)
                 if saved:
@@ -2875,11 +2892,12 @@ class ToolDispatcher:
                 "tools_executed": tools_executed,
                 "pending_approvals": pending_approvals,
             }
-            round_results = await self._run_tool_step(
-                tool_calls, tool_entries, receipts=receipts, step=_round,
-                moderation_reason=moderation_reason, swarm_retry=swarm_retry,
-                question_prompt=question_prompt, **round_options,
-            )
+            with provider_tool_scope(tool_route, guarded=self._spend_guard is not None):
+                round_results = await self._run_tool_step(
+                    tool_calls, tool_entries, receipts=receipts, step=_round,
+                    moderation_reason=moderation_reason, swarm_retry=swarm_retry,
+                    question_prompt=question_prompt, **round_options,
+                )
             if legacy_searches:
                 # Retain the saved schema's model-facing follow-up affordances.
                 for index, result in enumerate(round_results):
@@ -4185,6 +4203,18 @@ class ToolDispatcher:
                     "tool_name": call["name"], "call_id": call["id"], **_invalid_handler_arguments(tool_def.name),
                 })
                 continue
+            if (tool_source is None and tool_def.name in ("generate_image", "generate_speech")
+                    and (problem := provider_tool_problem())):
+                from wairu.plugins.builtin.media import MediaPlugin
+
+                if type(getattr(tool_def.handler, "__self__", None)) is MediaPlugin:
+                    if recorder:
+                        recorder.tool_event("call.blocked", ref)
+                    await self._emit_tool_activity(call["name"], call["arguments"], "error")
+                    round_results.append({
+                        "tool_name": call["name"], "call_id": call["id"], **tool_failure("unavailable", problem),
+                    })
+                    continue
             approved_arguments_sha256 = None
             expected_post = None
             preview = None

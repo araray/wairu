@@ -330,6 +330,45 @@ class TestOcrTranscribe:
 
 
 class TestGeneration:
+    async def test_guarded_media_generation_stops_before_approval(self):
+        from unittest.mock import AsyncMock
+
+        from wairu.sessions.tool_dispatch import ToolDispatcher
+        from wairu.sessions.tool_routes import ToolRoute, provider_tool_scope
+
+        llmcore = FakeLLMCore(FakeProvider())
+        plugin = await _make_plugin(llmcore)
+        tool = next(tool for tool in plugin.get_tools() if tool.name == "generate_speech")
+        approve = AsyncMock(return_value=True)
+        dispatcher = ToolDispatcher(llmcore, "fixture", tools=[tool], approval_callback=approve)
+        call = {"id": "fixture", "name": tool.name, "arguments": {"text": "hello", "out_path": "speech.wav"}}
+        with provider_tool_scope(ToolRoute("operator", "chat-model"), guarded=True):
+            [result] = await dispatcher._execute_tool_round(
+                [call], [(tool, None)], advertised_names={tool.name}, tools_executed=[], pending_approvals=[],
+            )
+
+        approve.assert_not_awaited()
+        assert result["error_code"] == "unavailable" and "budgeted turn" in result["error"]
+
+    @pytest.mark.parametrize("guarded", [False, True])
+    async def test_speech_with_unavailable_tool_route_does_not_call_a_default(self, tmp_path, monkeypatch, guarded):
+        from wairu.sessions.tool_routes import ToolRoute, provider_tool_scope
+
+        llmcore = FakeLLMCore(FakeProvider())
+
+        def reject_lookup(_name):
+            pytest.fail("This tool request must stop before provider lookup")
+
+        monkeypatch.setattr(llmcore, "get_provider", reject_lookup)
+        plugin = await _make_plugin(llmcore)
+        output = tmp_path / "speech.wav"
+        with provider_tool_scope(ToolRoute("operator", "chat-model") if guarded else None, guarded=guarded):
+            result = await plugin.generate_speech("hello", str(output))
+
+        assert result["status"] == "error"
+        assert ("budgeted turn" if guarded else "could not be confirmed") in result["error"]
+        assert not output.exists()
+
     async def test_generate_image_unsupported(self, tmp_path):
         llm = FakeLLMCore(FakeProvider())
         plugin = await _make_plugin(llm)

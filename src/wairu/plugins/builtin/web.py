@@ -32,6 +32,12 @@ import re
 from typing import Any, Callable, ClassVar
 
 from wairu.plugins.base import WairuPlugin, tool
+from wairu.sessions.tool_routes import (
+    active_tool_provider,
+    provider_tool_problem,
+    tool_chat_options,
+    tool_model_card,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -162,6 +168,8 @@ class WebPlugin(WairuPlugin):
         The model-support probe is only consulted in ``auto`` mode, so ``off``
         never touches the LLMCore instance and ``on`` never blocks on it.
         """
+        if provider_tool_problem():
+            return "external"
         mode = self.native_search_mode
         supported = self._model_supports_native_search() if mode == "auto" else False
         return decide_search_route(mode, supported)
@@ -177,12 +185,11 @@ class WebPlugin(WairuPlugin):
         if llmcore is None:
             return False
         try:
-            provider = llmcore.get_provider(None)
+            provider, model = active_tool_provider(llmcore)
         except Exception as exc:
             logger.debug("native-search probe: provider unavailable: %s", exc)
             return False
 
-        model = getattr(provider, "default_model", None)
         try:
             if provider.supports_native_search(model):
                 return True
@@ -192,7 +199,7 @@ class WebPlugin(WairuPlugin):
         try:
             from llmcore.model_cards import model_supports_native_search
 
-            card = llmcore.get_model_card(provider.get_name(), model)
+            card = tool_model_card(llmcore, provider, model)
             if model_supports_native_search(card):
                 return True
         except Exception as exc:
@@ -221,6 +228,7 @@ class WebPlugin(WairuPlugin):
                 native_search=True,
                 save_session=False,
                 stream=False,
+                **tool_chat_options(llmcore),
             )
         except Exception as exc:
             logger.warning("native web_search failed: %s", exc)

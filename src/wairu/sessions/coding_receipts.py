@@ -61,6 +61,7 @@ from wairu.sessions.tool_outcomes import (
     REPEATED_TOOL_FAILURE_POLICY, TOOL_REJECTED, TOOL_STALLED, TOOL_STALL_MESSAGE, failed_tool_round,
     tool_error_summary,
 )
+from wairu.sessions.tool_routes import ToolRoute
 
 CODING_RECEIPT_VERSION = 2
 EDITOR_HANDOFF_VERSION = 1
@@ -895,6 +896,10 @@ class CodingReceipts(JournalWriter):
         elif kind in {"attempt.settled", "attempt.reconciled"}:
             if self.tool_stall and body["calls"]:
                 raise ValueError("A stalled coding turn cannot admit more tools")
+            if "tool_route" in body and (
+                not body["calls"] or (body["tool_route"] is not None and ToolRoute.from_receipt(body["tool_route"]) is None)
+            ):
+                raise ValueError("Invalid provider tool route receipt")
             if "fork_boundary" in body:
                 boundary = body["fork_boundary"]
                 if (not self.interactive or body["calls"] or not isinstance(boundary, dict)

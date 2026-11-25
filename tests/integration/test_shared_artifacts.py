@@ -26,7 +26,9 @@ from tests.unit.test_workflows import plan, step
 from wairu.host.artifact_access import ArtifactAccess
 from wairu.host.protocol import HostError
 from wairu.repl.session import REPLSession
-from wairu.sessions.journal import SessionJournal
+from wairu.router import RouteDecision
+from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn
+from wairu.sessions.journal import SessionJournal, default_journal
 from wairu.sessions.produced_artifacts import ProducedArtifact, publish_artifact_batch
 from wairu.sessions.research_receipt import verify_research_receipt
 from wairu.sessions.tool_artifacts import TRANSFER_CHUNK, artifact_directory
@@ -306,14 +308,17 @@ async def test_avui_opens_a_verified_image_on_a_companion_socket(tmp_path):
             )
 
 
-async def test_approved_media_tools_publish_exact_inline_bytes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("record", [False, True])
+async def test_approved_media_tools_publish_exact_inline_bytes(tmp_path, monkeypatch, record):
     image = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0yYAAAAASUVORK5CYII=")
     audio = b"ID3\x04\x00\x00\x00\x00\x00\x00" + b"fixture audio"
     requests = []
+    vision_models = []
     replies = iter([
         ("denied", "generate_image", {"prompt": "skip", "out_path": "denied.png"}),
         ("approved-image", "generate_image", {"prompt": "pixel", "out_path": "picture.dat"}),
         ("approved-speech", "generate_speech", {"text": "hello", "out_path": "speech.dat"}),
+        ("describe", "describe_image", {"path": "picture.dat"}),
         "Media dispatch completed.",
     ])
 
@@ -325,14 +330,24 @@ async def test_approved_media_tools_publish_exact_inline_bytes(tmp_path, monkeyp
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(self.path)
             if self.path == "/v1/chat/completions":
-                mime, reply = replacement.completion(request, next(replies))
+                inline = any(
+                    isinstance(message.get("content"), list)
+                    and any(part.get("type") == "image_url" for part in message["content"])
+                    for message in request["messages"]
+                )
+                if inline:
+                    vision_models.append(request["model"])
+                answer = "Verified the inline image." if inline else next(replies)
+                mime, reply = replacement.completion(request, answer)
                 payload = reply.encode()
             elif self.path == "/v1/images/generations":
                 mime = "application/json"
                 payload = json.dumps({"created": 0, "data": [{"b64_json": b64encode(image).decode()}]}).encode()
-            else:
-                assert self.path == "/v1/audio/speech"
+            elif self.path == "/v1/audio/speech":
                 mime, payload = "audio/mpeg", audio
+            else:
+                self.send_error(404, "Unexpected provider route")
+                return
             self.send_response(200)
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(payload)))
@@ -340,8 +355,13 @@ async def test_approved_media_tools_publish_exact_inline_bytes(tmp_path, monkeyp
             self.wfile.write(payload)
 
     approvals = []
+    interrupted = False
 
     async def approve(tool, arguments, _context):
+        nonlocal interrupted
+        if record and not interrupted and arguments["out_path"] == "picture.dat":
+            interrupted = True
+            raise UnsettledTurn("approval_pending", "Fixture interrupted before image approval")
         approvals.append((tool.name, arguments["out_path"]))
         return arguments["out_path"] != "denied.png"
 
@@ -349,17 +369,47 @@ async def test_approved_media_tools_publish_exact_inline_bytes(tmp_path, monkeyp
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
-            config = setup_workspace(tmp_path, monkeypatch, f"http://127.0.0.1:{server.server_port}",
+            endpoint = f"http://127.0.0.1:{server.server_port}"
+            config = setup_workspace(tmp_path, monkeypatch, endpoint + "/unselected",
                                      startup="openai", name="openai", adapter="openai", model="gpt-4.1-mini")
-            config.write_text(config.read_text() + "\n[wairu.plugins.media]\nretain_artifacts=true\n")
-            session = REPLSession(config_path=config, provider="openai", enable_tui=False)
+            config.write_text(config.read_text() + (
+                '\n[providers.operator-media]\ntype="openai"\ndefault_model="gpt-3.5-turbo"\n'
+                f'base_url="{endpoint}/v1"\napi_key_env_var="WAIRU_PICKER_FIXTURE_KEY"\n'
+                "\n[wairu.plugins.media]\nretain_artifacts=true\n"
+            ))
+            session = REPLSession(config_path=config, provider="openai", enable_tui=False, record_turns=record)
             monkeypatch.setattr(session, "_repl_approve_tool", approve)
             await session.initialize()
             try:
-                response = await session._run_cognitive_cycle("Generate the approved fixture assets.")
-                assert response == "Media dispatch completed."
+                prompt = "Generate the approved fixture assets."
+                if record:
+                    route = RouteDecision("simple", "balanced", "operator-media", "gpt-4.1-mini")
+                    with pytest.raises(UnsettledTurn, match="Fixture interrupted"):
+                        await session._run_cognitive_cycle(prompt, route=route)
+                    assert "/v1/images/generations" not in requests
+                else:
+                    await session.process_input("/model operator-media:gpt-4.1-mini")
+                    assert session.provider == "operator-media"
+                    assert await session._run_cognitive_cycle(prompt) == "Media dispatch completed."
             finally:
                 await session.cleanup()
+            if record:
+                journal = default_journal()
+                [row] = journal.streams(str(tmp_path), "coding")
+                saved = CodingReceipts(journal, str(tmp_path), row["id"], parent=session.session_id)
+                saved.load()
+                assert saved.opened["options"].get("manual_route") is None
+                assert saved.steps[1]["tool_route"] == {"instance": "operator-media", "model": "gpt-4.1-mini"}
+                successor = REPLSession(config_path=config, provider=saved.opened["provider"], model=saved.opened["model"],
+                                        session_id=saved.parent, resume_turn=saved, enable_tui=False)
+                monkeypatch.setattr(successor, "_repl_approve_tool", approve)
+                await successor.initialize()
+                try:
+                    assert await successor.resume_recorded_turn()
+                finally:
+                    await successor.cleanup()
+                saved.load()
+                assert saved.closed["response"] == "Media dispatch completed."
         finally:
             server.shutdown()
             thread.join()
@@ -367,6 +417,15 @@ async def test_approved_media_tools_publish_exact_inline_bytes(tmp_path, monkeyp
     assert approvals == [("generate_image", "denied.png"), ("generate_image", "picture.dat"),
                          ("generate_speech", "speech.dat")]
     assert requests.count("/v1/images/generations") == requests.count("/v1/audio/speech") == 1
+    assert all(path.startswith("/v1/") for path in requests)
+    assert vision_models == ["gpt-4.1-mini"]
+    if record:
+        journal = default_journal()
+        [turn] = journal.streams(str(tmp_path), "coding")
+        rounds = [event["body"] for event in journal.events(str(tmp_path), "coding", turn["id"])
+                  if event["kind"] == "attempt.settled" and event["body"]["calls"]]
+        assert len(rounds) == 4
+        assert all(step["tool_route"] == {"instance": "operator-media", "model": "gpt-4.1-mini"} for step in rounds)
 
     def replace_originals():
         assert not (tmp_path / "denied.png").exists()

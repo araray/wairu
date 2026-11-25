@@ -49,6 +49,12 @@ from typing import Any, ClassVar
 
 from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
 from wairu.sessions.tool_artifacts import image_output_type
+from wairu.sessions.tool_routes import (
+    active_tool_provider,
+    provider_tool_problem,
+    tool_chat_options,
+    tool_model_card,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -217,15 +223,18 @@ class MediaPlugin(WairuPlugin):
     # Provider / model resolution
     # ------------------------------------------------------------------
 
-    def _active_provider(self) -> Any | None:
-        """Return the active (default) llmcore provider, or ``None``."""
+    def _active_route(self) -> tuple[Any | None, str | None]:
         if self._llmcore is None:
-            return None
+            return None, None
         try:
-            return self._llmcore.get_provider(None)
+            return active_tool_provider(self._llmcore)
         except Exception as exc:
             logger.debug("media: active provider unavailable: %s", exc)
-            return None
+            return None, None
+
+    @staticmethod
+    def _missing_provider() -> dict[str, Any]:
+        return {"status": "error", "error": provider_tool_problem() or "no active provider"}
 
     def _provider_name(self, provider: Any) -> str:
         try:
@@ -233,15 +242,11 @@ class MediaPlugin(WairuPlugin):
         except Exception:
             return "unknown"
 
-    def _active_model_card(self, provider: Any) -> Any | None:
-        """Return the model card for the provider's default model, or ``None``."""
-        if self._llmcore is None or provider is None:
-            return None
-        model = getattr(provider, "default_model", None)
+    def _active_model_card(self, provider: Any, model: str | None) -> Any | None:
         if not model:
             return None
         try:
-            return self._llmcore.get_model_card(self._provider_name(provider), str(model))
+            return tool_model_card(self._llmcore, provider, model)
         except Exception as exc:
             logger.debug("media: model card lookup failed: %s", exc)
             return None
@@ -285,13 +290,14 @@ class MediaPlugin(WairuPlugin):
         if self._llmcore is None:
             return {"status": "error", "error": "llmcore is not available"}
 
-        provider = self._active_provider()
-        pname = self._provider_name(provider) if provider is not None else "unknown"
-        card = self._active_model_card(provider)
+        provider, model = self._active_route()
+        if provider is None:
+            return self._missing_provider()
+        pname = self._provider_name(provider)
+        card = self._active_model_card(provider, model)
         if card is not None:
             vision = bool(getattr(getattr(card, "capabilities", None), "vision", False))
             if not vision:
-                model = getattr(provider, "default_model", "?")
                 return {
                     "status": "unsupported",
                     "reason": (
@@ -325,6 +331,7 @@ class MediaPlugin(WairuPlugin):
                 enable_rag=False,
                 save_session=False,
                 extra_messages=[image_message],
+                **tool_chat_options(self._llmcore),
             )
         except TypeError as exc:
             # Backend does not accept extra_messages → cannot attach the image.
@@ -360,9 +367,9 @@ class MediaPlugin(WairuPlugin):
     )
     async def ocr(self, path: str) -> dict[str, Any]:
         """Extract text from a local document via the provider OCR API."""
-        provider = self._active_provider()
+        provider, _ = self._active_route()
         if provider is None:
-            return {"status": "error", "error": "no active provider"}
+            return self._missing_provider()
         pname = self._provider_name(provider)
         if not _provider_implements(provider, "ocr"):
             return {"status": "unsupported", "reason": f"OCR not supported by '{pname}'"}
@@ -404,9 +411,9 @@ class MediaPlugin(WairuPlugin):
     )
     async def transcribe(self, path: str) -> dict[str, Any]:
         """Transcribe a local audio file via the provider STT API."""
-        provider = self._active_provider()
+        provider, _ = self._active_route()
         if provider is None:
-            return {"status": "error", "error": "no active provider"}
+            return self._missing_provider()
         pname = self._provider_name(provider)
         if not _provider_implements(provider, "transcribe_audio"):
             return {
@@ -481,9 +488,9 @@ class MediaPlugin(WairuPlugin):
     )
     async def generate_image(self, prompt: str, out_path: str) -> dict[str, Any]:
         """Generate an image and write it to ``out_path`` (approval-gated)."""
-        provider = self._active_provider()
+        provider, _ = self._active_route()
         if provider is None:
-            return {"status": "error", "error": "no active provider"}
+            return self._missing_provider()
         pname = self._provider_name(provider)
         if not _provider_implements(provider, "generate_image"):
             return {
@@ -542,9 +549,9 @@ class MediaPlugin(WairuPlugin):
     )
     async def generate_speech(self, text: str, out_path: str) -> dict[str, Any]:
         """Synthesize speech and write it to ``out_path`` (approval-gated)."""
-        provider = self._active_provider()
+        provider, _ = self._active_route()
         if provider is None:
-            return {"status": "error", "error": "no active provider"}
+            return self._missing_provider()
         pname = self._provider_name(provider)
         if not _provider_implements(provider, "generate_speech"):
             return {
