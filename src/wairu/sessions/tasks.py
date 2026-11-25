@@ -28,8 +28,8 @@ from wairu.sessions.swarm_view import (
     WorkerResultRef,
     project_swarm_view,
     read_swarm_roster,
-    select_worker_attempt,
-    worker_result_page,
+    read_worker_result_page,
+    worker_result_ref,
 )
 
 _MAX_SWARMS = 16
@@ -180,9 +180,9 @@ class ConversationTasks:
         view["result_targets"] = {}
         for member in roster["members"]:
             refs = tuple(
-                WorkerResultRef(batch, member["ordinal"], attempt.get("generation", 1), sequence)
+                ref
                 for attempt in (*member.get("history", []), member)
-                if (sequence := attempt.get("result_sequence")) is not None
+                if (ref := worker_result_ref(batch, member["ordinal"], attempt)) is not None
             )
             if refs:
                 view["result_targets"][member["id"]] = refs
@@ -190,9 +190,7 @@ class ConversationTasks:
 
     def worker_result(self, ref: WorkerResultRef, page: int):
         self._batch_parent(ref.batch)
-        roster = read_swarm(self.journal, self.workspace, ref.batch, include_result_sequences=True)
-        _, attempt = select_worker_attempt(roster, ref.ordinal, ref.generation)
-        return worker_result_page(ref, attempt, page)
+        return read_worker_result_page(self.journal, self.workspace, ref, page)
 
     def stop_worker(self, target: WorkerAddress) -> dict:
         parent = self._batch_parent(member_ref(target.position)[0])

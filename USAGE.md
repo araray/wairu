@@ -1967,6 +1967,13 @@ running. The graph shows the current result and up to five earlier generations
 per member. The JSON roster retains the full history. Older AVUI builds can
 display the graph and use the separate `swarm stop` command for actions.
 
+On the attached graph, select a worker or one of its earlier generations and
+press `o` for the saved result. Use Left and Right to page through it, `[` and
+`]` to move among the graph's saved generations, and Esc to return to the
+roster. With `--socket PATH`, the read-only companion serves
+the same pinned result. An open page stays visible if the host disconnects.
+After it reconnects, the next page still uses the receipt you opened.
+
 Pass the generation from the roster to reject a stale selection. Omitting it
 targets the current generation. The command returns a durable stop request.
 Read the roster again for the outcome. A queued member can be stopped before

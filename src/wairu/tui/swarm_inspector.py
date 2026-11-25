@@ -45,7 +45,13 @@ from wairu.sessions.swarm_peer_authority import (
 from wairu.sessions.swarm_reads import READ_PAGE_SIZE, WORKER_READ_PAGE, WORKER_READ_SCHEMA
 from wairu.sessions.swarm_tree import SCHEMA as SWARM_TREE_SCHEMA
 from wairu.sessions.swarm_usage import format_swarm_usage, parse_swarm_usage_args, read_swarm_usage
-from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
+from wairu.sessions.swarm_view import (
+    SWARM_RESULT_READ,
+    WorkerResultRef,
+    decode_worker_result_page,
+    project_swarm_view,
+    read_swarm_roster,
+)
 from wairu.sessions.swarm_wake_history import PAGE_SIZE, WAKE_HISTORY_SCHEMA, format_batch_wakes
 from wairu.tui.swarm_connection import SwarmConnection
 from wairu.tui.swarm_peer_picker import PeerPicker
@@ -84,6 +90,57 @@ _COMMAND_IDS = {
 }
 
 
+class _InspectorSurface(Stack):
+    def __init__(self, root, key_handler):
+        super().__init__(root)
+        self.key_handler = key_handler
+        self.router = None
+        self.handles = ()
+
+    def on_mount(self):
+        super().on_mount()
+        self.router = self.tree.router
+        self.handles = tuple(self.router.add_handler(self, kind, self.key_handler, capture=True)
+                             for kind in ("input.text", "input.key.pressed"))
+
+    def on_unmount(self):
+        for handle in self.handles:
+            self.router.remove_handler(handle)
+        self.handles = ()
+        self.router = None
+        super().on_unmount()
+
+
+class _WorkerResultView(Stack):
+    def __init__(self, page, refs):
+        self.refs = refs
+        self.title = Label("")
+        self.text = TextView(
+            WidgetConfig("swarm-result-text", focusable=True),
+            TextBuffer(TextBufferConfig(max_lines=2000, max_line_bytes=8192)),
+        )
+        self.text.set_wrap(TextWrap.CHAR)
+        self.text.set_selectable(True)
+        self.hint = Label("")
+        super().__init__(self.title, self.text, self.hint, id="swarm-result")
+        self.set_tracks([Length.cells(1), Length.fill(), Length.cells(1)])
+        self.show(page)
+
+    def show(self, page):
+        self.page = page
+        ref = page.ref
+        state = page.state.replace("_", " ")
+        self.title.set_text(f"Worker {ref.ordinal} · generation {ref.generation} · {state} · {page.label}")
+        self.text.set_text(page.text)
+        self.text.scroll_to_line(0)
+        self.show_hint()
+
+    def show_hint(self, prefix=""):
+        hints = [prefix, "←/→ pages" if self.page.count > 1 else "",
+                 "[/] generations" if len(self.refs) > 1 else "", "Esc roster"]
+        self.hint.set_text(" · ".join(filter(None, hints)))
+
+
 class SwarmInspector(AgentTaskActionService):
     def __init__(self, journal: SessionJournal | None, workspace: str, batch: str, *, socket_path=None, backend=None):
         self.journal = journal
@@ -116,6 +173,8 @@ class SwarmInspector(AgentTaskActionService):
         self.usage_view.set_wrap(TextWrap.CHAR)
         self.usage_view.set_selectable(True)
         self.usage_dialog.set_body_widget(self.usage_view)
+        self.result_view = None
+        self.result_return_focus = None
         self.wake_dialog = Dialog(WidgetConfig("wake-history"))
         self.wake_dialog.set_auto_open(False)
         self.wake_dialog.set_dismiss_policy("dismiss")
@@ -148,16 +207,17 @@ class SwarmInspector(AgentTaskActionService):
             backend=backend,
             **({"agent_task_action_service": self} if supports_actions else {}),
         )
-        help_text = (
-            "↑↓ Select · Enter Details · c Stop selected member · r Retry · l Reads/Wakes · Ctrl+Q"
+        self.graph_help = (
+            "↑↓ Select · Enter Details · c Stop selected member · r Retry · l Reads/Wakes"
             if supports_actions
-            else "↑↓ Select · Enter Details · Ctrl+Q Close · use wairu swarm stop to cancel"
+            else "↑↓ Select · Enter Details · use wairu swarm stop to cancel"
         )
-        self.root = Stack(self.graph, self.status, Label(help_text), self.wake_dialog, self.peer_dialog,
+        self.graph_hint = Label(self.graph_help + " · Ctrl+Q")
+        self.root = Stack(self.graph, self.status, self.graph_hint, self.wake_dialog, self.peer_dialog,
                           self.worker_reads, self.peer_picker, self.usage_dialog)
         self.composer = None
         self.root.set_tracks([Length.fill(), Length.cells(1), Length.cells(1), *([Length.cells(0)] * 5)])
-        self.surface = Stack(self.root)
+        self.surface = _InspectorSurface(self.root, self._result_key)
         self.surface.set_tracks([Length.fill()])
         self.app.set_root(self.surface)
 
@@ -359,7 +419,7 @@ class SwarmInspector(AgentTaskActionService):
             if field:
                 self._unconfirmed[key] = command_id
             message = "Shared host disconnected" if method in (_TREE, _USAGE, _WAKE_HISTORY, _PEER_PREVIEW, _PEER_CANDIDATES,
-                                                               _READ_PAGE, _READ_EVIDENCE) else (
+                                                               _READ_PAGE, _READ_EVIDENCE, SWARM_RESULT_READ) else (
                 "Shared host disconnected · action outcome unconfirmed"
             )
             raise HostConnectionError(message) from exc
@@ -382,6 +442,8 @@ class SwarmInspector(AgentTaskActionService):
             tree = self.surface.tree
             if tree is None:
                 return
+            if self.result_view is not None:
+                raise ValueError("Close the current worker result first")
             tree.mount(self.surface, view)
             self.surface.set_tracks([Length.cells(0), Length.fill()])
             self.root.set_visibility(Visibility.HIDDEN)
@@ -426,6 +488,99 @@ class SwarmInspector(AgentTaskActionService):
             tree.unmount(view.identifier)
             self.surface.set_tracks([Length.fill()])
             self.tree_view = None
+
+    def _result_key(self, context):
+        event = context.event
+        key = event.payload.get("text" if event.type == "input.text" else "key")
+        if self.result_view is not None:
+            if key in ("Esc", "Escape"):
+                asyncio.get_running_loop().call_soon(self._close_result)
+            elif key in ("Left", "Right"):
+                current = self.result_view.page
+                page = current.number + (1 if key == "Right" else -1)
+                if 1 <= page <= current.count:
+                    self._request_result(current.ref, page, continuing=True)
+            elif key in ("[", "]"):
+                view = self.result_view
+                index = view.refs.index(view.page.ref) + (1 if key == "]" else -1)
+                if 0 <= index < len(view.refs):
+                    self._request_result(view.refs[index], 1, continuing=True)
+            else:
+                return
+        elif key == "o" and self.surface.tree.focused_widget in {self.graph, self.graph.tree_view, self.graph.detail_view}:
+            selected = self.graph.selected_node
+            if not self._permits(SWARM_RESULT_READ):
+                self.status.set_text("Result paging is unavailable on this host")
+            elif selected and (ref := self._selected_result(selected.task_id)):
+                self._request_result(ref, 1)
+            else:
+                self.status.set_text("Select a worker or generation with a saved result")
+        else:
+            return
+        context.mark_handled()
+        context.prevent_default()
+        context.stop_propagation()
+
+    def _selected_result(self, node_id):
+        node = next((item for item in self.last_roster["nodes"] if item["id"] == node_id), None)
+        return self._result_ref(node) if node else None
+
+    def _result_ref(self, node):
+        data = node.get("result")
+        if not isinstance(data, dict) or data.get("batch_id") != self.batch:
+            return None
+        member, generation, receipt = (data.get(key) for key in ("member", "generation", "receipt"))
+        if not all(type(value) is int and value > 0 for value in (member, generation, receipt)):
+            return None
+        if (member > 128 or generation > self.last_roster["generation"] or receipt > self.last_roster["through_seq"]
+                or node["id"] not in {f"{self.batch}/{member}", f"{self.batch}/{member}/generation/{generation}"}):
+            return None
+        return WorkerResultRef(self.batch, member, generation, receipt)
+
+    def _request_result(self, ref, page, *, continuing=False):
+        if SWARM_RESULT_READ not in self.pending:
+            self.pending[SWARM_RESULT_READ] = asyncio.create_task(self._open_result(ref, page, continuing))
+
+    async def _open_result(self, ref, page, continuing):
+        try:
+            data = await self._action(SWARM_RESULT_READ, {**ref.coordinates(), "page": page})
+            result = decode_worker_result_page(data, ref, page)
+            tree, view = self.surface.tree, self.result_view
+            if tree is None or (continuing and view is None):
+                return
+            if view is not None:
+                if result.ref == view.page.ref and result.count != view.page.count:
+                    raise ValueError("The host returned a different page count for this result.")
+                view.show(result)
+                return
+            if self.tree_view is not None:
+                return
+            refs = {ref}
+            refs.update(candidate for node in self.last_roster["nodes"]
+                        if (candidate := self._result_ref(node)) and candidate.ordinal == ref.ordinal)
+            view = _WorkerResultView(result, sorted(refs, key=lambda item: item.generation))
+            self.result_return_focus = tree.focused_widget
+            tree.mount(self.surface, view)
+            self.surface.set_tracks([Length.cells(0), Length.fill()])
+            self.root.set_visibility(Visibility.HIDDEN)
+            self.result_view = view
+            tree.focus_manager.request_focus(view.text, "swarm-result")
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            target = self.result_view.hint if self.result_view is not None else self.status
+            target.set_text(f"Cannot read result page · {exc}")
+        finally:
+            self.pending.pop(SWARM_RESULT_READ, None)
+
+    def _close_result(self):
+        tree, view = self.surface.tree, self.result_view
+        if tree is None or view is None:
+            return
+        self.result_view = None
+        self.root.set_visibility(Visibility.VISIBLE)
+        tree.focus_manager.request_focus(self.result_return_focus or self.graph, "swarm-roster")
+        self.result_return_focus = None
+        tree.unmount(view.identifier)
+        self.surface.set_tracks([Length.fill()])
 
     def _queue_peer_review(self, tokens, done):
         action, fields = _PEER_COMMANDS[tokens[0]]
@@ -761,18 +916,21 @@ class SwarmInspector(AgentTaskActionService):
             model.replace_node(node)
 
     def _snapshot(self) -> dict:
-        return read_swarm_roster(self.journal, self.workspace, self.batch)
+        return read_swarm_roster(self.journal, self.workspace, self.batch, include_result_sequences=True)
 
     def show(self, roster: dict) -> None:
         self._show_view(project_swarm_view(self.batch, roster))
 
     def _show_view(self, view: dict) -> None:
         previous = self.last_roster
-        optional = {method for method in (_TREE, _USAGE, _WAKE_HISTORY, _PEER_APPLY, _PEER_CANDIDATES, _READ_PAGE, _READ_EVIDENCE)
+        optional = {method for method in (_TREE, _USAGE, _WAKE_HISTORY, _PEER_APPLY, _PEER_CANDIDATES, _READ_PAGE,
+                                          _READ_EVIDENCE, SWARM_RESULT_READ)
                     if self._permits(method)}
         if previous == view and optional == self.optional_actions:
             return
         self.optional_actions = optional
+        shortcut = "o Result · " if SWARM_RESULT_READ in optional else ""
+        self.graph_hint.set_text(shortcut + self.graph_help + " · Ctrl+Q")
         current = set()
         for item in view["nodes"]:
             current.add(item["id"])
@@ -842,6 +1000,8 @@ class SwarmInspector(AgentTaskActionService):
             if was_unavailable:
                 status = "Shared host connected · roster verified" if self.connection else "Roster refreshed"
                 self.status.set_text(status)
+                if self.result_view is not None:
+                    self.result_view.show_hint("Shared host reconnected")
 
     async def _refresh(self) -> None:
         while True:

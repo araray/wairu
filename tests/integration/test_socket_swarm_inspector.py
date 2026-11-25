@@ -193,6 +193,74 @@ async def test_socket_swarm_opens_wake_pages_on_a_read_only_host(tmp_path):
     assert not (observer / ".local/share/wairu/journal").exists()
 
 
+async def test_socket_swarm_keeps_the_selected_result_across_host_restart(tmp_path):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+    from wairu.host.protocol import HostError
+    from wairu.host.service import HostService
+    from wairu.sessions.swarm_view import SWARM_RESULT_READ, WorkerResultRef
+    from wairu.subagents import SubagentResult
+
+    workspace, home, observer = (tmp_path / name for name in ("workspace", "host", "observer"))
+    workspace.mkdir()
+    observer.mkdir()
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+    batch = SwarmReceipts(journal, str(workspace), "owner")
+    await batch.record("open", "batch.opened", {
+        "version": 1, "session_id": "owner", "description": "Saved reviews", "items": ["alpha"],
+    })
+    first = "First sealed finding.\n"
+    report = first.ljust(1800, "x") + "Older report tail."
+    await batch.member_event(1, SubagentResult(summary=report, error="Verifier stopped."))
+    ref = WorkerResultRef(batch.id, 1, 1, batch.tail)
+    await batch.record("close", "batch.closed", {"state": "partial"})
+    scope = {**ref.coordinates(), "page": 2}
+    with pytest.raises(HostError, match="Unknown stream in this workspace"):
+        HostService(journal, str(observer), read_only=True).call(SWARM_RESULT_READ, scope)
+    with pytest.raises(HostError, match="refused the requested operation"):
+        HostService(journal, str(workspace), read_only=True).call(SWARM_RESULT_READ, {**scope, "receipt": ref.receipt + 1})
+
+    async def retry():
+        batch.generation = 2
+        await batch.record("resume", "batch.resumed", {"ordinals": [1]})
+        await batch.member_event(1, SubagentResult(ok=True, summary="New generation finding."))
+        await batch.record("close", "batch.closed", {"state": "completed"})
+
+    loop = asyncio.get_running_loop()
+    with TemporaryDirectory(prefix="wairu-sock-") as directory, ExitStack() as hosts:
+        endpoint = Path(directory) / "host.sock"
+        original = hosts.enter_context(local_host(workspace, home, endpoint, "--read-only"))
+
+        def disconnect():
+            original.kill()
+            assert original.wait(timeout=5) < 0
+            asyncio.run_coroutine_threadsafe(retry(), loop).result(timeout=5)
+            return b"\x1bOC"
+
+        def restart():
+            hosts.enter_context(local_host(workspace, home, endpoint, "--read-only"))
+            return b""
+
+        command = [sys.executable, "-c", "from wairu.cli.main import main; main()",
+                   "swarm", "attach", batch.id, "--socket", str(endpoint)]
+        await asyncio.to_thread(
+            run_terminal_case, command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
+            [
+                (b"roster verified", b"\x1bOBo"),
+                (b"First sealed finding.", disconnect),
+                (b"Cannot read result page", restart),
+                (b"Shared host reconnected", b"\x1bOC"),
+                (b"Older report tail.", b"\x1b"),
+                (b"o Result", b"o"),
+                (b"New generation finding.", b"["),
+                (b"First sealed finding.", b"\x1b"),
+                (b"o Result", b"\x11"),
+            ],
+            cwd=workspace, dimensions=(24, 106), line_input=False,
+        )
+    assert not (observer / ".local/share/wairu/journal").exists()
+
+
 async def test_socket_swarm_inspects_usage_and_unconfirmed_holds_on_a_read_only_host(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     from llmcore.routing.reservations import SpendQuote

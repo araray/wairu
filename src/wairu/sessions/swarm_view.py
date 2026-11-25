@@ -21,6 +21,8 @@ from wairu.sessions.swarm_retry import (
 )
 
 SWARM_VIEW = "wairu.swarm.view.v1"
+SWARM_RESULT_READ = "swarm.result.page"
+_RESULT_SCHEMA = "wairu.swarm.result.page.v1"
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _RESULT_PAGE_CHARS = 1800
 
@@ -182,6 +184,9 @@ class WorkerResultRef:
     generation: int
     receipt: int
 
+    def coordinates(self) -> dict:
+        return {"batch_id": self.batch, "member": self.ordinal, "generation": self.generation, "receipt": self.receipt}
+
     def command(self, page: int, prefix: str) -> str:
         return (f"{prefix} result {self.batch} {self.ordinal} --generation {self.generation} "
                 f"--receipt {self.receipt} --page {page}")
@@ -198,6 +203,28 @@ class WorkerResultPage:
     @property
     def label(self) -> str:
         return f"Result #{self.ref.receipt} · page {self.number}/{self.count}"
+
+    def record(self) -> dict:
+        return {"schema": _RESULT_SCHEMA, **self.ref.coordinates(), "state": self.state,
+                "page": self.number, "page_count": self.count, "text": self.text}
+
+
+def decode_worker_result_page(data: dict, ref: WorkerResultRef, page: int) -> WorkerResultPage:
+    expected = {"schema": _RESULT_SCHEMA, **ref.coordinates(), "page": page}
+    if (not isinstance(data, dict) or any(type(data.get(key)) is not type(value) or data[key] != value
+                                          for key, value in expected.items())
+            or type(data.get("page_count")) is not int or not page <= data["page_count"]
+            or not isinstance(data.get("state"), str) or data["state"] not in {"completed", "failed", "cancelled", "stop_unconfirmed"}
+            or not isinstance(data.get("text"), str) or not 1 <= len(data["text"]) <= _RESULT_PAGE_CHARS
+            or _CONTROL.search(data["text"])):
+        raise ValueError("The host returned a different worker result page.")
+    return WorkerResultPage(ref, data["state"], page, data["page_count"], data["text"])
+
+
+def worker_result_ref(batch: str, ordinal: int, attempt: dict) -> WorkerResultRef | None:
+    if (receipt := attempt.get("result_sequence")) is not None:
+        return WorkerResultRef(batch, ordinal, attempt.get("generation", 1), receipt)
+    return None
 
 
 def worker_result_page(ref: WorkerResultRef, attempt: dict, page: int) -> WorkerResultPage:
@@ -225,6 +252,12 @@ def select_worker_attempt(roster: dict, ordinal: int, generation: int | None) ->
     if attempt is None:
         raise ValueError("This member has no receipt in the requested generation.")
     return member, attempt
+
+
+def read_worker_result_page(journal, workspace, ref: WorkerResultRef, page: int) -> WorkerResultPage:
+    roster = read_swarm(journal, workspace, ref.batch, include_result_sequences=True)
+    _, attempt = select_worker_attempt(roster, ref.ordinal, ref.generation)
+    return worker_result_page(ref, attempt, page)
 
 
 def swarm_batch_report(action: str, arguments: str) -> str:
@@ -291,10 +324,11 @@ def swarm_result_report(journal, workspace, batch, ordinal, *, generation=None, 
     return "\n".join(filter(None, (title, result.label, follow, reads, details, result.text, more)))
 
 
-def _node(identity, label, state, detail, *, parent=None):
+def _node(identity, label, state, detail, *, parent=None, result=None):
     return {
         "id": identity, "parent": parent, "label": clip_swarm_text(label, 512),
         "state": state, "detail": clip_swarm_text(detail, 4096),
+        **({"result": result.coordinates()} if result else {}),
     }
 
 
@@ -394,7 +428,8 @@ def project_swarm_view(batch, roster):
         role = member.get("role")
         label = member.get("worker_profile") or (role["name"] if role else None)
         title = f"{ordinal} · " + (f"{label} · " if label else "") + member["item"][:140]
-        nodes.append(_node(owner, title, display, "\n".join(filter(None, detail)), parent=batch))
+        nodes.append(_node(owner, title, display, "\n".join(filter(None, detail)), parent=batch,
+                           result=worker_result_ref(batch, ordinal, member)))
         for prior in member.get("history", [])[-5:]:
             number = prior["generation"]
             last_state = _summary(prior) or (
@@ -403,7 +438,8 @@ def project_swarm_view(batch, roster):
             details = (_read_detail(batch, prior, ordinal), last_state)
             nodes.append(_node(f"{owner}/generation/{number}", f"Generation {number} · {prior['state']}",
                                "failed" if prior["state"] == "started" else prior["state"],
-                               "\n".join(filter(None, details)), parent=owner))
+                               "\n".join(filter(None, details)), parent=owner,
+                               result=worker_result_ref(batch, ordinal, prior)))
     return {
         "schema": SWARM_VIEW, "batch_id": batch, "generation": generation, "through_seq": roster["through_seq"],
         "nodes": nodes, "eligible": eligible, "retryable": retryable,

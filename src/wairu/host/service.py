@@ -61,7 +61,13 @@ from wairu.sessions.swarm_peers import revoke_peers
 from wairu.sessions.swarm_retry import read_retry, request_retry
 from wairu.sessions.swarm_tree import inspect_swarm_tree
 from wairu.sessions.swarm_usage import read_swarm_usage
-from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
+from wairu.sessions.swarm_view import (
+    SWARM_RESULT_READ,
+    WorkerResultRef,
+    project_swarm_view,
+    read_swarm_roster,
+    read_worker_result_page,
+)
 from wairu.sessions.swarm_wake import read_wake, request_wake
 from wairu.sessions.swarm_wake_history import read_batch_wakes
 from wairu.sessions.tool_artifacts import RANGE_LIMIT, TRANSFER_CHUNK, artifact_directory
@@ -81,7 +87,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "question.pending", "question.read",
          "question.form.pending", "question.form.read",
          "question.background.list", "question.background.page", "question.background.read",
-         "swarm.list", "swarm.tree", "swarm.read", "swarm.retry.status", "swarm.usage", "swarm.usage.page",
+         "swarm.list", "swarm.tree", "swarm.read", SWARM_RESULT_READ, "swarm.retry.status", "swarm.usage", "swarm.usage.page",
          "swarm.address", "swarm.steer.status", "swarm.broadcast.status", "swarm.wake.status", "swarm.wake.history", "swarm.peer_authority.preview",
          "swarm.peer_authority.candidates",
          "swarm.view", "swarm.view.page", "swarm.reads", "swarm.read.evidence", "swarm.board.view", "swarm.board.history", "swarm.board.timeline", "swarm.board.page",
@@ -473,8 +479,17 @@ class HostService:
                 batch = _stream_id(params["batch_id"], "batch_id")
                 self._scope("swarm", batch)
                 return self._open_view("swarm", project_swarm_view(
-                    batch, read_swarm_roster(self.journal, self.workspace, batch),
+                    batch, read_swarm_roster(self.journal, self.workspace, batch, include_result_sequences=True),
                 ))
+            case "swarm.result.page":
+                require_fields(params, ("batch_id", "member", "generation", "receipt", "page"))
+                batch = _stream_id(params["batch_id"], "batch_id")
+                ref = WorkerResultRef(batch, _number(params["member"], "member", 1, 128),
+                                      _number(params["generation"], "generation", 1),
+                                      _number(params["receipt"], "receipt", 1))
+                page = _number(params["page"], "page", 1)
+                self._scope("swarm", batch)
+                return read_worker_result_page(self.journal, self.workspace, ref, page).record()
             case "swarm.usage":
                 require_fields(params, ("batch_id",), ("member", "generation", "details"))
                 batch = _stream_id(params["batch_id"], "batch_id")
