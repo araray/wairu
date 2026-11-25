@@ -13,6 +13,8 @@ from tests.integration.test_repl_route_picker import Script
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, ProcessJobs
 from wairu.sessions.swarm_submissions import operator_manifest
+from wairu.sessions.trace import inspect_trace
+from wairu.sessions.trace_links import inspect_effect_link
 
 
 @pytest.mark.parametrize("decision", ["allow", "allow-budget", "deny", "change-profile"])
@@ -88,8 +90,10 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         workspace = str(tmp_path.resolve())
         jobs = ProcessJobs(journal, workspace, "owner")
+        captures = tmp_path / "captures"
+        captures.mkdir()
         command = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--session", "owner",
-                   "--record-turns", "--tui-backend", "avui"]
+                   "--record-turns", "--tui-backend", "avui", "--trace-dir", str(captures)]
         budget = None
         if decision == "allow-budget":
             code, expired, output, stderr = replacement.invoke(
@@ -150,4 +154,10 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                 assert b"profile changed after approval" in error
             else:
                 assert job["returncode"] == 0 and len(script.requests) == 5
+                [capture] = captures.glob("*.jsonl")
+                report = inspect_trace(capture)
+                results = [inspect_effect_link(journal, workspace, report["turn_id"], link)
+                           for link in report["effect_links"] if link["kind"] == "effect.succeeded"]
+                [proof] = [link for link in results if link["disposition"] == "Swarm review admitted"]
+                assert proof["job_id"] == launch["job_id"] and proof["batch_id"] == launch["batch_id"]
     assert not script.failures
