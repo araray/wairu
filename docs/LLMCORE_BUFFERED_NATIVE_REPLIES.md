@@ -125,3 +125,10 @@ the same usage contract. The latter includes usage sent after the terminal
 choice. The existing saved conversation view totals the provider-reported
 fields independently of model-card estimates. The installed tests verify the
 totals from `/usage session` after a process restart.
+
+Ordinary Lite text streams also use the complete provider totals after the
+stream drains. The saved assistant and the current run's metering receive the
+same input and output counts, with provider provenance recorded on the
+assistant. A missing, inconsistent or interrupted usage observation keeps
+the local count path. Guarded and receipt-backed streams keep their existing
+settlement requirements.

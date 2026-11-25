@@ -8,6 +8,7 @@ from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Event, Lock, Thread
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -26,7 +27,7 @@ def reasoning_detail(call_id):
             "format": "google-gemini-v1", "index": 0}
 
 
-def stream_response(body, answer, *, fault):
+def stream_response(body, answer, *, fault, usage_total=25):
     envelope = {"id": "gen-fixture", "object": "chat.completion.chunk", "created": 1, "model": body["model"]}
 
     def choice(delta, finish=None):
@@ -52,10 +53,11 @@ def stream_response(body, answer, *, fault):
                 frames.append(choice({"reasoning_details": [reasoning_detail("late")]}))
             elif fault == "in-band-error":
                 frames[-1] = {**choice({}, "error"), "error": {"code": 502, "message": "Stream upstream failed"}}
-    frames.append({"choices": [], "usage": {
-        "prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25,
-        "cost": 0.0000125, "completion_tokens_details": {"reasoning_tokens": 2},
-    }})
+    if usage_total is not None:
+        frames.append({"choices": [], "usage": {
+            "prompt_tokens": 20, "completion_tokens": 5, "total_tokens": usage_total,
+            "cost": 0.0000125, "completion_tokens_details": {"reasoning_tokens": 2},
+        }})
     return "text/event-stream", "".join(
         f"data: {json.dumps({**envelope, **frame})}\n\n" for frame in frames
     ) + "data: [DONE]\n\n"
@@ -362,6 +364,54 @@ async def test_openrouter_closes_the_native_http_client_it_supplies_to_the_sdk()
     finally:
         await provider.close()
     assert client.is_closed
+
+
+@pytest.mark.parametrize("usage_total", [25, None, 41], ids=["reported", "absent", "inconsistent"])
+async def test_ordinary_stream_usage_uses_complete_provider_totals(tmp_path, monkeypatch, usage_total):
+    from wairu.cli.commands.print_cmd import _create_llmcore
+    from wairu.sessions.tool_dispatch import ToolDispatcher
+
+    class PlainReply:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests = []
+            self.failures = []
+
+        def answer(self, body):
+            if body.get("stream") is not True:
+                raise ValueError("Expected a plain stream")
+            return "Plain streamed fixture reply."
+
+    script = PlainReply()
+    monkeypatch.setattr(replacement, "MODEL", MODEL)
+    monkeypatch.setattr(replacement, "completion", partial(stream_response, fault=None, usage_total=usage_total))
+    with replacement.serve(script) as endpoint:
+        env, profile = configure(tmp_path, endpoint, "openrouter", "httpx")
+        monkeypatch.setenv("HOME", env["HOME"])
+        monkeypatch.setenv("OPENROUTER_API_KEY", env["OPENROUTER_API_KEY"])
+        monkeypatch.chdir(tmp_path)
+        backend = await _create_llmcore(profile, "openrouter", MODEL)
+        recount = AsyncMock(return_value=17)
+        monkeypatch.setattr(backend, "_count_completion_tokens", recount)
+        try:
+            dispatcher = ToolDispatcher(backend, "plain-usage", provider="openrouter", model=MODEL,
+                                        on_token=lambda _: None, continuation_instruction="")
+            reply = await dispatcher.run_turn("Reply from the fixture.", "Provide a short reply.")
+            assert reply.response_text == "Plain streamed fixture reply."
+            metadata = (await backend.get_session("plain-usage")).messages[-1].metadata
+            if usage_total == 25:
+                recount.assert_not_awaited()
+                assert metadata["token_usage_source"] == "provider"
+                assert metadata["llmcore_provider_usage"]["reasoning_tokens"] == 2
+                assert dispatcher.usage_tally.input_tokens == metadata["prompt_tokens"] == 20
+                assert dispatcher.usage_tally.output_tokens == metadata["completion_tokens"] == 5
+            else:
+                recount.assert_awaited_once()
+                assert "llmcore_provider_usage" not in metadata
+                assert dispatcher.usage_tally.output_tokens == metadata["completion_tokens"] == 17
+        finally:
+            await backend.close()
+    assert len(script.requests) == 1 and not script.failures
 
 
 @pytest.mark.parametrize(("default_currency", "extra", "expected"), [
