@@ -69,3 +69,65 @@ bytes are arriving preserves the exact response prefix count. The private
 request body is available when retained and the interrupted response has no
 sealed body.
 [Installed OpenRouter fixtures](../tests/integration/test_openrouter_stream_recovery.py)
+
+## Sustained trace load
+
+Run the benchmark with the installed preview and its populated tokenizer cache.
+The working directory holds temporary fixture workspaces and private captures
+for the duration of the command.
+
+```sh
+taskset -c 0-3 /av/venvs/wairu/bin/python -B benchmarks/trace_transport.py /av/venvs/wairu
+```
+
+Each trial launches a fresh client for each mode and rotates their order.
+Twelve asynchronous Lite dispatchers share one OpenRouter direct HTTP client.
+The loopback server supplies the configured model catalog and a 64-chunk
+response. The benchmark checks every visible reply, and the server verifies
+identical request bodies across modes. The client permits only loopback
+connections during the measurement.
+
+The reply timer starts before recorder creation and ends when Lite returns.
+The closed-turn timer also includes closing the active recorder and its body
+writer. Throughput includes both. Peak RSS is measured per client process after
+each run. Storage includes trace JSONL and the private body store's sealed files
+and binding. The benchmark reopens each measured capture after timing. It
+reports missing metadata events and body directions whose verified byte counts
+differ from the fixture. This comparison covers long text streams and local
+disk retention under concurrency.
+
+### Four-core Linux baseline
+
+The measurement used four physical cores of an AMD Ryzen 7 3800X
+(`taskset -c 0-3`), Linux 6.8, ext4 on local NVMe, Python 3.11.15 and HTTPX
+0.28.1. Wairu was at `c956ae1`, with llmcore 0.53.0 and its eight preview
+patches. Each of the nine runs warmed up with 12 turns and measured 120 more.
+Each turn sent 188 request bytes and received 273,469 response bytes carrying
+256 KiB of visible text. The loopback fixture paced eight groups of SSE frames
+at 2 ms intervals, followed by the terminal choice.
+
+| Mode | Reply median / p95 | Closed-turn median / p95 | Turns/s | Peak client RSS | JSONL bytes/turn | Private store bytes/turn |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Disabled | 431 / 635 ms | 431 / 635 ms | 26.86 | 471 MiB | 0 | 0 |
+| Semantic and HTTP metadata | 508 / 686 ms | 520 / 705 ms | 23.74 | 472 MiB | 6,930 | 0 |
+| Metadata and private bodies | 562 / 737 ms | 585 / 766 ms | 19.87 | 474 MiB | 6,771 | 273,999 |
+
+Latency and throughput are medians across the three trial statistics. RSS is
+the largest observed client peak. Bytes per turn are averages over the
+measured turns. All 1,080 measured replies matched the fixture. There were
+zero missing file events, missing HTTP observations, or incomplete captures
+across 720 traced turns. All 720 retained request and response directions
+matched their expected byte counts.
+
+| Trial | Disabled closed-turn p95 | Metadata overhead | Bodies overhead |
+| --- | ---: | ---: | ---: |
+| 1 | 610.4 ms | 9.7% | 30.1% |
+| 2 | 648.0 ms | 8.8% | 14.8% |
+| 3 | 635.0 ms | 11.0% | 20.7% |
+
+The metadata mode exceeded the proposed 5% closed-turn p95 overhead target
+in every trial. The measured delta includes context preparation, streaming
+observation, file writing and recorder closure. This comparison establishes
+the baseline for profiling those costs under sustained load. Live-provider
+timing and slower storage remain separate qualification cases.
+[Benchmark source](../benchmarks/trace_transport.py)
