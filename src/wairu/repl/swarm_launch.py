@@ -63,8 +63,8 @@ def _conversation_route(session) -> str | None:
     return None
 
 
-def _inline_submission(flags, default_route):
-    args = {"description": "Operator review", "prompt_template": "{{item}}", "items": flags.task}
+def _inline_submission(flags, default_route, tasks):
+    args = {"description": "Operator review", "prompt_template": "{{item}}", "items": list(tasks)}
     if flags.role is not None:
         args["role"] = flags.role
     if flags.model and len(flags.model) > 1:
@@ -113,10 +113,11 @@ def retry_operator_swarm(arguments: str, *, owner: str, config_path) -> str:
             f"Use /swarm status {batch} for progress or /jobs read {job} stderr for errors.")
 
 
-def launch_operator_swarm(arguments: str, *, owner: str, config_path, inherited_budget: str | None,
-                          default_route: str | None = None) -> str:
-    usage = ('Use /swarm launch --task "PROMPT" --task "PROMPT" [--model INSTANCE:MODEL ...] [--role ROLE], '
-             'or /swarm launch --manifest PATH. Both accept --budget ID, --preset NAME and --request-id UUID.')
+_LAUNCH_USAGE = ('Use /swarm launch --task "PROMPT" --task "PROMPT" [--model INSTANCE:MODEL ...] [--role ROLE], '
+                 'or /swarm launch --manifest PATH. Both accept --budget ID, --preset NAME and --request-id UUID.')
+
+
+def _launch_flags(arguments):
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
     for flag in ("--manifest", "--budget", "--preset", "--request-id", "--role"):
         parser.add_argument(flag)
@@ -125,25 +126,60 @@ def launch_operator_swarm(arguments: str, *, owner: str, config_path, inherited_
     try:
         flags, rest = parser.parse_known_args(shlex.split(arguments))
     except argparse.ArgumentError as exc:
-        raise ValueError(usage) from exc
+        raise ValueError(_LAUNCH_USAGE) from exc
     manifest_selected = flags.manifest is not None
-    if (rest or manifest_selected == bool(flags.task)
-            or (manifest_selected and (not flags.manifest or flags.model or flags.role is not None))):
-        raise ValueError(usage)
-    request = _request_id(flags.request_id)
-    budget = flags.budget or inherited_budget
-    path = None
-    if flags.manifest:
-        path = Path(flags.manifest).expanduser().resolve(strict=True)
-        if not path.is_file():
-            raise ValueError("Choose a regular file for the swarm manifest.")
-        args = read_submission(path, preset=flags.preset)
-    else:
-        args = _inline_submission(flags, default_route)
-    jobs = ProcessJobs(default_journal(), Path.cwd(), owner)
-    submission = OperatorSubmission.bind(jobs.workspace, request, args, budget)
-    return _format_launch(queue_operator_swarm(jobs, args, request, submission, config_path=config_path, budget=budget,
-                                               path=path, preset=flags.preset))
+    if rest or (manifest_selected and (not flags.manifest or flags.task or flags.model or flags.role is not None)):
+        raise ValueError(_LAUNCH_USAGE)
+    if flags.preset is not None and (flags.model or flags.role is not None):
+        raise ValueError("Choose a swarm preset or explicit model and role fields")
+    return flags
+
+
+class OperatorSwarmLaunch:
+    """Bind the launch options while the operator writes or submits assignments."""
+
+    def __init__(self, arguments, *, owner, config_path, inherited_budget, default_route=None):
+        self.flags = _launch_flags(arguments)
+        self.request = _request_id(self.flags.request_id)
+        self.workspace = Path.cwd().resolve()
+        self.owner = owner
+        self.config_path = config_path
+        self.default_route = default_route
+        self.budget = self.flags.budget or inherited_budget
+
+    @classmethod
+    def for_session(cls, session, arguments):
+        return cls(arguments, owner=session.session_id, config_path=session.config_path,
+                   inherited_budget=session._recorded_budget, default_route=_conversation_route(session))
+
+    @property
+    def guided(self):
+        return self.flags.manifest is None and self.flags.task is None
+
+    def queue(self, assignments=None) -> str:
+        if (assignments is not None) != self.guided:
+            raise ValueError(_LAUNCH_USAGE)
+        path = None
+        if self.flags.manifest:
+            path = (self.workspace / Path(self.flags.manifest).expanduser()).resolve(strict=True)
+            if not path.is_file():
+                raise ValueError("Choose a regular file for the swarm manifest.")
+            args = read_submission(path, preset=self.flags.preset)
+        else:
+            tasks = assignments if self.guided else self.flags.task
+            args = _inline_submission(self.flags, self.default_route, tasks)
+        jobs = ProcessJobs(default_journal(), self.workspace, self.owner)
+        submission = OperatorSubmission.bind(jobs.workspace, self.request, args, self.budget)
+        return _format_launch(queue_operator_swarm(
+            jobs, args, self.request, submission, config_path=self.config_path, budget=self.budget,
+            path=path, preset=self.flags.preset,
+        ))
+
+
+def launch_operator_swarm(arguments: str, *, owner: str, config_path, inherited_budget: str | None,
+                          default_route: str | None = None) -> str:
+    return OperatorSwarmLaunch(arguments, owner=owner, config_path=config_path,
+                               inherited_budget=inherited_budget, default_route=default_route).queue()
 
 
 def _format_launch(receipt):

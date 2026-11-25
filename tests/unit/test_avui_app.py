@@ -662,6 +662,67 @@ async def test_tasks_opens_worker_and_live_job_output_during_an_approval(tmp_pat
         await run
 
 
+async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_error(tmp_path, monkeypatch):
+    from wairu.sessions.process_jobs import ProcessJobs
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    calls = []
+
+    def start(jobs, argv, **options):
+        calls.append((jobs.owner, argv, options))
+        if len(calls) == 1:
+            raise OSError("Queue acknowledgment unavailable")
+        return {"job_id": options["job_id"]}
+
+    monkeypatch.setattr(ProcessJobs, "start", start)
+
+    class Session(ReviewSession):
+        session_id = "guided-owner"
+        config_path = None
+        _recorded_budget = "inherited-budget"
+        model = "thinkingmachines/inkling-2-mini"
+
+        def get_session_info(self):
+            return {"provider": "openrouter", "model": self.model}
+
+    session = Session()
+    backend = HeadlessBackend(HeadlessConfig(Size(100, 24)))
+    host = WairuAvui(session, backend)
+    run = asyncio.create_task(host.run())
+    try:
+        await wait_for(lambda: host.composer.tree is not None)
+        host.composer.set_text("/swarm launch --role reviewers/regression")
+        assert host.composer.submit()
+        await wait_for(lambda: "Workspace budget inherited-budget" in backend.plain_text())
+        view = host.swarm_launch_view
+        assert "openrouter:thinkingmachines/inkling-2-mini" in backend.plain_text()
+        assert not calls
+        session._recorded_budget = "later-budget"
+        session.model = "different-model"
+
+        assignments = ("Inspect 'quoted input'.\nCheck the next line too.", "Review 検証 in src/one file.py.")
+        draft = "\n \n".join(assignments)
+        view.editor.set_text(draft)
+        assert view.editor.submit()
+        await wait_for(lambda: "Queue acknowledgment unavailable" in backend.plain_text()
+                       and not view.editor.submission_pending)
+        assert view.editor.value == draft
+        assert view.editor.submit()
+        await wait_for(lambda: host.swarm_launch_view is None and "Background swarm" in backend.plain_text())
+        assert calls[0] == calls[1]
+        owner, argv, options = calls[0]
+        assert owner == session.session_id and "--budget=inherited-budget" in argv
+        assert options["swarm_input"] == {
+            "description": "Operator review", "prompt_template": "{{item}}", "items": list(assignments),
+            "model": "openrouter/thinkingmachines/inkling-2-mini", "role": "reviewers/regression",
+        }
+        assert not any("quoted input" in part or "one file.py" in part for part in argv)
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_tasks_reads_the_original_report_after_retry(tmp_path, monkeypatch):
     from avui.runtime import Event
     from typer.testing import CliRunner

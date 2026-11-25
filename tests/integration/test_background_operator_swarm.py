@@ -36,8 +36,8 @@ from wairu.sessions.swarm_submissions import (
 from wairu.sessions.tasks import ConversationTasks
 
 
-@pytest.mark.parametrize("inline", [False, True], ids=["manifest", "inline"])
-def test_avui_background_swarm_transfers_no_parent_context_and_survives_quit(tmp_path, monkeypatch, inline):
+@pytest.mark.parametrize("mode", ["manifest", "inline", "guided"])
+def test_avui_background_swarm_transfers_no_parent_context_and_survives_quit(tmp_path, monkeypatch, mode):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
     if not entry.is_file():
@@ -54,6 +54,7 @@ def test_avui_background_swarm_transfers_no_parent_context_and_survives_quit(tmp
     follow_result = "Fast reviewer retained its earlier finding."
     independent_line = "The parent inspected this file while the slow reviewer was active."
     parent_wait = {}
+    inline = mode != "manifest"
 
     class ParallelReviews(Script):
         def answer(self, body):
@@ -111,7 +112,8 @@ def test_avui_background_swarm_transfers_no_parent_context_and_survives_quit(tmp
         spec = {"description": "Independent fixture reviews", "prompt_template": "Inspect {{item}}.",
                 "items": ["fast-check", "slow-check"], "model": f"deepseek:{replacement.MODEL}"}
         if inline:
-            arguments = '--task "Inspect fast-check." --task "Inspect slow-check."'
+            assignments = ("Inspect fast-check's parser.", "Inspect slow-check.")
+            arguments = shlex.join(["--task", assignments[0], "--task", assignments[1]])
         else:
             manifest = tmp_path / "review items.json"
             manifest.write_text(json.dumps(spec))
@@ -129,7 +131,22 @@ def test_avui_background_swarm_transfers_no_parent_context_and_survives_quit(tmp
                 peer.send((parent_context + "\r").encode())
                 peer.terminal(b"The parent context is saved.")
                 peer.terminal(b"turn 1")
-                peer.send(launch)
+                if mode == "guided":
+                    guided = f"/swarm launch --request-id {request}\r".encode()
+                    peer.send(guided)
+                    peer.terminal(b"Launch review swarm")
+                    peer.send(b"Cancelled assignment.\r")
+                    peer.terminal(b"Enter at least two assignments")
+                    peer.send(b"\x1b")
+                    peer.terminal(b"The parent context is saved.")
+                    assert jobs.list() == [] and len(script.requests) == 1
+                    peer.send(guided)
+                    peer.terminal(b"Launch review swarm")
+                    peer.send(b"\x1b[200~" + "\n\n".join(assignments).encode() + b"\x1b[201~")
+                    peer.terminal(assignments[1].encode())
+                    peer.send(b"\r")
+                else:
+                    peer.send(launch)
                 peer.terminal(f"Background swarm {batch}".encode())
                 assert held.wait(15)
                 deadline = time.monotonic() + 10

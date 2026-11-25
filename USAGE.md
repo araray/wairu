@@ -1209,6 +1209,14 @@ For a quick review, put the exact assignments in the command.
 /swarm launch --task "Check retry behavior in src/parser.py" --task "Review error messages in src/formatter.py"
 ```
 
+In AVUI, `/swarm launch` with no assignments opens a draft. Type or paste
+two or more distinct assignments separated by a blank line. Use Ctrl+J to
+insert newlines, Enter to queue the review and Esc to discard the draft.
+The heading shows the configured model or preset and the workspace budget.
+You can open the draft with `--model`, `--role`, `--preset`, `--budget` or
+`--request-id`. The draft keeps the launch options it opened with, and a
+queue error leaves the assignments available to edit or retry.
+
 Each `--task` supplies one worker's full assignment. By default they use the
 conversation's selected model route. Pass `--model INSTANCE:MODEL` once for
 all tasks, or repeat it once per task in the same order. `--role ROLE` applies

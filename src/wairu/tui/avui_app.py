@@ -190,6 +190,7 @@ class WairuAvui:
         self.tower_batches = None
         self.question_inbox = None
         self.swarm_board = None
+        self.swarm_launch_view = None
         self.job_output = None
         self.managed_jobs = None
         self.task_browser = None
@@ -472,6 +473,9 @@ class WairuAvui:
             return
         elif self.route_picker is not None:
             done(False, "Finish or close the model picker")
+            return
+        elif self.swarm_launch_view is not None:
+            done(False, "Finish or close the review swarm draft")
             return
         elif token == "editor":
             args = command.split(maxsplit=1)
@@ -1212,7 +1216,7 @@ class WairuAvui:
                                                 self.trace_browser, self.question_inbox,
                                                 self.swarm_board, self.job_output, self.managed_jobs, self.session_browser,
                                                 self.route_picker, self.side_chat, self.tower_batches, self.task_browser,
-                                                self.settings_view, self.recovery_view))
+                                                self.settings_view, self.recovery_view, self.swarm_launch_view))
 
     def _draft_files(self):
         from wairu.workspace_instructions import instruction_scope
@@ -2031,13 +2035,37 @@ class WairuAvui:
             self._show_report(format_swarm_usage(report))
 
     async def _operator_swarm(self, action: str, args: str) -> None:
-        from wairu.repl.swarm_launch import operator_swarm_command
+        from wairu.repl.swarm_launch import OperatorSwarmLaunch, operator_swarm_command
 
         try:
-            report = await operator_swarm_command(self.session, action, args)
+            if action == "launch":
+                launch = OperatorSwarmLaunch.for_session(self.session, args)
+                if launch.guided:
+                    self._open_swarm_launch(launch)
+                    return
+                report = await asyncio.to_thread(launch.queue)
+            else:
+                report = await operator_swarm_command(self.session, action, args)
         except (OSError, ValueError, sqlite3.Error) as exc:
             self._show_report(str(exc), TranscriptStatus.FAILED)
         else:
+            self._show_report(report)
+
+    def _open_swarm_launch(self, launch):
+        from wairu.tui.swarm_launch_view import SwarmLaunchView
+
+        if self._closing:
+            return
+        view = SwarmLaunchView(launch, self._close_swarm_launch)
+        self._mount_view(view, view.editor)
+        self.swarm_launch_view = view
+
+    def _close_swarm_launch(self, view, report=None):
+        if self._closing or self.swarm_launch_view is not view or self.surface.tree is None:
+            return
+        self.swarm_launch_view = None
+        self._unmount_view(view)
+        if report:
             self._show_report(report)
 
     def _terminal_activity(self) -> TerminalActivity:
@@ -2661,6 +2689,8 @@ class WairuAvui:
                 await asyncio.gather(self.inspection, return_exceptions=True)
             if self.swarm_board is not None:
                 await self.swarm_board.shutdown()
+            if self.swarm_launch_view is not None:
+                await self.swarm_launch_view.shutdown()
             if self.job_output is not None:
                 await self.job_output.shutdown()
             if self.managed_jobs is not None:
