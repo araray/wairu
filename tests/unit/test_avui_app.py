@@ -1954,12 +1954,14 @@ def test_ctrl_c_in_the_external_editor_returns_to_the_original_draft(tmp_path, m
         "import sys\n"
         "from pathlib import Path\n"
         "assert Path(sys.argv[1]).read_text() == 'Original draft'\n"
-        "print('Editor waiting', flush=True)\n"
-        "try: input()\n"
-        "except KeyboardInterrupt: raise SystemExit(130)\n"
+        "try:\n"
+        "    print('Editor waiting', flush=True)\n"
+        "    input()\n"
+        "except KeyboardInterrupt:\n"
+        "    raise SystemExit(130)\n"
     )
     env = {**os.environ, "TERM": "xterm-256color", "VISUAL": shlex.join([sys.executable, "-B", "-c", script])}
-    with Peer([sys.executable, str(Path(__file__).resolve())], env, tmp_path, 20, tmp_path / "terminal.log") as peer:
+    with Peer([sys.executable, str(Path(__file__).resolve())], env, tmp_path, 35, tmp_path / "terminal.log") as peer:
         peer.terminal(b"Enter sends")
         peer.send(b"Original draft\x07")
         peer.terminal(b"Editor waiting")
@@ -2243,7 +2245,7 @@ async def test_attached_composer_queues_a_generation_bound_message_from_a_real_t
     })
     cmd = [sys.executable, "-c", "from wairu.cli.main import main; main()", "swarm", "attach", batch.id]
     await asyncio.to_thread(run_terminal_case, cmd, {**os.environ, "TERM": "xterm-256color"},
-                            [(b"Tab to steer", b"\t1 2 Read the changelog\r"),
+                            [(b"GEN MEMBER TEXT", b"\t1 2 Read the changelog\r"),
                              (b"Queued message", b"/revoke-peers 1\r"),
                              (b"Peer messaging revoked", b"\x11")],
                             cwd=tmp_path, dimensions=(24, 80), line_input=False)
@@ -2432,7 +2434,7 @@ async def test_historical_graph_addresses_a_successor_in_a_real_terminal(tmp_pat
 
     await asyncio.to_thread(
         run_terminal_case, command, {**os.environ, "TERM": "xterm-256color"},
-        [(b"Tab to steer", f"\t/address {worker}\r".encode()),
+        [(b"GEN MEMBER TEXT", f"\t/address {worker}\r".encode()),
          (f"Head {target}".encode(), f"/steer-worker {worker} {target} 1 Review again\r".encode()),
          (b"Queued message", b"\x11")],
         cwd=tmp_path, dimensions=(27, 82), line_input=False,
@@ -2467,7 +2469,7 @@ async def test_attached_terminal_revokes_an_inspected_peer_group(tmp_path, monke
     command = [sys.executable, "-c", "from wairu.cli.main import main; main()", "swarm", "attach", batch.id]
     await asyncio.to_thread(
         run_terminal_case, command, {**os.environ, "TERM": "xterm-256color"},
-        [(b"Tab to steer", f"\t/revoke-peer-group {group}\r".encode()),
+        [(b"GEN MEMBER TEXT", f"\t/revoke-peer-group {group}\r".encode()),
          (f"Peer group {group} revoked".encode(), b"\x11")],
         cwd=tmp_path, dimensions=(25, 85), line_input=False,
     )
@@ -2494,7 +2496,7 @@ async def test_attached_terminal_revokes_one_pending_native_wake_grant(tmp_path,
     command = [sys.executable, "-c", "from wairu.cli.main import main; main()", "swarm", "attach", source.id]
     await asyncio.to_thread(
         run_terminal_case, command, {**os.environ, "TERM": "xterm-256color"},
-        [(b"Tab to steer", f"\t/revoke-peer-wake {group} {grant['id']}\r".encode()),
+        [(b"GEN MEMBER TEXT", f"\t/revoke-peer-wake {group} {grant['id']}\r".encode()),
          (f"Wake grant {grant['id']} revoked".encode(), b"\x11")],
         cwd=tmp_path, dimensions=(26, 92), line_input=False,
     )
@@ -2545,7 +2547,7 @@ async def test_attached_terminal_queues_a_wake_for_an_opted_in_parent(tmp_path, 
         await wait_for(lambda: getattr(session, "ui", None) is host)
         await asyncio.to_thread(
             run_terminal_case, command, {**os.environ, "TERM": "xterm-256color"},
-            [(b"Tab to steer", f"\t/address {worker}\r".encode()),
+            [(b"GEN MEMBER TEXT", f"\t/address {worker}\r".encode()),
              (b"wake generation 1", f"/wake-worker {worker} {worker} 1 Review later\r".encode()),
              (b"Wake queued", b"\x11")],
             cwd=tmp_path, dimensions=(26, 92), line_input=False,
