@@ -4159,9 +4159,11 @@ show coverage when some calls have no route or token counts. The run includes
 merged workers. Estimates use the serving instance's model card when available,
 or the recorded adapter's card when the instance has no card. Provider-reported
 fees are shown separately from estimates. OpenRouter's reported fee is the
-gateway charge in USD-denominated credits. Reasoning counts appear within
-the recorded output total when reported by the provider. In the saved views,
-each model route shows its token sources, estimate and reported fee coverage.
+gateway charge in USD-denominated credits. `/usage run`, `/usage last` during
+an active turn, and `/status` show fees for replies settled in this run and
+provider-backed tools, including calls without token counts. Reasoning counts
+appear within the recorded output total when reported by the provider. In the
+saved views, each model route shows its token sources, estimate and reported fee coverage.
 An unknown token count is labeled separately from a recorded zero. `/status` shows
 the selected and last saved routes, engine, workspace, context and session
 state. The last provider attempt shows the instance and model llmcore resolved,

@@ -266,11 +266,15 @@ async def test_live_route_coverage_uses_served_usage_and_keeps_child_charges_out
     tally = dispatcher.usage_tally
     tally.begin_turn()
     route = {"provider": "alpha", "model": "working", "configured_instance": "served"}
-    for counts in ({"prompt_tokens": 100, "completion_tokens": 20}, {"prompt_tokens": 12}, {}):
-        dispatcher._record_usage(SimpleNamespace(**route, **counts))
+    dispatcher._record_usage(SimpleNamespace(**route, prompt_tokens=100, completion_tokens=20))
+    tally.record_reported_fee(0, route=UsageRoute("alpha", "working", "served"))
+    dispatcher._record_usage(SimpleNamespace(**route, prompt_tokens=12))
+    dispatcher._record_usage(SimpleNamespace(**route, reported_cost_usd=0.005), provider_tool="generate_speech")
     dispatcher._record_usage(SimpleNamespace(prompt_tokens=6, completion_tokens=1))
     worker = UsageTally()
-    worker.record_call(40, 5, route=UsageRoute("beta", "worker"))
+    worker_route = UsageRoute("beta", "worker")
+    worker.record_call(40, 5, route=worker_route)
+    worker.record_reported_fee(0.0125, route=worker_route)
     tally.merge_session(worker)
 
     owner = session(client, tally=tally)
@@ -280,15 +284,21 @@ async def test_live_route_coverage_uses_served_usage_and_keeps_child_charges_out
     assert run["This run · beta/worker"].startswith("1 calls · 40 in / 5 out · Unavailable")
     assert run["This run · serving route coverage"] == "4/5 calls"
     assert run["This run · token coverage"] == "1/5 calls have only one token count"
+    assert run["This run · provider-reported fees"] == "$0.017500 USD · 3/5 reported"
+    assert run["This run · beta/worker"].endswith("Provider fees $0.012500 USD · 1/1 reported")
+    assert dict(await status_rows(owner))["This run · provider-reported fees"] == run["This run · provider-reported fees"]
     assert len(client.price_checks) == 1
 
     last = dict(await usage_rows(owner, "last"))
     assert last["Last turn · serving route coverage"] == "3/4 calls"
-    assert last["Last turn · served/working"].endswith("1/3 priced · before cache adjustments")
+    assert "1/3 priced · before cache adjustments" in last["Last turn · served/working"]
+    assert last["Last turn · provider-reported fees"] == "$0.005000 USD · 2/4 reported"
+    assert last["Last turn · served/working"].endswith("Provider fees $0.005000 USD · 2/3 reported")
     assert "beta/worker" not in str(last) and "requested" not in str(last)
 
     tally.begin_turn()
     assert "Last turn · served/working" not in dict(await usage_rows(owner, "last"))
+    assert "Last turn · provider-reported fees" not in dict(await usage_rows(owner, "last"))
     assert "This run · served/working" in dict(await usage_rows(owner, "run"))
 
 

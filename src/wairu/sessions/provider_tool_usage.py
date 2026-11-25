@@ -3,25 +3,18 @@
 from __future__ import annotations
 
 import json
-import math
 import re
 from collections.abc import Mapping
 
 from wairu.sessions.conversation_index import INTERACTIVE_TURN
 from wairu.sessions.journal import UninitializedJournal
+from wairu.sessions.usage import nonnegative_usd
 
 PROVIDER_TOOLS = frozenset({"read_image", "describe_image", "ocr", "transcribe",
                            "generate_image", "generate_speech", "web_search", "search_code", "get_context"})
 _ROUTE_FIELDS = ("provider", "configured_instance", "model", "reported_model")
 _COUNT_FIELDS = ("prompt_tokens", "completion_tokens", "cached_tokens", "cache_write_tokens", "reasoning_tokens")
 _ROUTE_LABEL = re.compile(r"[\w./:@+-]{1,240}")
-
-
-def _is_amount(value) -> bool:
-    try:
-        return type(value) in (int, float) and value >= 0 and math.isfinite(value)
-    except OverflowError:
-        return False
 
 
 def _valid_field(key, value):
@@ -31,7 +24,7 @@ def _valid_field(key, value):
         return type(value) is int and 0 <= value < 2**63
     if key == "cache_write_in_prompt":
         return type(value) is bool
-    return key == "reported_cost_usd" and _is_amount(value)
+    return key == "reported_cost_usd" and nonnegative_usd(value) is not None
 
 
 def valid_recorded_usage_fields(fields):

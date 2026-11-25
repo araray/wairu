@@ -2903,13 +2903,17 @@ class ToolDispatcher:
                     binding["context_observation"] = observation
                 history = None
                 saved_session = None
+                usage_fields = {}
                 if reply:
                     saved_session = await self._confirmed_completion_session(reply)
                     history = history_receipt(saved_session.messages)["digest"]
-                    if receipts.interactive:
+                    if receipts.interactive or worker_turn:
                         from wairu.sessions.turn_usage import capture_model_usage
 
-                        binding["model_usage"] = capture_model_usage(reply)
+                        model_usage = capture_model_usage(reply)
+                        usage_fields = model_usage["fields"]
+                        if receipts.interactive:
+                            binding["model_usage"] = model_usage
                     if finish := getattr(reply, "stream_finish_reason", None):
                         binding["stream_finish_reason"] = finish
                 if receipts.budget_id:
@@ -2971,6 +2975,10 @@ class ToolDispatcher:
                         raise
                     state = "budget_unconfirmed" if guarded_worker else "worker_receipt_unavailable"
                     raise UnsettledTurn(state, "The worker could not commit its saved reply and read evidence") from exc
+                if "reported_cost_usd" in usage_fields:
+                    self._usage_tally.record_reported_fee(usage_fields["reported_cost_usd"], route=UsageRoute.observed(
+                        usage_fields.get("provider"), usage_fields.get("model"), usage_fields.get("configured_instance"),
+                    ))
                 if saved:
                     if self._recorder:
                         self._recorder.receipt("attempt.reconciled", receipts.tail)
@@ -5965,6 +5973,8 @@ class ToolDispatcher:
         else:
             self._usage_tally.record_provider_tool(provider_tool)
         route = UsageRoute.observed(provider, service.get("model"), service.get("configured_instance"))
+        if provider_tool is not None:
+            self._usage_tally.record_reported_fee(getattr(usage, "reported_cost_usd", None), route=route)
         prompt = getattr(usage, "prompt_tokens", None)
         completion = getattr(usage, "completion_tokens", None)
         if self._recorder is not None and trace_usage and provider_tool is None:

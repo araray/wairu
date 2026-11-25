@@ -16,7 +16,7 @@ from pathlib import Path
 from wairu import __version__
 from wairu.sessions.context_observation import read_live_context, read_saved_context
 from wairu.sessions.provider_tool_usage import saved_provider_usage
-from wairu.sessions.usage import UsageRoute, UsageTally, estimate_route_cost
+from wairu.sessions.usage import UsageRoute, UsageTally, estimate_route_cost, nonnegative_usd
 
 logger = logging.getLogger(__name__)
 Rows = list[tuple[str, str]]
@@ -133,6 +133,8 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     usage = []
     if run is not None:
         usage.append(("This run · Lite", _usage_summary(run)))
+        if fees := _live_fees(run.reported_fees_usd, run.fee_calls, run.calls + run.unmetered_calls):
+            usage.append(("This run · provider-reported fees", fees))
         if run.provider_tools:
             usage.append(("This run · provider tools", _provider_tool_counts(run.provider_tools)))
     if side is not None:
@@ -535,7 +537,7 @@ class _Call:
             prompt, completion, cached,
             _nonnegative_int(usage.get("cache_write_tokens")), write_included if type(write_included) is bool else None,
             reasoning,
-            _nonnegative_usd(usage.get("reported_cost_usd")) if observed is not None else None,
+            nonnegative_usd(usage.get("reported_cost_usd")) if observed is not None else None,
             _timestamp(timestamp), source,
         )
 
@@ -675,15 +677,6 @@ def _money(value: float) -> str:
 
 def _records(count: int) -> str:
     return f"{count:,} {'record' if count == 1 else 'records'}"
-
-
-def _nonnegative_usd(value) -> float | None:
-    if type(value) in (float, int) and value >= 0:
-        try:
-            return float(value) if math.isfinite(value) else None
-        except OverflowError:
-            pass
-    return None
 
 
 def _saved_usage_rows(label: str, calls: list[_Call], client) -> Rows:
@@ -960,6 +953,8 @@ def _live_usage_rows(session, scope: str, current_turn_meter: bool | None) -> Ro
             ("This run · estimate", _live_cost(run.cost_usd, run.priced_calls, calls)),
             ("Live accounting scope", "Lite counts include local estimates, side questions, merged workers and resumed conversations"),
         ])
+        if fees := _live_fees(run.reported_fees_usd, run.fee_calls, calls):
+            rows.append(("This run · provider-reported fees", fees))
         if side is not None:
             rows.append(("This run · side questions", _usage_summary(side)))
         if run.provider_tools:
@@ -968,16 +963,19 @@ def _live_usage_rows(session, scope: str, current_turn_meter: bool | None) -> Ro
     if scope != "run":
         if current_turn_meter is not False and tally is not None and (tally.turn_calls or tally.turn_unmetered_calls):
             name = "Current turn" if current_turn_meter else "Last turn"
+            calls = tally.turn_calls + tally.turn_unmetered_calls
             counts = f"in {tally.turn_input_tokens:,} / out {tally.turn_output_tokens:,}"
             counts += f" · {_calls(tally.turn_calls, tally.turn_unmetered_calls)} calls"
             rows.append((f"{name} · Lite", counts))
             rows.append((f"{name} · estimate", _live_cost(
-                tally.turn_cost_usd, tally.turn_priced_calls, tally.turn_calls + tally.turn_unmetered_calls,
+                tally.turn_cost_usd, tally.turn_priced_calls, calls,
             )))
+            if fees := _live_fees(tally.turn_reported_fees_usd, tally.turn_fee_calls, calls):
+                rows.append((f"{name} · provider-reported fees", fees))
             if tally.turn_provider_tools:
                 rows.append((f"{name} · provider tools", _provider_tool_counts(tally.turn_provider_tools)))
             rows.extend(_live_route_rows(
-                name, tally.turn_routes, tally.turn_calls + tally.turn_unmetered_calls, tally.turn_partial_calls,
+                name, tally.turn_routes, calls, tally.turn_partial_calls,
             ))
         elif current_turn_meter is not None:
             rows.append(("Current turn · Lite", "No settled Lite usage observed yet"))
@@ -1003,10 +1001,19 @@ def _live_route_rows(label, routes, calls, partial_calls) -> Rows:
         if usage.calls:
             detail += (f" · {usage.input_tokens:,} in / {usage.output_tokens:,} out"
                        f" · {_live_cost(usage.cost_usd, usage.priced_calls, total)}")
+        if fees := _live_fees(usage.reported_fees_usd, usage.fee_calls, total):
+            detail += f" · Provider fees {fees}"
         rows.append((f"{label} · {route}", detail))
     if covered < calls:
         rows.append((f"{label} · serving route coverage", f"{covered:,}/{calls:,} calls"))
     return rows
+
+
+def _live_fees(total: float, reported: int, calls: int) -> str | None:
+    if not reported:
+        return None
+    amount = f"${total:.6f} USD" if math.isfinite(total) else "Subtotal unavailable"
+    return f"{amount} · {reported:,}/{calls:,} reported"
 
 
 def _live_cost(cost: float, priced: int, calls: int) -> str:

@@ -152,6 +152,10 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
                 assert peer.process.wait(timeout=10) == 0
             else:
                 peer.terminal(b"/allow 1")
+                peer.send(b"/usage last\r")
+                peer.terminal("Current turn · provider-reported fees · $0.000025 USD · 2/2 reported".encode())
+                peer.send(b"/status\r")
+                peer.terminal("This run · provider-reported fees · $0.000025 USD · 2/2 reported".encode())
                 peer.kill()
             assert (workspace / "quote.py").read_text() == replacement.ORIGINAL and not executions.exists()
             assert len(script.requests) == 2
@@ -166,6 +170,8 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
                 peer.send(b"/allow 2\r")
                 peer.terminal(replacement.FINAL.encode())
                 peer.terminal(b"turn 1")
+                peer.send(b"/usage run\r")
+                peer.terminal("This run · provider-reported fees · $0.000025 USD · 2/2 reported".encode())
                 peer.send(b"/usage session\r")
                 peer.terminal(b"8 tokens within output")
                 peer.terminal(b"$0.000050 USD")

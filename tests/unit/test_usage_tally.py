@@ -229,12 +229,14 @@ class TestDispatcherUsageAccumulation:
         dispatcher._record_usage(main)
         auxiliary = _usage(40, 10, provider="secondary", model="search-model")
         auxiliary.assistant_message_id = "isolated-message"
+        auxiliary.reported_cost_usd = 0.003
         dispatcher._record_usage(auxiliary, provider_tool="web_search")
 
         assert dispatcher._assistant_message_id == "parent-message"
         assert dispatcher.last_service == {"provider": "primary", "model": "parent-model"}
         assert dispatcher.usage_tally.total_tokens == 170
         assert dispatcher.usage_tally.provider_tools == {"web_search": 1}
+        assert dispatcher.usage_tally.fee_calls == 1 and dispatcher.usage_tally.reported_fees_usd == 0.003
 
     @pytest.mark.asyncio
     async def test_without_usage_support_calls_are_unmetered(self, make_mock_llmcore):

@@ -80,6 +80,15 @@ def estimate_route_cost(client, route: UsageRoute, prompt_tokens, completion_tok
     return None
 
 
+def nonnegative_usd(value) -> float | None:
+    if type(value) in (int, float) and value >= 0:
+        try:
+            return float(value) if math.isfinite(value) else None
+        except OverflowError:
+            pass
+    return None
+
+
 @dataclass
 class RouteUsage:
     input_tokens: int = 0
@@ -89,6 +98,8 @@ class RouteUsage:
     partial_calls: int = 0
     priced_calls: int = 0
     cost_usd: float = 0.0
+    reported_fees_usd: float = 0.0
+    fee_calls: int = 0
 
     def merge(self, other: RouteUsage) -> None:
         self.input_tokens += other.input_tokens
@@ -98,6 +109,8 @@ class RouteUsage:
         self.partial_calls += other.partial_calls
         self.priced_calls += other.priced_calls
         self.cost_usd += other.cost_usd
+        self.reported_fees_usd += other.reported_fees_usd
+        self.fee_calls += other.fee_calls
 
 
 @dataclass
@@ -122,6 +135,8 @@ class UsageTally:
         unmetered_calls: Calls that completed without usage information.
         cost_usd: Accumulated estimated cost over priced calls only.
         priced_calls: Number of calls that contributed to ``cost_usd``.
+        reported_fees_usd: Sum of observed provider fees, including fee-only calls.
+        fee_calls: Number of calls with a provider-reported USD fee.
         turns: Number of :meth:`begin_turn` invocations.
         turn_*: Same counters, for the current turn only.
     """
@@ -145,6 +160,10 @@ class UsageTally:
     turn_routes: dict[UsageRoute, RouteUsage] = field(default_factory=dict)
     provider_tools: dict[str, int] = field(default_factory=dict)
     turn_provider_tools: dict[str, int] = field(default_factory=dict)
+    reported_fees_usd: float = 0.0
+    fee_calls: int = 0
+    turn_reported_fees_usd: float = 0.0
+    turn_fee_calls: int = 0
 
     @property
     def total_tokens(self) -> int:
@@ -176,6 +195,8 @@ class UsageTally:
         self.turn_cost_usd = 0.0
         self.turn_priced_calls = 0
         self.turn_partial_calls = 0
+        self.turn_reported_fees_usd = 0.0
+        self.turn_fee_calls = 0
         self.turn_routes.clear()
         self.turn_provider_tools.clear()
 
@@ -232,6 +253,17 @@ class UsageTally:
         if route is not None:
             self._record_route(route, RouteUsage(unmetered_calls=1))
 
+    def record_reported_fee(self, amount, *, route: UsageRoute | None = None) -> None:
+        """Attach a provider-reported USD fee to one observed call."""
+        if (fee := nonnegative_usd(amount)) is None:
+            return
+        self.reported_fees_usd += fee
+        self.fee_calls += 1
+        self.turn_reported_fees_usd += fee
+        self.turn_fee_calls += 1
+        if route is not None:
+            self._record_route(route, RouteUsage(reported_fees_usd=fee, fee_calls=1))
+
     def _record_route(self, route: UsageRoute, usage: RouteUsage) -> None:
         self.routes.setdefault(route, RouteUsage()).merge(usage)
         self.turn_routes.setdefault(route, RouteUsage()).merge(usage)
@@ -256,6 +288,8 @@ class UsageTally:
         self.unmetered_calls += other.unmetered_calls
         self.cost_usd += other.cost_usd
         self.priced_calls += other.priced_calls
+        self.reported_fees_usd += other.reported_fees_usd
+        self.fee_calls += other.fee_calls
         self.partial_calls += other.partial_calls
         for route, usage in other.routes.items():
             self.routes.setdefault(route, RouteUsage()).merge(usage)
