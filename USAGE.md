@@ -760,6 +760,14 @@ which honors `Retry-After` and survives a restart. A cooldown longer than the
 interactive wait limit leaves the turn pending. Resume it when the cooldown
 has elapsed. Partial responses and ambiguous delivery use normal recovery.
 
+`benchmarks/replacement.py --cut post-edit-429` compares the public headless
+entry points against a loopback provider. After the model receives the edit
+result, the fixture returns HTTP 429 with a two-second retry delay. The
+grader checks elapsed wait, the native edit exchange, the exact workspace
+diff, and one verifier run. It records full request equality separately.
+For Wairu it also checks the durable retry receipt and replays the closed
+turn. Pass the executable and build label for each arm you want to compare.
+
 From the owner terminal, `/recovery` shows the pending turn, request and cursor.
 Use `/resume-turn` to reopen it in the same terminal and check for a saved
 reply. If a resend is eligible, `/retry-provider CURSOR` saves one

@@ -11,6 +11,7 @@ import math
 import os
 import shlex
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -215,6 +216,53 @@ class CodingScript:
         return FINAL
 
 
+class RateLimitedCoding(CodingScript):
+    """Reject the first request carrying the applied edit's native result."""
+
+    retry_after = 2
+
+    def __init__(self, arm, workspace):
+        super().__init__(arm, workspace)
+        self.rejected_at = None
+        self.rejected_request = None
+        self.retried_at = None
+        self.retried_request = None
+
+    def answer(self, body):
+        before = len(self.checks)
+        answer = super().answer(body)
+        if before != 2 or len(self.checks) != 3:
+            return answer
+        if self.rejected_at is None:
+            self.checks.pop()
+            self.rejected_at, self.rejected_request = time.monotonic(), body
+            return HttpFailure(
+                429, {"message": "Rate limit exceeded", "type": "rate_limit_error"},
+                headers={"Retry-After": str(self.retry_after)},
+            )
+        self.retried_at, self.retried_request = time.monotonic(), body
+        return answer
+
+    def report(self, counter):
+        after = None if self.retried_at is None else self.retried_at - self.rejected_at
+        call_id = self.call_ids[1]
+        original, resent = self.rejected_request, self.retried_request
+        changed_fields = None if resent is None else sorted(
+            key for key in original.keys() | resent.keys() if key not in original or key not in resent or original[key] != resent[key]
+        )
+        return {
+            "retry_after_s": self.retry_after,
+            "observed_wait_s": round(after, 4) if after is not None else None,
+            "retry_after_honored": after is not None and after >= self.retry_after,
+            "same_native_edit_exchange": self.retried_request is not None and native_feedback(
+                self.retried_request["messages"], call_id,
+            ) == native_feedback(self.rejected_request["messages"], call_id),
+            "same_wire_body": self.retried_request is not None and self.retried_request == self.rejected_request,
+            "changed_request_fields": changed_fields,
+            "verifier_runs": len(counter.read_bytes().splitlines()) if counter.is_file() else 0,
+        }
+
+
 def completion(body, answer):
     message = {"role": "assistant", "content": answer if isinstance(answer, str) else None}
     finish = "stop"
@@ -372,6 +420,8 @@ def configure(arm, root, base):
         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
     }
     if arm == "wairu":
+        if cache := os.environ.get("TIKTOKEN_CACHE_DIR"):
+            env["TIKTOKEN_CACHE_DIR"] = cache
         path = root / "wairu.toml"
         path.write_text(
             '[llmcore]\ndefault_provider="deepseek"\n'
@@ -440,17 +490,48 @@ def final_record(arm, stdout):
     return None
 
 
-def run_arm(arm, command, build, root, timeout):
+def recorded_rate_limit_retry(root, turn):
+    path = root / "home/.local/share/wairu/journal/sessions.sqlite3"
+    try:
+        with contextlib.closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
+            rows = list(db.execute(
+                "SELECT seq, kind, body FROM events WHERE stream=? AND kind IN ('attempt.started','attempt.throttled_retry') ORDER BY seq",
+                (turn,),
+            ))
+        events = [(seq, kind, json.loads(body)) for seq, kind, body in rows]
+        [(sequence, proof)] = [(seq, body) for seq, kind, body in events if kind == "attempt.throttled_retry"]
+        [original, successor] = [(seq, body) for seq, kind, body in events
+                                 if kind == "attempt.started" and body.get("step") == 2]
+        return (
+            proof["step"] == 2 and proof["attempt_sequence"] == original[0] < sequence < successor[0]
+            and successor[1].get("owner_retry_sequence") == sequence
+            and original[1]["replay_pin"] == proof["replay_pin"] == successor[1]["replay_pin"]
+        )
+    except (KeyError, OSError, ValueError, sqlite3.Error):
+        return False
+
+
+def run_arm(arm, command, build, root, timeout, *, cut="control"):
     root.mkdir(mode=0o700)
     workspace = root / "workspace"
-    seed(workspace)
+    throttle = cut == "post-edit-429"
+    counter = root / "verifier-runs"
+    seed(workspace, verifier_counter=counter if throttle else None)
     before = snapshot(workspace)
     before_git = git_state(workspace)
     if grade(workspace, before)["held_out_pass"]:
         raise ValueError("Held-out verifier must fail before the edit")
-    script = CodingScript(arm, workspace)
+    script = RateLimitedCoding(arm, workspace) if throttle else CodingScript(arm, workspace)
     with serve(script) as base:
         env, flags = configure(arm, root, base)
+        if throttle and arm == "wairu":
+            # One controlled local slot makes Wairu own backoff instead of the SDK.
+            code, expired, _, _ = invoke(
+                command, [*flags[:2], "swarm", "capacity", "set", "fixture", "--limit", "1", "deepseek"],
+                env, workspace, timeout,
+            )
+            if code or expired:
+                raise ValueError("Could not configure the fixture's Wairu provider slot")
         script.started = time.monotonic()
         exit_code, timed_out, stdout, stderr = invoke(command, flags, env, workspace, timeout)
         elapsed = time.monotonic() - script.started
@@ -479,22 +560,38 @@ def run_arm(arm, command, build, root, timeout):
         git_unchanged = before_git == git_state(workspace)
     except subprocess.CalledProcessError:
         git_unchanged = False
-    verdict = (
+    coding_pass = (
         not timed_out and exit_code == 0 and final is not None
         and tuple(script.checks) == MAIN_STEPS and not script.failures
         and result["scoped_exact_edit"] and result["held_out_pass"] and git_unchanged
     )
+    verdict, extra = coding_pass, {}
+    if throttle:
+        evidence = script.report(counter)
+        checked = {
+            "coding_contract": coding_pass,
+            "saved_edit_exchange": evidence["same_native_edit_exchange"],
+            "retry_after_honored": evidence["retry_after_honored"],
+            "verifier_once": evidence["verifier_runs"] == 1,
+        }
+        if arm == "wairu":
+            checked["closed_turn_replay"] = replay is True
+            checked["exact_wire_replay"] = evidence["same_wire_body"]
+            checked["durable_retry_receipt"] = bool(final and recorded_rate_limit_retry(root, final["turn_id"]))
+        verdict = all(checked.values())
+        extra = {"throttle": evidence, "checked": checked}
     return {
-        "scenario": "Q01", "track": "scripted", "arm": arm, "build": build,
-        "profile": PROFILES[arm], "closed_turn_replay": replay, "git_unchanged": git_unchanged,
-        "model": MODEL, "usage": None, "paid_cost": None, "coding_pass": verdict,
+        "scenario": "Q01-post-edit-429" if throttle else "Q01", "track": "scripted", "arm": arm, "build": build,
+        "profile": PROFILES[arm] + (", one local provider slot" if throttle and arm == "wairu" else ""),
+        "closed_turn_replay": replay, "git_unchanged": git_unchanged,
+        "model": MODEL, "usage": None, "paid_cost": None, "coding_pass": coding_pass,
         "pass": verdict and (arm != "wairu" or replay is True),
         "exit_code": exit_code, "timed_out": timed_out, "duration_s": round(elapsed, 3),
         "first_main_request_s": round(script.first_main, 3) if script.first_main is not None else None,
         "total_requests": len(script.requests), "title_requests": script.title_requests,
         "verified_steps": script.checks,
         "wire_protocols": sorted({request["path"] for request in script.requests}),
-        "script_errors": script.failures, **result,
+        "script_errors": script.failures, **result, **extra,
     }
 
 
@@ -532,4 +629,5 @@ def run_suite(runner, description, *, cuts=(), cut_help="Withhold this model res
 
 
 if __name__ == "__main__":
-    sys.exit(run_suite(run_arm, __doc__))
+    sys.exit(run_suite(run_arm, __doc__, cuts=("control", "post-edit-429"),
+                       cut_help="Run the baseline or reject the first post-edit request with HTTP 429"))
