@@ -110,6 +110,10 @@ async def test_composer_can_submit_review_and_decide_exact_pending_request():
         await submit("/allow 99")
         await wait_for(lambda: not host.composer.submission_pending)
         assert not host.pending.done()
+        await submit("/new")
+        await wait_for(lambda: "Press Enter to retry." in backend.plain_text())
+        assert host.composer.value == "/new"
+        assert not host.pending.done()
         await submit("/deny 1")
         await wait_for(lambda: "Denied." in backend.plain_text())
         await submit("second.py")

@@ -727,7 +727,10 @@ def test_provider_key_storage_and_hidden_input_in_terminal(tmp_path, monkeypatch
                 peer.send(b"Check that logout took effect.\r")
                 peer.terminal(b"Provider openai needs a credential")
                 peer.send(b"/new\r")
-                peer.terminal(b"Started a fresh conversation.")
+                started = b"Started a fresh conversation."
+                if peer.terminal(started, b"Press Enter to retry.") != started:
+                    peer.send(b"\r")
+                    peer.terminal(started)
                 peer.send(b"/auth\r")
                 peer.terminal(b"openai \xc2\xb7 missing")
                 peer.send(b"/provider openai\r")

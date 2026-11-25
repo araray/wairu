@@ -728,6 +728,7 @@ class WairuAvui:
             self._start_queue_action(self._queue_prompt, done, draft)
             return
         elif self.turn is not None and not self.turn.done():
+            self.notices.waiting("Turn in progress. Press Enter to retry.")
             done(False, "Turn in progress")
             return
         elif token == "resume-turn" and self._staged_images():
