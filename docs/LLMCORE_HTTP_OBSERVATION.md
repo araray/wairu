@@ -4,7 +4,8 @@ Wairu passes an optional attempt-scoped capture to llmcore. The OpenAI adapter
 observes model requests to Chat Completions and Responses through the OpenAI
 SDK and through the direct HTTP transport. OpenRouter observes Chat Completions
 through those same transports and its own SDK. DeepSeek and Kimi keep their
-native Chat Completions coverage. Each adapter opts into the paths it owns.
+native Chat Completions coverage. Anthropic observes Messages through its SDK
+and direct HTTP transport. Each adapter opts into the paths it owns.
 
 ## Adapter contract
 
@@ -38,11 +39,11 @@ whether a tool step can proceed.
 
 ## Wairu projection
 
-The private request observation may carry the fixed values chat_completions
-or responses. The field is optional so saved captures and older producers
-continue to work. The CLI and terminal trace browser display the endpoint
-family when it is available. The shareable report keeps its existing allowlist
-of lifecycle evidence.
+The private request observation may carry the fixed values
+`chat_completions`, `responses`, or `messages`. The field is optional
+so saved captures and older producers continue to work. The CLI and
+terminal trace browser display the endpoint family when it is available.
+The shareable report keeps its existing allowlist of lifecycle evidence.
 
 Metadata capture retains up to eight exchanges and 24 response progress
 observations per exchange and fingerprints bodies up to 4 MiB. The optional
@@ -53,8 +54,8 @@ explicit opt-in.
 
 ## Verification
 
-The installed CLI fixture suite covers buffered and streamed requests through
-both transports for both endpoint families. It checks that HTTP
+The installed OpenAI fixtures cover buffered and streamed requests through
+both transports for Chat Completions and Responses. They check that HTTP
 evidence survives a process restart, a rejected reasoning effort leaves HTTP
 400 evidence, and an incomplete streamed response cannot authorize an edit.
 The shareable export is checked for the absence of endpoint labels, private
@@ -69,6 +70,27 @@ bytes are arriving preserves the exact response prefix count. The private
 request body is available when retained and the interrupted response has no
 sealed body.
 [Installed OpenRouter fixtures](../tests/integration/test_openrouter_stream_recovery.py)
+
+### Claude Messages
+
+The Anthropic adapter scopes the capture to generation sends. HTTPX and the
+SDK use the same narrow `POST /v1/messages` endpoint matcher. Model listings
+and `/v1/messages/count_tokens` stay outside the model exchange. The SDK
+continues to own retries and each retry has its own exchange within the
+original attempt. [Messages API reference](https://platform.claude.com/docs/en/api/http/messages)
+
+The installed AVUI fixtures cover both transports, including a semantic
+failure when HTTP 200 drains before `message_stop`. That exchange can have
+a confirmed HTTP end while the journaled tool proposal stays pending.
+When Wairu dies while the stream is still open, the trace shows the last
+observed byte count with an unconfirmed end. With private retention opted
+in, the request is available for exact inspection and the response remains
+unsealed. A live caller that closes a traced stream records the close.
+
+Buffered fixtures verify HTTP 400 and an SDK retry after HTTP 503. The
+shareable export includes lifecycle evidence while withholding endpoint
+labels, byte measurements, fingerprints, and body contents.
+[Installed Anthropic fixtures](../tests/integration/test_anthropic_stream_recovery.py)
 
 ## Sustained trace load
 

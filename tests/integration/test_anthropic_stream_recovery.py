@@ -2,15 +2,21 @@
 
 import json
 import sys
+import time
 from functools import partial
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock, Thread
 from types import SimpleNamespace
 
 import pytest
 
 from benchmarks import replacement
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.trace import TraceRecorder, inspect_trace
+from wairu.sessions.trace_bodies import RANGE_LIMIT, inspect_http_body
+from wairu.sessions.trace_export import export_shareable_trace
+from wairu.sessions.trace_http import format_http, inspect_http
 
 MODEL = "claude-sonnet-4-6"
 
@@ -56,15 +62,17 @@ def message_events(answer):
     return events
 
 
+def encode_events(events):
+    return "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+
+
 def completion(body, answer, *, interrupt_edit=False):
     if body.get("stream") is not True:
         raise ValueError("Expected a streaming Messages request")
     events = message_events(answer)
     if interrupt_edit and not isinstance(answer, str) and answer[1] == "edit_file":
         events.pop()
-    return "text/event-stream", "".join(
-        f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
-    )
+    return "text/event-stream", encode_events(events)
 
 
 class MessagesCodingScript(replacement.CodingScript):
@@ -97,6 +105,30 @@ def configure(root, endpoint, transport):
         "[wairu.protocol]\n", "[wairu.protocol]\nstream_tools=true\n",
     ) + '\n[wairu.interactive]\nrecord_turns=true\ntui=true\ntui_backend="avui"\n')
     return env, profile
+
+
+async def local_backend(root, endpoint, transport="httpx"):
+    from llmcore.api import LLMCore
+
+    return await LLMCore.create(config_overrides={
+        "llmcore": {"default_provider": "anthropic", "default_model": MODEL},
+        "providers": {"anthropic": {"base_url": endpoint, "default_model": MODEL, "api_key": replacement.KEY,
+                                    "backend": transport, "capability_lookup": False}},
+        "storage": {"vector": {"type": ""}, "session": {"type": "json", "path": str(root / "sessions")}},
+        "embedding": {"enabled": False},
+    }, env_prefix=None)
+
+
+def buffered_completion(_body, answer):
+    message = message_events(answer)[0]["message"]
+    if isinstance(answer, str):
+        message.update(stop_reason="end_turn", content=[{"type": "text", "text": answer}])
+    else:
+        call_id, name, args = answer
+        message.update(stop_reason="tool_use", content=[
+            *signed_blocks(call_id), {"type": "tool_use", "id": call_id, "name": name, "input": args},
+        ])
+    return "application/json", json.dumps(message)
 
 
 @pytest.mark.parametrize("fault", [None, "missing-stop", "open-block", "late-event", "crossed-delta", "missing-signature"])
@@ -168,7 +200,6 @@ async def test_messages_sse_requires_a_complete_frame_with_matching_type(last_li
 @pytest.mark.parametrize("stream", [False, True])
 async def test_rejected_signed_calls_stay_out_of_the_next_request(tmp_path, stream):
     pytest.importorskip("anthropic")
-    from llmcore.api import LLMCore
     from llmcore.context.tool_feedback import TOOL_PROPOSAL_REJECTION
     from llmcore.models import Tool
 
@@ -178,23 +209,10 @@ async def test_rejected_signed_calls_stay_out_of_the_next_request(tmp_path, stre
     def respond(body, answer):
         if body.get("stream"):
             return completion(body, answer)
-        events = message_events(answer)
-        message = events[0]["message"]
-        message["stop_reason"] = "end_turn" if isinstance(answer, str) else "tool_use"
-        message["content"] = (
-            [{"type": "text", "text": answer}] if isinstance(answer, str)
-            else [*signed_blocks(call[0]), {"type": "tool_use", "id": call[0], "name": call[1], "input": call[2]}]
-        )
-        return "application/json", json.dumps(message)
+        return buffered_completion(body, answer)
 
     with replacement.serve(script, messages=respond) as endpoint:
-        backend = await LLMCore.create(config_overrides={
-            "llmcore": {"default_provider": "anthropic", "default_model": MODEL},
-            "providers": {"anthropic": {"base_url": endpoint, "default_model": MODEL,
-                                        "api_key": replacement.KEY, "backend": "httpx", "capability_lookup": False}},
-            "storage": {"vector": {"type": ""}, "session": {"type": "json", "path": str(tmp_path / "sessions")}},
-            "embedding": {"enabled": False},
-        }, env_prefix=None)
+        backend = await local_backend(tmp_path, endpoint)
         try:
             pin = await backend.get_session_input_pin("rejected")
             key = "1" * 32
@@ -217,6 +235,83 @@ async def test_rejected_signed_calls_stay_out_of_the_next_request(tmp_path, stre
     assert "fixture-signature-" not in repaired and "toolu_declined" not in repaired
 
 
+@pytest.mark.parametrize(("transport", "statuses"), [
+    ("httpx", (200,)), ("httpx", (400,)), ("sdk", (200,)), ("sdk", (400,)), ("sdk", (503, 200)),
+])
+async def test_buffered_messages_trace_records_status_and_separate_sdk_retries(tmp_path, transport, statuses):
+    pytest.importorskip("anthropic")
+    from llmcore.exceptions import ProviderError
+
+    answer = "Buffered fixture answer."
+    failure = {"type": "api_error", "message": "fixture-private-error-detail"}
+    script = SimpleNamespace(lock=Lock(), requests=[], failures=[])
+
+    def reply(_body):
+        status = statuses[len(script.requests) - 1]
+        return replacement.HttpFailure(status, failure) if status >= 400 else answer
+
+    script.answer = reply
+    capture = tmp_path / "buffered.jsonl"
+    with replacement.serve(script, messages=buffered_completion) as endpoint:
+        backend = await local_backend(tmp_path, endpoint, transport)
+        recorder = TraceRecorder(capture, provider_attempts=True, trace_http=True)
+        try:
+            with recorder.attempt(schemas=0, feedback=0, staged=0):
+                options = recorder.provider_options(backend.chat)
+                if statuses[-1] == 400:
+                    with pytest.raises(ProviderError):
+                        await backend.chat("Return the fixture answer.", **options)
+                else:
+                    assert await backend.chat("Return the fixture answer.", **options) == answer
+        finally:
+            await recorder.aclose(0)
+            await backend.close()
+
+    assert not script.failures and [item["path"] for item in script.requests] == ["/v1/messages"] * len(statuses)
+    [attempt] = inspect_trace(capture)["provider_attempts"]
+    assert attempt["outcome"] == ("failed" if statuses[-1] == 400 else "returned")
+    exchanges = attempt["http"]["exchanges"]
+    assert [row["response"]["status_code"] for row in exchanges] == list(statuses)
+    for row, status in zip(exchanges, statuses, strict=True):
+        expected = json.dumps({"error": failure}) if status >= 400 else buffered_completion({}, answer)[1]
+        assert row["request"]["endpoint"] == "messages"
+        assert row["request"]["state"] == "buffered" and row["request"]["byte_count"] > 0
+        assert row["response"]["state"] == "eof" and row["response"]["byte_count"] == len(expected.encode())
+    if len(exchanges) > 1:
+        first, second = exchanges
+        assert first["request"]["fingerprint"] == second["request"]["fingerprint"]
+        assert first["response"]["fingerprint"] != second["response"]["fingerprint"]
+    raw = capture.read_bytes()
+    assert all(value not in raw for value in (replacement.KEY.encode(), answer.encode(), b"fixture-private-error-detail"))
+
+
+@pytest.mark.parametrize("transport", ["sdk", "httpx"])
+async def test_traced_unrecorded_messages_stream_closes_when_its_consumer_leaves(tmp_path, transport):
+    pytest.importorskip("anthropic")
+    answer = "Fixture text before the consumer closes."
+    script = SimpleNamespace(lock=Lock(), requests=[], failures=[], answer=lambda _: answer)
+    capture = tmp_path / "closed-stream.jsonl"
+    with replacement.serve(script, messages=completion) as endpoint:
+        backend = await local_backend(tmp_path, endpoint, transport)
+        recorder = TraceRecorder(capture, provider_attempts=True, trace_http=True)
+        try:
+            with recorder.attempt(schemas=0, feedback=0, staged=0):
+                options = recorder.provider_options(backend.chat)
+                stream = await backend.chat("Return the fixture answer.", stream=True, save_session=False, **options)
+                try:
+                    assert await anext(stream) == answer
+                finally:
+                    await stream.aclose()
+        finally:
+            await recorder.aclose(0)
+            await backend.close()
+
+    [attempt] = inspect_trace(capture)["provider_attempts"]
+    assert attempt["outcome"] == "closed"
+    [exchange] = attempt["http"]["exchanges"]
+    assert exchange["response"]["state"] == "closed" and exchange["response"]["byte_count"] > 0
+
+
 @pytest.mark.parametrize("transport", ["sdk", "httpx"])
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_installed_messages_stream_preserves_the_native_edit_boundary(tmp_path, monkeypatch, transport, interrupted):
@@ -233,16 +328,27 @@ def test_installed_messages_stream_preserves_the_native_edit_boundary(tmp_path, 
     executions = workspace / "verifier-count"
     replacement.seed(workspace, verifier_counter=executions)
     script = MessagesCodingScript("wairu", workspace)
+    captures = tmp_path / "traces"
+    captures.mkdir()
     with replacement.serve(script, messages=partial(completion, interrupt_edit=interrupted)) as endpoint:
         env, profile = configure(tmp_path, endpoint, transport)
         command = [str(entry), "--config", str(profile)]
-        with Peer([*command, "run", "--session", "owner"], env, workspace, 90, tmp_path / "first.log") as peer:
+        first = [*command, "run", "--session", "owner", "--trace-dir", str(captures), "--trace-http"]
+        with Peer(first, env, workspace, 90, tmp_path / "first.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(f"/model anthropic:{MODEL} --effort high\r".encode())
             peer.terminal(b"Route selected")
             peer.send(replacement.PROMPT.encode() + b"\r")
             peer.terminal(b"provider_outcome_unknown" if interrupted else b"/allow 1")
             assert len(script.requests) == 2 and (workspace / "quote.py").read_text() == replacement.ORIGINAL
+            [capture] = captures.glob("*.jsonl")
+            deadline = time.monotonic() + 5
+            while True:
+                observed = inspect_trace(capture)["provider_attempts"]
+                if len(observed) == 2 and observed[1]["finished"]:
+                    break
+                assert peer.process.poll() is None and time.monotonic() < deadline
+                time.sleep(0.01)
             peer.kill()
         with Peer([*command, "--resume", "owner"], env, workspace, 90, tmp_path / "resume.log") as peer:
             peer.terminal(b"provider_outcome_unknown" if interrupted else b"/allow 1")
@@ -261,6 +367,27 @@ def test_installed_messages_stream_preserves_the_native_edit_boundary(tmp_path, 
     assert [request["path"] for request in script.requests] == ["/v1/messages"] * (2 if interrupted else 4)
     assert all(b"fixture-signature-" not in log.read_bytes() and b"fixture-redacted-" not in log.read_bytes()
                for log in tmp_path.glob("*.log"))
+    [capture] = captures.glob("*.jsonl")
+    raw = capture.read_bytes()
+    assert all(value not in raw for value in (
+        b"fixture-signature-", b"fixture-redacted-", replacement.KEY.encode(), b"/v1/messages",
+    ))
+    report = inspect_trace(capture)
+    assert len(report["provider_attempts"]) == 2
+    for number, (call_id, (name, args)) in enumerate(zip(script.call_ids[:2], script.steps[:2], strict=True), 1):
+        observed = inspect_http(report, str(number))
+        [exchange] = observed["exchanges"]
+        _, response = completion({"stream": True}, (call_id, name, args), interrupt_edit=interrupted)
+        assert exchange["request"]["endpoint"] == "messages" and exchange["request"]["byte_count"] > 0
+        assert exchange["response"]["status_code"] == 200
+        assert exchange["response"]["state"] in ("eof", "closed")
+        assert exchange["response"]["byte_count"] == len(response.encode())
+        assert "HTTP 200 · Messages" in format_http(observed)
+    assert report["provider_attempts"][1]["outcome"] == ("failed" if interrupted else "returned")
+
+    portable = tmp_path / "shareable.json"
+    export_shareable_trace(capture, portable)
+    assert all(value not in portable.read_bytes() for value in (b'"endpoint"', b'"byte_count"', b'"fingerprint"'))
     journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
     [turn] = journal.streams(str(workspace), "coding")
     events = journal.events(str(workspace), "coding", turn["id"])
@@ -275,3 +402,103 @@ def test_installed_messages_stream_preserves_the_native_edit_boundary(tmp_path, 
         assert [step["stream_finish_reason"] for step in settled] == ["tool_calls"] * 3 + ["stop"]
         assert script.checks == list(replacement.MAIN_STEPS)
         assert executions.read_text().splitlines() == ["verified"]
+
+
+@pytest.mark.parametrize("transport", ["sdk", "httpx"])
+def test_messages_trace_keeps_only_a_proven_prefix_after_process_loss(tmp_path, monkeypatch, transport):
+    pytest.importorskip("anthropic")
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    answer = "Receiving the Claude response."
+    events = message_events(answer)
+    prefix, rest = encode_events(events[:3]).encode(), encode_events(events[3:]).encode()
+    release = Event()
+    model_requests = []
+    token_counts = []
+
+    class HeldResponse(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            data = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path == "/v1/messages/count_tokens":
+                token_counts.append(self.path)
+                body, mime = b'{"input_tokens":20}', "application/json"
+                size = len(body)
+            elif self.path == "/v1/messages":
+                model_requests.append(data)
+                body, mime = prefix, "text/event-stream"
+                size = len(prefix) + len(rest)
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(size))
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+            if self.path == "/v1/messages":
+                release.wait(30)
+
+    workspace = tmp_path / "checkout"
+    replacement.seed(workspace)
+    captures = tmp_path / "traces"
+    captures.mkdir()
+    with ThreadingHTTPServer(("127.0.0.1", 0), HeldResponse) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.start()
+        try:
+            env, profile = configure(tmp_path, f"http://127.0.0.1:{server.server_port}", transport)
+            command = [
+                str(entry), "--config", str(profile), "run", "--session", "owner", "--provider", "anthropic",
+                "--model", MODEL, "--trace-dir", str(captures), "--trace-http-bodies", "2",
+            ]
+            with monkeypatch.context() as environment, Peer(
+                command, env, workspace, 60, tmp_path / "held.log",
+            ) as peer:
+                environment.chdir(workspace)
+                environment.setenv("HOME", env["HOME"])
+                environment.setenv("XDG_DATA_HOME", env["XDG_DATA_HOME"])
+                peer.terminal(b"Enter sends")
+                peer.send(replacement.PROMPT.encode() + b"\r")
+                peer.terminal(answer.encode())
+                [capture] = captures.glob("*.jsonl")
+                deadline = time.monotonic() + 5
+                while True:
+                    report = inspect_trace(capture)
+                    if report["provider_attempts"]:
+                        exchanges = inspect_http(report, "1")["exchanges"]
+                        if (exchanges and exchanges[0]["samples"]
+                                and inspect_http_body(capture, "1", 1, "request")["state"] == "complete"):
+                            break
+                    assert peer.process.poll() is None and time.monotonic() < deadline
+                    time.sleep(0.01)
+                peer.kill()
+                [request] = model_requests
+                report = inspect_trace(capture)
+                assert not report["closed"] and token_counts
+                [exchange] = inspect_http(report, "1")["exchanges"]
+                assert exchange["request"]["endpoint"] == "messages"
+                assert exchange["request"]["byte_count"] == len(request)
+                assert exchange["response"]["status_code"] == 200 and exchange["response"]["state"] == "unconfirmed"
+                assert exchange["response"]["byte_count"] == len(prefix) and "fingerprint" not in exchange["response"]
+
+                saved = inspect_http_body(capture, "1", 1, "request")
+                assert saved["state"] == "complete" and saved["retained"] == len(request)
+                for offset in range(0, len(request), RANGE_LIMIT):
+                    output = tmp_path / f"request-{offset}.json"
+                    inspect_http_body(capture, "1", 1, "request", output=output, offset=offset)
+                    assert output.read_bytes() == request[offset:offset + RANGE_LIMIT]
+                assert replacement.KEY.encode() not in request
+                assert inspect_http_body(capture, "1", 1, "response")["state"] == "unsealed"
+        finally:
+            release.set()
+            server.shutdown()
+            thread.join()
