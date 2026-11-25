@@ -229,9 +229,11 @@ class REPLSession:
         trace_http_bodies: int | None = None,
         trace_worker_http_bodies: int | None = None,
         startup_route: Optional["StartupRoute"] = None,
+        provider_keys: SessionProviderKeys | None = None,
     ):
         self.config_path = config_path
-        self._session_provider_keys = SessionProviderKeys()
+        self._owns_provider_keys = provider_keys is None
+        self._session_provider_keys = provider_keys if provider_keys is not None else SessionProviderKeys()
         self.provider = provider
         self.model = model
         saved_route = (resume_turn.opened.get("options") or {}) if resume_turn is not None else {}
@@ -3079,7 +3081,8 @@ class REPLSession:
                 logger.debug(f"Error closing LLMCore (safe to ignore): {e}")
             self._llmcore = None
 
-        self._session_provider_keys.clear()
+        if self._owns_provider_keys:
+            self._session_provider_keys.clear()
         self._running = False
         self._initialized = False
 

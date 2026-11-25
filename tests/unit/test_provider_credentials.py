@@ -132,6 +132,34 @@ def test_resolver_preserves_environment_and_rejects_changed_destination(vault, m
     assert len(vault.reads) == reads
 
 
+@pytest.mark.parametrize("startup_fails", [False, True])
+async def test_terminal_key_store_is_shared_until_the_launcher_exits(monkeypatch, startup_fails):
+    from wairu.cli.commands import run
+    from wairu.sessions.session_history import SessionSelection
+
+    binding = credentials._binding("openai", "openai", {})
+    seen = []
+
+    async def open_conversation(*, provider_keys, **options):
+        seen.append(provider_keys)
+        if len(seen) == 1:
+            assert not provider_keys.has(binding)
+            provider_keys.put(binding, "fixture-key")
+            return SessionSelection("second", "saved-turn")
+        assert provider_keys is seen[0] and provider_keys.has(binding)
+        assert options["session_id"] == "second" and options["resume_turn"] == "saved-turn"
+        if startup_fails:
+            raise RuntimeError("Fixture startup failed")
+
+    monkeypatch.setattr(run, "_run_interactive", open_conversation)
+    if startup_fails:
+        with pytest.raises(RuntimeError, match="Fixture startup failed"):
+            await run._run_conversations()
+    else:
+        await run._run_conversations()
+    assert len(seen) == 2 and not seen[0].has(binding)
+
+
 @pytest.mark.asyncio
 async def test_session_key_is_destination_bound_and_visible_without_vault_access(vault, session, monkeypatch):
     session._session_provider_keys = credentials.SessionProviderKeys()

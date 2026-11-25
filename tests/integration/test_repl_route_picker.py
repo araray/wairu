@@ -459,7 +459,7 @@ def test_provider_key_storage_and_hidden_input_in_terminal(tmp_path, monkeypatch
         "vault = FakeKeyring(); credentials.SecretServiceKeyring = lambda: vault; main()"
     ), "--config", str(profile), "run", "--engine", "lite", "--provider", "offline-startup"]
     if backend == "avui":
-        command.extend(["--tui-backend", "avui"])
+        command.extend(["--tui-backend", "avui", "--session", "owner", "--record-turns"])
     ready = b"wairu [" if backend == "classic" else b"Enter sends"
     key = b"fixture-terminal-private-key"
     transcript = tmp_path / "terminal.log"
@@ -472,7 +472,7 @@ def test_provider_key_storage_and_hidden_input_in_terminal(tmp_path, monkeypatch
             '[storage.vector]\ntype=""\n[storage.session]\ntype="json"\n'
             f'path={json.dumps(str(tmp_path / "sessions"))}\n[embedding]\nenabled=false\n'
         )
-        with Peer(command, env, tmp_path, 45, transcript) as peer:
+        with Peer(command, env, tmp_path, 90, transcript) as peer:
             peer.terminal(ready)
             peer.send(b"/provider openai\r")
             peer.terminal(b"Keyring")
@@ -492,12 +492,32 @@ def test_provider_key_storage_and_hidden_input_in_terminal(tmp_path, monkeypatch
             peer.terminal(b"openai \xc2\xb7 saved" if backend == "classic" else b"openai \xc2\xb7 session key")
             peer.send(b"Check the private provider route.\r")
             peer.terminal(b"Wairu route verified.")
+            if backend == "avui":
+                peer.terminal(b"turn 1")
+                peer.send(b"/new\r")
+                peer.terminal(b"Started a fresh conversation.")
+                peer.send(b"Check the new conversation.\r")
+                peer.terminal(b"Wairu route verified.")
+                peer.terminal(b"turn 1")
+                peer.send(b"/resume owner\r")
+                peer.terminal(b"Reopening recorded turn")
+                peer.terminal(b"Wairu route verified.")
+                assert len(authorization) == 2
+                peer.send(b"Check the reopened conversation.\r")
+                peer.terminal(b"turn 2")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
+        if backend == "avui":
+            with Peer(command, env, tmp_path, 45, tmp_path / "restarted.log") as peer:
+                peer.terminal(ready)
+                peer.send(b"/auth\r")
+                peer.terminal(b"openai \xc2\xb7 missing")
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
 
-    assert authorization == ["Bearer " + key.decode()]
+    assert authorization == ["Bearer " + key.decode()] * (3 if backend == "avui" else 1)
     assert not fake.failures
-    assert all(key not in path.read_bytes() for path in (*tmp_path.rglob("*.toml"), transcript))
+    assert all(key not in path.read_bytes() for path in tmp_path.rglob("*") if path.is_file() and not path.is_symlink())
 
 
 @pytest.mark.parametrize("record", [False, True])

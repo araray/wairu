@@ -26,6 +26,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.text import Text
 
+from wairu.credentials import SessionProviderKeys
 from wairu.exceptions import ConfigurationError, SessionError
 from wairu.repl.session import FreshConversation, REPLSession, normalize_engine
 from wairu.sessions.session_history import SessionSelection
@@ -210,18 +211,22 @@ def run_command(
 
 async def _run_conversations(**options) -> None:
     launch_route = {key: options.get(key) for key in ("provider", "model", "persona")}
-    while True:
-        selection = await _run_interactive(**options)
-        if isinstance(selection, FreshConversation):
-            options.update(session_id=None, resume_turn=None, fresh=selection)
-            continue
-        if not isinstance(selection, SessionSelection):
-            return
-        options.pop("fresh", None)
-        options.update(session_id=selection.session_id, resume_turn=selection.turn_id, record_turns=True,
-                       engine="lite", provider=None, model=None, persona=None, budget=None, pool=None)
-        if selection.turn_id is None:
-            options.update(launch_route)
+    provider_keys = SessionProviderKeys()
+    try:
+        while True:
+            selection = await _run_interactive(**options, provider_keys=provider_keys)
+            if isinstance(selection, FreshConversation):
+                options.update(session_id=None, resume_turn=None, fresh=selection)
+                continue
+            if not isinstance(selection, SessionSelection):
+                return
+            options.pop("fresh", None)
+            options.update(session_id=selection.session_id, resume_turn=selection.turn_id, record_turns=True,
+                           engine="lite", provider=None, model=None, persona=None, budget=None, pool=None)
+            if selection.turn_id is None:
+                options.update(launch_route)
+    finally:
+        provider_keys.clear()
 
 
 async def _run_interactive(
@@ -246,6 +251,7 @@ async def _run_interactive(
     trace_http_bodies: int | None = None,
     trace_worker_http_bodies: int | None = None,
     fresh: FreshConversation | None = None,
+    provider_keys: SessionProviderKeys | None = None,
 ) -> SessionSelection | FreshConversation | None:
     """
     Run the interactive session.
@@ -370,6 +376,7 @@ async def _run_interactive(
         router_enabled=router_enabled,
         persona=persona,
         engine=engine,
+        provider_keys=provider_keys,
         **({"startup_route": startup_route} if startup_route else {}),
         **({"record_turns": True} if record_turns else {}),
         **({"resume_turn": receipts} if receipts else {}),

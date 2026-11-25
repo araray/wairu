@@ -3635,9 +3635,10 @@ saved effort, startup uses the configured route and explains why.
 opens hidden key input. On Linux, Wairu saves it in the OS Secret Service
 vault. When the picker needs a key and the vault is unavailable or the saved
 key is locked, it offers hidden input for this interactive session. Use
-`/auth session openai` to choose that option directly. Wairu keeps that key
-in memory, bound to the configured provider and destination. Commands Wairu
-launches do not inherit the key. Exported or configured keys retain precedence.
+`/auth session openai` to choose that option directly. The key stays in memory
+until this Wairu launch exits, including across `/new` and `/resume`. It is
+bound to the configured provider and destination. Exported or configured keys
+take precedence. Wairu passes the in-memory key directly to the provider client.
 
 `/logout openai` removes the vault entry. Reopen Wairu to replace a key
 already held by an authenticated client.

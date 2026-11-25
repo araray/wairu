@@ -82,7 +82,7 @@ class _Binding:
 
 
 class SessionProviderKeys:
-    """Process-local credentials bound to the same destination as vault entries."""
+    """In-memory terminal credentials bound to the same destination as vault entries."""
 
     def __init__(self) -> None:
         self._keys: dict[str, tuple[str, str]] = {}
