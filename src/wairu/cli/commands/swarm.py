@@ -19,6 +19,7 @@ from wairu.sessions.swarm_addresses import (
 from wairu.sessions.swarm_broadcast import broadcast_message, read_broadcast
 from wairu.sessions.swarm_continuations import WorkerAddress
 from wairu.sessions.swarm_control import request_member_stop, request_worker_stop
+from wairu.sessions.swarm_follow_up import bind_operator_follow, follow_arguments
 from wairu.sessions.swarm_inbox import read_message, submit_message
 from wairu.sessions.swarm_peer_groups import (
     create_peer_group,
@@ -34,7 +35,6 @@ from wairu.sessions.swarm_retry import batch_retries, read_retry, request_retry
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.swarm_submissions import (
     OperatorSubmission,
-    bind_operator_follow,
     bootstrap_route,
     continuation_routes,
     fresh_routes,
@@ -196,7 +196,10 @@ def run_swarm(
             binding = {"batch": batch, "sha256": expected_submission}
             payload = ProcessJobs(journal, workspace, local_owner).swarm_input(local_job, binding=binding)
             args = validate_submission(payload)
-            submission = OperatorSubmission.bind(workspace, request_id, args, budget)
+            if "resume_agent_ids" in args:
+                budget, submission = bind_operator_follow(journal, workspace, args, request_id)
+            else:
+                submission = OperatorSubmission.bind(workspace, request_id, args, budget)
             if submission.sha256 != expected_submission:
                 raise ValueError("The inline swarm assignments differ from the original launch")
         elif manifest is not None:
@@ -220,9 +223,7 @@ def follow_worker(
     """Give one saved operator reviewer a new assignment under its original grant."""
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
-        args = validate_submission({
-            "description": "Follow up with a saved reviewer", "resume_agent_ids": {worker: instruction},
-        })
+        args = follow_arguments(worker, instruction)
         budget, submission = bind_operator_follow(journal, workspace, args, request_id)
         report = _submit_operator(ctx, journal, workspace, args, budget, request_id, submission=submission)
     except (ValueError, OSError, sqlite3.Error) as exc:

@@ -1291,6 +1291,12 @@ wairu swarm follow "$agent_id" "Recheck the regression against the latest test o
 
 The worker keeps its saved history, role, route, and existing budget. Use
 `--request-id UUID` to reopen the same follow-up receipt on a repeated invocation.
+In AVUI or the plain terminal, `/swarm result BATCH_ID MEMBER` supplies the
+stable reviewer ID. Run `/swarm follow WORKER "INSTRUCTION"` to start a
+background follow-up from that reviewer's latest settled result. The follow-up
+uses the original spending budget even if the parent chat has another one.
+If another follow-up has already advanced the reviewer, the queued job stops
+before sending the instruction. Inspect that job with `/jobs read JOB_ID stderr`.
 Use `resume_agent_ids` in a fresh manifest to follow up with several reviewers
 or mix them with new assignments.
 

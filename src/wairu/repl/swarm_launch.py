@@ -13,6 +13,7 @@ from llmcore.exceptions import LLMCoreError
 
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.process_jobs import ProcessJobs
+from wairu.sessions.swarm_follow_up import bind_operator_follow, follow_arguments
 from wairu.sessions.swarm_submissions import (
     OperatorSubmission,
     operator_manifest,
@@ -26,6 +27,10 @@ async def operator_swarm_command(session, action: str, arguments: str) -> str:
         return await asyncio.to_thread(
             launch_operator_swarm, arguments, owner=session.session_id, config_path=session.config_path,
             inherited_budget=session._recorded_budget, default_route=_conversation_route(session),
+        )
+    if action == "follow":
+        return await asyncio.to_thread(
+            follow_operator_swarm, arguments, owner=session.session_id, config_path=session.config_path,
         )
     from wairu.sessions.swarm_view import swarm_batch_report
 
@@ -65,11 +70,27 @@ def _inline_submission(flags, default_route):
     return validate_submission(args, preset=flags.preset)
 
 
+def _request_id(value):
+    try:
+        return UUID(value).hex if value is not None else uuid4().hex
+    except ValueError:
+        raise ValueError("Use a UUID for --request-id.") from None
+
+
+def follow_operator_swarm(arguments: str, *, owner: str, config_path) -> str:
+    usage = 'Use /swarm follow WORKER "INSTRUCTION" [--request-id UUID].'
+    fields = shlex.split(arguments)
+    if not (len(fields) == 2 or (len(fields) == 4 and fields[2] == "--request-id")):
+        raise ValueError(usage)
+    request = _request_id(fields[3] if len(fields) == 4 else None)
+    args = follow_arguments(*fields[:2])
+    jobs = ProcessJobs(default_journal(), Path.cwd(), owner)
+    budget, submission = bind_operator_follow(jobs.session_journal, jobs.workspace, args, request)
+    return _queue_operator_swarm(jobs, args, request, submission, config_path=config_path, budget=budget)
+
+
 def launch_operator_swarm(arguments: str, *, owner: str, config_path, inherited_budget: str | None,
                           default_route: str | None = None) -> str:
-    from wairu.config import llmcore_config_path
-    from wairu.plugins.swarm import GENERATION_SECONDS
-
     usage = ('Use /swarm launch --task "PROMPT" --task "PROMPT" [--model INSTANCE:MODEL ...] [--role ROLE], '
              'or /swarm launch --manifest PATH. Both accept --budget ID, --preset NAME and --request-id UUID.')
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
@@ -85,10 +106,7 @@ def launch_operator_swarm(arguments: str, *, owner: str, config_path, inherited_
     if (rest or manifest_selected == bool(flags.task)
             or (manifest_selected and (not flags.manifest or flags.model or flags.role is not None))):
         raise ValueError(usage)
-    try:
-        request = UUID(flags.request_id).hex if flags.request_id is not None else uuid4().hex
-    except ValueError:
-        raise ValueError("Use a UUID for --request-id.") from None
+    request = _request_id(flags.request_id)
     budget = flags.budget or inherited_budget
     path = None
     if flags.manifest:
@@ -98,27 +116,35 @@ def launch_operator_swarm(arguments: str, *, owner: str, config_path, inherited_
         args = read_submission(path, preset=flags.preset)
     else:
         args = _inline_submission(flags, default_route)
-    workspace, journal = str(Path.cwd().resolve()), default_journal()
-    submission = OperatorSubmission.bind(workspace, request, args, budget)
+    jobs = ProcessJobs(default_journal(), Path.cwd(), owner)
+    submission = OperatorSubmission.bind(jobs.workspace, request, args, budget)
+    return _queue_operator_swarm(jobs, args, request, submission, config_path=config_path, budget=budget,
+                                 path=path, preset=flags.preset)
+
+
+def _queue_operator_swarm(jobs, args, request, submission, *, config_path, budget, path=None, preset=None):
+    from wairu.config import llmcore_config_path
+    from wairu.plugins.swarm import GENERATION_SECONDS
+
     batch = submission.batch
-    if operator_manifest(journal, workspace, batch, submission=submission):
+    if operator_manifest(jobs.session_journal, jobs.workspace, batch, submission=submission):
         return f"Swarm {batch} is already admitted. Use /swarm status {batch}."
 
     argv = [sys.executable, "-P", "-c", "from wairu.cli.main import main; main()"]
     if profile := llmcore_config_path(config_path):
         argv.extend(("--config", str(Path(profile).resolve())))
     argv.extend(("swarm", "run"))
-    job_id = contract_digest({"workspace": workspace, "owner": owner, "swarm_request": request})[:32]
+    job_id = contract_digest({"workspace": jobs.workspace, "owner": jobs.owner, "swarm_request": request})[:32]
     if path is None:
-        argv.extend((f"--local-job={job_id}", f"--local-owner={owner}"))
+        argv.extend((f"--local-job={job_id}", f"--local-owner={jobs.owner}"))
     else:
         argv.append(f"--manifest={path}")
     argv.extend((f"--request-id={request}", f"--expected-submission={submission.sha256}"))
-    if path is not None and flags.preset is not None:
-        argv.append(f"--preset={flags.preset}")
+    if path is not None and preset is not None:
+        argv.append(f"--preset={preset}")
     if budget is not None:
         argv.append(f"--budget={budget}")
-    job = ProcessJobs(journal, workspace, owner).start(
+    job = jobs.start(
         argv, label=f"Swarm review {batch}", timeout_seconds=GENERATION_SECONDS + 120, job_id=job_id,
         swarm_review={"batch": batch, "sha256": submission.sha256}, swarm_input=args if path is None else None,
     )

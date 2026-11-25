@@ -1135,10 +1135,12 @@ class LocalSwarm:
                     routes = prior_routes + (routes or [None] * len(items))
                     items = prior_items + items
                     prompts = list(requests.values()) + prompts
+                if (_operator_submission
+                        and (_operator_submission.source_pins is not None or _operator_submission.destinations is not None)
+                        and continued_source_pins(sources) != (_operator_submission.source_pins or [])):
+                    raise ValueError("A reviewer changed after the follow-up was approved")
                 if _operator_submission and _operator_submission.destinations is not None:
                     destinations = _operator_submission.destinations
-                    if continued_source_pins(sources) != (_operator_submission.source_pins or []):
-                        raise ValueError("A reviewer changed after the follow-up was approved")
                     if (any(not isinstance(route, MemberRoute) for route in routes)
                             or {route.grant for route in routes} != destinations.keys()
                             or (_operator_route_pins is not None and any(

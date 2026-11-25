@@ -1678,6 +1678,7 @@ class REPLCommandHandler:
             "Review with parallel workers in one turn. /swarm TASK\n"
             "/swarm launch --manifest PATH [--budget ID] [--preset NAME] [--request-id UUID]\n"
             '/swarm launch --task "PROMPT" --task "PROMPT" [--model INSTANCE:MODEL ...] [--role ROLE]\n'
+            '/swarm follow WORKER "INSTRUCTION" [--request-id UUID]\n'
             "/swarm status [BATCH] | result BATCH MEMBER [--generation N]\n"
             "/swarm usage BATCH [--member N] [--generation G] [--attempts]\n"
             "/swarm timeline BATCH [--member N] [--capture FILE ...]\n"
@@ -1693,14 +1694,15 @@ class REPLCommandHandler:
             "/swarm resume BATCH [--member N] [--generation G] [--retry-unknown]\n"
             "/swarm recover BATCH --generation G [--member N] [--retry-unknown] [--restart]"
         ),
-        options=("address", "broadcast", "launch", "lineage", "off", "on", "presets", "recover", "result", "resume",
+        options=("address", "broadcast", "follow", "launch", "lineage", "off", "on", "presets", "recover", "result", "resume",
                  "roles", "status", "steer", "stop", "task", "timeline", "tree", "usage"),
     )
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
         choice = args.strip().lower()
         fields = args.strip().split(maxsplit=1)
-        if choice.split()[:1] in (["launch"], ["result"]) or (len(fields) == 2 and fields[0].lower() == "status"):
+        if fields and (fields[0].lower() in {"launch", "follow", "result"}
+                       or (len(fields) == 2 and fields[0].lower() == "status")):
             from wairu.repl.swarm_launch import operator_swarm_command
 
             try:

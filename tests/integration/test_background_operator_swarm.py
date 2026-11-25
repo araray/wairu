@@ -16,12 +16,12 @@ import pytest
 
 from benchmarks import replacement
 from tests.integration.test_repl_route_picker import Script
-from wairu.repl.swarm_launch import launch_operator_swarm
+from wairu.repl.swarm_launch import follow_operator_swarm, launch_operator_swarm
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.process_jobs import JobError, ProcessJobs
 from wairu.sessions.swarm_job_results import wait_for_swarm
 from wairu.sessions.swarm_receipts import read_swarm
-from wairu.sessions.swarm_submissions import OperatorSubmission, read_submission
+from wairu.sessions.swarm_submissions import OperatorSubmission, operator_manifest, read_submission
 
 
 @pytest.mark.parametrize("inline", [False, True], ids=["manifest", "inline"])
@@ -38,6 +38,8 @@ def test_avui_background_swarm_transfers_no_parent_context_and_survives_quit(tmp
     operator_prompt = "Keep working independently in this conversation."
     fast_result = "Fast reviewer completed its assigned check."
     slow_result = "Slow reviewer completed its assigned check."
+    follow_instruction = "Explain your earlier finding."
+    follow_result = "Fast reviewer retained its earlier finding."
     independent_line = "The parent inspected this file while the slow reviewer was active."
     parent_wait = {}
 
@@ -71,10 +73,13 @@ def test_avui_background_swarm_transfers_no_parent_context_and_survives_quit(tmp
             names = {schema["function"]["name"] for schema in body.get("tools", [])}
             if not names or names - {"list_dir", "grep", "glob", "read_file", "read_file_lines"}:
                 raise ValueError("Detached workers require the scoped reader catalog")
+            if isinstance(request, str) and request.endswith(follow_instruction):
+                assert fast_result in json.dumps(messages) and slow_result not in json.dumps(messages)
+                return follow_result + " GOAL_COMPLETE"
             if "slow-check" in request:
                 def hold():
                     held.set()
-                    if not release.wait(45):
+                    if not release.wait(100):
                         raise ValueError("Slow fixture was never released")
                     return slow_result + " GOAL_COMPLETE"
 
@@ -106,7 +111,7 @@ def test_avui_background_swarm_transfers_no_parent_context_and_survives_quit(tmp
         jobs = ProcessJobs(journal, workspace, "owner")
         command = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--session", "owner", "--record-turns"]
         launch = f"/swarm launch {arguments} --request-id {request}\r".encode()
-        with Peer([*command, "--tui-backend", "avui"], env, tmp_path, 70, tmp_path / "launch.log") as peer:
+        with Peer([*command, "--tui-backend", "avui"], env, tmp_path, 105, tmp_path / "launch.log") as peer:
             try:
                 peer.terminal(b"Enter sends")
                 peer.send((parent_context + "\r").encode())
@@ -151,6 +156,48 @@ def test_avui_background_swarm_transfers_no_parent_context_and_survives_quit(tmp
                 [wait] = [event for event in events if event["kind"] == "effect.started"
                           and event["body"]["call_id"] == "review-ready"]
                 assert isinstance(wait["body"]["proof"]["job_wait_until"], float)
+                if inline:
+                    worker = f"{batch}/1"
+                    stale = {}
+
+                    def capture_job(store, argv, **options):
+                        stale.update(argv=argv, options=options)
+                        return {"job_id": options["job_id"]}
+
+                    with monkeypatch.context() as mock:
+                        mock.chdir(tmp_path)
+                        mock.setenv("HOME", env["HOME"])
+                        mock.setattr(ProcessJobs, "start", capture_job)
+                        follow_operator_swarm(f"{worker} 'Obsolete follow-up'", owner="owner", config_path=profile)
+
+                    follow_request = uuid4().hex
+                    follow_batch = OperatorSubmission.bind(workspace, follow_request, {}, None).batch
+                    command_text = f'/swarm follow {worker} "{follow_instruction}" --request-id {follow_request}\r'
+                    peer.send(command_text.encode())
+                    peer.terminal(f"Background swarm {follow_batch}".encode())
+                    follow_job = next(row for row in jobs.list() if row["swarm_batch"] == follow_batch)
+                    deadline = time.monotonic() + 15
+                    while jobs.inspect(follow_job["id"])["state"] in {"queued", "running"}:
+                        assert time.monotonic() < deadline, script.failures
+                        time.sleep(.025)
+                    saved = read_swarm(journal, workspace, follow_batch)["members"][0]
+                    assert saved["agent_id"] == worker and saved["result"]["summary"] == follow_result
+                    opening = operator_manifest(journal, workspace, follow_batch)
+                    [pin] = opening["operator_submission"]["source_pins"]
+                    assert pin["source_id"] == worker and pin["generation"] == 1
+                    peer.send(command_text.encode())
+                    peer.terminal(b"is already admitted")
+
+                    with monkeypatch.context() as mock:
+                        mock.setattr("wairu.sessions.process_jobs.subprocess.Popen",
+                                     lambda *_a, **_kw: SimpleNamespace(wait=lambda: None))
+                        jobs.start(stale["argv"], **stale["options"])
+                    old_job = stale["options"]["job_id"]
+                    assert jobs.begin(old_job) is not None
+                    result = subprocess.run(stale["argv"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15)
+                    assert result.returncode == 2 and "differ from the original launch" in " ".join(result.stderr.split())
+                    jobs.finish(old_job, "exited", returncode=result.returncode)
+                    assert operator_manifest(journal, workspace, stale["options"]["swarm_review"]["batch"]) is None
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
                 assert jobs.inspect(job["id"])["state"] == "running"
@@ -172,7 +219,7 @@ def test_avui_background_swarm_transfers_no_parent_context_and_survives_quit(tmp
             peer.terminal(b"wairu [")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
-    assert len(script.requests) == 6 and not script.failures
+    assert len(script.requests) == (7 if inline else 6) and not script.failures
 
 
 @pytest.mark.parametrize("inline", [False, True], ids=["manifest", "inline"])

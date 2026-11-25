@@ -217,7 +217,11 @@ def swarm_batch_report(action: str, arguments: str) -> str:
         raise ValueError("This member has no receipt in the requested generation.")
     title = f"Member {ordinal} · generation {attempt.get('generation', 1)} · {attempt['state']}"
     details = _summary(attempt) if attempt.get("result") else "No worker result recorded."
-    return clip_swarm_text("\n".join(filter(None, (title, _read_detail(batch, attempt, ordinal), details))), 4096)
+    follow = None
+    if (roster.get("submission") == "operator" and (member.get("result") or {}).get("transcript")
+            and member["state"] in {"completed", "failed"} and not member.get("stop_requested_at")):
+        follow = f'/swarm follow {member["agent_id"]} "INSTRUCTION"'
+    return clip_swarm_text("\n".join(filter(None, (title, follow, _read_detail(batch, attempt, ordinal), details))), 4096)
 
 
 def _node(identity, label, state, detail, *, parent=None):
