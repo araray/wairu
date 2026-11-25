@@ -78,6 +78,7 @@ from wairu.tui.components import (
 )
 
 if TYPE_CHECKING:
+    from wairu.config.resolver import EffectiveConfig
     from wairu.repl.route_picker import RouteChoice
     from wairu.repl.startup_route import StartupRoute
     from wairu.sessions.session_history import SessionSelection
@@ -290,6 +291,7 @@ class REPLSession:
         self._llmcore: Optional[Any] = None  # LLMCore instance (handles confy config)
         self._model_catalogs = {}
         self._config: Optional[Any] = None
+        self._config_snapshot: EffectiveConfig | None = None
         self._agent_state: Optional[Any] = None
         self._goal_manager: Optional[Any] = None
         self._command_handler: Optional[REPLCommandHandler] = None
@@ -3299,7 +3301,8 @@ class REPLSession:
         # overlaid with the explicit --config file, or with the user config
         # (~/.config/wairu/config.toml — created by `wairu init`) when no
         # --config was given, so the REPL honors the same settings as fly.
-        self._config = await asyncio.to_thread(self._read_effective_config)
+        self._config_snapshot = await asyncio.to_thread(self._read_effective_config)
+        self._config = self._config_snapshot.values
 
         # W0: build the shared Grimoire control plane BEFORE llmcore so the
         # composed instance can be handed to LLMCore.create.  Deliberately
@@ -3437,10 +3440,10 @@ class REPLSession:
             return not compatible_provider_needs_key(self._llmcore.get_provider(provider))
         return False
 
-    def _read_effective_config(self) -> dict[str, Any]:
+    def _read_effective_config(self) -> "EffectiveConfig":
         from wairu.config.resolver import resolve_config
 
-        return resolve_config(self.config_path, scope="runtime").values
+        return resolve_config(self.config_path, scope="runtime", track_provenance=True)
 
     async def _init_llmcore(self) -> None:
         """

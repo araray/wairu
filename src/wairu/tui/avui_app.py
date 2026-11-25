@@ -190,6 +190,7 @@ class WairuAvui:
         self.managed_jobs = None
         self.task_browser = None
         self.session_browser = None
+        self.settings_view = None
         self.side_chat = None
         self.foreground_job_id = None
         self.turn: asyncio.Task | None = None
@@ -506,6 +507,12 @@ class WairuAvui:
             parts = command.split(maxsplit=1)
             args = parts[1] if len(parts) == 2 else ""
             self.inspection = asyncio.create_task(self._inspect_statistics(token, args))
+        elif token == "settings":
+            if self._inspection_open() or (self.inspection is not None and not self.inspection.done()):
+                done(False, "Close the current inspection view first")
+                return
+            parts = command.split(maxsplit=1)
+            self.inspection = asyncio.create_task(self._open_settings(parts[1] if len(parts) == 2 else ""))
         elif token == "context" and command.split()[1:2] == ["--recovery"]:
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
@@ -814,6 +821,9 @@ class WairuAvui:
     def _interrupt_foreground(self):
         if self.file_picker is not None:
             asyncio.get_running_loop().call_soon(self.file_picker.close, self.file_picker, None)
+            return True
+        if self.settings_view is not None:
+            asyncio.get_running_loop().call_soon(self._close_settings)
             return True
         if self.side_chat is not None:
             task = self.side_chat.task
@@ -1182,7 +1192,8 @@ class WairuAvui:
         return any(view is not None for view in (self.picker, self.file_picker, self.evidence,
                                                 self.trace_browser, self.question_inbox,
                                                 self.swarm_board, self.job_output, self.managed_jobs, self.session_browser,
-                                                self.route_picker, self.side_chat, self.tower_batches, self.task_browser))
+                                                self.route_picker, self.side_chat, self.tower_batches, self.task_browser,
+                                                self.settings_view))
 
     def _draft_files(self):
         from wairu.workspace_instructions import instruction_scope
@@ -1313,6 +1324,24 @@ class WairuAvui:
         if self.session_browser is not None and not self._closing:
             self.session.select_conversation(selection)
             self.app.stop(reason="open recorded session")
+
+    async def _open_settings(self, args):
+        from wairu.repl.settings import inspect_settings
+        from wairu.tui.settings_view import SettingsView
+
+        try:
+            inspection, key = await inspect_settings(self.session, args)
+            if not self._closing:
+                view = SettingsView(inspection, key)
+                self._mount_view(view, view.detail if key else view.selection)
+                self.settings_view = view
+        except ValueError as exc:
+            self._show_report(str(exc), TranscriptStatus.FAILED)
+
+    def _close_settings(self):
+        if self.settings_view is not None and self.surface.tree is not None:
+            view, self.settings_view = self.settings_view, None
+            self._unmount_view(view)
 
     def _job_access(self):
         if not (session := getattr(self.session, "session_id", None)):
@@ -1507,6 +1536,12 @@ class WairuAvui:
                 return
         elif key in ("Tab", "Esc", "Escape"):
             self._cancel_prediction()
+        if key in ("Esc", "Escape") and self.settings_view is not None:
+            context.mark_handled()
+            context.prevent_default()
+            context.stop_propagation()
+            asyncio.get_running_loop().call_soon(self._close_settings)
+            return
         if key in ("Esc", "Escape") and self.side_chat is not None:
             context.mark_handled()
             context.prevent_default()

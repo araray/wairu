@@ -1985,6 +1985,21 @@ class REPLCommandHandler:
             console.print(f"Local swarm {'on' if swarm.enabled else 'off'}.")
         return True
 
+    @command("settings", options=("--disk",), help="Inspect loaded file settings or current disk values. /settings [--disk] [KEY]")
+    async def _cmd_settings(self, args: str) -> bool:
+        from rich.text import Text
+
+        from wairu.repl.settings import inspect_settings
+
+        try:
+            inspection, key = await inspect_settings(self.session, args)
+            body = inspection.detail(key) if key else f"{inspection.overview()}\n\nSections  {inspection.sections()}"
+        except ValueError as exc:
+            console.print(Text(str(exc)))
+        else:
+            console.print(Text(f"{inspection.title}\n\n{body}"))
+        return True
+
     @command("config", options=("reload",), help="Apply MCP profile edits with /config reload")
     async def _cmd_config(self, args: str) -> bool:
         from rich.text import Text

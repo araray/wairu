@@ -40,7 +40,8 @@ async def reload_mcp_configuration(session) -> str:
     if await session._pending_recorded_turn():
         raise ValueError("Settle the pending recorded turn before reloading settings")
 
-    snapshot = await asyncio.to_thread(resolve_config, session.config_path, scope="runtime", include_mcp=True)
+    snapshot = await asyncio.to_thread(resolve_config, session.config_path, scope="runtime",
+                                       track_provenance=True, include_mcp=True)
     for layer in snapshot.layers:
         if layer.state == "loaded" or (layer.state == "missing" and layer.source in {"user", "workspace"}):
             continue
@@ -67,6 +68,7 @@ async def reload_mcp_configuration(session) -> str:
     retired = [source for source in previous.values() if source not in sources]
     if not staged and not retired and sources == session._mcp_sources:
         session._config = snapshot.values
+        session._config_snapshot = snapshot
         session._mcp_server_configs = configs
         return "MCP configuration is current."
 
@@ -88,6 +90,7 @@ async def reload_mcp_configuration(session) -> str:
         session._mcp_sources = sources
         session._mcp_server_configs = configs
         session._config = snapshot.values
+        session._config_snapshot = snapshot
         published = True
     finally:
         closing = retired if published else staged

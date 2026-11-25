@@ -183,7 +183,7 @@ class TestREPLConfigResolution:
         monkeypatch.setattr("wairu.config.get_user_config_path", lambda: user_cfg)
 
         session = REPLSession(config_path=None, enable_tui=False)
-        config = session._read_effective_config()
+        config = session._read_effective_config().values
 
         # The user config's hooks section is honored without --config …
         assert config["wairu"]["hooks"]["pre_tool"] == "exit 1"
@@ -198,7 +198,7 @@ class TestREPLConfigResolution:
         monkeypatch.setattr("wairu.config.get_user_config_path", lambda: user_cfg)
 
         session = REPLSession(config_path=cli_cfg, enable_tui=False)
-        config = session._read_effective_config()
+        config = session._read_effective_config().values
 
         assert config["wairu"]["budget"]["warn_usd"] == 5.0
         # An explicit --config replaces (not layers over) the user config.
@@ -209,7 +209,7 @@ class TestREPLConfigResolution:
             "wairu.config.get_user_config_path", lambda: tmp_path / "nope.toml"
         )
         session = REPLSession(config_path=None, enable_tui=False)
-        config = session._read_effective_config()
+        config = session._read_effective_config().values
         assert config["wairu"]["default_provider"] == ""
         assert config["llmcore"]["default_provider"] == "ollama"
 

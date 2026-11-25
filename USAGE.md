@@ -4110,6 +4110,22 @@ report. Backend reachability and authentication remain untested. Use
 
 ### config
 
+Use `/settings` inside a running chat to inspect its loaded TOML settings.
+AVUI opens a key list. Press Tab to reach the filter, type part of a key,
+then press Enter to apply it. Filter with `*` to restore the full list.
+Enter on a key shows its loaded value and file contributions. Press Esc to
+return to chat. The classic REPL lists the files and sections. In either
+interface, `/settings wairu.project.max_chars` opens that value. Quote key
+components that contain a
+literal dot, as in `/settings providers."team.gateway".default_model`.
+
+After editing a profile, `/settings --disk [KEY]` inspects the files as
+they are now. The default view shows the values captured at startup or
+the last successful `/config reload`. The file overview also shows the
+current session route, including a route selected with `/model`. Sensitive
+settings and credential URLs appear masked. Use `/mcp` for the live MCP
+inventory.
+
 ```bash
 wairu config [show|edit|validate|path]
 wairu config explain wairu.protocol.tool_loop

@@ -1,11 +1,82 @@
 """Use a checkout's preferences through the installed AVUI host and recovery."""
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 from threading import Lock
 
 import pytest
+
+
+def test_settings_inspector_distinguishes_loaded_and_edited_values(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    pytest.importorskip("openai")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    import wairu
+
+    workspace = tmp_path / "checkout"
+    prefs = workspace / ".wairu" / "config.toml"
+    prefs.parent.mkdir(parents=True)
+    prefs.write_text('[wairu.project]\nmax_chars = 321\n[wairu.protocol]\naccept_attached_prompts = true\n')
+    env, _ = fixture.configure("wairu", tmp_path, "http://127.0.0.1:1")
+    env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
+    profile = tmp_path / "wairu.toml"
+    opaque = "opaque-fixture-header-value"
+    with profile.open("a") as stream:
+        stream.write('\n[wairu.project]\nworkspace_settings = true\n'
+                     f'["fixture.settings".headers]\nAuthorization = "{opaque}"\n')
+    launch = [str(Path(sys.executable).with_name("wairu")), "--config", str(profile), "run", "--engine", "lite",
+              "--provider", "deepseek", "--model", fixture.MODEL]
+    log = tmp_path / "settings.log"
+
+    with Peer([*launch, "--tui-backend", "avui"], env, workspace, 40, log) as peer:
+        peer.terminal(b"Enter sends")
+        peer.send(b"/settings\r")
+        peer.terminal(b"Loaded file settings")
+        peer.terminal(f"deepseek:{fixture.MODEL}".encode())
+        peer.terminal("workspace · loaded".encode())
+        peer.terminal(b"Rejected workspace settings")
+        peer.send(b"\x1b[B\r")
+        peer.terminal(b"agents.tool_inventory.enabled = true")
+        peer.send(b"\t\twairu.project.max_chars\r")
+        peer.terminal(b"wairu.project.max_chars = 321")
+        peer.terminal(b"= 321")
+        peer.terminal(b"1 matching keys")
+
+        prefs.write_text("[wairu.project]\nmax_chars = 654\n")
+        peer.send(b"\x1b")
+        peer.terminal(b"Ctrl+G edits")
+        peer.send(b"/settings wairu.project.max_chars\r")
+        peer.terminal(b"wairu.project.max_chars = 321")
+        peer.send(b"\x1b")
+        peer.terminal(b"Ctrl+G edits")
+        peer.send(b"/settings --disk wairu.project.max_chars\r")
+        peer.terminal(b"File settings on disk")
+        peer.terminal(b"wairu.project.max_chars = 654")
+        peer.send(b"\x1b")
+        peer.terminal(b"Ctrl+G edits")
+        peer.send(b'/settings "fixture.settings".headers.Authorization\r')
+        peer.terminal(b'"fixture.settings".headers = "<redacted>"')
+        peer.send(b"\x1b")
+        peer.terminal(b"Ctrl+G edits")
+        peer.send(b"/quit\r")
+        assert peer.process.wait(timeout=10) == 0
+    assert fixture.KEY.encode() not in log.read_bytes() and opaque.encode() not in log.read_bytes()
+
+    classic = subprocess.run(
+        [*launch, "--no-tui"],
+        input='/settings "fixture.settings".headers\n/settings wairu.project.max_chars\n/settings providers.deepseek\n/quit\n',
+        cwd=workspace, env=env, capture_output=True, text=True, timeout=25,
+    )
+    assert classic.returncode == 0, classic.stderr
+    assert '"fixture.settings".headers = "<redacted>"' in classic.stdout
+    assert "wairu.project.max_chars = 654" in classic.stdout and "workspace = 654" in classic.stdout
+    assert '"api_key": "<redacted>"' in classic.stdout
+    assert fixture.KEY not in classic.stdout and opaque not in classic.stdout
 
 
 def test_workspace_preferences_apply_to_avui_and_pin_recorded_turns(tmp_path, monkeypatch):

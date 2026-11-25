@@ -97,6 +97,8 @@ def test_live_reload_keeps_old_tools_on_failure_and_revokes_the_old_grant(tmp_pa
             text += f'args = {json.dumps([str(server), str(calls), "disconnect"])}\n'
             if allow:
                 text += 'allow = ["record_message"]\n'
+            else:
+                text += 'allow = []\n'
             if bad_server:
                 text += '\n[wairu.mcp.servers.bad]\ncommand = "no-such-wairu-test-program"\n'
             profile.write_text(text)
@@ -136,6 +138,10 @@ def test_live_reload_keeps_old_tools_on_failure_and_revokes_the_old_grant(tmp_pa
             peer.terminal(b"Restart required for wairu.protocol.tool_loop")
             peer.send(b"Reload probe retained.\r")
             peer.terminal(b"Probe retained recorded.")
+            peer.terminal(b"COMPLETE]")
+            peer.send(b"/settings wairu.mcp.servers.demo.allow\r")
+            peer.terminal(b'wairu.mcp.servers.demo.allow = ["record_message"]')
+            peer.send(b"\x1b")
             peer.terminal(b"turn 2")
 
             write_profile(new_calls)
@@ -143,6 +149,10 @@ def test_live_reload_keeps_old_tools_on_failure_and_revokes_the_old_grant(tmp_pa
             peer.terminal(b"Reloaded MCP configuration")
             with pytest.raises(ProcessLookupError):
                 os.kill(old_pid, 0)
+            peer.send(b"/settings wairu.mcp.servers.demo.allow\r")
+            peer.terminal(b"wairu.mcp.servers.demo.allow = []")
+            peer.send(b"\x1b")
+            peer.terminal(b"tokens: in")
             peer.send(f"/tools explain {remote}\r".encode())
             peer.terminal("Approval policy · ask".encode())
             peer.send(b"Reload probe changed.\r")
@@ -150,6 +160,10 @@ def test_live_reload_keeps_old_tools_on_failure_and_revokes_the_old_grant(tmp_pa
             assert not new_calls.exists()
             peer.send(b"/allow 1\r")
             peer.terminal(b"Probe changed recorded.")
+            peer.terminal(b"COMPLETE]")
+            peer.send(b"/settings wairu.mcp.servers.demo.allow\r")
+            peer.terminal(b"wairu.mcp.servers.demo.allow = []")
+            peer.send(b"\x1b")
             peer.terminal(b"turn 3")
 
             profile.write_text(base)
