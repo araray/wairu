@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from types import SimpleNamespace
 
 from wairu.credentials import CredentialError, provider_instance_name, provider_inventory
-from wairu.repl.model_catalog import MODEL_ID
+from wairu.repl.model_catalog import MODEL_ID, catalog_status, format_catalog_status
 
 
 def _model_id(value):
@@ -121,6 +121,7 @@ def provider_status(config_path=None, *, session=None, instance: str | None = No
             "default_model": default_model,
             "model": model,
             "model_card": _model_card(name, adapter, model, adapter_class),
+            "catalog": catalog_status(session, name) if session is not None else None,
         })
     return {
         "configured_default": configured_default,
@@ -170,6 +171,8 @@ def provider_status_rows(view: dict) -> list[tuple[str, str]]:
                     details.append(f"{card['max_input_tokens']:,} input tokens")
             else:
                 details.append("model card unavailable")
+        if catalog := row.get("catalog"):
+            details.append(format_catalog_status(catalog))
         rows.append((row["instance"], " · ".join(details)))
     rows.append(("Backend", "Authentication and reachability untested by this command"))
     return rows

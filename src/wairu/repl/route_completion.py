@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from wairu.credentials import configured_providers, provider_instance_name
-from wairu.repl.model_catalog import MODEL_ID, discovered_models
+from wairu.repl.model_catalog import MODEL_ID, catalog_status, discovered_models
 from wairu.repl.route_picker import (
     current_route,
     effort_choices,
@@ -27,6 +27,8 @@ def _model_options(session, fragment, providers, configured, *, main):
     if provider not in providers:
         return
     listed = discovered_models(session, provider)
+    status = catalog_status(session, provider)
+    listed_hint = "Saved provider model" if status and status["source"] == "saved listing" else "Provider-listed model"
     for model in route_candidates(session, provider, configured=configured):
         if not _model_token(model) or not model.casefold().startswith(model_prefix.casefold()):
             continue
@@ -37,7 +39,7 @@ def _model_options(session, fragment, providers, configured, *, main):
             candidate = f"{provider}:{model}"
         else:
             candidate = model
-        yield candidate, "Provider-listed model" if model in listed else "Configured or bundled model"
+        yield candidate, listed_hint if model in listed else "Configured or bundled model"
 
 
 def _model_flags(session, context, providers, configured):

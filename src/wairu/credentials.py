@@ -709,7 +709,7 @@ async def _register_session_key(session, binding: _Binding, settings) -> tuple[b
     keys.put(binding, key)
     from wairu.repl.model_catalog import invalidate_catalog
 
-    invalidate_catalog(session, binding.instance)
+    await invalidate_catalog(session, binding.instance)
     suffix = await _refresh_private_provider(session, binding, settings)
     return True, f"Key available for {binding.instance} in this interactive session.{suffix}"
 
@@ -759,7 +759,7 @@ async def register_provider_credential(
         keys = getattr(session, "_session_provider_keys", None)
         if keys is not None and keys.has(binding):
             keys.remove(binding.instance)
-        invalidate_catalog(session, binding.instance)
+        await invalidate_catalog(session, binding.instance)
         suffix = " The configured credential source still takes precedence." if _existing_source(current, current_settings) else ""
         suffix += await _refresh_private_provider(session, current, current_settings)
         return True, f"Saved the credential for {binding.instance} in the system keyring.{suffix}"
@@ -776,13 +776,13 @@ async def _remove_provider_credentials(session: Any, instance: str) -> str:
     active = _private_provider_binding(session, instance)
     removed_session_key = keys is not None and keys.remove(instance)
     if removed_session_key:
-        invalidate_catalog(session, instance)
+        await invalidate_catalog(session, instance)
         messages.append(f"Removed the session key for {instance}.")
     binding = None
     try:
         binding, settings = _require_binding(await asyncio.to_thread(_provider_settings, session), instance)
         if await asyncio.to_thread(SecretServiceKeyring().remove, binding):
-            invalidate_catalog(session, instance)
+            await invalidate_catalog(session, instance)
             messages.append(f"Removed the saved credential for {instance}.")
     except CredentialError as exc:
         if not messages and (active is None or active != binding):
@@ -795,7 +795,7 @@ async def _remove_provider_credentials(session: Any, instance: str) -> str:
             messages.append(f"The {source} credential remains available.")
     if active is not None and (active == binding or removed_session_key):
         if await _release_private_provider(session, active):
-            invalidate_catalog(session, instance)
+            await invalidate_catalog(session, instance)
             messages.append(f"Released the active {instance} client.")
             if active == binding and _existing_source(binding, settings):
                 if await session._ensure_provider_ready(instance):

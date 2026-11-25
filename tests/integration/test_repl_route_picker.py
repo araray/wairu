@@ -14,7 +14,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from benchmarks import replacement
-from wairu.repl.model_catalog import discovered_models
+from wairu.repl.catalog_cache import read_saved_catalogs
+from wairu.repl.model_catalog import discovered_efforts, discovered_models, has_current_catalog
 from wairu.repl.route_picker import (
     apply_route,
     choose_route,
@@ -248,6 +249,8 @@ async def test_session_key_reaches_the_installed_http_adapter(tmp_path, monkeypa
             await session.process_input(f"/provider refresh {name}")
             assert any(value == f"Bearer {key}" for value in authorization["GET"])
             assert "listed by provider" in capsys.readouterr().out
+            scope = session._model_catalogs[name].scope
+            assert not read_saved_catalogs(session._catalog_cache_profile, {name: scope})
             assert await session._run_cognitive_cycle("Reply with the fixture answer.") == "Wairu route verified."
             assert authorization["POST"] == [f"Bearer {key}"]
         finally:
@@ -417,6 +420,15 @@ async def test_catalog_refresh_uses_the_bound_provider_and_retains_failed_invent
             assert session._llmcore is None and not fake.requests
         finally:
             await draft.close()
+
+        reopened = REPLSession(config_path=config, provider="offline-startup", enable_tui=False)
+        await reopened.initialize()
+        assert discovered_models(reopened, "openrouter") == {"research-team/replacement"}
+        assert reopened._command_handler.registry.complete("/model openrouter:research-team/rep") == [
+            ("/model openrouter:research-team/replacement", "Saved provider model"),
+        ]
+        assert not has_current_catalog(reopened, "openrouter")
+        assert discovered_efforts(reopened, "openrouter", "research-team/replacement") is None
     if public:
         assert requests == [("/v1/models?output_modalities=all&limit=1000&offset=0", None)] * 3
     else:
@@ -567,7 +579,7 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
 
 @pytest.mark.parametrize(("provider", "env_name", "separator", "model"), [
     ("openai", "OPENAI_API_KEY", "/", "gpt-6-luna"),
-    ("openrouter", "OPENROUTER_API_KEY", ":", "thinkingmachines/inkling-2-mini"),
+    ("openrouter", "OPENROUTER_API_KEY", ":", "fixture-team/inkling-2-mini-preview"),
 ])
 def test_installed_repl_switches_from_offline_startup_with_exported_key(
     tmp_path, monkeypatch, provider, env_name, separator, model,
@@ -580,6 +592,7 @@ def test_installed_repl_switches_from_offline_startup_with_exported_key(
 
     fake = Script()
     authorization = []
+    listings = []
     key = "fixture-exported-provider-key"
 
     class Handler(replacement.BaseHTTPRequestHandler):
@@ -587,7 +600,17 @@ def test_installed_repl_switches_from_offline_startup_with_exported_key(
             parsed = super().parse_request()
             if parsed and self.command == "POST":
                 authorization.append(self.headers.get("Authorization"))
+            if parsed and self.command == "GET" and self.path.startswith("/v1/models"):
+                listings.append(self.path)
             return parsed
+
+        def do_GET(self):
+            if self.path.endswith("/models"):
+                self.send(200, "application/json", json.dumps({
+                    "object": "list", "data": [{"id": model, "object": "model", "owned_by": "fixture"}],
+                }))
+            else:
+                super().do_GET()
 
     monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
     with replacement.serve(fake) as base:
@@ -603,7 +626,8 @@ def test_installed_repl_switches_from_offline_startup_with_exported_key(
         profile.write_text(
             '[wairu]\ndefault_provider="offline-startup"\n'
             '[llmcore]\ndefault_provider="offline-startup"\n'
-            f'[providers.{provider}]\nbase_url="{base}/v1"\ndefault_model="{model}"\n'
+            f'[providers.{provider}]\nbase_url="{base}/v1"\n'
+            f'default_model="{model if provider == "openai" else "fixture-default"}"\n'
             '[storage.vector]\ntype=""\n[storage.session]\ntype="json"\n'
             f'path={json.dumps(str(tmp_path / "sessions"))}\n[embedding]\nenabled=false\n'
         )
@@ -615,12 +639,14 @@ def test_installed_repl_switches_from_offline_startup_with_exported_key(
                 peer.send(b"/provider refresh openrouter\r")
                 peer.terminal(b"1 listed by provider")
                 peer.terminal(b"wairu [")
-            partial = f"/model {provider}{separator}{model[:-1]}".encode()
-            peer.send(partial)
-            peer.terminal(partial)
-            peer.send(b"\t\x0c")
-            peer.terminal(f"/model {provider}{separator}{model}".encode())
-            peer.send(b"\r")
+                peer.send(f"/model {provider}{separator}{model}\r".encode())
+            else:
+                partial = f"/model {provider}{separator}{model[:-1]}".encode()
+                peer.send(partial)
+                peer.terminal(partial)
+                peer.send(b"\t\x0c")
+                peer.terminal(f"/model {provider}{separator}{model}".encode())
+                peer.send(b"\r")
             peer.terminal(b"Route selected")
             peer.terminal(b"wairu [")
             peer.send(b"Hello from the installed terminal.\r")
@@ -635,6 +661,26 @@ def test_installed_repl_switches_from_offline_startup_with_exported_key(
             peer.terminal(b"wairu [")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
+
+        if provider == "openrouter":
+            restarted = tmp_path / "restarted-terminal.log"
+            before = len(fake.requests)
+            listed_before = len(listings)
+            assert listed_before >= 1
+            with Peer([str(entry), "run", "--engine", "lite"], env, tmp_path, 60, restarted) as peer:
+                peer.terminal(b"wairu [")
+                peer.send(b"/status providers openrouter\r")
+                peer.terminal(b"saved listing")
+                peer.terminal(b"fetched")
+                peer.terminal(b"wairu [")
+                assert len(listings) == listed_before
+                peer.send(f"/model openrouter:{model}\r".encode())
+                peer.terminal(b"Route selected")
+                peer.terminal(b"wairu [")
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+            assert len(fake.requests) == before
+            assert key.encode() not in restarted.read_bytes()
 
     assert fake.requests and {request["body"]["model"] for request in fake.requests} == {model}
     assert authorization == [f"Bearer {key}"] * len(fake.requests)

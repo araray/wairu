@@ -11,7 +11,15 @@ from typing import Any
 
 from wairu.credentials import NEEDS_PROVIDER_KEY
 from wairu.repl.model_catalog import (
-    CHAT_TYPES, EFFORTS, MODEL_ID, discovered_efforts, discovered_models, has_current_catalog, refresh_catalogs,
+    CHAT_TYPES,
+    EFFORTS,
+    MODEL_ID,
+    catalog_status,
+    discovered_efforts,
+    discovered_models,
+    format_catalog_status,
+    has_current_catalog,
+    refresh_catalogs,
 )
 
 _INSTANCE = re.compile(r"[\w.-]+")
@@ -416,9 +424,8 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
     if not providers:
         raise ValueError("No provider instances are configured. Check llmcore configuration and /auth.")
 
-    async def choose(title: str, choices: list[str], *, labels=None, refresh=None) -> str | None:
+    async def choose(title: str, choices: list[str], *, labels=None, refresh=None, notice="") -> str | None:
         matches = choices
-        notice = ""
         while True:
             visible = matches[:_PAGE]
             lines = [title, *(f"  {n}. {labels[row] if labels else row}" for n, row in enumerate(visible, 1))]
@@ -455,14 +462,18 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
         def models():
             choices = route_candidates(session, provider, draft_client=draft_client)
             listed = discovered_models(session, provider, draft_client)
-            return choices, {key: f"{key} · listed by provider" if key in listed else key for key in choices}
+            status = catalog_status(session, provider, draft_client)
+            source = "listed by provider" if status is None else status["source"]
+            return choices, {key: f"{key} · {source}" if key in listed else key for key in choices}
 
         async def refresh():
             result, = await refresh_catalogs(session, provider, client=draft_client)
             return (*models(), str(result))
 
         choices, labels = models()
-        model = await choose(f"Choose a model on {provider}", choices, labels=labels, refresh=refresh)
+        status = catalog_status(session, provider, draft_client)
+        notice = format_catalog_status(status) if status else ""
+        model = await choose(f"Choose a model on {provider}", choices, labels=labels, refresh=refresh, notice=notice)
         if model is None:
             return None
         if worker:

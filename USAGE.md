@@ -3991,14 +3991,19 @@ Use `/provider refresh INSTANCE` to fetch that configured provider's model
 list. Omit the instance to refresh ready providers that support live listing.
 Inside `/model`, type `:refresh` in the model search or choose **Refresh from
 provider** in AVUI. The picker keeps the current and configured defaults first,
-then shows provider-listed IDs and bundled models. Wairu keeps successful
-listings for the current run, even if a later refresh fails. Refresh leaves the
-active route alone and does not send a chat request.
+then shows provider-listed IDs and bundled models. Successful refreshes save
+model IDs for the current profile and gateway in the private local journal.
+The picker labels a restored list and shows when it was fetched. You can also
+see that date with `/status providers INSTANCE`. If a refresh fails, the last
+matching listing remains available. Listings fetched with a session-only key
+last until you exit Wairu. Refresh leaves the active route alone and does not
+send a chat request.
 
 When the native OpenRouter catalog declares effort levels, `/model` and
 `/effort` use those levels for the listed model, including models without a
-bundled card. If a refresh removes your current effort, choose another level
-with `/effort` before sending the next prompt.
+bundled card. A restored listing offers model IDs for selection. Refresh the
+provider to get its current reasoning controls. If a refresh removes your
+current effort, choose another level with `/effort` before sending the next prompt.
 When you reopen a recorded conversation that used a catalog-listed effort,
 your first new prompt rechecks the provider listing if needed. If the model
 or level is unavailable, Wairu stops before sending the prompt. Replaying a

@@ -291,6 +291,7 @@ class REPLSession:
         # Components initialized in initialize()
         self._llmcore: Optional[Any] = None  # LLMCore instance (handles confy config)
         self._model_catalogs = {}
+        self._catalog_cache_profile = None
         self._completion_providers = {}
         self._completion_catalog_scopes = {}
         self._config: Optional[Any] = None
@@ -477,10 +478,9 @@ class REPLSession:
 
         # Initialize command handler (builtin commands + plugin-contributed
         # commands via the WairuPlugin.get_commands() hook, F2).
-        if self._llmcore is None:
-            from wairu.credentials import configured_providers
+        from wairu.repl.model_catalog import restore_catalogs
 
-            self._completion_providers = await asyncio.to_thread(configured_providers, self)
+        await asyncio.to_thread(restore_catalogs, self)
         self._command_handler = REPLCommandHandler(self)
         if self._plugin_registry is not None:
             try:

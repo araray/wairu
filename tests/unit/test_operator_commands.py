@@ -6,8 +6,37 @@ from unittest.mock import AsyncMock
 from prompt_toolkit.document import Document
 from prompt_toolkit.history import FileHistory
 
+from wairu.repl.catalog_cache import (
+    SavedCatalog,
+    cache_profile,
+    read_saved_catalogs,
+    write_saved_catalog,
+)
 from wairu.repl.command_input import OperatorHistory, SlashCompleter
 from wairu.repl.commands import CommandSpec, REPLCommandHandler
+from wairu.sessions.journal import default_journal
+
+
+def test_saved_catalog_is_advisory_profile_data_and_credential_changes_fence_old_writes(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    profile = cache_profile(tmp_path / "one.toml")
+    other = cache_profile(tmp_path / "two.toml")
+    scope = "adapter-at-first-gateway"
+    scopes = {"example": scope}
+    snapshot = SavedCatalog(scope, 1795634568, ("team/chat-v1", "https://example.test/?secret=test"))
+    assert not read_saved_catalogs(profile, scopes)
+    assert not default_journal().path.exists()
+    assert write_saved_catalog(profile, "example", 1, snapshot)
+    assert read_saved_catalogs(profile, scopes) == {
+        "example": SavedCatalog(scope, 1795634568, ("team/chat-v1",)),
+    }
+    assert not read_saved_catalogs(profile, {"example": "different-gateway"})
+    assert not read_saved_catalogs(other, scopes)
+    assert write_saved_catalog(other, "example", 1, snapshot)
+    assert write_saved_catalog(profile, "example", 3, None)
+    assert write_saved_catalog(profile, "example", 2, snapshot)
+    assert not read_saved_catalogs(profile, scopes)
+    assert read_saved_catalogs(other, scopes)
 
 
 async def test_registry_drives_help_and_alias_completion(capsys):

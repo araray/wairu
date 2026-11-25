@@ -11,7 +11,12 @@ from avui.render import Attr, Style
 from avui.widget import WidgetConfig
 from avui.widgets import AgentComposer, AgentComposerConfig, Label, ListView, Stack
 
-from wairu.repl.model_catalog import discovered_models, refresh_catalogs
+from wairu.repl.model_catalog import (
+    catalog_status,
+    discovered_models,
+    format_catalog_status,
+    refresh_catalogs,
+)
 from wairu.repl.route_picker import (
     apply_route,
     apply_worker_route,
@@ -217,12 +222,19 @@ class RoutePicker:
 
         models = route_candidates(self.session, provider, draft_client=self.draft_client)
         listed = discovered_models(self.session, provider, self.draft_client)
-        choices = [(f"{model} · listed by provider" if model in listed else model,
+        status = catalog_status(self.session, provider, self.draft_client)
+        source = "listed by provider" if status is None else status["source"]
+        choices = [(f"{model} · {source}" if model in listed else model,
                     partial(self.select_model, provider, model)) for model in models if query.casefold() in model.casefold()]
         count = len(choices)
-        suffix = f" · {count} {'match' if count == 1 else 'matches'} for {query}" if query else f" · {count} models"
+        suffix = f" · {count} {'match' if count == 1 else 'matches'} for {query}" if query else ""
         choices.append(("Refresh from provider", partial(self.refresh, provider, query)))
-        self._menu(f"Choose a model on {provider}{suffix}", choices, search=search, back=self.providers)
+        title = f"Choose a model on {provider}{suffix}"
+        if status:
+            title += f" · {format_catalog_status(status)}"
+        elif not query:
+            title += f" · {count} models"
+        self._menu(title, choices, search=search, back=self.providers)
         self.hint.set_text(notice or "↑↓ Choose · Tab searches · :refresh fetches models · =MODEL enters an ID")
 
     def _model_query(self, provider, query):

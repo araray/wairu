@@ -1,4 +1,4 @@
-"""Session-local model catalogs from configured llmcore providers."""
+"""Live and advisory saved model catalogs for configured llmcore providers."""
 
 from __future__ import annotations
 
@@ -7,8 +7,17 @@ import hashlib
 import json
 import os
 import re
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
+
+from wairu.repl.catalog_cache import (
+    SavedCatalog,
+    cache_profile,
+    read_saved_catalogs,
+    write_saved_catalog,
+)
 
 _INSTANCE = re.compile(r"[\w.-]+")
 MODEL_ID = re.compile(r"[^\s?#\x00-\x1f\x7f]+")
@@ -36,6 +45,8 @@ _PARALLEL_DISCOVERIES = 4
 class ModelCatalog:
     scope: str
     models: dict[str, tuple[str, ...] | None]
+    observed_at: int | None = None
+    saved: bool = False
 
 
 @dataclass(frozen=True)
@@ -45,12 +56,13 @@ class CatalogRefresh:
     added: int = 0
     removed: int = 0
     problem: str = ""
+    note: str = ""
 
     def __str__(self) -> str:
         if self.problem:
             return f"{self.provider} · {self.problem}"
         return (f"{self.provider} · {self.count} listed by provider · "
-                f"{self.added} added, {self.removed} removed")
+                f"{self.added} added, {self.removed} removed" + (f" · {self.note}" if self.note else ""))
 
 
 def _configured(config):
@@ -90,27 +102,44 @@ def _current_catalog(session, name, client):
 
 
 def has_current_catalog(session, name, client=None) -> bool:
-    return _current_catalog(session, name, client) is not None
-
-
-def _catalog_models(session, name, client):
     snapshot = _current_catalog(session, name, client)
-    return snapshot.models if snapshot is not None else {}
+    return snapshot is not None and not snapshot.saved
 
 
 def discovered_models(session, name, client=None) -> frozenset[str]:
-    return frozenset(_catalog_models(session, name, client))
+    snapshot = _current_catalog(session, name, client)
+    return frozenset(snapshot.models) if snapshot is not None else frozenset()
+
+
+def catalog_status(session, name, client=None) -> dict | None:
+    snapshot = _current_catalog(session, name, client)
+    if snapshot is None:
+        return None
+    return {"source": "saved listing" if snapshot.saved else "listed by provider", "count": len(snapshot.models),
+            "observed_at": (datetime.fromtimestamp(snapshot.observed_at, timezone.utc).isoformat()
+                            if snapshot.observed_at is not None else None)}
+
+
+def format_catalog_status(status: dict) -> str:
+    count = status["count"]
+    text = f"{count} {'model' if count == 1 else 'models'} · {status['source']}"
+    if at := status["observed_at"]:
+        text += f" · fetched {at}"
+    return text
 
 
 def discovered_efforts(session, name, model, client=None) -> tuple[str, ...] | None:
     """Return explicit effort choices, including an empty set for no advertised reasoning."""
-    return _catalog_models(session, name, client).get(model)
+    snapshot = _current_catalog(session, name, client)
+    return snapshot.models.get(model) if snapshot is not None and not snapshot.saved else None
 
 
-def invalidate_catalog(session, name):
+async def invalidate_catalog(session, name):
     catalogs = getattr(session, "_model_catalogs", None)
     if catalogs is not None:
         catalogs.pop(name, None)
+    if profile := getattr(session, "_catalog_cache_profile", None):
+        await asyncio.to_thread(write_saved_catalog, profile, name, time.time_ns(), None)
 
 
 def _catalog_config(session, client):
@@ -122,6 +151,26 @@ def _catalog_config(session, client):
     if client is not None:
         return client.config
     return LLMCore.load_config(llmcore_config_path(session.config_path))
+
+
+def restore_catalogs(session) -> None:
+    """Load local suggestions once before the terminal enables completion."""
+    from wairu.credentials import configured_providers
+
+    try:
+        config = _catalog_config(session, None)
+        profile = cache_profile(session.config_path)
+    except Exception:
+        return
+    session._catalog_cache_profile = profile
+    scopes = {name: _catalog_scope(name, settings) for name, settings in _configured(config).items()}
+    session._completion_catalog_scopes = scopes
+    if session._llmcore is None:
+        session._completion_providers = configured_providers(session, config=config)
+    for name, snapshot in read_saved_catalogs(profile, scopes).items():
+        session._model_catalogs.setdefault(name, ModelCatalog(
+            snapshot.scope, dict.fromkeys(snapshot.ids), snapshot.observed_at, saved=True,
+        ))
 
 
 def _advertised_efforts(metadata) -> tuple[str, ...] | None:
@@ -191,6 +240,7 @@ async def refresh_catalogs(session, name: str | None = None, *, client=None) -> 
 
     if name is not None and not _INSTANCE.fullmatch(name):
         raise ValueError("Use /provider refresh [INSTANCE].")
+    started_ns = time.time_ns()
     try:
         config = _configured(await asyncio.to_thread(_catalog_config, session, client))
     except Exception:
@@ -206,6 +256,7 @@ async def refresh_catalogs(session, name: str | None = None, *, client=None) -> 
     states = await asyncio.to_thread(credential_states, session)
     batches = asyncio.Semaphore(_PARALLEL_DISCOVERIES)
     catalogs = session._model_catalogs
+    profile = getattr(session, "_catalog_cache_profile", None)
 
     async def refresh(provider):
         settings = config[provider]
@@ -214,17 +265,23 @@ async def refresh_catalogs(session, name: str | None = None, *, client=None) -> 
         if states.get(provider) in NEEDS_PROVIDER_KEY:
             return CatalogRefresh(provider, problem=f"Credentials required. Use /auth add {provider} or /auth session {provider}.")
         async with batches:
+            scope = _catalog_scope(provider, settings)
             try:
                 models = await _fetch(provider, settings, session_keys=getattr(session, "_session_provider_keys", None))
             except TimeoutError:
                 return CatalogRefresh(provider, problem="Model listing timed out.")
             except Exception as exc:
                 return CatalogRefresh(provider, problem=_listing_problem(exc))
-        scope = _catalog_scope(provider, settings)
         previous = catalogs.get(provider)
         old_models = previous.models.keys() if previous is not None and previous.scope == scope else set()
-        catalogs[provider] = ModelCatalog(scope, models)
-        return CatalogRefresh(provider, len(models), len(models.keys() - old_models), len(old_models - models.keys()))
+        observed_at = int(time.time())
+        catalogs[provider] = ModelCatalog(scope, models, observed_at)
+        note = ""
+        if profile and states.get(provider) != "session key":
+            saved = SavedCatalog(scope, observed_at, tuple(models))
+            if not await asyncio.to_thread(write_saved_catalog, profile, provider, started_ns, saved):
+                note = "Listing available for this run"
+        return CatalogRefresh(provider, len(models), len(models.keys() - old_models), len(old_models - models.keys()), note=note)
 
     names = [name] if name is not None else [
         provider for provider, settings in sorted(config.items())
