@@ -292,7 +292,9 @@ class TestHeadlessHooks:
         assert payload["tool_calls"] == [{"name": "run_command", "approved": True, "ok": True}]
 
     def test_session_start_hook_fires(self, monkeypatch, make_mock_llmcore, tmp_path):
-        llm = make_mock_llmcore()
+        llm = make_mock_llmcore(first_text="Hello.", tool_call_response={
+            "message": {"role": "assistant", "content": "Hello."},
+        })
         marker = tmp_path / "started"
         cfg = tmp_path / "config.toml"
         cfg.write_text(f'[wairu.hooks]\nsession_start = "touch {marker}"\n')
@@ -374,7 +376,9 @@ class TestHeadlessEngine:
 
     def test_lite_json_reports_engine(self, monkeypatch, make_mock_llmcore):
         """The lite JSON payload now carries engine='lite'."""
-        llm = make_mock_llmcore(final_text="ok")
+        llm = make_mock_llmcore(first_text="ok", tool_call_response={
+            "message": {"role": "assistant", "content": "ok"},
+        })
         with headless_env(monkeypatch, llm, []):
             result = runner.invoke(app, ["-p", "hi", "--output-format", "json"])
         assert result.exit_code == 0
@@ -483,7 +487,9 @@ class TestHeadlessEngine:
             assert payload["termination_reason"] == "human_approval_required"
 
     def test_darwin_unavailable_falls_back_to_lite(self, monkeypatch, make_mock_llmcore):
-        llm = make_mock_llmcore(final_text="lite fallback.")
+        llm = make_mock_llmcore(first_text="lite fallback.", tool_call_response={
+            "message": {"role": "assistant", "content": "lite fallback."},
+        })
         llm.create_enhanced_agent_manager = lambda: SimpleNamespace(single_agent=object())
         with headless_env(monkeypatch, llm, []):
             result = runner.invoke(app, ["-p", "hi", "--engine", "darwin"])
