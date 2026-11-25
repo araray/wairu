@@ -164,7 +164,8 @@ the original command with its cursor.
 In AVUI, enter `/resume` or `/sessions` to browse this checkout, or
 `/sessions TEXT` to search. The classic terminal shows workspace results as a
 table. Highlight a conversation in AVUI and press Right to read its saved transcript.
-Left goes to older turns and Right goes back toward the newest. Use Up and
+From a search result, the transcript opens on the matching turn. Left goes
+to older turns and Right returns toward the first page you opened. Use Up and
 Down to scroll the text, Esc to return to the list, or Enter to reopen. If the
 conversation has an unfinished turn, Wairu opens its saved recovery point.
 Use `/resume SESSION_ID` to reopen the selected recorded conversation from
@@ -196,13 +197,18 @@ settled prompts, replies, and delivered steering recorded for the selected
 workspace conversation and history. Restoring a provider with `/auth` or
 `/model` lets later prompts use the saved model history.
 
-Search matches settled user and assistant text. Each result includes the
-latest match and the current `resume_turn_id`. `--since` includes that UTC
-date and `--before` excludes it. Pass `next_cursor` back to `list` or `search`
+Search matches settled user and assistant text, including visible assistant
+messages from settled tool rounds. Each result includes the latest match and
+the current `resume_turn_id`. Use `wairu session show SESSION --at-turn TURN`
+with the result's `match_turn_id` to read the page ending at that exact turn.
+`--since` includes that UTC date and `--before` excludes it. Pass
+`next_cursor` back to `list` or `search`
 with the same filters to see older results from the same snapshot.
 `wairu session show SESSION --cursor TOKEN` uses the `next_cursor` returned by
 the previous transcript page. Transcript pages include delivered steering in
-the original turn. Longer prompts and replies are marked as excerpts in AVUI.
+the original turn and bounded previews of settled tool-round messages. AVUI
+marks clipped text as an excerpt. Reopen the conversation to read its full
+saved messages.
 
 #### Fork a conversation at a settled turn
 

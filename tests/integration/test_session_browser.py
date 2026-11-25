@@ -182,12 +182,18 @@ def test_avui_reopens_settled_history_and_pending_approval_in_place(tmp_path, mo
         assert cli("list", cwd=foreign)["sessions"] == []
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         oldest_page, newest_page = "MAPLE_SAVED_FIRST_PAGE", "ORCHID_RECORDED_PAGE_TAIL"
+        tool_finding = "MAPLE_TOOL_ROUND_FINDING"
         for i in range(6):
             answer = oldest_page if i == 1 else newest_page if i == 5 else f"Transcript answer {i}"
-            add_turn(journal, "paged", f"Transcript question {i}", answer, workspace=str(workspace))
+            add_turn(journal, "paged", f"Transcript question {i}", answer, workspace=str(workspace),
+                     tool_texts=(tool_finding + ".",) if i == 1 else ())
         pinned_page = cli("show", "paged", "--limit", "4")
         older = cli("show", "paged", "--cursor", pinned_page["next_cursor"])
         assert pinned_page["turns"][-1]["response"] == newest_page and older["turns"][-1]["response"] == oldest_page
+        [tool_hit] = cli("search", tool_finding, "--role", "assistant")["sessions"]
+        anchored = cli("show", "paged", "--at-turn", tool_hit["match_turn_id"])
+        assert anchored["turns"][-1]["tool_texts"][0]["text"] == tool_finding + "."
+        assert anchored["resume_turn_id"] == pinned_page["resume_turn_id"]
         original_requests = len(script.requests)
 
         with Peer([*launch, "starter"], env, workspace, 100, tmp_path / "browser.log") as peer:
@@ -203,6 +209,14 @@ def test_avui_reopens_settled_history_and_pending_approval_in_place(tmp_path, mo
             peer.terminal(b"Right newer")
             peer.send(b"\x1b[C")
             peer.terminal(newest_page.encode())
+            peer.send(b"\x1b")
+            peer.terminal(b"Tab to search")
+            peer.send(b"\t\t")
+            peer.send(tool_finding.encode() + b"\r")
+            peer.terminal(tool_finding.encode() + b" \xc2\xb7 page 1")
+            peer.send(b"\x1b[C")
+            peer.terminal(b"Wairu during tools")
+            peer.terminal(oldest_page.encode())
             peer.send(b"\x1b")
             peer.terminal(b"Tab to search")
             peer.send(b"\t\t")

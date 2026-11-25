@@ -13,7 +13,13 @@ from uuid import uuid4
 from wairu.sessions.conversation_index import INTERACTIVE_TURN
 from wairu.sessions.journal import UninitializedJournal, contract_digest
 from wairu.sessions.session_forks import FORK_CATEGORY
-from wairu.sessions.transcript_tool_text import settled_tool_texts
+from wairu.sessions.transcript_tool_text import (
+    TOOL_TEXT_ATTEMPT,
+    TOOL_TEXT_EVENT,
+    iter_settled_tool_texts,
+    settled_tool_texts,
+    visible_tool_text,
+)
 from wairu.sessions.turn_steering import delivered_steering
 
 _VISIBLE = "'turn.opened','turn.closed','turn.archived'"
@@ -90,8 +96,8 @@ _TURNS = f"""
         WHERE NOT EXISTS (SELECT 1 FROM parents WHERE parents.parent=forks.parent)
     )
 """
-_SEARCH = """
-    , excerpts AS MATERIALIZED (
+_SEARCH = f"""
+    , ordinary AS MATERIALIZED (
         SELECT turns.id,parent,position,turns.at,
                CASE WHEN :role<>'assistant' THEN history_match(json_extract(question.body,'$.display_prompt'),:query)
                     END AS user_match,
@@ -106,12 +112,19 @@ _SEARCH = """
         UNION ALL
         SELECT NULL,parent,position,at,NULL,NULL,history_match(title,:query)
         FROM titles WHERE :role='any' AND at>=:since AND at<:before
+    ), excerpts AS MATERIALIZED (
+        SELECT *,NULL AS tool_seq FROM ordinary
+        UNION ALL
+        SELECT m.id,m.parent,m.position,m.at,NULL,history_tool_match(json_extract(e.body,'$.text'),:query),NULL,e.seq
+        FROM ordinary m JOIN events e ON e.stream=m.id AND e.rowid<m.position
+        WHERE :role<>'user' AND m.user_match IS NULL AND m.assistant_match IS NULL
+          AND ({TOOL_TEXT_EVENT}) AND EXISTS ({TOOL_TEXT_ATTEMPT})
     ), matches AS (
-        SELECT *,row_number() OVER (PARTITION BY parent ORDER BY position DESC) AS rank
+        SELECT *,row_number() OVER (PARTITION BY parent ORDER BY position DESC, tool_seq DESC) AS rank
         FROM excerpts WHERE coalesce(user_match,assistant_match,title_match) IS NOT NULL
     )
     SELECT summaries.*,matches.position AS sort_position,
-           matches.id AS match_turn_id,matches.at AS matched_at,
+           matches.id AS match_turn_id,matches.at AS matched_at,matches.tool_seq AS match_tool_seq,
            coalesce(matches.user_match,matches.assistant_match,matches.title_match) AS excerpt,
            CASE WHEN matches.user_match IS NOT NULL THEN 'user'
                 WHEN matches.assistant_match IS NOT NULL THEN 'assistant' ELSE 'title' END AS role
@@ -133,6 +146,7 @@ _PARENT_SNAPSHOT = f"""
     )
 """
 _CURSOR_FIELDS = {"version", "scope", "through", "digest", "after"}
+_TOOL_TEXT_CHARS = 4_000
 _CONTROL = re.compile(r"[\x00-\x08\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 
 
@@ -252,6 +266,8 @@ def _summary(row) -> dict:
     value = dict(row)
     value.pop("position")
     value.pop("sort_position", None)
+    if value.get("match_tool_seq") is None:
+        value.pop("match_tool_seq", None)
     if value["source_turn_id"] is None:
         value.pop("source_turn_id")
         value.pop("source_parent")
@@ -290,6 +306,8 @@ def browse_sessions(journal, workspace: str, *, query: str | None = None, role: 
             if snapshot is None:
                 return {"sessions": [], "next_cursor": None}
             db.create_function("history_match", 2, _match, deterministic=True)
+            db.create_function("history_tool_match", 2, lambda text, term: _match(visible_tool_text(text), term),
+                               deterministic=True)
             rows = db.execute(_TURNS + (_SEARCH if query else _LIST), {
                 **args, "parent": None, "through": snapshot["position"],
                 "after": pinned["after"] if pinned else snapshot["position"] + 1, "limit": limit + 1,
@@ -302,12 +320,15 @@ def browse_sessions(journal, workspace: str, *, query: str | None = None, role: 
     return {"sessions": [_summary(row) for row in rows[:limit]], "next_cursor": next_cursor}
 
 
-def show_session(journal, workspace: str, parent: str, *, limit: int = 8, cursor: str | None = None) -> dict:
+def show_session(journal, workspace: str, parent: str, *, limit: int = 8, cursor: str | None = None,
+                 at_turn: str | None = None) -> dict:
     """Read the newest settled turns or an older page at the original snapshot."""
     if type(limit) is not int or not 0 <= limit <= 50:
         raise ValueError("History detail limit must be between 0 and 50")
     if cursor is not None and not limit:
         raise ValueError("A transcript cursor requires a positive page size")
+    if at_turn is not None and (cursor is not None or not limit):
+        raise ValueError("An anchored transcript requires a positive page size and no cursor")
     args = {"workspace": workspace, "parent": parent}
     scope = contract_digest({**args, "view": "settled-transcript"})
     pinned = _cursor_data(cursor, scope) if cursor is not None else None
@@ -324,6 +345,12 @@ def show_session(journal, workspace: str, parent: str, *, limit: int = 8, cursor
                 raise UnknownRecordedSession("Unknown recorded session in this workspace")
             through = snapshot["position"]
             args.update(through=through, after=pinned["after"] if pinned else through + 1, limit=limit + 1)
+            if at_turn is not None:
+                anchor = db.execute(_TURNS + "SELECT position FROM turns WHERE id=:anchor AND state='settled'",
+                                    {**args, "anchor": at_turn}).fetchone()
+                if anchor is None:
+                    raise ValueError("No settled turn at that address in this conversation")
+                args["after"] = anchor["position"] + 1
             summary = db.execute(_TURNS + "SELECT * FROM summaries", args).fetchone()
             if summary is not None:
                 rows = db.execute(_TURNS + """
@@ -338,6 +365,7 @@ def show_session(journal, workspace: str, parent: str, *, limit: int = 8, cursor
                 """, args).fetchall() if limit else ()
                 selected = [dict(row) for row in reversed(rows[:limit])]
                 steering = delivered_steering(db, workspace, [row["turn_id"] for row in selected])
+                _attach_tool_previews(db, workspace, selected, through)
                 next_cursor = _encode_cursor(scope, snapshot, rows[limit - 1]["position"]) if len(rows) > limit else None
                 for row in selected:
                     row.pop("position")
@@ -347,6 +375,19 @@ def show_session(journal, workspace: str, parent: str, *, limit: int = 8, cursor
     except (FileNotFoundError, UninitializedJournal):
         pass
     raise UnknownRecordedSession("Unknown recorded session in this workspace")
+
+
+def _attach_tool_previews(db, workspace, rows, through):
+    by_turn = {row["turn_id"]: row for row in rows}
+    remaining = dict.fromkeys(by_turn, _TOOL_TEXT_CHARS)
+    for turn, message in iter_settled_tool_texts(db, workspace, list(by_turn), through=through):
+        row = by_turn[turn]
+        if remaining[turn]:
+            text = message["text"][:remaining[turn]]
+            row.setdefault("tool_texts", []).append({**message, "text": text, "text_chars": len(message["text"])})
+            remaining[turn] -= len(text)
+        else:
+            row["tool_texts_omitted"] = row.get("tool_texts_omitted", 0) + 1
 
 
 def select_session(journal, workspace: str, parent: str) -> SessionSelection:

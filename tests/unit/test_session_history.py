@@ -4,20 +4,33 @@ import pytest
 
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.session_history import (
-    browse_sessions, read_session_title, recorded_display_turns, set_session_title, show_session,
+    browse_sessions,
+    read_session_title,
+    recorded_display_turns,
+    set_session_title,
+    show_session,
 )
 from wairu.sessions.turn_steering import bind_steering, queue_steering
 
 
-def add_turn(journal, parent, prompt, response=None, *, workspace="/repo", archived=False, native_id=None):
+def add_turn(journal, parent, prompt, response=None, *, workspace="/repo", archived=False, native_id=None,
+             tool_texts=()):
     ident = uuid4().hex
     args = {"stream": ident, "workspace": workspace, "parent": parent, "category": "coding"}
     journal.append(**args, expected_tail=0, command="open", kind="turn.opened", body={
         "parent_session": parent, "display_prompt": prompt, "prompt": "private assembly marker",
         **({"llmcore_session_id": native_id} if native_id else {}),
     })
+    tail = 1
+    for step, text in enumerate(tool_texts):
+        journal.append(**args, expected_tail=tail, command=f"start-{step}", kind="attempt.started", body={"step": step})
+        journal.append(**args, expected_tail=tail + 1, command=f"settle-{step}", kind="attempt.reconciled", body={
+            "step": step, "attempt_sequence": tail + 1, "stream_finish_reason": "tool_calls",
+            "text": text, "calls": [{"arguments": "private tool arguments"}],
+        })
+        tail += 2
     if archived or response is not None:
-        journal.append(**args, expected_tail=1, command="end", kind="turn.archived" if archived else "turn.closed",
+        journal.append(**args, expected_tail=tail, command="end", kind="turn.archived" if archived else "turn.closed",
                        body={"response": response, **({"session_id": native_id} if native_id else {})})
     return ident
 
@@ -70,6 +83,40 @@ def test_workspace_history_uses_the_latest_matching_settled_turn(tmp_path):
     assert show_session(journal, "/repo", "parent", limit=1)["turns"][0]["turn_id"] == latest_match
     with pytest.raises(ValueError, match="Unknown recorded session"):
         show_session(journal, "/repo", "foreign")
+
+
+def test_search_finds_visible_tool_text_and_anchors_the_transcript(tmp_path):
+    journal = SessionJournal(tmp_path)
+    earlier = add_turn(journal, "parent", "Original subject", "Earlier answer")
+    turn = add_turn(journal, "parent", "Inspect an issue", "Completed", tool_texts=(
+        "<thinking>private model analysis</thinking>The first Straße clue. " + "context " * 700,
+        "The second Straße clue.<thi",
+    ))
+    add_turn(journal, "parent", "A later question", "A later reply")
+    head = add_turn(journal, "parent", "Current question", tool_texts=("pending Straße note",))
+    add_turn(journal, "archived", "Abandoned", archived=True, tool_texts=("archived Straße note",))
+    foreign = add_turn(journal, "parent", "Elsewhere", "Done", workspace="/elsewhere", tool_texts=("foreign Straße note",))
+
+    [hit] = browse_sessions(journal, "/repo", query="strasse", role="assistant")["sessions"]
+    assert hit["match_turn_id"] == turn and hit["resume_turn_id"] == head
+    assert hit["role"] == "assistant" and hit["match_tool_seq"] == 5
+    assert hit["excerpt"] == "The second Straße clue."
+    for term in ("private model analysis", "private tool arguments", "pending Straße", "archived Straße", "foreign Straße"):
+        assert not browse_sessions(journal, "/repo", query=term)["sessions"]
+    assert not browse_sessions(journal, "/repo", query="strasse", role="user")["sessions"]
+
+    page = show_session(journal, "/repo", "parent", limit=1, at_turn=turn)
+    [shown] = page["turns"]
+    assert shown["turn_id"] == turn and page["resume_turn_id"] == head
+    [preview] = shown["tool_texts"]
+    assert preview["seq"] == 3 and preview["text"].startswith("The first Straße clue.")
+    assert len(preview["text"]) == 4_000 < preview["text_chars"]
+    assert shown["tool_texts_omitted"] == 1
+    previous = show_session(journal, "/repo", "parent", cursor=page["next_cursor"])
+    assert [row["turn_id"] for row in previous["turns"]] == [earlier]
+    for invalid in (head, foreign):
+        with pytest.raises(ValueError, match="No settled turn"):
+            show_session(journal, "/repo", "parent", at_turn=invalid)
 
 
 def test_pagination_holds_the_same_heads_after_a_new_turn_settles(tmp_path):

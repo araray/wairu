@@ -28,18 +28,27 @@ def visible_tool_text(text):
     return visible if visible.strip() else ""
 
 
-def settled_tool_texts(db, workspace, turns):
+def iter_settled_tool_texts(db, workspace, turns, *, through=None):
     if not turns:
-        return {}
+        return
     rows = db.execute(f"""
         SELECT e.stream,e.seq,e.at,json_extract(e.body,'$.text') AS text
         FROM events e JOIN streams s ON s.id=e.stream
         WHERE s.workspace=? AND s.category='coding' AND e.stream IN (SELECT value FROM json_each(?))
           AND ({TOOL_TEXT_EVENT}) AND EXISTS ({TOOL_TEXT_ATTEMPT})
+          AND (? IS NULL OR EXISTS (
+              SELECT 1 FROM events closing WHERE closing.stream=e.stream AND closing.kind='turn.closed'
+                AND closing.rowid<=? AND e.seq<closing.seq
+          ))
         ORDER BY e.stream,e.seq
-    """, (workspace, json.dumps(turns)))
-    result = {}
+    """, (workspace, json.dumps(turns), through, through))
     for row in rows:
         if text := visible_tool_text(row["text"]):
-            result.setdefault(row["stream"], []).append({"seq": row["seq"], "at": row["at"], "text": text})
+            yield row["stream"], {"seq": row["seq"], "at": row["at"], "text": text}
+
+
+def settled_tool_texts(db, workspace, turns):
+    result = {}
+    for turn, message in iter_settled_tool_texts(db, workspace, turns):
+        result.setdefault(turn, []).append(message)
     return result

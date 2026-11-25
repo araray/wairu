@@ -51,9 +51,10 @@ def search(
 def show(
     session_id: str, limit: int = typer.Option(8, min=0, max=50),
     cursor: str | None = typer.Option(None, help="Read the older transcript page using next_cursor."),
+    at_turn: str | None = typer.Option(None, help="End the transcript page at this settled turn."),
 ) -> None:
     """Show settled turns and the resume turn ID at the transcript snapshot."""
-    _history(show_session, session_id, limit=limit, cursor=cursor)
+    _history(show_session, session_id, limit=limit, cursor=cursor, at_turn=at_turn)
 
 
 def _run(ctx: typer.Context, operation: Callable[..., Awaitable[dict]], *args) -> dict:

@@ -69,6 +69,7 @@ class SessionBrowser(Stack):
         self.key_handler = None
         self.transcript = None
         self.transcript_first = None
+        self.transcript_match = None
         self.transcript_index = 0
         self.transcript_cursors = []
         self.heading = Label("")
@@ -107,7 +108,7 @@ class SessionBrowser(Stack):
                 if 0 <= index < len(self.transcript_cursors):
                     self._start(self._read_transcript, self.transcript["session_id"], index)
         elif key == "Right" and self.tree.focused_widget is self.list and (row := self.rows.get(self.list.cursor_key)):
-            self._start(self._read_transcript, row["session_id"], 0)
+            self._start(self._read_transcript, row["session_id"], 0, row if row.get("match_turn_id") else None)
         else:
             return
         context.mark_handled()
@@ -191,15 +192,17 @@ class SessionBrowser(Stack):
         selection = await asyncio.to_thread(select_session, self.journal, self.workspace, session_id)
         self.reopen(selection)
 
-    async def _read_transcript(self, session_id, index):
+    async def _read_transcript(self, session_id, index, match=None):
         if self.transcript is not None and index == 0:
             page = self.transcript_first
         else:
             cursor = self.transcript_cursors[index] if index else None
             page = await asyncio.to_thread(show_session, self.journal, self.workspace, session_id,
-                                           limit=_TRANSCRIPT_SIZE, cursor=cursor)
+                                           limit=1 if match else _TRANSCRIPT_SIZE, cursor=cursor,
+                                           at_turn=match["match_turn_id"] if match else None)
         if self.transcript is None:
             self.transcript_first, self.transcript_cursors = page, [None]
+            self.transcript_match = match
             self.list.set_visibility(Visibility.HIDDEN)
             self.search.set_visibility(Visibility.HIDDEN)
             self.set_tracks([Length.cells(1), Length.cells(0), Length.fill(), Length.cells(1), Length.cells(0)])
@@ -208,7 +211,11 @@ class SessionBrowser(Stack):
         if (cursor := page["next_cursor"]) and index + 1 == len(self.transcript_cursors):
             self.transcript_cursors.append(cursor)
         self.heading.set_text(f"Transcript · {page['title']} · page {index + 1}")
-        self.detail.set_text("\n\n".join(self._turn_text(turn) for turn in page["turns"]) or "No settled turns.")
+        blocks = [self._turn_text(turn) for turn in page["turns"]]
+        if index == 0 and (match := self.transcript_match):
+            source = "Wairu during tools" if "match_tool_seq" in match else ("You" if match["role"] == "user" else "Wairu")
+            blocks.insert(0, f"Match · {source}\n{match['excerpt']}")
+        self.detail.set_text("\n\n".join(blocks) or "No settled turns.")
         self.detail.scroll_to_line(0)
         keys = []
         if cursor:
@@ -225,6 +232,13 @@ class SessionBrowser(Stack):
         if (turn["response_chars"] or 0) > len(response):
             response += "… [excerpt]"
         shown = [f"{turn['settled_at'][:10]} · You", prompt]
+        for row in turn.get("tool_texts", ()):
+            text = row["text"]
+            if row["text_chars"] > len(text):
+                text += "… [excerpt]"
+            shown.extend(["Wairu · tool round", text])
+        if omitted := turn.get("tool_texts_omitted"):
+            shown.append(f"More tool-round messages on reopen ({omitted})")
         shown.extend(f"Steer · {row['text']}" for row in turn.get("steering", ()))
         if response:
             shown.extend(["Wairu", response])
@@ -233,7 +247,7 @@ class SessionBrowser(Stack):
     def _exit_transcript(self):
         if self.task is not None and not self.task.done():
             self.task.cancel()
-        self.transcript = self.transcript_first = None
+        self.transcript = self.transcript_first = self.transcript_match = None
         self.transcript_cursors = []
         self.list.set_visibility(Visibility.VISIBLE)
         self.search.set_visibility(Visibility.VISIBLE)
