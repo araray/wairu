@@ -3,20 +3,48 @@ from uuid import uuid4
 import pytest
 
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.session_history import browse_sessions, read_session_title, set_session_title, show_session
+from wairu.sessions.session_history import (
+    browse_sessions, read_session_title, recorded_display_turns, set_session_title, show_session,
+)
 from wairu.sessions.turn_steering import bind_steering, queue_steering
 
 
-def add_turn(journal, parent, prompt, response=None, *, workspace="/repo", archived=False):
+def add_turn(journal, parent, prompt, response=None, *, workspace="/repo", archived=False, native_id=None):
     ident = uuid4().hex
     args = {"stream": ident, "workspace": workspace, "parent": parent, "category": "coding"}
     journal.append(**args, expected_tail=0, command="open", kind="turn.opened", body={
         "parent_session": parent, "display_prompt": prompt, "prompt": "private assembly marker",
+        **({"llmcore_session_id": native_id} if native_id else {}),
     })
     if archived or response is not None:
         journal.append(**args, expected_tail=1, command="end", kind="turn.archived" if archived else "turn.closed",
-                       body={"response": response})
+                       body={"response": response, **({"session_id": native_id} if native_id else {})})
     return ident
+
+
+def test_offline_display_reads_settled_prompt_and_reply_before_the_selected_turn(tmp_path):
+    journal = SessionJournal(tmp_path)
+    assert recorded_display_turns(journal, "/repo", "parent", "native") == []
+    assert not journal.path.exists()
+    prompt = "Prompt before the anchor " * 250
+    first = add_turn(journal, "parent", prompt, "First answer", native_id="native")
+    other_history = add_turn(journal, "parent", "Other history", "Other answer", native_id="other-history")
+    add_turn(journal, "other-parent", "Other parent", "Other answer", native_id="native")
+    add_turn(journal, "parent", "Other workspace", "Other answer", workspace="/other", native_id="native")
+    add_turn(journal, "parent", "An abandoned proposal", archived=True, native_id="native")
+    pending = add_turn(journal, "parent", "An earlier start that settles later", native_id="native")
+    anchor = add_turn(journal, "parent", "Selected turn", "Selected answer", native_id="native")
+    journal.append(stream=pending, workspace="/repo", parent="parent", category="coding", expected_tail=1,
+                   command="end", kind="turn.closed", body={"session_id": "native", "response": "Late answer"})
+    latest = add_turn(journal, "parent", "After the anchor", "Latest answer", native_id="native")
+
+    [row] = recorded_display_turns(journal, "/repo", "parent", "native", before_turn=anchor)
+    assert (row["turn_id"], row["prompt"], row["response"]) == (first, prompt, "First answer")
+    assert "private assembly marker" not in str(row)
+    assert recorded_display_turns(journal, "/repo", "parent", "native", before_turn=other_history) == []
+    assert [row["turn_id"] for row in recorded_display_turns(journal, "/repo", "parent", "native")] == [
+        first, pending, anchor, latest,
+    ]
 
 
 def test_workspace_history_uses_the_latest_matching_settled_turn(tmp_path):

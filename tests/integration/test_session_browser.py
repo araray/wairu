@@ -10,6 +10,86 @@ from time import monotonic, sleep
 import pytest
 
 
+def test_installed_avui_reopens_recorded_display_while_provider_is_unavailable(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    pytest.importorskip("openai")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    key = "offline-transcript-fixture-key"
+    first, second, third = "ORCHID_ORIGINAL_PROMPT", "ORCHID_FOLLOW_UP_PROMPT", "ORCHID_REJOIN_PROMPT"
+    answers = ["Original orchid reply.", "Follow-up orchid reply.", "Orchid conversation continued."]
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures, self.prompts = [], [], []
+
+        def answer(self, request):
+            history = json.dumps(request["messages"])
+            if fixture.TITLE in history and not request.get("tools"):
+                return "Orchid conversation"
+            number = len(self.prompts)
+            prompt = (first, second, third)[number]
+            assert prompt in request["messages"][-1]["content"]
+            assert all(answer in history for answer in answers[:number])
+            self.prompts.append(prompt)
+            return answers[number]
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", OFFLINE_TRANSCRIPT_FIXTURE_KEY=key)
+        profile = tmp_path / "wairu.toml"
+        profile.write_text(profile.read_text().replace(
+            f'api_key="{fixture.KEY}"', 'api_key_env_var="OFFLINE_TRANSCRIPT_FIXTURE_KEY"',
+        ).replace(f'default_model="{fixture.MODEL}"', 'default_model="another-deepseek-model"'))
+        command = [str(entry), "--config", str(profile), "run", "--tui-backend", "avui", "--engine", "lite"]
+        first_launch = [*command, "--record-turns", "--session", "orchid", "--model", fixture.MODEL]
+        with Peer(first_launch, env, workspace, 70, tmp_path / "online.log") as peer:
+            peer.terminal(b"Enter sends")
+            for prompt, answer in zip((first, second), answers[:2], strict=True):
+                peer.send(prompt.encode() + b"\r")
+                peer.terminal(answer.encode())
+                peer.terminal(b"COMPLETE]")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
+
+        before = len(script.requests)
+        del env["OFFLINE_TRANSCRIPT_FIXTURE_KEY"]
+        with Peer([*command, "--continue"], env, workspace, 70, tmp_path / "offline.log") as peer:
+            peer.terminal(answers[0].encode())
+            peer.terminal(answers[1].encode())
+            peer.send(b"/status providers deepseek\r")
+            peer.terminal(b"client not loaded")
+            peer.send(b"/export-md orchid.md\r")
+            peer.terminal(b"Exported 4 messages")
+            assert (workspace / "orchid.md").read_text() == (
+                f"# Wairu conversation\n\n## User\n\n{first}\n\n## Assistant\n\n{answers[0]}\n\n"
+                f"## User\n\n{second}\n\n## Assistant\n\n{answers[1]}\n"
+            )
+            assert len(script.requests) == before
+
+            peer.send(b"/auth session deepseek\r")
+            peer.terminal(b"Enter session-only key for deepseek")
+            peer.send(key.encode() + b"\r")
+            peer.terminal(f"Using deepseek/{fixture.MODEL}".encode())
+            peer.send(third.encode() + b"\r")
+            peer.terminal(answers[2].encode())
+            peer.terminal(b"COMPLETE]")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
+
+    assert script.prompts == [first, second, third] and not script.failures
+    assert script.requests[-1]["body"]["model"] == fixture.MODEL
+
+
 def test_avui_reopens_settled_history_and_pending_approval_in_place(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     pytest.importorskip("openai")

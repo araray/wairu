@@ -353,6 +353,43 @@ def select_session(journal, workspace: str, parent: str) -> SessionSelection:
     return SessionSelection(row["session_id"], row["resume_turn_id"])
 
 
+def recorded_display_turns(journal, workspace: str, parent: str, session_id: str, *, before_turn=None) -> list[dict]:
+    """Read the journal's settled operator messages when native history is unavailable."""
+    scope = {"workspace": workspace, "parent": parent, "session": session_id}
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            before = None
+            if before_turn is not None:
+                anchor = db.execute(f"""
+                    SELECT opening.rowid {_SCOPED} AND s.parent=:parent AND s.id=:anchor
+                      AND json_extract(opening.body,'$.llmcore_session_id')=:session
+                """, {**scope, "anchor": before_turn}).fetchone()
+                if anchor is None:
+                    return []
+                before = anchor[0]
+            rows = db.execute(f"""
+                SELECT s.id AS turn_id, opening.at AS asked_at, closing.at AS answered_at,
+                       json_extract(opening.body,'$.display_prompt') AS prompt,
+                       json_type(opening.body,'$.background_reply') IS NOT NULL AS background,
+                       json_extract(closing.body,'$.response') AS response
+                FROM streams s
+                JOIN events opening ON opening.stream=s.id AND opening.seq=1
+                JOIN events closing ON closing.stream=s.id AND closing.kind='turn.closed'
+                WHERE s.workspace=:workspace AND s.parent=:parent AND {INTERACTIVE_TURN}
+                  AND json_extract(opening.body,'$.llmcore_session_id')=:session
+                  AND json_extract(closing.body,'$.session_id')=:session
+                  AND json_type(opening.body,'$.display_prompt')='text'
+                  AND json_type(closing.body,'$.response')='text'
+                  AND (:before IS NULL OR closing.rowid<:before)
+                ORDER BY opening.rowid
+            """, {**scope, "before": before}).fetchall()
+            steering = delivered_steering(db, workspace, [row["turn_id"] for row in rows])
+            return [{**dict(row), "steering": steering.get(row["turn_id"], ())} for row in rows]
+    except (FileNotFoundError, UninitializedJournal):
+        return []
+
+
 def recorded_transcript_ranges(journal, workspace: str, parent: str, session_id: str) -> list[dict]:
     """Find closed operator turns with saved native reply boundaries in this store."""
     try:

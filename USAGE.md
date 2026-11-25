@@ -185,6 +185,11 @@ and spending settings. Use `wairu run --continue` to pass options such as
 `--tui-backend avui` or `--trace-dir`. If this workspace has no recorded
 conversations, start one with `wairu run --record-turns`.
 
+If the provider client is unavailable, Wairu can still display and export the
+settled prompts, replies, and delivered steering recorded for the selected
+workspace conversation and history. Restoring a provider with `/auth` or
+`/model` lets later prompts use the saved model history.
+
 Search matches settled user and assistant text. Each result includes the
 latest match and the current `resume_turn_id`. `--since` includes that UTC
 date and `--before` excludes it. Pass `next_cursor` back to `list` or `search`

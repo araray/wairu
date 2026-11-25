@@ -28,6 +28,15 @@ def count_prompts(rows) -> int:
     return sum(row["role"] == "user" and row.get("kind") != "steering" for row in rows)
 
 
+def recorded_turn_rows(turn: dict) -> Iterable[dict]:
+    prompt = background_answer_text(turn["prompt"]) if turn["background"] else turn["prompt"]
+    yield _row("user", prompt, turn["asked_at"])
+    for message in turn.get("steering", ()):
+        yield steering_row(message, turn["turn_id"])
+    if turn["response"]:
+        yield _row("assistant", turn["response"], turn["answered_at"])
+
+
 def export_markdown(rows: list[dict], path: Path) -> int:
     """Write only the user-visible conversation to a new owner-only file."""
     from wairu.plugins.workspace import write_new_private_file
@@ -116,11 +125,7 @@ def project_transcript(messages: list, ranges: Iterable[dict], *, storage: str |
         if start < previous or digests[end] != turn["digest"]:
             continue
         rows.extend(_visible_messages(messages[previous:start], continuations))
-        prompt = background_answer_text(turn["prompt"]) if turn["background"] else turn["prompt"]
-        rows.append(_row("user", prompt, turn["asked_at"]))
-        rows.extend(steering_row(message, turn["turn_id"]) for message in turn.get("steering", ()))
-        if turn["response"]:
-            rows.append(_row("assistant", turn["response"], turn["answered_at"]))
+        rows.extend(recorded_turn_rows(turn))
         previous = end
     rows.extend(_visible_messages(messages[previous:], continuations))
     return rows

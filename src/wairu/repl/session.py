@@ -443,7 +443,9 @@ class REPLSession:
         )
         if self._resume_coding_turn and not self._resume_coding_turn.archive_request:
             opening = self._resume_coding_turn.opened
-            await self._rebuild_transcript_from_llmcore(limit=opening["history"]["count"])
+            await self._rebuild_transcript_from_llmcore(
+                limit=opening["history"]["count"], before_turn=self._resume_coding_turn.id,
+            )
             prompt = opening["display_prompt"]
             if "background_reply" in opening:
                 from wairu.sessions.background_questions import background_answer_text
@@ -3445,20 +3447,34 @@ class REPLSession:
             self._tool_dispatcher.attach_session(llmcore_session_id)
         await self._save_session()
 
-    async def _rebuild_transcript_from_llmcore(self, *, limit: int | None = None) -> None:
+    async def _rebuild_transcript_from_llmcore(self, *, limit: int | None = None, before_turn: str | None = None) -> None:
         """Reopen the display transcript without changing the model history."""
         from wairu.integrations.grimoire_runtime import bundled_runtime
-        from wairu.repl.transcript import count_prompts, project_transcript
-        from wairu.sessions.session_history import recorded_transcript_ranges
+        from wairu.repl.transcript import count_prompts, project_transcript, recorded_turn_rows
+        from wairu.sessions.session_history import recorded_display_turns, recorded_transcript_ranges
 
         self._transcript = []
-        if self._llmcore is None:
-            return
+        chat_session = None
+        if self._llmcore is not None:
+            try:
+                chat_session = await self._llmcore.get_session(self.llmcore_session_id)
+            except Exception as exc:
+                logger.debug("Native transcript unavailable (%s)", type(exc).__name__)
 
-        try:
-            chat_session = await self._llmcore.get_session(self.llmcore_session_id)
-        except Exception as e:
-            logger.debug(f"No llmcore transcript for {self.llmcore_session_id}: {e}")
+        workspace = str(Path.cwd().resolve())
+        if chat_session is None:
+            if limit is None or before_turn is not None:
+                try:
+                    turns = await asyncio.to_thread(
+                        recorded_display_turns, default_journal(), workspace, self.session_id, self.llmcore_session_id,
+                        before_turn=before_turn,
+                    )
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    logger.debug("Recorded display transcript unavailable (%s)", type(exc).__name__)
+                else:
+                    self._transcript = [row for turn in turns for row in recorded_turn_rows(turn)]
+                    if self._transcript:
+                        self._turn_count = count_prompts(self._transcript)
             return
 
         messages = (getattr(chat_session, "messages", None) or [])[:limit]
@@ -3470,8 +3486,7 @@ class REPLSession:
         ranges, storage = [], None
         try:
             ranges = await asyncio.to_thread(
-                recorded_transcript_ranges, default_journal(), str(Path.cwd().resolve()), self.session_id,
-                self.llmcore_session_id,
+                recorded_transcript_ranges, default_journal(), workspace, self.session_id, self.llmcore_session_id,
             )
             if ranges:
                 storage = storage_binding(self._llmcore)
