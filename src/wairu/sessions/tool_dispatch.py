@@ -79,6 +79,7 @@ from wairu.sessions.coding_receipts import (
     request_fingerprint,
     saved_history,
 )
+from wairu.sessions.context_observation import context_observation, read_live_context
 from wairu.sessions.context_window import (
     ContextWindowPolicy,
     HistoryTurn,
@@ -2584,6 +2585,7 @@ class ToolDispatcher:
             if cached and "swarm_service" in cached:
                 self.last_service = cached["swarm_service"]
             saved = recovered[1] if recovered and recovered[0]["step"] == _round else None
+            observation = None
             if saved:
                 response_text = saved.assistant.content
                 self._assistant_message_id = saved.assistant.id
@@ -2633,6 +2635,10 @@ class ToolDispatcher:
                         **({"request_guidance": guidance} if guidance is not None else {}),
                     }
                     if receipts:
+                        measure_context = receipts.interactive and receipts.step_scoped
+                        previous_context = (
+                            await read_live_context(self._llmcore, self._session_id) if measure_context else None
+                        )
                         response = await self._chat_recorded(
                             receipts, _round, request_text, system_prompt, chat_options,
                             runtime_digest=runtime_digest, tool_inventory=tool_inventory,
@@ -2645,6 +2651,10 @@ class ToolDispatcher:
                                 for tool in llmcore_tools or []
                             ),
                         )
+                        if measure_context:
+                            details = await read_live_context(self._llmcore, self._session_id)
+                            if details is not previous_context:
+                                observation = context_observation(details, self.last_service)
                     else:
                         response = await self._chat(request_text, system_prompt, **chat_options)
                 except Exception as exc:
@@ -2767,6 +2777,8 @@ class ToolDispatcher:
                         tool_route = pinned if tool_route is None or tool_route == pinned else None
             if receipts and not cached:
                 binding = {}
+                if observation is not None:
+                    binding["context_observation"] = observation
                 history = None
                 saved_session = None
                 if reply:

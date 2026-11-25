@@ -27,6 +27,15 @@ def format_context(details: dict, *, tools=None, omissions=(), show_text=False) 
     return "\n".join(rows)
 
 
+def format_saved_context(details, observed_at):
+    route = _route_label(details["provider"], details.get("configured_instance"), details["model"])
+    rows = [f"Saved context · local estimate · {route}", f"Observed {observed_at}", _window_row(details)]
+    if details["context_truncation_applied"]:
+        rows.append("Context was shortened to fit the message budget")
+    rows.append("Use /context DRAFT to preview the next prompt or /context --text DRAFT for excerpts.")
+    return "\n".join(rows)
+
+
 def format_pool_context(name, balance, candidates, *, tools, omissions=(), show_text=False) -> str:
     from llmcore.context.budgeting import build_context_budget
     from llmcore.routing.reservations import SpendQuote
@@ -68,12 +77,16 @@ def format_pool_context(name, balance, candidates, *, tools, omissions=(), show_
     return "\n".join(rows)
 
 
-def _context_rows(details, *, preview):
-    rows = [
+def _window_row(details):
+    return (
         f"Window {details['max_context_length']:,} tokens · {details['final_token_count']:,} in messages"
         f" · {details['tool_schema_tokens']:,} in schemas · {details['reserved_response_tokens']:,} for output"
         f" · {details['safety_margin_tokens']:,} safety margin"
-    ]
+    )
+
+
+def _context_rows(details, *, preview):
+    rows = [_window_row(details)]
     if preview:
         remaining = details["available_context_tokens"] - details["final_token_count"]
         rows.append(f"Estimated message budget left {max(0, remaining):,} tokens")

@@ -23,6 +23,7 @@ from wairu.sessions.coding_program_contract import (
     valid_effect,
     valid_profile,
 )
+from wairu.sessions.context_observation import valid_context_observation
 from wairu.sessions.journal import (
     JournalConflict,
     JournalWriter,
@@ -897,6 +898,11 @@ class CodingReceipts(JournalWriter):
         elif kind in {"attempt.settled", "attempt.reconciled"}:
             if self.tool_stall and body["calls"]:
                 raise ValueError("A stalled coding turn cannot admit more tools")
+            if "context_observation" in body and (
+                kind != "attempt.settled" or not self.interactive or not self.step_scoped
+                or not valid_context_observation(body["context_observation"])
+            ):
+                raise ValueError("Invalid settled context observation")
             if "tool_route" in body and (
                 not body["calls"] or (body["tool_route"] is not None and ToolRoute.from_receipt(body["tool_route"]) is None)
             ):

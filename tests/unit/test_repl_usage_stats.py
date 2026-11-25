@@ -344,6 +344,47 @@ async def test_stats_are_safe_without_live_or_saved_usage():
 
 
 @pytest.mark.asyncio
+async def test_saved_context_is_bound_to_the_current_conversation_and_its_history(tmp_path, monkeypatch):
+    from wairu.sessions.context_observation import context_observation
+    from wairu.sessions.journal import default_journal
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+    journal = default_journal()
+    details = SimpleNamespace(
+        provider="adapter", model="org/model", max_context_length=800, final_token_count=200,
+        tool_schema_tokens=40, reserved_response_tokens=100, safety_margin_tokens=10,
+        context_truncation_applied=True, prepared_messages=["private"],
+    )
+    observation = context_observation(
+        details, {"provider": "adapter", "model": "org/model", "configured_instance": "desk"},
+    )
+    assert "private" not in str(observation)
+
+    def record(stream, *, parent="owner", saved_id="attached", location=workspace, archived=False, count=200):
+        scope = {"stream": stream, "workspace": str(location), "parent": parent, "category": "coding"}
+        journal.append(**scope, expected_tail=0, command="open", kind="turn.opened",
+                       body={"parent_session": parent, "llmcore_session_id": saved_id})
+        journal.append(**scope, expected_tail=1, command="settled", kind="attempt.settled",
+                       body={"context_observation": {**observation, "final_token_count": count}})
+        if archived:
+            journal.append(**scope, expected_tail=2, command="archive", kind="turn.archived", body={})
+
+    record("older", count=100)
+    record("correct")
+    record("different-owner", parent="someone-else", count=300)
+    record("different-history", saved_id="discarded", count=350)
+    record("different-workspace", location=tmp_path, count=400)
+    record("archived", archived=True, count=450)
+
+    current = session(StoredUsage())
+    for rows in (await status_rows(current), await usage_rows(current, "session")):
+        assert dict(rows)["Last context"] == "240/800 tokens (30%) · recorded estimate · desk/org/model"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("interrupted", [False, True])
 async def test_repl_darwin_turn_persists_phase_usage_for_session_view(monkeypatch, interrupted):
     from wairu.repl.session import REPLSession

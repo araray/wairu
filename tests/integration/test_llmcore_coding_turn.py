@@ -194,6 +194,14 @@ def test_installed_lite_uses_dependent_steps_with_the_shipped_profile(tmp_path, 
                 settle_after_approval(peer)
             with Peer([*command, "run", "--continue"], env, workspace, 90, tmp_path / "replayed.log") as peer:
                 peer.terminal(fixture.FINAL.encode())
+                peer.send(b"/status\r")
+                peer.terminal(b"recorded estimate")
+                peer.send(b"/usage session\r")
+                peer.terminal(b"Recorded input")
+                peer.terminal(b"recorded estimate")
+                peer.send(b"/context\r")
+                peer.terminal(b"Observed ")
+                peer.terminal(b"safety margin")
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
 
@@ -210,6 +218,10 @@ def test_installed_lite_uses_dependent_steps_with_the_shipped_profile(tmp_path, 
         completions = [event["body"]["completion"] for event in events if event["kind"] == "attempt.started"]
         assert len(completions) == 4
         assert all((row.get("tool_stream") is True) == streamed for row in completions)
+        observations = [event["body"]["context_observation"] for event in events if event["kind"] == "attempt.settled"]
+        assert len(observations) == 4
+        assert all(value["provider"] == provider and value["model"] == fixture.MODEL for value in observations)
+        assert all(value["final_token_count"] > 0 and value["max_context_length"] > 0 for value in observations)
 
 
 def test_headless_darwin_rejects_text_activity_outside_the_tool_bridge(tmp_path, monkeypatch):

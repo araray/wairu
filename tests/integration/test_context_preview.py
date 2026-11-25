@@ -176,9 +176,11 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
             peer.terminal(b"Interaction usage")
             peer.send(draft.encode() + b"\r")
             peer.terminal(continued.encode())
-            peer.terminal(b"turn 2")
+            peer.terminal(b"COMPLETE]")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
+        with sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True) as db:
+            assert db.execute("SELECT count(*) FROM events WHERE kind='turn.closed'").fetchone() == (2,)
         assert not calls.exists() and not script.failures
 
 

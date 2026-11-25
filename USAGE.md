@@ -2438,7 +2438,7 @@ in AVUI to inspect the same entries while a turn waits for approval.
 
 ### Inspect context before sending
 
-In the Lite REPL or AVUI, use `/context DRAFT` to see the opening request's selected route, context budget, message sources and active tools. `/context --text DRAFT` adds bounded excerpts. The preview uses local estimates and leaves the session and staged attachments in place. It reports cold MCP catalogs and any enabled features that need send-time work, such as memory recall or automatic compaction. Use `/context` on its own for the last interaction in the current process.
+In the Lite REPL or AVUI, use `/context DRAFT` to see the opening request's selected route, context budget, message sources and active tools. `/context --text DRAFT` adds bounded excerpts. The preview uses local estimates and leaves the session and staged attachments in place. It reports cold MCP catalogs and any enabled features that need send-time work, such as memory recall or automatic compaction. Bare `/context` shows the last interaction's measurement. When a recorded Lite conversation reopens, `/context`, `/status` and `/usage session` can show the last saved context estimate for its current history. The saved estimate contains the serving route and aggregate token budgets.
 
 For a recorded session with `--pool`, the preview assembles the draft for each
 configured candidate. It shows the configured instance, local context estimate,

@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from wairu import __version__
+from wairu.sessions.context_observation import read_live_context, read_saved_context
 from wairu.sessions.usage import UsageRoute, UsageTally, estimate_route_cost
 
 logger = logging.getLogger(__name__)
@@ -72,7 +73,7 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
     if budget:
         rows.append(("Workspace spending · USD", await budget_balance(budget)))
     if scope in {"", "session"}:
-        rows.append(("Last context", await _last_context(client, saved_id)))
+        rows.append(("Last context", await _last_context(client, saved_id, workspace, _text(parent))))
         rows.append(("Provider quota", "Unavailable in local usage"))
         rows.append(("Provider balance lookup", "/usage account [INSTANCE]"))
     return rows
@@ -162,7 +163,8 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
             rows.append(("Attached steering", "Enabled"))
         if getattr(session, "accepts_background_replies", False) is True:
             rows.append(("Background replies", "Enabled"))
-    rows.append(("Last context", await _last_context(client, saved_id)))
+    context = await _last_context(client, saved_id, str(Path.cwd().resolve()), _text(info.get("session_id")))
+    rows.append(("Last context", context))
     rows.extend(usage)
     rows.append(("Provider details", "/status providers"))
     rows.append(("Usage details", "/usage"))
@@ -667,14 +669,20 @@ def _attribution(session) -> Rows:
     return []
 
 
-async def _last_context(client, saved_id: str | None) -> str:
-    details = await _read(client, "get_last_interaction_context_info", saved_id) if saved_id else None
+async def _last_context(client, saved_id: str | None, workspace: str, parent: str | None) -> str:
+    details = await read_live_context(client, saved_id)
     window = _nonnegative_int(getattr(details, "max_context_length", None))
     messages = _nonnegative_int(getattr(details, "final_token_count", None))
     schema = _nonnegative_int(getattr(details, "tool_schema_tokens", None))
-    if not window or messages is None:
-        return "Unavailable in this process"
-    used = messages + (schema or 0)
-    provider = getattr(details, "configured_instance", None) or getattr(details, "provider", None)
-    route = _route(provider, getattr(details, "model", None))
-    return f"{used:,}/{window:,} tokens ({used / window:.0%}) · local estimate · {route}"
+    if window and messages is not None:
+        used = messages + (schema or 0)
+        provider = getattr(details, "configured_instance", None) or getattr(details, "provider", None)
+        route = _route(provider, getattr(details, "model", None))
+        return f"{used:,}/{window:,} tokens ({used / window:.0%}) · local estimate · {route}"
+    if saved := await read_saved_context(workspace, parent, saved_id):
+        values, _ = saved
+        window = values["max_context_length"]
+        used = values["final_token_count"] + values["tool_schema_tokens"]
+        route = _route(values.get("configured_instance") or values["provider"], values["model"])
+        return f"{used:,}/{window:,} tokens ({used / window:.0%}) · recorded estimate · {route}"
+    return "Unavailable in this process"

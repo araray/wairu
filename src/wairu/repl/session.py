@@ -1097,15 +1097,18 @@ class REPLSession:
         return prompt
 
     async def inspect_context(self, arguments: str) -> str:
-        from wairu.repl.context_view import format_context, format_pool_context
+        from wairu.repl.context_view import format_context, format_pool_context, format_saved_context
 
         draft = arguments.strip()
         if not draft:
-            get_last = getattr(self._llmcore, "get_last_interaction_context_info", None)
-            details = get_last(self.llmcore_session_id) if get_last is not None else None
-            if details is None:
-                return "No context from a completed interaction in this process. Use /context DRAFT to preview."
-            return format_context(details.model_dump())
+            from wairu.sessions.context_observation import read_live_context, read_saved_context
+
+            details = await read_live_context(self._llmcore, self.llmcore_session_id)
+            if details is not None:
+                return format_context(details.model_dump())
+            if saved := await read_saved_context(str(Path.cwd().resolve()), self.session_id, self.llmcore_session_id):
+                return format_saved_context(*saved)
+            return "No context from a completed interaction in this process. Use /context DRAFT to preview."
         show_text = draft.split(maxsplit=1)[0] == "--text"
         if show_text:
             draft = draft[len("--text"):].lstrip()
