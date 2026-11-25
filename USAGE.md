@@ -111,9 +111,10 @@ reports the recorded budget. Set the budget to zero for the regular catalog.
 
 #### Recover an interactive coding turn
 
-Start the lite client with `--record-turns`. Each prompt gets a durable turn ID
-before dispatch. Use the same workspace and persistent llmcore session store
-when reopening it. The command works in the classic REPL and in AVUI.
+Enable recording with `--record-turns` or the [interactive profile](#save-an-interactive-profile).
+Each prompt gets a durable turn ID before dispatch. Use the same workspace and
+persistent llmcore session store when reopening it. The command works in the
+classic REPL and in AVUI.
 
 ```sh
 wairu run --engine lite --tui-backend avui --record-turns
@@ -3522,7 +3523,7 @@ All logs are always written to `~/.local/share/wairu/logs/wairu.log`;
 
 ```bash
 wairu run [--provider/-p NAME] [--model/-m NAME] [--session/-s ID]
-          [--tui/--no-tui] [--persona NAME]
+          [--tui/--no-tui] [--record-turns/--no-record-turns] [--persona NAME]
 ```
 
 Starts a streaming conversational session with native tool calling and
@@ -3538,6 +3539,26 @@ wairu run --persona reviewer                     # start under a persona (F7)
 ```
 
 `--model auto` enables the [smart router](#smart-model-router) for the session.
+
+#### Save an interactive profile
+
+Put these settings in your user config or an explicitly selected TOML profile
+to start in AVUI with recoverable Lite turns.
+
+```toml
+[wairu.interactive]
+tui = true
+tui_backend = "avui"
+record_turns = true
+```
+
+Start with `/av/venvs/wairu/bin/wairu`, adding `--config PATH` when you choose
+a separate profile. Recording retains prompts, approvals, and tool results in
+the local journal. It requires the Lite engine and works with the classic REPL
+too. `wairu run --no-record-turns` overrides the profile for one session. Use
+the same override to launch Darwin from a recording-enabled profile.
+`wairu run --resume-turn ID` reopens the saved turn with recording enabled.
+Headless `wairu -p` uses its own `--record-turn` option.
 
 #### Choose providers and models in the terminal
 

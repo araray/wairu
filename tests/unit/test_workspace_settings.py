@@ -28,7 +28,7 @@ def test_workspace_scope_validation_and_precedence(tmp_path, monkeypatch):
     project = project_file(tmp_path)
     project.write_text(
         'providers = { fake = { api_key = "never-display-this-credential" } }\n'
-        '[wairu.interactive]\ntui = true\ntui_backend = "avui"\n'
+        '[wairu.interactive]\ntui = true\ntui_backend = "avui"\nrecord_turns = true\n'
         '[wairu.project]\nworkspace_settings = false\nmax_chars = 144\ncontext_file = "/private.txt"\n'
         '[wairu.context]\nmax_history_turns = 0\nmax_history_tokens = true\nmax_context_tokens = 9000\n'
         '[wairu.mcp.servers.demo]\ncommand = "untrusted-command"\n'
@@ -45,6 +45,7 @@ def test_workspace_scope_validation_and_precedence(tmp_path, monkeypatch):
     assert [layer.source for layer in snapshot.layers] == ["default", "workspace", "user", "cli"]
     assert snapshot.layers[1].path == project
     assert snapshot.values["wairu"]["interactive"]["tui_backend"] == "avui"
+    assert snapshot.values["wairu"]["interactive"]["record_turns"] is False
     assert snapshot.values["wairu"]["context"]["max_context_tokens"] == 9000
     assert snapshot.values["wairu"]["context"]["max_history_turns"] == 40
     assert snapshot.values["wairu"]["context"]["max_history_tokens"] == 24000
@@ -53,6 +54,7 @@ def test_workspace_scope_validation_and_precedence(tmp_path, monkeypatch):
     assert snapshot.lookup(("wairu", "editor", "command")) == (False, None)
     assert ("wairu", "mcp") in {entry.keys for entry in snapshot.workspace_rejections}
     assert ("wairu", "editor") in {entry.keys for entry in snapshot.workspace_rejections}
+    assert ("wairu", "interactive", "record_turns") in {entry.keys for entry in snapshot.workspace_rejections}
     assert [(entry.source, entry.value) for entry in snapshot.history(("wairu", "project", "max_chars"))] == [
         ("default", 8000), ("workspace", 144), ("user", 200), ("cli", 300),
     ]

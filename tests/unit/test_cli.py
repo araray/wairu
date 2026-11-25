@@ -106,15 +106,43 @@ class TestGoalCommand:
 class TestRunCommand:
     """Test run command (interactive mode)."""
 
-    @patch("wairu.cli.commands.run._run_interactive")
-    def test_run_invokes_interactive(self, mock_run):
-        """Test that run command invokes interactive mode."""
-        mock_run.return_value = None
+    @pytest.mark.parametrize(("setting", "flags", "recorded"), [
+        ("false", [], False),
+        ("true", [], True),
+        ("true", ["run", "--no-tui", "--budget", "workspace"], True),
+        ("true", ["run", "--no-tui", "--no-record-turns"], False),
+        ("false", ["run", "--record-turns"], True),
+        ('"true"', [], False),
+    ])
+    def test_interactive_recording_precedence(self, tmp_path, monkeypatch, setting, flags, recorded):
+        run = AsyncMock(return_value=None)
+        monkeypatch.setattr("wairu.cli.commands.run._run_interactive", run)
+        profile = tmp_path / "profile.toml"
+        profile.write_text(f"[wairu.interactive]\nrecord_turns={setting}\n")
 
-        # Note: This will try to run async code, which may fail in test context
-        # We're mainly checking that the command is wired correctly
-        runner.invoke(app, ["run", "--no-tui"], catch_exceptions=False)
-        # In a real test, we'd mock the entire async chain
+        result = runner.invoke(app, ["--config", str(profile), *flags], catch_exceptions=False)
+
+        assert result.exit_code == 0, result.output
+        run.assert_awaited_once()
+        assert run.await_args.kwargs.get("record_turns", False) is recorded
+        if "--budget" in flags:
+            assert run.await_args.kwargs["budget"] == "workspace"
+
+    def test_profile_recording_accepts_tracing_and_explicit_opt_out_rejects_resume(self, tmp_path, monkeypatch):
+        run = AsyncMock(return_value=None)
+        monkeypatch.setattr("wairu.cli.commands.run._run_interactive", run)
+        profile = tmp_path / "profile.toml"
+        profile.write_text("[wairu.interactive]\nrecord_turns=true\n")
+        command = ["--config", str(profile), "run"]
+
+        result = runner.invoke(app, [*command, "--trace-dir", str(tmp_path)])
+
+        assert result.exit_code == 0, (result.output, result.exception)
+        run.assert_awaited_once()
+        assert run.await_args.kwargs["trace_dir"] == tmp_path
+        result = runner.invoke(app, [*command, "--no-record-turns", "--resume-turn", "existing"])
+        assert result.exit_code == 2 and "--no-record-turns conflicts with --resume-turn" in result.output
+        run.assert_awaited_once()
 
 
 class TestFlyCommand:

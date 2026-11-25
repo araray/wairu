@@ -695,11 +695,7 @@ def run(
     tui: Optional[bool] = typer.Option(
         None,
         "--tui/--no-tui",
-        help=(
-            "--tui launches the full-screen Textual interface (needs "
-            r"'wairu\[tui]'); --no-tui uses the plain REPL with rich streaming "
-            "off. Default (no flag): the standard streaming REPL."
-        ),
+        help="Use the configured full-screen client or the plain REPL. With no flag, follow the profile.",
     ),
     tui_backend: Optional[str] = typer.Option(
         None, "--tui-backend", help="Select a full-screen client: avui or textual."
@@ -714,7 +710,10 @@ def run(
         "--engine",
         help="Runtime engine to start in: lite (default), darwin, or auto",
     ),
-    record_turns: bool = typer.Option(False, "--record-turns", help="Record recoverable lite conversation turns."),
+    record_turns: bool | None = typer.Option(
+        None, "--record-turns/--no-record-turns",
+        help="Override the profile setting for recording recoverable Lite conversation turns.",
+    ),
     resume_turn: str | None = typer.Option(None, "--resume-turn", help="Reopen a recorded interactive turn."),
     budget: str | None = typer.Option(None, "--budget", help="Workspace budget for recorded lite model rounds."),
     pool: str | None = typer.Option(None, "--pool", help="Explicit llmcore pool for budgeted recorded lite turns."),
@@ -750,19 +749,22 @@ def run(
         wairu run --persona reviewer
         wairu run --engine darwin
     """
-    from wairu.cli.commands.run import run_command
+    from wairu.cli.commands.run import record_turns_enabled, run_command
 
-    if budget is not None and (not record_turns or resume_turn is not None):
-        raise typer.BadParameter("--budget requires --record-turns for a new interactive run.")
+    config_path = ctx.obj.get("config_path") if ctx.obj else None
+    early_config = ctx.obj.get("early_config", {}) if ctx.obj else {}
+    recording = record_turns_enabled(early_config, record_turns)
+    if record_turns is False and resume_turn is not None:
+        raise typer.BadParameter("--no-record-turns conflicts with --resume-turn.")
+    if budget is not None and (not recording or resume_turn is not None):
+        raise typer.BadParameter("--budget requires --record-turns or profile recording for a new interactive run.")
     if pool is not None and (not pool.strip() or budget is None or provider is not None or model is not None):
         raise typer.BadParameter("--pool requires --budget and selects the route for recorded lite turns.")
     trace_options = _interactive_trace_options(
         trace_dir, trace_context, trace_workers, trace_http, trace_http_bodies, trace_worker_http_bodies,
     )
-    if trace_dir is not None and not (record_turns or resume_turn):
-        raise typer.BadParameter("--trace-dir requires --record-turns or --resume-turn")
-    config_path = ctx.obj.get("config_path") if ctx.obj else None
-    early_config = ctx.obj.get("early_config", {}) if ctx.obj else {}
+    if trace_dir is not None and not (recording or resume_turn):
+        raise typer.BadParameter("--trace-dir requires --record-turns, profile recording, or --resume-turn.")
     run_command(
         config=config_path,
         provider=provider,
@@ -773,7 +775,7 @@ def run(
         **({"tui_backend": tui_backend} if tui_backend else {}),
         persona=persona,
         engine=engine,
-        **({"record_turns": True} if record_turns else {}),
+        record_turns=record_turns,
         **({"resume_turn": resume_turn} if resume_turn else {}),
         **({"budget": budget} if budget is not None else {}),
         **({"pool": pool} if pool is not None else {}),

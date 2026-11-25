@@ -75,6 +75,14 @@ def _resolve_textual_launch(tui: Optional[bool], early_config: dict[str, Any]) -
     return bool(interactive.get("tui", False)) if isinstance(interactive, dict) else False
 
 
+def record_turns_enabled(config: dict[str, Any], override: bool | None) -> bool:
+    if override is not None:
+        return override
+    wairu = config.get("wairu", {})
+    interactive = wairu.get("interactive", {}) if isinstance(wairu, dict) else {}
+    return isinstance(interactive, dict) and interactive.get("record_turns") is True
+
+
 def run_command(
     config: Optional[Path] = None,
     provider: Optional[str] = None,
@@ -85,7 +93,7 @@ def run_command(
     persona: Optional[str] = None,
     engine: Optional[str] = None,
     tui_backend: Optional[str] = None,
-    record_turns: bool = False,
+    record_turns: bool | None = None,
     resume_turn: str | None = None,
     budget: str | None = None,
     pool: str | None = None,
@@ -115,14 +123,18 @@ def run_command(
         engine: Runtime engine to start in — "lite" (default), "darwin", or
             "auto". None defers to the config default ([wairu.darwin]
             repl_routing → auto, else lite). Switchable at runtime via /engine.
+        record_turns: Override the interactive profile's Lite recording setting.
     """
-    if budget is not None and (not record_turns or resume_turn is not None):
-        raise ConfigurationError("--budget requires --record-turns for a new interactive run.")
-    if pool is not None and (not pool.strip() or budget is None or provider is not None or model is not None):
-        raise ConfigurationError("--pool requires --budget and selects the route for recorded lite turns.")
+    if record_turns is False and resume_turn is not None:
+        raise ConfigurationError("--no-record-turns conflicts with --resume-turn.")
     # Use provided early_config or load fresh (for direct invocation without CLI)
     if early_config is None:
         early_config = _load_config_early(config)
+    record_turns = record_turns_enabled(early_config, record_turns)
+    if budget is not None and (not record_turns or resume_turn is not None):
+        raise ConfigurationError("--budget requires --record-turns or profile recording for a new interactive run.")
+    if pool is not None and (not pool.strip() or budget is None or provider is not None or model is not None):
+        raise ConfigurationError("--pool requires --budget and selects the route for recorded lite turns.")
 
     interactive = early_config.get("wairu", {}).get("interactive", {})
     backend = tui_backend or interactive.get("tui_backend") or "textual"

@@ -77,6 +77,7 @@ def test_real_llmcore_preserves_tool_evidence_and_metering(tmp_path, monkeypatch
     config = tmp_path / "fixture.toml"
     config.write_text(
         '[wairu]\ndefault_provider="fixture"\ndefault_model="review-model"\n'
+        '[wairu.interactive]\nrecord_turns=true\n'
         '[llmcore]\ndefault_provider="fixture"\ndefault_model="review-model"\n'
         '[storage.vector]\ntype=""\n'
         f'[storage.session]\ntype="json"\npath={json.dumps(str(tmp_path / "sessions"))}\n'
@@ -98,6 +99,7 @@ def test_real_llmcore_preserves_tool_evidence_and_metering(tmp_path, monkeypatch
     assert result.exit_code == 0, (result.output, result.exception)
     output = json.loads(result.stdout)
     assert len(requests) == 3 and output["response"] == "Applied."
+    assert "turn_id" not in output
     assert [c["name"] for c in output["tool_calls"]] == ["read_file_lines", "patch_file"]
     assert output["tokens_used"] > 0
     assert (tmp_path / "input.txt").read_text() == "updated\n"
@@ -105,7 +107,7 @@ def test_real_llmcore_preserves_tool_evidence_and_metering(tmp_path, monkeypatch
 
 @pytest.mark.parametrize(("backend", "transport"), [
     ("classic", "unrecorded"), ("avui", "unrecorded"), ("avui", "default-stream"),
-    ("avui", "buffered-profile"), ("avui", "buffered-adapter"),
+    ("avui", "buffered-profile"), ("avui", "buffered-adapter"), ("avui", "profile-stream"),
 ])
 def test_installed_lite_uses_dependent_steps_with_the_shipped_profile(tmp_path, monkeypatch, backend, transport):
     if backend == "avui":
@@ -140,13 +142,20 @@ def test_installed_lite_uses_dependent_steps_with_the_shipped_profile(tmp_path, 
             config = config.replace('default_provider="deepseek"', 'default_provider="openai"').replace(
                 '[providers.deepseek]', '[providers.openai]',
             ).replace('thinking="disabled"', 'responses_api="never"')
+        command = [str(entry), "--config", str(profile)]
+        if transport == "profile-stream":
+            config += (
+                f'\n[wairu]\ndefault_provider="{provider}"\ndefault_model="{fixture.MODEL}"\n'
+                '[wairu.interactive]\nrecord_turns=true\ntui=true\ntui_backend="avui"\n'
+            )
+        else:
+            command.extend(["run", "--engine", "lite", "--session", "owner",
+                            "--provider", provider, "--model", fixture.MODEL])
+            if backend == "avui":
+                command.extend(["--tui-backend", "avui"])
+            if recorded:
+                command.append("--record-turns")
         profile.write_text(config)
-        command = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--session", "owner",
-                   "--provider", provider, "--model", fixture.MODEL]
-        if backend == "avui":
-            command.extend(["--tui-backend", "avui"])
-        if recorded:
-            command.append("--record-turns")
         with Peer(command, env, workspace, 90, tmp_path / "terminal.log") as peer:
             peer.terminal(b"wairu [owner]" if backend == "classic" else b"Enter sends")
             peer.send(b"/status\r")
@@ -174,7 +183,7 @@ def test_installed_lite_uses_dependent_steps_with_the_shipped_profile(tmp_path, 
     assert executions.read_text().splitlines() == ["verified"]
     assert (workspace / "legacy.py").read_text() == fixture.ORIGINAL.replace("def quote(", "def legacy_quote(")
     if recorded:
-        streamed = transport == "default-stream"
+        streamed = transport in ("default-stream", "profile-stream")
         assert len(script.requests) == 4
         assert all((request["body"].get("stream") is True) == streamed for request in script.requests)
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
