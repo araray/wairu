@@ -4152,7 +4152,9 @@ merged workers. Estimates use the serving instance's model card when available,
 or the recorded adapter's card when the instance has no card. Provider-reported
 fees are shown separately from estimates. OpenRouter's reported fee is the
 gateway charge in USD-denominated credits. Reasoning counts appear within
-the recorded output total when reported by the provider. `/status` shows
+the recorded output total when reported by the provider. In the saved views,
+each model route shows its token sources, estimate and reported fee coverage.
+An unknown token count is labeled separately from a recorded zero. `/status` shows
 the selected and last saved routes, engine, workspace, context and session
 state. The last provider attempt shows the instance and model llmcore resolved,
 the outcome, elapsed time when observed, and any reported HTTP status. It
@@ -4192,7 +4194,9 @@ Saved conversation usage follows the saved chat messages.
 `/usage session` reports recorded provider-tool calls alongside chat and swarm
 usage. Vision and native search show input and output when the adapter supplies
 them. Media calls with provider-specific units count as observations with no
-token pair. The report distinguishes model-card estimates from reported fees.
+token pair. Each tool and serving-route row shows the observed token counts,
+estimate and reported fees, with coverage for each. The same breakdown is
+available for the newest recorded turn in `/usage last`.
 Usage is saved with the tool result, so a reopened turn reuses the same record.
 
 `/usage session` also shows saved swarm usage from batches admitted by the

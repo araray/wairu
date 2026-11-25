@@ -128,8 +128,9 @@ async def test_saved_usage_prices_each_serving_route_and_reports_cache_coverage_
     assert rows["Recorded cache write"] == "5 tokens · 1/4 records"
     assert rows["Model-card estimate"].startswith("$0.3400 USD · 2/4 priced")
     assert rows["Recorded interaction span"] == "1m 5s · 2/4 timestamped"
-    assert rows["office/same"].startswith("1 record · 120 in / 20 out · $0.0600")
-    assert rows["beta/same"].startswith("1 record · 110 in / 30 out · $0.2800")
+    assert rows["office/same"] == "1 record · 120 in / 20 out · 1 provider-reported · Estimate $0.0600 USD · 1/1 priced"
+    assert rows["beta/same"] == "1 record · 110 in / 30 out · 1 locally estimated · Estimate $0.2800 USD · 1/1 priced"
+    assert rows["broken/partial"] == "1 record · 10 in / unknown out · 1 incomplete · Estimate Unavailable"
     assert rows["Provider quota"] == "Unavailable in local usage"
     assert "private body" not in str(rows)
     assert client.price_checks[0]["cache_write_tokens"] == 5
@@ -156,10 +157,57 @@ async def test_provider_receipt_overrides_estimates_and_distinguishes_reported_f
     assert rows["Recorded input / output"] == "203 / 31 tokens · 234 total"
     assert rows["Provider-reported subtotal"] == "230 tokens"
     assert rows["Provider-reported fees"] == "$0.150000 USD · 1/3 reported"
+    assert rows["alpha/cache"] == (
+        "3 records · 203 in / 31 out · 1 locally estimated, 2 provider-reported · "
+        "Estimate $0.0540 USD · 2/3 priced · Provider fees $0.150000 USD · 1/3 reported"
+    )
     assert rows["Model-card estimate"].startswith("$0.0540 USD · 2/3 priced")
     assert client.price_checks[0]["provider_name"] == "alpha"
     assert client.price_checks[0]["prompt_tokens"] == 110
     assert client.price_checks[0]["cache_write_tokens"] == 10
+
+
+async def test_saved_tool_costs_are_attributed_by_tool_and_serving_route(tmp_path, monkeypatch):
+    from wairu.sessions.journal import default_journal
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    journal = default_journal()
+    identity = {"workspace": str(tmp_path), "parent": "owner", "category": "coding", "stream": "tool-usage"}
+    journal.append(**identity, expected_tail=0, command="open", kind="turn.opened", body={"parent_session": "owner"})
+    main = {"provider": "alpha", "configured_instance": "project", "model": "org/model"}
+    for tail, (tool, calls) in enumerate([
+        ("search_code", [
+            {**main, "prompt_tokens": 5, "completion_tokens": 2, "reported_cost_usd": 0.01},
+            {**main, "prompt_tokens": 0},
+            {"provider": "other", "model": "org/model", "prompt_tokens": 6, "reported_cost_usd": 0},
+        ]),
+        ("get_context", [{**main, "prompt_tokens": 3}]),
+        ("generate_image", [{"reported_cost_usd": 0.02}]),
+    ], start=1):
+        journal.append(**identity, expected_tail=tail, command=f"tool/{tail}", kind="tool.result", body={
+            "executed": True, "result": {"tool_name": tool}, "provider_tool_usage": {"version": 1, "calls": calls},
+        })
+    client = StoredUsage()
+    rows = dict(await usage_rows(session(client), "session"))
+    assert rows["Saved provider tools"] == "generate_image 1 · get_context 1 · search_code 3"
+    assert rows["Saved provider tool tokens"] == "14 in / 2 out · 1/5 complete"
+    assert rows["Saved provider tool estimate"] == "$0.0070 USD · 1/5 priced"
+    assert rows["Saved provider tool fees"] == "$0.030000 USD · 3/5 reported"
+    assert rows["Saved provider tools · search_code · project/org/model"] == (
+        "5 in / 2 out · 1/2 complete · Estimate $0.0070 USD · 1/2 priced · Provider fees $0.010000 USD · 1/2 reported"
+    )
+    assert rows["Saved provider tools · search_code · other/org/model"] == (
+        "6 in / unknown out · 0/1 complete · Estimate Unavailable · Provider fees $0.000000 USD · 1/1 reported"
+    )
+    assert rows["Saved provider tools · get_context · project/org/model"] == "3 in / unknown out · 0/1 complete · Estimate Unavailable"
+    assert rows["Saved provider tools · generate_image · Serving route unavailable"] == (
+        "Tokens unavailable · 0/1 complete · Estimate Unavailable · Provider fees $0.020000 USD · 1/1 reported"
+    )
+    assert len(client.price_checks) == 2  # Instance lookup and its adapter fallback, once for the complete sample.
+    assert not any(label.startswith("Saved provider tool") for label, _ in await usage_rows(
+        session(client, intent={"session_id": "other"}), "session",
+    ))
 
 
 async def test_saved_usage_uses_the_serving_instance_tariff_and_reasoning_coverage():

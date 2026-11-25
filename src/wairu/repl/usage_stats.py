@@ -577,6 +577,8 @@ class _SavedUsage:
     calls: int = 0
     prompt: int = 0
     completion: int = 0
+    prompt_coverage: int = 0
+    completion_coverage: int = 0
     sources: dict[str, int] = field(default_factory=dict)
     reported_tokens: int = 0
     cache_read: int = 0
@@ -595,6 +597,8 @@ class _SavedUsage:
             self.sources[call.source] = self.sources.get(call.source, 0) + 1
         self.prompt += call.prompt or 0
         self.completion += call.completion or 0
+        self.prompt_coverage += int(call.prompt is not None)
+        self.completion_coverage += int(call.completion is not None)
         if call.source == "provider-reported":
             self.reported_tokens += (call.prompt or 0) + (call.completion or 0)
         if call.cache_read is not None:
@@ -611,6 +615,35 @@ class _SavedUsage:
             self.prices.append(cost)
         if call.reported_usd is not None:
             self.reported_fees.append(call.reported_usd)
+
+    def token_pair(self) -> tuple[str, str]:
+        prompt = f"{self.prompt:,}" if self.prompt_coverage else "unknown"
+        completion = f"{self.completion:,}" if self.completion_coverage else "unknown"
+        return prompt, completion
+
+    def token_summary(self) -> str:
+        if not (self.prompt_coverage or self.completion_coverage):
+            return "Tokens unavailable"
+        prompt, completion = self.token_pair()
+        return f"{prompt} in / {completion} out"
+
+    def source_summary(self) -> str:
+        coverage = [f"{count:,} {source}" for source, count in sorted(self.sources.items())]
+        if incomplete := self.calls - sum(self.sources.values()):
+            coverage.append(f"{incomplete:,} incomplete")
+        return ", ".join(coverage)
+
+    def fee_summary(self) -> str | None:
+        if self.reported_fees:
+            subtotal = math.fsum(self.reported_fees)
+            return f"${subtotal:.6f} USD · {len(self.reported_fees):,}/{self.calls:,} reported"
+        return None
+
+    def route_cost_summary(self) -> str:
+        detail = f"Estimate {_cost(self.prices, self.calls)}"
+        if fees := self.fee_summary():
+            detail += f" · Provider fees {fees}"
+        return detail
 
 
 def _estimate(client, call: _Call) -> float | None:
@@ -653,21 +686,20 @@ def _nonnegative_usd(value) -> float | None:
     return None
 
 
-def _saved_usage_rows(label: str, calls: list[_Call], client, *, show_route=False) -> Rows:
+def _saved_usage_rows(label: str, calls: list[_Call], client) -> Rows:
     total = _SavedUsage()
     by_route: dict[UsageRoute | None, _SavedUsage] = {}
     for call in calls:
         price = _estimate(client, call)
         total.add(call, price)
         by_route.setdefault(call.route, _SavedUsage()).add(call, price)
-    incomplete = total.calls - sum(total.sources.values())
-    coverage = [f"{count:,} {source}" for source, count in sorted(total.sources.items())]
-    if incomplete:
-        coverage.append(f"{incomplete:,} incomplete")
-    rows = [(label, f"{_records(total.calls)} · " + ", ".join(coverage))]
-    if total.sources or total.prompt or total.completion:
-        counted = total.prompt + total.completion
-        rows.append(("Recorded input / output", f"{total.prompt:,} / {total.completion:,} tokens · {counted:,} total"))
+    rows = [(label, f"{_records(total.calls)} · {total.source_summary()}")]
+    if total.prompt_coverage or total.completion_coverage:
+        prompt, completion = total.token_pair()
+        counts = f"{prompt} / {completion} tokens"
+        if total.prompt_coverage and total.completion_coverage:
+            counts += f" · {total.prompt + total.completion:,} total"
+        rows.append(("Recorded input / output", counts))
         if "provider-reported" in total.sources and len(total.sources) > 1:
             rows.append(("Provider-reported subtotal", f"{total.reported_tokens:,} tokens"))
     for kind, count, coverage in (
@@ -682,15 +714,15 @@ def _saved_usage_rows(label: str, calls: list[_Call], client, *, show_route=Fals
                      f"{total.reasoning_coverage:,}/{total.calls:,} records"))
     price_note = " · cache adjustment where recorded" if total.prices else ""
     rows.append(("Model-card estimate", _cost(total.prices, total.calls) + price_note))
-    if total.reported_fees:
-        rows.append(("Provider-reported fees", f"${math.fsum(total.reported_fees):.6f} USD · {len(total.reported_fees):,}/{total.calls:,} reported"))
+    if fees := total.fee_summary():
+        rows.append(("Provider-reported fees", fees))
     timestamped = [call.timestamp for call in calls if call.timestamp is not None]
     if timestamped:
         elapsed = _duration((max(timestamped) - min(timestamped)).total_seconds())
         rows.append(("Recorded interaction span", f"{elapsed} · {len(timestamped):,}/{total.calls:,} timestamped"))
-    if show_route or len(by_route) > 1:
-        for route, totals in _named_routes(by_route):
-            rows.append((route, f"{_records(totals.calls)} · {totals.prompt:,} in / {totals.completion:,} out · {_cost(totals.prices, totals.calls)}"))
+    for route, usage in _named_routes(by_route):
+        rows.append((route, f"{_records(usage.calls)} · {usage.token_summary()} · "
+                            f"{usage.source_summary()} · {usage.route_cost_summary()}"))
     return rows
 
 
@@ -712,26 +744,28 @@ def _provider_tool_rows(observations, client) -> Rows:
     if not observations:
         return []
     total = _SavedUsage()
-    by_route: dict[UsageRoute | None, _SavedUsage] = {}
-    for _, fields in observations:
+    by_tool: dict[str, dict[UsageRoute | None, _SavedUsage]] = {}
+    for tool, fields in observations:
         call = _Call.from_record(fields, None, source="observed", observed=fields)
         price = _estimate(client, call)
         total.add(call, price)
-        by_route.setdefault(call.route, _SavedUsage()).add(call, price)
+        by_tool.setdefault(tool, {}).setdefault(call.route, _SavedUsage()).add(call, price)
 
-    def summary(usage):
+    def summary(usage: _SavedUsage) -> str:
         counted = sum(usage.sources.values())
-        tokens = f"{usage.prompt:,} in / {usage.completion:,} out" if counted or usage.prompt or usage.completion else "Tokens unavailable"
-        return f"{tokens} · {counted:,}/{usage.calls:,} complete"
+        return f"{usage.token_summary()} · {counted:,}/{usage.calls:,} complete"
 
     rows = [
         ("Saved provider tools", _provider_tool_counts(Counter(tool for tool, _ in observations))),
         ("Saved provider tool tokens", summary(total)),
         ("Saved provider tool estimate", _cost(total.prices, total.calls)),
     ]
-    if total.reported_fees:
-        rows.append(("Saved provider tool fees", f"${math.fsum(total.reported_fees):.6f} USD · {len(total.reported_fees):,}/{total.calls:,} reported"))
-    rows.extend((f"Saved provider tools · {name}", summary(usage)) for name, usage in _named_routes(by_route))
+    if fees := total.fee_summary():
+        rows.append(("Saved provider tool fees", fees))
+    for tool, routes in sorted(by_tool.items()):
+        for name, usage in _named_routes(routes):
+            rows.append((f"Saved provider tools · {tool} · {name}",
+                         f"{summary(usage)} · {usage.route_cost_summary()}"))
     return rows
 
 
@@ -767,7 +801,7 @@ async def _last_turn_usage_rows(session) -> Rows:
             calls.append(by_id.pop(step["assistant_id"], None) or _Call.from_record({}, None, source="unavailable"))
     rows = [("Last recorded turn", f"{report['turn_id']} · #{report['through_seq']} · {report['phase']}")]
     if calls:
-        rows.extend(_saved_usage_rows("Saved model steps", calls, client, show_route=True))
+        rows.extend(_saved_usage_rows("Saved model steps", calls, client))
     else:
         rows.append(("Saved model steps", "No settled model usage observed yet"))
     rows.extend(_provider_tool_rows(report["tools"], client))

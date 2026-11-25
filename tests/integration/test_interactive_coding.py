@@ -522,10 +522,16 @@ def test_provider_tool_usage_survives_owner_exit_without_a_second_call(workspace
     assert usage == (tool, {"provider": "fixture", "configured_instance": "fixture", "model": "review-model",
                            "prompt_tokens": 40, "completion_tokens": 7, "reported_cost_usd": 0.001})
     assert not read_conversation_tool_usage(turn.journal, str(workspace), "other")
-    current = SimpleNamespace(get_session_info=lambda: {"session_id": "owner"})
+    current = SimpleNamespace(get_session_info=lambda: {"session_id": "owner"}, _record_coding_turns=True)
     stats = dict(asyncio.run(usage_rows(current, "session")))
     assert stats["Saved provider tool tokens"] == "40 in / 7 out · 1/1 complete"
     assert stats["Saved provider tool fees"] == "$0.001000 USD · 1/1 reported"
+    last = dict(asyncio.run(usage_rows(current, "last")))
+    assert turn.id in last["Last recorded turn"]
+    label = f"Saved provider tools · {tool} · fixture/review-model"
+    assert stats[label] == last[label] == (
+        "40 in / 7 out · 1/1 complete · Estimate Unavailable · Provider fees $0.001000 USD · 1/1 reported"
+    )
 
 
 def _command(args, error=None):

@@ -169,6 +169,8 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
                 peer.send(b"/usage session\r")
                 peer.terminal(b"8 tokens within output")
                 peer.terminal(b"$0.000050 USD")
+                peer.terminal(f"{provider}/{MODEL} · 4 records".encode())
+                peer.terminal(b"$0.000050 USD")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 
