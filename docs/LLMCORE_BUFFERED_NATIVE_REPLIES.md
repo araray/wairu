@@ -97,3 +97,21 @@ effort, cut the host while an edit approval is pending, and verify one edit and
 one verifier run after reopening. The failure fixtures use a named OpenRouter
 instance and verify that the interrupted proposal has no approval or effect.
 [Installed integration tests](../tests/integration/test_openrouter_stream_recovery.py)
+
+## Provider-reported usage on saved replies
+
+The serving adapter can declare the default denomination of its response's
+cost field. OpenRouter declares USD because its request cost is measured in
+USD-denominated platform credits. Explicit wire denominations take priority.
+Absent denomination, negative or nonfinite amounts, and other currencies
+contribute no USD measurement. An explicitly observed zero is valid. With
+BYOK the reported amount reflects the gateway charge. Upstream invoices are
+separate. [OpenRouter usage field](https://learn.openrouter.ai/courses/first-request/read-the-response) · [OpenRouter credit and billing terms](https://openrouter.ai/support/)
+
+Save reasoning tokens only when measured and within the reported output
+count. The Responses normalizer preserves the difference between a measured
+zero and an omitted reasoning count. Buffered and settled streamed replies use
+the same usage contract. The latter includes usage sent after the terminal
+choice. The existing saved conversation view totals the provider-reported
+fields independently of model-card estimates. The installed tests verify the
+totals from `/usage session` after a process restart.

@@ -1,0 +1,102 @@
+--- a/src/llmcore/providers/base.py
++++ b/src/llmcore/providers/base.py
+@@ -81,6 +81,8 @@
+     model_card_provider: ClassVar[str | None] = None
+     # Opt in when text streams expose a provider terminal choice, even on empty replies.
+     supports_stream_completion_receipts: ClassVar[bool] = False
++    # Default denomination of the adapter's documented usage.cost field.
++    usage_cost_currency: ClassVar[str | None] = None
+     log_raw_payloads_enabled: bool
+
+     @abc.abstractmethod
+--- a/src/llmcore/providers/openrouter_provider.py
++++ b/src/llmcore/providers/openrouter_provider.py
+@@ -99,6 +99,7 @@
+     #: endpoints of its own.
+     _MEDIA_CAPABILITIES: frozenset[Any] = frozenset()
+     _VENDOR_PROFILE_NAME = "openrouter"
++    usage_cost_currency = "USD"
+
+
+     # OpenRouter-specific state
+--- a/src/llmcore/api.py
++++ b/src/llmcore/api.py
+@@ -2233,7 +2233,10 @@
+                 if context_details.rag_documents_retrieved:
+                     assistant_metadata["rag_docs_count"] = context_details.rag_documents_retrieved
+
+-            if observed_usage := observed_provider_usage(response_data, adapter_name(active_provider)):
++            if observed_usage := observed_provider_usage(
++                response_data, adapter_name(active_provider),
++                default_currency=getattr(active_provider, "usage_cost_currency", None),
++            ):
+                 assistant_metadata[PROVIDER_USAGE_METADATA] = observed_usage
+             assistant_metadata.pop(TOOL_PROPOSAL_REJECTION, None)
+             assistant = chat_session.add_message(full_content, Role.ASSISTANT, metadata=assistant_metadata)
+@@ -3141,7 +3144,9 @@
+         tool_calls = None
+         replay_metadata = {}
+         stream_usage = None
+-        usage_observation = StreamUsageObservation(adapter_name(provider))
++        usage_observation = StreamUsageObservation(
++            adapter_name(provider), default_currency=getattr(provider, "usage_cost_currency", None),
++        )
+         tool_results = None
+         drained = False
+         try:
+--- a/src/llmcore/sessions/usage_observation.py
++++ b/src/llmcore/sessions/usage_observation.py
+@@ -22,7 +22,7 @@
+     return None
+
+
+-def observed_provider_usage(response, adapter: str) -> dict | None:
++def observed_provider_usage(response, adapter: str, *, default_currency: str | None = None) -> dict | None:
+     """Return complete measured counts and optional fields with known semantics.
+
+     Input includes cache reads and writes when the provider contract confirms
+@@ -59,7 +59,12 @@
+         # The Kimi adapter documents that both reads and writes are included.
+         if (messages_usage or adapter == "kimi") and written + (cached or 0) <= prompt:
+             result["cache_write_in_prompt"] = True
+-    if usage.get("cost_currency", usage.get("currency")) == "USD":
++    output_details = usage.get("completion_tokens_details")
++    output_details = output_details if isinstance(output_details, dict) else {}
++    reasoning = _count(output_details.get("reasoning_tokens", usage.get("reasoning_tokens")))
++    if reasoning is not None and reasoning <= output:
++        result["reasoning_tokens"] = reasoning
++    if usage.get("cost_currency", usage.get("currency", default_currency)) == "USD":
+         if (fee := _usd(usage.get("cost"))) is not None:
+             result["reported_cost_usd"] = fee
+     return result
+@@ -68,8 +73,9 @@
+ class StreamUsageObservation:
+     """Track the complete observation of the finishing provider stream."""
+
+-    def __init__(self, adapter: str):
++    def __init__(self, adapter: str, *, default_currency: str | None = None):
+         self._adapter = adapter
++        self._default_currency = default_currency
+         self._message_usage: dict = {}
+         self.latest: dict | None = None
+
+@@ -88,5 +94,5 @@
+             if frame["type"] == "message_delta" and isinstance(usage, dict) and "output_tokens" in usage:
+                 self.latest = observed_provider_usage({"usage": self._message_usage}, "anthropic")
+             return
+-        if observed := observed_provider_usage(frame, self._adapter):
++        if observed := observed_provider_usage(frame, self._adapter, default_currency=self._default_currency):
+             self.latest = observed
+--- a/src/llmcore/providers/openai_responses.py
++++ b/src/llmcore/providers/openai_responses.py
+@@ -332,7 +332,7 @@
+     if cache_write is not None:
+         prompt_details["cache_write_tokens"] = int(cache_write)
+     out["prompt_tokens_details"] = prompt_details
+-    out["completion_tokens_details"] = {
+-        "reasoning_tokens": int(out_details.get("reasoning_tokens") or 0)
+-    }
++    reasoning = out_details.get("reasoning_tokens")
++    if type(reasoning) is int and reasoning >= 0:
++        out["completion_tokens_details"] = {"reasoning_tokens": reasoning}
+     return out

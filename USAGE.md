@@ -722,8 +722,8 @@ completion receipts. Wairu pins the provider instance, model and effort for
 that turn. Buffered dispatch covers adapters without completion receipts and
 reactive context recovery. Guarded pools use their own admitted streaming profile.
 
-An OpenRouter Chat Completions turn can use the OpenAI-compatible SDK, direct
-HTTP, or the OpenRouter SDK. For example, use
+An OpenRouter turn with the default `responses_api = "never"` can use the
+OpenAI-compatible SDK, direct HTTP, or the OpenRouter SDK. For example, use
 `/model openrouter:google/gemini-3.5-flash --effort high` when that effort is
 available for the selected provider instance. Wairu replays the provider's
 reasoning details with their original tool calls and results when you resume.
@@ -3710,9 +3710,12 @@ coverage. The run and turn views break down counts by the serving route and
 show coverage when some calls have no route or token counts. The run includes
 merged workers. Estimates use the serving instance's model card when available,
 or the recorded adapter's card when the instance has no card. Provider-reported
-fees are shown separately from estimates. `/status` shows the selected and last observed routes, engine,
-workspace, context and session state. `/help` lists commands alphabetically
-and `/help model` shows the complete model command syntax.
+fees are shown separately from estimates. OpenRouter's reported fee is the
+gateway charge in USD-denominated credits. Reasoning counts appear within
+the recorded output total when reported by the provider. `/status` shows
+the selected and last observed routes, engine, workspace, context and session
+state. `/help` lists commands alphabetically and `/help model` shows the complete
+model command syntax.
 
 Lite run and turn totals include the separate vision and native web search
 requests made by tools. Direct media requests without comparable token counts

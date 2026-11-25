@@ -153,6 +153,9 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
                 peer.send(b"/allow 2\r")
                 peer.terminal(replacement.FINAL.encode())
                 peer.terminal(b"turn 1")
+                peer.send(b"/usage session\r")
+                peer.terminal(b"8 tokens within output")
+                peer.terminal(b"$0.000050 USD")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 
@@ -173,3 +176,33 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
     else:
         assert settled == ["tool_calls"] * 3 + ["stop"]
         assert executions.read_text().splitlines() == ["verified"]
+
+
+@pytest.mark.parametrize(("default_currency", "extra", "expected"), [
+    ("USD", {"cost": 0}, {"reported_cost_usd": 0}),
+    ("USD", {"cost": 0.125, "currency": "EUR"}, {}),
+    (None, {"cost": 0.125}, {}),
+    (None, {"cost": 0.125, "currency": "USD"}, {"reported_cost_usd": 0.125}),
+    ("USD", {"cost": -1, "reasoning_tokens": 3}, {"reasoning_tokens": 3}),
+    ("USD", {"cost": float("inf"), "reasoning_tokens": True}, {}),
+    ("USD", {"completion_tokens_details": {"reasoning_tokens": 9}}, {}),
+    (None, {"completion_tokens_details": {"reasoning_tokens": 0}}, {"reasoning_tokens": 0}),
+])
+def test_usage_observation_preserves_only_documented_cost_and_reasoning(default_currency, extra, expected):
+    from llmcore.sessions.usage_observation import observed_provider_usage
+
+    counters = {"prompt_tokens": 4, "completion_tokens": 5}
+    result = observed_provider_usage({"usage": {**counters, **extra}}, "gateway",
+                                     default_currency=default_currency)
+    assert result == {"version": 1, **counters, **expected}
+
+
+def test_responses_usage_distinguishes_missing_reasoning_count_from_zero():
+    from llmcore.providers.openai_responses import normalize_usage
+    from llmcore.sessions.usage_observation import observed_provider_usage
+
+    raw = {"input_tokens": 4, "output_tokens": 5}
+    missing = observed_provider_usage({"usage": normalize_usage(raw)}, "openai")
+    assert "reasoning_tokens" not in missing
+    measured = normalize_usage({**raw, "output_tokens_details": {"reasoning_tokens": 0}})
+    assert observed_provider_usage({"usage": measured}, "openai")["reasoning_tokens"] == 0
