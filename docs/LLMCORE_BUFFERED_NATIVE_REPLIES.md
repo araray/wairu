@@ -108,6 +108,42 @@ metadata. A listing entry with no declared context window stays visible with
 an unknown window. For context sizing, the adapter can still use a valid local
 card, a cached reported window, or its existing numeric fallback.
 
+## Anthropic Messages receipts
+
+With recorded Lite and `[wairu.protocol] stream_tools = true`, a direct
+Anthropic route can use saved stream completions. The pinned preview includes
+llmcore's Anthropic SDK extra. Both `backend = "sdk"` and `backend = "httpx"`
+use the same native verifier. The HTTPX transport also checks complete SSE
+frames and the agreement between event names and their JSON types.
+
+The verifier requires one assistant message start, one start and stop per
+ordered content block, a consistent stop reason, and `message_stop` followed
+by a clean drain. Text can arrive while the message is still in progress.
+Tools are released as one group after the complete message verifies. A
+closed block must retain its own indexed deltas. A cap or interruption on a
+tool-bearing reply leaves the original request pending. [Claude streaming events](https://platform.claude.com/docs/en/build-with-claude/streaming)
+
+llmcore retains exact assembled function argument strings in its tool
+envelope. The saved assistant also retains ordered native blocks for replay,
+including signed and redacted thinking, so the next request can pair the
+original assistant with its tool results. The signature is preserved as
+opaque data. The existing tool admission and approval checks still control
+effects. If validation rejects the group, the saved rejection carries no
+native tool blocks into the correction request. [Claude thinking and tool use](https://platform.claude.com/docs/en/build-with-claude/thinking)
+
+Provider usage combines the input counts from the opening message with the
+cumulative output counts from the message deltas. Usage can fall back to an
+estimate if the full pair of provider counters is unavailable.
+
+The installed terminal fixture selects an explicit effort, reads a source
+file, and kills the process with edit approval pending. The successor opens
+the original approval and performs one exact edit and one verifier run. The
+loopback server checks the original signed blocks, tool IDs and arguments
+on subsequent requests. A missing `message_stop` leaves an unconfirmed
+request across restart. The fixture also checks that rejected signed calls
+stay out of the next request on both buffered and streamed paths.
+[Installed Anthropic fixtures](../tests/integration/test_anthropic_stream_recovery.py)
+
 ## Provider-reported usage on saved replies
 
 The serving adapter can declare the default denomination of its response's
