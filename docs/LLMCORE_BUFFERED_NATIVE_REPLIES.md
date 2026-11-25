@@ -75,3 +75,25 @@ applying learned parameter rewrites. An upstream rejection leaves the
 original attempt pending for inspection. The fixtures exercise the exact
 effort after a restart, a competing default pool and a rejection that would
 otherwise have retried at another level.
+
+## OpenRouter Chat Completions
+
+llmcore advertises saved stream receipts for the OpenRouter Chat Completions
+profile. The OpenAI-compatible SDK, HTTPX and the OpenRouter SDK all use the
+same tool-call verifier and replay assembly. An OpenRouter instance with a
+custom name still uses the OpenRouter wire fields. A recorded request sends
+the exact selected effort and leaves the attempt unresolved if it is refused.
+
+The terminal choice binds the final reasoning details to the assistant that
+proposed the tools. llmcore reads the remaining events to capture trailing
+usage and detect late failures. An HTTP 200 error event, missing final choice
+or reasoning arriving after that choice leaves the turn at the original
+request. Closing a verified SDK stream releases the response. The following
+request must carry the original reasoning details, native call identifiers and
+argument strings, with each matching tool result. [OpenRouter reasoning](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens#preserving-reasoning-blocks) · [OpenRouter streaming](https://openrouter.ai/docs/api_reference/streaming)
+
+The installed AVUI fixtures cover all three transports. They select an explicit
+effort, cut the host while an edit approval is pending, and verify one edit and
+one verifier run after reopening. The failure fixtures use a named OpenRouter
+instance and verify that the interrupted proposal has no approval or effect.
+[Installed integration tests](../tests/integration/test_openrouter_stream_recovery.py)

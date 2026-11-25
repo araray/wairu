@@ -692,10 +692,10 @@ recover a reply saved for the exact recorded attempt. Any tools in
 the reply still go through catalog validation and the original turn's approval
 policy. `turn show` lists these recoveries in `reconciled_model_steps`.
 
-The native Kimi and DeepSeek Chat Completions adapters and the direct OpenAI
-adapter with `responses_api = "auto"` or `"always"` also support recovery of a
-text-only stream in a recorded interactive turn. A persona with
-`tool_allow = []` leaves the tool catalog empty. Wairu settles the reply after
+The native Kimi and DeepSeek Chat Completions adapters, OpenRouter Chat
+Completions, and the OpenAI adapter with `responses_api = "auto"` or `"always"`
+also support recovery of a text-only stream in a recorded interactive turn.
+A persona with `tool_allow = []` leaves the tool catalog empty. Wairu settles the reply after
 checking the saved terminal completion. Routes without a verified stream
 capability use buffered replies with saved completions. Interrupting the
 stream leaves the original session available for an explicitly authorized
@@ -703,7 +703,8 @@ retry. An authorized retry uses the saved request's transport, including if
 you reopen it with `--no-tui` or have changed your streaming preference.
 
 Recorded interactive coding streams native tool rounds by default on supported
-direct routes, including OpenAI Responses and Kimi and DeepSeek Chat Completions.
+direct routes, including OpenAI Responses and OpenRouter, Kimi and DeepSeek
+Chat Completions.
 Start with
 `wairu run --engine lite --record-turns --tui-backend avui`. To use buffered
 tool requests on an unbudgeted route, set:
@@ -720,6 +721,12 @@ effort selected with `/model` or `/effort` can stream on a direct route with
 completion receipts. Wairu pins the provider instance, model and effort for
 that turn. Buffered dispatch covers adapters without completion receipts and
 reactive context recovery. Guarded pools use their own admitted streaming profile.
+
+An OpenRouter Chat Completions turn can use the OpenAI-compatible SDK, direct
+HTTP, or the OpenRouter SDK. For example, use
+`/model openrouter:google/gemini-3.5-flash --effort high` when that effort is
+available for the selected provider instance. Wairu replays the provider's
+reasoning details with their original tool calls and results when you resume.
 
 If resume reports `provider_outcome_unknown`, inspect `turn show`. When it
 reports `provider_retry_eligible`, authorize a resend at the displayed
