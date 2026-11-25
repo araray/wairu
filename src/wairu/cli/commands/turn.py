@@ -203,14 +203,18 @@ def handoff(
     ),
     commit: str | None = typer.Option(None, "--commit", help="Commit the exact reviewed proposal ID."),
     summarize: bool = typer.Option(False, "--summarize", help="Ask the configured summary route once for a draft."),
+    focus: str | None = typer.Option(None, "--focus", help="Prioritize these details in a reviewed model draft."),
     offload_images: bool = typer.Option(False, "--offload-images", help="Reference older saved inline images in the cut."),
     budget: str | None = typer.Option(None, "--budget", help="Charge the draft to this existing workspace budget."),
 ) -> None:
     """Preview a private conversation handoff, or commit the exact reviewed text."""
+    from wairu.sessions.handoff_summary import validate_summary_focus
+
+    summarize = summarize or focus is not None
     if summarize and commit:
         raise typer.BadParameter("Request a summary first, then use --commit by itself")
     if budget and not summarize:
-        raise typer.BadParameter("--budget requires --summarize")
+        raise typer.BadParameter("--budget requires --summarize or --focus")
     app_config = ctx.obj or {}
     route = None
     if summarize:
@@ -219,10 +223,11 @@ def handoff(
         if not isinstance(route, str) or not route.strip():
             raise typer.BadParameter("Set wairu.compaction.summary_route to a configured instance and model")
     try:
+        validate_summary_focus(focus)
         turn = CodingReceipts(default_journal(), str(Path.cwd().resolve()), turn_id, parent=session)
         result = asyncio.run(review_handoff(
             turn, keep_recent, commit, app_config.get("config_path"), summary_route=route, budget=budget,
-            offload_images=offload_images,
+            offload_images=offload_images, summary_focus=focus,
         ))
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc

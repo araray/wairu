@@ -877,7 +877,7 @@ class REPLSession:
             self.session_id, self.llmcore_session_id,
         )
 
-    async def compact_history(self, keep_recent, *, preview=False, commit=None, summarize=False,
+    async def compact_history(self, keep_recent, *, preview=False, commit=None, summarize=False, focus=None,
                               offload_images=False, anchor=None):
         from wairu.sessions.coding_handoff import review_live_handoff
 
@@ -885,6 +885,7 @@ class REPLSession:
             raise ValueError("Compaction requires an open Lite conversation with a session store")
         if offload_images and not self._record_coding_turns:
             raise ValueError("Saved image references require recorded Lite turns")
+        summarize = summarize or focus is not None
         route, budget = None, None
         if summarize:
             if not self._record_coding_turns:
@@ -899,7 +900,7 @@ class REPLSession:
         )
         reviewed = await review_live_handoff(
             *scope, keep_recent, commit, recorded=self._record_coding_turns, summary_route=route,
-            budget=budget, offload_images=offload_images, anchor=anchor,
+            budget=budget, offload_images=offload_images, anchor=anchor, summary_focus=focus,
         )
         if preview or summarize or commit:
             return reviewed

@@ -3959,6 +3959,11 @@ messages verbatim.
   conversation using `wairu.compaction.summary_route`. A recorded session
   can also use `--offload-images` to retain recoverable references to older
   inline images.
+- `/compact Preserve the migration decision and the failing check` asks that
+  model to prioritize the named details. Use `--focus 'TEXT'` with flags such
+  as `--keep-recent 12`. The draft still cites saved excerpts and preserves
+  covered user messages verbatim. Review it and run the printed commit command
+  to use it. The equivalent CLI option is `wairu turn handoff --focus 'TEXT'`.
 
 ### fly — autonomous mode
 

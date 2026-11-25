@@ -57,29 +57,43 @@ def _escape_terminal_controls(text: str) -> str:
 
 def parse_compaction(args: str) -> argparse.Namespace:
     from wairu.sessions.coding_handoff import DEFAULT_KEEP_RECENT
+    from wairu.sessions.handoff_summary import validate_summary_focus
 
     parser = argparse.ArgumentParser(prog="/compact", add_help=False, allow_abbrev=False, exit_on_error=False)
     parser.add_argument("--keep-recent", type=int, default=DEFAULT_KEEP_RECENT)
     parser.add_argument("--preview", action="store_true")
     parser.add_argument("--commit")
     parser.add_argument("--summarize", action="store_true")
+    parser.add_argument("--focus")
     parser.add_argument("--offload-images", action="store_true")
     try:
-        flags, unknown = parser.parse_known_args(shlex.split(args))
+        tokens = [f"--focus={args}"] if args.strip() and not args.lstrip().startswith("-") else shlex.split(args)
+        flags, unknown = parser.parse_known_args(tokens)
     except argparse.ArgumentError as exc:
         raise ValueError(str(exc)) from exc
     if unknown or flags.keep_recent < 1:
         raise ValueError("Use /help compact for options. --keep-recent needs a positive message count.")
     if flags.commit is not None and (
-        flags.preview or flags.summarize or not re.fullmatch("[0-9a-f]{64}", flags.commit)
+        flags.preview or flags.summarize or flags.focus is not None or not re.fullmatch("[0-9a-f]{64}", flags.commit)
     ):
         raise ValueError("Use /compact --commit PROPOSAL and the same --keep-recent and media options.")
+    validate_summary_focus(flags.focus)
     return flags
 
 
 def format_compaction(review, flags) -> str:
     amount = review["estimate"]
     applied = "sequence" in review
+    summary = review.get("summary")
+    summary_state = ""
+    if summary:
+        label = "Local extract" if summary.get("projection") == "literal" else "Summary draft"
+        summary_state = f"\n{label} · {summary['outcome'].replace('_', ' ')}"
+    if not applied and not review.get("proposal"):
+        return (
+            f"Handoff declined · local token estimate {amount['source_tokens']:,} → {amount['handoff_tokens']:,}."
+            f"{summary_state}"
+        )
     action = "Compacted" if applied else "Proposed handoff for"
     text = (
         f"{action} {len(review['source_ids'])} older messages. "
@@ -90,7 +104,7 @@ def format_compaction(review, flags) -> str:
         command = f"/compact --commit {review['proposal']} --keep-recent {flags.keep_recent}"
         if flags.offload_images:
             command += " --offload-images"
-        text += f"\n{_escape_terminal_controls(review['text'])}\n{command}"
+        text += f"{summary_state}\n{_escape_terminal_controls(review['text'])}\n{command}"
     return text
 
 
@@ -658,14 +672,15 @@ class REPLCommandHandler:
         return False
 
     @command(
-        "compact", options=("cancel", "--preview", "--keep-recent", "--summarize", "--offload-images", "--commit"),
+        "compact", options=("cancel", "--preview", "--keep-recent", "--summarize", "--focus", "--offload-images", "--commit"),
         help=(
             "Compact older Lite context and keep the full transcript\n"
             "/compact [--keep-recent N]\n"
+            "/compact FOCUS or /compact --focus 'TEXT' [--keep-recent N]\n"
             "/compact --preview [--keep-recent N]\n"
             "/compact --commit PROPOSAL [--keep-recent N]\n"
             "AVUI can queue it behind a running turn. /compact cancel clears the queue.\n"
-            "Add --summarize to request a reviewed model draft for a recorded session.\n"
+            "Use --summarize or provide a focus to request a reviewed model draft for a recorded session.\n"
             "Use --offload-images to include saved image references in a recorded session."
         ),
     )

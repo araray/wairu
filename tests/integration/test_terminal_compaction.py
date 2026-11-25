@@ -11,8 +11,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from tests.integration.test_interactive_handoff import _closed_turn, conversation
-from wairu.sessions.coding_handoff import CATEGORY, KIND, review_live_handoff
-from wairu.sessions.journal import SessionJournal, default_journal
+from wairu.sessions.coding_handoff import CATEGORY, KIND, REVIEW_CATEGORY, review_live_handoff
+from wairu.sessions.journal import SessionJournal, contract_digest, default_journal
 
 _CONTROL = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 
@@ -114,10 +114,11 @@ def test_compact_is_applied_after_reopen_without_rewriting_history(tmp_path, mon
     assert [row["id"] for row in history[:len(source.messages)]] == [row.id for row in source.messages]
 
 
-@pytest.mark.parametrize(("recorded", "automatic"), [
-    (False, False), (True, False), (True, True),
-], ids=["ordinary", "recorded", "already-compacted"])
-def test_avui_compact_queues_behind_a_native_tool_turn(tmp_path, monkeypatch, recorded, automatic):
+@pytest.mark.parametrize(("recorded", "automatic", "focused"), [
+    (False, False, False), (True, False, False), (True, True, False),
+    (True, False, True), (True, True, True),
+], ids=["ordinary", "recorded", "already-compacted", "focused", "already-compacted-focused"])
+def test_avui_compact_queues_behind_a_native_tool_turn(tmp_path, monkeypatch, recorded, automatic, focused):
     pytest.importorskip("openai")
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
@@ -132,6 +133,7 @@ def test_avui_compact_queues_behind_a_native_tool_turn(tmp_path, monkeypatch, re
     (workspace / "evidence.txt").write_text("QUEUE-FIXTURE-EVIDENCE\n")
     entered, release = Event(), Event()
     source = conversation()
+    focus = "Keep the verifier's result from the covered exchange."
 
     class Script:
         def __init__(self):
@@ -147,6 +149,14 @@ def test_avui_compact_queues_behind_a_native_tool_turn(tmp_path, monkeypatch, re
                     return "queue-read", "read_file_lines", {"path": "evidence.txt"}
 
                 return first_reply
+            if len(self.requests) == 3 and focused:
+                payload = body["messages"][-1]["content"]
+                if json.loads(payload.splitlines()[-1]) != {"focus": focus} or "VERIFIED RESULT" not in payload:
+                    raise ValueError("The focused summary lost the requested evidence")
+                return json.dumps({"entries": [{
+                    "kind": "verification", "text": "The saved verifier reported completion.",
+                    "citations": [{"source": "result", "quote": "VERIFIED RESULT"}],
+                }]})
             feedback = fixture.native_feedback(body["messages"], "queue-read")
             if len(self.requests) != 2 or "QUEUE-FIXTURE-EVIDENCE" not in json.dumps(feedback):
                 raise ValueError("The native tool result was not delivered")
@@ -158,9 +168,13 @@ def test_avui_compact_queues_behind_a_native_tool_turn(tmp_path, monkeypatch, re
         env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share" / "tiktoken"))
         monkeypatch.setenv("HOME", env["HOME"])
         config = tmp_path / "wairu.toml"
-        if automatic:
+        if automatic or focused:
             with config.open("a") as stream:
-                stream.write('\n[wairu.compaction]\nauto="literal"\nthreshold=0.009\nkeep_recent=3\n')
+                stream.write('\n[wairu.compaction]\n')
+                if automatic:
+                    stream.write('auto="literal"\nthreshold=0.009\nkeep_recent=3\n')
+                if focused:
+                    stream.write(f'summary_route="deepseek:{fixture.MODEL}"\n')
         store = tmp_path / "sessions"
         store.mkdir()
         (store / "owner.json").write_text(source.model_dump_json())
@@ -179,18 +193,29 @@ def test_avui_compact_queues_behind_a_native_tool_turn(tmp_path, monkeypatch, re
             peer.send(b"Read the evidence file.\r")
             try:
                 assert entered.wait(20)
-                peer.send(b"/compact --keep-recent 3\r")
+                selection = f' --focus "{focus}"' if focused else ""
+                peer.send(f"/compact --keep-recent 3{selection}\r".encode())
                 peer.terminal(b"Compaction queued for the end of this turn.")
                 assert len(script.requests) == 1
                 assert (journal.path.exists() and bool(journal.streams(*scope))) is automatic
             finally:
                 release.set()
             peer.terminal(b"QUEUE-FIXTURE-DONE")
-            peer.terminal(b"already compacted" if automatic else b"Compacted ")
+            if focused and not automatic:
+                peer.terminal(b"Proposed handoff for")
+                [draft] = journal.streams(str(workspace), REVIEW_CATEGORY)
+                [started, proposed] = journal.events(str(workspace), REVIEW_CATEGORY, draft["id"])
+                assert started["kind"] == "summary.started" and proposed["kind"] == "context.proposed"
+                assert proposed["body"]["summary"]["projection"] == "model" and not journal.streams(*scope)
+                proposal = contract_digest(proposed["body"])
+                peer.send(f"/compact --commit {proposal} --keep-recent 3\r".encode())
+                peer.terminal(b"Compacted ")
+            else:
+                peer.terminal(b"already compacted" if automatic else b"Compacted ")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 
-    assert not script.failures and len(script.requests) == 2
+    assert not script.failures and len(script.requests) == (3 if focused and not automatic else 2)
     [cut] = journal.streams(*scope)
     [event] = journal.events(*scope, cut["id"])
     assert event["kind"] == KIND and ("automatic" in event["body"]) is automatic

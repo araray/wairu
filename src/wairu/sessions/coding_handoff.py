@@ -400,7 +400,7 @@ def _check_review(db, turn, review, *, admission=None):
 
 async def _model_proposal(
     client, turn, session, covered, baseline, excerpts, route, budget, *, admission=None, binding=None,
-    worker_evidence=False,
+    worker_evidence=False, summary_focus=None,
 ):
     from llmcore.context import history_handoff_digest
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
@@ -429,7 +429,7 @@ async def _model_proposal(
             covered, evidence, source_tokens=baseline["estimate"]["source_tokens"],
         ))
     system = WORKER_SYSTEM if worker_evidence else SYSTEM
-    request = summary_request(target, cap, evidence, budget, system=system)
+    request = summary_request(target, cap, evidence, budget, system=system, focus=summary_focus)
     if admission is not None:
         request["automatic"] = True
     if destinations is not None:
@@ -474,7 +474,7 @@ async def _model_proposal(
             result = await ask_for_summary(
                 client, target, cap, guard, evidence, excerpts, destinations=destinations,
                 check_dispatch=check_dispatch if binding is not None or schedule is not None else None,
-                system=system, schedule=schedule,
+                system=system, schedule=schedule, focus=summary_focus,
             )
 
         candidate = baseline
@@ -544,11 +544,13 @@ async def _literal_proposal(session, covered, review, *, coding_turn=None, worke
 
 
 async def _review(client, turn, keep_recent, commit, summary_route, budget, *,
-                  offload_images=False, expected_sequence=None):
+                  offload_images=False, expected_sequence=None, summary_focus=None):
     from llmcore.context.history_handoff import resolve_history_handoff
 
     if not supports_handoff(client):
         raise ValueError("Update llmcore to a build that accepts a verified history handoff")
+    if summary_focus is not None and (not summary_route or commit):
+        raise ValueError("Use a summary focus when drafting a model handoff")
     journal, workspace, parent = turn.journal, turn.workspace, turn.parent
     session_id = turn.opened["llmcore_session_id"]
     store = storage_binding(client)
@@ -579,7 +581,9 @@ async def _review(client, turn, keep_recent, commit, summary_route, budget, *,
     else:
         body, excerpts = await _literal_proposal(session, covered, review, coding_turn=turn)
         if summary_route:
-            return await _model_proposal(client, turn, session, covered, body, excerpts, summary_route, budget)
+            return await _model_proposal(
+                client, turn, session, covered, body, excerpts, summary_route, budget, summary_focus=summary_focus,
+            )
         estimate = body["estimate"]
         if estimate["handoff_tokens"] >= estimate["source_tokens"]:
             raise ValueError("This handoff would not reduce the local token estimate")
@@ -675,7 +679,8 @@ async def _review_local(client, journal, workspace, parent, session_id, keep_rec
 
 
 async def review_live_handoff(client, journal, workspace, parent, session_id, keep_recent, commit, *,
-                             recorded, summary_route=None, budget=None, offload_images=False, anchor=None):
+                             recorded, summary_route=None, budget=None, offload_images=False, anchor=None,
+                             summary_focus=None):
     """Review or publish from the existing Lite client and exact active conversation."""
     from llmcore.exceptions import LLMCoreError
 
@@ -706,9 +711,9 @@ async def review_live_handoff(client, journal, workspace, parent, session_id, ke
                 raise ValueError("Complete a recorded turn in the current conversation before compacting it")
             return await _review(
                 client, turn, keep_recent, commit, summary_route, budget, offload_images=offload_images,
-                expected_sequence=expected,
+                expected_sequence=expected, summary_focus=summary_focus,
             )
-        if summary_route is not None:
+        if summary_route is not None or summary_focus is not None:
             raise ValueError("Model summaries require recorded Lite turns. Use /compact for a local extract.")
         return await _review_local(
             client, journal, workspace, parent, session_id, keep_recent, commit, offload_images=offload_images,
@@ -718,7 +723,8 @@ async def review_live_handoff(client, journal, workspace, parent, session_id, ke
         raise ValueError("Could not verify the handoff in the configured llmcore store") from exc
 
 
-async def review_handoff(turn, keep_recent, commit, config_path, *, summary_route=None, budget=None, offload_images=False):
+async def review_handoff(turn, keep_recent, commit, config_path, *, summary_route=None, budget=None,
+                         offload_images=False, summary_focus=None):
     from llmcore.api import LLMCore
     from llmcore.exceptions import LLMCoreError
 
@@ -736,7 +742,10 @@ async def review_handoff(turn, keep_recent, commit, config_path, *, summary_rout
             } or None,
         )
         try:
-            return await _review(client, turn, keep_recent, commit, summary_route, budget, offload_images=offload_images)
+            return await _review(
+                client, turn, keep_recent, commit, summary_route, budget, offload_images=offload_images,
+                summary_focus=summary_focus,
+            )
         finally:
             await client.close()
     except LLMCoreError as exc:

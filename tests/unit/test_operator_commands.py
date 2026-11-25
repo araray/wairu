@@ -120,5 +120,27 @@ async def test_compact_keeps_preview_and_commit_options_distinct(capsys):
     assert await handler.handle("/compact --preview --commit " + "a" * 64)
     compact.assert_not_awaited()
     assert await handler.handle("/compact --preview --keep-recent 9")
-    compact.assert_awaited_once_with(keep_recent=9, preview=True, commit=None, summarize=False, offload_images=False)
+    compact.assert_awaited_once_with(keep_recent=9, preview=True, commit=None, summarize=False,
+                                     focus=None, offload_images=False)
     assert "300 → 40" in capsys.readouterr().out
+
+
+async def test_compact_focus_preserves_plain_text_and_renders_declined_draft(capsys):
+    compact = AsyncMock(return_value={
+        "proposal": None, "estimate": {"source_tokens": 30, "handoff_tokens": 42},
+        "summary": {"outcome": "no_additional_reduction", "projection": None},
+    })
+    handler = REPLCommandHandler(SimpleNamespace(compact_history=compact))
+    focus = "Keep the reviewer's decision about café storage."
+    assert await handler.handle(f"/compact {focus}")
+    assert compact.await_args.kwargs["focus"] == focus
+    report = capsys.readouterr().out
+    assert "Handoff declined" in report and "no additional reduction" in report
+    assert "/compact --commit" not in report
+
+    compact.reset_mock()
+    assert await handler.handle('/compact --focus "   "')
+    assert await handler.handle('/compact --focus "' + "é" * 1_025 + '"')
+    assert await handler.handle('/compact --focus "Check the result" --commit ' + "a" * 64)
+    compact.assert_not_awaited()
+    assert "2,048 UTF-8 bytes" in capsys.readouterr().out

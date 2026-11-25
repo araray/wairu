@@ -14,7 +14,7 @@ from tests.integration.test_shared_spending import create
 from tests.integration.test_shared_spending import routes as sdk_routes
 from wairu.sessions.coding_handoff import CATEGORY, REVIEW_CATEGORY
 from wairu.sessions.handoff_summary import QUERY
-from wairu.sessions.journal import JournalWriter
+from wairu.sessions.journal import JournalWriter, contract_digest
 from wairu.sessions.swarm_scheduling import RouteScheduler
 
 routes = sdk_routes
@@ -68,6 +68,8 @@ def test_model_handoff_keeps_exact_user_text_and_commits_without_the_summarizer(
     config.write_text(base_config + f'\n[wairu.compaction]\nsummary_route="{provider}:{model}"\n')
     budgeted = outcome in {"invalid_citations_or_response"} or (provider, outcome) == ("kimi", "validated")
     budget = create("0.01") if budgeted else None
+    focus = "Preserve the verifier's café migration check." if (provider, outcome) == ("deepseek", "validated") else None
+    requested_focus = focus
     scheduler = RouteScheduler(turn.journal, turn.workspace)
     shares_capacity = (provider, outcome) == ("kimi", "validated")
     if shares_capacity:
@@ -78,13 +80,19 @@ def test_model_handoff_keeps_exact_user_text_and_commits_without_the_summarizer(
             assert scheduler.capacities()[0]["active"] == 1
         assert not payload.get("tools") and not payload.get("stream")
         query = payload["messages"][-1]["content"]
-        assert query == f"{baseline['text']}\n\n{QUERY}"
+        plain = f"{baseline['text']}\n\n{QUERY}"
+        if requested_focus:
+            assert query.startswith(plain + "\n") and json.loads(query.splitlines()[-1]) == {"focus": requested_focus}
+        else:
+            assert query == plain
         assert [m["role"] for m in payload["messages"]] == ["system", "user"]
         assert "Workspace rules." not in payload["messages"][0]["content"]
         assert "larger log payload" in query and "Keep this recent question." not in query
         # A citation into the omitted middle of the tool output must fail.
         assert omitted not in query
         quote = omitted if outcome == "invalid_citations_or_response" else "VERIFIED RESULT"
+        if focus != requested_focus:
+            quote = requested_focus  # User focus is an instruction, not source evidence.
         message["content"] = json.dumps({"entries": [{
             "kind": "verification", "text": "The saved verifier reported completion.",
             "citations": [{"source": "result", "quote": quote}],
@@ -92,7 +100,7 @@ def test_model_handoff_keeps_exact_user_text_and_commits_without_the_summarizer(
         return message
 
     calls.scripted_reply = reply
-    summary = [*args, "--summarize", *(["--budget", budget] if budget else [])]
+    summary = [*args, *(["--focus", focus] if focus else ["--summarize"]), *(["--budget", budget] if budget else [])]
     proposal = _command(summary)
     assert proposal["summary"]["outcome"] == outcome
     sends = 0 if outcome == "context_refused" else 1
@@ -121,6 +129,21 @@ def test_model_handoff_keeps_exact_user_text_and_commits_without_the_summarizer(
     else:
         assert proposal["summary"]["projection"] == "literal"
         assert proposal["text"] == baseline["text"]
+
+    if focus:
+        receipt = started["body"]["request"]
+        assert receipt["focus_sha256"] == contract_digest({"focus": focus})
+        assert receipt == proposal["summary"]["request"]
+        assert receipt["input_bytes"] > len(baseline["text"].encode())
+        assert focus not in json.dumps(started, ensure_ascii=False) and focus not in proposal["text"]
+        requested_focus = "An alternate focus requests the failed check."
+        alternate = _command([*args, "--focus", requested_focus])
+        assert alternate["proposal"] != proposal["proposal"]
+        assert alternate["summary"]["outcome"] == "invalid_citations_or_response"
+        assert alternate["summary"]["projection"] == "literal" and alternate["text"] == baseline["text"]
+        sends += 1
+        assert len(calls) == sends and _command(summary) == proposal
+        assert len(calls) == sends
 
     # Reopen after removing the summary route. The commit and the next
     # interactive turn reuse the staged bytes with no summary dispatch.
