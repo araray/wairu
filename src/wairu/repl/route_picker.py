@@ -9,9 +9,10 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
-from wairu.repl.model_catalog import CHAT_TYPES, MODEL_ID, discovered_models, refresh_catalogs
+from wairu.repl.model_catalog import (
+    CHAT_TYPES, EFFORTS, MODEL_ID, discovered_efforts, discovered_models, refresh_catalogs,
+)
 
-EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 _INSTANCE = re.compile(r"[\w.-]+")
 _PAGE = 24
 _NEEDS_KEY = {"missing", "locked"}
@@ -183,19 +184,23 @@ def effort_choices(session, provider: str, model: str, *, draft_client=None) -> 
     llm = draft_client if draft_client is not None else getattr(session, "_llmcore", None)
     if llm is None or provider not in llm.get_available_providers() or _effort_unavailable(session):
         return ("default",)
-    return _effort_choices(llm, provider, model)
+    return _effort_choices(llm, provider, model, advertised=discovered_efforts(session, provider, model, llm))
 
 
-def _effort_choices(llm, provider: str, model: str) -> tuple[str, ...]:
+def _effort_choices(llm, provider: str, model: str, *, advertised=None) -> tuple[str, ...]:
     _, instance = _provider(llm, provider)
-    supported = instance.get_supported_parameters(model).get("effort")
+    parameters = instance.get_supported_parameters(model)
+    supported = parameters.get("effort")
     if not isinstance(supported, dict):
         return ("default",)
+    levels = supported.get("enum", EFFORTS)
+    if advertised is not None:
+        verified = (value for value in advertised if value in levels) if "reasoning_effort" in parameters else ()
+        return ("default", *verified)
     card = _card(llm, instance, model)
     if card is None or not card.capabilities.reasoning:
         return ("default",)
     adapter = _adapter(instance)
-    levels = supported.get("enum", EFFORTS)
     if adapter == "kimi":
         if model.startswith("kimi-k3"):
             metadata = getattr(card, "provider_extension", None) or {}
@@ -327,13 +332,13 @@ def _validate_route(session, llm, previous, provider, model, effort) -> RouteCho
     if effort is not None:
         if reason := _effort_unavailable(session):
             raise ValueError(reason)
-        choices = _effort_choices(llm, provider, model)
+        choices = effort_choices(session, provider, model, draft_client=llm)
         if effort not in choices:
             raise ValueError(f"Choose an effort offered for this model ({', '.join(choices)}).")
     return RouteChoice(provider, model, effort)
 
 
-def route_request(llm, provider: str, model: str, effort: str | None = None) -> dict[str, Any]:
+def route_request(llm, provider: str, model: str, effort: str | None = None, *, listed_effort=False) -> dict[str, Any]:
     """Pin the configured instance even when llmcore has its own routing graph."""
     from llmcore.routing import Target
 
@@ -345,8 +350,16 @@ def route_request(llm, provider: str, model: str, effort: str | None = None) -> 
     if effort is not None:
         if effort not in EFFORTS:
             raise ValueError("Invalid recorded reasoning effort.")
-        options["effort"] = effort
-        if effort != "none" and _adapter(llm.get_provider(provider)) == "deepseek":
+        instance = llm.get_provider(provider)
+        adapter = _adapter(instance)
+        if listed_effort and (
+            adapter != "openrouter" or "reasoning_effort" not in instance.get_supported_parameters(model)
+        ):
+            raise ValueError("This provider adapter cannot send the recorded OpenRouter catalog effort.")
+        # OpenRouter clamps the canonical option against its own cached listing.
+        # This level was selected from the explicit, refreshed Wairu catalog.
+        options["reasoning_effort" if listed_effort else "effort"] = effort
+        if effort != "none" and adapter == "deepseek":
             options["thinking"] = {"type": "enabled"}
     return options
 

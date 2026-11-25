@@ -16,6 +16,7 @@ from wairu.repl.route_picker import (
     _INSTANCE,
     EFFORTS,
     RouteChoice,
+    _effort_choices,
     _effort_unavailable,
     _validate_route,
     current_route,
@@ -98,6 +99,8 @@ async def startup_route_command(session, tokens) -> str:
             route = current_route(session)
             model = session.model or (route.model if route.model != "default" else None)
             choice = _validate_route(session, client, route, route.provider, model, route.effort)
+            if choice.effort and choice.effort not in _effort_choices(client, choice.provider, choice.model):
+                raise ValueError("This effort needs a refreshed provider catalog. Use /effort default before saving.")
             if (scope := provider_config_scope(client, choice.provider)) is None:
                 raise ValueError("Choose a configured provider instance for the startup route.")
             await asyncio.to_thread(_write, session.config_path, StartupRoute(choice, scope))

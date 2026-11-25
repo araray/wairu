@@ -708,6 +708,15 @@ class REPLSession:
         if pending := await self._pending_recorded_turn():
             self._recorded_notice(f"Resume the pending turn with wairu run --resume-turn {pending}")
             return False
+        if self.manual_route and self.reasoning_effort is not None:
+            from wairu.repl.model_catalog import discovered_efforts
+
+            levels = discovered_efforts(self, self.provider, self.model)
+            if levels is not None and self.reasoning_effort not in levels:
+                self._recorded_notice(
+                    "The refreshed model catalog changed the available effort. Choose again with /effort."
+                )
+                return False
         try:
             await self._follow_archive_binding()
         except ValueError as exc:
@@ -1627,6 +1636,12 @@ class REPLSession:
             if handoff := await asyncio.to_thread(self._read_history_handoff):
                 handoff_options["history_handoff"] = handoff
 
+        listed_effort = False
+        if route is None and self.manual_route and self.reasoning_effort is not None:
+            from wairu.repl.model_catalog import discovered_efforts
+
+            listed_effort = self.reasoning_effort in (discovered_efforts(self, self.provider, self.model) or ())
+
         # Track the last real provider/chat error so a genuine failure
         # (bad/missing API key, unknown model, network) is surfaced to the
         # user instead of being masked by the dev-only stub reply.
@@ -1676,6 +1691,8 @@ class REPLSession:
                     run_kwargs["manual_route"] = True
                     if self.reasoning_effort is not None:
                         run_kwargs["effort"] = self.reasoning_effort
+                        if listed_effort:
+                            run_kwargs["listed_effort"] = True
                 legacy_images = (not draft_images and submission is None and self._pending_attachments
                                  and not getattr(self._ui, "manages_draft_images", False))
                 images = draft_images or (self._pending_attachments if legacy_images else ())
@@ -1722,9 +1739,11 @@ class REPLSession:
             try:
                 from wairu.repl.route_picker import route_request
 
-                manual_options = route_request(self._llmcore, self.provider, self.model, self.reasoning_effort) if (
-                    self.manual_route and route is None and self._recorded_budget is None
-                ) else {}
+                manual_options = {}
+                if self.manual_route and route is None and self._recorded_budget is None:
+                    manual_options = route_request(
+                        self._llmcore, self.provider, self.model, self.reasoning_effort, listed_effort=listed_effort,
+                    )
                 response = await self._llmcore.chat(
                     message=task,
                     session_id=self.llmcore_session_id,

@@ -544,7 +544,7 @@ class CodingReceipts(JournalWriter):
             elif "context_retry_target" in body:
                 raise ValueError("Unsupported context recovery target receipt version")
             options = body.get("options")
-            if isinstance(options, dict) and {"manual_route", "effort"} & options.keys():
+            if isinstance(options, dict) and {"manual_route", "effort", "listed_effort"} & options.keys():
                 from wairu.repl.route_picker import EFFORTS
 
                 if (
@@ -553,6 +553,9 @@ class CodingReceipts(JournalWriter):
                     or any(not isinstance(body.get(key), str) or options.get(key) != body[key]
                            for key in ("provider", "model"))
                     or ("effort" in options and (options["effort"] not in EFFORTS or "context_retry_target" in body))
+                    or ("listed_effort" in options and (
+                        options["listed_effort"] is not True or "effort" not in options
+                    ))
                 ):
                     raise ValueError("Invalid recorded direct route and reasoning effort")
             if version == HANDOFF_RECEIPT_VERSION or (

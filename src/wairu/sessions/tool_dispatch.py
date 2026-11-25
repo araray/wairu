@@ -2057,6 +2057,7 @@ class ToolDispatcher:
         model: Optional[str] = None,
         manual_route: bool = False,
         effort: str | None = None,
+        listed_effort: bool = False,
         attachments: Optional[list[dict[str, Any]]] = None,
         attachment_references: bool = False,
         require_attachments: bool = False,
@@ -2101,7 +2102,7 @@ class ToolDispatcher:
                 raise UnsettledTurn("contract_changed", "The manual model selection requires a direct route")
             if not self._supports_chat_field("target") or (effort and not _accepts_kwarg(self._llmcore.chat, "effort")):
                 raise UnsettledTurn("contract_changed", "This llmcore client cannot pin the selected model and effort")
-            route_options = route_request(self._llmcore, provider, model, effort)
+            route_options = route_request(self._llmcore, provider, model, effort, listed_effort=listed_effort)
         if response_schema and not response_repair_instruction:
             raise ValueError("Structured output requires a correction instruction")
         if receipts and (
@@ -3476,7 +3477,9 @@ class ToolDispatcher:
             and self.coding_loop and not self._stream_unsupported
             and self._member_route is None and self._request_schedule is None and self._spend_guard is None
             and (bool(options.get("tools")) or bool(options.get("required_tool_result_ids")))
-            and not any(route.get(key) is not None for key in ("pool", "lane", "profile", "complexity", "effort", "routing"))
+            and not any(route.get(key) is not None for key in (
+                "pool", "lane", "profile", "complexity", "effort", "reasoning_effort", "routing",
+            ))
             and "context_recovery" not in options and self._retains_tool_requests()
             and callable(preview) and preview(options.get("provider") or self._provider) is True
         )

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 _INSTANCE = re.compile(r"[\w.-]+")
 MODEL_ID = re.compile(r"[^\s?#\x00-\x1f\x7f]+")
 CHAT_TYPES = frozenset({"chat", "multimodal"})
+EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 # These adapter listings reach the configured API and surface failures.
 _LIVE_ADAPTERS = frozenset({"openai", "openrouter", "deepseek", "kimi", "moonshot", "vllm",
                             "xai", "together", "groq", "mistral"})
@@ -34,7 +35,7 @@ _PARALLEL_DISCOVERIES = 4
 @dataclass(frozen=True)
 class ModelCatalog:
     scope: str
-    models: frozenset[str]
+    models: dict[str, tuple[str, ...] | None]
 
 
 @dataclass(frozen=True)
@@ -77,13 +78,22 @@ def provider_config_scope(client, name) -> str | None:
     return _catalog_scope(name, settings) if settings is not None else None
 
 
-def discovered_models(session, name, client=None) -> frozenset[str]:
+def _catalog_models(session, name, client):
     snapshot = getattr(session, "_model_catalogs", {}).get(name)
     if snapshot is not None:
         client = client if client is not None else getattr(session, "_llmcore", None)
         if snapshot.scope == provider_config_scope(client, name):
             return snapshot.models
-    return frozenset()
+    return {}
+
+
+def discovered_models(session, name, client=None) -> frozenset[str]:
+    return frozenset(_catalog_models(session, name, client))
+
+
+def discovered_efforts(session, name, model, client=None) -> tuple[str, ...] | None:
+    """Return explicit effort choices, including an empty set for no advertised reasoning."""
+    return _catalog_models(session, name, client).get(model)
 
 
 def invalidate_catalog(session, name):
@@ -103,23 +113,22 @@ def _catalog_config(session, client):
     return LLMCore.load_config(llmcore_config_path(session.config_path))
 
 
-async def _list_models(instance, adapter, settings):
-    from llmcore.providers.openai_provider import OpenAIProvider
-    from llmcore.providers.openrouter_provider import OPENROUTER_BASE_URL
+def _advertised_efforts(metadata) -> tuple[str, ...] | None:
+    reasoning = metadata.get("reasoning")
+    if reasoning in (None, {}):
+        return () if "reasoning" in metadata else None
+    levels = reasoning.get("supported_efforts") if isinstance(reasoning, Mapping) else None
+    if isinstance(levels, (list, tuple)):
+        return tuple(effort for effort in EFFORTS if effort in levels)
+    return None
 
-    custom_url = settings.get("base_url")
-    if adapter == "openrouter" and custom_url and custom_url.rstrip("/") != OPENROUTER_BASE_URL.rstrip("/"):
-        # The native public OpenRouter catalog is independent of base_url.
-        return await OpenAIProvider.get_models_details(instance)
-    return await instance.get_models_details()
 
-
-def _text_models(details, namespaces):
+def _text_models(details, namespaces, *, native_openrouter):
     from llmcore.model_cards import get_model_card_registry
 
     registry = get_model_card_registry()
     cards = {card.model_id: card for namespace in namespaces for card in registry.list_cards(provider=namespace)}
-    models = set()
+    models = {}
     for row in details:
         if row.model_type not in CHAT_TYPES or not MODEL_ID.fullmatch(row.id) or not row.id.isprintable():
             continue
@@ -128,22 +137,30 @@ def _text_models(details, namespaces):
             continue
         card = cards.get(row.id)
         if card is None or (card.model_type in CHAT_TYPES and getattr(card, "status", None) != "retired"):
-            models.add(row.id)
-    return frozenset(models)
+            models[row.id] = _advertised_efforts(row.metadata) if native_openrouter else None
+    return models
 
 
 async def _fetch(name, settings, *, session_keys=None):
     from llmcore.providers.base import adapter_name
+    from llmcore.providers.openai_provider import OpenAIProvider
+    from llmcore.providers.openrouter_provider import OPENROUTER_BASE_URL
 
     from wairu.credentials import open_provider_instance, require_compatible_provider_key
 
     adapter = _adapter(name, settings)
+    base_url = settings.get("base_url") or OPENROUTER_BASE_URL
+    custom_openrouter = adapter == "openrouter" and base_url.rstrip("/") != OPENROUTER_BASE_URL.rstrip("/")
     async with open_provider_instance(name, settings, session_keys=session_keys) as instance:
         require_compatible_provider_key(instance)
         async with asyncio.timeout(_DISCOVERY_TIMEOUT):
-            details = await _list_models(instance, adapter, settings)
+            # The native public OpenRouter catalog is independent of base_url.
+            if custom_openrouter:
+                details = await OpenAIProvider.get_models_details(instance)
+            else:
+                details = await instance.get_models_details()
         namespaces = dict.fromkeys((adapter, adapter_name(instance), name))
-        return _text_models(details, namespaces)
+        return _text_models(details, namespaces, native_openrouter=adapter == "openrouter" and not custom_openrouter)
 
 
 def _listing_problem(exc):
@@ -191,9 +208,9 @@ async def refresh_catalogs(session, name: str | None = None, *, client=None) -> 
                 return CatalogRefresh(provider, problem=_listing_problem(exc))
         scope = _catalog_scope(provider, settings)
         previous = catalogs.get(provider)
-        old_models = previous.models if previous is not None and previous.scope == scope else frozenset()
+        old_models = previous.models.keys() if previous is not None and previous.scope == scope else set()
         catalogs[provider] = ModelCatalog(scope, models)
-        return CatalogRefresh(provider, len(models), len(models - old_models), len(old_models - models))
+        return CatalogRefresh(provider, len(models), len(models.keys() - old_models), len(old_models - models.keys()))
 
     names = [name] if name is not None else [
         provider for provider, settings in sorted(config.items())

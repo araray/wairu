@@ -282,6 +282,7 @@ async def test_catalog_refresh_uses_the_bound_provider_and_retains_failed_invent
             if status == 200:
                 body = {"data": [
                     {"id": item, "object": "model", "owned_by": "fixture",
+                     "reasoning": {"supported_efforts": ["low"]},
                      "architecture": {"output_modalities": ["image" if item.endswith("/renderer") else "text"]}}
                     for item in listed
                 ]}
@@ -333,6 +334,8 @@ async def test_catalog_refresh_uses_the_bound_provider_and_retains_failed_invent
             assert route_candidates(session, "openrouter", draft_client=draft)[:2] == [
                 "fixture-default", "research-team/new-chat",
             ]
+            expected = ("default", "low") if public else ("default",)
+            assert effort_choices(session, "openrouter", "research-team/new-chat", draft_client=draft) == expected
             redirected = SimpleNamespace(config={"providers": {
                 "openrouter": {"type": "openrouter", "base_url": "http://127.0.0.1:1/v1"},
             }})
@@ -359,6 +362,108 @@ async def test_catalog_refresh_uses_the_bound_provider_and_retains_failed_invent
         assert requests == [("/v1/models?output_modalities=all&limit=1000&offset=0", None)] * 3
     else:
         assert requests == [("/v1/models", f"Bearer {key}")] * 3
+
+
+@pytest.mark.parametrize(("backend", "record"), [("openai", False), ("openai", True), ("sdk", True)])
+async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_changes(
+    tmp_path, monkeypatch, capsys, backend, record,
+):
+    from llmcore.providers import openai_provider, openrouter_provider
+
+    from wairu.repl.startup_route import startup_route_command
+
+    model = "team/model-without-a-bundled-card"
+    levels = ["high", "none", "other-vendor-setting"]
+    fake = Script(use_tool=True)
+    if backend == "sdk":
+        original_completion = replacement.completion
+
+        def sdk_completion(body, answer):
+            mime, raw = original_completion(body, answer)
+            return mime, json.dumps({**json.loads(raw), "system_fingerprint": "fixture"})
+
+        monkeypatch.setattr(replacement, "completion", sdk_completion)
+
+    class Handler(replacement.BaseHTTPRequestHandler):
+        def parse_request(self):
+            if not super().parse_request():
+                return False
+            if self.command != "GET":
+                return True
+            assert self.path.startswith("/v1/models?")
+            assert self.headers.get("Authorization") is None
+            body = {"data": [{"id": model, "reasoning": {"supported_efforts": levels}}]}
+            self.send(200, "application/json", json.dumps(body))
+            return False
+
+    monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
+    with replacement.serve(fake) as base:
+        config = setup_workspace(tmp_path, monkeypatch, base, startup="openrouter", name="openrouter",
+                                 adapter="openrouter", model="fixture-default")
+        native_url = openrouter_provider.OPENROUTER_BASE_URL
+        config.write_text(config.read_text().replace(f"{base}/v1", native_url).replace(
+            'thinking="disabled"', f'responses_api="never"\nbackend="{backend}"',
+        ))
+        monkeypatch.setattr(openrouter_provider, "OPENROUTER_MODELS_URL", f"{base}/v1/models")
+        real_client = openai_provider.AsyncOpenAI
+
+        def local_client(**kwargs):
+            assert kwargs["base_url"] == native_url
+            return real_client(**{**kwargs, "base_url": f"{base}/v1"})
+
+        monkeypatch.setattr(openai_provider, "AsyncOpenAI", local_client)
+        if backend == "sdk":
+            sdk = pytest.importorskip("openrouter")
+            real_sdk = sdk.OpenRouter
+            monkeypatch.setattr(sdk, "OpenRouter", lambda **kwargs: real_sdk(**kwargs, server_url=f"{base}/v1"))
+        (tmp_path / "source.txt").write_text("Evidence from the source file.\n")
+        session = REPLSession(config_path=config, provider="openrouter", model="fixture-default", enable_tui=False,
+                              record_turns=record)
+        await session.initialize()
+        try:
+            assert session._llmcore.get_provider("openrouter")._backend == backend
+            assert effort_choices(session, "openrouter", model) == ("default",)
+            await session.process_input("/provider refresh openrouter")
+            assert effort_choices(session, "openrouter", model) == ("default", "none", "high")
+            with pytest.raises(ValueError, match="effort offered"):
+                await apply_route(session, model=model, effort="max")
+            assert session.model == "fixture-default"
+            replies = iter(("openrouter", model, "high"))
+
+            async def pick(_):
+                return next(replies)
+
+            assert (await choose_route(session, pick)).effort == "high"
+            with pytest.raises(ValueError, match="effort needs a refreshed provider catalog"):
+                await startup_route_command(session, ["save"])
+            assert await session._chat("Read source.txt and report what it says."), capsys.readouterr().out
+            assert len(fake.requests) == 2
+            assert all(row["body"]["model"] == model and row["body"]["reasoning_effort"] == "high"
+                       for row in fake.requests)
+
+            levels[:] = ["low"]
+            await session.process_input("/provider refresh openrouter")
+            assert effort_choices(session, "openrouter", model) == ("default", "low")
+            assert session.reasoning_effort == "high"
+            assert not await session._chat("Wait for an explicit new effort selection.")
+            assert "catalog changed the available effort" in capsys.readouterr().out
+            assert len(fake.requests) == 2
+            await apply_route(session, effort="low")
+            assert await session._chat("Continue with the newly selected effort.")
+            assert fake.requests[2]["body"]["reasoning_effort"] == "low"
+            if record:
+                journal = default_journal()
+                choices = set()
+                for turn in journal.streams(str(tmp_path), "coding"):
+                    receipt = CodingReceipts(journal, str(tmp_path), stream=turn["id"], parent=session.session_id)
+                    receipt.load()
+                    assert receipt.closed is not None and receipt.opened["options"]["listed_effort"] is True
+                    choices.add(receipt.opened["options"]["effort"])
+                assert choices == {"high", "low"}
+        finally:
+            await session.cleanup()
+
+    assert not fake.failures and len(fake.requests) == 3
 
 
 @pytest.mark.parametrize(("provider", "env_name", "separator", "model"), [
@@ -643,7 +748,7 @@ async def test_bulk_refresh_and_classic_picker_limit_requests_to_eligible_provid
     monkeypatch.setattr(credentials, "credential_states", lambda session: {
         "openrouter": "environment", "missing": "missing", "incomplete": "local", "unsupported": "saved",
     })
-    fetch = AsyncMock(side_effect=[frozenset({"team/previous"}), frozenset({"team/new"})])
+    fetch = AsyncMock(side_effect=[{"team/previous": None}, {"team/new": None}])
     monkeypatch.setattr(model_catalog, "_fetch", fetch)
     result, = await model_catalog.refresh_catalogs(session)
     assert result.provider == "openrouter" and result.count == 1
@@ -692,7 +797,10 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     session = picker_session(monkeypatch)
     session._llmcore.config = {"providers": {"openrouter": {"type": "openrouter"}}}
-    fetch = AsyncMock(return_value=frozenset({"thinkingmachines/inkling-2-mini"}))
+    fetch = AsyncMock(return_value={"thinkingmachines/inkling-2-mini": ("none", "high")})
+    session._llmcore.get_provider("openrouter").get_supported_parameters = lambda model: {
+        "effort": {}, "reasoning_effort": {},
+    }
     monkeypatch.setattr(model_catalog, "_fetch", fetch)
     session._command_handler = REPLCommandHandler(session)
     backend = HeadlessBackend(HeadlessConfig(Size(100, 24)))
@@ -743,16 +851,17 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         assert "thinkingmachines/inkling-2-mini · listed by provider" in backend.plain_text()
         assert host.route_picker.list.activate_cursor()
         await until(lambda: "Choose effort" in backend.plain_text())
+        assert [host.route_picker.list.model.at(i)["label"] for i in range(3)] == ["default", "none", "high"]
+        host.route_picker.list.move_cursor(2)
         assert host.route_picker.list.activate_cursor()
         await until(lambda: host.route_picker is None)
-        assert session.model == "thinkingmachines/inkling-2-mini"
+        assert session.model == "thinkingmachines/inkling-2-mini" and session.reasoning_effort == "high"
 
         from wairu.sessions.swarm_routes import MemberRoute
 
         session._swarm = SimpleNamespace(
             enabled=False, prepare_worker_default=lambda route: MemberRoute(route, "openrouter", "openrouter"),
         )
-        session.reasoning_effort = "high"
         host.composer.set_text("/secondary-model")
         assert host.composer.submit()
         await until(lambda: "Choose a worker provider" in backend.plain_text() and not host.route_picker.pending)

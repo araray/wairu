@@ -3617,6 +3617,11 @@ then shows provider-listed IDs and bundled models. Wairu keeps successful
 listings for the current run, even if a later refresh fails. Refresh leaves the
 active route alone and does not send a chat request.
 
+When the native OpenRouter catalog declares effort levels, `/model` and
+`/effort` use those levels for the listed model, including models without a
+bundled card. If a refresh removes your current effort, choose another level
+with `/effort` before sending the next prompt.
+
 ```text
 /model openai:gpt-6-luna
 /model openrouter:thinkingmachines/inkling-2-mini
@@ -3636,6 +3641,8 @@ Wairu stores the preference in its local journal. Explicit provider or model
 flags, `--model auto`, and resumed conversations take precedence. If the
 saved provider's adapter or address changes, or the selected engine cannot use the
 saved effort, startup uses the configured route and explains why.
+For an effort known only from a live listing, use `/effort default` before
+saving the startup route. Startup validates preferences offline.
 
 `/auth` lists credential sources. `/login openai` or `/auth add openai`
 opens hidden key input. On Linux, Wairu saves it in the OS Secret Service
