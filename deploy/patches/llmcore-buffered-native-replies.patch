@@ -1,0 +1,38 @@
+--- a/src/llmcore/api.py
++++ b/src/llmcore/api.py
+@@ -2162,6 +2162,15 @@
+                 } if stream_completion else {}),
+             )
+         else:
++            proposed = response_message(response_data).get("tool_calls") if retain_tool_requests and tools else None
++            if proposed:
++                choices = response_data.get("choices")
++                if (
++                    isinstance(choices, list) and choices and isinstance(choices[0], dict)
++                    and choices[0].get("finish_reason") in ("length", "content_filter")
++                ):
++                    raise ProviderError(active_provider.get_name(), "Provider returned an incomplete native tool proposal")
++
+             full_content = self._extract_full_content(response_data, active_provider)
+
+             # Cache raw response for tool-call inspection by callers
+@@ -2188,6 +2197,7 @@
+
+             # Build assistant message metadata (Issue 3 fix: track provider/model)
+             assistant_metadata: dict[str, Any] = {
++                **(active_provider.assistant_replay_metadata(response_data) if retain_tool_requests else {}),
+                 "provider": active_provider.get_name(),
+                 "model": actual_model,
+                 "prompt_tokens": context_details.prompt_tokens,
+@@ -2210,10 +2220,10 @@
+
+             if observed_usage := observed_provider_usage(response_data, adapter_name(active_provider)):
+                 assistant_metadata[PROVIDER_USAGE_METADATA] = observed_usage
++            assistant_metadata.pop(TOOL_PROPOSAL_REJECTION, None)
+             assistant = chat_session.add_message(full_content, Role.ASSISTANT, metadata=assistant_metadata)
+             rejection = None
+             if retain_tool_requests and tools:
+-                proposed = response_message(response_data).get("tool_calls")
+                 calls = response_tool_calls(response_data)
+                 rejection = tool_proposal_rejection(proposed, calls, validate_tool_proposal)
+                 if rejection:

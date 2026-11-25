@@ -136,6 +136,10 @@ def verify(bundle: Path) -> dict:
         not re.fullmatch(r"[0-9a-f]{40}", source.get("commit", "")) for source in sources.values()
     ):
         raise ValueError("Preview bundle source commit receipts are incomplete")
+    if "patch_sha256" in sources["llmcore"]:
+        digest = sources["llmcore"]["patch_sha256"]
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("Invalid llmcore source patch receipt")
     wheels = _wheels(bundle / "wheels")
     files = {wheel["name"]: wheel["file"] for wheel in wheels}
     if any(source.get("wheel") != files[name] for name, source in sources.items()):
@@ -338,6 +342,14 @@ def _source_tree(repository: Path, source: Source, output: Path) -> str:
     return revision
 
 
+def _patch_llmcore(source: Path, wairu_source: Path) -> str | None:
+    patch = wairu_source / "deploy/patches/llmcore-buffered-native-replies.patch"
+    if not patch.is_file():
+        return None
+    _run(["git", "apply", "--whitespace=error-all", patch], cwd=source)
+    return hashlib.sha256(patch.read_bytes()).hexdigest()
+
+
 def build(repositories: Path, destination: Path, python: str, wairu_ref: str) -> dict:
     if destination.exists() or destination.is_symlink():
         raise ValueError("Choose a new bundle directory")
@@ -377,12 +389,15 @@ def build(repositories: Path, destination: Path, python: str, wairu_ref: str) ->
         )
         projects = {}
         roots = []
+        wairu_source = Source(wairu_ref, extras=SOURCES["wairu"].extras)
+        wairu_commit = _source_tree(repositories / "wairu", wairu_source, scratch / "wairu")
         for name, source in {
             **SOURCES,
-            "wairu": Source(wairu_ref, extras=SOURCES["wairu"].extras),
+            "wairu": wairu_source,
         }.items():
             path = scratch / name
-            commit = _source_tree(repositories / name, source, path)
+            commit = wairu_commit if name == "wairu" else _source_tree(repositories / name, source, path)
+            patch_digest = _patch_llmcore(path, scratch / "wairu") if name == "llmcore" else None
             output = scratch / f"build-{name}"
             _uv("build", "--wheel", "--python", interpreter, "--out-dir", output, path, cwd=scratch)
             (built,) = output.glob("*.whl")
@@ -396,6 +411,7 @@ def build(repositories: Path, destination: Path, python: str, wairu_ref: str) ->
                 "commit": commit,
                 "wheel": wheel.name,
                 "extras": source.extras.split(",") if source.extras else [],
+                **({"patch_sha256": patch_digest} if patch_digest else {}),
             }
         _run(
             [

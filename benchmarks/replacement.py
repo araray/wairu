@@ -287,7 +287,7 @@ class HttpFailure:
 
 
 @contextlib.contextmanager
-def serve(script):
+def serve(script, *, responses=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -320,7 +320,8 @@ def serve(script):
                 with script.lock:
                     script.requests.append({"path": self.path, "body": body})
                     chat_completions = self.path.endswith("/chat/completions")
-                    if not chat_completions and not self.path.endswith("/messages"):
+                    responses_request = responses is not None and self.path.endswith("/responses")
+                    if not (chat_completions or responses_request or self.path.endswith("/messages")):
                         raise ValueError(f"Unexpected model endpoint {self.path}")
                     answer = script.answer(body)
                 # Let independent requests reach a fixture barrier before any response is sent.
@@ -331,7 +332,10 @@ def serve(script):
                 if isinstance(answer, HttpFailure):
                     self.send(answer.code, "application/json", json.dumps({"error": answer.error}), answer.headers)
                     return
-                response = completion(body, answer) if chat_completions else messages_response(answer)
+                if responses_request:
+                    response = responses(body, answer)
+                else:
+                    response = completion(body, answer) if chat_completions else messages_response(answer)
             except (KeyError, TypeError, ValueError) as exc:
                 script.failures.append(str(exc))
                 self.send(400, "application/json", json.dumps({
