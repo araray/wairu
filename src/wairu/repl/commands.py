@@ -1661,7 +1661,8 @@ class REPLCommandHandler:
         "swarm",
         help=(
             "Review with parallel workers in one turn. /swarm TASK\n"
-            "/swarm status\n"
+            "/swarm launch --manifest PATH [--budget ID] [--preset NAME] [--request-id UUID]\n"
+            "/swarm status [BATCH] | result BATCH MEMBER [--generation N]\n"
             "/swarm usage BATCH [--member N] [--generation G] [--attempts]\n"
             "/swarm timeline BATCH [--member N] [--capture FILE ...]\n"
             "/swarm lineage WORKER [--capture FILE ...] | tree BATCH [--before SEQUENCE]\n"
@@ -1676,13 +1677,22 @@ class REPLCommandHandler:
             "/swarm resume BATCH [--member N] [--generation G] [--retry-unknown]\n"
             "/swarm recover BATCH --generation G [--member N] [--retry-unknown] [--restart]"
         ),
-        options=("address", "broadcast", "lineage", "off", "on", "presets", "recover", "resume",
+        options=("address", "broadcast", "launch", "lineage", "off", "on", "presets", "recover", "result", "resume",
                  "roles", "status", "steer", "stop", "task", "timeline", "tree", "usage"),
     )
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
         choice = args.strip().lower()
-        if choice.split()[:1] in (["timeline"], ["lineage"], ["tree"], ["usage"]):
+        fields = args.strip().split(maxsplit=1)
+        if choice.split()[:1] in (["launch"], ["result"]) or (len(fields) == 2 and fields[0].lower() == "status"):
+            from wairu.repl.swarm_launch import operator_swarm_command
+
+            try:
+                text = await operator_swarm_command(self.session, fields[0].lower(), fields[1] if len(fields) == 2 else "")
+                console.print(Text(text))
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                console.print(Text(str(exc), style="yellow"))
+        elif choice.split()[:1] in (["timeline"], ["lineage"], ["tree"], ["usage"]):
             from wairu.sessions.swarm_lineage import (
                 format_swarm_lineage,
                 inspect_swarm_lineage_command,

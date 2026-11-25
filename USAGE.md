@@ -1078,7 +1078,7 @@ Save a manifest as `reviews.json` using a configured route and workspace paths.
   "description": "Review parser and formatter changes",
   "prompt_template": "Review {{item}} for regressions and cite the relevant lines.",
   "items": ["src/parser.py", "src/formatter.py"],
-  "model": "deepseek/deepseek-flash",
+  "model": "deepseek:deepseek-flash",
   "member_roles": ["wairu/subagents/roles/regression", null]
 }
 ```
@@ -1095,10 +1095,27 @@ with the `batch_id` from the JSON report or find it in `wairu swarm list` while
 the batch runs.
 Each worker uses built-in readers within the current workspace and any narrower
 configured roots. The manifest accepts a single `model` or one `member_models`
-route per fresh item. A concrete Wairu default provider and model can supply the
+route per fresh item. Use `INSTANCE:MODEL` for the route, including model IDs
+with their own slashes. Existing `INSTANCE/MODEL` manifests also work.
+A concrete Wairu default provider and model can supply the
 route when both fields are omitted. Use `--budget ID` for guarded streaming or
 for a `pool:NAME` route. The unbudgeted path uses persistent llmcore storage for
 native recovery.
+
+In the owner terminal, `/swarm launch --manifest reviews.json` starts the same
+read-only batch as a background job. You can keep chatting and leave the
+terminal while it runs. Use `/swarm status BATCH_ID` to check the roster and
+`/swarm result BATCH_ID MEMBER [--generation N]` to read a worker's saved
+result as soon as it settles. The foreground conversation and worker histories
+are separate. A completed job posts a link to its batch in AVUI.
+
+The launch inherits the conversation's workspace budget when one is active.
+Select another budget with `--budget ID`. Detached workers use keys from the
+environment, configuration, or system vault. Use the same `--request-id UUID`
+for a repeated launch. The worker process checks the manifest against its
+launch digest before admitting it. Inspect startup errors with
+`/jobs read JOB_ID stderr` and recover an admitted interrupted batch with
+`wairu swarm resume`.
 
 To use a [named roster](#reuse-named-swarm-workers), set `"preset": "audit"`
 in the manifest or pass `--preset audit` on the command line. Use `worker` for

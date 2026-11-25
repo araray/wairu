@@ -1,5 +1,7 @@
 """Advisory activity notices shared by local and attached AVUI clients."""
 
+import re
+
 from avui.widget import WidgetConfig
 from avui.widgets import NotificationCenter, NotificationRequest, NotificationSeverity
 
@@ -26,6 +28,8 @@ class ActivityNotices(NotificationCenter):
         if row is None:
             return self.announce("Job completion history changed · /jobs", NotificationSeverity.WARNING) is not None
         severity = NotificationSeverity.SUCCESS if row["returncode"] == 0 else NotificationSeverity.WARNING
+        if row["returncode"] == 0 and (swarm := re.fullmatch(r"Swarm review ([0-9a-f]{32})", row.get("label") or "")):
+            return self.announce(f"Swarm review job finished · /swarm status {swarm[1]}", severity) is not None
         # Job labels can contain command arguments. Keep them in the explicit /jobs view.
         message = f"Job {job_state(row)} · /jobs read {row['id']}"
         return self.announce(message, severity) is not None

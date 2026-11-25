@@ -52,6 +52,14 @@ def read_submission(path: Path, *, preset: str | None = None) -> dict:
     return validate_submission(read_manifest(path, "swarm"), preset=preset)
 
 
+def _manifest_route(value: str) -> str:
+    if pool_grant(value) is not None:
+        return value
+    canonical = re.sub(r"^([\w.-]+):", r"\1/", value, count=1)
+    split_route(canonical)
+    return canonical
+
+
 def validate_submission(args, *, preset: str | None = None) -> dict:
     from wairu.plugins.swarm import _review_inputs
 
@@ -85,6 +93,10 @@ def validate_submission(args, *, preset: str | None = None) -> dict:
               or any(not (isinstance(value, str) and value.strip()) and not (common == "role" and value is None)
                      for value in args[per_member])):
             raise ValueError(f"Supply one {common} per fresh item in {per_member}")
+    if "model" in args:
+        args["model"] = _manifest_route(args["model"])
+    if "member_models" in args:
+        args["member_models"] = [_manifest_route(route) for route in args["member_models"]]
     try:
         # Refuse escaped lone surrogates before interacting with any model or journal.
         json.dumps(args, ensure_ascii=False).encode("utf-8")

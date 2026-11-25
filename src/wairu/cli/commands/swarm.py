@@ -128,8 +128,10 @@ async def _coordinate_operator(
         raise ValueError("The review worker model client could not be used") from exc
 
 
-def _submit_operator(ctx, journal, workspace, args, budget, request_id):
+def _submit_operator(ctx, journal, workspace, args, budget, request_id, *, expected_submission=None):
     submission = OperatorSubmission.bind(workspace, request_id, args, budget)
+    if expected_submission is not None and submission.sha256 != expected_submission:
+        raise ValueError("The swarm manifest changed after launch. Submit the current manifest with a new request ID.")
     if operator_manifest(journal, workspace, submission.batch, submission=submission):
         reused = True
     else:
@@ -170,12 +172,14 @@ def run_swarm(
     budget: str | None = typer.Option(None, "--budget", help="Use this workspace budget with native guarded streaming."),
     request_id: str | None = typer.Option(None, "--request-id", help="Reuse this UUID to read the same batch."),
     preset: str | None = typer.Option(None, "--preset", help="Use a configured worker preset, optionally pinned as NAME@SHA256."),
+    expected_submission: str | None = typer.Option(None, "--expected-submission", hidden=True),
 ) -> None:
     """Run the exact read-only assignments in a JSON manifest without a parent model call."""
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
         args = read_submission(manifest, preset=preset)
-        report = _submit_operator(ctx, journal, workspace, args, budget, request_id)
+        report = _submit_operator(ctx, journal, workspace, args, budget, request_id,
+                                  expected_submission=expected_submission)
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(report))

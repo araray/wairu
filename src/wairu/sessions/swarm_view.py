@@ -5,8 +5,11 @@ from __future__ import annotations
 import re
 import sqlite3
 from datetime import datetime, timezone
+from pathlib import Path
+from uuid import UUID
 
 from wairu.sessions.spending import BudgetLedger, format_usd
+from wairu.sessions.journal import default_journal
 from wairu.sessions.swarm_peer_groups import read_peer_group
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import (
@@ -167,6 +170,47 @@ def _clip(text: str, maximum: int) -> str:
     if len(safe) <= maximum:
         return safe.decode("utf-8")
     return safe[:maximum - 4].decode("utf-8", errors="ignore") + " …"
+
+
+def swarm_batch_report(action: str, arguments: str) -> str:
+    """Read admitted status or one recorded worker result, including during a batch."""
+    fields = arguments.split()
+    if action == "status" and len(fields) != 1:
+        raise ValueError("Use /swarm status [BATCH].")
+    if action == "result" and not (
+        len(fields) == 2 or (len(fields) == 4 and fields[2] == "--generation")
+    ):
+        raise ValueError("Use /swarm result BATCH MEMBER [--generation N].")
+    try:
+        batch = UUID(fields[0]).hex
+    except ValueError:
+        raise ValueError("Use a complete swarm batch ID.") from None
+    workspace, journal = str(Path.cwd().resolve()), default_journal()
+    roster = read_swarm(journal, workspace, batch)
+    if action == "status":
+        rows = [f"Swarm {batch} · generation {roster['generation']} · {roster['state']}"]
+        for member in roster["members"]:
+            route = member.get("requested_route", {}).get("grant")
+            detail = f" · {route}" if route else ""
+            rows.append(f"Member {member['ordinal']} · {member['state']}{detail}")
+        rows.append(f"Use /swarm result {batch} MEMBER to read a saved result.")
+        return _clip("\n".join(rows), 16_384)
+
+    try:
+        ordinal = int(fields[1])
+        generation = int(fields[3]) if len(fields) == 4 else None
+    except ValueError:
+        raise ValueError("Use the saved member number and generation from swarm status.") from None
+    if not 1 <= ordinal <= len(roster["members"]):
+        raise ValueError("Unknown swarm member.")
+    member = roster["members"][ordinal - 1]
+    attempt = next((row for row in (member, *member.get("history", []))
+                    if generation is None or row.get("generation", 1) == generation), None)
+    if attempt is None:
+        raise ValueError("This member has no receipt in the requested generation.")
+    title = f"Member {ordinal} · generation {attempt.get('generation', 1)} · {attempt['state']}"
+    details = _summary(attempt) if attempt.get("result") else "No worker result recorded."
+    return _clip("\n".join(filter(None, (title, _read_detail(batch, attempt, ordinal), details))), 4096)
 
 
 def _node(identity, label, state, detail, *, parent=None):
