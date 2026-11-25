@@ -305,5 +305,73 @@ async def test_index_and_retrieve_with_bound_facade(tmp_path, monkeypatch):
     assert chunk["file_path"].endswith("sample.py")
     assert "double" in chunk["content"]
     assert chunk["citation"]["source"].endswith("sample.py")
-    factory.assert_called_once_with(client, auto_memory=False, config=plugin._get_config_dict())
+    factory.assert_called_once()
+    (client_view,) = factory.call_args.args
+    assert client_view.client is client
+    assert factory.call_args.kwargs == {"auto_memory": False, "config": plugin._get_config_dict()}
+    await plugin.shutdown()
+
+
+async def test_standalone_code_context_meters_both_chat_calls_on_the_serving_route(tmp_path, monkeypatch):
+    pytest.importorskip("semantiscan.api")
+    from semantiscan.adapters.llmcore_adapter import LLMCoreLLMAdapter
+    from semantiscan.adapters.standalone import InMemoryVectorStore, SimpleEmbedder
+    from semantiscan.api import SemantiscanAPI
+
+    from wairu.sessions.tool_routes import (
+        ToolRoute,
+        capture_provider_tool_usage,
+        provider_tool_scope,
+    )
+
+    workspace = tmp_path / "source"
+    workspace.mkdir()
+    (workspace / "example.py").write_text("def normalize_count(value):\n    return max(0, value)\n")
+
+    def facade(client, *, config, auto_memory):
+        assert auto_memory is False
+        return SemantiscanAPI(storage=InMemoryVectorStore(), embedder=SimpleEmbedder(dim=16),
+                              llm=LLMCoreLLMAdapter(client), config=config)
+
+    monkeypatch.setattr(SemantiscanAPI, "from_llmcore", facade)
+    usage = SimpleNamespace(provider="gateway", model="team/review-model", configured_instance="selected",
+                            prompt_tokens=13, completion_tokens=7, reported_cost_usd=0.001)
+    client = SimpleNamespace(chat=AsyncMock(side_effect=AssertionError("Unmetered chat")),
+                             chat_with_usage=AsyncMock(side_effect=[("normalize_count", usage), ("Verified answer.", usage)]),
+                             get_available_providers=lambda: ["selected"])
+    plugin = SemantiscanPlugin(config={"collection": "review", "strategy": "vector"})
+    await plugin.initialize()
+    plugin.set_llmcore(client)
+    assert (await plugin.index_code(str(workspace)))["status"] == "success"
+    observed = []
+    with (
+        provider_tool_scope(ToolRoute("selected", "team/review-model"),
+                            observe_usage=lambda tool, sample: observed.append((tool, sample))),
+        capture_provider_tool_usage("get_context") as calls,
+    ):
+        result = await plugin.get_context("What happens to negative counts?")
+    assert result["answer"] == "Verified answer." and result["chunks_used"] == 1
+    assert observed == [("get_context", usage)] * 2
+    assert len(calls) == 2 and all(call["completion_tokens"] == 7 for call in calls)
+    requests = [call.kwargs for call in client.chat_with_usage.await_args_list]
+    assert "Rewrite" in requests[0]["message"] and "normalize_count" in requests[1]["message"]
+    for request in requests:
+        assert request["target"] == "selected:team/review-model#selected"
+        assert request["provider_name"] == "selected" and request["model_name"] == "team/review-model"
+        assert request["save_session"] is False and request["enable_rag"] is False
+
+    client.chat_with_usage.reset_mock(side_effect=True)
+    client.chat_with_usage.return_value = ("normalize_count returns a nonnegative value.", usage)
+    observed.clear()
+    with (
+        provider_tool_scope(ToolRoute("selected", "team/review-model"),
+                            observe_usage=lambda tool, sample: observed.append((tool, sample))),
+        capture_provider_tool_usage("search_code") as retrieval_calls,
+    ):
+        hits = await plugin.search_code("negative counts", strategy="hyde", top_k=1)
+    assert hits["status"] == "success" and hits["count"] == 1
+    assert len(retrieval_calls) == 3 and observed == [("search_code", usage)] * 3
+    assert all(call.kwargs["target"] == "selected:team/review-model#selected"
+               for call in client.chat_with_usage.await_args_list)
+    client.chat.assert_not_awaited()
     await plugin.shutdown()

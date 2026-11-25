@@ -11,7 +11,7 @@ from wairu.sessions.conversation_index import INTERACTIVE_TURN
 from wairu.sessions.journal import UninitializedJournal
 
 PROVIDER_TOOLS = frozenset({"read_image", "describe_image", "ocr", "transcribe",
-                           "generate_image", "generate_speech", "web_search"})
+                           "generate_image", "generate_speech", "web_search", "search_code", "get_context"})
 _ROUTE_FIELDS = ("provider", "configured_instance", "model", "reported_model")
 _COUNT_FIELDS = ("prompt_tokens", "completion_tokens", "cached_tokens", "cache_write_tokens", "reasoning_tokens")
 _ROUTE_LABEL = re.compile(r"[\w./:@+-]{1,240}")

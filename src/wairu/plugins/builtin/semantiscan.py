@@ -32,12 +32,20 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Awaitable, Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from wairu.plugins.base import WairuPlugin, tool
 from wairu.plugins.code_dependencies import parse_dependency_query
 from wairu.plugins.code_index import WorkspaceCodeIndex, is_code_identifier
+from wairu.sessions.tool_routes import (
+    provider_tool_active,
+    provider_tool_budgeted,
+    provider_tool_chat,
+    provider_tool_problem,
+)
 
 if TYPE_CHECKING:
     from wairu.sessions.lsp_navigation import WorkspaceNavigator
@@ -48,6 +56,8 @@ logger = logging.getLogger(__name__)
 _DEFAULT_TOP_K: int = 10
 _DEFAULT_MAX_CONTEXT_TOKENS: int = 8000
 _DEFAULT_COLLECTION: str = "default"
+_LOCAL_SEARCH_STRATEGIES = frozenset({"lexical", "dependency", "sparse"})
+_code_tool: ContextVar[str | None] = ContextVar("wairu_code_tool", default=None)
 # semantiscan's validated RetrievalConfig.strategy only accepts these
 # literals; the retrieve() kwarg additionally accepts aliases such as
 # "vector" and "multi_query".  Values written into the config dict must be
@@ -70,6 +80,33 @@ def _to_config_strategy(strategy: str) -> str | None:
     """
     normalized = _CONFIG_STRATEGY_ALIASES.get(strategy, strategy)
     return normalized if normalized in _CONFIG_STRATEGIES else None
+
+
+@contextmanager
+def _code_tool_scope(name):
+    token = _code_tool.set(_code_tool.get() or name)
+    try:
+        yield
+    finally:
+        _code_tool.reset(token)
+
+
+class _CodeToolClient:
+    """Borrow llmcore services and meter chat at Semantiscan's adapter boundary."""
+
+    def __init__(self, client):
+        self.client = client
+
+    def __getattr__(self, name):
+        return getattr(self.client, name)
+
+    async def chat(self, *args, **kwargs):
+        tool_name = _code_tool.get()
+        if tool_name is None or not provider_tool_active():
+            return await self.client.chat(*args, **kwargs)
+        if kwargs.get("stream"):
+            raise ValueError("Code tool synthesis requires a buffered provider reply")
+        return await provider_tool_chat(self.client, *args, tool=tool_name, **kwargs)
 
 
 class SemantiscanPlugin(WairuPlugin):
@@ -204,7 +241,7 @@ class SemantiscanPlugin(WairuPlugin):
                 ) from exc
             # These three tools borrow llmcore adapters. None use personal memory.
             self._api = SemantiscanAPI.from_llmcore(
-                self._llmcore, config=self._get_config_dict(), auto_memory=False
+                _CodeToolClient(self._llmcore), config=self._get_config_dict(), auto_memory=False
             )
         return self._api
 
@@ -351,10 +388,21 @@ class SemantiscanPlugin(WairuPlugin):
             ``score``, ``start_line``, ``end_line``. Verified working-tree
             hits also carry ``next_read`` arguments for the exact revision.
         """
+        with _code_tool_scope("search_code"):
+            return await self._search_code(query, top_k, collection, strategy)
+
+    async def _search_code(self, query: str, top_k: int, collection: str, strategy: str) -> dict[str, Any]:
         target = collection or self.collection
         requested = strategy or self.strategy
         strategy = self.search_strategy(query, requested)
         limit = top_k if top_k > 0 else self.top_k
+        budgeted = provider_tool_budgeted()
+        if budgeted and self._workspace_index is None:
+            return {"status": "error", "query": query,
+                    "error": "Budgeted turns require a workspace for local code search."}
+        use_keyword_index = budgeted and strategy not in _LOCAL_SEARCH_STRATEGIES
+        if use_keyword_index:
+            strategy = "sparse"
         try:
             if self._workspace_index is not None:
                 files = self.config.get("_files_search", {})
@@ -364,7 +412,8 @@ class SemantiscanPlugin(WairuPlugin):
                         query, target, top_k=limit, target_path=self.target_path, files_config=files,
                     )
                     if requested == "auto" and graph["status"] == "unavailable":
-                        strategy = "hybrid"
+                        strategy = "sparse" if budgeted else "hybrid"
+                        use_keyword_index = budgeted
                 if strategy == "lexical":
                     report = await self._workspace_index.search_live(
                         query, target, top_k=limit, target_path=self.target_path,
@@ -388,7 +437,9 @@ class SemantiscanPlugin(WairuPlugin):
                             report["skipped"] = graph["skipped"]
                         if "dependency" in graph:
                             report["dependency"] = graph["dependency"]
-                if requested == "auto":
+                if use_keyword_index:
+                    report["degradation"].append("embedding_budget_unavailable")
+                if requested == "auto" or use_keyword_index:
                     report.update(
                         strategy_requested=requested,
                         strategy_selected="lsp+lexical" if "language_servers" in report else strategy,
@@ -473,18 +524,24 @@ class SemantiscanPlugin(WairuPlugin):
             and ``chunks_used``.
         """
         target = collection or self.collection
+        if problem := provider_tool_problem():
+            return {
+                "status": "error", "query": query, "collection": target,
+                "error": f"{problem}. Use search_code for source excerpts and answer in this turn.",
+            }
         try:
-            if self._workspace_index is not None:
-                return await self._verified_context(query, top_k, target)
-            result = await self._get_api().ask(
-                query,
-                collection=target,
-                top_k=top_k if top_k > 0 else self.top_k,
-                strategy=self.strategy,
-                retrieval_config=self._get_config_dict().get("retrieval"),
-                rewrite_query=self.rewrite_queries,
-                max_context_tokens=self.max_context_tokens,
-            )
+            with _code_tool_scope("get_context"):
+                if self._workspace_index is not None:
+                    return await self._verified_context(query, top_k, target)
+                result = await self._get_api().ask(
+                    query,
+                    collection=target,
+                    top_k=top_k if top_k > 0 else self.top_k,
+                    strategy=self.strategy,
+                    retrieval_config=self._get_config_dict().get("retrieval"),
+                    rewrite_query=self.rewrite_queries,
+                    max_context_tokens=self.max_context_tokens,
+                )
             return {
                 **result.to_dict(),
                 "status": "success",
@@ -531,7 +588,7 @@ class SemantiscanPlugin(WairuPlugin):
         if not sources:
             return response
         message = f"Question: {query}\n\nVerified source excerpts (JSON Lines):\n" + "\n".join(excerpts)
-        answer = await self._llmcore.chat(
+        answer = await _CodeToolClient(self._llmcore).chat(
             message,
             system_message=(
                 "Answer the question using the supplied source excerpts. Cite checkout-relative paths and lines. "

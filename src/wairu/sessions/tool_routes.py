@@ -90,6 +90,15 @@ def provider_tool_problem() -> str | None:
     return None
 
 
+def provider_tool_active() -> bool:
+    return _active.get() is not None
+
+
+def provider_tool_budgeted() -> bool:
+    selection = _active.get()
+    return selection is not None and selection.guarded
+
+
 def _current_route() -> ToolRoute | None:
     if problem := provider_tool_problem():
         raise ValueError(problem)

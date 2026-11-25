@@ -239,6 +239,11 @@ includes `next_read` arguments for reopening the same revision with
 candidates are withheld. `verification_candidate_limit` means the search
 exhausted its candidate window before filling the requested result count.
 
+In Lite turns, code synthesis and query rewriting use the provider and model
+that requested the tool. Recorded turns retain those chat usage receipts for
+`/usage`. Budgeted turns use live or keyword code search for evidence and
+leave the synthesis to the budgeted parent model.
+
 With `[wairu.research] ingest = true`, add `--evidence-output evidence.json`
 to `wairu research "TOPIC" --output report.md` to preserve imported passages
 after the run's temporary index is deleted. The receipt is private and

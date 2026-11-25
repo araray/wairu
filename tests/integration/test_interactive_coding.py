@@ -80,7 +80,9 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
     provider.extract_delta_content.side_effect = lambda chunk: chunk["choices"][0]["delta"].get("content", "")
     respond = provider.chat_completion.side_effect
 
-    if (root / "metered-provider-tool").exists():
+    tool_fixture = root / "metered-provider-tool"
+    metered_tool = tool_fixture.read_text().strip() if tool_fixture.is_file() else None
+    if metered_tool:
         from functools import wraps
         from types import SimpleNamespace
 
@@ -90,10 +92,16 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
 
         @wraps(native_chat)
         async def metered_chat(self, *args, **kwargs):
-            if kwargs.get("native_search"):
+            synthesis = (kwargs.get("system_message") or "").startswith("Answer the question using the supplied source excerpts.")
+            if kwargs.get("native_search") or synthesis:
                 assert kwargs["save_session"] is False and kwargs["provider_name"] == "fixture"
-                with (root / "search-calls").open("a") as stream:
-                    stream.write("search\n")
+                assert kwargs["model_name"] == "review-model" and kwargs["target"] == "fixture:review-model#fixture"
+                assert synthesis == (metered_tool == "get_context")
+                if synthesis:
+                    assert "fixtureEvidence = 7" in kwargs["message"]
+                    assert "code-source.py" in kwargs["message"] and kwargs["enable_rag"] is False
+                with (root / "provider-tool-calls").open("a") as stream:
+                    stream.write(metered_tool + "\n")
                 return "Search evidence.", SimpleNamespace(
                     provider="fixture", configured_instance="fixture", model="review-model",
                     prompt_tokens=40, completion_tokens=7, reported_cost_usd=0.001,
@@ -134,10 +142,11 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
             if feedback is not None:
                 assert "Search evidence." in feedback.content and "reported_cost_usd" not in feedback.content
                 return {"message": {"role": "assistant", "content": PROVIDER_TOOL_FINAL}}
-            assert any(tool.name == "web_search" for tool in kwargs["tools"])
+            assert any(tool.name == metered_tool for tool in kwargs["tools"])
+            query = "fixtureEvidence" if metered_tool == "get_context" else "fixture"
             return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                 "id": "fixture-search", "type": "function",
-                "function": {"name": "web_search", "arguments": '{"query":"fixture"}'},
+                "function": {"name": metered_tool, "arguments": json.dumps({"query": query})},
             }]}}
         if current.content.startswith("Operator's answer to a background question:\n"):
             source = json.loads(current.content.split("\n", 1)[1])
@@ -480,7 +489,8 @@ def _turn_closed(root):
     return turn is not None and turn.closed is not None
 
 
-def test_provider_tool_usage_survives_owner_exit_without_a_second_call(workspace, monkeypatch):
+@pytest.mark.parametrize("tool", ["web_search", "get_context"])
+def test_provider_tool_usage_survives_owner_exit_without_a_second_call(workspace, monkeypatch, tool):
     from types import SimpleNamespace
 
     from wairu.repl.usage_stats import usage_rows
@@ -488,9 +498,14 @@ def test_provider_tool_usage_survives_owner_exit_without_a_second_call(workspace
 
     monkeypatch.setenv("HOME", str(workspace))
     monkeypatch.chdir(workspace)
-    (workspace / "metered-provider-tool").touch()
+    (workspace / "metered-provider-tool").write_text(tool)
     with (workspace / "fixture.toml").open("a") as config:
-        config.write('\n[wairu.plugins.web]\nenabled=true\nnative_search="on"\n')
+        if tool == "get_context":
+            pytest.importorskip("semantiscan")
+            (workspace / "code-source.py").write_text("fixtureEvidence = 7\n")
+            config.write('\n[wairu.plugins.semantiscan]\nenabled=true\nstrategy="lexical"\n')
+        else:
+            config.write('\n[wairu.plugins.web]\nenabled=true\nnative_search="on"\n')
     profile = ["run", "--engine", "lite", "--no-tui", "--session", "owner", "--record-turns"]
     owner, reached, output = _start(workspace, profile, crash="provider-tool-result", initial=PROVIDER_TOOL_PROMPT)
     try:
@@ -502,10 +517,10 @@ def test_provider_tool_usage_survives_owner_exit_without_a_second_call(workspace
 
     show = _complete(workspace, [*profile, "--resume-turn", turn.id])
     assert PROVIDER_TOOL_FINAL in " ".join(show.split())
-    assert (workspace / "search-calls").read_text().splitlines() == ["search"]
+    assert (workspace / "provider-tool-calls").read_text().splitlines() == [tool]
     [usage] = read_conversation_tool_usage(turn.journal, str(workspace), "owner")
-    assert usage == ("web_search", {"provider": "fixture", "configured_instance": "fixture", "model": "review-model",
-                                   "prompt_tokens": 40, "completion_tokens": 7, "reported_cost_usd": 0.001})
+    assert usage == (tool, {"provider": "fixture", "configured_instance": "fixture", "model": "review-model",
+                           "prompt_tokens": 40, "completion_tokens": 7, "reported_cost_usd": 0.001})
     assert not read_conversation_tool_usage(turn.journal, str(workspace), "other")
     current = SimpleNamespace(get_session_info=lambda: {"session_id": "owner"})
     stats = dict(asyncio.run(usage_rows(current, "session")))

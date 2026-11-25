@@ -151,6 +151,36 @@ async def test_unresolved_dependency_falls_back_to_keywords_when_vector_start_fa
 
 
 @pytest.mark.asyncio
+async def test_budgeted_code_tools_keep_local_evidence_without_embedding_or_chat(repositories, backend, monkeypatch):
+    from wairu.sessions.tool_routes import ToolRoute, provider_tool_scope
+
+    workspace, _ = repositories
+    (workspace / "service.py").write_text("def reviewTag():\n    return True\n")
+    plugin, chat = await plugin_for(workspace, backend, monkeypatch, strategy="auto")
+    assert (await plugin.index_code())["status"] == "success"
+    dense = AsyncMock(side_effect=AssertionError("Budgeted search must not call an embedding backend"))
+    monkeypatch.setattr(backend, "retrieve", dense)
+
+    with provider_tool_scope(ToolRoute("budgeted", "chat-model"), guarded=True):
+        report = await plugin.search_code("explain reviewTag", strategy="hybrid")
+        graph = await plugin.search_code("what imports reviewTag?")
+        lexical = await plugin.search_code("reviewTag")
+        refused = await plugin.get_context("explain reviewTag")
+
+    assert report["strategy_requested"] == "hybrid" and report["strategy_selected"] == "sparse"
+    assert report["retrieval_components"] == ["bm25"]
+    assert report["degradation"] == ["embedding_budget_unavailable"]
+    assert report["results"][0]["file_path"] == "service.py"
+    assert graph["strategy_selected"] == "sparse"
+    assert graph["degradation"] == ["dependency_target_missing", "embedding_budget_unavailable"]
+    assert graph["results"][0]["file_path"] == "service.py"
+    assert lexical["strategy_selected"] == "lexical" and not lexical["degradation"]
+    assert refused["status"] == "error" and "Use search_code" in refused["error"]
+    dense.assert_not_awaited()
+    chat.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_checkout_isolation_dirty_rename_and_verified_prompt(
     repositories, backend, monkeypatch
 ):
