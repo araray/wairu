@@ -1536,6 +1536,13 @@ closes. Live text, tool proposals and recovery use the turn's original stream
 contract. This requires the scheduled native-stream support in the pinned
 preview llmcore build.
 
+If a process dies while an ordinary recorded request is waiting for capacity,
+`wairu turn show TURN_ID` reports `provider_wait: capacity` where the journal
+proves that no provider call was admitted. Resume the turn normally. Wairu
+rechecks the saved input, rejoins the queue, and records the recovery in the
+turn's trace. If any slot was granted and a reply is missing, use the usual
+provider recovery review to decide whether to authorize a resend.
+
 ### Send an instruction to a running reviewer
 
 In the parent AVUI composer, enter `/swarm steer 2 Check the migration against the old schema.`

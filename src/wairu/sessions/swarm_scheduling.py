@@ -56,6 +56,19 @@ def _ensure_scheduling(db: Connection) -> None:
     enable_capacity(db)
 
 
+def queued_before_dispatch(db: Connection, workspace: str, turn: str, attempt: int) -> bool:
+    """Prove that this recorded attempt waited and never obtained any admission."""
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='swarm_slots' AND type='table'").fetchone():
+        return False
+    row = db.execute(
+        """SELECT count(started_at) AS admitted,
+        SUM(state IN ('queued','abandoned')) AS waited FROM swarm_slots
+        WHERE workspace=? AND batch=? AND generation=?""",
+        (workspace, turn, attempt),
+    ).fetchone()
+    return bool(row["waited"]) and row["admitted"] == 0
+
+
 class RouteScheduler:
     def __init__(self, journal: SessionJournal, workspace: str, *, clock: Callable = time.time):
         self.journal = journal
@@ -129,11 +142,21 @@ class RouteScheduler:
             limits = capacity_limits(db, self.workspace, provider)
             if owner.shared_only and not limits:
                 # A pool can select an instance outside the configured groups.
-                # Retire a queued ticket when its instance leaves a group.
-                db.execute(
-                    "UPDATE swarm_slots SET state='released',ended_at=? WHERE id=? AND state='queued'",
-                    (now, token),
-                )
+                if owner.track_dispatch:
+                    # A request admitted without a limit still invalidates no-send proof.
+                    db.execute(
+                        """INSERT INTO swarm_slots(id,workspace,provider,model,batch,generation,member,
+                        state,queued_at,started_at,ended_at) VALUES(?,?,?,?,?,?,?,'released',?,?,?)
+                        ON CONFLICT(id) DO UPDATE SET state=excluded.state,
+                        started_at=excluded.started_at,ended_at=excluded.ended_at
+                        WHERE swarm_slots.state='queued'""",
+                        (token, *key, owner.batch, owner.generation, owner.member, now, now, now),
+                    )
+                else:
+                    db.execute(
+                        "UPDATE swarm_slots SET state='released',ended_at=? WHERE id=? AND state='queued'",
+                        (now, token),
+                    )
                 return 0.0
             db.execute(
                 """INSERT INTO swarm_routes(workspace,provider,model,capacity)
@@ -341,6 +364,7 @@ class MemberSchedule:
     deadline: float
     check_admission: Callable[[Connection], None] | None = None
     shared_only: bool = False
+    track_dispatch: bool = False
 
     _throttled_error: Exception | None = None
 

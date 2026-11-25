@@ -6,11 +6,17 @@ import signal
 import sqlite3
 import uuid
 from contextlib import ExitStack
+from dataclasses import replace
 
 import pytest
 
 from wairu.sessions.journal import JournalWriter, SessionJournal
-from wairu.sessions.swarm_scheduling import RECOVERY_SECONDS, RouteScheduler, ScheduleDeadline
+from wairu.sessions.swarm_scheduling import (
+    RECOVERY_SECONDS,
+    RouteScheduler,
+    ScheduleDeadline,
+    queued_before_dispatch,
+)
 
 
 def test_fifo_capacity_and_independent_routes(tmp_path):
@@ -209,6 +215,29 @@ def test_group_only_schedule_releases_waiter_when_instance_leaves_group(tmp_path
     assert scheduler.capacities()[0]["queued"] == 0
     with journal.transaction() as db:
         assert db.execute("SELECT state FROM swarm_slots WHERE id='waiting'").fetchone()[0] == "released"
+
+
+@pytest.mark.parametrize("first_route", [None, "primary", "unmapped"])
+def test_recorded_wait_proof_accounts_for_earlier_dispatch_on_any_route(tmp_path, first_route):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
+    scheduler.set_capacity("team", 1, ["primary", "secondary"], account=True)
+    turn, peer = (JournalWriter(journal, "repo", "parent", "coding") for _ in range(2))
+    with turn.claim(), peer.claim():
+        scheduler.start_generation(turn.id, 2)
+        scheduler.start_generation(peer.id, 1)
+        attempt = replace(scheduler.bind(turn.id, 2, 1, 2000, shared_only=True), track_dispatch=True)
+        if first_route:
+            assert scheduler.poll("first", attempt, first_route, "model") == 0
+            scheduler.finish("first", "failed")
+        occupant = scheduler.bind(peer.id, 1, 1, 2000, shared_only=True)
+        assert scheduler.poll("peer", occupant, "primary", "model") == 0
+        assert scheduler.poll("waiting", attempt, "secondary", "other-model") > 0
+        # A successor can retire tickets before checking the original attempt.
+        scheduler.start_generation(turn.id, 2, recover_existing=True)
+        with journal.transaction() as db:
+            assert not queued_before_dispatch(db, "repo", turn.id, 1)
+            assert queued_before_dispatch(db, "repo", turn.id, 2) == (first_route is None)
 
 
 def test_takeover_retires_only_abandoned_tickets_in_the_recovered_batch(tmp_path):

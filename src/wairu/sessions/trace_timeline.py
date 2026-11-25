@@ -45,6 +45,7 @@ _CODING_LABELS = {
     "attempt.not_sent": "Model request refused before send",
     "attempt.context_rejected": "Provider rejected context",
     "attempt.owner_retry": "Owner authorized provider retry",
+    "attempt.capacity_retry": "Recovered request that never left the quota queue",
     "attempt.undispatched_retry": "Retry cleared by absence of spending admission",
     "attempt.settled": "Model response settled",
     "attempt.reconciled": "Saved model response adopted",
@@ -208,7 +209,7 @@ def project_coding_timeline(rows, needed=()):
                 for field in ("image_count", "image_encoded_bytes", "offload_count"):
                     if type(rejection.get(field)) is int and 0 <= rejection[field] <= 2**63 - 1:
                         entry[field] = rejection[field]
-        if kind in ("attempt.reconciled", "attempt.owner_retry", "attempt.undispatched_retry"):
+        if kind in ("attempt.reconciled", "attempt.owner_retry", "attempt.undispatched_retry", "attempt.capacity_retry"):
             source = body.get("attempt_sequence")
             if _same_model_start(entries, source, step):
                 entry["original_attempt_sequence"] = source
@@ -232,7 +233,7 @@ def project_coding_timeline(rows, needed=()):
             retry_sequence = body.get("owner_retry_sequence")
             if type(retry_sequence) is int:
                 retry = entries.get(retry_sequence, {})
-                if (retry.get("kind") in ("attempt.owner_retry", "attempt.undispatched_retry")
+                if (retry.get("kind") in ("attempt.owner_retry", "attempt.undispatched_retry", "attempt.capacity_retry")
                     and retry.get("step") == step and "original_attempt_sequence" in retry):
                     entry["retry_sequence"] = retry_sequence
                     entry["prior_start_sequence"] = retry["original_attempt_sequence"]

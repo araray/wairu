@@ -66,7 +66,11 @@ class TurnRecovery:
         if recovery := snapshot["recovery"]:
             request = recovery["attempt_sequence"]
             lines.append(f"Model step {recovery['step'] + 1} · request #{request}")
-            if recovery["state"] == "authorized":
+            if recovery["state"] == "capacity_queued":
+                lines.append("The request reached the capacity queue before any provider call.")
+            elif recovery.get("source") == "capacity_queue":
+                lines.append("Wairu recovered the unsent request from its capacity ticket.")
+            elif recovery["state"] == "authorized":
                 lines.append(f"Resend authorized at #{recovery['authorization_sequence']}.")
             elif recovery["retry_eligible"] and not live:
                 at = snapshot["through_seq"]

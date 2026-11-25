@@ -784,6 +784,11 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Invalid saved completion binding")
             elif self.budget_id:
                 raise ValueError("Budgeted coding requires a pinned stream completion")
+            if "capacity_queue" in body and (
+                body["capacity_queue"] is not True or self.category != "coding" or self.budget_id
+                or not body.get("completion") or not body.get("replay_pin")
+            ):
+                raise ValueError("Capacity recovery requires a pinned ordinary coding request")
             if "tool_inventory" in body:
                 from wairu.sessions.tool_inventory_receipts import valid_tool_inventory
 
@@ -805,16 +810,19 @@ class CodingReceipts(JournalWriter):
             self.inflight = body["step"]
             self.provider_attempt = {**body, "sequence": sequence}
             self.pending_provider_retry = None
-        elif kind == "attempt.owner_retry":
+        elif kind in {"attempt.owner_retry", "attempt.capacity_retry"}:
             attempt = self.provider_attempt or {}
             if (
                 not self.provider_retry_eligible or body["step"] != self.inflight
                 or body["attempt_sequence"] != attempt["sequence"]
                 or body["replay_pin"] != attempt["replay_pin"]
                 or body["observed_sequence"] != sequence - 1
+                or (kind == "attempt.capacity_retry" and not attempt.get("capacity_queue"))
             ):
                 raise ValueError("Invalid provider retry authorization")
             retry = {**body, "sequence": sequence}
+            if kind == "attempt.capacity_retry":
+                retry["source"] = "capacity_queue"
             self.provider_retries[body["observed_sequence"]] = retry
             self.pending_provider_retry = retry
             self.inflight = None
@@ -2047,17 +2055,45 @@ class CodingReceipts(JournalWriter):
                 ))
             return _public_provider_retry(self.provider_retries[observed_sequence])
 
+    def _waited_for_capacity(self, db=None) -> bool:
+        attempt = self.provider_attempt
+        if not attempt or not attempt.get("capacity_queue") or not self.provider_retry_eligible:
+            return False
+        from wairu.sessions.swarm_scheduling import queued_before_dispatch
+
+        if db is not None:
+            return queued_before_dispatch(db, self.workspace, self.id, attempt["sequence"])
+        with self.journal.transaction() as reader:
+            return queued_before_dispatch(reader, self.workspace, self.id, attempt["sequence"])
+
+    async def recover_queued_provider_attempt(self) -> None:
+        """Retire a proved no-send under the recovered turn's coordinator lease."""
+        if not await asyncio.to_thread(self._waited_for_capacity):
+            return
+        attempt = self.provider_attempt
+
+        def verify_wait(db):
+            if not self._waited_for_capacity(db):
+                raise JournalConflict("The provider attempt's capacity proof changed")
+
+        await self.add(
+            "attempt.capacity_retry", str(self.tail), step=self.inflight, attempt_sequence=attempt["sequence"],
+            replay_pin=attempt["replay_pin"], observed_sequence=self.tail, before_insert=verify_wait,
+        )
+
     def provider_recovery_status(self) -> dict[str, Any]:
         """Project a journal observation without exposing the pinned provider request."""
         recovery = None
         if not (self.closed or self.cancelled or self.archive_request or self.archived):
             if retry := self.pending_provider_retry:
                 recovery = {"state": "authorized", "step": retry["step"], "attempt_sequence": retry["attempt_sequence"],
-                            "authorization_sequence": retry["sequence"], "retry_eligible": False}
+                            "authorization_sequence": retry["sequence"], "retry_eligible": False,
+                            **({"source": retry["source"]} if "source" in retry else {})}
             elif self.inflight is not None and self.provider_attempt is not None:
-                recovery = {"state": "unsettled", "step": self.inflight,
+                waiting = self._waited_for_capacity()
+                recovery = {"state": "capacity_queued" if waiting else "unsettled", "step": self.inflight,
                             "attempt_sequence": self.provider_attempt["sequence"],
-                            "retry_eligible": self.provider_retry_eligible}
+                            "retry_eligible": self.provider_retry_eligible and not waiting}
         return {"turn_id": self.id, "through_seq": self.tail, "recovery": recovery}
 
     def attempt_key(self, step: int) -> str:
@@ -2067,7 +2103,10 @@ class CodingReceipts(JournalWriter):
         )
         key = f"{step}/{generation}" if generation else str(step)
         retry = self.last_provider_retry
-        return f"{key}/owner/{retry['sequence']}" if retry and retry["step"] == step else key
+        if retry and retry["step"] == step:
+            source = "capacity" if retry.get("source") == "capacity_queue" else "owner"
+            return f"{key}/{source}/{retry['sequence']}"
+        return key
 
     @property
     def last_provider_retry(self) -> dict[str, Any] | None:
@@ -2139,6 +2178,7 @@ class CodingReceipts(JournalWriter):
             }
             for event in self.instruction_activations.values()
         ]
+        waiting = self._waited_for_capacity()
         return {
             "turn_id": self.id,
             "through_seq": self.tail,
@@ -2173,8 +2213,9 @@ class CodingReceipts(JournalWriter):
                 }),
             } if self.budget_id else {}),
             **({"reconciled_model_steps": list(self.reconciled_attempts.values())} if self.reconciled_attempts else {}),
-            **({"provider_retry_eligible": self.provider_retry_eligible}
+            **({"provider_retry_eligible": self.provider_retry_eligible and not waiting}
                if self.inflight is not None else {}),
+            **({"provider_wait": "capacity"} if waiting else {}),
             **({"provider_retry": {
                 **_public_provider_retry(self.last_provider_retry),
                 "pending": self.pending_provider_retry is not None,

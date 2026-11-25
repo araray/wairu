@@ -2231,6 +2231,8 @@ class ToolDispatcher:
 
         recovered = await self._lookup_saved_completion(receipts) if receipts else None
         if receipts:
+            if recovered is None and receipts.inflight is not None:
+                await receipts.recover_queued_provider_attempt()
             receipts.check_pending(allow_saved_completion=recovered is not None)
 
         # SF-1: pre-flight moderation on the turn input, BEFORE any LLM call.
@@ -3246,6 +3248,7 @@ class ToolDispatcher:
             replay_pin = self._provider_replay_pin(receipts, step, attempt_text, runtime_digest, prepared_options, initial)
             if owner_retry and (step != owner_retry["step"] or replay_pin != owner_retry["replay_pin"]):
                 raise UnsettledTurn("provider_retry_changed", "The authorized model input or provider configuration changed")
+            capacity = self._recorded_capacity if completion and replay_pin else None
             ancestry = None
             if self._recorder and self._recorder.captures_ancestry and prepared_options.get("history_handoff") is not None:
                 ancestry = await asyncio.to_thread(self._recorder.capture_ancestry, receipts)
@@ -3277,6 +3280,7 @@ class ToolDispatcher:
                     **({"replay_pin": replay_pin} if replay_pin else {}),
                     **({"initial_input": initial} if initial is not None else {}),
                     **({"completion": completion} if completion is not None else {}),
+                    **({"capacity_queue": True} if capacity is not None else {}),
                     **({"tool_inventory": inventory_receipt} if inventory_receipt is not None else {}),
                     **({"observe_results": list(self._observe_result_ids)} if isinstance(receipts, RecordedWorkerTurn) else {}),
                     **({"guarded_input": guarded_input} if guarded_input is not None else {}),
@@ -3308,14 +3312,19 @@ class ToolDispatcher:
                         if streaming and receipts.category == "coding" and not receipts.response_schema
                         and live_response_supported() else nullcontext()
                     )
-                    async with live:
-                        answer = await self._chat(
-                            attempt_text, system_prompt,
-                            **prepared_options,
-                            **({"completion_key": completion["key"]} if completion else {}),
-                            **({"recorded_transport": transport} if transport is not None else {}),
-                            **({"single_attempt": True} if owner_retry or streaming else {}),
-                        )
+                    tracked_capacity = (
+                        self.recorded_capacity(replace(capacity, generation=receipts.tail, track_dispatch=True))
+                        if capacity is not None else nullcontext()
+                    )
+                    with tracked_capacity:
+                        async with live:
+                            answer = await self._chat(
+                                attempt_text, system_prompt,
+                                **prepared_options,
+                                **({"completion_key": completion["key"]} if completion else {}),
+                                **({"recorded_transport": transport} if transport is not None else {}),
+                                **({"single_attempt": True} if owner_retry or streaming else {}),
+                            )
                     if (
                         (worker_turn and not worker_turn.worker.guarded)
                         or (self._tool_proposal_validator is not None and not streaming)

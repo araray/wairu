@@ -548,7 +548,9 @@ class TurnObserver:
             return
         at = snapshot["through_seq"]
         detail = f"Model step {recovery['step'] + 1} · request #{recovery['attempt_sequence']} · review through #{at}"
-        if recovery["state"] == "authorized":
+        if recovery["state"] == "capacity_queued" or recovery.get("source") == "capacity_queue":
+            detail += "\nThe request waited for capacity before sending. Resume from the owner client."
+        elif recovery["state"] == "authorized":
             detail += "\nResend authorized. Resume from the owner client."
         elif recovery["retry_eligible"] and "turn.provider_retry.authorize" in client.hello["capabilities"]:
             self.provider_retry_review = (turn_id, at)

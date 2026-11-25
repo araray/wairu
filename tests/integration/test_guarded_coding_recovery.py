@@ -137,6 +137,7 @@ def guarded_coding(tmp_path, provider, model, *, pool=False, preview_release=Non
         "HTTP_PROXY": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9",
         "NO_PROXY": "127.0.0.1,localhost", "TERM": "xterm-256color",
         **({"PYTHONPATH": os.environ["PYTHONPATH"]} if "PYTHONPATH" in os.environ else {}),
+        **({"TIKTOKEN_CACHE_DIR": os.environ["TIKTOKEN_CACHE_DIR"]} if "TIKTOKEN_CACHE_DIR" in os.environ else {}),
     }
     entry = "from wairu.cli.main import main; main()"
     exe = [sys.executable, "-c", entry, "--config", str(config)]
@@ -402,8 +403,10 @@ def test_recorded_avui_stream_and_headless_turns_share_one_account_slot(tmp_path
 
     from benchmarks import replacement
     from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.tool_inventory_receipts import read_tool_inventory
     from wairu.sessions.trace import inspect_trace
     from wairu.sessions.trace_http import inspect_http
+    from wairu.sessions.trace_timeline import inspect_timeline
 
     if not getattr(LLMCore, "supports_scheduled_recorded_streams", False):
         pytest.skip("requires llmcore scheduled recorded streams")
@@ -427,7 +430,7 @@ def test_recorded_avui_stream_and_headless_turns_share_one_account_slot(tmp_path
         else:
             if "Hold the first slot" in prompt:
                 holding.set()
-                assert release_buffer.wait(65)
+                assert release_buffer.wait(90)
             else:
                 assert "Finish after the stream" in prompt
             mime, end = replacement.completion(wire, "Buffered review finished.")
@@ -461,14 +464,16 @@ def test_recorded_avui_stream_and_headless_turns_share_one_account_slot(tmp_path
             children.append(child)
             return child
 
-        def expect_queued(workspace):
+        def expect_queued(workspace, *, after=0):
             deadline = time.monotonic() + 20
             with journal.transaction() as db:
-                while not db.execute(
-                    "SELECT 1 FROM swarm_slots WHERE workspace=? AND state='queued'", (str(workspace),),
-                ).fetchone():
+                while not (row := db.execute(
+                    "SELECT generation FROM swarm_slots WHERE workspace=? AND state='queued' AND generation>?",
+                    (str(workspace), after),
+                ).fetchone()):
                     assert time.monotonic() < deadline
                     time.sleep(.025)
+                return row["generation"]
 
         def finish(child):
             out, err = child.communicate(timeout=25)
@@ -478,13 +483,19 @@ def test_recorded_avui_stream_and_headless_turns_share_one_account_slot(tmp_path
         try:
             holder = launch("Hold the first slot")
             assert holding.wait(25)
-            argv = [*harness.exe, "run", "--engine", "lite", "--tui-backend", "avui", "--record-turns",
-                    "--session", "owner", "--trace-dir", str(captures), "--trace-http"]
-            with Peer(argv, harness.env, second, 90, tmp_path / "capacity.log") as peer:
+            argv = [*harness.exe, "run", "--engine", "lite", "--tui-backend", "avui"]
+            with Peer([*argv, "--record-turns", "--session", "owner"], harness.env, second, 35,
+                      tmp_path / "capacity-before-restart.log") as peer:
                 peer.terminal(b"Enter sends")
                 peer.send(b"Review live capacity.\r")
-                expect_queued(second)
+                before_restart = expect_queued(second)
                 assert len(harness.calls) == 1, "Opening a lazy stream spent a provider request while queued"
+                peer.kill()
+            [batch] = journal.streams(str(second), "coding")
+            resume = [*argv, "--resume-turn", batch["id"], "--trace-dir", str(captures), "--trace-http"]
+            with Peer(resume, harness.env, second, 90, tmp_path / "capacity.log") as peer:
+                expect_queued(second, after=before_restart)
+                assert len(harness.calls) == 1
                 release_buffer.set()
                 finish(holder)
                 peer.terminal(prefix.encode())
@@ -505,18 +516,109 @@ def test_recorded_avui_stream_and_headless_turns_share_one_account_slot(tmp_path
                     child.kill()
                 child.communicate(timeout=10)
         assert len(harness.calls) == 3
-        [batch] = journal.streams(str(second), "coding")
         events = journal.events(str(second), "coding", batch["id"])
-        [started] = [row["body"] for row in events if row["kind"] == "attempt.started"]
-        assert started["completion"]["tool_stream"] is True
+        initial, resumed = [row for row in events if row["kind"] == "attempt.started"]
+        assert initial["body"]["completion"]["tool_stream"] is resumed["body"]["completion"]["tool_stream"] is True
+        assert initial["seq"] == before_restart
         assert events[-1]["body"]["response"] == prefix + tail
         with journal.transaction() as db:
-            assert [row[0] for row in db.execute("SELECT state FROM swarm_slots ORDER BY seq")] == ["completed"] * 3
+            assert [row[0] for row in db.execute("SELECT state FROM swarm_slots ORDER BY seq")] == [
+                "completed", "abandoned", "completed", "completed",
+            ]
         [capture] = captures.glob("*.jsonl")
         report = inspect_trace(capture)
         assert report["provider_attempts"][0]["outcome"] == "returned"
         [exchange] = inspect_http(report, "1")["exchanges"]
         assert exchange["response"]["status_code"] == 200
+        timeline = inspect_timeline([capture], journal=journal, workspace=str(second))
+        [recovered] = [row for row in timeline["events"] if row["kind"] == "attempt.capacity_retry"]
+        assert recovered["original_attempt_sequence"] == before_restart
+        [settled_start] = [row for row in timeline["events"] if row["kind"] == "attempt.started" and "retry_sequence" in row]
+        assert settled_start["prior_start_sequence"] == before_restart
+        original = read_tool_inventory(journal, str(second), batch["id"], before_restart)
+        assert (original["outcome"], original["outcome_sequence"]) == ("not sent", recovered["sequence"])
+
+
+@pytest.mark.parametrize("cut", ["queued", "active"])
+def test_recorded_turn_recovers_only_a_proved_capacity_wait(tmp_path, cut):
+    from llmcore.api import LLMCore
+
+    from benchmarks import replacement
+    from wairu.sessions.journal import JournalWriter, SessionJournal
+    from wairu.sessions.swarm_scheduling import RouteScheduler
+
+    if not getattr(LLMCore, "supports_scheduled_recorded_streams", False):
+        pytest.skip("requires llmcore scheduled recorded streams")
+    reached_provider, release_provider = threading.Event(), threading.Event()
+    prompt = "Check whether the interrupted request can be recovered."
+
+    def respond(request, wire):
+        assert wire["messages"][-1]["content"] == prompt
+        reached_provider.set()
+        assert release_provider.wait(45)
+        mime, body = replacement.completion(wire, "Recovered the queued request.")
+        request.send_response(200)
+        request.send_header("Content-Type", mime)
+        request.send_header("Content-Length", str(len(body.encode())))
+        request.end_headers()
+        with suppress(BrokenPipeError, ConnectionResetError):
+            request.wfile.write(body.encode())
+
+    with guarded_coding(tmp_path, "deepseek", "deepseek-chat", respond=respond) as harness:
+        workspace = str(tmp_path)
+        journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+        scheduler = RouteScheduler(journal, workspace)
+        scheduler.set_capacity("team", 1, ["deepseek"], account=True)
+        holder = JournalWriter(journal, workspace, "peer", "swarm")
+        options = ["--engine", "lite", "--provider", "deepseek", "--model", "deepseek-chat", "--output-format", "json"]
+        with holder.claim():
+            if cut == "queued":
+                scheduler.start_generation(holder.id, 1)
+                member = scheduler.bind(holder.id, 1, 1, time.time() + 40)
+                assert scheduler.poll("occupied", member, "deepseek", "deepseek-chat") == 0
+            child = subprocess.Popen(
+                [*harness.exe, *options, "--record-turn", "-p", prompt],
+                cwd=tmp_path, env=harness.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            try:
+                if cut == "active":
+                    assert reached_provider.wait(30)
+                else:
+                    deadline = time.monotonic() + 30
+                    with journal.transaction() as db:
+                        while not db.execute("SELECT 1 FROM swarm_slots WHERE state='queued'").fetchone():
+                            assert child.poll() is None and time.monotonic() < deadline
+                            time.sleep(.025)
+                    assert not reached_provider.is_set()
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                child.communicate(timeout=10)
+                release_provider.set()
+            if cut == "queued":
+                scheduler.finish("occupied", "completed")
+
+        assert len(harness.calls) == (1 if cut == "active" else 0)
+        [turn] = journal.streams(workspace, "coding")
+        initial = harness.cli("turn", "show", turn["id"])
+        resume = [*options, "--resume-turn", turn["id"]]
+        if cut == "active":
+            assert initial["provider_retry_eligible"] and "provider_wait" not in initial
+            assert harness.cli(*resume, expected=1)["state"] == "provider_outcome_unknown"
+            assert len(harness.calls) == 1
+            return
+
+        assert initial["provider_wait"] == "capacity" and not initial["provider_retry_eligible"]
+        result = harness.cli(*resume)
+        assert result["response"] == "Recovered the queued request." and len(harness.calls) == 1
+        events = journal.events(workspace, "coding", turn["id"])
+        [first, second] = [row for row in events if row["kind"] == "attempt.started"]
+        [retry] = [row for row in events if row["kind"] == "attempt.capacity_retry"]
+        assert retry["body"]["attempt_sequence"] == first["seq"]
+        assert second["body"]["owner_retry_sequence"] == retry["seq"]
+        for field in ("replay_pin", "initial_input"):
+            assert first["body"][field] == second["body"][field]
+        assert harness.cli(*resume)["response"] == result["response"] and len(harness.calls) == 1
 
 
 CUT_SCRIPT = """

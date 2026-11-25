@@ -10,7 +10,7 @@ _BOUNDARIES = """
     ('turn.closed','turn.cancelled','archive.requested','turn.archived') ORDER BY seq
 """
 PROTECTED_ADMISSIONS = frozenset({
-    "attempt.started", "attempt.owner_retry", "effect.started", "session_hook.started",
+    "attempt.started", "attempt.owner_retry", "attempt.capacity_retry", "effect.started", "session_hook.started",
     "approval.requested", "approval.decided", "question.requested", "question.form.requested",
     "question.background.requested", "plan.proposed", "turn.closed",
 })
