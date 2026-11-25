@@ -6,7 +6,11 @@ import sqlite3
 from pathlib import Path
 
 from wairu.sessions.batch_patch import PATCH_FILES, PATCH_OBSERVED
-from wairu.sessions.coding_receipts import editor_handoff_result, valid_editor_patch_offer
+from wairu.sessions.coding_receipts import (
+    matches_editor_handoff_result,
+    valid_editor_patch_offer,
+    valid_single_editor_offer,
+)
 from wairu.sessions.journal import SessionJournal, default_journal
 from wairu.sessions.managed_jobs import MANAGED_ADOPTED, START_MANAGED_JOB
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS
@@ -200,6 +204,8 @@ def verify_effect_link(event, link):
         name = _check_proposal(calls, wire, link["tool"])
         predecessors = _check_predecessors(event, link, wire)
         handoff = _editor_handoff(name, body, predecessors.get("approval_sequence"))
+        if handoff and "versioned" in handoff:
+            return {**link, "disposition": "Versioned editor apply offered"}
         return {**link, "disposition": "Editor handoff offered" if handoff else "Invocation start observed"}
 
     result = body.get("result")
@@ -217,11 +223,15 @@ def verify_effect_link(event, link):
               "disposition": "Succeeded" if link["kind"] == "effect.succeeded" else "Failed"}
     approval = predecessors.get("approval_sequence")
     if offer := _editor_handoff(name, predecessors.get("effect_sequence"), approval):
-        confirmed = result.get("success")
-        if type(confirmed) is not bool or result != editor_handoff_result(wire, name, approval, offer, confirmed):
+        if not matches_editor_handoff_result(result, name, approval, offer):
             raise ValueError("Tool link does not match the editor handoff acknowledgment")
-        if not confirmed:
+        if result.get("error_code") == "stale_target":
+            detail["disposition"] = "Editor reported a revision conflict"
+        elif not result["success"]:
             detail["disposition"] = "Editor declined the reviewed edit"
+        elif "versioned" in offer:
+            detail["disposition"] = ("Versioned partial edit verified" if offer.get("failed_edits")
+                                     else "Versioned editor apply verified")
         elif name == PATCH_FILES:
             detail["disposition"] = "Editor acknowledged the saved patch"
         elif offer["failed_edits"]:
@@ -280,14 +290,8 @@ def _editor_handoff(name, effect, approval):
         if set(proof) != {"editor_handoff"} or not valid_editor_patch_offer(offer, approval):
             raise ValueError("Tool link does not identify the approved editor patch")
         return offer
-    file = approval.get("file") if approval else None
-    if (
-        name not in MUTATING_FILE_TOOLS or set(proof) != {"editor_handoff"}
-        or not isinstance(offer, dict) or set(offer) != {"request_id", "failed_edits"}
-        or type(offer["failed_edits"]) is not int or offer["failed_edits"] < 0
-        or not isinstance(offer["request_id"], str) or not approval or offer["request_id"] != approval.get("request_id")
-        or not isinstance(file, dict) or not isinstance(file.get("path"), str) or not isinstance(file.get("after"), str)
-    ):
+    if (name not in MUTATING_FILE_TOOLS or set(proof) != {"editor_handoff"}
+            or not valid_single_editor_offer(offer, approval)):
         raise ValueError("Tool link does not identify an approved editor handoff")
     return offer
 

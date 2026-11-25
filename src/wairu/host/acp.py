@@ -72,6 +72,12 @@ from wairu.sessions.background_questions import background_answer_text, next_bac
 from wairu.sessions.coding_archive import describe_archive, inspect_archive
 from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn, pending_interactive
 from wairu.sessions.conversation_index import conversation_parent
+from wairu.sessions.editor_edit import (
+    EDITOR_APPLY_CAPABILITY,
+    EDITOR_APPLY_METHOD,
+    EDITOR_APPLY_VERSION,
+    EDITOR_EDIT_CONFLICT,
+)
 from wairu.sessions.foreground_goals import ForegroundGoalDriver, format_goal_driver
 from wairu.sessions.journal import JournalConflict, contract_digest, default_journal
 from wairu.sessions.live_response import VisibleResponse
@@ -183,13 +189,15 @@ class EditorTurn:
             return "handoff" if self.requires_editor_edit_handoff else "buffer"
         return None
 
-    def __init__(self, connection, session_id, workspace, read_buffer, *, elicit_form=False, edit_handoff=False):
+    def __init__(self, connection, session_id, workspace, read_buffer, *, elicit_form=False, edit_handoff=False,
+                 versioned_edit=False):
         self.connection = connection
         self.session_id = session_id
         self.workspace = workspace
         self.read_buffer = read_buffer
         self.elicit_form = elicit_form
         self.requires_editor_edit_handoff = edit_handoff
+        self.versioned_edit = versioned_edit
         self.receipts = None
         self.trace = None
         self.cancel_id = None
@@ -451,7 +459,10 @@ class EditorTurn:
                 details += "\n" + preview.diff
             locations = [ToolCallLocation(path=preview.path)] if preview else None
         if preview and self.receipts.opened.get("editor_edit_handoff"):
-            details += "\n\nReview the proposed change. Wairu will ask you to apply and save it after approval."
+            if self.versioned_edit:
+                details += "\n\nReview the proposed change. An approved edit can be applied by the editor."
+            else:
+                details += "\n\nReview the proposed change. Wairu will ask you to apply and save it after approval."
         if len(details.encode()) > _REVIEW_BYTES:
             return False
         try:
@@ -571,11 +582,52 @@ class EditorTurn:
             return "Workspace file changed after approval"
         return None
 
-    async def confirm_editor_edit(self, request):
+    async def confirm_editor_edit(self, request, *, versioned=None):
         if not self.read_buffer:
             raise UnsettledTurn("editor_handoff_pending", "Reopen this turn in an editor with ACP file-read support.")
         files = request.get("files")
         targets = files or [request["file"]]
+        if any(not Path(file["path"]).is_relative_to(self.workspace) for file in targets):
+            raise UnsettledTurn("editor_handoff_changed", "The approved edit target is outside the ACP workspace.")
+        if versioned is None:
+            if not await self._request_saved_edit(request, files, targets):
+                return False
+        elif await self._apply_reviewed_edit(request, targets, versioned) == EDITOR_EDIT_CONFLICT:
+            return EDITOR_EDIT_CONFLICT
+
+        if files:
+            if problem := await self.check_editor_patch(files, "after"):
+                raise UnsettledTurn("editor_handoff_unverified", f"{problem} The handoff still needs every reviewed file state.")
+            return True
+        file = targets[0]
+        try:
+            resolved = await asyncio.to_thread(Path(file["path"]).resolve)
+        except (OSError, RuntimeError):
+            raise UnsettledTurn("editor_handoff_changed", "The approved edit target cannot be resolved.") from None
+        if str(resolved) != file["path"] or not resolved.is_relative_to(self.workspace):
+            raise UnsettledTurn("editor_handoff_changed", "The approved edit target changed before verification.")
+        if problem := await self._compare_editor_file(file["path"], file["after"]):
+            raise UnsettledTurn("editor_handoff_unverified", f"{problem} The handoff still needs the saved reviewed bytes.")
+        return True
+
+    async def _apply_reviewed_edit(self, request, files, operation):
+        if not self.versioned_edit:
+            raise UnsettledTurn("editor_handoff_pending", "Reopen this edit in an ACP editor that supports versioned apply.")
+        ident = request["request_id"]
+        params = {"sessionId": self.session_id, "requestId": ident,
+                  "toolCallId": _tool_id(request["turn_id"], request["step"], request["call_id"]),
+                  "files": [{**file, "text": text} for file, text in zip(files, operation["texts"], strict=True)]}
+        try:
+            await self.sync_tools()
+            reply = await asyncio.wait_for(self.connection.ext_method(EDITOR_APPLY_METHOD, params), timeout=30)
+        except (OSError, RequestError, ValueError, TimeoutError) as exc:
+            raise UnsettledTurn("editor_handoff_pending", "The versioned edit result is pending. Resume to check the same edit.") from exc
+        if (not isinstance(reply, dict) or reply.get("requestId") != ident
+                or reply.get("outcome") not in ("applied", "already_applied", EDITOR_EDIT_CONFLICT)):
+            raise UnsettledTurn("editor_handoff_pending", "The editor did not confirm the versioned edit request.")
+        return reply["outcome"]
+
+    async def _request_saved_edit(self, request, files, targets):
         identifier = _tool_id(request["turn_id"], request["step"], request["call_id"])
         subject = "patch" if files else "edit"
         details = (f"Apply the reviewed {subject} in the editor, save the files, then choose Verify saved {subject}. "
@@ -610,19 +662,6 @@ class EditorTurn:
             return False
         if decision.outcome.option_id != "verify-saved":
             raise UnsettledTurn("editor_handoff_pending", f"Choose Verify saved {subject} after saving the reviewed change.")
-        if files:
-            if problem := await self.check_editor_patch(files, "after"):
-                raise UnsettledTurn("editor_handoff_unverified", f"{problem} The handoff still needs every reviewed file state.")
-            return True
-        file = targets[0]
-        try:
-            resolved = await asyncio.to_thread(Path(file["path"]).resolve)
-        except (OSError, RuntimeError):
-            raise UnsettledTurn("editor_handoff_changed", "The approved edit target cannot be resolved.") from None
-        if str(resolved) != file["path"] or not resolved.is_relative_to(self.workspace):
-            raise UnsettledTurn("editor_handoff_changed", "The approved edit target changed before verification.")
-        if problem := await self._compare_editor_file(file["path"], file["after"]):
-            raise UnsettledTurn("editor_handoff_unverified", f"{problem} The handoff still needs the saved reviewed bytes.")
         return True
 
     def error(self, text):
@@ -644,6 +683,7 @@ class WairuAcp:
         self.host = HostService(self.journal, self.workspace, config_path=config)
         self.initialized = False
         self.read_buffer = False
+        self.versioned_edit = False
         self.elicit_form = False
         self.sessions = set()
         self.loading = set()
@@ -666,6 +706,9 @@ class WairuAcp:
         self.initialized = True
         fs = client_capabilities.fs if client_capabilities else None
         self.read_buffer = bool(fs and fs.read_text_file)
+        metadata = (client_capabilities.field_meta or {}) if client_capabilities else {}
+        version = metadata.get(EDITOR_APPLY_CAPABILITY)
+        self.versioned_edit = self.read_buffer and type(version) is int and version == EDITOR_APPLY_VERSION
         elicitation = client_capabilities.elicitation if client_capabilities else None
         self.elicit_form = elicitation is not None and elicitation.form is not None
         session = client_capabilities.session if client_capabilities else None
@@ -677,6 +720,7 @@ class WairuAcp:
                                       load_session=True, prompt_capabilities=PromptCapabilities(
                                           image=True, embedded_context=True,
                                       ),
+                                      field_meta={EDITOR_APPLY_CAPABILITY: EDITOR_APPLY_VERSION} if self.versioned_edit else None,
                                   ),
                                   agent_info=Implementation(name="wairu", title="Wairu", version=__version__),
                                   field_meta={"wairu.dev/swarmControl": {
@@ -1217,7 +1261,7 @@ class WairuAcp:
         except ValueError as exc:
             raise _invalid(str(exc)) from exc
         bridge = EditorTurn(self.connection, session_id, self.workspace, self.read_buffer, elicit_form=self.elicit_form,
-                            edit_handoff=self.edit_handoff)
+                            edit_handoff=self.edit_handoff, versioned_edit=self.versioned_edit)
         self.active[session_id] = bridge
         session = None
         try:

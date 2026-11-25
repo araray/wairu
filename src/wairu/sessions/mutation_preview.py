@@ -23,7 +23,7 @@ import json
 import logging
 import os
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
@@ -70,6 +70,7 @@ class MutationPreview:
     proposed_revision: str | None = None
     failed_edits: int | None = None
     files: list[dict] | None = None
+    proposed_text: str | None = field(default=None, repr=False, compare=False)
 
 
 def mutation_target_path(
@@ -206,6 +207,7 @@ def _preview_for(tool_name: str, target: Path, arguments: dict[str, Any]) -> Mut
         revision=revision,
         proposed_revision=byte_revision(proposed.encode("utf-8")),
         failed_edits=failed_edits,
+        proposed_text=proposed,
     )
 
 

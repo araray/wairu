@@ -89,6 +89,7 @@ from wairu.sessions.context_window import (
     elision_marker,
 )
 from wairu.sessions.deferred_tools import EAGER_CODING_TOOLS, FIND_TOOLS, DeferredTools, tool_schema_budget_from_config
+from wairu.sessions.editor_edit import EDITOR_EDIT_CONFLICT, prepare_editor_apply
 from wairu.sessions.editor_line_reader import (
     EDITOR_READER_VERSION,
     READ_EDITOR_TOOL,
@@ -4673,6 +4674,11 @@ class ToolDispatcher:
                 request = receipts.requests[key]
                 offer = {"request_id": request["request_id"],
                          **({"files": preview.files} if batch is not None else {"failed_edits": preview.failed_edits or 0})}
+                if getattr(self.program_editor, "versioned_edit", False) is True:
+                    texts = ([file.after.decode() if file.after is not None else None for file in plan]
+                             if batch is not None else [preview.proposed_text])
+                    if operation := await asyncio.to_thread(prepare_editor_apply, texts):
+                        offer["versioned"] = operation
                 await receipts.add_call("effect.started", step, call["id"], call_id=call["id"],
                                         proof={"editor_handoff": offer})
                 if recorder:
@@ -4942,6 +4948,7 @@ class ToolDispatcher:
         if self.editor_handoff is None:
             raise UnsettledTurn("editor_handoff_pending", "Resume the reviewed edit from an ACP editor")
         request = receipts.requests[receipts.call_key(step, call["id"])]
+        patch = None
         if call["name"] == PATCH_FILES:
             patch = bound_patch(definition)
             try:
@@ -4950,14 +4957,15 @@ class ToolDispatcher:
                 scoped = False
             if not scoped:
                 raise UnsettledTurn("editor_handoff_changed", "The approved patch paths changed or left the editor workspace")
-            confirmed = await self.editor_handoff(request)
-            if confirmed and not await asyncio.to_thread(patch.confirm_saved, offer["files"]):
-                raise UnsettledTurn("editor_handoff_unverified", "The saved patch paths or permissions differ from the reviewed images")
-            return editor_handoff_result(call["id"], call["name"], request, offer, confirmed)
-        target = mutation_target_path(call["name"], call["arguments"], definition=definition) if local_edit(definition) else None
-        if target != request["file"]["path"]:
-            raise UnsettledTurn("editor_handoff_changed", "The approved editor edit target is no longer in scope")
-        confirmed = await self.editor_handoff(request)
+        else:
+            target = mutation_target_path(call["name"], call["arguments"], definition=definition) if local_edit(definition) else None
+            if target != request["file"]["path"]:
+                raise UnsettledTurn("editor_handoff_changed", "The approved editor edit target is no longer in scope")
+        confirmed = await self.editor_handoff(request, **({"versioned": offer["versioned"]} if "versioned" in offer else {}))
+        if confirmed == EDITOR_EDIT_CONFLICT:
+            return editor_handoff_result(call["id"], call["name"], request, offer, False, conflict=True)
+        if confirmed and patch is not None and not await asyncio.to_thread(patch.confirm_saved, offer["files"]):
+            raise UnsettledTurn("editor_handoff_unverified", "The saved patch paths or permissions differ from the reviewed images")
         return editor_handoff_result(call["id"], call["name"], request, offer, confirmed)
 
     @staticmethod

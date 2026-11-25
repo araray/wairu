@@ -41,7 +41,9 @@ from tests.integration.test_interactive_coding import workspace as coding_worksp
 from wairu.host.client import connect_host
 from wairu.host.protocol import HostError
 from wairu.host.service import HostService
+from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive
+from wairu.sessions.editor_edit import EDITOR_APPLY_CAPABILITY, EDITOR_APPLY_METHOD
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.trace import inspect_trace
 from wairu.sessions.trace_export import export_shareable_trace
@@ -177,26 +179,82 @@ class PatchHandoffClient(EditorClient):
             raise acp.RequestError.resource_not_found(path) from exc
 
 
+class VersionedEditClient(PatchHandoffClient):
+    def __init__(self, workspace, *, hold_apply=False, hold_reply=False, operations=None):
+        super().__init__(workspace)
+        self.operations = {} if operations is None else operations
+        self.apply_calls = []
+        self.apply_ready, self.apply_now, self.applied = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        if not hold_apply:
+            self.apply_now.set()
+        self.hold_reply = hold_reply
+
+    async def ext_method(self, method, params):
+        assert method == EDITOR_APPLY_METHOD
+        ident = params["requestId"]
+        self.apply_calls.append(params)
+        if ident in self.operations:
+            assert self.operations[ident] == params
+            return {"requestId": ident, "outcome": "already_applied"}
+        assert any(review.tool_call_id == params["toolCallId"] for review in self.permissions)
+        self.apply_ready.set()
+        await self.apply_now.wait()
+        outcome = await asyncio.to_thread(self._compare_and_install, params)
+        if outcome == "applied":
+            self.applied.set()
+            if self.hold_reply:
+                await asyncio.Future()
+        return {"requestId": ident, "outcome": outcome}
+
+    def _compare_and_install(self, params):
+        # Compare every buffer before installing any of the fixture's images.
+        for file in params["files"]:
+            path = Path(file["path"])
+            assert path.is_relative_to(self.workspace) and path.resolve() == path
+            disk = path.read_bytes() if path.exists() else None
+            buffer = self.buffers.get(file["path"])
+            before = "absent" if disk is None else byte_revision(disk)
+            if before != file["before"] or (buffer is not None and byte_revision(buffer.encode()) != before):
+                return "conflict"
+            if disk is not None and "mode" in file and path.stat().st_mode & 0o7777 != file["mode"]:
+                return "conflict"
+            text = file["text"]
+            assert file["after"] == ("absent" if text is None else byte_revision(text.encode()))
+        for file in params["files"]:
+            path, text = Path(file["path"]), file["text"]
+            if text is None:
+                path.unlink()
+            else:
+                path.write_bytes(text.encode())
+                if (mode := file.get("post_mode", file.get("mode"))) is not None:
+                    path.chmod(mode)
+            self.buffers.pop(str(path), None)
+        self.operations[params["requestId"]] = params
+        return "applied"
+
+
 def _connection(workspace, client, *arguments):
     return acp.spawn_agent_process(client, sys.executable, "-c", _ENTRY, *arguments, cwd=workspace,
                                    env={**os.environ, "HOME": str(workspace)}, use_unstable_protocol=True)
 
 
-async def _initialize(connection, *, forms=False, notices=False):
+async def _initialize(connection, *, forms=False, notices=False, versioned=False):
     init = await asyncio.wait_for(connection.initialize(
         protocol_version=1, client_capabilities=schema.ClientCapabilities(
             fs=schema.FileSystemCapabilities(read_text_file=True),
             elicitation=schema.ElicitationCapabilities(form=schema.ElicitationFormCapabilities()) if forms else None,
             session=schema.ClientSessionCapabilities(notices=schema.NoticeCapabilities()) if notices else None,
+            field_meta={EDITOR_APPLY_CAPABILITY: 1} if versioned else None,
         ),
     ), timeout=10)
     assert init.protocol_version == 1 and init.agent_capabilities.load_session
     assert init.agent_capabilities.prompt_capabilities.image is True
     assert init.agent_capabilities.prompt_capabilities.embedded_context is True
+    assert (init.agent_capabilities.field_meta or {}).get(EDITOR_APPLY_CAPABILITY) == (1 if versioned else None)
 
 
-async def _new(connection, workspace, *, forms=False, notices=False):
-    await _initialize(connection, forms=forms, notices=notices)
+async def _new(connection, workspace, *, forms=False, notices=False, versioned=False):
+    await _initialize(connection, forms=forms, notices=notices, versioned=versioned)
     result = await connection.new_session(cwd=str(workspace), mcp_servers=[])
     return result.session_id
 
@@ -498,8 +556,6 @@ async def test_editor_dirty_buffer_is_checked_even_after_other_client_approves(w
 
 @pytest.mark.parametrize("dirty", [False, True], ids=["clean", "second-buffer-dirty"])
 async def test_acp_grouped_patch_compares_every_buffer_before_local_writes(workspace, dirty):
-    from wairu.plugins.text_edits import byte_revision
-
     first, second = workspace / "answer.py", workspace / "sibling.txt"
     second.write_bytes(b"old\r\n")
     patch = {"files": [{"path": target.name, "expected_revision": byte_revision(target.read_bytes()),
@@ -526,8 +582,104 @@ async def test_acp_grouped_patch_compares_every_buffer_before_local_writes(works
     assert second.read_bytes() == (b"old\r\n" if dirty else b"new\r\n")
 
 
+@pytest.mark.parametrize("conflict", (False, True), ids=("applied", "buffer-changed-after-approval"))
+async def test_acp_versioned_group_applies_one_reviewed_transaction(workspace, conflict):
+    first, second = workspace / "answer.py", workspace / "sibling.txt"
+    moved, obsolete = workspace / "moved.txt", workspace / "obsolete.txt"
+    second.write_bytes(b"first-old\r\nlast-old")
+    second.chmod(0o751)
+    obsolete.write_text("obsolete text\n")
+    spec = {"files": [
+        {"path": first.name, "expected_revision": byte_revision(first.read_bytes()),
+         "edits": [{"old": "value = 1", "new": "value = 2"}]},
+        {"path": second.name, "expected_revision": byte_revision(second.read_bytes()), "move_to": moved.name,
+         "edits": [{"old": "first-old", "new": "changed"}, {"old": "last-old", "new": "last-new"}]},
+        {"path": obsolete.name, "expected_revision": byte_revision(obsolete.read_bytes()), "delete": True},
+    ], "states": ["after"] * 4, "handoff": True}
+    if conflict:
+        spec["error"] = "The editor reported a revision conflict"
+    (workspace / "patch-group.json").write_text(json.dumps(spec))
+    trace_dir = workspace / "traces"
+    trace_dir.mkdir()
+    client = VersionedEditClient(workspace, hold_apply=True)
+    async with _connection(workspace, client, "--edit-handoff", "--trace-dir=traces") as (connection, _):
+        session_id = await _new(connection, workspace, versioned=True)
+        work = asyncio.create_task(_prompt(connection, session_id, PROMPT))
+        try:
+            await asyncio.wait_for(client.apply_ready.wait(), timeout=15)
+            turn = _turn(workspace, session_id)
+            [params] = client.apply_calls
+            assert turn.approvals["0/batch"]["approved"]
+            assert params["requestId"] == turn.requests["0/batch"]["request_id"] and params["sessionId"] == session_id
+            assert [file["text"] for file in params["files"]] == ["value = 2\n", "changed\r\nlast-new", None, None]
+            assert first.read_bytes() == b"value = 1\n" and second.read_bytes() == b"first-old\r\nlast-old"
+            assert not moved.exists() and obsolete.exists()
+            if conflict:
+                client.buffers[str(second)] = "new unsaved text"
+        finally:
+            client.apply_now.set()
+        outcome = await work
+    turn.load()
+    assert outcome.stop_reason == "end_turn" and len(client.permissions) == 1 and not client.handoffs
+    assert len(turn.effects) == len(turn.approvals) == len(turn.results) == 1
+    result = turn.results["0/batch"]["result"]
+    assert result["success"] is not conflict
+    assert first.read_bytes() == (b"value = 1\n" if conflict else b"value = 2\n")
+    assert len(client.operations) == (0 if conflict else 1)
+    if conflict:
+        assert not moved.exists() and obsolete.exists() and second.read_bytes() == b"first-old\r\nlast-old"
+        assert client.buffers[str(second)] == "new unsaved text" and result["error_code"] == "stale_target"
+    else:
+        assert not second.exists() and not obsolete.exists() and moved.read_bytes() == b"changed\r\nlast-new"
+        assert moved.stat().st_mode & 0o777 == 0o751
+    assert turn.status()["calls"][0]["editor_handoff"]["mode"] == "versioned"
+    capture = trace_dir / outcome.field_meta["wairu.dev/trace"]["file"]
+    rendered = format_timeline(inspect_timeline([capture], journal=turn.journal, workspace=str(workspace)))
+    assert "Versioned editor apply offered" in rendered
+    assert ("Editor reported a revision conflict" if conflict else "Versioned editor apply verified") in rendered
+    assert "last-new" not in capture.read_text()
+
+
+async def test_acp_versioned_edit_recovers_one_install_after_lost_reply(workspace):
+    (workspace / "acp-edit-handoff").touch()
+    client = VersionedEditClient(workspace, hold_reply=True)
+    async with _connection(workspace, client, "--edit-handoff") as (connection, process):
+        session_id = await _new(connection, workspace, versioned=True)
+        work = asyncio.create_task(_prompt(connection, session_id, PROMPT))
+        try:
+            await asyncio.wait_for(client.applied.wait(), timeout=15)
+            turn = _turn(workspace, session_id)
+            assert "1/patch_file" in turn.effects and "1/patch_file" not in turn.results
+            assert (workspace / "answer.py").read_bytes() == b"value = 2\n"
+            process.kill()
+            await process.wait()
+        finally:
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+
+    manual = PatchHandoffClient(workspace)
+    async with _connection(workspace, manual) as (connection, _):
+        await _initialize(connection)
+        await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        parked = await _prompt(connection, session_id, "resume")
+        assert parked.field_meta["wairu.dev/editorHandoff"] == "editor_handoff_pending"
+    assert not manual.permissions and not manual.handoffs
+
+    resumed = VersionedEditClient(workspace, operations=client.operations)
+    async with _connection(workspace, resumed) as (connection, _):
+        await _initialize(connection, versioned=True)
+        await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        outcome = await _prompt(connection, session_id, "resume")
+    assert outcome.field_meta["wairu.dev/turnId"] == turn.id
+    assert resumed.apply_calls == client.apply_calls and len(client.operations) == 1
+    assert not resumed.handoffs and len(resumed.permissions) == 1 and resumed.permissions[0].title == "run_command"
+    turn.load()
+    assert turn.results["1/patch_file"]["result"]["result"]["handoff"] == "editor_acknowledged"
+    assert turn.closed["response"] == "Verified the edit."
+    assert (workspace / "checks").read_text().splitlines() == ["file checked"]
+
+
 async def test_acp_reopens_one_grouped_handoff_until_every_saved_file_matches(workspace):
-    from wairu.plugins.text_edits import byte_revision
     from wairu.sessions.patch_undo import PatchUndo
 
     source, moved, obsolete = (workspace / name for name in ("answer.py", "moved.py", "obsolete.txt"))

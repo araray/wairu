@@ -7,6 +7,7 @@ import pytest
 
 from wairu.plugins.builtin.files import FilesPlugin
 from wairu.plugins.builtin.shell import ShellPlugin
+from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.coding_archive import _prefix
 from wairu.sessions.coding_receipts import (
     CodingReceipts,
@@ -14,10 +15,29 @@ from wairu.sessions.coding_receipts import (
     decide_interactive_approval,
     history_receipt,
     reconcile_edit,
+    valid_single_editor_offer,
 )
 from wairu.sessions.journal import JournalConflict, SessionJournal
 from wairu.sessions.mutation_preview import compute_mutation_preview
 from wairu.sessions.tool_dispatch import tool_outcome_ok
+
+
+def test_versioned_editor_offer_matches_the_approved_postimage(tmp_path):
+    request = {"approved": True, "request_id": "review", "file": {
+        "path": str(tmp_path / "file"), "before": "absent", "after": byte_revision(b"first\r\nlast"),
+    }}
+    offer = {"request_id": "review", "failed_edits": 0}
+    assert valid_single_editor_offer(offer, request)
+    versioned = {**offer, "versioned": {"version": 1, "texts": ["first\r\nlast"]}}
+    assert valid_single_editor_offer(versioned, request)
+    assert not valid_single_editor_offer(versioned, {**request, "file": {**request["file"], "before": None}})
+    for operation in (
+        {"version": 1, "texts": ["first\nlast"]},
+        {"version": 1, "texts": [None]},
+        {"version": 1, "texts": ["first\r\nlast", "extra"]},
+        {"version": True, "texts": ["first\r\nlast"]},
+    ):
+        assert not valid_single_editor_offer({**offer, "versioned": operation}, request)
 
 
 @pytest.mark.parametrize(

@@ -6328,9 +6328,9 @@ at launch. For sharing, use `wairu trace export FILE --profile shareable --outpu
 
 #### Hand approved file edits to the editor
 
-Add `--edit-handoff` to the `wairu acp` launch arguments. Each native file
-edit has two steps. First approve the proposed diff. Then apply it in the
-editor, save the exact reviewed file, and choose **Verify saved edit**.
+Add `--edit-handoff` to the `wairu acp` launch arguments. First approve the
+proposed diff. In the manual handoff, apply it in the editor, save the exact
+reviewed file, and choose **Verify saved edit**.
 Wairu verifies the saved bytes against both the editor buffer and the
 workspace file before reporting success to the model.
 
@@ -6348,6 +6348,57 @@ including intended absences and permission bits. For a removal, the editor's
 file-read response needs to report the path as missing. After an incomplete
 save or a reconnect, `resume` reopens the same reviewed patch. Shell commands
 still use their own approval flow.
+
+#### Apply reviewed edits with ACP version checks
+
+An editor that implements Wairu's versioned edit extension can apply an edit
+after the original approval. It compares the current editor and disk revisions
+with the approved input while it applies the change. If a buffer changes before
+apply, the editor can return a revision conflict and keep the draft. Wairu checks
+the saved post-images before continuing with model feedback. Enable this flow
+with `--edit-handoff`. Editors without the extension use the manual handoff.
+[ACP capability extensions](https://agentclientprotocol.com/protocol/v1/extensibility)
+
+For editor integrators, advertise `"wairu.dev/versionedEdit": 1` in
+`clientCapabilities._meta` and enable `fs.readTextFile`. Wairu echoes the
+version in `agentCapabilities._meta`. The agent sends the following extension
+request for an approved native file edit or grouped patch.
+
+```json
+{
+  "method": "_wairu.dev/applyReviewedEdit",
+  "params": {
+    "sessionId": "the ACP session ID",
+    "requestId": "the original approval request ID",
+    "toolCallId": "the reviewed ACP tool call ID",
+    "files": [
+      {
+        "path": "/absolute/workspace/path.py",
+        "before": "sha256:approved_input_digest",
+        "after": "sha256:approved_output_digest",
+        "text": "exact replacement text"
+      }
+    ]
+  }
+}
+```
+
+Revisions identify the exact UTF-8 bytes, including line endings and the final
+newline. `absent` identifies a missing file. A `null` replacement text requests
+an approved removal. A grouped manifest also carries `mode` and, where
+applicable, `post_mode` or `move_to`. A move supplies both its destination
+and source. Check paths, file modes, buffer revisions and replacement digests
+at the commit boundary. Check all members before updating the group and apply
+them in one editor transaction so a conflict cannot install a partial patch.
+
+Return `requestId` and an `outcome` of `applied` after saving, `already_applied`
+for a previously committed identical request, or `conflict` when the comparison
+prevents the transaction. Bind the result to the session, request ID and exact
+manifest. Preserve the committed result for repeat requests. After a disconnect,
+`resume` uses the original request and replacement text. Pending versioned
+edits require a compatible editor to resume. The replacement text is retained
+in the private turn journal. Requests over 4 MiB of JSON-encoded replacement
+text and edits inside coding programs use the manual handoff.
 
 #### Answer a recorded question from the editor
 

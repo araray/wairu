@@ -24,6 +24,7 @@ from wairu.sessions.coding_program_contract import (
     valid_profile,
 )
 from wairu.sessions.context_observation import valid_context_observation
+from wairu.sessions.editor_edit import valid_editor_apply
 from wairu.sessions.editor_line_reader import EDITOR_READER_VERSION, READ_EDITOR_TOOL
 from wairu.sessions.journal import (
     JournalConflict,
@@ -65,7 +66,7 @@ from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory,
 from wairu.sessions.tool_outcomes import (
     HOST_TOOL_REJECTION, HOST_TOOL_VALIDATION_POLICY,
     REPEATED_TOOL_FAILURE_POLICY, TOOL_REJECTED, TOOL_STALLED, TOOL_STALL_MESSAGE, failed_tool_round,
-    tool_error_summary,
+    tool_error_summary, tool_failure,
 )
 from wairu.sessions.tool_routes import ToolRoute
 
@@ -291,8 +292,12 @@ def reconcile_edit(
     }
 
 
-def editor_handoff_result(call_id, tool, request, offer, confirmed):
+def editor_handoff_result(call_id, tool, request, offer, confirmed, *, conflict=False):
     result = {"call_id": call_id, "tool_name": tool, "success": confirmed}
+    if conflict:
+        return {**result, **tool_failure(
+            "stale_target", "The editor reported a revision conflict. Re-read the affected files and propose a new edit",
+        )}
     if not confirmed:
         return {**result, "result": None, "error": "The editor declined to acknowledge the reviewed edit"}
     if tool == PATCH_FILES:
@@ -306,10 +311,31 @@ def editor_handoff_result(call_id, tool, request, offer, confirmed):
 
 
 def valid_editor_patch_offer(offer, approval):
-    return (isinstance(offer, dict) and set(offer) == {"request_id", "files"}
+    return (isinstance(offer, dict) and set(offer) - {"versioned"} == {"request_id", "files"}
             and isinstance(approval, dict) and approval.get("approved") is True
             and isinstance(offer["request_id"], str) and offer["request_id"] == approval.get("request_id")
-            and valid_patch_manifest(offer["files"]) and approval.get("files") == offer["files"])
+            and valid_patch_manifest(offer["files"]) and approval.get("files") == offer["files"]
+            and ("versioned" not in offer or valid_editor_apply(offer["versioned"], offer["files"])))
+
+
+def valid_single_editor_offer(offer, approval):
+    file = approval.get("file") if isinstance(approval, dict) else None
+    return (isinstance(offer, dict) and set(offer) - {"versioned"} == {"request_id", "failed_edits"}
+            and type(offer["failed_edits"]) is int and offer["failed_edits"] >= 0
+            and isinstance(offer["request_id"], str) and isinstance(file, dict)
+            and approval.get("approved") is True and offer["request_id"] == approval.get("request_id")
+            and isinstance(file.get("path"), str) and Path(file["path"]).is_absolute()
+            and isinstance(file.get("after"), str) and file["after"].startswith("sha256:")
+            and _valid_digest(file["after"][len("sha256:"):])
+            and ("versioned" not in offer or valid_editor_apply(offer["versioned"], [file])))
+
+
+def matches_editor_handoff_result(result, tool, request, offer):
+    confirmed = result.get("success")
+    if type(confirmed) is not bool:
+        return False
+    conflict = "versioned" in offer and not confirmed
+    return result == editor_handoff_result(result["call_id"], tool, request, offer, confirmed, conflict=conflict)
 
 
 class CodingReceipts(JournalWriter):
@@ -1104,7 +1130,6 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Recorded local edit lacks its editor handoff")
             if isinstance(proof, dict) and "editor_handoff" in proof:
                 offer = proof["editor_handoff"]
-                file = request.get("file") or {}
                 approval = self.approvals.get(key)
                 if (
                     not self.opened.get("editor_edit_handoff") or key in self.effects or key in self.results
@@ -1120,13 +1145,8 @@ class CodingReceipts(JournalWriter):
                         or offer["files"] != request.get("files") or not self.allows_patch_targets(offer["files"])
                         or len(calls) != 1 or calls[0]["id"] != body["call_id"] or calls[0]["name"] != PATCH_FILES):
                         raise ValueError("Invalid recorded editor patch handoff")
-                elif (
-                    set(offer) != {"request_id", "failed_edits"} or request.get("tool") not in MUTATING_FILE_TOOLS
-                    or not isinstance(file, dict) or not isinstance(file.get("path"), str) or not Path(file["path"]).is_absolute()
-                    or not isinstance(file.get("after"), str) or not file["after"].startswith("sha256:")
-                    or not _valid_digest(file["after"][len("sha256:"):])
-                    or (type(offer["failed_edits"]) is not int or offer["failed_edits"] < 0)
-                ):
+                elif (request.get("tool") not in MUTATING_FILE_TOOLS or approval.get("file") != request.get("file")
+                      or not valid_single_editor_offer(offer, approval)):
                     raise ValueError("Invalid recorded editor handoff")
             if isinstance(proof, dict) and "swarm" in proof:
                 effect = proof["swarm"]
@@ -1315,8 +1335,7 @@ class CodingReceipts(JournalWriter):
                 request = self.requests[key]
                 if (
                     key in self.results or body.get("pending") is not None or body.get("executed") is not True
-                    or type(result.get("success")) is not bool
-                    or result != editor_handoff_result(result["call_id"], request["tool"], request, offer, result["success"])
+                    or not matches_editor_handoff_result(result, request["tool"], request, offer)
                 ):
                     raise ValueError("Invalid recorded editor handoff result")
             if key in self.questions:
@@ -2103,6 +2122,8 @@ class CodingReceipts(JournalWriter):
                 if offer := proof.get("editor_handoff"):
                     item["editor_handoff"] = {"request_id": offer["request_id"],
                                               "state": "settled" if key in self.results else "awaiting_acknowledgment"}
+                    if "versioned" in offer:
+                        item["editor_handoff"]["mode"] = "versioned"
                 saved = self.results.get(key, {})
                 if "shell_completion" in saved:
                     item["shell_completion"] = {
