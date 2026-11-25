@@ -6,6 +6,7 @@ import multiprocessing
 import os
 import re
 import shlex
+import subprocess
 import sys
 from base64 import b64decode
 from datetime import datetime, timedelta, timezone
@@ -338,6 +339,9 @@ def _interactive_host(root, command, prompt, cut, reached, output):
 
         async def prompt_async(self, label):
             if scoped_output and label.startswith("Approve run_command"):
+                if cut == "approval":
+                    reached.set()
+                    await asyncio.Event().wait()
                 return "yes"
             return next(self.prompts)
 
@@ -665,9 +669,14 @@ def test_only_the_next_turn_refreshes_admitted_workspace_guidance(workspace, mon
 
 
 @pytest.mark.parametrize(
-    ("artifact_available", "automatic"), [(True, False), (False, False), (True, True), (False, True)],
+    ("artifact_available", "automatic", "pending_approval"), [
+        (True, False, False), (False, False, False), (True, True, False), (False, True, False),
+        (True, True, True),
+    ],
 )
-def test_history_handoff_and_scoped_output_replay_together(workspace, monkeypatch, artifact_available, automatic):
+def test_history_handoff_and_scoped_output_replay_together(
+    workspace, monkeypatch, artifact_available, automatic, pending_approval,
+):
     from inspect import signature
 
     from llmcore.api import LLMCore
@@ -683,7 +692,17 @@ def test_history_handoff_and_scoped_output_replay_together(workspace, monkeypatc
     repo = outer / "checkout"
     workspace = repo / "packages" / "client"
     workspace.mkdir(parents=True)
-    (repo / ".git").mkdir()
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=Wairu fixture", "-c", "user.email=fixture@example.invalid", *args],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    if pending_approval:
+        git("init", "-q")
+    else:
+        (repo / ".git").mkdir()
     (outer / "AGENTS.md").write_text("Outside the checkout boundary.")
     (repo / "AGENTS.md").write_text("Root rule: retain verified results.")
     (workspace.parent / "AGENTS.md").write_text("Package rule: retain the verifier log.")
@@ -737,18 +756,53 @@ def test_history_handoff_and_scoped_output_replay_together(workspace, monkeypatc
     captures = workspace / "captures"
     captures.mkdir()
     profile = ["run", "--engine", "lite", "--no-tui", "--trace-dir", str(captures), "--trace-context"]
+    prompt = "Verify the output and recover the exact bytes."
+    start = [*profile, "--record-turns", "--session", "owner"]
+    approval_turn, prior_captures = None, set()
+    if pending_approval:
+        git("add", "AGENTS.md", "packages/AGENTS.md", "packages/client/AGENTS.md", "packages/client/WAIRU.md")
+        git("commit", "-qm", "Original workspace guidance")
+        original_revision = git("rev-parse", "HEAD")
+        process, reached, output = _start(workspace, start, prompt=prompt, cut="approval")
+        try:
+            _eventually(process, output, reached.is_set)
+        finally:
+            _stop(process, output)
+        prior_captures = set(captures.glob("*.jsonl"))
+        [approval_capture] = prior_captures
+        approval_turn = inspect_trace(approval_capture)["turn_id"]
+        [pending] = _command(["turn", "show", approval_turn])["pending_approvals"]
+        assert pending["tool"] == "run_command" and pending["step"] == 0
+        assert not (workspace / "checks").exists() and not (workspace / "handlers").exists()
+        refinement.write_text("A newer client rule for the next prompt.")
+        git("commit", "-qam", "Update workspace guidance")
+        assert git("rev-parse", "HEAD^") == original_revision
+        decision = _command([
+            "turn", "decide", approval_turn, pending["request_id"], "allow", "--session", "owner",
+            "--at", str(pending["sequence"]),
+        ])
+        assert decision["reviewed_at"] == pending["sequence"]
+        start, prompt = [*profile, "--resume-turn", approval_turn], None
     process, reached, output = _start(
-        workspace, [*profile, "--record-turns", "--session", "owner"],
-        prompt="Verify the output and recover the exact bytes.", cut="feedback.compacted",
+        workspace, start, prompt=prompt, cut="feedback.compacted",
     )
     try:
         _eventually(process, output, reached.is_set)
     finally:
         _stop(process, output)
-    [first] = captures.glob("*.jsonl")
+    [first] = set(captures.glob("*.jsonl")) - prior_captures
     interrupted = inspect_trace(first)
     turn_id = interrupted["turn_id"]
     assert not interrupted["closed"]
+    if pending_approval:
+        assert turn_id == approval_turn
+        events = _command(["turn", "show", turn_id, "--events"])
+        requested, approved = [row for row in events if row["kind"].startswith("approval.")]
+        assert requested["seq"] == pending["sequence"] and approved["seq"] == decision["sequence"]
+        assert requested["body"]["request_id"] == approved["body"]["request_id"]
+        assert requested["body"]["arguments_sha256"] == contract_digest({
+            "command": shlex.join([sys.executable, "verifier.py"]),
+        })
     status = _command(["turn", "show", turn_id])
     assert status["last_context_preflight"]["compacted_feedback"]
     from wairu.repl.context_recovery import inspect_context_recovery
