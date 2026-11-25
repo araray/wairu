@@ -27,6 +27,7 @@ from tests.integration.test_interactive_coding import (
     PROMPT,
     QUESTION_PROMPT,
     QUESTION_TEXT,
+    QUEUED_IMAGE,
     _eventually,
     _interactive_host,
     _question_profile,
@@ -59,7 +60,7 @@ def _run_acp():
     options = sys.argv[1:]
     command = ["acp", *(option for option in options if option.startswith("--"))]
     crash = next((option for option in options if not option.startswith("--")), None)
-    cuts = {"background-admitted", "submission-admitted", "provider-feedback", "response-saved/1",
+    cuts = {"background-admitted", "submission-admitted", "provider-feedback", "response-saved/0", "response-saved/1",
             "shell-before-receipt", "fork", "model"}
     reached = ReachedBoundary() if crash in cuts else Event()
     if Path("earlier-editor-catalog").exists():
@@ -188,6 +189,7 @@ async def _initialize(connection, *, forms=False, notices=False):
         ),
     ), timeout=10)
     assert init.protocol_version == 1 and init.agent_capabilities.load_session
+    assert init.agent_capabilities.prompt_capabilities.image is True
 
 
 async def _new(connection, workspace, *, forms=False, notices=False):
@@ -232,6 +234,62 @@ def _turn(workspace, session_id):
 
 def _messages(client, kind):
     return "".join(update.content.text for _, update in client.updates if update.session_update == kind)
+
+
+async def test_acp_records_image_bytes_and_recovers_the_same_turn(workspace):
+    (workspace / "queued-image-vision").touch()
+    image = schema.ImageContentBlock(mime_type="image/png", data=QUEUED_IMAGE, uri="https://unused.invalid/example.png")
+    async with _connection(workspace, EditorClient(workspace), "response-saved/0") as (connection, process):
+        session_id = await _new(connection, workspace)
+        work = asyncio.create_task(connection.prompt(session_id, [schema.TextContentBlock(text=LOCAL_DRAFT), image]))
+        try:
+            await _wait_for_cut(work, workspace / "editor-response-saved-0")
+            turn = _turn(workspace, session_id)
+            assert turn.inflight == 0 and turn.closed is None
+            assert turn.opened["display_prompt"] == LOCAL_DRAFT
+            assert turn.opened["options"]["require_attachments"] is True
+            assert turn.opened["options"]["attachments"] == [{"data": QUEUED_IMAGE, "media_type": "image/png"}]
+            process.kill()
+            await process.wait()
+        finally:
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+
+    resumed = EditorClient(workspace)
+    async with _connection(workspace, resumed) as (connection, _):
+        await _initialize(connection)
+        await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
+        result = await _prompt(connection, session_id, "resume")
+        assert result.field_meta["wairu.dev/turnId"] == turn.id
+        assert (workspace / "owner-prompts").read_text().splitlines() == [LOCAL_DRAFT]
+        assert "Local draft completed." in _messages(resumed, "agent_message_chunk")
+        assert _messages(resumed, "user_message_chunk") == LOCAL_DRAFT
+        result = await _prompt(connection, session_id, FRESH_ATTACHED)
+        assert result.stop_reason == "end_turn"
+    turn.load()
+    assert turn.closed["response"] == "Local draft completed." and 0 in turn.reconciled_attempts
+    assert (workspace / "owner-prompts").read_text().splitlines() == [LOCAL_DRAFT, FRESH_ATTACHED]
+
+
+async def test_acp_rejects_invalid_attachments_and_incompatible_routes_before_admission(workspace):
+    (workspace / "queued-image-vision").touch()
+    (workspace / "queued-image-unavailable").touch()
+    image = schema.ImageContentBlock(mime_type="image/png", data=QUEUED_IMAGE)
+    async with _connection(workspace, EditorClient(workspace)) as (connection, _):
+        session_id = await _new(connection, workspace)
+        for files, error in (
+            ([image.model_copy(update={"data": "not base64"})], "valid base64"),
+            ([image.model_copy(update={"mime_type": "image/jpeg"})], "offered media type"),
+            ([image] * 9, "at most 8"),
+            ([schema.TextContentBlock(text="/plan"), image], "commands separately"),
+            ([image], "known vision support"),
+        ):
+            with pytest.raises(acp.RequestError) as rejected:
+                await asyncio.wait_for(connection.prompt(session_id, files), timeout=20)
+            assert rejected.value.code == -32602 and error in rejected.value.data["message"]
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    assert not journal.streams(str(workspace), "coding")
+    assert not (workspace / "owner-prompts").exists() and not (workspace / "requests").exists()
 
 
 def _background_profile(workspace):

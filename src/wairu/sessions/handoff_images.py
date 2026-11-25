@@ -112,7 +112,7 @@ def encode_draft_image(data, *, expected_type=None):
         raise ValueError("Choose a nonempty image up to 20 MiB")
     mime = _draft_image_type(data)
     if expected_type is not None and expected_type != mime:
-        raise ValueError("The clipboard bytes do not match the offered image type. Copy the image again")
+        raise ValueError("The image bytes do not match the offered media type")
     return {"data": b64encode(data).decode("ascii"), "media_type": mime}
 
 

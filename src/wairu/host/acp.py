@@ -27,6 +27,7 @@ from acp.schema import (
     LoadSessionResponse,
     NewSessionResponse,
     PermissionOption,
+    PromptCapabilities,
     PromptResponse,
     SessionUpdateNotice,
     TextContentBlock,
@@ -71,6 +72,7 @@ from wairu.sessions.coding_archive import describe_archive, inspect_archive
 from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn, pending_interactive
 from wairu.sessions.conversation_index import conversation_parent
 from wairu.sessions.foreground_goals import ForegroundGoalDriver, format_goal_driver
+from wairu.sessions.handoff_images import MAX_IMAGES, encode_draft_image
 from wairu.sessions.journal import JournalConflict, contract_digest, default_journal
 from wairu.sessions.live_response import VisibleResponse
 from wairu.sessions.managed_jobs import START_MANAGED_JOB
@@ -91,16 +93,54 @@ from wairu.sessions.verified_goals import format_verified_goal, verified_goal_co
 
 _SESSION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
 _ACP_BUFFER = 16 * 1024 * 1024
+_ACP_IMAGE_BYTES = 10 * 1024 * 1024  # Leave room for base64 and JSON within the ACP frame.
 _REVIEW_BYTES = 128 * 1024
 _CHUNK_CHARS = 16 * 1024
 _BACKGROUND_PAGE_SIZE = 8
 _TURN_ID = re.compile(r"[a-f0-9]{32}")
 _EDITOR_APPROVAL_PENDING = "awaiting_editor_approval"
 _SWARM_REFRESH_SECONDS = 0.25
+_COMMANDS = {
+    "resume": "Resume a pending turn or run a queued answer or prompt",
+    "status": "Show offline provider diagnostics (/status providers [INSTANCE])",
+    "swarm": "Launch, inspect, stop, steer, or recover recorded swarm workers",
+    "council": "Read /council memo or stage a decision with /council plan",
+    "recovery": "Inspect an unsettled model request",
+    "retry-provider": "Authorize a resend at the reviewed turn and cursor",
+    "archive-review": "Inspect the verified-prefix archive and uncertain effects",
+    "archive": "Archive the reviewed turn and continue from its pre-turn history",
+    "questions": "Browse open background questions and queued answers",
+    "question": "Review a background question by its displayed address",
+    "answer": "Answer a recorded Wairu question",
+    "cancel": "Stop the recorded turn at its pending question",
+    "plan": "Enter read-only planning or review an exact plan revision",
+    "goal": "Track, run and verify an accepted worktree plan",
+    "todos": "Inspect recorded tasks and linked criterion evidence",
+    "jobs": "List, read, stop, or detach local jobs",
+}
 
 
 def _invalid(message):
     return RequestError.invalid_params({"message": message})
+
+
+def _prompt_images(blocks):
+    if len(blocks) > MAX_IMAGES:
+        raise ValueError(f"An ACP prompt can include at most {MAX_IMAGES} images")
+    limit = _ACP_IMAGE_BYTES
+    images = []
+    for block in blocks:
+        if len(block.data) > 4 * ((limit + 2) // 3):
+            raise ValueError("ACP prompt images exceed 10 MiB in total")
+        try:
+            data = b64decode(block.data, validate=True)
+        except ValueError:
+            raise ValueError("ACP image data must be valid base64") from None
+        if len(data) > limit:
+            raise ValueError("ACP prompt images exceed 10 MiB in total")
+        images.append(encode_draft_image(data, expected_type=block.mime_type.lower()))
+        limit -= len(data)
+    return images
 
 
 def _prompt_submission(receipt):
@@ -653,7 +693,9 @@ class WairuAcp:
             self.goal_notices = True
             self.inbox_monitor = asyncio.create_task(self._watch_inbox())
         return InitializeResponse(protocol_version=1,
-                                  agent_capabilities=AgentCapabilities(load_session=True),
+                                  agent_capabilities=AgentCapabilities(
+                                      load_session=True, prompt_capabilities=PromptCapabilities(image=True),
+                                  ),
                                   agent_info=Implementation(name="wairu", title="Wairu", version=__version__),
                                   field_meta={"wairu.dev/swarmControl": {
                                       action: "_" + method for method, action in SWARM_CONTROL_METHODS.items()
@@ -690,22 +732,7 @@ class WairuAcp:
 
     async def _command_palette(self, session_id):
         await self.connection.session_update(session_id, AvailableCommandsUpdate(available_commands=[
-            AvailableCommand(name="resume", description="Resume a pending turn or run a queued answer or prompt"),
-            AvailableCommand(name="status", description="Show offline provider diagnostics (/status providers [INSTANCE])"),
-            AvailableCommand(name="swarm", description="Launch, inspect, stop, steer, or recover recorded swarm workers"),
-            AvailableCommand(name="council", description="Read /council memo or stage a decision with /council plan"),
-            AvailableCommand(name="recovery", description="Inspect an unsettled model request"),
-            AvailableCommand(name="retry-provider", description="Authorize a resend at the reviewed turn and cursor"),
-            AvailableCommand(name="archive-review", description="Inspect the verified-prefix archive and uncertain effects"),
-            AvailableCommand(name="archive", description="Archive the reviewed turn and continue from its pre-turn history"),
-            AvailableCommand(name="questions", description="Browse open background questions and queued answers"),
-            AvailableCommand(name="question", description="Review a background question by its displayed address"),
-            AvailableCommand(name="answer", description="Answer a recorded Wairu question"),
-            AvailableCommand(name="cancel", description="Stop the recorded turn at its pending question"),
-            AvailableCommand(name="plan", description="Enter read-only planning or review an exact plan revision"),
-            AvailableCommand(name="goal", description="Track, run and verify an accepted worktree plan"),
-            AvailableCommand(name="todos", description="Inspect recorded tasks and linked criterion evidence"),
-            AvailableCommand(name="jobs", description="List, read, stop, or detach local jobs"),
+            AvailableCommand(name=name, description=description) for name, description in _COMMANDS.items()
         ]))
 
     async def new_session(self, cwd, additional_directories=None, mcp_servers=None, **kwargs):
@@ -1190,9 +1217,12 @@ class WairuAcp:
     async def prompt(self, session_id, prompt, **kwargs):
         if self.closing or session_id not in self.sessions or session_id in self.active:
             raise _invalid("Load or create an idle Wairu session before prompting")
-        if not prompt or any(item.type != "text" for item in prompt):
-            raise _invalid("This ACP profile accepts text prompts")
-        text = "\n".join(item.text for item in prompt)
+        if not prompt or any(item.type not in ("text", "image") for item in prompt):
+            raise _invalid("This ACP profile accepts text and inline image blocks")
+        text = "\n".join(item.text for item in prompt if item.type == "text")
+        image_blocks = [item for item in prompt if item.type == "image"]
+        if image_blocks and not text.strip():
+            text = "Describe the attached image." if len(image_blocks) == 1 else "Describe the attached images."
         from wairu.repl.command_input import is_credential_command
 
         if is_credential_command(text):
@@ -1208,6 +1238,11 @@ class WairuAcp:
         try:
             parts = text.split(maxsplit=2)
             command = parts[0]
+            if image_blocks:
+                if (command.startswith("/") and command[1:] in _COMMANDS) or text.strip() == "resume":
+                    raise _invalid("Send ACP commands separately from image prompts")
+                # Captions may begin with a bare command word. An image prompt is a fresh model turn.
+                command = ""
             name = command.removeprefix("/")
             swarm_task = False
             swarm_retry = None
@@ -1275,7 +1310,7 @@ class WairuAcp:
                     raise _invalid(str(exc)) from exc
                 await bridge.send_text(format_plan(view))
                 return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/plan": plan_address(view)})
-            if parts[:2] == ["/council", "memo"]:
+            if command == "/council" and parts[1:2] == ["memo"]:
                 from wairu.cli.commands.council import council_memo_command
 
                 try:
@@ -1284,7 +1319,7 @@ class WairuAcp:
                     raise _invalid(str(exc)) from exc
                 await bridge.send_text(text)
                 return PromptResponse(stop_reason="end_turn")
-            if parts[:2] == ["/council", "plan"]:
+            if command == "/council" and parts[1:2] == ["plan"]:
                 from wairu.cli.commands.council import council_plan_command, format_council_plan
 
                 try:
@@ -1389,15 +1424,28 @@ class WairuAcp:
                 generation = view["batches"][0]["generation"]
                 if options["generation"] != generation:
                     raise _invalid(f"The swarm is on generation {generation}. Inspect it with /swarm status {batch}.")
-            bridge.tools = self.replayed_tools.pop(session_id, {})
             opening = receipt.opened if receipt else {}
             if receipt and (editor_mode := opening.get("editor_patch") or receipt.program_editor_mode):
                 bridge.requires_editor_edit_handoff = editor_mode == "handoff"
+            images = None
+            if image_blocks:
+                try:
+                    images = await asyncio.to_thread(_prompt_images, image_blocks)
+                except ValueError as exc:
+                    raise _invalid(str(exc)) from exc
+                if bridge.cancel_id:
+                    return PromptResponse(stop_reason="cancelled")
             session = REPLSession(config_path=self.config, session_id=session_id, engine="lite", record_turns=True,
                                   resume_turn=receipt, provider=opening.get("provider"), model=opening.get("model"),
                                   persona=opening.get("persona"), router_enabled=False if receipt and receipt.pool else None,
                                   **self.trace_options)
             await session.initialize()
+            if images:
+                try:
+                    session.check_draft_image_route(text)
+                except ValueError as exc:
+                    raise _invalid(str(exc)) from exc
+            bridge.tools = self.replayed_tools.pop(session_id, {})
             session.attach_ui(bridge)
             if swarm_retry:
                 await session.recover_recorded_swarm(batch, expected_turn=pending, **options)
@@ -1411,7 +1459,8 @@ class WairuAcp:
                     raise _invalid("Enable background_questions in the original Wairu profile to resume this answer")
                 await session.accept_attached_prompt(bridge.followup)
             else:
-                await session._chat(text, **({"swarm_task": True} if swarm_task else {}))
+                await session._chat(text, **({"swarm_task": True} if swarm_task else {}),
+                                    **({"draft_images": images} if images else {}))
             return await self._finish_prompt(bridge)
         finally:
             try:

@@ -6221,8 +6221,8 @@ For example, add this entry to Zed's `agent_servers` settings and select
 }
 ```
 
-The ACP v1 profile accepts text prompts in recorded Lite. It streams visible
-text, presents tool status and asks for one-time permission with the native
+The ACP v1 profile accepts text and inline images in recorded Lite. It streams
+visible text, presents tool status and asks for one-time permission with the native
 proposal. For targeted file edits, Wairu compares the editor's current text
 with the approved disk revision before starting the effect. Save or
 reconcile an unsaved conflicting buffer before retrying. This check requires
@@ -6235,6 +6235,21 @@ old process left a turn pending, send `resume` in that session. An unanswered
 approval reopens the same request and diff. A recorded approval carries over,
 and a compatible editor still checks its active buffer before writing. Cancel
 uses the same durable stop and archive as the attached terminal. [Zed external agent configuration](https://zed.dev/docs/ai/external-agents#custom-agents)
+
+#### Attach screenshots from an ACP editor
+
+Choose a Wairu profile with a direct model that supports vision and attach
+an image in the editor's prompt. Wairu accepts PNG, JPEG, GIF and WebP, up to
+eight images and 10 MiB of decoded image data per prompt. Add text to say
+what to inspect. An image-only prompt asks the model to describe the image.
+Send ACP commands in their own prompts. [ACP image blocks](https://agentclientprotocol.com/protocol/v1/content#image-content)
+
+The image block must carry base64 data. Any source URI is ignored. Recorded
+Lite treats the images as required model input and retains their bytes in the
+private journal for recovery. After reopening a pending turn, send `resume`
+without reattaching the images. The editor's saved transcript replay shows
+the prompt text. If the configured route lacks vision support, choose a
+compatible Wairu profile before sending the attachment.
 
 #### Recover an unanswered model request
 
