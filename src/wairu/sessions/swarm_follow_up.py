@@ -69,7 +69,7 @@ def _settled_reviewer(journal, workspace, agent, *, jobs=None):
         batch, ordinal = member_ref(head)
         opening = operator_manifest(journal, workspace, batch)
     except (FileNotFoundError, ValueError):
-        raise ValueError("Use a saved background reviewer from this workspace") from None
+        raise ValueError("Use a saved background reviewer in this workspace") from None
     marker = opening["operator_submission"] if opening else None
     if jobs is not None and (
         jobs.workspace != workspace or not marker or not jobs.owns_swarm_review(batch, marker["sha256"])
