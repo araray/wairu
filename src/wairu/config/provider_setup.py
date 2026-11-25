@@ -20,7 +20,9 @@ from wairu.repl.model_catalog import MODEL_ID
 
 _NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
 _ENV = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_ADD_USAGE = "Use /provider add NAME BASE_URL MODEL [--key-env VARIABLE | --no-key] [--context TOKENS]."
+PROVIDER_PROTOCOLS = {"openai-chat": "OpenAI Chat Completions", "openai-responses": "OpenAI Responses"}
+_ADD_USAGE = ("Use /provider add NAME BASE_URL MODEL [--protocol openai-chat|openai-responses] "
+              "[--key-env VARIABLE | --no-key] [--context TOKENS].")
 
 
 @dataclass(frozen=True)
@@ -31,11 +33,13 @@ class ProviderSetup:
     env: str = ""
     requires_key: bool = True
     context: int | None = None
+    protocol: str = "openai-chat"
 
     def settings(self) -> dict[str, str | int]:
         settings: dict[str, str | int] = {
             "type": "vllm", "transport": "httpx", "base_url": self.url, "default_model": self.model,
             "api_key_env_var": self.env, "wairu_auth": "key" if self.requires_key else "none",
+            "responses_api": "always" if self.protocol == "openai-responses" else "never",
         }
         if self.context is not None:
             settings["fallback_context_length"] = self.context
@@ -90,8 +94,18 @@ def _guided_auth(value: str) -> tuple[bool, str]:
     return (False, "") if value == "-" else (True, _key_env(value))
 
 
+def _protocol(value: str) -> str:
+    if not value:
+        return "openai-chat"
+    if value not in PROVIDER_PROTOCOLS:
+        raise ValueError("Choose openai-chat or openai-responses.")
+    return value
+
+
 GUIDED_FIELDS = (
     ("Provider name", "Use letters, digits, hyphens or underscores.", _provider_name, ()),
+    ("API protocol", "Use openai-chat (default) or openai-responses.", _protocol,
+     tuple((label, value) for value, label in PROVIDER_PROTOCOLS.items())),
     ("Base URL", "Include the API path, such as /v1.", _base_url, ()),
     ("Default chat model", "Use the provider's exact model ID.", _chat_model, ()),
     ("Credential source", "Enter a variable name, - for no key, or leave blank for hidden key entry.", _guided_auth,
@@ -102,13 +116,13 @@ GUIDED_FIELDS = (
 
 
 def guided_setup(values) -> ProviderSetup:
-    name, url, model, (requires_key, env), context = values
-    return ProviderSetup(name, url, model, env, requires_key=requires_key, context=context)
+    name, protocol, url, model, (requires_key, env), context = values
+    return ProviderSetup(name, url, model, env, requires_key=requires_key, context=context, protocol=protocol)
 
 
 def describe_provider_setup(setup: ProviderSetup) -> str:
     key = setup.env or ("hidden key entry" if setup.requires_key else "no key")
-    return f"{setup.name}:{setup.model} · {setup.url} · {key}"
+    return f"{setup.name}:{setup.model} · {PROVIDER_PROTOCOLS[setup.protocol]} · {setup.url} · {key}"
 
 
 async def prompt_provider_setup() -> ProviderSetup | None:
@@ -148,10 +162,12 @@ def parse_provider_setup(parts) -> ProviderSetup:
     auth.add_argument("--key-env", default="")
     auth.add_argument("--no-key", action="store_true")
     parser.add_argument("--context", type=int)
+    parser.add_argument("--protocol", choices=PROVIDER_PROTOCOLS, default="openai-chat")
     options = parser.parse_args(parts)
     return ProviderSetup(
         _provider_name(options.name), _base_url(options.url), _chat_model(options.model),
         _key_env(options.key_env), requires_key=not options.no_key, context=_context_length(options.context),
+        protocol=options.protocol,
     )
 
 

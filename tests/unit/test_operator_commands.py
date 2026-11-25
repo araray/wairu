@@ -80,6 +80,12 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     )
     complete = REPLCommandHandler(session).registry.complete
     assert [text for text, _ in complete("/provider refresh op")] == ["/provider refresh openrouter"]
+    add = "/provider add lab https://gateway.example/v1 team/model --no-key"
+    assert [text for text, _ in complete(add + " --pro")] == [add + " --protocol"]
+    assert complete(add + " --protocol openai-r") == [(add + " --protocol openai-responses", "OpenAI Responses")]
+    assert not complete(add + " --key")
+    assert not complete(add + " fixture-private-key --pro")
+    assert not complete(add.replace("/v1", "/v1?token=fixture-private-key") + " --pro")
     assert [text for text, _ in complete("/auth session ot")] == ["/auth session other"]
     assert not complete("/auth add openrouter fixture-private-key")
     assert [text for text, _ in complete("/model openr")] == ["/model openrouter:"]

@@ -56,6 +56,31 @@ def _model_flags(session, context, providers, configured):
     return []
 
 
+def _provider_setup_options(context):
+    from wairu.config.provider_setup import PROVIDER_PROTOCOLS, parse_provider_setup
+
+    if len(context) < 4:
+        return []
+    flags = context[4:]
+    wants_protocol = flags[-1:] == ["--protocol"]
+    if flags[-1:] in (["--key-env"], ["--context"]):
+        return []
+    try:
+        parse_provider_setup(context[1:-1] if wants_protocol else context[1:])
+    except ValueError:
+        return []
+    if wants_protocol:
+        return list(PROVIDER_PROTOCOLS.items())
+    used = {flag.partition("=")[0] for flag in flags if flag.startswith("--")}
+    auth_flags = {"--key-env", "--no-key"}
+    return [(flag, hint) for flag, hint in (
+        ("--protocol", "Choose the gateway's API protocol"),
+        ("--key-env", "Use a named environment variable"),
+        ("--no-key", "Use an endpoint without authentication"),
+        ("--context", "Set the model's input window"),
+    ) if flag not in used and (flag not in auth_flags or not auth_flags & used)]
+
+
 def route_argument_completions(session, command, suffix):
     """Use only public provider definitions and already-loaded model metadata."""
     if command not in _ROUTE_COMMANDS or not callable(getattr(session, "get_session_info", None)):
@@ -69,7 +94,9 @@ def route_argument_completions(session, command, suffix):
     }
     providers = [name for name in route_candidates(session, configured=configured) if provider_instance_name(name) == name]
     loaded = set(client.get_available_providers()) if client is not None else set()
-    if ((command in {"provider", "login", "logout"} and not context)
+    if command == "provider" and context and context[0].casefold() == "add":
+        options = _provider_setup_options(context)
+    elif ((command in {"provider", "login", "logout"} and not context)
             or (command == "provider" and [word.casefold() for word in context] == ["refresh"])
             or (command == "auth" and context in (["add"], ["session"], ["remove"]))):
         reserved = {"add", "list", "pick", "refresh"} if command == "provider" and not context else set()

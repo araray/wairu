@@ -115,6 +115,7 @@ def provider_status(config_path=None, *, session=None, instance: str | None = No
             "configured": None if config_error else name in configured,
             "adapter": adapter,
             "adapter_registered": adapter_class is not None,
+            "responses_api": settings.get("responses_api"),
             "credential": settings.get("credential"),
             "loaded": None if loaded is None else name in loaded,
             "default_model": default_model,
@@ -156,6 +157,9 @@ def provider_status_rows(view: dict) -> list[tuple[str, str]]:
             adapter_label = "adapter unknown"
         credential = row["credential"] or "unknown"
         details = [adapter_label, configured, f"credentials: {credential}", loaded]
+        if protocol := {"never": "OpenAI Chat Completions", "always": "OpenAI Responses",
+                        "auto": "OpenAI API selected per request"}.get(row.get("responses_api")):
+            details.append(protocol)
         if row["model"]:
             details.append(row["model"])
             if card := row["model_card"]:

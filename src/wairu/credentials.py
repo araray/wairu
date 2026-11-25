@@ -414,6 +414,7 @@ def provider_inventory(session: Any, *, instance: str | None = None) -> dict[str
             "adapter": settings["type"],
             "default_model": model if isinstance(model := settings.get("default_model"), str) else None,
             "credential": sources[name][0] if name in sources else None,
+            "responses_api": policy if (policy := settings.get("responses_api")) in ("never", "auto", "always") else None,
         }
         for name, settings in entries.items()
     }

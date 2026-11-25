@@ -3929,8 +3929,13 @@ inspect the same entries, or `/provider openai` to select one directly.
 
 Add an OpenAI-compatible endpoint to the active TOML profile with
 `/provider add NAME BASE_URL MODEL`. Supply an HTTPS address or an HTTP
-loopback address and the provider's exact model ID. Select the new provider
-to open hidden key setup, or use `/auth add NAME` to save its key separately.
+loopback address and the provider's exact model ID. Guided setup offers
+**OpenAI Chat Completions** (the default) and **OpenAI Responses**. With a
+typed command, use `--protocol openai-responses` for a Responses gateway.
+Pass the API base such as `https://relay.example/v1`, leaving the operation
+path to llmcore. `/status providers NAME` shows the configured protocol.
+Select the new provider to open hidden key setup, or use `/auth add NAME`
+to save its key separately.
 Add `--key-env VARIABLE` to designate an exported key, or `--no-key` for an
 endpoint that accepts unauthenticated requests. Use `--context TOKENS` when
 the endpoint does not report its model's context window.
@@ -3938,6 +3943,8 @@ the endpoint does not report its model's context window.
 ```text
 /provider add research-gateway https://relay.example/v1 team/chat-model
 /provider research-gateway
+/provider add response-gateway https://relay.example/v1 team/reasoning-model --protocol openai-responses
+/provider response-gateway
 ```
 
 Type `/model` to choose a provider, a chat model and its supported reasoning

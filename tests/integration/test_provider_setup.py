@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from benchmarks import replacement
+from tests.integration.test_openai_responses_recovery import responses_completion
 from tests.integration.test_repl_route_picker import Script
 from wairu import credentials
 from wairu.config.provider_setup import _write_provider, parse_provider_setup
@@ -97,7 +98,7 @@ def test_guided_provider_setup_keeps_the_key_off_disk(tmp_path, monkeypatch, bac
     ), "--config", str(profile), "run", "--engine", "lite", "--provider", "offline-startup"]
     command.extend(["--tui-backend", "avui"] if backend == "avui" else ["--no-tui"])
     ready = b"Enter sends" if backend == "avui" else b"wairu ["
-    with replacement.serve(script) as base:
+    with replacement.serve(script, responses=responses_completion) as base:
         env, _ = replacement.configure("wairu", tmp_path, base)
         env.update(
             TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1",
@@ -110,6 +111,8 @@ def test_guided_provider_setup_keeps_the_key_off_disk(tmp_path, monkeypatch, bac
             peer.send(b"/provider add\r")
             peer.terminal(b"Provider name")
             peer.send(b"discarded\r")
+            peer.terminal(b"API protocol")
+            peer.send(b"\r")
             peer.terminal(b"Base URL")
             peer.send(b"\x1b" if backend == "avui" else b"\x03")
             peer.terminal(b"@ Tab files" if backend == "avui" else ready)
@@ -123,6 +126,10 @@ def test_guided_provider_setup_keeps_the_key_off_disk(tmp_path, monkeypatch, bac
                 peer.send(b"/provider add\r")
             peer.terminal(b"Provider name")
             peer.send(b"discovered\r")
+            peer.terminal(b"API protocol")
+            if backend == "avui":
+                peer.terminal(b"OpenAI Responses")
+            peer.send(b"\x1b[B\r" if backend == "avui" else b"\r")
             peer.terminal(b"Base URL")
             peer.send(f"{base}/v1\r".encode())
             peer.terminal(b"Default chat model")
@@ -153,17 +160,23 @@ def test_guided_provider_setup_keeps_the_key_off_disk(tmp_path, monkeypatch, bac
 
     providers = tomllib.loads(profile.read_text())["providers"]
     assert "discarded" not in providers
-    assert providers["discovered"] == {
+    expected = {
         "type": "vllm", "transport": "httpx", "base_url": f"{base}/v1", "default_model": "team/custom-chat",
         "api_key_env_var": "", "wairu_auth": "key",
+        "responses_api": "always" if backend == "avui" else "never",
     }
+    expected_path = "/v1/responses" if backend == "avui" else "/v1/chat/completions"
+    assert providers["discovered"] == expected
     assert authorizations == ["Bearer " + key.decode()]
     assert script.requests[0]["body"]["model"] == "team/custom-chat"
+    assert [request["path"] for request in script.requests] == [expected_path]
     assert all(key not in path.read_bytes() for path in tmp_path.rglob("*") if path.is_file() and not path.is_symlink())
 
 
-@pytest.mark.parametrize("backend", ["avui", "classic"])
-def test_installed_terminal_adds_an_endpoint_and_switches_without_losing_history(tmp_path, monkeypatch, backend):
+@pytest.mark.parametrize(("backend", "protocol"), [
+    ("avui", "openai-chat"), ("classic", "openai-chat"), ("avui", "openai-responses"),
+])
+def test_installed_terminal_adds_an_endpoint_and_switches_without_losing_history(tmp_path, monkeypatch, backend, protocol):
     if backend == "avui":
         pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
@@ -172,7 +185,25 @@ def test_installed_terminal_adds_an_endpoint_and_switches_without_losing_history
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
 
-    script = Script()
+    use_responses = protocol == "openai-responses"
+
+    class GatewayScript(Script):
+        def answer(self, body):
+            if use_responses and "input" in body:
+                outputs = [item for item in body["input"] if item.get("type") == "function_call_output"]
+                if not outputs:
+                    if not any(tool.get("name") == "read_file_lines" for tool in body.get("tools", ())):
+                        raise ValueError("Expected a native line-reading tool in the Responses request")
+                    return "read-source", "read_file_lines", {"path": "source.txt", "offset": 1, "limit": 1}
+                if len(outputs) != 1 or outputs[0].get("call_id") != "read-source" or (
+                    "local gateway fixture" not in str(outputs[0].get("output", ""))
+                ):
+                    raise ValueError("Expected verified local tool feedback on the same Responses route")
+                return "Wairu Responses tool round verified."
+            return super().answer(body)
+
+    script = GatewayScript()
+    (tmp_path / "source.txt").write_text("local gateway fixture\n")
     authorization = []
     gateway_account_headers = []
 
@@ -193,7 +224,8 @@ def test_installed_terminal_adds_an_endpoint_and_switches_without_losing_history
     authenticated = backend == "avui"
     auth_flags = "--key-env WAIRU_TEST_LAB_KEY" if authenticated else "--no-key"
     auth_header = "Bearer fixture-approved-endpoint-key" if authenticated else "Bearer EMPTY"
-    with replacement.serve(script) as base:
+    protocol_flag = f" --protocol {protocol}" if use_responses else ""
+    with replacement.serve(script, responses=responses_completion) as base:
         env, _ = replacement.configure("wairu", tmp_path, base)
         env.update(
             TERM="xterm-256color",
@@ -210,19 +242,23 @@ def test_installed_terminal_adds_an_endpoint_and_switches_without_losing_history
         before = tomllib.loads(profile.read_text())
         command = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--provider", "deepseek",
                    "--model", replacement.MODEL]
+        if use_responses:
+            command.append("--record-turns")
         extra = ["--tui-backend", "avui"] if backend == "avui" else ["--no-tui"]
         ready = b"Enter sends" if backend == "avui" else b"wairu ["
         with Peer([*command, *extra], env, tmp_path, 60, tmp_path / "terminal.log") as peer:
             peer.terminal(ready)
             peer.send(b"Remember the pineapple fixture.\r")
             peer.terminal(b"Wairu route verified.")
-            if backend != "avui":
+            if use_responses:
+                peer.terminal(b"turn 1")
+            elif backend != "avui":
                 peer.terminal(ready)
             peer.send(f"/provider add rejected {base}/gateway/v1?token={bad_secret} {model}\r".encode())
             peer.terminal(b"HTTP loopback address without URL credentials")
             if backend != "avui":
                 peer.terminal(ready)
-            peer.send(f"/provider add lab {base}/gateway/v1 {model} {auth_flags} --context 65536\r".encode())
+            peer.send(f"/provider add lab {base}/gateway/v1 {model} {auth_flags} --context 65536{protocol_flag}\r".encode())
             peer.terminal(b"Added provider lab")
             assert not gateway_account_headers
             if backend != "avui":
@@ -243,11 +279,16 @@ def test_installed_terminal_adds_an_endpoint_and_switches_without_losing_history
             peer.send(b"/status providers lab\r")
             peer.terminal(b"Provider Status")
             peer.terminal(b"client loaded")
+            if use_responses:
+                peer.terminal(b"OpenAI Responses")
             assert len(authorization) == request_count
             if backend != "avui":
                 peer.terminal(ready)
             peer.send(b"Use the earlier fixture context.\r")
-            peer.terminal(b"Wairu route verified.")
+            if use_responses:
+                peer.terminal(b"Wairu Responses tool round verified.")
+            else:
+                peer.terminal(b"Wairu route verified.")
             if backend != "avui":
                 peer.terminal(ready)
             peer.send(b"/quit\r")
@@ -256,12 +297,14 @@ def test_installed_terminal_adds_an_endpoint_and_switches_without_losing_history
         after = tomllib.loads(profile.read_text())
         [custom] = [name for name in after["providers"] if name not in before["providers"]]
         assert custom == "lab" and "# marker retained" in profile.read_text()
-        assert after["providers"]["lab"] == {
+        settings = {
             "type": "vllm", "transport": "httpx", "base_url": f"{base}/gateway/v1", "default_model": model,
             "api_key_env_var": "WAIRU_TEST_LAB_KEY" if authenticated else "",
             "wairu_auth": "key" if authenticated else "none",
             "fallback_context_length": 65536,
+            "responses_api": "always" if use_responses else "never",
         }
+        assert after["providers"]["lab"] == settings
         transcript = (tmp_path / "terminal.log").read_bytes()
         if backend == "avui":
             assert bad_secret.encode() not in transcript
@@ -269,12 +312,14 @@ def test_installed_terminal_adds_an_endpoint_and_switches_without_losing_history
         assert bad_secret not in profile.read_text()
     assert ("/v1/chat/completions", f"Bearer {replacement.KEY}") in authorization
     gateway = [request for request in authorization if request[0].startswith("/gateway/")]
-    assert set(gateway) == {("/gateway/v1/models", auth_header), ("/gateway/v1/chat/completions", auth_header)}
-    assert gateway.count(("/gateway/v1/chat/completions", auth_header)) == 1
+    chat_path = "/gateway/v1/responses" if use_responses else "/gateway/v1/chat/completions"
+    assert set(gateway) == {("/gateway/v1/models", auth_header), (chat_path, auth_header)}
+    assert gateway.count((chat_path, auth_header)) == (2 if use_responses else 1)
     assert all(headers == (None, None) for headers in gateway_account_headers)
     assert script.requests[-1]["body"]["model"] == model
     assert any("Remember the pineapple fixture." in str(message.get("content", ""))
-               for message in script.requests[-1]["body"]["messages"] if message.get("role") == "user")
+               for message in script.requests[-1]["body"]["input" if use_responses else "messages"]
+               if message.get("role") == "user")
     assert not script.failures
 
 

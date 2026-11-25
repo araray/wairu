@@ -955,7 +955,8 @@ class REPLCommandHandler:
             "/provider list        List configured providers\n"
             "/provider refresh [INSTANCE]    Fetch one provider's model list or all ready lists\n"
             "/provider add                  Open guided endpoint setup\n"
-            "/provider add NAME BASE_URL MODEL [--key-env VARIABLE | --no-key] [--context TOKENS]\n"
+            "/provider add NAME BASE_URL MODEL [--protocol openai-chat|openai-responses]\n"
+            "    [--key-env VARIABLE | --no-key] [--context TOKENS]\n"
             "    Add an OpenAI-compatible endpoint"
         ),
     )
