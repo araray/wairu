@@ -4362,11 +4362,17 @@ such as model, status code and elapsed time. It makes no provider request.
 calls and spending holds, including receipts from before a restart. While idle
 it shows the newest recorded turn, including an interrupted one. Older turns
 use identifiable saved replies when available and mark gaps in token coverage.
+The same view shows worker usage for review trees and background review jobs
+admitted by that turn. It keeps worker spending and unresolved holds separate
+from the parent model's totals. A background job stays attributed to its
+launching turn as workers finish, and `/usage session` includes manual swarm
+launches and councils for the conversation.
 Unrecorded turns use the terminal process's counters. `/usage run` shows the
 current process's activity and the available, held and settled amounts for the
 workspace budget. `/status` also shows the pending turn's own spending and holds
-under its original budget. During streaming, the report appears in a scrollable
-pane. Press Escape to hide it and keep reading the live response.
+under its original budget, with a separate subtotal for its workers. During
+streaming, the report appears in a scrollable pane. Press Escape to hide it and
+keep reading the live response.
 
 #### Ask a side question
 

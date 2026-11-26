@@ -55,8 +55,12 @@ def _review_scope(jobs):
     return {"workspace": jobs.workspace, "owner": jobs.owner, "parent": operator_parent(jobs.workspace)}
 
 
-def owned_background_batches(db, jobs):
-    return db.execute("SELECT DISTINCT batch.id, opening.body " + _REVIEW_JOIN + _REVIEW_SCOPE, _review_scope(jobs))
+def owned_background_batches(db, jobs, *, job_id=None):
+    return db.execute(
+        "SELECT DISTINCT batch.id, opening.body " + _REVIEW_JOIN + _REVIEW_SCOPE
+        + " AND (:job IS NULL OR job.id=:job)",
+        {**_review_scope(jobs), "job": job_id},
+    )
 
 
 def review_completions(journal, jobs, after=None, limit=COMPLETION_LIMIT):

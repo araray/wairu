@@ -11,7 +11,7 @@ from uuid import UUID
 
 from wairu.sessions.conversation_index import INTERACTIVE_TURN
 from wairu.sessions.journal import UninitializedJournal, default_journal
-from wairu.sessions.process_jobs import ProcessJobs
+from wairu.sessions.process_jobs import ProcessJobs, job_command_digest
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_job_notices import owned_background_batches, review_job_snapshot
 from wairu.sessions.swarm_nested import nested_parent_start
@@ -45,6 +45,7 @@ _CONVERSATION_SWARMS = f"""
         JOIN streams batch ON batch.id=json_extract(effect.body,'$.proof.swarm.batch')
           AND batch.workspace=s.workspace AND batch.category='swarm'
         WHERE s.workspace=:workspace AND s.parent=:parent AND {INTERACTIVE_TURN}
+          AND (:turn IS NULL OR s.id=:turn)
     )
     SELECT batch.id, opening.body, roots.id AS root
     FROM streams batch JOIN events opening ON opening.stream=batch.id AND opening.seq=1
@@ -217,38 +218,88 @@ def read_swarm_usage(journal, workspace: str, batch: str, *, member=None, genera
     }
 
 
-def read_conversation_swarm_usage(journal, workspace: str, parent: str) -> dict | None:
-    """Read worker usage from admitted review trees and owned background jobs."""
-    rows, batches = [], set()
-    background_batches = 0
+def _coding_batches(db, journal, workspace, parent, turn_id):
+    for row in db.execute(_CONVERSATION_SWARMS, {"workspace": workspace, "parent": parent, "turn": turn_id}):
+        receipt = swarm_reader(journal, db, workspace, row["id"])
+        opening = json.loads(row["body"])
+        if receipt.id == row["root"]:
+            effect = opening["parent_effect"]
+            if turn_id is not None and effect["turn"] != turn_id:
+                raise ValueError("Swarm was admitted by a different coding turn")
+            coding_parent_start(db, receipt, effect, opened=opening)
+        elif "wake_ancestry" in opening:
+            recorded_wake_source(db, receipt, opening)
+        else:
+            nested_parent_start(db, receipt, opening["parent_effect"])
+        yield receipt, row["root"]
+
+
+def _recorded_review_jobs(db, turn):
+    """Read only detached jobs that match the original native launch effect and approval."""
+    for key, effect in turn.effects.items():
+        decision = turn.approvals.get(key, {})
+        if "swarm_job" not in decision or not (job_id := (effect.get("proof") or {}).get("process_job")):
+            continue
+        launch = turn._swarm_job_launch(decision)
+        if launch is None or launch.job_id != job_id:
+            raise ValueError("The turn's background review differs from its approval")
+        row = db.execute(
+            """SELECT argv,cwd,label,seconds,state,terminal,swarm_review FROM local_job_store.local_jobs
+               WHERE id=? AND workspace=? AND owner=?""",
+            (job_id, turn.workspace, turn.parent),
+        ).fetchone()
+        if row is None:
+            continue
+        digest = job_command_digest(json.loads(row["argv"]), row["cwd"], row["label"], row["seconds"])
+        if row["terminal"] or digest != launch.approval["command_sha256"] or not row["swarm_review"]:
+            raise ValueError("The admitted background review differs from its approved command")
+        binding = json.loads(row["swarm_review"])
+        if binding != launch.binding:
+            raise ValueError("The admitted background review differs from its approved batch")
+        yield job_id, binding["batch"], row["state"]
+
+
+def read_conversation_swarm_usage(
+    journal, workspace: str, parent: str, *, turn_id: str | None = None,
+) -> dict | None:
+    """Read review trees and detached jobs for a conversation or one exact recorded turn."""
+    rows, batches = [], {}
+    background_batches, review_jobs = 0, []
     jobs = ProcessJobs(journal, workspace, parent)
     try:
         with review_job_snapshot(journal, jobs) as (db, has_reviews):
-            for row in db.execute(_CONVERSATION_SWARMS, {"workspace": workspace, "parent": parent}):
-                receipt = swarm_reader(journal, db, workspace, row["id"])
-                opening = json.loads(row["body"])
-                if receipt.id == row["root"]:
-                    coding_parent_start(db, receipt, opening["parent_effect"], opened=opening)
-                elif "wake_ancestry" in opening:
-                    recorded_wake_source(db, receipt, opening)
-                else:
-                    nested_parent_start(db, receipt, opening["parent_effect"])
+            for receipt, root in _coding_batches(db, journal, workspace, parent, turn_id):
                 _, attempts = _batch_usage_in(db, receipt)
                 rows.extend(attempts)
-                batches.add(receipt.id)
+                batches[receipt.id] = root
             if has_reviews:
-                for row in owned_background_batches(db, jobs):
+                if turn_id is None:
+                    background = owned_background_batches(db, jobs)
+                else:
+                    from wairu.sessions.coding_receipts import CodingReceipts
+
+                    turn = CodingReceipts(journal, workspace, turn_id, parent=parent)
+                    turn.load_in(db)
+                    if not turn.interactive or turn.opened.get("parent_session") != parent:
+                        return None
+                    review_jobs = [
+                        {"job_id": job, "batch_id": batch, "recorded_state": state}
+                        for job, batch, state in _recorded_review_jobs(db, turn)
+                    ]
+                    background = (row for job in review_jobs
+                                  for row in owned_background_batches(db, jobs, job_id=job["job_id"]))
+                for row in background:
                     if row["id"] in batches:
                         continue
                     operator_admission(json.loads(row["body"]), workspace)
                     receipt = swarm_reader(journal, db, workspace, row["id"])
                     _, attempts = _batch_usage_in(db, receipt)
                     rows.extend(attempts)
-                    batches.add(receipt.id)
+                    batches[receipt.id] = receipt.id
                     background_batches += 1
     except (FileNotFoundError, UninitializedJournal):
         return None
-    if not batches:
+    if not batches and not review_jobs:
         return None
     by_route = defaultdict(list)
     ledger = []
@@ -261,6 +312,7 @@ def read_conversation_swarm_usage(journal, workspace: str, parent: str) -> dict 
         "batches": len(batches), "background_batches": background_batches, **_totals(rows, False),
         "spending": _totals(ledger, True) if ledger else None,
         "routes": {route: _totals(attempts, False) for route, attempts in by_route.items()},
+        **({"roots": list(dict.fromkeys(batches.values())), "jobs": review_jobs} if turn_id is not None else {}),
     }
 
 

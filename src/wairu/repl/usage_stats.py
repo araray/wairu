@@ -196,10 +196,12 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
             rows.append(("Pending recorded turn", _display(pending)))
             if parent:
                 try:
-                    capacity, recovery, turn_phase, observed_route, spending_rows = await asyncio.to_thread(
-                        _recorded_provider_state, workspace, parent, pending,
+                    provider, swarm_rows = await asyncio.gather(
+                        asyncio.to_thread(_recorded_provider_state, workspace, parent, pending),
+                        asyncio.to_thread(_turn_swarm_rows, workspace, parent, pending, details=False),
                     )
-                    rows.extend(spending_rows)
+                    capacity, recovery, turn_phase, observed_route, spending_rows = provider
+                    rows.extend(spending_rows + swarm_rows)
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     logger.debug("Recorded provider state unavailable (%s)", type(exc).__name__)
         if getattr(session, "accepts_attached_prompts", False) is True:
@@ -790,9 +792,10 @@ async def _last_turn_usage_rows(session, *, turn_id: str | None = None) -> Rows:
     parent = _text(session.get_session_info().get("session_id"))
     if parent is None:
         return []
+    workspace = str(Path.cwd().resolve())
     try:
         report = await asyncio.to_thread(
-            read_last_turn_usage, default_journal(), str(Path.cwd().resolve()), parent, turn_id=turn_id,
+            read_last_turn_usage, default_journal(), workspace, parent, turn_id=turn_id,
         )
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
         logger.debug("Saved turn usage unavailable (%s)", type(exc).__name__)
@@ -821,6 +824,7 @@ async def _last_turn_usage_rows(session, *, turn_id: str | None = None) -> Rows:
         rows.append(("Saved model steps", "No settled model usage observed yet"))
     rows.extend(_provider_tool_rows(report["tools"], client))
     rows.extend(_turn_spending_rows(report["budget_id"], report["spending"]))
+    rows.extend(await asyncio.to_thread(_turn_swarm_rows, workspace, parent, report["turn_id"]))
     return rows
 
 
@@ -854,7 +858,7 @@ def _saved_swarm_rows(workspace: str, parent: str | None) -> Rows:
     if parent is None:
         return []
     from wairu.sessions.journal import default_journal
-    from wairu.sessions.swarm_usage import format_swarm_token_sources, read_conversation_swarm_usage
+    from wairu.sessions.swarm_usage import read_conversation_swarm_usage
 
     try:
         report = read_conversation_swarm_usage(default_journal(), workspace, parent)
@@ -863,13 +867,40 @@ def _saved_swarm_rows(workspace: str, parent: str | None) -> Rows:
         return [("Saved swarm", "Recorded worker usage could not be verified")]
     if report is None:
         return []
+    return _swarm_usage_rows("Saved swarm", report)
+
+
+def _turn_swarm_rows(workspace: str, parent: str, turn_id: str, *, details: bool = True) -> Rows:
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.swarm_usage import read_conversation_swarm_usage
+
+    try:
+        report = read_conversation_swarm_usage(default_journal(), workspace, parent, turn_id=turn_id)
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+        logger.debug("Turn swarm usage unavailable (%s)", type(exc).__name__)
+        return [("Turn swarm", "Recorded worker usage could not be verified")]
+    if report is None:
+        return []
+    rows = _swarm_usage_rows("Turn swarm", report, details=details)
+    if details:
+        rows.extend(("Turn swarm root", f"/swarm tree {root}") for root in report["roots"])
+        rows.extend(("Turn review job", f"{job['job_id']} · {job['recorded_state']} · {job['batch_id']}")
+                    for job in report["jobs"])
+    return rows
+
+
+def _swarm_usage_rows(label: str, report: dict, *, details: bool = True) -> Rows:
+    from wairu.sessions.swarm_usage import format_swarm_token_sources
+
     batches = report["batches"]
     scope = f"{batches:,} {'batch' if batches == 1 else 'batches'}"
     if background := report.get("background_batches"):
         scope += f" ({background:,} background)"
-    rows = _saved_coordination_rows("Saved swarm", scope, report)
-    if sources := format_swarm_token_sources(report.get("token_sources", {})):
-        rows.insert(1, ("Saved swarm token sources", sources))
+    if jobs := report.get("jobs"):
+        scope += f" · {len(jobs):,} {'job' if len(jobs) == 1 else 'jobs'} admitted"
+    rows = _saved_coordination_rows(label, scope, report, details=details)
+    if details and (sources := format_swarm_token_sources(report.get("token_sources", {}))):
+        rows.insert(1, (f"{label} token sources", sources))
     return rows
 
 
@@ -890,7 +921,7 @@ def _saved_council_rows(workspace: str, parent: str | None) -> Rows:
     return _saved_coordination_rows("Saved councils", f"{councils:,} {'council' if councils == 1 else 'councils'}", report)
 
 
-def _saved_coordination_rows(label: str, scope: str, report: dict) -> Rows:
+def _saved_coordination_rows(label: str, scope: str, report: dict, *, details: bool = True) -> Rows:
     from wairu.sessions.spending import format_usd
 
     def token_summary(row):
@@ -909,7 +940,8 @@ def _saved_coordination_rows(label: str, scope: str, report: dict) -> Rows:
         rows.append((f"{label} spending · USD",
                      f"{format_usd(spending['settled'])} settled · {format_usd(spending['held'])} held "
                      f"({format_usd(spending['unconfirmed_hold'])} unconfirmed)"))
-    rows.extend((f"{label} · {name}", token_summary(totals)) for name, totals in _named_routes(report["routes"]))
+    if details:
+        rows.extend((f"{label} · {name}", token_summary(totals)) for name, totals in _named_routes(report["routes"]))
     return rows
 
 

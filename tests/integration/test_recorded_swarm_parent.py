@@ -579,6 +579,8 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         for key in ("states", "usage_entries", "usage_samples", "input_tokens", "output_tokens"):
             assert conversation_usage[key] == swarm_usage[key]
         assert read_conversation_swarm_usage(journal, str(workspace), "other") is None
+        turn_usage = read_conversation_swarm_usage(journal, str(workspace), "owner", turn_id=turn)
+        assert turn_usage == {**conversation_usage, "roots": [batch], "jobs": []}
         reopen(replay=True)
         assert len(script.requests) == expected
         if council:

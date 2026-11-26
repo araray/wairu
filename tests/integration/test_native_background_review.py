@@ -13,6 +13,7 @@ from tests.integration.test_repl_route_picker import Script
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, ProcessJobs
 from wairu.sessions.swarm_submissions import operator_manifest
+from wairu.sessions.swarm_usage import read_conversation_swarm_usage, read_swarm_usage
 from wairu.sessions.trace import inspect_trace
 from wairu.sessions.trace_links import inspect_effect_link
 
@@ -240,6 +241,15 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                     assert len(deferrals) == (decision == "allow-overflow")
                     if deferrals:
                         assert deferrals[0]["deferred_review_notices"] is True and notices[0] == notices[-1]
+                    usage = read_conversation_swarm_usage(journal, workspace, "owner", turn_id=turn["id"])
+                    assert usage["roots"] == [launch["batch_id"]] and usage["background_batches"] == 1
+                    assert usage["jobs"] == [{"job_id": launch["job_id"], "batch_id": launch["batch_id"],
+                                              "recorded_state": "running"}]
+                    if budget:
+                        assert usage["spending"]["settled"] > 0
+                        assert usage["spending"]["held"] == usage["spending"]["unconfirmed_hold"] > 0
+                        peer.send(b"/usage last\r")
+                        peer.terminal(b"Turn swarm spending")
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
             finally:
@@ -265,8 +275,15 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                 assert operator_manifest(journal, workspace, launch["batch_id"]) is None
                 _, error = jobs.read(launch["job_id"], "stderr", 0, 2048)
                 assert b"profile changed after approval" in error
+                usage = read_conversation_swarm_usage(journal, workspace, "owner", turn_id=turn["id"])
+                assert usage["batches"] == 0 and usage["jobs"][0]["recorded_state"] == "exited"
             else:
                 assert job["returncode"] == 0 and len(script.requests) == (7 if decision == "allow-overflow" else 6)
+                if budget:
+                    closed = read_conversation_swarm_usage(journal, workspace, "owner", turn_id=turn["id"])
+                    standalone = read_swarm_usage(journal, workspace, launch["batch_id"])
+                    assert closed["spending"]["held"] == 0
+                    assert closed["spending"]["settled"] == standalone["settled"] > usage["spending"]["settled"]
                 [capture] = captures.glob("*.jsonl")
                 report = inspect_trace(capture)
                 results = [inspect_effect_link(journal, workspace, report["turn_id"], link)
@@ -278,7 +295,11 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                         peer.terminal(b"Enter sends")
                         peer.send((next_prompt + "\r").encode())
                         assert peer.terminal(next_response.encode(), b"The request to the model failed") == next_response.encode()
+                        peer.terminal(b"turn 2")
                         peer.send(b"/quit\r")
                         assert peer.process.wait(timeout=10) == 0
                     assert len(script.requests) == 7
+                    latest = journal.streams(workspace, "coding", limit=1)[0]["id"]
+                    assert latest != turn["id"]
+                    assert read_conversation_swarm_usage(journal, workspace, "owner", turn_id=latest) is None
     assert not script.failures
