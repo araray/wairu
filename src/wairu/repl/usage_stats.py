@@ -37,9 +37,11 @@ class TerminalActivity:
 async def usage_rows(session, args: str = "", *, activity: TerminalActivity | None = None) -> Rows:
     """Load independent saved-history and live dispatch counters."""
     fields = args.split()
-    if fields and fields[0].lower() == "account" and len(fields) <= 2:
+    if fields and fields[0].lower() == "account":
         from wairu.repl.account_balance import account_balance_rows
 
+        if len(fields) > 2:
+            raise ValueError("Use /usage account [INSTANCE].")
         return await account_balance_rows(session, fields[1] if len(fields) == 2 else None)
     if len(fields) == 2 and fields[0].lower() == "turn":
         try:

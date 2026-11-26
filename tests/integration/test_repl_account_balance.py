@@ -124,7 +124,7 @@ async def test_local_and_unsupported_requests_do_not_contact_providers(accounts)
         ("account openai", "no provider balance lookup"),
         ("account proxied-poe", "requires an instance configured for api.poe.com"),
         ("account kimi-code", "Kimi Code plan quotas"),
-        ("account moonshot-lab extra", "Usage: /usage"),
+        ("account moonshot-lab extra", r"Use /usage account \[INSTANCE\]"),
     ):
         with pytest.raises(ValueError, match=message):
             await usage_rows(session, args)
