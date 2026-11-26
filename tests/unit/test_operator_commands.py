@@ -260,6 +260,35 @@ def test_roster_preset_completions_use_local_names(monkeypatch):
     assert [text for text, _ in complete("/council presets --forget re")] == ["/council presets --forget review-panel"]
 
 
+def test_saved_swarm_completions_use_workspace_admissions(tmp_path, monkeypatch):
+    from wairu.sessions.journal import SessionJournal
+
+    journal = SessionJournal(tmp_path / "journal")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("wairu.sessions.journal.default_journal", lambda: journal)
+    handler = REPLCommandHandler(SimpleNamespace())
+    complete = handler.registry.complete
+    batch, other = "a" * 32, "b" * 32
+    assert complete("/swarm status ") == []
+    assert not journal.path.exists()
+    for address, workspace in [(batch, str(tmp_path)), (other, str(tmp_path / "elsewhere"))]:
+        journal.append(
+            stream=address, workspace=workspace, parent="parent", category="swarm",
+            expected_tail=0, command="open", kind="batch.opened",
+            body={"description": "Audit readers", "items": ["Read the source", "Review\n the tests"]},
+        )
+
+    completer = SlashCompleter(handler.registry)
+    [match] = completer.get_completions(Document("/swarm status aa"), None)
+    assert match.text == f"/swarm status {batch}"
+    assert "Audit readers · 2 workers" in match.display_meta_text
+    assert [text for text, _ in complete("/swarm watch ")] == ["/swarm watch history", f"/swarm watch {batch}"]
+    assert complete("/swarm usage b") == []
+    assert complete(f"/swarm result {other} ") == []
+    assert complete(f"/swarm result {batch} 2") == [(f"/swarm result {batch} 2", "Review the tests")]
+    assert complete(f"/swarm compare {batch} 1 ") == [(f"/swarm compare {batch} 1 2", "Review the tests")]
+
+
 def test_file_history_ignores_potential_secret_input(tmp_path):
     path = tmp_path / "history"
     FileHistory(str(path)).append_string("/login openai old-unsafe-entry")

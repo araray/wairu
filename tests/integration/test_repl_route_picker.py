@@ -1572,11 +1572,18 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
     from wairu.repl import model_catalog
     from wairu.repl.commands import REPLCommandHandler
     from wairu.repl.startup_route import provider_default_command
+    from wairu.sessions.journal import default_journal
     from wairu.tui.avui_app import WairuAvui
 
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     monkeypatch.chdir(tmp_path)
+    batch = "9" * 32
+    default_journal().append(
+        stream=batch, workspace=str(tmp_path.resolve()), parent="parent", category="swarm",
+        expected_tail=0, command="open", kind="batch.opened",
+        body={"description": "Review saved sources", "items": ["Read fixtures", "Review assertions"]},
+    )
     session = picker_session(monkeypatch)
     session._llmcore.config = {"providers": {"openrouter": {"type": "openrouter"}}}
     _install_capable_model(session, "team/vision-model")
@@ -1624,6 +1631,13 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         assert host.slash_menu.options.model.at(0)["label"] == "--model · Choose a worker route"
         keypress("Tab")
         await until(lambda: host.composer.value == assignment + " --model ")
+
+        host.composer.set_text("")
+        assert host.composer.insert("/swarm result 99")
+        await until(lambda: "Review saved sources" in host.slash_menu.options.model.at(0)["label"])
+        keypress("Tab")
+        await until(lambda: host.composer.value == f"/swarm result {batch} ")
+        assert host.slash_menu.options.model.at(1)["label"] == "2 · Review assertions"
 
         host.composer.set_text("")
         assert host.composer.insert("/prov")

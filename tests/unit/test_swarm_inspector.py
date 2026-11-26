@@ -58,6 +58,8 @@ def test_batch_history_is_workspace_scoped_and_paginates_equal_timestamps(tmp_pa
     second = read_swarm_batch_page(journal, "workspace", (anchor["created"], anchor["id"]))
     assert [row["id"] for row in second] == batches[SWARM_BATCH_PAGE_SIZE:]
     assert "Review workspace · 1 worker · completed" in swarm_batch_label(second[-1])
+    matches = read_swarm_batch_page(journal, "workspace", prefix=batches[-1][:-1])
+    assert [row["id"] for row in matches] == batches[16:]
 
 
 def test_full_batch_keeps_selected_worker_across_generation_change_and_history_rollover(tmp_path):

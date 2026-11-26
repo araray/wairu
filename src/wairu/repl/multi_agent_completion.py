@@ -4,8 +4,12 @@ import re
 import shlex
 from functools import lru_cache
 from pathlib import Path
+from uuid import UUID
 
 _NAME = re.compile(r"[\w.-]{1,64}")
+_BATCH_ID = re.compile(r"[a-f0-9]{32}")
+_BATCH_PREFIX = re.compile(r"[a-f0-9]{0,32}")
+_SWARM_BATCH_ACTIONS = {"compare", "diff", "result", "status", "timeline", "tree", "usage", "watch"}
 
 
 @lru_cache(maxsize=1)
@@ -80,6 +84,41 @@ def _value_options(session, command, flag, fragment):
     return [(label + value, hint) for value, hint in worker_route_completions(session, fragment)]
 
 
+def _saved_swarm_options(action, completed, fragment):
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.swarm_view import (
+        SWARM_BATCH_PAGE_SIZE,
+        parse_worker_result_selector,
+        read_swarm_batch_page,
+        read_swarm_member_labels,
+        swarm_batch_label,
+    )
+
+    workspace = str(Path.cwd().resolve())
+    if not completed:
+        options = [("history", "Browse saved rosters in this workspace")] if action == "watch" else []
+        if _BATCH_PREFIX.fullmatch(prefix := fragment.lower()):
+            rows = read_swarm_batch_page(default_journal(), workspace, prefix=prefix)
+            options.extend((row["id"], swarm_batch_label(row)) for row in rows[:SWARM_BATCH_PAGE_SIZE]
+                           if _BATCH_ID.fullmatch(row["id"]))
+        return options
+    if (action in {"compare", "diff", "result"}
+            and (len(completed) == 1 or (action == "compare" and len(completed) == 2))
+            and re.fullmatch(r"[0-9]{0,3}", fragment)):
+        batch, *members = completed
+        try:
+            batch = UUID(batch).hex
+            excluded = parse_worker_result_selector(members[0]) if members else None
+        except ValueError:
+            return []
+        return [
+            (ordinal, assignment)
+            for ordinal, assignment in read_swarm_member_labels(default_journal(), workspace, batch, fragment)
+            if (int(ordinal), None) != excluded
+        ]
+    return []
+
+
 def multi_agent_completions(session, command, suffix):
     stem, space, fragment = suffix.rpartition(" ")
     if not space or any(char in fragment for char in "\"'\\"):
@@ -93,8 +132,8 @@ def multi_agent_completions(session, command, suffix):
     action, *completed = tokens
     if action == "presets":
         options = _preset_options(session, command) if not completed or (command == "council" and completed == ["--forget"]) else []
-    elif (command, action) == ("swarm", "watch"):
-        options = [] if completed else [("history", "Browse saved rosters in this workspace")]
+    elif command == "swarm" and action in _SWARM_BATCH_ACTIONS:
+        options = _saved_swarm_options(action, completed, fragment)
     elif (command, action) in {("swarm", "launch"), ("council", "run")}:
         if command == "swarm":
             from wairu.repl.swarm_launch import LAUNCH_OPTIONS

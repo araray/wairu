@@ -30,7 +30,9 @@ _RESULT_PAGE_CHARS = 1800
 SWARM_BATCH_PAGE_SIZE = 24
 
 
-def read_swarm_batch_page(journal, workspace: str, before: tuple[str, str] | None = None) -> list[dict]:
+def read_swarm_batch_page(
+    journal, workspace: str, before: tuple[str, str] | None = None, *, prefix: str = "",
+) -> list[dict]:
     """List saved admissions in one checkout without replaying worker results."""
     params = [workspace]
     older = ""
@@ -38,6 +40,10 @@ def read_swarm_batch_page(journal, workspace: str, before: tuple[str, str] | Non
         created, batch = before
         older = "AND (s.created < ? OR (s.created = ? AND s.id > ?))"
         params.extend((created, created, batch))
+    matching = ""
+    if prefix:
+        matching = "AND substr(s.id, 1, length(?)) = ?"
+        params.extend((prefix, prefix))
     try:
         with journal.transaction() as db:
             rows = db.execute(f"""
@@ -48,12 +54,30 @@ def read_swarm_batch_page(journal, workspace: str, before: tuple[str, str] | Non
                 FROM streams s
                 JOIN events opening ON opening.stream=s.id AND opening.seq=1 AND opening.kind='batch.opened'
                 JOIN events latest ON latest.stream=s.id AND latest.seq=s.tail
-                WHERE s.workspace=? AND s.category='swarm' {older}
+                WHERE s.workspace=? AND s.category='swarm' {older} {matching}
                 ORDER BY s.created DESC,s.id LIMIT ?
             """, (*params, SWARM_BATCH_PAGE_SIZE + 1)).fetchall()
     except (FileNotFoundError, UninitializedJournal):
         return []
     return [dict(row) for row in rows]
+
+
+def read_swarm_member_labels(journal, workspace: str, batch: str, prefix: str) -> list[tuple[str, str]]:
+    """Read matching worker ordinals and assignment labels from the admission."""
+    try:
+        with journal.transaction() as db:
+            rows = db.execute("""
+                SELECT item.key + 1 AS ordinal, substr(item.value, 1, 160) AS assignment
+                FROM streams s
+                JOIN events opening ON opening.stream=s.id AND opening.seq=1 AND opening.kind='batch.opened'
+                JOIN json_each(opening.body, '$.items') item
+                WHERE s.id=? AND s.workspace=? AND s.category='swarm'
+                    AND item.type='text' AND CAST(item.key + 1 AS TEXT) LIKE ?
+                ORDER BY ordinal LIMIT ?
+            """, (batch, workspace, prefix + "%", SWARM_BATCH_PAGE_SIZE)).fetchall()
+    except (FileNotFoundError, UninitializedJournal):
+        return []
+    return [(str(row["ordinal"]), clip_swarm_text(" ".join(row["assignment"].split()), 64)) for row in rows]
 
 
 def swarm_batch_label(row: dict, *, full_id: bool = False) -> str:
