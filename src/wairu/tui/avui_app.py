@@ -2203,12 +2203,11 @@ class WairuAvui:
             browser.follow(follower)
 
     async def _open_trace_timeline(self, args: str) -> None:
-        from wairu.sessions.trace_timeline import inspect_local_timeline
+        from wairu.sessions.trace_timeline import inspect_trace_timeline_command
 
-        paths = [Path(path) for path in shlex.split(args)[1:]]
-        if not paths:
-            raise ValueError("Usage: /trace timeline FILE [FILE ...]")
-        report = await asyncio.to_thread(inspect_local_timeline, paths)
+        conversation = getattr(self.session, "session_id", None)
+        report = await asyncio.to_thread(inspect_trace_timeline_command, shlex.split(args)[1:],
+                                         conversation=conversation)
         self._mount_timeline(report)
 
     async def _open_council_timeline(self, args: str) -> None:

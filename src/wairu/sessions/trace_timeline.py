@@ -1,8 +1,10 @@
-"""Join observations from explicitly selected captures to one recorded stream."""
+"""Join capture observations to one recorded stream."""
 
 from __future__ import annotations
 
+import argparse
 import sqlite3
+import uuid
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,6 +20,7 @@ from wairu.sessions.tool_outcomes import (
     tool_error_summary,
     tool_outcome_ok,
 )
+from wairu.sessions.trace_catalog import recorded_turn_captures
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 from wairu.sessions.trace_council_timeline import (
     COUNCIL_LABELS,
@@ -87,7 +90,7 @@ _OBSERVATIONS = {
 }
 
 
-def read_timeline_capture(path):
+def read_timeline_capture(path, *, binding=None):
     def observe(row):
         if "journal_seq" not in row:
             return
@@ -107,7 +110,7 @@ def read_timeline_capture(path):
         path = path.expanduser()
     except RuntimeError as exc:
         raise ValueError("Could not expand the trace path") from exc
-    with open_capture(path) as (stream, info):
+    with open_capture(path, binding=binding) as (stream, info):
         report = read_trace_report(stream, on_record=observe, extent=info.st_size)
     if "turn_id" not in report and "council_id" not in report:
         raise ValueError("Timeline requires private traces of a recorded coding turn, swarm worker or council")
@@ -404,11 +407,18 @@ def inspect_timeline(paths: list[Path], *, journal: SessionJournal, workspace: s
     if not paths and council_id is None:
         raise ValueError("Choose at least one private trace file")
     captures = [read_timeline_capture(path) for path in paths]
+    return _inspect_timeline(captures, journal=journal, workspace=workspace, stream=council_id,
+                             category="council" if council_id is not None else None)
+
+
+def _inspect_timeline(captures, *, journal, workspace, stream=None, category=None):
     if any("worker" in report for report, _ in captures):
         raise ValueError("Use swarm timeline BATCH --capture FILE for recorded worker captures")
-    category = "council" if council_id is not None or "council_id" in captures[0][0] else "coding"
+    if category is None:
+        category = "council" if "council_id" in captures[0][0] else "coding"
     field = "council_id" if category == "council" else "turn_id"
-    stream = council_id if council_id is not None else captures[0][0][field]
+    if stream is None:
+        stream = captures[0][0][field]
     if any(report.get(field) != stream for report, _ in captures):
         kind = "council" if category == "council" else "coding turn"
         raise ValueError(f"Every trace must identify the same recorded {kind}")
@@ -423,8 +433,49 @@ def inspect_timeline(paths: list[Path], *, journal: SessionJournal, workspace: s
             **({"workflow": workflow} if workflow is not None else {})}
 
 
-def inspect_local_timeline(paths: list[Path]) -> dict:
-    return inspect_timeline(paths, journal=default_journal(), workspace=str(Path.cwd().resolve()))
+def inspect_local_timeline(paths: list[Path], *, turn_id: str | None = None, parent: str | None = None) -> dict:
+    journal, workspace = default_journal(), str(Path.cwd().resolve())
+    if turn_id is None:
+        return inspect_timeline(paths, journal=journal, workspace=workspace)
+    try:
+        turn = uuid.UUID(turn_id).hex
+    except ValueError:
+        raise ValueError("Give a recorded coding turn ID with --turn") from None
+
+    limit = 16
+    saved = recorded_turn_captures(journal, workspace, turn, parent=parent, limit=limit + 1)
+    captures, unavailable = [], []
+    for item in reversed(saved[:limit]):
+        try:
+            captures.append(read_timeline_capture(item.path, binding=item.binding))
+        except (OSError, ValueError) as exc:
+            unavailable.append({"run": item.binding.run_id,
+                                "state": "missing" if isinstance(exc, FileNotFoundError) else "unavailable"})
+    explicit = [read_timeline_capture(path) for path in paths]
+    if len({report["run"] for report, _ in explicit}) != len(explicit):
+        raise ValueError("Choose each trace capture once")
+    auto_runs = {report["run"] for report, _ in captures}
+    captures.extend((report, marks) for report, marks in explicit
+                    if report["run"] not in auto_runs or report.get("turn_id") != turn or "worker" in report)
+    report = _inspect_timeline(captures, journal=journal, workspace=workspace, stream=turn, category="coding")
+    report["catalog"] = {"unavailable": unavailable, "truncated": len(saved) > limit}
+    return report
+
+
+def inspect_trace_timeline_command(parts: list[str], *, conversation: str | None) -> dict:
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    parser.add_argument("paths", nargs="*", type=Path)
+    parser.add_argument("--turn")
+    parser.add_argument("--capture", action="append", type=Path, default=[])
+    try:
+        args, unknown = parser.parse_known_intermixed_args(parts)
+    except argparse.ArgumentError as exc:
+        raise ValueError(str(exc)) from None
+    if unknown or not (args.paths or args.capture or args.turn):
+        raise ValueError("Use /trace timeline FILE [FILE ...] or /trace timeline --turn TURN_ID [--capture FILE]")
+    if args.turn is not None and not conversation:
+        raise ValueError("No open Wairu conversation")
+    return inspect_local_timeline(args.paths + args.capture, turn_id=args.turn, parent=conversation)
 
 
 def inspect_local_council_timeline(council_id: str, captures: list[Path] | None = None) -> dict:
@@ -454,7 +505,13 @@ def _format_route(route):
 
 def timeline_title(report):
     subject = "Council" if "council_id" in report else "Coding turn"
-    return f"{subject} timeline · {len(report['captures'])} captures · journal through #{report['journal_tail']}"
+    title = f"{subject} timeline · {len(report['captures'])} captures · journal through #{report['journal_tail']}"
+    catalog = report.get("catalog", {})
+    if catalog.get("unavailable"):
+        title += f" · {len(catalog['unavailable'])} registered captures unavailable"
+    if catalog.get("truncated"):
+        title += " · latest 16 registered captures considered"
+    return title
 
 
 def format_timeline_capture(capture):
@@ -573,6 +630,8 @@ def format_timeline(report: dict) -> str:
         f"Workflow step {workflow['step']} · approval #{workflow['approval_sequence']} · start #{workflow['started_sequence']}",
         f"Workflow run {workflow['run']}",
     ) if workflow else ()
+    unavailable = report.get("catalog", {}).get("unavailable", ())
     return "\n".join((timeline_title(report), *parent,
+                      *(f"Capture {item['run']} · {item['state']}" for item in unavailable),
                       *(format_timeline_capture(capture) for capture in report["captures"]),
                       *(format_timeline_entry(entry) for entry in report["events"])))

@@ -522,6 +522,7 @@ def trace(
     offset: int | None = typer.Option(None, "--offset", min=0, help="Body byte offset or number of trace matches to skip."),
     limit: int | None = typer.Option(None, "--limit", min=1, max=16384, help="Maximum body bytes or trace matches to show."),
     captures: list[Path] = typer.Option(None, "--capture", help="Additional capture for trace timeline or find. Repeat to add more."),
+    turn_id: str | None = typer.Option(None, "--turn", help="Recorded coding turn to inspect with trace timeline."),
     where: list[str] = typer.Option(None, "--where", help="Trace filter or preset. Repeat to require every condition."),
     save: str | None = typer.Option(None, "--save", help="Save the filters of trace find under a workspace name."),
     forget: str | None = typer.Option(None, "--forget", help="Remove a workspace preset with trace queries."),
@@ -565,6 +566,8 @@ def trace(
             raise ValueError("Use --sources with trace inputs.")
         if (captures or more) and action not in ("timeline", "find"):
             raise ValueError("Additional captures apply to trace timeline or find.")
+        if turn_id is not None and action != "timeline":
+            raise ValueError("Use --turn with trace timeline.")
         if action != "note" and (hypothesis or evidence or any(x is not None for x in (claim_file, subject, counterexample))):
             raise ValueError("Note options apply to trace note.")
         if action in ("find", "queries"):
@@ -585,7 +588,7 @@ def trace(
         )) and not tree:
             typer.echo(json.dumps(prune_http_bodies(), indent=2))
             return
-        if path is None:
+        if path is None and action != "timeline":
             raise ValueError("Choose a trace file, or use trace prune-bodies in the original workspace.")
         if action == "body" and left is not None and right is not None and direction is not None and not tree:
             if profile is not None or (output is None and (offset is not None or limit is not None)):
@@ -652,8 +655,10 @@ def trace(
         elif action == "timeline":
             from wairu.sessions.trace_timeline import format_timeline, inspect_local_timeline
 
-            paths = [path, *(Path(part) for part in (left, right) if part is not None), *(more or ()), *(captures or ())]
-            timeline = inspect_local_timeline(paths)
+            paths = [Path(part) for part in (path, left, right) if part is not None]
+            paths.extend(more or ())
+            paths.extend(captures or ())
+            timeline = inspect_local_timeline(paths, turn_id=turn_id)
             typer.echo(format_timeline(timeline) if tree else json.dumps(timeline, indent=2))
         else:
             raise ValueError("Choose a trace action such as show, timing, find, queries, diff, timeline, or export.")

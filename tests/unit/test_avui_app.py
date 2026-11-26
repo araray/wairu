@@ -1621,7 +1621,8 @@ def write_browser_trace(path, journal):
 
     workspace, turn = str(path.parent), "c" * 32
     common = {"stream": turn, "workspace": workspace, "parent": "original-session", "category": "coding"}
-    journal.append(**common, expected_tail=0, command="open", kind="turn.opened", body={"version": 2})
+    journal.append(**common, expected_tail=0, command="open", kind="turn.opened",
+                   body={"version": 2, "parent_session": common["parent"]})
     journal.append(**common, expected_tail=1, command="saved-edit", kind="tool.result", body={
         "step": 1, "executed": True, "pending": None,
         "result": {"tool_name": "patch_file", "call_id": "private-wire-id", "success": True,
@@ -1705,13 +1706,14 @@ asyncio.run(WairuAvui(ReviewSession()).run())
     assert len(journal.events(str(workspace), "coding", "c" * 32)) == 7
 
 
-@pytest.mark.parametrize("in_scope", [True, False])
-def test_real_terminal_reads_cross_run_timeline_during_pending_approval(tmp_path, in_scope):
+@pytest.mark.parametrize("mode", ["files", "foreign", "recorded"])
+def test_real_terminal_reads_cross_run_timeline_during_pending_approval(tmp_path, mode):
     import os
     import sys
 
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.trace import TraceRecorder
+    from wairu.sessions.trace_catalog import remember_capture
 
     home = tmp_path / "home"
     journal = SessionJournal(home / ".local/share/wairu/journal")
@@ -1721,6 +1723,9 @@ def test_real_terminal_reads_cross_run_timeline_during_pending_approval(tmp_path
     end = journal.append(stream=turn, workspace=str(tmp_path), parent="original-session", category="coding",
                          expected_tail=7, command="closed", kind="turn.closed", body={"answer": "private body"})
     recorder = TraceRecorder(second, turn_id=turn, provider_attempts=True)
+    if mode == "recorded":
+        receipts = SimpleNamespace(journal=journal, workspace=str(tmp_path), parent="original-session", id=turn)
+        remember_capture(receipts, second, recorder)
     recorder.receipt("turn.replayed", end)
     recorder.close(0)
     foreign = tmp_path / "foreign"
@@ -1729,10 +1734,13 @@ def test_real_terminal_reads_cross_run_timeline_during_pending_approval(tmp_path
 from tests.unit.test_avui_app import ReviewSession
 from wairu.tui.avui_app import WairuAvui
 
+ReviewSession.session_id = 'original-session'
 asyncio.run(WairuAvui(ReviewSession()).run())
 """
-    actions = [(b"Enter sends", b"review edit\r"), (b"/allow 1", f'/trace timeline "{first}" "{second}"\r'.encode())]
-    if in_scope:
+    command = (f'/trace timeline --turn {turn} --capture "{first}"' if mode == "recorded"
+               else f'/trace timeline "{first}" "{second}"')
+    actions = [(b"Enter sends", b"review edit\r"), (b"/allow 1", f"{command}\r".encode())]
+    if mode != "foreign":
         actions.extend([(b"Enter inspect", b"\x1b[F\x1b[A\r"), (b"Saved answer replayed", b"\t\x1b"),
                         (b"/allow 1", b"/allow 1\r")])
     else:
@@ -1740,7 +1748,7 @@ asyncio.run(WairuAvui(ReviewSession()).run())
     actions.append((b"Approved.", b"/quit\r"))
     run_terminal_case(
         [sys.executable, "-c", program], {**os.environ, "TERM": "xterm-256color", "HOME": str(home)},
-        actions, cwd=tmp_path if in_scope else foreign, dimensions=(24, 80), line_input=False,
+        actions, cwd=foreign if mode == "foreign" else tmp_path, dimensions=(24, 80), line_input=False,
     )
 
 

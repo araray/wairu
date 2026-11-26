@@ -3023,8 +3023,14 @@ journal, including an interrupted invocation, its recovered result and a
 later replay of the settled answer.
 
 ```sh
+wairu trace timeline --turn TURN_ID --tree
 wairu trace timeline interrupted.jsonl resumed.jsonl --capture replay.jsonl --tree
 ```
+
+With `--turn`, Wairu reads the journal and up to 16 recent registered captures
+in capture order. The journal is available even when a capture is missing or
+has been replaced. Use `--capture FILE` to include a separately saved copy.
+`/trace timeline --turn TURN_ID` supports recorded turns in the open conversation.
 
 Omit `--tree` for JSON. Use `/trace timeline "interrupted.jsonl" "resumed.jsonl"`
 in AVUI or the classic terminal. In AVUI use ↑ and ↓ to choose a capture or

@@ -1060,10 +1060,10 @@ def inspect_trace_command(args: str, *, conversation=None) -> str:
         from wairu.sessions.trace_notes import trace_note_command
 
         return trace_note_command(parts)
-    if len(parts) >= 2 and parts[0] == "timeline":
-        from wairu.sessions.trace_timeline import format_timeline, inspect_local_timeline
+    if parts[:1] == ["timeline"]:
+        from wairu.sessions.trace_timeline import format_timeline, inspect_trace_timeline_command
 
-        return format_timeline(inspect_local_timeline([Path(path) for path in parts[1:]]))
+        return format_timeline(inspect_trace_timeline_command(parts[1:], conversation=conversation))
     if len(parts) == 4 and parts[0] == "diff":
         _, path, left, right = parts
         return format_context_diff(compare_contexts(inspect_trace(Path(path).expanduser(), include_context=True), left, right))

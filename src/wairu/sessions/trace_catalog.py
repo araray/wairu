@@ -96,15 +96,36 @@ def recorded_traces(conversation: str | None, *, run: str | None = None, limit: 
     workspace = str(Path.cwd().resolve())
     try:
         with default_journal().transaction() as db:
-            rows = db.execute(
-                """SELECT s.id,e.at,e.body FROM streams s
-                   JOIN events e ON e.stream=s.id AND e.seq=1 AND e.kind=?
-                   WHERE s.workspace=? AND s.parent=? AND s.category=? AND (? IS NULL OR s.id=?)
-                   ORDER BY e.rowid DESC LIMIT ?""",
-                (_OPENED, workspace, conversation, _CATEGORY, run, run, limit),
-            ).fetchall()
+            return _catalog(db, workspace, conversation, run=run, limit=limit)
     except (FileNotFoundError, UninitializedJournal):
-        rows = []
+        return []
+
+
+def recorded_turn_captures(journal, workspace, turn, *, parent=None, limit):
+    scope = "conversation" if parent is not None else "workspace"
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            row = db.execute(
+                "SELECT parent FROM streams WHERE workspace=? AND category='coding' AND id=?",
+                (workspace, turn),
+            ).fetchone()
+            if row is not None and (parent is None or row["parent"] == parent):
+                return _catalog(db, workspace, row["parent"], turn=turn, limit=limit)
+    except (FileNotFoundError, UninitializedJournal):
+        pass
+    raise ValueError(f"Unknown recorded coding turn in this {scope}")
+
+
+def _catalog(db, workspace, parent, *, run=None, turn=None, limit):
+    rows = db.execute(
+        """SELECT s.id,e.at,e.body FROM streams s
+           JOIN events e ON e.stream=s.id AND e.seq=1 AND e.kind=?
+           WHERE s.workspace=? AND s.parent IS ? AND s.category=?
+             AND (? IS NULL OR s.id=?) AND (? IS NULL OR json_extract(e.body,'$.turn')=?)
+           ORDER BY e.rowid DESC LIMIT ?""",
+        (_OPENED, workspace, parent, _CATEGORY, run, run, turn, turn, limit),
+    )
     captures = []
     for row in rows:
         body = json.loads(row["body"])

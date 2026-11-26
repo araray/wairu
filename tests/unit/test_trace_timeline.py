@@ -1,26 +1,31 @@
 """Scope and evidence rules for the multi-capture journal timeline."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from wairu.sessions.batch_patch import PATCH_OBSERVED
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.trace import TraceRecorder
+from wairu.sessions.trace import TraceRecorder, inspect_trace_command
+from wairu.sessions.trace_catalog import remember_capture
 from wairu.sessions.trace_export import export_shareable_trace, read_trace_report
 from wairu.sessions.trace_links import inspect_effect_link, select_effect_link
 from wairu.sessions.trace_timeline import format_timeline, inspect_timeline
 
 
-def _capture(path, turn, cursor=None):
+def _capture(path, turn, cursor=None, *, receipts=None):
     recorder = TraceRecorder(path, turn_id=turn, provider_attempts=True)
     try:
+        if receipts is not None:
+            remember_capture(receipts, path, recorder)
         recorder._event("attempt.started", attempt=1, **({"step": 0, "journal_seq": cursor} if cursor else {}))
         recorder._event(
             "provider.observation", attempt=1, phase="resolved", provider="fixture",
             provider_request="1" * 32, provider_attempt="2" * 32, observation_sequence=1,
             route_ordinal=1, observed_ns=1, dropped_before=0, streaming=False,
         )
+        return recorder.capture_identity()[0]
     finally:
         recorder.close(0)
 
@@ -31,9 +36,57 @@ def scoped_turn(tmp_path):
     workspace = str(tmp_path)
     journal = SessionJournal(tmp_path / "journal")
     common = {"stream": turn, "workspace": workspace, "parent": "private-parent", "category": "coding"}
-    journal.append(**common, expected_tail=0, command="admit", kind="turn.opened", body={"prompt": "private input"})
+    journal.append(**common, expected_tail=0, command="admit", kind="turn.opened",
+                   body={"prompt": "private input", "parent_session": common["parent"]})
     journal.append(**common, expected_tail=1, command="request", kind="attempt.started", body={"step": 0})
     return turn, journal, workspace
+
+
+def test_timeline_by_turn_discovers_bound_captures_and_keeps_the_journal(tmp_path, monkeypatch, scoped_turn):
+    from typer.testing import CliRunner
+
+    from wairu.cli.main import app
+
+    turn, journal, workspace = scoped_turn
+    owner = "private-parent"
+    monkeypatch.chdir(workspace)
+    monkeypatch.setattr("wairu.sessions.trace_timeline.default_journal", lambda: journal)
+    runner = CliRunner()
+    command = ["trace", "timeline", "--turn", turn]
+    bare = runner.invoke(app, command)
+    assert bare.exit_code == 0, bare.output
+    assert json.loads(bare.output)["captures"] == []
+    assert len(json.loads(bare.output)["events"]) == 2
+
+    receipts = SimpleNamespace(journal=journal, workspace=workspace, parent=owner, id=turn)
+    first, replaced, missing = (tmp_path / name for name in ("still private.jsonl", "replaced.jsonl", "missing.jsonl"))
+    _capture(first, turn, 2, receipts=receipts)
+    replaced_id = _capture(replaced, turn, 2, receipts=receipts)
+    missing_id = _capture(missing, turn, 2, receipts=receipts)
+    replaced.rename(tmp_path / "original.jsonl")
+    _capture(replaced, turn, 2)
+    missing.unlink()
+
+    result = runner.invoke(app, [*command, "--capture", str(first)])
+    assert result.exit_code == 0, result.output
+    timeline = json.loads(result.output)
+    assert timeline["turn_id"] == turn
+    assert len(timeline["captures"]) == 1
+    assert timeline["events"][1]["observed_in"][0]["capture"] == 1
+    assert timeline["catalog"] == {"truncated": False, "unavailable": [
+        {"run": replaced_id, "state": "unavailable"}, {"run": missing_id, "state": "missing"},
+    ]}
+    assert str(tmp_path) not in result.output
+
+    assert "registered captures unavailable" in inspect_trace_command(f"timeline --turn {turn}", conversation=owner)
+    with pytest.raises(ValueError, match="Unknown recorded coding turn in this conversation"):
+        inspect_trace_command(f"timeline --turn {turn}", conversation="other")
+    with pytest.raises(ValueError, match="No open Wairu conversation"):
+        inspect_trace_command(f"timeline --turn {turn}")
+    foreign = tmp_path / "foreign.jsonl"
+    _capture(foreign, "b" * 32, 2)
+    result = runner.invoke(app, [*command, "--capture", str(foreign)])
+    assert result.exit_code == 2 and "same recorded coding turn" in result.output
 
 
 def test_timeline_requires_one_turn_and_canonical_workspace(tmp_path, scoped_turn):
