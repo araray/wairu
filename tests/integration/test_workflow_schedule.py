@@ -54,6 +54,7 @@ main()
 def test_workflow_webhook_survives_worker_restart_and_destination_change(tmp_path, monkeypatch):
     from typer.testing import CliRunner
 
+    from tests.integration.test_ritual_workflow import RITUAL as PATCH_RITUAL
     from wairu.cli.main import app
     from wairu.sessions import workflow_notifications
 
@@ -74,11 +75,17 @@ steps:
       arguments: {path: source.txt}
       exports: [text]
 """)
+    (overlay / "rituals" / "update-note.ritual.yaml").write_text(PATCH_RITUAL)
+    (root / "note.txt").write_text("original\n")
+    (root / "status.txt").write_text("READY\n")
+    inputs = tmp_path / "inputs.json"
+    inputs.write_text('{"replacement":"approved change"}')
     config = tmp_path / "wairu.toml"
     config.write_text(f"[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n")
     clock = [1800000000]
     monkeypatch.setattr(workflow_notifications, "time", SimpleNamespace(time=lambda: clock[0]))
     requests = []
+    replies = [503, 204]
 
     class Receiver(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -87,16 +94,19 @@ steps:
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append((self.path, self.headers.get("Idempotency-Key"), body))
-            self.send_response(503 if len(requests) == 1 else 204)
+            self.send_response(replies.pop(0) if replies else 204)
             self.end_headers()
 
     runner = CliRunner()
 
-    def cli(*args):
-        result = runner.invoke(app, ["--config", str(config), "workflow", "schedule", *args])
+    def workflow(*args):
+        result = runner.invoke(app, ["--config", str(config), "workflow", *args])
         assert result.exit_code == 0, (result.output, result.exception)
         assert "private-fixture-hook" not in result.output
         return json.loads(result.stdout) if result.stdout else None
+
+    def cli(*args):
+        return workflow("schedule", *args)
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as server:
         worker = threading.Thread(target=server.serve_forever, daemon=True)
@@ -139,6 +149,33 @@ steps:
             revoked, = cli("notifications", next_schedule["id"])
             assert revoked["state"] == "revoked" and revoked["attempts"] == 0
             assert len(requests) == 2
+
+            monkeypatch.setenv("WAIRU_FIXTURE_HOOK", url)
+            clock[0] = int(time.time())
+            replies.append(503)
+            scheduled_patch = cli(
+                "create", "team/update-note", "--at", "2020-01-01T00:00:02Z", "--inputs", str(inputs),
+                "--webhook-env", "WAIRU_FIXTURE_HOOK", "--notify-approvals",
+            )
+            run = cli("worker", "--once")
+            assert run["state"] == "awaiting_approval"
+            offer = run["steps"]["patch"]
+            terminal, alert = cli("notifications", scheduled_patch["id"])
+            assert terminal["state"] == "pending" and alert["state"] == "retrying"
+            assert alert["run_id"] == run["id"] and alert["notification_id"] != run["id"]
+            assert requests[-1] == ("/private-fixture-hook", alert["notification_id"], {
+                "schema": "wairu.workflow.approval_notification.v1", "run_id": run["id"],
+                "schedule_id": scheduled_patch["id"], "outcome": "awaiting_approval",
+                "due_utc": scheduled_patch["next_due_utc"], "approval_expires_utc": offer["approval_expires_at"],
+            })
+            workflow("decide", run["id"], offer["approval"], "approve")
+            clock[0] = alert["next_retry_utc"]
+            assert cli("worker", "--once")["state"] == "completed"
+            terminal, alert = cli("notifications", scheduled_patch["id"])
+            assert terminal["state"] == "delivered"
+            assert alert["state"] == "skipped" and alert["last_result"] == "approval_resolved"
+            assert [request[1] for request in requests[2:]] == [alert["notification_id"], run["id"]]
+            assert (root / "note.txt").read_text() == "approved change\n"
         finally:
             server.shutdown()
             worker.join()

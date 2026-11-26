@@ -79,6 +79,9 @@ WorkflowSocket = Annotated[
 WebhookEnv = Annotated[
     str | None, typer.Option("--webhook-env", metavar="VARIABLE", help="Enroll the webhook URL in this environment variable.")
 ]
+NotifyApprovals = Annotated[
+    bool, typer.Option("--notify-approvals", help="Also send alerts for pending approvals on scheduled runs.")
+]
 
 
 class Decision(str, Enum):
@@ -462,14 +465,17 @@ def create_schedule(
     cron: Cron = None,
     rrule: RRule = None,
     webhook_env: WebhookEnv = None,
+    notify_approvals: NotifyApprovals = False,
 ) -> None:
     """Enroll a pinned ritual and timing rule without executing its steps."""
     rule = timing_rule(at, every, local_time, timezone, weekday, cron=cron, rrule=rrule)
+    if notify_approvals and webhook_env is None:
+        raise typer.BadParameter("--notify-approvals requires --webhook-env")
 
     async def admit():
         from wairu.sessions.workflow_notifications import enroll_webhook
 
-        webhook = enroll_webhook(webhook_env) if webhook_env is not None else None
+        webhook = enroll_webhook(webhook_env, approvals=notify_approvals) if webhook_env is not None else None
         definition = await _prepare(
             ctx, ritual, inputs, model_route, budget, model_tokens, council_preset, jobs
         )
@@ -531,15 +537,18 @@ def schedule_history(
 def change_schedule_webhook(
     schedule: str, revision: Revision, webhook_env: WebhookEnv = None,
     clear: Annotated[bool, typer.Option(help="Revoke the webhook and its outstanding notifications.")] = False,
+    notify_approvals: NotifyApprovals = False,
 ) -> None:
     """Set or revoke the webhook for future workflow occurrences."""
     from wairu.sessions.workflow_notifications import enroll_webhook
 
     if clear == (webhook_env is not None):
         raise typer.BadParameter("Choose --webhook-env VARIABLE or --clear")
+    if notify_approvals and webhook_env is None:
+        raise typer.BadParameter("--notify-approvals requires --webhook-env")
 
     def change():
-        webhook = enroll_webhook(webhook_env) if webhook_env is not None else None
+        webhook = enroll_webhook(webhook_env, approvals=notify_approvals) if webhook_env is not None else None
         return local_schedules().set_webhook(schedule, revision, webhook)
 
     _operate(change)

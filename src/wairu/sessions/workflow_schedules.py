@@ -25,10 +25,18 @@ from wairu.sessions.workflows import CATEGORY as WORKFLOW
 CATEGORY = "workflow-schedule"
 BATCH_SIZE = 20
 _WEBHOOK_PROTOCOL = 3
+_APPROVAL_ALERT_PROTOCOL = 4
 _SCHEDULES = """SELECT s.id, s.tail, last.body FROM streams s
     JOIN events last ON last.stream=s.id AND last.seq=s.tail
     WHERE s.workspace=? AND s.category=?"""
 RunOccurrence = Callable[[str, int], Awaitable[dict]]
+
+
+def _schedule_protocol(version, webhook):
+    if webhook is None:
+        return version
+    required = _APPROVAL_ALERT_PROTOCOL if webhook.get("approvals") else _WEBHOOK_PROTOCOL
+    return max(version, required)
 
 
 class WorkflowSchedules:
@@ -48,7 +56,7 @@ class WorkflowSchedules:
     @staticmethod
     def _definition(payload: str) -> dict:
         definition = json.loads(payload)
-        if definition.get("version") not in (1, 2, _WEBHOOK_PROTOCOL):
+        if definition.get("version") not in (1, 2, _WEBHOOK_PROTOCOL, _APPROVAL_ALERT_PROTOCOL):
             raise ValueError("Unsupported workflow schedule protocol")
         definition.pop("plan", None)
         return definition
@@ -78,7 +86,7 @@ class WorkflowSchedules:
         first = rule.anchor_utc if rule.anchor_utc is not None else now
         schedule = uuid.uuid4().hex
         definition = {
-            "version": _WEBHOOK_PROTOCOL if webhook is not None else rule.protocol_version,
+            "version": _schedule_protocol(rule.protocol_version, webhook),
             "revision": 1,
             "state": "active",
             "owner_uid": local_owner_uid(),
@@ -146,7 +154,7 @@ class WorkflowSchedules:
                 definition.pop("webhook")
             else:
                 definition["webhook"] = webhook
-                definition["version"] = _WEBHOOK_PROTOCOL
+                definition["version"] = _schedule_protocol(definition["version"], webhook)
             definition["revision"] += 1
             self._write(db, schedule, tail, "notification_changed", definition)
         return self._present(schedule, tail + 1, definition)
@@ -350,6 +358,8 @@ class WorkflowSchedules:
                 except (OSError, ValueError):
                     result = await self.workflows.defer_worker(run_id, cursor)
                 yield result
+                if result["state"] == "awaiting_approval" and (may_start is None or may_start()):
+                    await deliver_notifications(self.journal, self.workspace, may_start=may_start)
             except CoordinatorBusy:
                 continue
         if may_start is None or may_start():

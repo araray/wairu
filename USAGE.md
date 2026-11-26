@@ -5872,6 +5872,13 @@ Replacing or clearing the webhook revokes outstanding deliveries and applies
 to future occurrences. A request already in flight may reach the receiver.
 Run the same Wairu version for enrollment and scheduled delivery.
 
+Add `--notify-approvals` when creating or updating the webhook to also receive an
+alert for each pending approval. The approval alert has its own stable
+`Idempotency-Key` and includes the expiry time. Use its run ID with
+`wairu workflow show RUN` to review the request locally. A retry is skipped if
+the approval has expired, been decided, or its run has been cancelled. The
+terminal outcome uses its own notification and key.
+
 #### Preview cron and RRULE schedules
 
 Both `workflow schedule` and `worktree handoff schedule` accept these

@@ -442,13 +442,20 @@ class _WorkflowWriter(JournalWriter):
 
     async def record(self, command, kind, body, *, before_insert=None):
         hook = before_insert
-        if self.program_plan is not None and kind in {
+        program_guard = self.program_plan is not None and kind in {
             "step.started", "step.program_call", "step.approval_requested", "step.decided",
-        }:
+        }
+        approval_notice = kind == "step.approval_requested" and "approval_expires_at" in body
+        if program_guard or approval_notice:
             def before_insert(db):
-                require_live_program(db, self.workspace, self.id, self.program_plan)
+                if program_guard:
+                    require_live_program(db, self.workspace, self.id, self.program_plan)
                 if hook is not None:
                     hook(db)
+                if approval_notice:
+                    from wairu.sessions.workflow_notifications import enqueue_approval_notification
+
+                    enqueue_approval_notification(db, self.workspace, self.id, self.tail + 1)
 
         return await super().record(command, kind, body, before_insert=before_insert)
 
