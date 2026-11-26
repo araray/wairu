@@ -437,6 +437,8 @@ async def test_usage_last_attributes_legacy_steps_to_the_bound_storage_and_curre
     turn = CodingReceipts(journal, str(tmp_path), parent="owner")
     await turn.open_interactive(llmcore_session_id="original-history")
     await turn.add("attempt.started", "0", step=0)
+    await turn.add("attempt.not_sent", "0", step=0, required_input_tokens=100, available_input_tokens=80)
+    await turn.add("attempt.started", "0/1", step=0)
     await turn.add("attempt.settled", "0", step=0, text="", request_id="known-reply",
                    calls=[{"id": "wire", "name": "read_file", "arguments": {"path": "source.py"}}])
     foreign = CodingReceipts(journal, str(tmp_path), parent="other")
@@ -453,6 +455,7 @@ async def test_usage_last_attributes_legacy_steps_to_the_bound_storage_and_curre
     assert turn.id in rows["Last recorded turn"] and foreign.id not in rows["Last recorded turn"]
     assert rows["Recorded input / output"] == "16 / 4 tokens · 20 total"
     assert rows["Saved model steps"] == "1 record · 1 locally estimated"
+    assert rows["Model requests"] == "2 recorded · 1 settled · 1 not sent"
     current = session(client, _record_coding_turns=True)
     active = dict(await usage_rows(current, "last", activity=TerminalActivity("Resuming", False, turn.id)))
     assert active["Current recorded turn"] == rows["Last recorded turn"]

@@ -200,8 +200,8 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
                         asyncio.to_thread(_recorded_provider_state, workspace, parent, pending),
                         asyncio.to_thread(_turn_swarm_rows, workspace, parent, pending, details=False),
                     )
-                    capacity, recovery, turn_phase, observed_route, spending_rows = provider
-                    rows.extend(spending_rows + swarm_rows)
+                    capacity, recovery, turn_phase, observed_route, turn_rows = provider
+                    rows.extend(turn_rows + swarm_rows)
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     logger.debug("Recorded provider state unavailable (%s)", type(exc).__name__)
         if getattr(session, "accepts_attached_prompts", False) is True:
@@ -344,6 +344,7 @@ def _recorded_provider_state(workspace, parent, turn_id):
     from wairu.sessions.recorded_provider import format_route_outcome
     from wairu.sessions.swarm_scheduling import RouteScheduler
     from wairu.sessions.turn_recovery import describe_recovery_phase, turn_recovery_in
+    from wairu.sessions.turn_usage import model_request_counts
 
     journal = default_journal()
     with journal.transaction() as db:
@@ -355,9 +356,10 @@ def _recorded_provider_state(workspace, parent, turn_id):
         capacity = RouteScheduler(journal, workspace).live_turn_capacity(db, turn_id) if live else None
         turn.load_in(db)
         snapshot = turn_recovery_in(db, turn, live=live)
-        spending_rows = _turn_spending_rows(turn.budget_id, snapshot.get("spending"))
+        rows = _turn_spending_rows(turn.budget_id, snapshot.get("spending"))
+        rows.extend(_model_request_rows(model_request_counts(db, turn, snapshot)))
         if capacity:
-            return capacity, None, None, None, spending_rows
+            return capacity, None, None, None, rows
         recovery = snapshot["recovery"]
         if live and (recovery or {}).get("source") != "rate_limit":
             recovery = None
@@ -366,7 +368,7 @@ def _recorded_provider_state(workspace, parent, turn_id):
             phase = f"{describe_recovery_phase(snapshot)} · /recovery"
         observed = snapshot.get("provider_outcome")
         route = format_route_outcome(observed["routes"][-1]) if observed else None
-        return None, recovery, phase, route, spending_rows
+        return None, recovery, phase, route, rows
 
 
 def _capacity_rows(capacity: dict) -> Rows:
@@ -819,6 +821,7 @@ async def _last_turn_usage_rows(session, *, turn_id: str | None = None) -> Rows:
         else:
             calls.append(by_id.pop(step["assistant_id"], None) or _Call.from_record({}, None, source="unavailable"))
     rows = [(title, f"{report['turn_id']} · #{report['through_seq']} · {report['phase']}")]
+    rows.extend(_model_request_rows(report["model_requests"]))
     if calls:
         rows.extend(_saved_usage_rows("Saved model steps", calls, client))
     else:
@@ -827,6 +830,16 @@ async def _last_turn_usage_rows(session, *, turn_id: str | None = None) -> Rows:
     rows.extend(_turn_spending_rows(report["budget_id"], report["spending"]))
     rows.extend(await asyncio.to_thread(_turn_swarm_rows, workspace, parent, report["turn_id"]))
     return rows
+
+
+def _model_request_rows(counts: Mapping[str, int]) -> Rows:
+    if not counts:
+        return []
+    details = [f"{sum(counts.values()):,} recorded"]
+    for label in ("settled", "waiting to send", "in progress", "not sent", "rate limited", "context rejected", "unconfirmed"):
+        if count := counts.get(label):
+            details.append(f"{count:,} {label}")
+    return [("Model requests", " · ".join(details))]
 
 
 def _saved_coding_rows(workspace: str, parent: str | None) -> Rows:

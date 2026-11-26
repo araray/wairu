@@ -281,6 +281,8 @@ def test_owner_terminal_recovers_a_killed_native_request(tmp_path, monkeypatch, 
                     time.sleep(.02)
                 assert script.requests[-1]["body"] == script.requests[-2]["body"]
                 assert turn.review_notice_cursor == sent["sequence"]
+                peer.send(b"/usage last\r")
+                peer.terminal("Model requests · 2 recorded · 1 settled · 1 unconfirmed".encode())
                 peer.send((later_prompt + "\r").encode())
                 peer.terminal(success.encode())
                 message = script.requests[-1]["body"]["messages"][-1]["content"]

@@ -145,6 +145,7 @@ def test_installed_avui_reopens_a_failed_attempt_without_trace_capture(tmp_path,
             peer.send(b"/status\r")
             peer.terminal(b"Recorded provider outcome")
             peer.terminal(f"deepseek:{replacement.MODEL} \u00b7 failed \u00b7 HTTP 403".encode())
+            peer.terminal("Model requests · 1 recorded · 1 unconfirmed".encode())
             peer.send(b"/status providers deepseek\r")
             peer.terminal(b"Last recorded provider attempt")
             peer.terminal(f"deepseek:{replacement.MODEL} \u00b7 failed \u00b7 HTTP 403".encode())
@@ -158,6 +159,7 @@ def test_installed_avui_reopens_a_failed_attempt_without_trace_capture(tmp_path,
             peer.terminal(b"Wire #1 HTTP 403")
             peer.send(b"/usage last\r")
             peer.terminal(b"Last recorded turn")
+            peer.terminal("Model requests · 1 recorded · 1 unconfirmed".encode())
             peer.terminal(b"No settled model usage observed yet")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0

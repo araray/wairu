@@ -4464,6 +4464,10 @@ such as model, status code and elapsed time. It makes no provider request.
 calls and spending holds, including receipts from before a restart. While idle
 it shows the newest recorded turn, including an interrupted one. Older turns
 use identifiable saved replies when available and mark gaps in token coverage.
+`/usage last` and pending-turn `/status` also count the model requests Wairu
+recorded. The count distinguishes settled replies, known pre-send stops,
+rate limits and unconfirmed replies. An unanswered request stays visible
+after a successful resend. Token and fee totals use the available usage evidence.
 The same view shows worker usage for review trees and background review jobs
 admitted by that turn. It keeps worker spending and unresolved holds separate
 from the parent model's totals. A background job stays attributed to its
