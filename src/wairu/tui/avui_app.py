@@ -1597,7 +1597,7 @@ class WairuAvui:
             self._append(TranscriptRole.SYSTEM, selected)
         if self.composer.value.strip() and not self.composer.value.lstrip().startswith("/"):
             hint = "Enter opens model picker" if getattr(self.session, "needs_model_selection", False) is True else "Enter sends"
-            self.notices.announce(f"Draft kept · {hint}")
+            self.status.set_text(f"Draft kept · {hint}")
         self.route_picker_cleanup = asyncio.create_task(picker.shutdown())
 
     async def _open_session_browser(self, query):

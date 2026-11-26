@@ -270,7 +270,9 @@ async def test_save_moves_the_current_session_key_only_after_verifying_the_vault
 @pytest.mark.parametrize("route", ["direct", "manifest", "pool", "preset"])
 async def test_background_launch_refuses_session_only_routes_until_the_key_is_saved(vault, session, tmp_path, monkeypatch, route):
     from wairu.repl.swarm_launch import OperatorSwarmLaunch
+    from wairu.sessions.journal import default_journal
     from wairu.sessions.process_jobs import ProcessJobs
+    from wairu.sessions.spending import BudgetLedger
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -289,7 +291,8 @@ async def test_background_launch_refuses_session_only_routes_until_the_key_is_sa
         args = "--manifest reviews.json"
     elif route == "pool":
         session._llmcore.routing = SimpleNamespace(pools=lambda: {"review": ["openai:gpt-4.1-mini#openai"]})
-        args += " --model pool:review"
+        budget = BudgetLedger(default_journal(), str(tmp_path)).create(cap=1_000_000, output_limit=200)
+        args += f" --model pool:review --budget {budget}"
     elif route == "preset":
         session.config_path = tmp_path / "wairu.toml"
         session.config_path.write_text('[wairu.swarm.presets.review.workers.reader]\nroute="openai/gpt-4.1-mini"\n')
