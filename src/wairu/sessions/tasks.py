@@ -204,6 +204,13 @@ class ConversationTasks:
         return read_swarm_diff(self.journal, self.workspace, ref.batch, ref.ordinal, generation=ref.generation,
                                receipt=ref.receipt, operation=operation, page=page)
 
+    def commit_worker(self, ref: WorkerResultRef, *, expected=None):
+        from wairu.sessions.swarm_commits import commit_worker_result
+
+        self._batch_parent(ref.batch)
+        return commit_worker_result(self.journal, self.workspace, ref.batch, ref.ordinal,
+                                    generation=ref.generation, receipt=ref.receipt, expected=expected)
+
     def compare_workers(self, left: WorkerResultRef, right: WorkerResultRef):
         from wairu.sessions.swarm_view import read_worker_comparison
 

@@ -430,6 +430,26 @@ def worker_diff(
     typer.echo(json.dumps(report, ensure_ascii=False) if json_output else format_swarm_diff(report))
 
 
+@app.command("commit")
+def worker_commit(
+    batch_id: str,
+    member: int = typer.Argument(..., min=1, max=128),
+    generation: int | None = typer.Option(None, "--generation", min=1),
+    receipt: int | None = typer.Option(None, "--receipt", min=1),
+    expected: str | None = typer.Option(None, "--apply", help="Confirm the exact digest from the preview."),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Preview or commit the saved changes of a successful worktree worker."""
+    from wairu.sessions.swarm_commits import commit_worker_result, format_worker_commit
+
+    try:
+        report = commit_worker_result(default_journal(), str(Path.cwd().resolve()), batch_id, member,
+                                      generation=generation, receipt=receipt, expected=expected)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(report, ensure_ascii=False) if json_output else format_worker_commit(report))
+
+
 @app.command("compare")
 def compare(
     batch_id: str,

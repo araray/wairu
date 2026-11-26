@@ -15,7 +15,7 @@ from wairu.tui.trace_browser import TraceEntryList
 
 class TurnDiffView(Stack):
     def __init__(self, report, workspace, read, close, *, undo=None, formatter=None, return_to="chat", read_async=False,
-                 review=None):
+                 review=None, commit=None):
         self.workspace, self.read, self.close = workspace, read, close
         self.report = report
         self.undo = undo
@@ -23,7 +23,8 @@ class TurnDiffView(Stack):
         self.return_to = return_to
         self.read_async = read_async
         self.review = review
-        self.undo_report = self.router = self.pending = None
+        self.commit = commit
+        self.commit_report = self.undo_report = self.router = self.pending = None
         self.key_handlers = []
         self.list = TraceEntryList(self._activate, identifier="turn-diff-operations")
         self.detail = TextView(WidgetConfig("turn-diff-preview", focusable=True, tab_index=2))
@@ -64,7 +65,7 @@ class TurnDiffView(Stack):
         key = context.event.payload.get("text" if context.event.type == "input.text" else "key")
         if key in {"Esc", "Escape"}:
             if not self._busy():
-                if self.undo_report is not None:
+                if self.undo_report is not None or self.commit_report is not None:
                     self._render(self.report)
                 else:
                     asyncio.get_running_loop().call_soon(self.close, self)
@@ -78,7 +79,14 @@ class TurnDiffView(Stack):
         elif key == "v" and self._review_available():
             if not self._busy():
                 asyncio.get_running_loop().call_soon(self.review, self)
-        elif key in {"Left", "Right"} and self.undo_report is None:
+        elif key == "c" and self.commit is not None and self.commit_report is None:
+            if not self._busy():
+                self.pending = asyncio.create_task(self._load_commit())
+        elif key == "a" and self.commit_report is not None:
+            if self.commit_report["state"] in ("ready", "prepared") and not self._busy():
+                self.hint.set_text("Committing settled worker changes…")
+                self.pending = asyncio.create_task(self._load_commit(self.commit_report["sha256"]))
+        elif key in {"Left", "Right"} and self.undo_report is None and self.commit_report is None:
             current = self.report["selected"]
             page = current["page"] + (1 if key == "Right" else -1)
             if 1 <= page <= current["page_count"]:
@@ -90,7 +98,7 @@ class TurnDiffView(Stack):
         context.stop_propagation()
 
     def _activate(self, key):
-        return self._start(int(key), 1)
+        return self.commit_report is None and self._start(int(key), 1)
 
     def _busy(self):
         return self.pending is not None and not self.pending.done()
@@ -118,7 +126,23 @@ class TurnDiffView(Stack):
                 and selected["result_sequence"] is not None)
 
     def _review_available(self):
-        return self.review is not None and self.undo_report is None and bool(self.report["selected"]["reviewed_diff"])
+        return (self.review is not None and self.undo_report is None and self.commit_report is None
+                and bool(self.report["selected"]["reviewed_diff"]))
+
+    async def _load_commit(self, expected=None):
+        from wairu.sessions.swarm_commits import format_worker_commit
+
+        try:
+            report = await asyncio.to_thread(self.commit, expected=expected)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.hint.set_text(plain_output(str(exc)))
+        else:
+            self.commit_report = report
+            self.detail.set_text(plain_output(format_worker_commit(report)))
+            self.detail.scroll_to_line(0)
+            self.hint.set_text("a commits the listed files · Esc diff" if report["state"] in ("ready", "prepared")
+                               else "Esc diff")
+            self.tree.focus_manager.request_focus(self.detail, "worker-commit-preview")
 
     async def _load_undo(self, expected=None):
         try:
@@ -133,11 +157,12 @@ class TurnDiffView(Stack):
             self.tree.focus_manager.request_focus(self.detail, "undo-preview")
 
     def _render(self, report):
-        self.undo_report = None
+        self.commit_report = self.undo_report = None
         self.report = report
         self.detail.set_text(self.formatter(report, inventory=False) if self.formatter else
                              format_turn_diff(report, self.workspace, inventory=False))
         self.detail.scroll_to_line(0)
         undo = " · u undo preview" if self._undo_available() else ""
         review = " · v council" if self._review_available() else ""
-        self.hint.set_text(f"Enter selects · Tab to diff · ←/→ pages{undo}{review} · Esc {self.return_to}")
+        commit = " · c commit result" if self.commit is not None else ""
+        self.hint.set_text(f"Enter selects · Tab to diff · ←/→ pages{undo}{review}{commit} · Esc {self.return_to}")

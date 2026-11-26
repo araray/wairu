@@ -74,7 +74,7 @@ def _directory_entries(nodes):
     return groups
 
 
-def build_tree(checkout, parent, scopes, content_sha256):
+def build_tree(checkout, parent, scopes, content_sha256, *, preview=False):
     previous = _tree_entries(checkout, parent)
     nodes, blobs, seal = _snapshot(checkout, parent)
     if seal != content_sha256:
@@ -96,6 +96,8 @@ def build_tree(checkout, parent, scopes, content_sha256):
     directories = [name for name, (mode, _) in nodes.items() if mode == "040000"]
     if empty := next((name for name in directories if name not in groups), None):
         raise ValueError(f"The worker's checkout includes an empty directory: {empty!r}")
+    if preview:
+        return None, changed
     for name in changed:
         if name in blobs and nodes[name][1] != original_files.get(name, (None, None))[1]:
             _write_blob(checkout, *blobs[name])

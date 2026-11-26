@@ -5731,6 +5731,14 @@ For the CLI, use `wairu council run --swarm-edit BATCH/MEMBER@GENERATION:OPERATI
 with the question, options, and roster. The council inherits any budget
 recorded on the source swarm.
 
+Press **c** in the local `/tasks` diff viewer to preview a commit of all
+settled changes from a successful writer. Press **a** to commit the listed
+files to its assignment branch. If the files or index changed after the
+worker finished, restore the settled checkout before committing. In the
+CLI, `wairu swarm commit BATCH_ID MEMBER --generation N --receipt SEQ`
+prints the same preview and the command to confirm it. `/swarm commit`
+takes the same arguments in chat.
+
 `wairu swarm status BATCH` and `wairu swarm attach BATCH` show the worktree and
 latest recorded review. The operator can then use the existing `worktree`
 commands to review and prepare a fast-forward branch.

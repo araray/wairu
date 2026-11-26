@@ -335,7 +335,7 @@ def format_swarm_comparison(results) -> str:
 
 
 def swarm_batch_report(action: str, arguments: str) -> str:
-    """Read admitted status or one recorded worker result, including during a batch."""
+    """Inspect a recorded worker or publish the exact confirmed changes."""
     if action == "compare":
         fields, pages = parse_swarm_comparison(arguments)
         results = read_worker_comparison(default_journal(), str(Path.cwd().resolve()), *fields, **pages)
@@ -343,15 +343,15 @@ def swarm_batch_report(action: str, arguments: str) -> str:
     fields = arguments.split()
     if action == "status" and len(fields) != 1:
         raise ValueError("Use /swarm status [BATCH].")
-    if action in {"result", "diff"}:
+    if action in {"result", "diff", "commit"}:
         options = dict(zip(fields[2::2], fields[3::2], strict=False))
-        allowed = {"--generation", "--receipt", "--page"}
-        if action == "diff":
-            allowed.add("--operation")
+        extra = {"result": " [--page N]", "diff": " [--operation N] [--page N]", "commit": " [--apply DIGEST]"}
+        allowed = {"--generation", "--receipt"} | {
+            "result": {"--page"}, "diff": {"--operation", "--page"}, "commit": {"--apply"},
+        }[action]
         if (len(fields) < 2 or len(options) * 2 != len(fields) - 2
                 or options.keys() - allowed):
-            operation = " [--operation N]" if action == "diff" else ""
-            raise ValueError(f"Use /swarm {action} BATCH MEMBER [--generation N] [--receipt SEQ]{operation} [--page N].")
+            raise ValueError(f"Use /swarm {action} BATCH MEMBER [--generation N] [--receipt SEQ]{extra[action]}.")
     try:
         batch = UUID(fields[0]).hex
     except ValueError:
@@ -382,6 +382,12 @@ def swarm_batch_report(action: str, arguments: str) -> str:
         operation = int(value) if (value := options.get("--operation")) else None
     except ValueError:
         raise ValueError("Use integer member and option numbers.") from None
+    if action == "commit":
+        from wairu.sessions.swarm_commits import commit_worker_result, format_worker_commit
+
+        report = commit_worker_result(journal, workspace, batch, ordinal, generation=generation,
+                                      receipt=receipt, expected=options.get("--apply"))
+        return format_worker_commit(report, prefix="/swarm")
     if action == "diff":
         from wairu.sessions.swarm_diff import format_swarm_diff, read_swarm_diff
 

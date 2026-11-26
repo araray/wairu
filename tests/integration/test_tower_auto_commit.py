@@ -58,15 +58,15 @@ def test_installed_tower_recovers_opted_in_commit_without_replaying_the_worker(t
 import os
 import runpy
 import sys
-from wairu.sessions import tower_commits
+from wairu.sessions import worktree_commits
 
-original = tower_commits._git
+original = worktree_commits._git
 def interrupt_after_index(cwd, *args, **options):
     outcome = original(cwd, *args, **options)
     if 'read-tree' in args:
         os._exit(73)
     return outcome
-tower_commits._git = interrupt_after_index
+worktree_commits._git = interrupt_after_index
 sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name='__main__')
 """)

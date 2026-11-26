@@ -63,8 +63,11 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
     origin.mkdir()
     (origin / "source.txt").write_text("before\n")
     replacement.git(origin, "init", "-q", "-b", "main")
+    replacement.git(origin, "config", "user.name", "fixture")
+    replacement.git(origin, "config", "user.email", "fixture@example.invalid")
     replacement.git(origin, "add", ".")
-    replacement.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    replacement.git(origin, "commit", "-qm", "base")
+    parent = replacement.git(origin, "rev-parse", "HEAD")
 
     class GuidedWorktree(Script):
         def answer(self, body):
@@ -148,6 +151,27 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
             peer.send(b"\x1b[Bp")
             peer.terminal(b"Recorded file edits")
             peer.terminal(b"+after")
+            requests = len(script.requests)
+            peer.send(b"c")
+            peer.terminal(b"differs from the settled worker")
+            (checkout / "source.txt").write_text("after\n")
+            peer.send(b"c")
+            peer.terminal(b"a commits the listed files")
+            assert replacement.git(checkout, "rev-parse", "HEAD") == parent
+            (checkout / "source.txt").write_text("later owner edit\n")
+            peer.send(b"a")
+            peer.terminal(b"differs from the settled worker")
+            assert replacement.git(checkout, "rev-parse", "HEAD") == parent
+            (checkout / "source.txt").write_text("after\n")
+            peer.send(b"a")
+            peer.terminal(b"Committed ")
+            head = replacement.git(checkout, "rev-parse", "HEAD")
+            assert head != parent and replacement.git(checkout, "show", "HEAD:source.txt") == "after\n"
+            assert replacement.git(origin, "rev-parse", "HEAD") == parent
+            assert len(script.requests) == requests
+            (checkout / "source.txt").write_text("later owner edit\n")
+            peer.send(b"\x1b")
+            peer.terminal(b"+after")
             peer.send(b"v")
             peer.terminal(b"Preset")
             peer.terminal(b"edit-review")
@@ -159,6 +183,8 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
             assert len(script.requests) == sent
             peer.send(b"\x1b[B\r")
             peer.terminal(b"Recommendation")
+            peer.send(f'/swarm commit {job["swarm_batch"]} 1\r'.encode())
+            peer.terminal(b"Committed ")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
         diff = subprocess.run([str(entry), "--config", str(profile), "swarm", "diff", job["swarm_batch"], "1", "--json"],
@@ -166,6 +192,13 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
         selected = json.loads(diff.stdout)["selected"]
         assert selected["state"] == "applied" and "+after" in selected["reviewed_diff"]
         assert "later owner edit" not in selected["reviewed_diff"]
+        receipt = json.loads(diff.stdout)["receipt"]
+        committed = subprocess.run(
+            [str(entry), "--config", str(profile), "swarm", "commit", job["swarm_batch"], "1", "--generation", "1",
+             "--receipt", str(receipt), "--json"], capture_output=True, check=True, cwd=origin, env=env, timeout=20,
+        )
+        result = json.loads(committed.stdout)
+        assert (result["state"], result["head"], result["source"]["receipt"]) == ("committed", head.strip(), receipt)
         from wairu.sessions.council_memo import read_council_memo
 
         [council] = journal.streams(jobs.workspace, "council")
@@ -183,7 +216,6 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
 
             observer = tmp_path / "observer-home"
             observer.mkdir()
-            receipt = json.loads(diff.stdout)["receipt"]
             batch = job["swarm_batch"]
 
             async def verify_host(process, endpoint):

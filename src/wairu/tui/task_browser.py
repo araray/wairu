@@ -406,7 +406,8 @@ class TaskBrowser(Stack):
             return
         view = TurnDiffView(report, Path(report["checkout"]), read, self._close_worker_diff,
                             formatter=format_swarm_diff, return_to="result" if self.result_page else "roster",
-                            review=partial(self.review_edit, self) if self.review_edit else None)
+                            review=partial(self.review_edit, self) if self.review_edit else None,
+                            commit=partial(self.store.commit_worker, ref) if report["state"] == "completed" else None)
         self.tree.mount(self, view)
         self.worker_diff = view
         self.panel.set_visibility(Visibility.HIDDEN)

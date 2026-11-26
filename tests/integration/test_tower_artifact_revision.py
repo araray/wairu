@@ -27,10 +27,10 @@ def _interrupt_commit(env, origin, batch, phase):
 import os
 import sys
 from wairu.repl.tower import tower_report
-from wairu.sessions import tower_commits
+from wairu.sessions import worktree_commits
 
 if sys.argv[2] == 'index':
-    original = tower_commits._git
+    original = worktree_commits._git
 
     def interrupt_after_index(cwd, *args, **options):
         result = original(cwd, *args, **options)
@@ -38,9 +38,9 @@ if sys.argv[2] == 'index':
             os._exit(73)
         return result
 
-    tower_commits._git = interrupt_after_index
+    worktree_commits._git = interrupt_after_index
 else:
-    tower_commits._record = lambda *args: os._exit(73)
+    worktree_commits.WorkerCommit._record = lambda *args: os._exit(73)
 tower_report(f'commit {sys.argv[1]} 1')
 """
     result = subprocess.run([sys.executable, "-B", "-c", script, batch, phase], cwd=origin, env=env,
