@@ -3894,6 +3894,11 @@ voter you want to receive the passage. Return to the brief and choose
 Use `/council pick BATCH` to open a known batch. To use a historical read, add
 `--source-ref COMMIT` to `/council pick`, with or without a batch ID.
 
+From **Blind swarm findings**, open a completed finding and choose
+**Browse confirmed reads** to see passages confirmed in that worker
+generation. A read confirmed during recovery appears with the generation
+that confirmed it. Open a receipt and grant the passage to individual voters.
+
 ### Cite uncommitted workspace files
 
 Add `--source-workspace` to `wairu council run` with `--cite`, `--cite-json`

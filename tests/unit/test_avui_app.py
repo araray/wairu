@@ -3173,6 +3173,78 @@ if __name__ == "__main__":
         asyncio.run(WairuAvui(ReviewSession()).run())
 
 
+async def test_council_finding_opens_and_grants_reads_from_its_exact_generation(tmp_path, monkeypatch):
+    from wairu.plugins.text_edits import file_revision
+    from wairu.sessions.council import Seat
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.swarm_reads import confirm_reads, prepare_reads
+    from wairu.tui import council_picker
+
+    monkeypatch.chdir(tmp_path)
+    journal = SessionJournal(tmp_path / "journal")
+    monkeypatch.setattr(council_picker, "default_journal", lambda: journal)
+    batch = "a" * 32
+    bound = {"stream": batch, "workspace": str(tmp_path), "parent": "owner", "category": "swarm"}
+
+    def record(tail, command, kind, body):
+        return journal.append(**bound, expected_tail=tail, command=command, kind=kind, body=body)
+
+    def prepare(member, generation, filename, *, delivered=True):
+        path = tmp_path / filename
+        path.write_text(f"{filename}\n")
+        inbox = SimpleNamespace(journal=journal, workspace=str(tmp_path), parent="owner", batch=batch,
+                                member=member, generation=generation)
+        page = {"path": str(path), "offset": 1, "lines": [f"1|{filename}"], "revision": file_revision(path)}
+        result = {"tool_name": "read_file_lines", "success": True, "call_id": filename, "result": page}
+        records = prepare_reads(inbox, "session", "request", [result], [
+            SimpleNamespace(id=filename, content=json.dumps(page)),
+        ])
+        receipt = records[filename]
+        if delivered:
+            observed = SimpleNamespace(message_id=filename, request_id="request", call_id=filename,
+                                       content_sha256=receipt["feedback_sha256"])
+            confirm_reads(inbox, records, [observed], "response", {"provider": "fixture", "model": "reader"})
+        return receipt["id"]
+
+    tail = record(0, "open", "batch.opened", {"generation": 1, "steering": 1})
+    tail = record(tail, "1:start-1", "member.started", {"ordinal": 1})
+    tail = record(tail, "1:start-2", "member.started", {"ordinal": 2})
+    original = prepare(1, 1, "original.txt")
+    prepare(1, 1, "undelivered.txt", delivered=False)
+    prepare(2, 1, "sibling.txt")
+    tail = record(tail, "resume", "batch.resumed", {"generation": 2, "steering": 1})
+    record(tail, "2:start-1", "member.started", {"ordinal": 1})
+    prepare(1, 2, "retry.txt")
+
+    picker = council_picker.CouncilPicker(ReviewSession(), {}, lambda _: None, read_batch=batch, saved_findings={
+        "1@1": {"generation": 1, "state": "completed", "summary": "Original finding."},
+    })
+    picker.read_batch = "another-batch"
+    picker.seats = [Seat.from_spec("reader=fixture/model"), Seat.from_spec("critic=fixture/model")]
+
+    def choices():
+        return [picker.list.model.at(index)["label"] for index in range(len(picker.list.actions))]
+
+    def select(label):
+        picker.list.move_cursor_edge(False)
+        picker.list.move_cursor(choices().index(label))
+        assert picker.list.activate_cursor()
+
+    picker.open_finding("1@1")
+    select("Browse confirmed reads")
+    await picker.pending
+    [entry] = [label for label in choices() if label.startswith("#")]
+    assert "original.txt" in entry
+    select(entry)
+    await picker.pending
+    select("Grant to reader")
+    assert picker.cite_reads == [f"reader={batch}/{original}"]
+    select("Back to reads")
+    await picker.pending
+    select("Back to finding")
+    assert "Remove finding" in choices() and picker.read_batch == "another-batch"
+
+
 @pytest.mark.parametrize(("change_preset", "directed"), [(False, False), (True, False), (False, True)],
                          ids=["original", "changed-after-preview", "facilitator-order"])
 def test_keyboard_council_picker_runs_exact_preset_and_returns_to_chat(tmp_path, monkeypatch, change_preset, directed):

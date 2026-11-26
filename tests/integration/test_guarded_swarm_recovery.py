@@ -553,6 +553,11 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
         }]
         [confirmed] = read_receipts(journal, workspace, ident)
         assert confirmed["id"] == pending["id"] and confirmed["generation"] == 1
+        confirmation_generation = confirmed["confirmation"]["confirmed_generation"]
+        assert confirmation_generation > confirmed["generation"]
+        assert read_receipts(journal, workspace, ident, member=2, confirmed_for=confirmation_generation) == [confirmed]
+        assert not read_receipts(journal, workspace, ident, member=2, confirmed_for=1)
+        assert not read_receipts(journal, workspace, ident, member=1, confirmed_for=confirmation_generation)
         ledger_after = cli("budget", "show", budget, "--attempts")
         expected = {item["id"] for item in ledger_after["attempts"]}
         assert confirmed["confirmation"]["spend_attempt"] in expected

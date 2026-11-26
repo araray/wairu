@@ -47,6 +47,7 @@ from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.spending import BudgetLedger, format_budget_choice, format_usd
 from wairu.sessions.swarm_reads import inspect_read_evidence, read_confirmation_label, read_receipts
 from wairu.sessions.swarm_routes import guarded_pool_names
+from wairu.sessions.swarm_view import parse_worker_result_selector
 from wairu.tui.worker_read_view import format_worker_read
 
 _READS_PER_PAGE = 20
@@ -628,74 +629,95 @@ class CouncilPicker:
         self.read_batch = batch
         self.choose_reads()
 
-    def choose_reads(self, after=0):
-        self.menu("Loading worker reads", [])
-        self.pending = asyncio.create_task(self.load_reads(after))
+    def _finding_read_scope(self, finding):
+        if finding is None:
+            return self.read_batch, None, None
+        member, _ = parse_worker_result_selector(str(finding))
+        return self.finding_batch, member, self.finding_rows[finding]["generation"]
 
-    async def load_reads(self, after):
+    def choose_reads(self, after=0, *, finding=None):
+        self.menu("Loading worker reads", [])
+        self.pending = asyncio.create_task(self.load_reads(after, finding))
+
+    async def load_reads(self, after, finding):
+        back = self.brief if finding is None else partial(self.open_finding, finding)
         try:
+            batch, member, generation = self._finding_read_scope(finding)
             rows = await asyncio.to_thread(
-                read_receipts, default_journal(), str(Path.cwd().resolve()), self.read_batch,
-                after=after, limit=_READS_PER_PAGE + 1,
+                read_receipts, default_journal(), str(Path.cwd().resolve()), batch,
+                member=member, confirmed_for=generation, after=after, limit=_READS_PER_PAGE + 1,
             )
             choices = [
                 (f"#{row['sequence']} · worker {row['member']} · {json.dumps(row['source'], ensure_ascii=True)}"
-                 f" · {read_confirmation_label(row)}", partial(self.open_read, row["id"], after))
+                 f" · {read_confirmation_label(row)}", partial(self.open_read, row["id"], after, finding=finding))
                 for row in rows[:_READS_PER_PAGE]
             ]
             if len(rows) > _READS_PER_PAGE:
-                choices.append(("More reads", partial(self.choose_reads, rows[_READS_PER_PAGE - 1]["sequence"])))
+                cursor = rows[_READS_PER_PAGE - 1]["sequence"]
+                choices.append(("More reads", partial(self.choose_reads, cursor, finding=finding)))
             if after:
-                choices.append(("First reads", self.choose_reads))
+                choices.append(("First reads", partial(self.choose_reads, finding=finding)))
             source = "current workspace" if self.source_workspace else self.source_ref or "Git HEAD"
-            choices.append((f"Source · {source}", partial(self.toggle_source, after)))
-            choices.extend((("Change batch", partial(self.choose_swarm_batch, self.select_read_batch)),
-                            ("Back to brief", self.brief)))
-            self.menu("Worker reads" if rows else "No worker reads", choices)
+            choices.append((f"Source · {source}", partial(self.toggle_source, after, finding=finding)))
+            if finding is None:
+                choices.extend((("Change batch", partial(self.choose_swarm_batch, self.select_read_batch)),
+                                ("Back to brief", back)))
+                title = "Worker reads" if rows else "No worker reads"
+            else:
+                choices.append(("Back to finding", back))
+                title = f"{'Confirmed reads' if rows else 'No confirmed reads'} · Worker {member} · generation {generation}"
+            self.menu(title, choices)
         except Exception as exc:
-            self.brief()
+            back()
             self.hint.set_text(str(exc))
 
-    def toggle_source(self, after):
+    def toggle_source(self, after, *, finding=None):
         self.source_workspace = not self.source_workspace
-        self.choose_reads(after)
+        self.choose_reads(after, finding=finding)
 
-    def open_read(self, receipt, after):
+    def open_read(self, receipt, after, *, finding=None):
         self.menu("Verifying worker read", [])
-        self.pending = asyncio.create_task(self.load_read(receipt, after))
+        self.pending = asyncio.create_task(self.load_read(receipt, after, finding))
 
-    async def load_read(self, receipt, after):
+    async def load_read(self, receipt, after, finding):
         try:
+            batch, member, generation = self._finding_read_scope(finding)
             report = await asyncio.to_thread(
-                inspect_read_evidence, default_journal(), str(Path.cwd().resolve()), self.read_batch, receipt,
+                inspect_read_evidence, default_journal(), str(Path.cwd().resolve()), batch, receipt, member=member,
             )
-            self.read_review(report, after)
+            read = report["receipt"]
+            if generation is not None and (
+                not (confirmed := read["confirmation"])
+                or confirmed.get("confirmed_generation", read["generation"]) != generation
+            ):
+                raise ValueError("The read was not confirmed in this finding's generation.")
+            self.read_review(report, after, finding=finding)
         except Exception as exc:
-            self.menu("Worker read unavailable", [("Back to reads", partial(self.choose_reads, after))])
+            self.menu("Worker read unavailable", [("Back to reads", partial(self.choose_reads, after, finding=finding))])
             self.hint.set_text(str(exc))
 
-    def read_review(self, report, after):
+    def read_review(self, report, after, *, finding=None):
         choices = []
-        address = f"{self.read_batch}/{report['receipt']['id']}"
+        address = f"{report['batch_id']}/{report['receipt']['id']}"
         if report["status"] == "verified":
             seats = self.selected.seats if self.selected else self.seats
             for seat in seats:
                 grant = f"{seat.name}={address}"
                 if grant not in self.cite_reads:
-                    choices.append((f"Grant to {seat.name}", partial(self.toggle_read, grant, report, after)))
+                    choices.append((f"Grant to {seat.name}", partial(self.toggle_read, grant, report, after, finding)))
         for grant in self.cite_reads:
             voter, _, selected = grant.partition("=")
             if selected == address:
-                choices.insert(0, (f"Remove grant from {voter}", partial(self.toggle_read, grant, report, after)))
-        choices.extend((("Back to reads", partial(self.choose_reads, after)), ("Back to brief", self.brief)))
+                choices.insert(0, (f"Remove grant from {voter}", partial(self.toggle_read, grant, report, after, finding)))
+        choices.extend((("Back to reads", partial(self.choose_reads, after, finding=finding)), ("Back to brief", self.brief)))
         self.menu("Worker read evidence", choices, details=format_worker_read(report))
 
-    def toggle_read(self, grant, report, after):
+    def toggle_read(self, grant, report, after, finding):
         if grant in self.cite_reads:
             self.cite_reads.remove(grant)
         else:
             self.cite_reads.append(grant)
-        self.read_review(report, after)
+        self.read_review(report, after, finding=finding)
 
     def choose_findings(self):
         if self.saved_findings:
@@ -763,6 +785,8 @@ class CouncilPicker:
         if selected:
             choices.append(("Remove finding", partial(self.set_finding, ordinal, None)))
         choices.extend((("Back to findings", partial(self.findings_menu, ordinal)), ("Back to brief", self.brief)))
+        if completed_finding(row):
+            choices.append(("Browse confirmed reads", partial(self.choose_reads, finding=ordinal)))
         header = f"Worker {ordinal} · generation {row['generation']} · {row['state']} · {self.finding_batch}"
         if sequence := row.get("result_sequence"):
             header += f" · result #{sequence}"

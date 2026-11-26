@@ -268,7 +268,9 @@ def read_counts(journal, workspace, batch):
 
 def read_receipts(
     journal, workspace, batch, *, member=None, generation=None, after=0, limit=100, identifier=None, sequence=None,
+    confirmed_for=None,
 ):
+    """Read a receipt page, optionally limited to one confirmation generation."""
     if after < 0 or not 1 <= limit <= 500:
         raise ValueError("Invalid read receipt cursor or limit")
     with journal.transaction() as db:
@@ -280,6 +282,10 @@ def read_receipts(
             if value is not None:
                 where.append(column + "=?")
                 args.append(value)
+        if confirmed_for is not None:
+            where.append("""json_extract(confirmation,'$.boundary')=?
+                         AND coalesce(json_extract(confirmation,'$.confirmed_generation'), generation)=?""")
+            args.extend((_PAIR_BOUNDARY, confirmed_for))
         rows = db.execute(
             f"SELECT seq,body,confirmation FROM swarm_file_reads WHERE {' AND '.join(where)} ORDER BY seq LIMIT ?",
             (*args, limit),
