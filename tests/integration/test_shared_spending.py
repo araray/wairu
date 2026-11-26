@@ -4148,6 +4148,18 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
 
     config, calls = pinned_routes
     markers = {"kimi-fixture": "résumé😀", "deepseek-fixture": "評価🔍"}
+    # The recovery subprocess must reproduce the real in-process destinations.
+    with config.open("a") as handle:
+        for adapter in ("kimi", "deepseek"):
+            handle.write(f'\n[providers.{adapter}]\ntype="{adapter}"\nbase_url="https://offline.invalid/v1"\n'
+                         f'default_model="{adapter}-fixture"\napi_key="offline-fixture"\nthinking="disabled"\n')
+            cards = config.parent / ".config" / "llmcore" / "model_cards" / adapter
+            cards.mkdir(parents=True)
+            (cards / f"{adapter}-fixture.json").write_text(json.dumps({
+                "provider": adapter, "model_id": f"{adapter}-fixture", "model_type": "chat",
+                "context": {"max_input_tokens": 8192, "max_output_tokens": 100},
+                "pricing": {"per_million_tokens": {"input": 0.001, "output": 0.001}},
+            }))
 
     def git(*args):
         return subprocess.run(
@@ -4375,7 +4387,7 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
                "--revision", "1", "--comparison", preview["comparison_sha256"], "--against", newer, *selection]
     from tests.integration.test_council_owner import stopped_command
 
-    with stopped_command(config.parent, refresh, "owner.decided"):
+    with stopped_command(config.parent, refresh, "owner.decided", configured_client=True):
         assert len(calls) == 6
     git("commit", "-qam", "move HEAD after owner admission")
     final = cli([*base, "resume", identifier])
@@ -4451,7 +4463,7 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
         assert compared["workspace_sources"] and compared["review_seats"] == ["reader"]
         refresh = [*base, "review", changed_council, "refresh", *sources, "--revision", "1",
                    "--seal", str(compared["seal_seq"]), "--comparison", compared["comparison_sha256"]]
-        with stopped_command(config.parent, refresh, "owner.decided"):
+        with stopped_command(config.parent, refresh, "owner.decided", configured_client=True):
             assert len(calls) == 9
         source.write_text("Later workspace edit\n")
         completed = cli([*base, "resume", changed_council])

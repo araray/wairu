@@ -148,11 +148,12 @@ def open_council(trace_file=None):
 
 
 @contextmanager
-def stopped_command(directory, command, boundary):
+def stopped_command(directory, command, boundary, *, configured_client=False):
     marker = directory / "paused"
     marker.unlink(missing_ok=True)
     proc = subprocess.Popen(
-        [sys.executable, str(Path(__file__).resolve()), boundary, *command],
+        [sys.executable, str(Path(__file__).resolve()),
+         *(["--configured-client"] if configured_client else []), boundary, *command],
         cwd=directory,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -930,9 +931,18 @@ def test_configured_git_limit_governs_large_admission_refresh_and_restart(worksp
 
 
 if __name__ == "__main__":
-    boundary, *command = sys.argv[1:]
+    configured_client = sys.argv[1:2] == ["--configured-client"]
+    boundary, *command = sys.argv[2 if configured_client else 1:]
     create, pause = install_provider(Path.cwd(), boundary)
-    print_cmd._create_llmcore = create
+    if configured_client:
+        import socket
+
+        def offline(*args, **kwargs):
+            raise AssertionError("The council should stop before sending a request")
+
+        socket.getaddrinfo = offline
+    else:
+        print_cmd._create_llmcore = create
     original = JournalWriter.record
     count = 0
 
