@@ -1754,15 +1754,20 @@ class REPLCommandHandler:
         console.print(message, markup=False, highlight=False)
         return True
 
-    @command("tasks", aliases=("task",), help="Browse this conversation's jobs and swarm workers.")
+    @command("tasks", aliases=("task",), options=("reviews", "reviews --before"),
+             help="Browse jobs and swarm workers. /tasks reviews [--before CURSOR] lists saved background reviews.")
     async def _cmd_tasks(self, args: str) -> bool:
+        from wairu.sessions.swarm_job_notices import format_review_history, parse_review_history_args
         from wairu.sessions.tasks import ConversationTasks, format_tasks
 
         try:
-            if args.strip():
-                raise ValueError("Use /tasks")
+            fields = args.casefold().split()
+            before = parse_review_history_args(fields) if fields else None
             store = ConversationTasks.for_session(self.session)
-            message = format_tasks(await asyncio.to_thread(store.rows))
+            if fields:
+                message = format_review_history(await asyncio.to_thread(store.jobs.review_history, before))
+            else:
+                message = format_tasks(await asyncio.to_thread(store.rows))
         except (OSError, ValueError, sqlite3.Error) as exc:
             message = str(exc)
         console.print(message, markup=False, highlight=False)

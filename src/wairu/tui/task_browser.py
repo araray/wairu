@@ -14,13 +14,16 @@ from avui.widgets import AgentComposer, AgentComposerConfig, Label, Stack, TextV
 
 from wairu.host.job_access import LocalJobAccess, plain_output
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES
+from wairu.sessions.swarm_job_notices import review_history_label
+from wairu.sessions.swarm_view import WorkerResultRef
 from wairu.sessions.tasks import task_label
 from wairu.tui.job_output import open_job_output
 from wairu.tui.trace_browser import TraceEntryList
 
 
 class TaskBrowser(Stack):
-    def __init__(self, store, rows, close, open_council, review_comparison, review_edit=None):
+    def __init__(self, store, rows, close, open_council, review_comparison, review_edit=None, *,
+                 review_page=None, review_before=None):
         self.store, self.close = store, close
         self.open_council = open_council
         self.review_comparison = review_comparison
@@ -31,6 +34,9 @@ class TaskBrowser(Stack):
         self.router = None
         self.key_handlers = []
         self.rows = {}
+        self.review_page = review_page
+        self.review_cursors = [review_before]
+        self.review_selection = None
         self.nodes = {}
         self.stop_targets = {}
         self.message_targets = {}
@@ -62,7 +68,10 @@ class TaskBrowser(Stack):
         self.panel = Stack(self.title, self.selection, self.detail, self.hint, self.editor, id="task-list")
         super().__init__(self.panel, id="task-browser")
         self.set_tracks([Length.fill()])
-        self.show_tasks(rows)
+        if review_page is not None:
+            self._show_reviews(review_page)
+        else:
+            self.show_tasks(rows)
 
     def on_mount(self):
         super().on_mount()
@@ -187,9 +196,14 @@ class TaskBrowser(Stack):
                 self._start(self._refresh_swarm, self.batch)
             else:
                 self._start(self._refresh_tasks)
+        elif self.review_page is not None and self.batch is None and key in ("[", "]"):
+            if key == "[" and self.review_page["next_before"] is not None:
+                self._start(self._read_reviews, [*self.review_cursors, self.review_page["next_before"]])
+            elif key == "]" and len(self.review_cursors) > 1:
+                self._start(self._read_reviews, self.review_cursors[:-1])
         elif key in ("s", "o") and not self.batch:
             row = self.rows.get(self.selection.cursor_key)
-            if not row:
+            if not row or row["kind"] == "review":
                 return
             job = row["id"] if row["kind"] == "job" else row.get("job_id")
             if job is None:
@@ -251,14 +265,45 @@ class TaskBrowser(Stack):
         self.retry_failure = None
         self.rows = {f"{row['kind']}:{row['id']}": row for row in rows}
         self.title.set_text("Tasks")
-        self._menu([{"id": key, "label": task_label(row)} for key, row in self.rows.items()], previous)
+        label = review_history_label if self.review_page is not None else task_label
+        self._menu([{"id": key, "label": label(row)} for key, row in self.rows.items()], previous)
         self._show_detail("" if rows else "No jobs or swarms in this conversation.")
         self.hint.set_text("Enter opens · o stdout · s stderr · r refreshes · Esc chat")
         self._focus(self.selection)
 
     async def _refresh_tasks(self):
+        if self.review_page is not None:
+            if self.batch is None:
+                self.review_selection = self.selection.cursor_key
+            await self._read_reviews(self.review_cursors, previous=self.review_selection)
+            return
         selected = f"swarm:{self.batch}" if self.batch else self.selection.cursor_key
         self.show_tasks(await asyncio.to_thread(self.store.rows), previous=selected)
+
+    def _show_reviews(self, page, *, previous=None):
+        self.review_page = page
+        self.show_tasks([{"kind": "review", "id": row["sequence"], **row} for row in page["records"]], previous=previous)
+        self.title.set_text("Saved background reviews")
+        self._show_detail("" if self.rows else "No saved background reviews on this page.")
+        actions = ["Enter opens result", "r refresh", "Esc chat"]
+        if page["next_before"] is not None:
+            actions.insert(1, "[ older")
+        if len(self.review_cursors) > 1:
+            actions.insert(1, "] newer")
+        self.hint.set_text(" · ".join(actions))
+
+    async def _read_reviews(self, cursors, *, previous=None):
+        page = await asyncio.to_thread(self.store.jobs.review_history, cursors[-1])
+        self.review_cursors = cursors
+        self._show_reviews(page, previous=previous)
+
+    async def _open_review(self, row):
+        ref = WorkerResultRef(row["batch_id"], row["member"], row["generation"], row["receipt"])
+        await self._refresh_swarm(ref.batch)
+        refs = self.result_targets.get(f"{ref.batch}/{ref.ordinal}", ())
+        if ref not in refs:
+            raise ValueError("The saved review no longer matches this result receipt.")
+        await self._open_worker_result(refs, ref, 1)
 
     async def _refresh_swarm(self, batch, following=False):
         finished_retry = None
@@ -345,7 +390,7 @@ class TaskBrowser(Stack):
             actions.append("f follow up")
         if self.council_targets:
             actions.append("v council")
-        self.hint.set_text(" · ".join([*actions, "r refresh", "Esc tasks"]))
+        self.hint.set_text(" · ".join([*actions, "r refresh", "Esc reviews" if self.review_page is not None else "Esc tasks"]))
 
     async def _follow_swarm(self, batch):
         while self.batch == batch:
@@ -601,6 +646,9 @@ class TaskBrowser(Stack):
         elif row := self.rows.get(key):
             if row["kind"] == "swarm":
                 self._start(self._refresh_swarm, row["id"])
+            elif row["kind"] == "review":
+                self.review_selection = key
+                self._start(self._open_review, row)
             else:
                 self._start(self._follow, row["id"], "stdout")
 

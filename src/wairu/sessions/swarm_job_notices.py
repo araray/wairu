@@ -35,6 +35,17 @@ _MEMBERS = _REVIEW_JOIN + """
       AND json_extract(receipt.body,'$.ordinal') BETWEEN 1 AND json_array_length(opening.body,'$.items')
       AND json_type(receipt.body,'$.result.ok') IN ('true','false')
 """
+_REVIEW_RESULT_COLUMNS = """
+    receipt.rowid AS sequence, min(job.id) AS job_id, batch.id AS batch_id,
+    json_extract(receipt.body,'$.generation') AS generation,
+    json_extract(receipt.body,'$.ordinal') AS member,
+    CASE
+        WHEN json_extract(receipt.body,'$.result.cancelled')=1 THEN 'cancelled'
+        WHEN json_extract(receipt.body,'$.result.recovery_state') IS NOT NULL THEN 'needs_recovery'
+        WHEN json_extract(receipt.body,'$.result.ok')=1 THEN 'completed'
+        ELSE 'failed'
+    END AS state
+"""
 
 
 @contextmanager
@@ -75,17 +86,7 @@ def review_completions(journal, jobs, after=None, limit=COMPLETION_LIMIT):
                     scope = {**_review_scope(jobs), "after": after, "limit": limit}
                     through = db.execute("SELECT coalesce(max(receipt.rowid),0) " + _MEMBERS, scope).fetchone()[0]
                     if after is not None and after < through:
-                        rows = db.execute("""
-                            SELECT receipt.rowid AS sequence, min(job.id) AS job_id, batch.id AS batch_id,
-                                json_extract(receipt.body,'$.generation') AS generation,
-                                json_extract(receipt.body,'$.ordinal') AS member,
-                                CASE
-                                    WHEN json_extract(receipt.body,'$.result.cancelled')=1 THEN 'cancelled'
-                                    WHEN json_extract(receipt.body,'$.result.recovery_state') IS NOT NULL THEN 'needs_recovery'
-                                    WHEN json_extract(receipt.body,'$.result.ok')=1 THEN 'completed'
-                                    ELSE 'failed'
-                                END AS state
-                            """ + _MEMBERS + """
+                        rows = db.execute("SELECT " + _REVIEW_RESULT_COLUMNS + _MEMBERS + """
                             AND receipt.rowid>:after GROUP BY receipt.rowid ORDER BY receipt.rowid LIMIT :limit
                         """, scope).fetchall()
         except (FileNotFoundError, UninitializedJournal):
@@ -96,8 +97,58 @@ def review_completions(journal, jobs, after=None, limit=COMPLETION_LIMIT):
     return {"records": [dict(row) for row in rows], "next_after": cursor, "through": through, "has_more": cursor < through}
 
 
+def review_history(journal, jobs, before=None, limit=20):
+    """Page through exact results, newest first, including completions before the client opened."""
+    if jobs.owner is None:
+        raise JobError("Choose a conversation to read its background reviews")
+    if ((before is not None and (type(before) is not int or not 0 < before <= 2**63 - 1))
+            or type(limit) is not int or not 1 <= limit <= COMPLETION_LIMIT):
+        raise JobError("Use a positive review cursor and a bounded page")
+    rows = []
+    if jobs.journal.path.is_file():
+        try:
+            with review_job_snapshot(journal, jobs) as (db, has_reviews):
+                if has_reviews:
+                    rows = db.execute("SELECT " + _REVIEW_RESULT_COLUMNS + """,
+                        receipt.seq AS receipt, receipt.at AS completed_at,
+                        substr(json_extract(opening.body, '$.items[' ||
+                            (json_extract(receipt.body,'$.ordinal') - 1) || ']'), 1, 120) AS assignment
+                        """ + _MEMBERS + """
+                        AND (:before IS NULL OR receipt.rowid < :before)
+                        GROUP BY receipt.rowid ORDER BY receipt.rowid DESC LIMIT :limit
+                    """, {**_review_scope(jobs), "before": before, "limit": limit + 1}).fetchall()
+        except (FileNotFoundError, UninitializedJournal):
+            pass
+    next_before = rows[limit - 1]["sequence"] if len(rows) > limit else None
+    return {"records": [dict(row) for row in rows[:limit]], "next_before": next_before}
+
+
 def review_result_command(row):
-    return f"/swarm result {row['batch_id']} {row['member']} --generation {row['generation']}"
+    command = f"/swarm result {row['batch_id']} {row['member']} --generation {row['generation']}"
+    return f"{command} --receipt {row['receipt']}" if "receipt" in row else command
+
+
+def review_history_label(row):
+    label = f"{row['state'].replace('_', ' ')} · {row['batch_id'][:8]} · worker {row['member']} · gen {row['generation']}"
+    assignment = " ".join((row.get("assignment") or "").split())
+    assignment = "".join(char for char in assignment if char.isprintable())
+    return f"{label} · {assignment}" if assignment else label
+
+
+def parse_review_history_args(args):
+    if args == ["reviews"]:
+        return None
+    if (len(args) == 3 and args[:2] == ["reviews", "--before"] and args[2].isascii() and args[2].isdecimal()
+            and len(args[2]) <= 19 and 0 < int(args[2]) <= 2**63 - 1):
+        return int(args[2])
+    raise ValueError("Use /tasks or /tasks reviews [--before CURSOR].")
+
+
+def format_review_history(page):
+    lines = [f"{review_history_label(row)}\n  {review_result_command(row)}" for row in page["records"]]
+    if page["next_before"] is not None:
+        lines.append(f"Older results · /tasks reviews --before {page['next_before']}")
+    return "\n".join(lines) or "No saved background reviews on this page."
 
 
 def valid_review_completion(row):

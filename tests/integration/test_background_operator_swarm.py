@@ -940,6 +940,10 @@ def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_p
                 peer.terminal(b"Retry unconfirmed worker")
             else:
                 peer.terminal(ready)
+                peer.send(b"/tasks reviews\r")
+                peer.terminal(f"/swarm result {batch}".encode())
+                peer.terminal(b"--receipt")
+                peer.terminal(ready)
                 retry_command = f"/swarm retry {batch} --generation 1 --member 2"
                 peer.send((retry_command + "\r").encode())
                 peer.terminal(b"Ineligible swarm members")
@@ -983,6 +987,50 @@ def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_p
         assert resumed["state"] == ("failed" if retry_fails else "completed")
         if not retry_fails:
             assert resumed["result"]["summary"] == "Verified beta.txt."
+        history = jobs.review_history(limit=1)
+        [newest] = history["records"]
+        assert (newest["batch_id"], newest["generation"], newest["member"]) == (batch, 2, 2)
+        assert newest["state"] == resumed["state"] and newest["assignment"] == "beta.txt"
+        assert history["next_before"] == newest["sequence"]
+        older = jobs.review_history(history["next_before"])
+        assert {(row["member"], row["generation"]) for row in older["records"]} == {(1, 1), (3, 1)}
+        assert older["next_before"] is None and other.jobs.review_history()["records"] == []
+        recorded = read_swarm(journal, workspace, batch, include_result_sequences=True)
+        assert all(row["receipt"] == recorded["members"][row["member"] - 1]["result_sequence"]
+                   for row in [newest, *older["records"]])
+
+        if backend == "avui" and not retry_fails:
+            result = subprocess.run([str(entry), "--config", str(profile), "jobs", "reviews", "--session", "owner",
+                                     "--limit", "1"], cwd=tmp_path, env=env, capture_output=True, check=True, timeout=20)
+            assert json.loads(result.stdout) == history
+            with Peer(command, env, tmp_path, 45, tmp_path / "saved-reviews.log") as reopened:
+                reopened.terminal(ready)
+                reopened.send(b"/tasks reviews\r")
+                reopened.terminal(b"Saved background reviews")
+                reopened.terminal(b"worker 2 \xc2\xb7 gen 2 \xc2\xb7 beta.txt")
+                reopened.send(b"\r")
+                reopened.terminal(b"Worker 2 \xc2\xb7 generation 2")
+                reopened.terminal(b"Verified beta.txt.")
+                reopened.send(b"\x1b")
+                reopened.terminal(b"Esc reviews")
+                reopened.send(b"\x1b")
+                reopened.terminal(b"opens result")
+                reopened.send(b"\x1b")
+                reopened.terminal(ready)
+                reopened.send(f"/tasks reviews --before {history['next_before']}\r".encode())
+                reopened.terminal(b"Saved background reviews")
+                earlier = older["records"][0]
+                reopened.terminal(f"worker {earlier['member']} \u00b7 gen 1 \u00b7 {earlier['assignment']}".encode())
+                reopened.send(b"\r")
+                reopened.terminal(f"Worker {earlier['member']} \u00b7 generation 1".encode())
+                reopened.send(b"\x1b")
+                reopened.terminal(b"Esc reviews")
+                reopened.send(b"\x1b")
+                reopened.terminal(b"opens result")
+                reopened.send(b"\x1b")
+                reopened.terminal(ready)
+                reopened.send(b"/quit\r")
+                assert reopened.process.wait(timeout=10) == 0
         assert len(script.beta_deliveries) == 2 and script.beta_deliveries[0] == script.beta_deliveries[1]
         assert len(script.requests) == 6 and not script.failures
 

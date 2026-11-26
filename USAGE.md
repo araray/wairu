@@ -1382,9 +1382,14 @@ with the returned batch ID.
 AVUI and ACP editors that support notices show each completed reviewer as its
 result is saved. In AVUI, `/notices` shows the full result command, including
 the member and generation. The batch can still be running when that notice
-appears. To read the same history from a shell, run
-`wairu jobs completions --reviewers --session CONVERSATION_ID --after 0`.
-Use the returned `next_after` cursor for the next page.
+appears. Use `/tasks reviews` to browse saved completions, including ones
+that arrived while the terminal was closed. AVUI opens the selected worker's
+exact result with Enter. Use `[` for older results, `]` to return to a newer
+page, and `r` to refresh. The classic REPL prints a command for each result.
+`wairu jobs reviews --session CONVERSATION_ID` returns the same result
+receipts as JSON, newest first. Pass `next_before` as `--before` for the
+next page. Use `wairu jobs completions --reviewers --session CONVERSATION_ID`
+with `--after` to follow completions in arrival order.
 
 In recorded Lite chat with `wait_swarm` available, Wairu also includes recent
 reviewer notices in the next model request. The notice identifies the job,

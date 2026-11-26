@@ -7,9 +7,10 @@ from wairu.host.job_access import job_state, review_notice
 
 
 class ActivityNotices(NotificationCenter):
-    def __init__(self):
+    def __init__(self, *, review_history=False):
         super().__init__(WidgetConfig("activity-notices"))
         self.set_max_visible(2)
+        self.review_history = review_history
 
     def announce(self, message, severity=NotificationSeverity.INFO):
         result = self.post(NotificationRequest(message, severity))
@@ -34,4 +35,5 @@ class ActivityNotices(NotificationCenter):
 
     async def review_completed(self, row):
         severity = NotificationSeverity.SUCCESS if row and row["state"] == "completed" else NotificationSeverity.WARNING
-        return self.announce(review_notice(row), severity) is not None
+        hint = " · /tasks reviews" if self.review_history else ""
+        return self.announce(review_notice(row) + hint, severity) is not None

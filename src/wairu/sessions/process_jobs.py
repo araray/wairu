@@ -428,6 +428,11 @@ class ProcessJobs:
             raise JobError("A review completion cursor belongs to one conversation")
         return review_completions(self.session_journal, self, after, limit)
 
+    def review_history(self, before=None, limit=20):
+        from wairu.sessions.swarm_job_notices import review_history
+
+        return review_history(self.session_journal, self, before, limit)
+
     def read(self, job_id, stream, offset, limit):
         if not isinstance(stream, str) or stream not in STREAMS:
             raise JobError("Choose stdout or stderr")

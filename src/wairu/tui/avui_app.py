@@ -163,7 +163,7 @@ class WairuAvui:
         self._layout_chat()
         self._slash_notice = ""
         self._before_slash_notice = ""
-        self.notices = ActivityNotices()
+        self.notices = ActivityNotices(review_history=True)
         self.recipe_review = Dialog(WidgetConfig("recipe-review"))
         self.recipe_review.set_auto_open(False)
         self.recipe_review.set_dismiss_policy("dismiss")
@@ -608,13 +608,18 @@ class WairuAvui:
                 done(False, problem)
                 return
         elif token in {"tasks", "task"}:
-            if len(command.split()) != 1:
-                done(False, "Use /tasks")
+            from wairu.sessions.swarm_job_notices import parse_review_history_args
+
+            fields = command.casefold().split()[1:]
+            try:
+                before = parse_review_history_args(fields) if fields else None
+            except ValueError as exc:
+                done(False, str(exc))
                 return
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
                 return
-            self.inspection = asyncio.create_task(self._open_tasks())
+            self.inspection = asyncio.create_task(self._open_tasks(reviews=bool(fields), before=before))
         elif command == "/detach" or command.split()[:1] == ["/jobs"]:
             if command == "/detach":
                 if self.foreground_job_id is None:
@@ -1483,16 +1488,17 @@ class WairuAvui:
             raise ValueError("No open Wairu conversation")
         return LocalJobAccess(ProcessJobs(default_journal(), Path.cwd(), session))
 
-    async def _open_tasks(self):
+    async def _open_tasks(self, *, reviews=False, before=None):
         from wairu.sessions.tasks import ConversationTasks
         from wairu.tui.task_browser import TaskBrowser
 
         try:
             store = ConversationTasks.for_session(self.session)
-            rows = await asyncio.to_thread(store.rows)
+            rows = [] if reviews else await asyncio.to_thread(store.rows)
+            history = await asyncio.to_thread(store.jobs.review_history, before) if reviews else None
             if not self._closing:
                 browser = TaskBrowser(store, rows, self._close_tasks, self._tasks_council, self._review_swarm_comparison,
-                                      review_edit=self._tasks_edit_council)
+                                      review_edit=self._tasks_edit_council, review_page=history, review_before=before)
                 self._mount_view(browser, browser.selection)
                 self.task_browser = browser
         except (OSError, ValueError, sqlite3.Error) as exc:

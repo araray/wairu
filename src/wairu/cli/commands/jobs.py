@@ -12,6 +12,7 @@ import typer
 from wairu.cli.commands.managed_jobs import managed_jobs_app
 from wairu.sessions.journal import default_journal
 from wairu.sessions.process_jobs import (
+    COMPLETION_LIMIT,
     MAX_JOB_WAIT_SECONDS,
     PAGE_BYTES,
     JobError,
@@ -175,3 +176,13 @@ def completions(
     """Read committed job completions for a conversation cursor."""
     jobs = _store(session)
     _print(jobs.review_completions if reviewers else jobs.completions, after)
+
+
+@jobs_app.command("reviews")
+def reviews(
+    session: str = typer.Option(..., "--session", help="Conversation ID that launched the background reviews."),
+    before: int | None = typer.Option(None, "--before", min=1, help="Exclusive cursor from next_before."),
+    limit: int = typer.Option(20, min=1, max=COMPLETION_LIMIT),
+):
+    """List saved background reviews with their exact worker result receipts."""
+    _print(_store(session).review_history, before, limit)
