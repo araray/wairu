@@ -65,11 +65,12 @@ class _Menu(ListView):
 
 class CouncilPicker:
     def __init__(self, session, section, close, *, read_batch=None, source_ref=None, source_workspace=False,
-                 findings=None, finding_budget=None, saved_findings=None, worker_edit=None):
+                 findings=None, finding_budget=None, saved_findings=None, worker_edit=None, return_to="chat"):
         self.session = session
         self.llm = session._llmcore
         self.section = section
         self.close = close
+        self.return_to = return_to
         self.selected = None
         self.seats = []
         self.roles = {}
@@ -147,7 +148,7 @@ class CouncilPicker:
 
     def menu(self, title, choices, *, details="", editing=False):
         self.title.set_text(title)
-        entries = [*choices, ("Return to chat", partial(self.close, None))]
+        entries = [*choices, (f"Return to {self.return_to}", partial(self.close, None))]
         self.list.actions = [partial(self._action, action) for _, action in entries]
         self.list.model.replace_all(
             [{"id": i, "label": name} for i, (name, _) in enumerate(entries)]

@@ -182,6 +182,7 @@ class WairuAvui:
             quit_terminal=lambda: self.app.stop(reason="quit confirmed"),
         ))
         self.picker = None
+        self._council_result_source = None
         self.file_picker = None
         self.code_search = None
         self.route_picker = None
@@ -1247,14 +1248,16 @@ class WairuAvui:
                 self._recorded_turn = None
             self._foreground_chat = None
 
-    def _mount_view(self, view, focus):
-        if self._inspection_open():
+    def _mount_view(self, view, focus, *, covered=None):
+        if covered is None and self._inspection_open():
             raise ValueError("Close the current inspection view first")
         self._cancel_prediction()
         tree = self.surface.tree
         tree.mount(self.surface, view)
-        self.surface.set_tracks([Length.cells(0), Length.cells(0), Length.cells(0), Length.fill()])
+        self.surface.set_tracks([Length.cells(0)] * (4 if covered is not None else 3) + [Length.fill()])
         tree.focus_manager.request_focus(focus, "open-view")
+        if covered is not None:
+            covered.set_visibility(Visibility.HIDDEN)
         self.root.set_visibility(Visibility.HIDDEN)
 
     def _unmount_view(self, view):
@@ -1498,7 +1501,8 @@ class WairuAvui:
             history = await asyncio.to_thread(store.jobs.review_history, before) if reviews else None
             if not self._closing:
                 browser = TaskBrowser(store, rows, self._close_tasks, self._tasks_council, self._review_swarm_comparison,
-                                      review_edit=self._tasks_edit_council, review_page=history, review_before=before)
+                                      review_edit=self._tasks_edit_council, review_page=history, review_before=before,
+                                      review_result=self._tasks_result_council)
                 self._mount_view(browser, browser.selection)
                 self.task_browser = browser
         except (OSError, ValueError, sqlite3.Error) as exc:
@@ -1523,6 +1527,13 @@ class WairuAvui:
         if self.task_browser is browser and browser.worker_diff is view and self._can_open_swarm_council(view.hint):
             self.turn = asyncio.create_task(self._open_picker(
                 read_args=view.report["batch_id"], from_tasks=browser, from_edit=view,
+            ))
+
+    def _tasks_result_council(self, browser, result):
+        if (self.task_browser is browser and browser.result_page is result and browser.worker_diff is None
+                and browser.comparison is None and self._can_open_swarm_council(browser.hint)):
+            self.turn = asyncio.create_task(self._open_picker(
+                read_args=result.ref.batch, from_tasks=browser, from_result=result,
             ))
 
     def _can_open_swarm_council(self, hint):
@@ -1715,6 +1726,12 @@ class WairuAvui:
                 return
         elif key in ("Tab", "Esc", "Escape"):
             self._cancel_prediction()
+        if key in ("Esc", "Escape") and self._council_result_source is not None:
+            self._close_picker(None)
+            context.mark_handled()
+            context.prevent_default()
+            context.stop_propagation()
+            return
         if key in ("Esc", "Escape") and (view := self.recovery_view or self.council_retry_view or self.rewind_view) is not None:
             context.mark_handled()
             context.prevent_default()
@@ -1902,7 +1919,7 @@ class WairuAvui:
 
     async def _open_picker(
         self, prior=None, reason=None, *, read_args="", findings=None, finding_budget=None,
-        from_tasks=None, from_comparison=None, from_edit=None,
+        from_tasks=None, from_comparison=None, from_edit=None, from_result=None,
     ) -> None:
         from wairu.cli.main import _load_toml_config
         from wairu.tui.council_picker import CouncilPicker
@@ -1941,34 +1958,43 @@ class WairuAvui:
                 if from_tasks.worker_diff is not from_edit or from_edit.report is not report:
                     return
                 worker_edit = selector, packet, budget
-            if from_comparison is not None:
+            if from_comparison is not None or from_result is not None:
                 from wairu.cli.commands.council import read_swarm_evidence
 
-                refs = [report.page.ref for report in from_comparison.reports]
+                refs = [from_result.ref] if from_result is not None else [report.page.ref for report in from_comparison.reports]
                 bound = {f"{ref.ordinal}@{ref.generation}": ref.receipt for ref in refs}
                 packet, finding_budget = await asyncio.to_thread(
                     read_swarm_evidence, batch, [], blind=True, saved=list(bound),
                 )
                 saved_findings = {row["id"].rsplit("/", 1)[-1]: row for row in packet["members"]}
                 if {key: row["result_sequence"] for key, row in saved_findings.items()} != bound:
-                    raise ValueError("A compared report changed. Open the saved results again.")
-                if self._closing or not self._comparison_is_open(from_comparison, from_tasks):
+                    raise ValueError("A saved report changed. Open the result again.")
+                if self._closing or (from_comparison is not None and not self._comparison_is_open(from_comparison, from_tasks)):
                     return
             picker = CouncilPicker(
                 self.session, section, self._close_picker, read_batch=batch, source_ref=source_ref,
                 source_workspace=source_workspace, findings=findings, finding_budget=finding_budget,
                 saved_findings=saved_findings, worker_edit=worker_edit,
+                return_to="saved result" if from_result is not None else "chat",
             )
             if prior is not None:
                 picker.restore(prior, reason)
+            origin = None
             if from_tasks is not None:
                 if self._closing or self.task_browser is not from_tasks or from_tasks.batch != batch:
                     return
-                self._finish_tasks(from_tasks)
+                if from_result is not None:
+                    if (from_tasks.result_page is not from_result or from_tasks.worker_diff is not None
+                            or from_tasks.comparison is not None):
+                        return
+                    origin = from_tasks
+                else:
+                    self._finish_tasks(from_tasks)
             elif from_comparison is not None:
                 self._close_swarm_comparison(from_comparison)
-            self._mount_view(picker.root, picker.list)
+            self._mount_view(picker.root, picker.list, covered=origin)
             self.picker = picker
+            self._council_result_source = origin
         except Exception as exc:
             message = f"Could not open council picker. {exc}"
             if from_comparison is not None and self._comparison_is_open(from_comparison, from_tasks):
@@ -1990,7 +2016,18 @@ class WairuAvui:
             return
         self.picker = None
         picker.cancel()
-        self._unmount_view(picker.root)
+        origin, self._council_result_source = self._council_result_source, None
+        if origin is None:
+            self._unmount_view(picker.root)
+        else:
+            tree = self.surface.tree
+            tree.unmount(picker.root.identifier)
+            if command:
+                self._finish_tasks(origin)
+            else:
+                self.surface.set_tracks([Length.cells(0), Length.cells(0), Length.cells(0), Length.fill()])
+                origin.set_visibility(Visibility.VISIBLE)
+                tree.focus_manager.request_focus(origin.detail, "council-return")
         if draft:
             self.composer.set_text(command)
         elif command:

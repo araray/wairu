@@ -396,7 +396,8 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
         assert all(value not in brief for value in hidden)
 
 
-def test_terminal_council_uses_both_compared_generations_after_another_retry(tmp_path, council_http):
+@pytest.mark.parametrize("selection", ["single", "comparison"])
+def test_terminal_council_pins_saved_generations_after_another_retry(tmp_path, council_http, selection):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case
     from wairu.sessions.journal import SessionJournal
@@ -438,15 +439,27 @@ def test_terminal_council_uses_both_compared_generations_after_another_retry(tmp
 
     actions = [
         (b"Enter sends", b"/tasks\r"), (b"Esc chat", enter),
-        (b"d compare", down + b"o"), (newer.encode(), b"d"),
-        (b"Pinned 1@2", b"["), (b"original review", b"d"),
-        (b"Compare swarm reports", b"v"),
+        (b"d compare", down + b"o"),
+    ]
+    if selection == "single":
+        expected_receipts = expected_receipts[:1]
+        actions.extend([
+            (newer.encode(), b"["), (b"original review", b"v"),
+            (b"Return to saved result", b"\x1b"),
+            (b"original review", b"v"),
+        ])
+    else:
+        actions.extend([
+            (newer.encode(), b"d"), (b"Pinned 1@2", b"["),
+            (b"original review", b"d"), (b"Compare swarm reports", b"v"),
+        ])
+    actions.extend([
         (b"Preset", enter), (b"enter question", enter),
         (b"Decision question", b"Which rollout should we use?\r"), (b"Council brief", down + enter),
         (b"Decision option", b"A\r"), (b"Council brief", down * 2 + enter),
-        (b"Decision option", b"B\r"), (b"2 selected", down * 5 + enter),
+        (b"Decision option", b"B\r"), (f"{len(expected_receipts)} selected".encode(), down * 5 + enter),
         (b"Start recorded vote", vote), (b"Recommendation", b"/quit\r"),
-    ]
+    ])
     run_terminal_case(
         [*council_http.exe, "run", "--tui-backend", "avui", "--engine", "lite",
          "--provider", "aa-kimi", "--model", "moonshot-v1-8k", "--session", "worker-parent"],
@@ -458,14 +471,14 @@ def test_terminal_council_uses_both_compared_generations_after_another_retry(tmp
     blind = memo["blind_swarm"]
     assert blind["through_seq"] == expected_receipts[-1]
     assert [(row["id"], row["generation"], row["result_sequence"]) for row in blind["members"]] == [
-        (f"{batch}/1@1", 1, expected_receipts[0]), (f"{batch}/1@2", 2, expected_receipts[1]),
+        (f"{batch}/1@{generation}", generation, sequence) for generation, sequence in enumerate(expected_receipts, 1)
     ]
     assert len(council_http.calls) == 2
     for _, wire in council_http.calls:
         text = wire["messages"][-1]["content"]
         assert all(value not in text for value in (batch, latest, "Private reviewer assignment"))
         findings = json.loads(text)["review_evidence"]["findings"]
-        assert {row["summary"] for row in findings} == {older, newer}
+        assert {row["summary"] for row in findings} == ({older} if selection == "single" else {older, newer})
         assert {row["id"] for row in findings} == {row["finding_id"] for row in blind["members"]}
 
 

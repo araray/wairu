@@ -3353,6 +3353,12 @@ council before starting a vote. To include more findings from the same
 batch, open **Blind swarm findings** in the brief. If the selected finding
 changes before preview, open it again to review the updated result.
 
+Press `v` on an open saved result to use that exact generation, including
+older findings reached through `/tasks reviews` or the generation keys.
+Cancelling the picker returns you to the same result page. A later retry
+can finish while you prepare the council. The picker keeps the result you
+opened and carries over the source swarm's budget when it has one.
+
 Start `wairu run --tui-backend avui` and enter `/council` or `/council pick`.
 Choose a saved preset or **Build a custom roster**. For each voting seat, choose
 a configured instance, choose a text-capable model from its local cards or enter

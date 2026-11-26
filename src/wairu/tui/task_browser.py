@@ -23,11 +23,12 @@ from wairu.tui.trace_browser import TraceEntryList
 
 class TaskBrowser(Stack):
     def __init__(self, store, rows, close, open_council, review_comparison, review_edit=None, *,
-                 review_page=None, review_before=None):
+                 review_page=None, review_before=None, review_result=None):
         self.store, self.close = store, close
         self.open_council = open_council
         self.review_comparison = review_comparison
         self.review_edit = review_edit
+        self.review_result = review_result
         self.batch = self.worker = self.output = self.operation = None
         self.watch = None
         self.output_scroll = 0
@@ -116,6 +117,9 @@ class TaskBrowser(Stack):
                 self._compare_result(self.result_page.ref)
             elif key == "p":
                 self._request_worker_diff(self.result_page.ref)
+            elif key == "v" and self.review_result is not None and self.result_page.state == "completed":
+                if self.operation is None or self.operation.done():
+                    asyncio.get_running_loop().call_soon(self.review_result, self, self.result_page)
             else:
                 return
         elif self.retry_review is not None:
@@ -411,7 +415,8 @@ class TaskBrowser(Stack):
         self.detail.scroll_to_line(0)
         pages = "←/→ pages · [/] saved generations" if len(refs) > 1 else "←/→ pages"
         edits = " · p edits" if ref in self.edit_targets.get(self.worker, ()) else ""
-        self.hint.set_text(f"{pages} · d compare{edits} · Esc roster")
+        council = " · v council" if self.review_result is not None and result.state == "completed" else ""
+        self.hint.set_text(f"{pages} · d compare{edits}{council} · Esc roster")
         self._focus(self.detail)
 
     def _step_worker_result(self, key):
