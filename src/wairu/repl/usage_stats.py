@@ -250,6 +250,8 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
             from wairu.sessions.recorded_throttle import throttle_retry_status
 
             value = throttle_retry_status(recovery["retry_at_ms"])
+        elif state == "unsettled" and recovery.get("credential_rejected"):
+            value = "Authentication rejected (HTTP 401) · /recovery"
         if activity and activity.current_turn_meter is not None:
             provider_rows.append(("Provider recovery", value))
         else:
@@ -420,6 +422,8 @@ def _read_recorded_provider_state(journal, workspace, parent, turn_id):
         if capacity:
             return capacity, None, None, None, rows, counts, None
         recovery = snapshot["recovery"]
+        if recovery and snapshot.get("credential_rejected"):
+            recovery = {**recovery, "credential_rejected": True}
         if live and (recovery or {}).get("source") != "rate_limit":
             recovery = None
         phase = None

@@ -890,6 +890,11 @@ If the recorded provider needs a key, **Set key for PROVIDER** opens the
 hidden input and refreshes the recovery panel. Smart-routed turns show the
 provider and model selected for that turn. If the conversation's startup
 provider also needs a key to reopen, recovery asks for that one first.
+If a recorded request received HTTP 401, recovery identifies the rejected
+route and the current credential source. **Replace key** opens the masked
+prompt for a supported direct route with a session or keyring credential.
+For an exported key, recovery names the environment variable to replace
+before reopening the conversation.
 Key setup preserves the saved route and leaves any provider resend authorization
 for you to review separately.
 **Review archive** shows how much history will be kept and which effects remain

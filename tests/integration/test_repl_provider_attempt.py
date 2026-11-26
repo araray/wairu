@@ -77,13 +77,89 @@ async def test_latest_provider_attempt_explains_a_rejected_route(tmp_path, monke
             assert len(script.requests) == 2 and not script.failures
             if record:
                 assert await session._pending_recorded_turn()
-                assert rows["Provider recovery"] == "Reply unconfirmed · /recovery"
+                assert rows["Provider recovery"] == "Authentication rejected (HTTP 401) · /recovery"
+                snapshot, _ = await session.turn_recovery.inspect()
+                rejected = snapshot["credential_rejected"]
+                assert rejected["provider"] == "refused" and rejected["source"] == "environment"
+                assert rejected["environment_variable"] == "WAIRU_PICKER_FIXTURE_KEY" and not rejected.get("replaceable")
+                await session.process_input("/recovery")
+                report = " ".join(capsys.readouterr().out.split())
+                assert "Replace WAIRU_PICKER_FIXTURE_KEY in the launch environment" in report and private not in report
                 captured = [json.loads(line) for path in trace_dir.glob("*.jsonl")
                             for line in path.read_text().splitlines()]
                 assert any(row.get("phase") == "finished" and row.get("status_code") == 401 for row in captured)
                 assert private not in json.dumps(captured)
         finally:
             await session._llmcore.close()
+
+
+def test_installed_avui_replaces_a_rejected_session_key_and_resends_the_recorded_request(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    sent = []
+    rejected, replacement_key = "fixture-rejected-key", "fixture-replacement-key"
+
+    class Handler(replacement.BaseHTTPRequestHandler):
+        def parse_request(self):
+            parsed = super().parse_request()
+            if parsed and self.command == "POST":
+                sent.append(self.headers.get("Authorization"))
+            return parsed
+
+    class Rotate(Script):
+        def answer(self, body):
+            if sent[-1] == f"Bearer {rejected}":
+                return replacement.HttpFailure(401, {"message": f"Invalid key {rejected}", "code": "invalid_api_key"})
+            assert sent[-1] == f"Bearer {replacement_key}"
+            return "The saved request succeeded."
+
+    monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
+    with replacement.serve(script := Rotate()) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", DBUS_SESSION_BUS_ADDRESS=f"unix:path={tmp_path / 'no-bus'}",
+                   TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        profile = tmp_path / "wairu.toml"
+        profile.write_text(profile.read_text().replace(f'api_key="{replacement.KEY}"\n', ""))
+        original = profile.read_bytes()
+        log = tmp_path / "rotation.log"
+        command = [str(entry), "--config", str(profile), "run", "--session", "owner"]
+        with Peer(command, env, tmp_path, 75, log) as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/auth session deepseek\r")
+            peer.terminal(b"Enter session-only key for deepseek")
+            peer.send(rejected.encode() + b"\r")
+            peer.terminal(b"Key available for deepseek")
+            peer.send(b"Retry this exact request after updating credentials.\r")
+            peer.terminal(b"HTTP 401")
+            peer.send(b"/recovery pick\r")
+            peer.terminal(b"Replace key for deepseek")
+            peer.terminal(b"Provider rejected authentication")
+            peer.send(b"\r")
+            peer.terminal(b"Enter session-only key for deepseek")
+            peer.send(replacement_key.encode() + b"\r")
+            peer.terminal(b"The provider client has been refreshed")
+            assert sent == [f"Bearer {rejected}"]
+            peer.send(b"\x1b[B\r")
+            peer.terminal(b"Authorize one resend")
+            peer.send(b"\x1b[B\r")
+            peer.terminal(b"Resend authorized")
+            assert sent == [f"Bearer {rejected}"]
+            peer.send(b"\x1b")
+            peer.terminal(b"Enter sends")
+            peer.send(b"/resume-turn\r")
+            assert peer.terminal(b"The saved request succeeded.", b"provider_retry_changed") == b"The saved request succeeded."
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+    assert sent == [f"Bearer {rejected}", f"Bearer {replacement_key}"]
+    first, second = script.requests
+    assert first["body"] == second["body"] and not script.failures
+    assert profile.read_bytes() == original
+    assert all(key.encode() not in log.read_bytes() for key in (rejected, replacement_key))
 
 
 def test_installed_avui_reopens_a_failed_attempt_without_trace_capture(tmp_path, monkeypatch):

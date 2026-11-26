@@ -217,6 +217,15 @@ def request_fingerprint(request, runtime, options):
     })
 
 
+def valid_llmcore_bootstrap(value) -> bool:
+    return isinstance(value, dict) and value.keys() == {"provider", "model"} and all(
+        item is None or (isinstance(item, str) and 0 < len(item) <= 512
+                         and item.isprintable() and not any(char.isspace() for char in item)
+                         and "://" not in item)
+        for item in value.values()
+    )
+
+
 def pending_interactive_in(db, workspace, parent):
     row = db.execute(
         """SELECT id FROM streams WHERE workspace=? AND parent=? AND category='coding'
@@ -642,6 +651,11 @@ class CodingReceipts(JournalWriter):
                 body.get("swarm_result_reader") is not True or body["default_swarm_reviews"] is not True
             ):
                 raise ValueError("Invalid recorded background review profile")
+            if "llmcore_bootstrap" in body and (
+                self.stream_category != "coding" or not body.get("parent_session")
+                or not valid_llmcore_bootstrap(body["llmcore_bootstrap"])
+            ):
+                raise ValueError("Invalid recorded provider bootstrap defaults")
             if "max_tool_rounds" in body and (
                 self.stream_category != "coding" or version == 1
                 or type(body["max_tool_rounds"]) is not int or body["max_tool_rounds"] < 0

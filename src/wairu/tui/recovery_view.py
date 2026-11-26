@@ -74,6 +74,10 @@ class RecoveryView(Stack):
                 if requirement:
                     provider = plain_output(requirement["provider"])
                     choices.append((f"Set key for {provider}", partial(self._start, self._configure_provider, review, change=True)))
+                elif (rejected := snapshot.get("credential_rejected", {})).get("replaceable") and not snapshot.get("saved_reply"):
+                    provider = plain_output(rejected["provider"])
+                    choices.append((f"Replace key for {provider}",
+                                    partial(self._start, self._configure_provider, review, change=True)))
                 if resend_cursor(snapshot):
                     choices.append(("Review provider resend", self._review_resend))
                 if snapshot["phase"] == "effects":

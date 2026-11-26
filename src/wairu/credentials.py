@@ -579,6 +579,30 @@ def provider_credential_env(session: Any, instance: str) -> str | None:
     return next(iter(binding.env_names), None)
 
 
+def recovery_credential_source(session: Any, instance: str) -> dict:
+    """Return only the current credential's source and setup metadata."""
+    try:
+        settings = _provider_settings(session).get(instance)
+    except (CredentialError, ImportError):
+        return {}
+    if settings is None:
+        return {}
+    rows, _ = _credential_rows({instance: settings}, SecretServiceKeyring(),
+                               getattr(session, "_session_provider_keys", None))
+    source, binding = rows[instance]
+    result = {"source": source}
+    if source == "environment":
+        names = binding.env_names if binding else (settings.get("api_key_env_var"),)
+        if name := next((name for name in names if isinstance(name, str)
+                        and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) and os.getenv(name)), None):
+            result["environment_variable"] = name
+    elif binding is not None and source in {"saved", "session key"} and (
+        not _has_authenticated_client(session, instance) or _private_provider_binding(session, instance) == binding
+    ):
+        result["replaceable"] = True
+    return result
+
+
 def compatible_provider_needs_key(instance) -> bool:
     """Identify a registered endpoint initialized with the vLLM placeholder."""
     config = getattr(instance, "config", None)

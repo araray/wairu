@@ -55,6 +55,7 @@ from wairu.sessions.coding_receipts import (
     archived_binding,
     pending_interactive,
     saved_history,
+    valid_llmcore_bootstrap,
 )
 from wairu.sessions.correlation import correlation_scope
 from wairu.sessions.deferred_tools import tool_schema_budget_from_config
@@ -1480,6 +1481,9 @@ class REPLSession:
             tool_limits = {"tool_limit_synthesis": TOOL_LIMIT_SYNTHESIS_POLICY}
             if max_tool_rounds != DEFAULT_TOOL_ROUNDS:
                 tool_limits["max_tool_rounds"] = max_tool_rounds
+            runtime = getattr(self._llmcore, "config", None)
+            defaults = runtime.get("llmcore", {}) if callable(getattr(runtime, "get", None)) else {}
+            bootstrap = {key: defaults.get(f"default_{key}") for key in ("provider", "model")}
             await receipts.open_interactive(
                 submission=submission,
                 llmcore_session_id=self.llmcore_session_id,
@@ -1488,6 +1492,7 @@ class REPLSession:
                 display_prompt=display_prompt, prompt=prompt, system_prompt=system_prompt,
                 options=options, binding_policy=RECORDED_PROJECT_BINDING,
                 **response_fields,
+                **({"llmcore_bootstrap": bootstrap} if valid_llmcore_bootstrap(bootstrap) else {}),
                 local_skills=GRIMOIRE_SKILLDOC_PROFILE,
                 **({"tool_schema_budget": self._tool_dispatcher.tool_schema_budget}
                    if not planning and self._tool_dispatcher.tool_schema_budget else {}),
@@ -1641,12 +1646,13 @@ class REPLSession:
     ) -> str:
         from wairu.credentials import missing_recorded_provider_credential
         from wairu.sessions.followups import pause_followups
-        from wairu.sessions.turn_recovery import recorded_turn_route
+        from wairu.sessions.turn_recovery import recorded_startup_provider, recorded_turn_route
         from wairu.sessions.turn_steering import SteeringAdvanced, require_steering_drained
 
         opened = receipts.opened
         if requirement := await asyncio.to_thread(
-            missing_recorded_provider_credential, self, recorded_turn_route(receipts).get("provider"), opened.get("provider"),
+            missing_recorded_provider_credential, self, recorded_turn_route(receipts).get("provider"),
+            recorded_startup_provider(receipts),
         ):
             raise UnsettledTurn(
                 "provider_credentials_required",
@@ -3541,7 +3547,13 @@ class REPLSession:
             return
 
         try:
-            self._llmcore = await self._build_route_client(self.provider, self.model)
+            resume = self._resume_coding_turn
+            # A route chosen after startup can differ from the client's default.
+            # The original defaults are part of the resend's configuration pin.
+            bootstrap = resume.opened.get("llmcore_bootstrap") if resume is not None else None
+            if bootstrap is None:
+                bootstrap = {"provider": self.provider, "model": self.model}
+            self._llmcore = await self._build_route_client(bootstrap["provider"], bootstrap["model"])
             logger.info("LLMCore initialized with configuration")
 
         except ImportError as e:

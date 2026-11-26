@@ -69,6 +69,10 @@ def recorded_turn_route(turn: CodingReceipts) -> dict[str, str]:
             if isinstance(value := choice.get(key), str) and value}
 
 
+def recorded_startup_provider(turn: CodingReceipts) -> str | None:
+    return turn.opened.get("llmcore_bootstrap", {}).get("provider") or turn.opened.get("provider")
+
+
 def turn_recovery_in(db, turn, *, live, include_spending=True):
     snapshot = turn.provider_recovery_status(db)
     open_turn = not (turn.closed or turn.archived or turn.archive_request or turn.cancelled)
@@ -144,12 +148,17 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
     )
     if (route := recorded_turn_route(turn)) and ("provider" in route or "pool" in route):
         snapshot["recorded_route"] = route
-        startup = turn.opened.get("provider")
+        startup = recorded_startup_provider(turn)
         if turn.interactive and isinstance(startup, str) and startup and startup != route.get("provider"):
             snapshot["startup_provider"] = startup
     if attempt := turn.provider_attempt:
         if outcome := provider_outcomes_in(db, turn.id, attempt_sequence=attempt["sequence"], step=attempt["step"]):
             snapshot["provider_outcome"] = outcome
+            last = outcome["routes"][-1]
+            if phase == "provider" and not live and last["outcome"] == "failed" and last.get("status_code") == 401:
+                snapshot["credential_rejected"] = {
+                    "provider": last["instance"], "model": last["model"], "attempt_sequence": attempt["sequence"],
+                }
     if archive := turn.archive_request:
         if proof := archive.get("provider_not_sent"):
             snapshot["provider_not_sent"] = proof
@@ -186,6 +195,8 @@ def describe_recovery_phase(snapshot):
     phase = snapshot.get("phase", "provider" if snapshot.get("recovery") else "ready")
     if snapshot.get("saved_reply"):
         return "Saved reply awaiting recovery"
+    if snapshot.get("credential_rejected"):
+        return "Provider rejected authentication (HTTP 401)"
     if snapshot.get("coordinator_active"):
         active = {"provider": "Model request in progress", "effects": "Tool work in progress",
                   "hook": "Session hook in progress"}
@@ -296,6 +307,20 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
         if env := requirement.get("environment_variable"):
             detail += f" · {_tool_text(env)}"
         lines.append(detail)
+    rejection = snapshot.get("credential_rejected") if not snapshot.get("saved_reply") else None
+    if rejection:
+        provider = _tool_text(rejection["provider"])
+        source = rejection.get("source")
+        if source == "environment":
+            variable = _tool_text(rejection.get("environment_variable", "the provider's API key variable"))
+            lines.append(f"Replace {variable} in the launch environment, then reopen this conversation.")
+        elif source == "configured key":
+            lines.append("Update the provider's key in its configured source, then reopen this conversation.")
+        elif source in {"saved", "session key"}:
+            command = f"/auth {'session' if source == 'session key' else 'add'} {provider}"
+            lines.append(f"Credential source · {source} · {command} replaces it.")
+        elif not snapshot.get("credential_required"):
+            lines.append(f"Check the credential for {provider} before resending.")
     if recovery := snapshot.get("recovery"):
         lines.append(f"Model step {recovery['step'] + 1} · request #{recovery['attempt_sequence']}")
         state, source = recovery["state"], recovery.get("source")
@@ -310,7 +335,7 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
                 lines.append("The request has no spending admission.")
             elif state == "authorized":
                 lines.append(f"Resend authorized at #{recovery['authorization_sequence']}.")
-            else:
+            elif not rejection:
                 lines.append("The provider reply is unconfirmed.")
     if observed := snapshot.get("provider_outcome"):
         lines.extend(provider_outcome_lines(observed))

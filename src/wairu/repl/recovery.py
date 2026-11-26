@@ -17,7 +17,6 @@ from wairu.sessions.session_history import SessionSelection
 from wairu.sessions.turn_recovery import (
     format_turn_recovery,
     read_turn_recovery_with_reply,
-    recorded_turn_route,
     resend_cursor,
 )
 from wairu.sessions.turn_usage import read_pending_model_usage
@@ -81,6 +80,14 @@ class TurnRecovery:
             client = getattr(self._session, "_llmcore", None)
             if await read_pending_model_usage(client, journal, workspace, parent, candidate):
                 snapshot["saved_reply"] = True
+            elif rejected := snapshot.get("credential_rejected"):
+                from wairu.credentials import provider_instance_name, recovery_credential_source
+
+                if instance := provider_instance_name(rejected["provider"]):
+                    source = await asyncio.to_thread(recovery_credential_source, self._session, instance)
+                    rejected.update(source)
+                    if instance != provider:
+                        rejected.pop("replaceable", None)
         return snapshot, review
 
     async def _credential_requirement(self, provider, startup_provider):
@@ -91,15 +98,22 @@ class TurnRecovery:
     async def configure_provider(self, observed: RecoveryReview) -> str:
         from wairu.credentials import register_provider_credential
 
-        turn = await self._pending(observed)
-        if turn is None:
-            return "No pending recorded turn in this conversation."
-        if await asyncio.to_thread(turn.claimed):
+        snapshot, current = await self.inspect()
+        if current != observed or snapshot is None:
+            raise ValueError("Turn changed. Refresh recovery before continuing.")
+        if snapshot["coordinator_active"]:
             raise ValueError("Another coordinator owns this turn.")
-        requirement = await self._credential_requirement(recorded_turn_route(turn).get("provider"), turn.opened.get("provider"))
-        if requirement is None:
-            return "The recorded provider has no missing key. Refresh recovery for the current state."
-        _, message = await register_provider_credential(self._session, requirement["provider"], allow_session=True)
+        requirement = snapshot.get("credential_required")
+        rejected = snapshot.get("credential_rejected", {})
+        if requirement:
+            provider, session_only = requirement["provider"], False
+        elif rejected.get("replaceable") and not snapshot.get("saved_reply"):
+            provider, session_only = rejected["provider"], rejected.get("source") == "session key"
+        else:
+            return "Refresh recovery to see the current credential source."
+        _, message = await register_provider_credential(
+            self._session, provider, allow_session=True, session_only=session_only,
+        )
         return message
 
     async def _review_resend(self) -> str:
