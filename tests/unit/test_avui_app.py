@@ -888,7 +888,7 @@ async def test_tasks_retry_confirms_unknown_send_and_pins_the_reviewed_cursor(tm
     _, policy = swarm.plugin.review_scope()
     await batch.record("open", "batch.opened", {
         "version": 1, "session_id": batch.parent, "description": "Recover reviews",
-        "prompt_template": "Review {{item}}", "items": ["alpha", "beta", "gamma"], "policy": policy,
+        "prompt_template": "Review {{item}}", "items": ["alpha", "beta", "gamma", "delta"], "policy": policy,
     })
     await batch.member_event(1, SubagentResult(ok=True, summary="Saved alpha"))
     await batch.member_event(2, None)
@@ -908,6 +908,7 @@ async def test_tasks_retry_confirms_unknown_send_and_pins_the_reviewed_cursor(tm
     host = WairuAvui(Parent(), backend)
     run = asyncio.create_task(host.run())
     worker = f"{batch.id}/2"
+    other = f"{batch.id}/3"
 
     def input_event(value, *, kind="key.pressed"):
         payload = {"text" if kind == "text" else "key": value}
@@ -931,33 +932,61 @@ async def test_tasks_retry_confirms_unknown_send_and_pins_the_reviewed_cursor(tm
         input_event("Down")
         input_event("Down")
         assert view.selection.cursor_key == worker
+        input_event("Up")
+        input_event(" ", kind="text")
+        assert not view.retry_marks
+        input_event("Down")
+        input_event(" ", kind="text")
+        input_event("Down")
+        assert view.selection.cursor_key == other
+        input_event("Space")
+        assert list(view.retry_marks) == [worker, other]
+        input_event("Space")
+        assert list(view.retry_marks) == [worker]
+        input_event("Space")
+        await wait_for(lambda: "2 marked" in backend.plain_text())
         input_event("t", kind="text")
         assert view.retry_review is not None, backend.plain_text()
         await wait_for(lambda: "can incur another charge" in backend.plain_text())
         reviewed = view.retry_review
-        assert reviewed.ordinal == 2 and reviewed.generation == 1 and reviewed.unknown
+        assert [(target.ordinal, target.generation, target.unknown) for target in reviewed] == [
+            (2, 1, True), (3, 1, False),
+        ]
         input_event("Esc")
         assert view.retry_review is None and not requests()
 
         input_event("t", kind="text")
         assert view.retry_review == reviewed
-        await batch.member_event(3, SubagentResult(ok=True, summary="Saved gamma"))
+        await batch.member_event(4, SubagentResult(ok=True, summary="Saved delta"))
         await batch.record("close", "batch.closed", {"state": "partial"})
         input_event("Enter")
         await wait_for(lambda: "Stale swarm cursor" in backend.plain_text())
         assert not requests()
 
         input_event("r", kind="text")
-        await wait_for(lambda: view.retry_targets[worker].cursor > reviewed.cursor and view.operation.done())
+        await wait_for(lambda: view.retry_targets[worker].cursor > reviewed[0].cursor and view.operation.done())
+        input_event("t", kind="text")
+        await wait_for(lambda: "Review and mark the workers again" in backend.plain_text())
+        assert not view.retry_marks and not requests()
+        input_event("Up")
+        input_event("Space")
+        input_event("Down")
+        input_event("Space")
         input_event("t", kind="text")
         input_event("Enter")
-        await wait_for(lambda: "Retry queued for worker 2" in backend.plain_text())
+        await wait_for(lambda: "Retry queued for workers 2, 3" in backend.plain_text())
         [receipt] = requests()
-        assert receipt["members"] == [2] and receipt["retry_unknown"] and receipt["state"] == "queued"
-        assert receipt["reviewed_at"] > reviewed.cursor
+        assert receipt["members"] == [2, 3] and receipt["retry_unknown"] and receipt["state"] == "queued"
+        assert receipt["reviewed_at"] > reviewed[0].cursor
+        assert not view.retry_marks
         assert not (tmp_path / "invocations").exists()
         await asyncio.to_thread(decline_retry, swarm.journal, receipt, "Original route grant required")
         await wait_for(lambda: worker in view.retry_targets and view.operation.done())
+        input_event("Up")
+        assert view.selection.cursor_key == worker
+        input_event("Space")
+        input_event("Down")
+        input_event("Space")
         input_event("t", kind="text")
         input_event("Enter")
         await wait_for(lambda: len(requests()) == 2)
@@ -969,8 +998,10 @@ async def test_tasks_retry_confirms_unknown_send_and_pins_the_reviewed_cursor(tm
         receipt, _ = requests()
         assert receipt["state"] == "admitted" and receipt["admitted_generation"] == 2
         roster = read_swarm(swarm.journal, str(tmp_path), batch.id)
-        assert [m["result"]["summary"] for m in roster["members"]] == ["Saved alpha", "reviewed beta", "Saved gamma"]
-        assert (tmp_path / "invocations").read_text().splitlines() == ["beta"]
+        assert [m["result"]["summary"] for m in roster["members"]] == [
+            "Saved alpha", "reviewed beta", "reviewed gamma", "Saved delta",
+        ]
+        assert sorted((tmp_path / "invocations").read_text().splitlines()) == ["beta", "gamma"]
     finally:
         release.set()
         host.app.stop(reason="test complete")

@@ -931,10 +931,12 @@ def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_p
                 peer.terminal(b"Esc chat")
                 peer.send(b"\r")
                 peer.terminal(b"t retry")
-                peer.send(b"\x1b[B\x1b[Bt")
+                peer.send(b"\x1b[B\x1b[B ")
+                peer.terminal(b"1 marked")
+                peer.send(b"t")
                 peer.terminal(b"Retry unconfirmed worker")
                 peer.send(b"\x1b")
-                peer.terminal(b"Esc tasks")
+                peer.terminal(b"1 marked")
                 assert len(script.requests) == 5 and len(jobs.list()) == 1
                 peer.send(b"t")
                 peer.terminal(b"Retry unconfirmed worker")
@@ -961,7 +963,7 @@ def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_p
                     peer.terminal(b"Swarm retry generation 2 did not complete")
                     peer.terminal("Worker 2 · failed".encode())
                     peer.send(b"\x1b")
-                    peer.terminal(b"Esc tasks")
+                    peer.terminal("tasks · Enter details".encode())
                 if backend == "avui":
                     peer.send(b"\x1b")
                     peer.terminal(b"Esc chat")

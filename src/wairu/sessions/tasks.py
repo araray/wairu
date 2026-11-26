@@ -237,16 +237,27 @@ class ConversationTasks:
         )
 
     def retry_worker(self, target: WorkerRetry, request_id: str) -> dict:
+        return self.retry_workers((target,), request_id)
+
+    def retry_workers(self, targets: tuple[WorkerRetry, ...], request_id: str) -> dict:
+        if not targets:
+            raise ValueError("Select at least one worker to retry")
+        target = targets[0]
+        if any((item.batch, item.generation, item.cursor) != (target.batch, target.generation, target.cursor)
+               for item in targets):
+            raise ValueError("Review all retry workers at the same roster cursor and generation")
+        members = [item.ordinal for item in targets]
+        unknown = any(item.unknown for item in targets)
         if self._owns_background_swarm(target.batch):
             return queue_swarm_retry(
-                self.jobs, target.batch, target.generation, [target.ordinal], target.unknown, request_id,
+                self.jobs, target.batch, target.generation, members, unknown, request_id,
                 config_path=self.config_path, cursor=target.cursor, credential_session=self.credential_session,
             )
         if not self._swarms(target.batch):
             raise ValueError("No matching swarm in this conversation")
         return request_retry(
             self.journal, self.workspace, self.parent, target.batch, target.generation, target.cursor,
-            [target.ordinal], target.unknown, request_id,
+            members, unknown, request_id,
         )
 
     def follow_worker(self, target: WorkerAddress, request_id: str, text: str) -> dict:

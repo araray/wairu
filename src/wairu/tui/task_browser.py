@@ -45,6 +45,7 @@ class TaskBrowser(Stack):
         self.follow_targets = {}
         self.follow_up = False
         self.retry_targets = {}
+        self.retry_marks = {}
         self.council_targets = {}
         self.result_targets = {}
         self.edit_targets = {}
@@ -161,19 +162,27 @@ class TaskBrowser(Stack):
                 self.hint.set_text(f"Wait for the current roster operation, then press {key} again.")
             else:
                 self._open_message(target, follow=follow)
+        elif key in ("Space", " ") and self.batch and self.tree.focused_widget is self.selection:
+            self._mark_retry(self.selection.cursor_key)
         elif key == "t" and self.batch:
             selected = self._selected_worker()
             target = self.retry_targets.get(selected)
+            targets = tuple(sorted(self.retry_marks.values(), key=lambda item: item.ordinal))
+            if not targets and target is not None:
+                targets = (target,)
             if self.retry_job is not None:
                 self.hint.set_text("A background retry is already queued or running.")
-            elif target is None:
+            elif not targets:
                 self.hint.set_text("Select a worker eligible for retry.")
             elif self.operation is not None and not self.operation.done():
                 self.hint.set_text("Wait for the current roster operation, then press t again.")
-            elif target.unknown:
-                self._review_retry(selected, target)
+            elif self._clear_stale_retry_marks():
+                self._render_swarm(self.selection.cursor_key)
+                self.hint.set_text("The roster changed. Review and mark the workers again.")
+            elif any(item.unknown for item in targets):
+                self._review_retry(selected, targets)
             else:
-                self._request_retry(target)
+                self._request_retry(targets)
         elif key == "v" and self.batch:
             if self.operation is not None and not self.operation.done():
                 self.hint.set_text("Wait for the roster to finish updating, then press v again.")
@@ -261,6 +270,7 @@ class TaskBrowser(Stack):
         self.message_targets = {}
         self.follow_targets = {}
         self.retry_targets = {}
+        self.retry_marks.clear()
         self.council_targets = {}
         self.result_targets = {}
         self.edit_targets = {}
@@ -340,6 +350,7 @@ class TaskBrowser(Stack):
         previous = self.selection.cursor_key if self.batch == batch else batch
         if self.batch != batch:
             self.worker = None
+            self.retry_marks.clear()
             self.retry_failure = None
             self.compare_ref = None
         if finished_retry:
@@ -371,11 +382,21 @@ class TaskBrowser(Stack):
     def _render_swarm(self, previous):
         self.title.set_text(f"Swarm {self.batch}")
         self._menu([
-            {"id": key, "label": plain_output(f"{node['state'].replace('_', ' ')} · {node['label']}")}
+            {"id": key, "label": ("[x] " if key in self.retry_marks else "")
+             + plain_output(f"{node['state'].replace('_', ' ')} · {node['label']}")}
             for key, node in self.nodes.items()
         ], previous)
         self._show_detail(self.nodes.get(self.worker, self.nodes[self.batch])["detail"])
-        actions = ["Enter details"]
+        actions = ["Esc reviews" if self.review_page is not None else "Esc tasks", "Enter details"]
+        if self.retry_targets:
+            actions.append("Space mark")
+        if self.retry_marks:
+            actions.append(f"{len(self.retry_marks)} marked")
+        if self.retry_targets or self.retry_marks:
+            actions.append("t retry")
+        if self.retry_failure is not None:
+            actions.append("s retry stderr")
+        actions.append("r refresh")
         if self.result_targets:
             actions.append("o result")
             actions.append(f"d compare with {self.compare_ref.ordinal}@{self.compare_ref.generation}"
@@ -386,15 +407,11 @@ class TaskBrowser(Stack):
             actions.append("c stop")
         if self.message_targets:
             actions.append("m message")
-        if self.retry_targets:
-            actions.append("t retry")
-        if self.retry_failure is not None:
-            actions.append("s retry stderr")
         if self.follow_targets:
             actions.append("f follow up")
         if self.council_targets:
             actions.append("v council")
-        self.hint.set_text(" · ".join([*actions, "r refresh", "Esc reviews" if self.review_page is not None else "Esc tasks"]))
+        self.hint.set_text(" · ".join(actions))
 
     async def _follow_swarm(self, batch):
         while self.batch == batch:
@@ -589,13 +606,35 @@ class TaskBrowser(Stack):
             status += " · roster refresh unavailable"
         self.hint.set_text(status)
 
-    def _review_retry(self, position, target):
-        self.retry_review = target
+    def _clear_stale_retry_marks(self):
+        if all(self.retry_targets.get(position) == target for position, target in self.retry_marks.items()):
+            return False
+        self.retry_marks.clear()
+        return True
+
+    def _mark_retry(self, position):
+        if self.operation is not None and not self.operation.done():
+            return
+        target = self.retry_targets.get(position)
+        if target is None:
+            self.hint.set_text("Select a worker eligible for retry.")
+            return
+        self._clear_stale_retry_marks()
+        if position in self.retry_marks:
+            del self.retry_marks[position]
+        else:
+            self.retry_marks[position] = target
+        self._render_swarm(position)
+
+    def _review_retry(self, position, targets):
+        self.retry_review = targets
         self.worker = position
-        self.title.set_text("Retry unconfirmed worker")
+        self.title.set_text("Retry unconfirmed worker" if len(targets) == 1 else "Retry selected workers")
+        ordinals = ", ".join(str(target.ordinal) for target in targets)
+        details = "\n\n".join(self.nodes[f"{target.batch}/{target.ordinal}"]["detail"] for target in targets)
         self._show_detail(
-            "The earlier request may have reached the provider.\nRetrying can incur another charge.\n\n"
-            f"Roster cursor {target.cursor}\n{self.nodes[position]['detail']}",
+            "An earlier request may have reached the provider.\nRetrying can incur another charge.\n\n"
+            f"Selected {ordinals} · generation {targets[0].generation}\nRoster cursor {targets[0].cursor}\n\n{details}",
         )
         self.hint.set_text("Enter requests this retry · Esc returns to roster")
         self._focus(self.detail)
@@ -605,24 +644,30 @@ class TaskBrowser(Stack):
         self._render_swarm(self.worker)
         self._focus(self.selection)
 
-    def _request_retry(self, target):
-        if self.retry_attempt is None or self.retry_attempt[0] != target:
-            self.retry_attempt = target, uuid4().hex
-        if self._start(self._send_retry, target, self.retry_attempt[1]):
+    def _request_retry(self, targets):
+        if self.retry_attempt is None or self.retry_attempt[0] != targets:
+            self.retry_attempt = targets, uuid4().hex
+        if self._start(self._send_retry, targets, self.retry_attempt[1]):
             self.hint.set_text("Requesting retry…")
 
-    async def _send_retry(self, target, request_id):
+    async def _send_retry(self, targets, request_id):
         try:
-            receipt = await asyncio.to_thread(self.store.retry_worker, target, request_id)
+            receipt = await asyncio.to_thread(self.store.retry_workers, targets, request_id)
         except (OSError, ValueError, sqlite3.Error) as exc:
             if self.retry_review is not None:
                 self._close_retry_review()
             self.hint.set_text(plain_output(str(exc)))
             return
         self.retry_attempt = None
+        self.retry_marks.clear()
         if self.retry_review is not None:
             self._close_retry_review()
-        status = f"Retry {receipt['state']} for worker {target.ordinal} · generation {target.generation}"
+        else:
+            self._render_swarm(self.selection.cursor_key)
+        target = targets[0]
+        workers = "worker" if len(targets) == 1 else "workers"
+        ordinals = ", ".join(str(item.ordinal) for item in targets)
+        status = f"Retry {receipt['state']} for {workers} {ordinals} · generation {target.generation}"
         if job := receipt.get("job_id"):
             self.retry_job = job
             self.retry_failure = None

@@ -1470,10 +1470,12 @@ the task to read its job's stdout or stderr.
 Use `resume_agent_ids` in a fresh manifest to follow up with several reviewers
 or mix them with new assignments.
 
-To recover an unfinished background reviewer, select that worker in `/tasks`
-and press `t`. If an earlier provider request has an uncertain outcome,
-Enter confirms the retry. Wairu queues a separate job that uses the selected
-worker's saved history, route and budget. Other workers keep their results.
+To recover unfinished background reviewers, open the swarm in `/tasks`.
+Press `t` on one eligible worker, or press Space on each worker you want to
+mark before pressing `t`. If any marked worker has an uncertain provider
+outcome, Enter confirms the reviewed selection. Wairu queues one job using
+each selected worker's saved history, route and budget. Other workers keep
+their results.
 The job can finish after you close the terminal. Its ID links to stderr if
 the reviewed roster or original configuration changed before recovery.
 If a selected worker fails or remains unfinished, the retry job exits with
@@ -2143,7 +2145,7 @@ turn while the stop remains in force.
 
 <a id="request-a-retry-from-an-attached-swarm-terminal"></a>
 
-### Request a retry for one swarm worker
+### Request a retry for selected swarm workers
 
 In the original lite AVUI conversation, enter `/swarm on --accept-retries` with
 the same route, fork, peer and budget options required by the batch. While
@@ -2151,11 +2153,12 @@ that conversation is idle, it accepts queued retry requests. For a manual
 handoff in the original REPL or AVUI, use `/swarm accept REQUEST_ID`.
 
 In that conversation's AVUI, open `/tasks`, enter the swarm, and press `t`
-on an eligible worker. If the earlier provider request is unconfirmed,
-review its details and press Enter to authorize a resend or Esc to go back.
-The request pins the selected worker, generation and roster cursor. If the
-roster changed while you were reviewing, press `r` to inspect the current
-state before asking again. The roster shows the queued request and its ID.
+on an eligible worker. Press Space to mark several workers for one request.
+If any earlier provider request is unconfirmed, review the selection and
+press Enter to authorize the retry or Esc to return to the roster. The
+request pins the selected workers, generation and roster cursor. If the
+roster changed while you were reviewing, press `r` and mark the workers
+again. The roster shows the queued request and its ID.
 
 In `wairu swarm attach BATCH_ID`, move to an eligible member and press `r`.
 Use the Tab composer to select several members or explicitly retry an
