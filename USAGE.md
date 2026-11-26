@@ -838,9 +838,11 @@ responses and ambiguous delivery use normal recovery.
 
 `benchmarks/replacement.py --cut post-edit-429` compares the public headless
 entry points against a loopback provider. After the model receives the edit
-result, the fixture returns HTTP 429 with a two-second retry delay. The
-grader checks elapsed wait, the native edit exchange, the exact workspace
-diff, and one verifier run. It records full request equality separately.
+result, the fixture returns HTTP 429 with a two-second retry delay. Use
+`--cut post-verifier-429` to inject the same response after the verifier has
+already run. The grader checks elapsed wait, the native tool exchange, the
+exact workspace diff, and the verifier count at refusal and completion. It
+records full request equality separately.
 For Wairu it also checks the durable retry receipt and replays the closed
 turn. Pass the executable and build label for each arm you want to compare.
 

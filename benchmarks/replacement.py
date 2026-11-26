@@ -34,6 +34,7 @@ VERIFIED = "Q01_VISIBLE_VERIFIER_PASSED"
 FINAL = "Q01_CODING_COMPLETE"
 TITLE = "Generate the session title from this JSON array of human messages"
 MAIN_STEPS = ("read", "edit", "verify", "finish")
+RATE_LIMIT_CUTS = {"post-edit-429": (2, "edit"), "post-verifier-429": (3, "verifier")}
 TOOLS = {
     "wairu": ("read_file_lines", "edit_file", "run_command"),
     "kimi": ("Read", "Edit", "Bash"),
@@ -217,24 +218,31 @@ class CodingScript:
 
 
 class RateLimitedCoding(CodingScript):
-    """Reject the first request carrying the applied edit's native result."""
+    """Reject once after the selected native tool result reaches the provider."""
 
     retry_after = 2
 
-    def __init__(self, arm, workspace):
+    def __init__(self, arm, workspace, cut, counter):
         super().__init__(arm, workspace)
+        self.step, self.effect = RATE_LIMIT_CUTS[cut]
+        self.counter = counter
         self.rejected_at = None
         self.rejected_request = None
         self.retried_at = None
         self.retried_request = None
+        self.verifier_runs_at_refusal = None
+
+    def verifier_runs(self):
+        return len(self.counter.read_bytes().splitlines()) if self.counter.is_file() else 0
 
     def answer(self, body):
         before = len(self.checks)
         answer = super().answer(body)
-        if before != 2 or len(self.checks) != 3:
+        if before != self.step or len(self.checks) != self.step + 1:
             return answer
         if self.rejected_at is None:
             self.checks.pop()
+            self.verifier_runs_at_refusal = self.verifier_runs()
             self.rejected_at, self.rejected_request = time.monotonic(), body
             return HttpFailure(
                 429, {"message": "Rate limit exceeded", "type": "rate_limit_error"},
@@ -243,9 +251,9 @@ class RateLimitedCoding(CodingScript):
         self.retried_at, self.retried_request = time.monotonic(), body
         return answer
 
-    def report(self, counter):
+    def report(self):
         after = None if self.retried_at is None else self.retried_at - self.rejected_at
-        call_id = self.call_ids[1]
+        call_id = self.call_ids[self.step - 1]
         original, resent = self.rejected_request, self.retried_request
         changed_fields = None if resent is None else sorted(
             key for key in original.keys() | resent.keys() if key not in original or key not in resent or original[key] != resent[key]
@@ -254,12 +262,13 @@ class RateLimitedCoding(CodingScript):
             "retry_after_s": self.retry_after,
             "observed_wait_s": round(after, 4) if after is not None else None,
             "retry_after_honored": after is not None and after >= self.retry_after,
-            "same_native_edit_exchange": self.retried_request is not None and native_feedback(
+            f"same_native_{self.effect}_exchange": self.retried_request is not None and native_feedback(
                 self.retried_request["messages"], call_id,
             ) == native_feedback(self.rejected_request["messages"], call_id),
             "same_wire_body": self.retried_request is not None and self.retried_request == self.rejected_request,
             "changed_request_fields": changed_fields,
-            "verifier_runs": len(counter.read_bytes().splitlines()) if counter.is_file() else 0,
+            "verifier_runs_at_refusal": self.verifier_runs_at_refusal,
+            "verifier_runs": self.verifier_runs(),
         }
 
 
@@ -490,7 +499,7 @@ def final_record(arm, stdout):
     return None
 
 
-def recorded_rate_limit_retry(root, turn):
+def recorded_rate_limit_retry(root, turn, step):
     path = root / "home/.local/share/wairu/journal/sessions.sqlite3"
     try:
         with contextlib.closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
@@ -501,9 +510,9 @@ def recorded_rate_limit_retry(root, turn):
         events = [(seq, kind, json.loads(body)) for seq, kind, body in rows]
         [(sequence, proof)] = [(seq, body) for seq, kind, body in events if kind == "attempt.throttled_retry"]
         [original, successor] = [(seq, body) for seq, kind, body in events
-                                 if kind == "attempt.started" and body.get("step") == 2]
+                                 if kind == "attempt.started" and body.get("step") == step]
         return (
-            proof["step"] == 2 and proof["attempt_sequence"] == original[0] < sequence < successor[0]
+            proof["step"] == step and proof["attempt_sequence"] == original[0] < sequence < successor[0]
             and successor[1].get("owner_retry_sequence") == sequence
             and original[1]["replay_pin"] == proof["replay_pin"] == successor[1]["replay_pin"]
         )
@@ -514,14 +523,14 @@ def recorded_rate_limit_retry(root, turn):
 def run_arm(arm, command, build, root, timeout, *, cut="control"):
     root.mkdir(mode=0o700)
     workspace = root / "workspace"
-    throttle = cut == "post-edit-429"
+    throttle = cut in RATE_LIMIT_CUTS
     counter = root / "verifier-runs"
     seed(workspace, verifier_counter=counter if throttle else None)
     before = snapshot(workspace)
     before_git = git_state(workspace)
     if grade(workspace, before)["held_out_pass"]:
         raise ValueError("Held-out verifier must fail before the edit")
-    script = RateLimitedCoding(arm, workspace) if throttle else CodingScript(arm, workspace)
+    script = RateLimitedCoding(arm, workspace, cut, counter) if throttle else CodingScript(arm, workspace)
     with serve(script) as base:
         env, flags = configure(arm, root, base)
         if throttle and arm == "wairu":
@@ -567,21 +576,22 @@ def run_arm(arm, command, build, root, timeout, *, cut="control"):
     )
     verdict, extra = coding_pass, {}
     if throttle:
-        evidence = script.report(counter)
+        evidence = script.report()
         checked = {
             "coding_contract": coding_pass,
-            "saved_edit_exchange": evidence["same_native_edit_exchange"],
+            f"saved_{script.effect}_exchange": evidence[f"same_native_{script.effect}_exchange"],
             "retry_after_honored": evidence["retry_after_honored"],
+            "refusal_at_expected_boundary": evidence["verifier_runs_at_refusal"] == (1 if script.effect == "verifier" else 0),
             "verifier_once": evidence["verifier_runs"] == 1,
         }
         if arm == "wairu":
             checked["closed_turn_replay"] = replay is True
             checked["exact_wire_replay"] = evidence["same_wire_body"]
-            checked["durable_retry_receipt"] = bool(final and recorded_rate_limit_retry(root, final["turn_id"]))
+            checked["durable_retry_receipt"] = bool(final and recorded_rate_limit_retry(root, final["turn_id"], script.step))
         verdict = all(checked.values())
         extra = {"throttle": evidence, "checked": checked}
     return {
-        "scenario": "Q01-post-edit-429" if throttle else "Q01", "track": "scripted", "arm": arm, "build": build,
+        "scenario": f"Q01-{cut}" if throttle else "Q01", "track": "scripted", "arm": arm, "build": build,
         "profile": PROFILES[arm] + (", one local provider slot" if throttle and arm == "wairu" else ""),
         "closed_turn_replay": replay, "git_unchanged": git_unchanged,
         "model": MODEL, "usage": None, "paid_cost": None, "coding_pass": coding_pass,
@@ -629,5 +639,5 @@ def run_suite(runner, description, *, cuts=(), cut_help="Withhold this model res
 
 
 if __name__ == "__main__":
-    sys.exit(run_suite(run_arm, __doc__, cuts=("control", "post-edit-429"),
-                       cut_help="Run the baseline or reject the first post-edit request with HTTP 429"))
+    sys.exit(run_suite(run_arm, __doc__, cuts=("control", *RATE_LIMIT_CUTS),
+                       cut_help="Run the baseline or reject the first request after the chosen tool with HTTP 429"))
