@@ -998,6 +998,7 @@ class REPLCommandHandler:
             "/provider             Open the provider picker\n"
             "/provider INSTANCE    Select that provider's preferred or configured model\n"
             "/provider list        List configured providers\n"
+            "/provider list INSTANCE [QUERY]    Search local model IDs and show their sources\n"
             "/provider default [INSTANCE [MODEL|--clear]]    Show, save or clear a preferred model\n"
             "/provider refresh [INSTANCE]    Fetch one provider's model list or all ready lists\n"
             "/provider add                  Open guided endpoint setup\n"
@@ -1008,7 +1009,7 @@ class REPLCommandHandler:
     )
     async def _cmd_provider(self, args: str) -> bool:
         from wairu.repl.model_catalog import refresh_catalogs
-        from wairu.repl.route_picker import apply_route, choose_route, current_route, provider_choices
+        from wairu.repl.route_picker import apply_route, choose_route, current_route, model_catalog_rows, provider_choices
 
         try:
             parts = shlex.split(args)
@@ -1033,13 +1034,16 @@ class REPLCommandHandler:
                 results = await refresh_catalogs(self.session, parts[1] if len(parts) == 2 else None)
                 for result in results:
                     console.print(Text(str(result), style="yellow" if result.problem else None))
+            elif len(parts) > 1 and parts[0].casefold() == "list":
+                rows = await asyncio.to_thread(model_catalog_rows, self.session, parts[1:])
+                console.print(Text("\n".join(rows)))
             elif not parts and getattr(self.session, "_ui", None) is None:
                 from prompt_toolkit import PromptSession
 
                 route = await choose_route(self.session, PromptSession().prompt_async, provider_only=True)
                 if route is not None:
                     console.print(f"Route selected · {route}", markup=False)
-            elif not parts or parts == ["list"]:
+            elif not parts or parts[0].casefold() == "list":
                 console.print(f"Current route · {current_route(self.session)}", markup=False)
                 providers = await provider_choices(self.session)
                 if providers:

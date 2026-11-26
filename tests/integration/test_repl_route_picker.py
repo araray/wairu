@@ -454,11 +454,18 @@ async def test_catalog_refresh_uses_the_bound_provider_and_retains_failed_invent
         await session.process_input("/provider list")
         assert not requests
         assert "research-team/new-chat" not in route_candidates(session, "openrouter")
+        await session.process_input("/provider list openrouter fixture-default")
+        assert "fixture-default · provider default" in capsys.readouterr().out
+        assert not requests
 
         await session.process_input("/provider refresh openrouter")
         first = capsys.readouterr().out
         assert "1 listed by provider" in first and "1 added, 0 removed" in first
         assert session.provider == "offline-startup" and session._llmcore is None
+        await session.process_input("/provider list openrouter new research")
+        inventory = capsys.readouterr().out
+        assert "research-team/new-chat · listed by provider" in inventory and " · fetched " in inventory
+        assert "fixture-default" not in inventory and len(requests) == 1
 
         draft = await prepare_provider_selection(session, "openrouter")
         try:
@@ -492,10 +499,17 @@ async def test_catalog_refresh_uses_the_bound_provider_and_retains_failed_invent
 
         reopened = REPLSession(config_path=config, provider="offline-startup", enable_tui=False)
         await reopened.initialize()
+        await reopened.process_input("/provider default openrouter team/preferred-off-catalog")
+        await reopened.process_input("/provider list openrouter")
+        inventory = capsys.readouterr().out
+        assert "team/preferred-off-catalog · saved preference" in inventory
+        assert "research-team/replacement · saved listing" in inventory
         assert discovered_models(reopened, "openrouter") == {"research-team/replacement"}
         assert reopened._command_handler.registry.complete("/model openrouter:research-team/rep") == [
             ("/model openrouter:research-team/replacement", "Saved provider model"),
         ]
+        await reopened.process_input("/provider list openrouter replacement")
+        assert "research-team/replacement · saved listing" in capsys.readouterr().out
         assert not has_current_catalog(reopened, "openrouter")
         assert discovered_efforts(reopened, "openrouter", "research-team/replacement") is None
     if public:

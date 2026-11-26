@@ -71,16 +71,30 @@ def route_candidates(
     session, provider: str | None = None, *, draft_client=None, configured=None, model_types=CHAT_TYPES,
     include_retired=False,
 ) -> list[str]:
-    """Read configured providers, bundled text cards and the latest explicit refresh."""
+    """Read configured providers or selectable model IDs in picker order."""
+    if provider is not None:
+        return list(_model_sources(
+            session, provider, draft_client=draft_client, configured=configured,
+            model_types=model_types, include_retired=include_retired,
+        ))
+
     from wairu.credentials import configured_providers
 
     llm = draft_client if draft_client is not None else getattr(session, "_llmcore", None)
     current_instances = set(llm.get_available_providers()) if llm is not None else set()
-    if provider is None:
-        inventory = configured_providers(session) if configured is None else configured
-        available = current_instances | inventory.keys()
-        current = current_route(session).provider
-        return sorted(available, key=lambda name: (name != current, name))
+    inventory = configured_providers(session) if configured is None else configured
+    current = current_route(session).provider
+    return sorted(current_instances | inventory.keys(), key=lambda name: (name != current, name))
+
+
+def _model_sources(
+    session, provider: str, *, draft_client=None, configured=None, model_types=CHAT_TYPES, include_retired=False,
+) -> dict[str, tuple[str, ...]]:
+    """Project the picker inventory with all known sources for each ID."""
+    from wairu.credentials import configured_providers
+
+    llm = draft_client if draft_client is not None else getattr(session, "_llmcore", None)
+    current_instances = set(llm.get_available_providers()) if llm is not None else set()
     if provider not in current_instances:
         from llmcore.model_cards import get_model_card_registry
 
@@ -102,17 +116,49 @@ def route_candidates(
             cards = llm.list_model_cards(provider_name=instance.get_name())
         default = instance.default_model
     models = {
-        c.model_id for c in cards
+        c.model_id: getattr(c, "source", None) for c in cards
         if c.model_type in model_types and (include_retired or getattr(c, "status", None) != "retired")
     }
     excluded = {c.model_id for c in cards if c.model_id not in models}
     current = current_route(session)
-    preferred = [current.model] if current.provider == provider and current.model != "default" else []
-    preferred.append(default)
-    defaults = list(dict.fromkeys(model for model in preferred if model and model not in excluded))
+    active = current.model if current.provider == provider and current.model != "default" else None
+    defaults = list(dict.fromkeys(model for model in (active, default) if model and model not in excluded))
     listed = discovered_models(session, provider, llm) - excluded
-    return [*defaults, *sorted(listed.difference(defaults), key=str.casefold),
-            *sorted(models.difference(defaults, listed), key=str.casefold)]
+    status = catalog_status(session, provider, llm)
+    listing = status["source"] if status else None
+    card_labels = {"builtin": "bundled card", "user": "local card", "api": "API card"}
+    ordered = [*defaults, *sorted(listed.difference(defaults), key=str.casefold),
+               *sorted(models.keys() - listed - set(defaults), key=str.casefold)]
+    return {model: tuple(label for label in (
+        "current route" if model == active else None,
+        "provider default" if model == default else None,
+        listing if model in listed else None,
+        card_labels.get(models[model], "model card") if model in models else None,
+    ) if label) for model in ordered}
+
+
+def model_catalog_rows(session, tokens: list[str]) -> list[str]:
+    """Filter model IDs and explain where they came from without contacting a provider."""
+    from wairu.credentials import provider_instance_name
+    from wairu.repl.startup_route import load_provider_model_preference
+
+    instance = provider_instance_name(tokens[0])
+    if instance is None:
+        raise ValueError("Use /provider list INSTANCE [QUERY].")
+    models = _model_sources(session, instance)
+    preferred = load_provider_model_preference(session.config_path, instance, session_provider_scope(session, instance))
+    if preferred:
+        models = {preferred: ("saved preference", *models.pop(preferred, ())), **models}
+    matches = matching_model_ids(models, " ".join(tokens[1:]))
+    rows = [f"Models on {instance} · {len(matches)} of {len(models)}"]
+    if status := catalog_status(session, instance):
+        rows.append(format_catalog_status(status))
+    rows.extend(f"{model} · {', '.join(models[model])}" for model in matches[:40])
+    if len(matches) > 40:
+        rows.append("Showing the first 40. Add a search term or use /model pick to browse all models.")
+    if not models:
+        rows.append(f"Use /model {instance}:MODEL to enter an ID or /provider refresh {instance} to request a listing.")
+    return rows
 
 
 async def provider_choices(session) -> list[ProviderChoice]:

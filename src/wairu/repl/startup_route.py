@@ -272,9 +272,13 @@ def _read_provider_default(config_path, provider) -> StartupRoute | None:
 async def preferred_provider_model(session, client, provider) -> str | None:
     """Use a model preference only for the provider destination it was saved against."""
     scope = provider_config_scope(client, provider)
+    return await asyncio.to_thread(load_provider_model_preference, getattr(session, "config_path", None), provider, scope)
+
+
+def load_provider_model_preference(config_path, provider, scope) -> str | None:
     if scope is None:
         return None
-    saved = await asyncio.to_thread(_read_provider_default, getattr(session, "config_path", None), provider)
+    saved = _read_provider_default(config_path, provider)
     return saved.choice.model if saved is not None and saved.scope == scope else None
 
 

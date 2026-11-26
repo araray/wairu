@@ -4353,6 +4353,11 @@ Saving it leaves the current conversation and recorded turns as they are.
 `/provider default [INSTANCE]` shows the preference or configured model.
 `/provider default INSTANCE --clear` restores the configured model.
 
+Use `/provider list INSTANCE [QUERY]` to search the local inventory without
+making a provider request. Each model shows its sources, including a saved
+preference, the current route, the provider default, a saved or live listing,
+and model cards. Search terms can appear anywhere in the model ID.
+
 Use `/provider refresh INSTANCE` to fetch that configured provider's model
 list. Omit the instance to refresh ready providers that support live listing.
 Inside `/model`, submit `:refresh` in the model search or choose **Refresh from
