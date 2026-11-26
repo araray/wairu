@@ -17,10 +17,13 @@ from wairu.repl.route_picker import RouteChoice
 from wairu.sessions.journal import SessionJournal
 
 
-@pytest.mark.parametrize("entry_name,provider", [
-    ("wairu-next", "deepseek"), ("wairu", "deepseek"), ("wairu-next", "openai"),
-], ids=["next-exact-route", "run-exact-route", "degraded-with-exported-key"])
-def test_installed_next_defaults_to_recorded_avui_and_reopens_the_conversation(tmp_path, monkeypatch, entry_name, provider):
+@pytest.mark.parametrize("entry_name,provider,pick_with_draft", [
+    ("wairu-next", "deepseek", False), ("wairu", "deepseek", False),
+    ("wairu-next", "openai", False), ("wairu-next", "openai", True),
+], ids=["next-exact-route", "run-exact-route", "degraded-with-exported-key", "degraded-draft-picker"])
+def test_installed_next_defaults_to_recorded_avui_and_reopens_the_conversation(
+    tmp_path, monkeypatch, entry_name, provider, pick_with_draft,
+):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name(entry_name)
     if not entry.is_file():
@@ -55,12 +58,30 @@ def test_installed_next_defaults_to_recorded_avui_and_reopens_the_conversation(t
             call = launch = [str(entry)]
         original = profile.read_bytes()
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        draft = b"Check the installed NEXT path."
         with Peer(launch, env, tmp_path, 65, tmp_path / "next.log") as peer:
             peer.terminal(b"Enter sends")
-            if provider == "openai":
-                peer.send(f"/model openai/{model}\r".encode())
+            if pick_with_draft:
+                peer.send(draft + b"\r")
+                peer.terminal(b"openai \xc2\xb7 environment")
+                peer.send(b"\x1b")
+                peer.terminal(b"Enter opens model picker")
+                peer.send(b"\r")
+                peer.terminal(b"openai \xc2\xb7 environment")
+                peer.send(b"\x1b[B\r")
+                peer.terminal(b"Filter models")
+                peer.send(b"\r")
+                peer.terminal(b"Choose effort")
+                peer.send(b"\r")
                 peer.terminal(b"Route selected")
-            peer.send(b"Check the installed NEXT path.\r")
+                assert not fixture.requests
+                assert not journal.streams(str(tmp_path), "coding")
+                peer.send(b"\r")
+            else:
+                if provider == "openai":
+                    peer.send(f"/model openai/{model}\r".encode())
+                    peer.terminal(b"Route selected")
+                peer.send(draft + b"\r")
             peer.terminal(b"Wairu route verified.")
             peer.terminal(b"turn 1")
             peer.send(b"/quit\r")
@@ -81,6 +102,7 @@ def test_installed_next_defaults_to_recorded_avui_and_reopens_the_conversation(t
 
     [request] = fixture.requests
     assert request["body"]["model"] == model
+    assert request["body"]["messages"][-1]["content"] == draft.decode()
     if provider == "deepseek":
         assert request["body"]["reasoning_effort"] == "max"
     assert not fixture.failures and profile.read_bytes() == original
@@ -502,7 +524,10 @@ def test_installed_conversation_uses_its_latest_explicit_route_after_reopen(tmp_
         with terminal("changed", "--session", "owner", "--tui-backend", "avui") as peer:
             peer.terminal(b"The saved provider configuration changed")
             peer.send(b"This would go to the restored provider.\r")
-            peer.terminal(b"No language model is configured")
+            peer.terminal(b"Choose a provider")
+            peer.send(b"\x1b")
+            peer.terminal(b"Enter opens model picker")
+            peer.send(b"\x01")
             quit_peer(peer)
         profile.write_bytes(original)
 

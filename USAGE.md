@@ -4231,8 +4231,10 @@ the endpoint does not report its model's context window.
 ```
 
 Type `/model` to choose a provider, a chat model and its supported reasoning
-effort. Use `/model pick INSTANCE` to start at that provider’s models. In
-AVUI, type to filter the list, use the arrow keys to move, and press Enter
+effort. If AVUI has no usable model client, Enter opens the picker and keeps
+your prompt in the composer. After selecting a route, press Enter to send it.
+Esc returns to the draft. Use `/model pick INSTANCE` to start at that provider’s
+models. In AVUI, type to filter the list, use the arrow keys to move, and press Enter
 to choose. Search matches every typed word anywhere in the model ID. A
 typed route uses `INSTANCE:MODEL`, so slashes in model IDs are
 preserved. The older `INSTANCE/MODEL` spelling also works for configured

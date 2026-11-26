@@ -772,6 +772,12 @@ class WairuAvui:
             action = asyncio.create_task(self._report_member_stop(request))
             self.member_actions.add(action)
             action.add_done_callback(self.member_actions.discard)
+        elif (command and not command.startswith("/") and getattr(self.session, "needs_model_selection", False) is True
+              and (self.turn is None or self.turn.done()) and not self._inspection_open()
+              and (self.inspection is None or self.inspection.done()) and not self._queue_busy()):
+            done(False, "Choose a model to send this draft")
+            asyncio.get_running_loop().call_soon(self._open_route_picker)
+            return
         elif command and not command.startswith("/") and (
             self._foreground_chat is not None or self.followups.entries or self.followup_attempt is not None or self._queue_busy()
             or self._staged_images()
@@ -1415,6 +1421,9 @@ class WairuAvui:
 
             selected = worker_route_text(self.session) if picker.worker else f"Route selected · {route}"
             self._append(TranscriptRole.SYSTEM, selected)
+        if self.composer.value.strip() and not self.composer.value.lstrip().startswith("/"):
+            hint = "Enter opens model picker" if getattr(self.session, "needs_model_selection", False) is True else "Enter sends"
+            self.notices.announce(f"Draft kept · {hint}")
         self.route_picker_cleanup = asyncio.create_task(picker.shutdown())
 
     async def _open_session_browser(self, query):

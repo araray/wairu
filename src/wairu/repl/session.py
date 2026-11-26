@@ -727,6 +727,10 @@ class REPLSession:
                 display_error(f"Command error: {e}")
                 logger.exception("Error handling slash command")
 
+    @property
+    def needs_model_selection(self) -> bool:
+        return self._llmcore is None and self._tool_dispatcher is None and not self.recorded_pool_name
+
     async def _chat(self, message: str, *, submission=None, selected_skill=None, swarm_task=False,
                     draft_images=None, model_prompt: str | None = None) -> bool:
         """
@@ -753,7 +757,12 @@ class REPLSession:
             self._recorded_notice(str(exc))
             return False
         if self._record_coding_turns and (self.active_engine != "lite" or self._tool_dispatcher is None):
-            self._recorded_notice("Recorded interactive turns require the lite dispatcher")
+            if self.needs_model_selection:
+                self._recorded_notice(
+                    "No language model is configured. Use /model to choose a route or /auth to check key sources."
+                )
+            else:
+                self._recorded_notice("Recorded interactive turns require the lite dispatcher")
             return False
         if not self._record_coding_turns and plan_pin(await self._session_plan()):
             self._recorded_notice("Reopen this planning session with --engine lite --record-turns")
