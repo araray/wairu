@@ -733,6 +733,12 @@ def test_restart_selective_source_round_uses_saved_bytes_and_never_resends_the_c
     reviewer = next(row for row in final["seats"] if row["seat"] == "reviewer")
     assert final["rounds"][0] == first["rounds"][0] and reviewer["carried_from"]["round"] == 1
     assert final["source_commit"] == preview["compared_commit"]
+    diff = invoke(["council", "diff", identifier, "--json"])
+    by_seat = {row["seat"]: row for row in diff["seats"]}
+    assert diff["packet_changed"] and not diff["brief_changed"]
+    assert by_seat["reviewer"]["after"]["carried_from_round"] == 1
+    [change] = by_seat["lead"]["evidence"]["replaced"]
+    assert change["content_changed"] and change["from"] != change["to"]
     calls = [json.loads(line) for line in (workspace / "calls").read_text().splitlines()]
     assert [row[0] for row in calls[2:]] == (["one", "one"] if cut == "first-one" else ["one"])
     assert len({row[-1] for row in calls[2:]}) == 1

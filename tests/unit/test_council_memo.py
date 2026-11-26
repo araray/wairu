@@ -6,6 +6,7 @@ import json
 import pytest
 
 from wairu.sessions.council_memo import format_council_memo, read_council_memo
+from wairu.sessions.council_round_diff import read_council_round_diff
 from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest
 
 
@@ -90,6 +91,108 @@ async def test_export_requires_a_matching_closed_memo(tmp_path):
         read_council_memo(journal, workspace, writer.id)
     with pytest.raises(ValueError, match="in this workspace"):
         read_council_memo(journal, "/other-workspace", writer.id)
+
+
+async def test_compare_sealed_rounds_with_redirect_and_frozen_evidence_changes(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from typer.testing import CliRunner
+
+    from wairu.cli.commands.council import app, council_command
+    from wairu.sessions.council_sources import _packet
+
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    monkeypatch.chdir(workspace)
+    monkeypatch.setattr("wairu.cli.commands.council.default_journal", lambda: journal)
+    writer = JournalWriter(journal, workspace, "owner", "council")
+    reviewer = "reviewer-private"
+
+    def packet(label, *passages):
+        order = [entry for entry, _ in passages]
+        return _packet(label, order, {entry: {"content_sha256": digest, "source": "private-repository-path"}
+                                     for entry, digest in passages}, {reviewer: order})
+
+    initial = packet("original", ("original", "a"), ("moved", "b"), ("withdrawn", "c"))
+    second = packet("second", ("replacement", "r"), ("new-address", "b"), ("added", "d"))
+    third = packet("third", ("final", "s"), ("new-address", "b"), ("added", "d"))
+    earlier = {**decision("Original question", 1), "source_packet_sha256": initial["sha256"]}
+    revised = {**decision("Can we recover?", 2), "source_packet_sha256": second["sha256"]}
+    after = {**decision("Can we recover?", 2), "source_packet_sha256": third["sha256"]}
+    after["seats"][0]["ballot"].update(choice="ship-private", strongest_objection="Rollback now verified")
+    after["seats"][0]["source_citations"] = []
+    after["seats"][1]["carried_from"] = {"round": 2}
+    after["votes"] = {"ship-private": 3, "defer-private": 0}
+    await writer.record("open", "council.opened", {"source_packet": initial})
+    await writer.record("seal1", "round.sealed", {"round": 1, "decision": earlier})
+    await writer.record("redirect", "owner.decided", {"action": "redirect", "reason": "Release window changed"})
+    await writer.record("refresh1", "owner.decided", {"action": "refresh", "applied_sources": {
+        "packet": second, "mapping": {"original": "replacement", "moved": "new-address"},
+    }})
+    await writer.record("seal2", "round.sealed", {"round": 2, "decision": revised})
+    await writer.record("refresh2", "owner.decided", {"action": "refresh", "applied_sources": {
+        "packet": third, "mapping": {"replacement": "final", "new-address": "new-address", "added": "added"},
+    }})
+    await writer.record("seal3", "round.sealed", {"round": 3, "decision": after})
+    report = read_council_round_diff(journal, workspace, writer.id, 1, 3)
+    assert report["brief_changed"] and report["packet_changed"]
+    assert (report["before"]["seal_sequence"], report["after"]["seal_sequence"]) == (2, 7)
+    assert [row["action"] for row in report["owner_actions"]] == ["redirect", "refresh", "refresh"]
+    first = report["seats"][0]
+    assert first["before"]["dissent"] and not first["after"]["dissent"]
+    assert first["before"]["citations"] and not first["after"]["citations"]
+    assert first["evidence"] == {"before_count": 3, "after_count": 3, "removed": ["withdrawn"], "added": ["added"],
+                                "replaced": [{"from": "original", "to": "final", "content_changed": True},
+                                             {"from": "moved", "to": "new-address", "content_changed": False}]}
+    assert report["seats"][1]["after"]["carried_from_round"] == 2
+    assert "private-repository-path" not in json.dumps(report) and "raw-private-response" not in json.dumps(report)
+    result = CliRunner().invoke(app, ["diff", writer.id, "1", "3", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == report
+    default = await council_command(SimpleNamespace(), f"diff {writer.id}")
+    assert "Council rounds 2 → 3" in default and "Rollback now verified" in default and "carried from round 2" in default
+    with pytest.raises(ValueError, match="chronological order"):
+        read_council_round_diff(journal, workspace, writer.id, 3, 2)
+    with pytest.raises(ValueError, match="Unknown stream in this workspace"):
+        read_council_round_diff(journal, "/elsewhere", writer.id)
+
+
+async def test_compare_legacy_seals_uses_validated_closed_memo(tmp_path):
+    journal, workspace = SessionJournal(tmp_path), "/fixture"
+    writer = JournalWriter(journal, workspace, "owner", "council")
+    first, second = decision("Earlier version", 1), decision("Later version", 2)
+    await writer.record("open", "council.opened", {})
+    await writer.record("seal1", "round.sealed", {"round": 1})
+    await writer.record("seal2", "round.sealed", {"round": 2})
+    with pytest.raises(ValueError, match="needs its closed memo"):
+        read_council_round_diff(journal, workspace, writer.id)
+    await writer.record("memo", "council.closed", {**second, "council_id": writer.id, "rounds": [first, second]})
+    report = read_council_round_diff(journal, workspace, writer.id)
+    assert report["brief_changed"] and not report["packet_changed"]
+    assert report["before"]["question"] == "Earlier version" and report["after"]["question"] == "Later version"
+
+
+async def test_avui_compares_sealed_council_rounds_during_a_pending_approval(tmp_path):
+    import os
+    import sys
+
+    from tests.unit.test_avui_app import run_terminal_case
+
+    journal, workspace = SessionJournal(tmp_path / ".local/share/wairu/journal"), str(tmp_path)
+    writer = JournalWriter(journal, workspace, "owner", "council")
+    await writer.record("open", "council.opened", {})
+    await writer.record("seal1", "round.sealed", {"round": 1, "decision": decision("Earlier question", 1)})
+    await writer.record("seal2", "round.sealed", {"round": 2, "decision": decision("Revised question", 2)})
+    program = """import asyncio
+from tests.unit.test_avui_app import ReviewSession
+from wairu.tui.avui_app import WairuAvui
+asyncio.run(WairuAvui(ReviewSession()).run())
+"""
+    await asyncio.to_thread(
+        run_terminal_case, [sys.executable, "-c", program], {**os.environ, "TERM": "xterm-256color", "HOME": workspace},
+        [(b"Enter sends", b"review edit\r"), (b"/allow 1", f"/council diff {writer.id}\r".encode()),
+         (b"Council rounds 1", b"/deny 1\r"), (b"Denied.", b"/quit\r")],
+        cwd=workspace, line_input=False,
+    )
 
 
 async def test_ended_council_shows_unconfirmed_requests_without_inventing_votes(tmp_path):

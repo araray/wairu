@@ -3940,6 +3940,14 @@ same arguments after `/council`. An interactive council belongs to its
 originating session. For a standalone council, run the commands under the same
 local account in the same workspace.
 
+Compare the latest two sealed rounds with `wairu council diff "$id"`
+or `/council diff ID` in AVUI or the classic terminal. The report shows each
+round's question, tally and recommendation, the owner's actions between them,
+and each seat's vote, dissent, and evidence changes. A carried ballot is labeled
+with its original round. Add `1 3` to compare specific rounds and `--json` to
+include exact seal and evidence IDs. The report reads the saved journal while
+the council awaits your decision or after it closes.
+
 If the process stops, use `wairu council show "$id"` to inspect it. Use
 `wairu council resume "$id"` to finish the admitted round, including an
 interrupted opening round. This stops again at the next owner boundary.

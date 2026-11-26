@@ -693,7 +693,7 @@ class WairuAvui:
                 return
             args = command.split(maxsplit=2)[2:]
             self.inspection = asyncio.create_task(self._open_council_timeline(args[0] if args else ""))
-        elif command.split()[:2] in (["/council", "list"], ["/council", "polls"], ["/council", "show"], ["/council", "sources"],
+        elif command.split()[:2] in (["/council", "list"], ["/council", "polls"], ["/council", "show"], ["/council", "diff"], ["/council", "sources"],
                                      ["/council", "reads"], ["/council", "requests"], ["/council", "presets"],
                                      ["/council", "memo"], ["/council", "usage"], ["/council", "workgroups"],
                                      ["/council", "index-search-revoke"], ["/council", "pause"]):

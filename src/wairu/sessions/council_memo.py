@@ -45,6 +45,22 @@ def read_council_memo(journal, workspace: str, council_id: str, *, shareable: bo
             "SELECT seq, body FROM events WHERE stream=? AND seq<? AND kind='round.sealed' ORDER BY seq",
             (identifier, row["seq"]),
         )]
+    rounds = closed_round_decisions(identifier, memo, seals)
+    if "blind_swarm" in memo:
+        from wairu.sessions.council_blind import validate_blind_swarm
+
+        validate_blind_swarm(memo.get("review_evidence"), memo["blind_swarm"])
+    try:
+        report = _project(memo, rounds, seals, shareable=shareable)
+    except (KeyError, TypeError, AttributeError):
+        raise ValueError("Malformed evidence in the closed council memo") from None
+    if not shareable:
+        report["source"] = {"id": identifier, "memo_seq": row["seq"], "memo_sha256": contract_digest(memo)}
+    return {**report, "sha256": contract_digest(report)}
+
+
+def closed_round_decisions(identifier, memo, seals):
+    """Join legacy metadata-only seals to the decisions in their closed memo."""
     if memo.get("council_id") != identifier or memo.get("status") not in _OUTCOMES:
         raise ValueError("Invalid closed council memo")
     rounds = memo.get("rounds", [memo])
@@ -57,17 +73,7 @@ def read_council_memo(journal, workspace: str, council_id: str, *, shareable: bo
         memo.get(key) != rounds[-1].get(key) for key in ("question", "options", "seats", "status", "recommendation")
     ):
         raise ValueError("The council recommendation differs from its final seal")
-    if "blind_swarm" in memo:
-        from wairu.sessions.council_blind import validate_blind_swarm
-
-        validate_blind_swarm(memo.get("review_evidence"), memo["blind_swarm"])
-    try:
-        report = _project(memo, rounds, seals, shareable=shareable)
-    except (KeyError, TypeError, AttributeError):
-        raise ValueError("Malformed evidence in the closed council memo") from None
-    if not shareable:
-        report["source"] = {"id": identifier, "memo_seq": row["seq"], "memo_sha256": contract_digest(memo)}
-    return {**report, "sha256": contract_digest(report)}
+    return rounds
 
 
 def _project(memo, rounds, seals, *, shareable):

@@ -290,6 +290,27 @@ def timeline(
     typer.echo(format_timeline(report) if tree else json.dumps(report, ensure_ascii=False, indent=2))
 
 
+def _round_diff(council_id, before, after, json_output):
+    from wairu.sessions.council_round_diff import format_council_round_diff, read_council_round_diff
+
+    report = read_council_round_diff(default_journal(), str(Path.cwd().resolve()), council_id, before, after)
+    return json.dumps(report, ensure_ascii=True, indent=2) if json_output else format_council_round_diff(report)
+
+
+@app.command("diff")
+def compare_rounds(
+    council_id: str,
+    before: int | None = typer.Argument(None, min=1, help="Earlier round. Defaults to the penultimate sealed round."),
+    after: int | None = typer.Argument(None, min=1, help="Later round. Defaults to the latest sealed round."),
+    json_output: bool = typer.Option(False, "--json", help="Emit the comparison with exact seal and evidence IDs."),
+) -> None:
+    """Compare two sealed rounds without reopening evidence sources or calling a model."""
+    try:
+        typer.echo(_round_diff(council_id, before, after, json_output))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
 class MemoFormat(str, Enum):
     markdown = "markdown"
     json = "json"
@@ -2049,7 +2070,7 @@ def _council_context(tokens):
     verb, *values = tokens
     cmd = get_command(app).commands.get(verb)
     if cmd is None:
-        raise ValueError("Use /council run, poll, polls, plan, memo, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list, show, timeline or usage")
+        raise ValueError("Use /council run, poll, polls, plan, memo, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list, show, diff, timeline or usage")
     try:
         context = cmd.make_context(f"/council {verb}", values, help_option_names=[])
     except Exception as exc:
@@ -2155,6 +2176,8 @@ async def council_command(
     with context:
         if verb == "memo":
             return await asyncio.to_thread(_memo_text, default_journal(), str(Path.cwd().resolve()), **context.params)
+        if verb == "diff":
+            return await asyncio.to_thread(_round_diff, **context.params)
         if verb == "plan":
             if context.params["at"] is not None and (not session._record_coding_turns or session.active_engine != "lite"):
                 raise ValueError("Planning requires --engine lite --record-turns")
