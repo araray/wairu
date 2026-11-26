@@ -92,7 +92,7 @@ class TestFlyCheckpointHelpers:
     def test_checkpoint_tokens_estimates_response_when_usage_missing(self):
         from wairu.cli.commands.fly import _checkpoint_tokens
 
-        with patch("wairu.cli.commands.fly.count_tokens", return_value=7) as mock_count:
+        with patch("llmcore.tokens.count_tokens", return_value=7) as mock_count:
             result = _checkpoint_tokens({"response": "visible answer", "model": "gpt-4o"})
 
         assert result == 7

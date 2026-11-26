@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections import deque
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest
@@ -52,7 +52,9 @@ from wairu.sessions.swarm_worktrees import (
     worker_settlement,
     worktree_progress,
 )
-from wairu.subagents import SubagentResult
+
+if TYPE_CHECKING:
+    from wairu.subagents import SubagentResult
 
 
 class SwarmReceipts(JournalWriter):

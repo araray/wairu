@@ -1,5 +1,5 @@
 # tests/cli/test_headless.py
-"""CLI tests for headless mode: wairu -p/--print (F11).
+"""CLI tests for local inspection and headless mode: wairu -p/--print (F11).
 
 Uses the shared MockLLMCore double (tests/conftest.py) and patches the
 two module-level indirection points in print_cmd (``_create_llmcore``
@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
+import subprocess
+import sys
 from types import SimpleNamespace
 from typing import Any
 
@@ -20,6 +23,24 @@ from wairu.cli.main import app
 from wairu.plugins.base import ToolDefinition
 
 runner = CliRunner()
+
+
+def test_local_swarm_listing_does_not_load_model_runtime(tmp_path):
+    script = """
+import sys
+from typer.testing import CliRunner
+from wairu.cli.main import app
+
+result = CliRunner().invoke(app, ["swarm", "list"])
+assert result.exit_code == 0 and result.stdout.strip() == "[]", result.output
+assert "llmcore" not in sys.modules
+assert "wairu.repl.session" not in sys.modules
+"""
+    env = {**os.environ, "HOME": str(tmp_path), "XDG_CONFIG_HOME": str(tmp_path / "config"),
+           "XDG_DATA_HOME": str(tmp_path / "data")}
+    result = subprocess.run([sys.executable, "-B", "-c", script], cwd=tmp_path, env=env,
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
 
 
 def make_tool(

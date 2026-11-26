@@ -26,7 +26,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from llmcore.tokens import count_tokens
 from rich.console import Console
 from rich.panel import Panel
 from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn, TextColumn
@@ -960,6 +959,8 @@ def _checkpoint_tokens(result: dict[str, Any]) -> int:
                 return value
     response = result.get("response")
     if response:
+        from llmcore.tokens import count_tokens
+
         return count_tokens(str(response), model=_string_or_none(result.get("model")))
     return 0
 
