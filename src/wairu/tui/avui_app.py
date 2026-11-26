@@ -707,7 +707,7 @@ class WairuAvui:
             self.inspection = asyncio.create_task(self._open_council_timeline(args[0] if args else ""))
         elif command.split()[:2] in (["/council", "list"], ["/council", "polls"], ["/council", "show"], ["/council", "diff"], ["/council", "sources"],
                                      ["/council", "reads"], ["/council", "requests"], ["/council", "presets"],
-                                     ["/council", "memo"], ["/council", "usage"], ["/council", "workgroups"],
+                                     ["/council", "memo"], ["/council", "discuss"], ["/council", "usage"], ["/council", "workgroups"],
                                      ["/council", "index-search-revoke"], ["/council", "pause"]):
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
@@ -2025,6 +2025,13 @@ class WairuAvui:
             if not context.event.payload.get("repeat"):
                 asyncio.get_running_loop().call_soon(self._open_task_shortcut)
             return
+        if key == "F4" and self.surface.tree.focused_widget is self.composer:
+            context.mark_handled()
+            context.prevent_default()
+            context.stop_propagation()
+            if not context.event.payload.get("repeat"):
+                self._open_recent_council_draft()
+            return
         if key == "Ctrl+V" and self.surface.tree.focused_widget is self.composer and (helpers := clipboard_helpers()):
             context.mark_handled()
             context.prevent_default()
@@ -2990,6 +2997,7 @@ class WairuAvui:
                 self.session, parts[1] if len(parts) == 2 else "",
                 on_evidence_preview=lambda report, draft: self._present_council_evidence(report, draft, command),
                 on_retry_review=lambda report: self._open_council_retry(report, command),
+                on_discussion=lambda draft: self._stage_council_discussion(draft, command),
             )
             if text:
                 self._show_report(text)
@@ -2999,6 +3007,49 @@ class WairuAvui:
             self.error(str(exc))
         except Exception as exc:
             self._show_report(f"Council command failed. {exc}", TranscriptStatus.FAILED)
+
+    def _stage_council_discussion(self, draft, submitted):
+        current = self.composer.value
+        if self._closing or current not in ("", submitted):
+            return "Your draft changed. Run /council discuss again to stage the memo."
+        self.composer.set_text(draft)
+        if self.composer.value != draft:
+            self.composer.set_text(current)
+            return "The council discussion exceeds the composer limits."
+        self.composer.move_document_edge(True)
+        return "Council discussion added to the draft · Enter sends"
+
+    def _open_recent_council_draft(self):
+        if self._closing or self._inspection_open() or self.composer.submission_pending or self.composer.editor_active:
+            return
+        if self.composer.value.lstrip().startswith("/"):
+            self.notices.waiting("Use a chat draft before adding a council decision.")
+            return
+        if self.inspection is None or self.inspection.done():
+            self.inspection = asyncio.create_task(self._append_recent_council(self._clipboard_draft()))
+
+    async def _append_recent_council(self, draft):
+        from wairu.sessions.council_memo import format_council_discussion, quote_council_decision, read_council_memo
+
+        try:
+            memo = await asyncio.to_thread(
+                read_council_memo, default_journal(), str(Path.cwd().resolve()), "latest",
+                conversation=self.session.session_id,
+            )
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self._show_report(str(exc), TranscriptStatus.FAILED)
+            return
+        if not self._same_paste_draft(draft):
+            self.notices.waiting("Draft changed while opening the council. Press F4 again.")
+            return
+        text = quote_council_decision(memo) if draft[0].strip() else format_council_discussion(memo)
+        if text in draft[0]:
+            self.notices.announce("This council is already in the draft.")
+            return
+        if self._append_draft_text(text):
+            self.notices.announce("Council discussion added to the draft · Enter sends")
+        else:
+            self.notices.waiting("The council discussion exceeds the composer limits.")
 
     def _open_council_retry(self, report, submitted):
         from wairu.tui.council_retry_view import CouncilRetryView

@@ -809,6 +809,12 @@ async def test_classic_repl_run_and_offline_memo_reuse_the_parent(tmp_path, monk
     with console.capture() as captured:
         assert await handler.handle("/council show " + council_id)
     assert captured.get() == text
+    with console.capture() as captured:
+        assert await handler.handle('/council discuss --focus "Which failure should we reproduce?"')
+    draft = captured.get()
+    assert draft.startswith("Which failure should we reproduce?")
+    assert f"> Saved council {council_id}" in draft and "> Outcome · unresolved" in draft
+    assert "> Recommendation · none recorded" in draft and "Run the migration fixture." in draft
     stats = dict(await usage_rows(host, "session"))
     assert stats["Saved councils"] == "1 council · Tokens unavailable · 2 records"
     assert "Saved councils · p/a" in stats and "Saved councils · p/b" in stats

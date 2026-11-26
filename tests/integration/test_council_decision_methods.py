@@ -14,6 +14,8 @@ import pytest
 
 QUESTION = "Which migration preserves writes that arrive during backfill?"
 OBJECTION = "A write arriving after the snapshot would disappear after cutover."
+DISCUSS_FOCUS = "Which check should I run before touching the migration?"
+APPEND_FOCUS = "Keep this question in the existing coding draft."
 EVIDENCE = "A live row is written after snapshot and acknowledged before cutover."
 PRIMARY = "deepseek-flash"
 CRITIC = "deepseek-reasoner"
@@ -27,12 +29,23 @@ class Script:
         self.failures = []
         self.phases = []
         self.syntheses = []
+        self.discussions = []
         self.malformed = False
         self.malformed_facilitator = False
         self.cut = None
 
     def answer(self, wire):
         model = wire["model"]
+        prompt = wire["messages"][-1]["content"]
+        if prompt.startswith((DISCUSS_FOCUS, APPEND_FOCUS)):
+            assert "Recommendation · replay-writes" in prompt
+            assert "Earlier objection · round 1 · primary · snapshot-only" in prompt
+            assert OBJECTION in prompt and "Proposed check · Check the live row survives." in prompt
+            assert prompt.count("> Saved council") == 1
+            self.discussions.append(prompt)
+            if prompt.startswith(APPEND_FOCUS):
+                return "The existing draft reached the model with the council."
+            return "The coding conversation received the sealed council decision."
         assert not wire.get("tools")
         messages = wire["messages"]
         assert [message["role"] for message in messages] == ["system", "user"]
@@ -269,3 +282,35 @@ def test_avui_stages_a_pinned_self_critique_before_dispatch(comparison):
     memo = cli("council", "show", row["id"])
     assert memo["decision_method"] == "self-critique" and memo["recommendation"] == "replay-writes"
     assert script.phases == [("initial_assessment", PRIMARY), ("self_critique", PRIMARY)]
+
+
+def test_avui_stages_the_sealed_council_for_chat_and_keeps_an_existing_draft(comparison):
+    pytest.importorskip("avui")
+    script, cli, args, start, _, terminal = comparison
+    with terminal("--record-turns") as peer:
+        peer.terminal(b"Enter sends")
+        peer.send((shlex.join(["/council", *args("self-critique")[1:]]) + "\r").encode())
+        peer.terminal(b"drafts a follow-up")
+        peer.send((shlex.join(["/council", "discuss", "--focus", DISCUSS_FOCUS]) + "\r").encode())
+        peer.terminal(b"Council discussion added to the draft")
+        assert len(script.requests) == 2
+        peer.send(b"\r")
+        peer.terminal(b"received the sealed council decision")
+        assert len(script.discussions) == 1
+
+        peer.send(APPEND_FOCUS.encode() + b"\x1bOS")
+        peer.terminal(b"> Earlier objection")
+        assert len(script.requests) == 3
+        peer.send(b"\r")
+        peer.terminal(b"existing draft reached the model with the council")
+        assert len(script.discussions) == 2
+
+    [row] = cli("council", "list", "--session", "method-owner")
+    process = start("council", "discuss", "latest", "--session", "method-owner", "--focus", DISCUSS_FOCUS)
+    stdout, stderr = process.communicate(timeout=25)
+    assert process.returncode == 0, stderr.decode()
+    staged = stdout.decode().rstrip("\n")
+    assert staged == script.discussions[0]
+    assert DISCUSS_FOCUS not in script.discussions[1] and script.discussions[1].startswith(APPEND_FOCUS)
+    assert f"Saved council {row['id']} · memo #{row['tail']}" in staged
+    assert len(script.requests) == 4

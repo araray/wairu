@@ -323,6 +323,7 @@ class REPLSession:
         self.worker_route: str | None = None
         self._goal_driver = None
         self.conversation_goal_armed = None
+        self._next_prompt_draft: str | None = None
         self._processing_input = False
         self._config_reload_lock = asyncio.Lock()
         # F1: MCP tool sources built from [wairu.mcp.servers.*]; connected
@@ -610,6 +611,8 @@ class REPLSession:
                         continue
                     retained_draft = ""
                 await self.process_input(user_input)
+                if self._next_prompt_draft is not None:
+                    retained_draft, self._next_prompt_draft = self._next_prompt_draft, None
                 if (retained_draft and (selection := self.session_selection) is not None
                         and selection.session_id == self.session_id and selection.turn_id is not None):
                     self.session_selection = replace(selection, draft=retained_draft)
@@ -624,6 +627,12 @@ class REPLSession:
             except Exception as e:
                 display_error(f"Error: {e}")
                 logger.exception("Error in REPL loop")
+
+    def stage_next_prompt(self, draft: str) -> str:
+        if not self._running or self._ui is not None or not sys.stdin.isatty() or not sys.stdout.isatty():
+            return draft
+        self._next_prompt_draft = draft
+        return "Council discussion added to the draft. Press Enter to send."
 
     async def process_input(self, user_input: str) -> None:
         """

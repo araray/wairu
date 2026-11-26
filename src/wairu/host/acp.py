@@ -110,7 +110,7 @@ _COMMANDS = {
     "resume": "Resume a pending turn or run a queued answer or prompt",
     "status": "Show offline provider diagnostics (/status providers [INSTANCE])",
     "swarm": "Launch, inspect, stop, steer, or recover recorded swarm workers",
-    "council": "Read /council memo or stage a decision with /council plan",
+    "council": "Read /council memo, draft a follow-up with /council discuss, or use /council plan",
     "recovery": "Inspect an unsettled model request",
     "retry-provider": "Authorize a resend at the reviewed turn and cursor",
     "archive-review": "Inspect the verified-prefix archive and uncertain effects",
@@ -1365,6 +1365,16 @@ class WairuAcp:
 
                 try:
                     text = await council_memo_command(parts[2] if len(parts) > 2 else "", self.journal, self.workspace)
+                except (ValueError, OSError, sqlite3.Error) as exc:
+                    raise _invalid(str(exc)) from exc
+                await bridge.send_text(text)
+                return PromptResponse(stop_reason="end_turn")
+            if command == "/council" and parts[1:2] == ["discuss"]:
+                from wairu.cli.commands.council import council_discussion_command
+
+                try:
+                    text = await council_discussion_command(parts[2] if len(parts) > 2 else "",
+                                                            self.journal, self.workspace, session_id)
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     raise _invalid(str(exc)) from exc
                 await bridge.send_text(text)

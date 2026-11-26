@@ -30,13 +30,24 @@ def closed_council_row_in(db, workspace: str, council_id: str):
     ).fetchone()
 
 
-def read_council_memo(journal, workspace: str, council_id: str, *, shareable: bool = False) -> dict:
-    try:
-        identifier = UUID(council_id).hex
-    except (ValueError, AttributeError):
-        raise ValueError("Supply a recorded council ID") from None
+def read_council_memo(journal, workspace: str, council_id: str, *, shareable: bool = False,
+                      conversation: str | None = None) -> dict:
+    identifier = None
+    if council_id != "latest":
+        try:
+            identifier = UUID(council_id).hex
+        except (ValueError, AttributeError):
+            raise ValueError("Supply a recorded council ID") from None
+    elif not conversation:
+        raise ValueError("Supply a recorded council ID or use latest with a conversation.")
     with journal.transaction() as db:
         db.execute("BEGIN")
+        if identifier is None:
+            from wairu.sessions.council_history import latest_council_decision_in
+
+            identifier = latest_council_decision_in(db, workspace, conversation)
+            if identifier is None:
+                raise ValueError("No closed council decision belongs to this conversation.")
         row = closed_council_row_in(db, workspace, identifier)
         if row is None:
             raise ValueError("A memo export requires a closed council in this workspace")
@@ -57,6 +68,75 @@ def read_council_memo(journal, workspace: str, council_id: str, *, shareable: bo
     if not shareable:
         report["source"] = {"id": identifier, "memo_seq": row["seq"], "memo_sha256": contract_digest(memo)}
     return {**report, "sha256": contract_digest(report)}
+
+
+def _discussion_excerpt(value: str, size: int) -> str:
+    text = " ".join("".join(ch if ch.isprintable() else " " for ch in value).split())
+    data = text.encode()
+    return _md(text if len(data) <= size else data[:size - 3].decode(errors="ignore") + "…")
+
+
+def format_council_discussion(memo: dict, focus: str | None = None) -> str:
+    """Quote bounded decision evidence for an editable prompt in the owning harness."""
+    if focus is None:
+        focus = "Assess this council advice against the current workspace. Identify the next action and how to verify it."
+    focus = focus.strip()
+    if (not focus or focus.startswith("/") or len(focus.encode()) > 2_048
+            or any(not ch.isprintable() and ch not in "\n\t" for ch in focus)):
+        raise ValueError("Use a chat prompt with up to 2,048 UTF-8 bytes for --focus.")
+    return focus + "\n\n" + quote_council_decision(memo)
+
+
+def quote_council_decision(memo: dict) -> str:
+    labels = {row["number"]: _discussion_excerpt(row["label"], 128) for row in memo["options"]}
+    source = memo["source"]
+    lines = [
+        f"Saved council {source['id']} · memo #{source['memo_seq']} · sha256 {source['memo_sha256']}",
+        "Question · " + _discussion_excerpt(memo["question"], 840),
+        f"Outcome · {memo['status']}",
+        f"Recommendation · {labels.get(memo['recommendation'], 'none recorded')}",
+    ]
+    if method := memo.get("method"):
+        lines.append(f"Decision method · {method}")
+    if not memo["rounds"]:
+        lines.append("No round was sealed.")
+    else:
+        last = memo["rounds"][-1]
+        lines.append(f"Last sealed round {last['round']} · brief {last['brief_revision']} · receipt #{last['seal_seq']}")
+        votes = sorted(zip(labels, last["votes"], strict=True), key=lambda row: -row[1])
+        lines.extend(f"Tally · {labels[n]} · {count}" for n, count in votes[:16])
+        if len(votes) > 16:
+            lines.append(f"{len(votes) - 16} more choices in the sealed memo.")
+        roster = sorted(last["seats"], key=lambda row: not row["dissent"])
+        for seat in roster[:12]:
+            label = _discussion_excerpt(seat["label"], 64)
+            stance = labels.get(seat["choice"], seat["status"].replace("_", " "))
+            kind = "Dissent" if seat["dissent"] else "Seat"
+            lines.append(f"{kind} · {label} · {stance}")
+            if ballot := seat.get("ballot"):
+                lines.extend(f"  {title} · {_discussion_excerpt(ballot[key], 160)}" for key, title in (
+                    ("rationale", "Rationale"), ("strongest_objection", "Objection"), ("verification", "Proposed check"),
+                ))
+        if len(roster) > 12:
+            lines.append(f"{len(roster) - 12} more seats in the sealed memo.")
+        seen = set()
+        earlier = []
+        selected = memo["recommendation"]
+        for round_ in reversed(memo["rounds"][:-1]):
+            for seat in round_["seats"]:
+                if (ballot := seat.get("ballot")) and (selected is None or seat["choice"] != selected):
+                    identity = seat["seat"], seat["choice"], ballot["strongest_objection"]
+                    if identity not in seen:
+                        seen.add(identity)
+                        earlier.append(
+                            f"Earlier objection · round {round_['round']} · {_discussion_excerpt(seat['label'], 64)}"
+                            f" · {labels.get(seat['choice'], 'abstained')}"
+                            f" · {_discussion_excerpt(ballot['strongest_objection'], 160)}"
+                        )
+        lines.extend(earlier[:6])
+        if len(earlier) > 6:
+            lines.append(f"{len(earlier) - 6} more earlier objections in the sealed memo.")
+    return "\n".join(f"> {line}" for line in lines)
 
 
 def closed_round_decisions(identifier, memo, seals):

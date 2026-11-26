@@ -1745,7 +1745,7 @@ class REPLCommandHandler:
 
     @command(
         "council",
-        options=("diff", "index-search", "index-search-revoke", "inspect", "list", "memo", "pause", "plan", "poll", "polls", "presets",
+        options=("diff", "discuss", "index-search", "index-search-revoke", "inspect", "list", "memo", "pause", "plan", "poll", "polls", "presets",
                  "reads", "requests", "resume", "review", "roles", "run", "show", "sources", "timeline", "usage",
                  "workgroup", "workgroups"),
         help="Consult selected models and inspect recorded decisions. Use /council for options.",
@@ -1754,7 +1754,8 @@ class REPLCommandHandler:
         from wairu.cli.commands.council import council_command
 
         try:
-            message = await council_command(self.session, args)
+            callback = getattr(self.session, "stage_next_prompt", None)
+            message = await council_command(self.session, args, on_discussion=callback)
         except (ValueError, OSError, sqlite3.Error) as exc:
             message = f"Council command failed. {exc}"
         console.print(message, markup=False, highlight=False)

@@ -3725,6 +3725,21 @@ links. The report checksum covers the exported data and lets you compare
 copies of the same projection. The CLI writes either format to standard
 output.
 
+### Bring a council decision into chat
+
+Use `/council discuss` to draft a question about the latest sealed decision in
+the current conversation. Use `/council discuss ID --focus "Which check should
+I run first?"` to select the decision and supply your own question. The draft
+includes the recommendation, tally, dissent, earlier objections, proposed
+checks, and the exact memo and seal references. An unresolved decision
+keeps its unresolved outcome.
+
+In AVUI, press `F4` with a chat draft open to append the latest decision
+while keeping your question. In either terminal, edit the draft and press
+Enter when ready to send. ACP returns the prepared text for the editor.
+To print the same draft from the shell, use
+`wairu council discuss latest --session SESSION`.
+
 ### Turn a council memo into a session plan
 
 In a recorded Lite terminal or an ACP editor, use `/council plan ID` to

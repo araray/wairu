@@ -35,7 +35,7 @@ from wairu.sessions.council_blind import (
 from wairu.sessions.council_decision import council_quorum, format_quorum, method_rounds, terminal_seal, validate_method_inputs
 from wairu.sessions.council_evidence_requests import read_requests
 from wairu.sessions.council_history import read_council_history
-from wairu.sessions.council_memo import format_council_memo, read_council_memo
+from wairu.sessions.council_memo import format_council_discussion, format_council_memo, read_council_memo
 from wairu.sessions.council_plan import council_plan
 from wairu.sessions.council_polls import list_polls, poll_id, prepare_poll, read_poll_question
 from wairu.sessions.council_presets import (
@@ -338,6 +338,26 @@ def export_memo(
     """Export a closed council decision as Markdown or JSON."""
     try:
         typer.echo(_memo_text(default_journal(), str(Path.cwd().resolve()), council_id, output_format, shareable))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+def _discussion_text(journal, workspace, council_id, session, focus, *, owning_session=None):
+    if owning_session is not None and session not in (None, owning_session):
+        raise ValueError("Use the current conversation for the latest council decision.")
+    memo = read_council_memo(journal, workspace, council_id, conversation=owning_session or session)
+    return format_council_discussion(memo, focus)
+
+
+@app.command("discuss")
+def discuss_memo(
+    council_id: str = typer.Argument("latest", help="Closed council ID, or latest in a conversation."),
+    session: str | None = typer.Option(None, "--session", help="Conversation used by latest."),
+    focus: str | None = typer.Option(None, "--focus", help="Question to put before the quoted decision."),
+) -> None:
+    """Prepare an editable chat prompt from a sealed council decision."""
+    try:
+        typer.echo(_discussion_text(default_journal(), str(Path.cwd().resolve()), council_id, session, focus))
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
@@ -2047,6 +2067,8 @@ def format_memo(report: dict) -> str:
         lines.append(spend_line(spend))
     prefix = "workspace" if report.get("source_workspace") else "git"
     if identifier := report.get("council_id"):
+        if report["status"] in ("advisory", "unresolved", "ended"):
+            lines.append(f"/council discuss {identifier} drafts a follow-up from the saved decision.")
         lines.append(f"Council ID · {identifier}")
         if "source_packet_sha256" in report:
             selector = f"{prefix}:PATH" if report.get("mixed_sources") else "PATH"
@@ -2089,7 +2111,7 @@ def _council_context(tokens):
     verb, *values = tokens
     cmd = get_command(app).commands.get(verb)
     if cmd is None:
-        raise ValueError("Use /council run, poll, polls, plan, memo, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list, show, diff, timeline or usage")
+        raise ValueError("Use /council run, poll, polls, plan, memo, discuss, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list, show, diff, timeline or usage")
     try:
         context = cmd.make_context(f"/council {verb}", values, help_option_names=[])
     except Exception as exc:
@@ -2102,6 +2124,14 @@ async def council_memo_command(args, journal, workspace):
     _, context = _council_context(["memo", *shlex.split(args)])
     with context:
         return await asyncio.to_thread(_memo_text, journal, workspace, **context.params)
+
+
+async def council_discussion_command(args, journal, workspace, conversation):
+    _, context = _council_context(["discuss", *shlex.split(args)])
+    with context:
+        return await asyncio.to_thread(
+            _discussion_text, journal, workspace, **context.params, owning_session=conversation,
+        )
 
 
 async def council_timeline_snapshot(args):
@@ -2157,6 +2187,7 @@ def _preview_run_draft(context, report: dict) -> str:
 async def council_command(
     session: REPLSession, args: str, *, on_evidence_preview: Callable[[dict, str], str] | None = None,
     on_retry_review: Callable[[dict], str] | None = None,
+    on_discussion: Callable[[str], str] | None = None,
 ) -> str:
     """Use the same run options as the CLI without nesting an event loop or closing the session."""
 
@@ -2174,6 +2205,7 @@ async def council_command(
             "Use --min-votes N and --require-seat NAME to set quorum for an explicit roster. "
             "Use /council usage ID to inspect spend and token usage for one council. "
             "Use /council memo ID [--shareable] to export a closed decision. "
+            "Use /council discuss [ID|latest] [--focus TEXT] to draft a follow-up in chat. "
             "Use /council plan ID or /council plan latest to preview a sealed decision as a reviewable session plan. "
             "Add --evidence-requests to a run and use /council requests ID to reopen its sealed requests. "
             "Use /council workgroup PARENT NAME --member SEAT --invite NAME=PROVIDER/MODEL to appoint future voters. "
@@ -2195,6 +2227,10 @@ async def council_command(
     with context:
         if verb == "memo":
             return await asyncio.to_thread(_memo_text, default_journal(), str(Path.cwd().resolve()), **context.params)
+        if verb == "discuss":
+            text = await asyncio.to_thread(_discussion_text, default_journal(), str(Path.cwd().resolve()),
+                                           **context.params, owning_session=session.session_id)
+            return on_discussion(text) if on_discussion else text
         if verb == "diff":
             return await asyncio.to_thread(_round_diff, **context.params)
         if verb == "plan":

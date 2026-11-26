@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from wairu.sessions.council_memo import format_council_memo, read_council_memo
+from wairu.sessions.council_memo import format_council_discussion, format_council_memo, read_council_memo
 from wairu.sessions.council_round_diff import read_council_round_diff
 from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest
 
@@ -43,6 +43,8 @@ def decision(question, revision, *, carry=None):
 
 
 async def test_private_and_shareable_memos_use_the_same_closed_roster(tmp_path):
+    from wairu.cli.commands.council import council_discussion_command
+
     journal, workspace = SessionJournal(tmp_path), "/fixture"
     writer = JournalWriter(journal, workspace, "owner", "council")
     earlier = decision("Original private question", 1)
@@ -63,6 +65,18 @@ async def test_private_and_shareable_memos_use_the_same_closed_roster(tmp_path):
     assert "private objection" in markdown and "private verifier" in markdown
     assert "<img" not in markdown and "[open](" not in markdown
     assert "&lt;img" in markdown and "raw-private-response" not in json.dumps(private)
+    assert read_council_memo(journal, workspace, "latest", conversation="owner") == private
+    with pytest.raises(ValueError, match="belongs to this conversation"):
+        read_council_memo(journal, workspace, "latest", conversation="someone-else")
+    draft = format_council_discussion(private, "Inspect the recorded case.")
+    assert draft.startswith("Inspect the recorded case.\n\n> Saved council ")
+    assert "> Dissent · reviewer-private · defer-private" in draft
+    assert "> Last sealed round 2 · brief 2 · receipt #3" in draft
+    assert "raw-private-response" not in draft and "private-path" not in draft
+    assert "<img" not in draft and "[open](" not in draft
+    assert await council_discussion_command('--focus "Inspect the recorded case."', journal, workspace, "owner") == draft
+    with pytest.raises(ValueError, match="chat prompt"):
+        format_council_discussion(private, "/quit")
 
     portable = read_council_memo(journal, workspace, writer.id, shareable=True)
     assert portable["recommendation"] == 1 and portable["profile"] == "shareable"
