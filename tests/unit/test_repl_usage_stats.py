@@ -345,7 +345,9 @@ async def test_saved_swarm_usage_is_visible_after_reopen_beside_chat_usage(tmp_p
 
     def read_workers(_journal, workspace, parent):
         scope.append((workspace, parent))
-        usage = {"input_tokens": 40, "output_tokens": 10, "usage_samples": 2, "usage_entries": 3, "partial_entries": 0}
+        usage = {"input_tokens": 40, "output_tokens": 10, "usage_samples": 2, "usage_entries": 3, "partial_entries": 0,
+                 "reported_fees_usd": 0, "fee_calls": 1, "cached_input_tokens": 4, "cached_input_samples": 2,
+                 "reasoning_tokens": 3, "reasoning_samples": 1}
         return {
             "batches": 2, **usage, "states": {"settled": 2, "unknown": 1},
             "routes": {UsageRoute("alpha", "worker", "lab"): usage},
@@ -361,7 +363,10 @@ async def test_saved_swarm_usage_is_visible_after_reopen_beside_chat_usage(tmp_p
     assert scope == [(str(tmp_path.resolve()), "owner")]
     assert rows["Recorded input / output"] == "16 / 4 tokens · 20 total"
     assert rows["Saved swarm"] == "2 batches · 40 in / 10 out · 2/3 records"
-    assert rows["Saved swarm · lab/worker"] == "40 in / 10 out · 2/3 records"
+    assert rows["Saved swarm cache read"] == "4 tokens · 2/3 records"
+    assert rows["Saved swarm reasoning"] == "3 tokens · 1/3 records"
+    assert rows["Saved swarm provider-reported fees"] == "$0.000000 USD · 1/3 reported"
+    assert rows["Saved swarm · lab/worker"] == "40 in / 10 out · 2/3 records · Provider fees $0.000000 USD · 1/3 reported"
     assert rows["Saved swarm unresolved"] == "1 record"
     assert rows["Saved swarm spending · USD"] == "$0.001 settled · $0.003 held ($0.002 unconfirmed)"
     assert "Saved swarm" not in dict(await usage_rows(current, "run"))

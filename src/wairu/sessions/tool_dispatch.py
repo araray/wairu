@@ -159,7 +159,6 @@ from wairu.sessions.swarm_streams import (
     PEER_GUIDANCE,
     STEERING_GUIDANCE,
     RecordedWorkerTurn,
-    observed_worker_provider_usage,
 )
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError, worker_replay_config
 from wairu.sessions.swarm_scheduling import MemberSchedule
@@ -3000,7 +2999,7 @@ class ToolDispatcher:
 
                         model_usage = capture_model_usage(reply)
                         usage_fields = model_usage["fields"]
-                        if receipts.interactive:
+                        if receipts.interactive or model_usage["source"] == "provider-reported":
                             binding["model_usage"] = model_usage
                     if finish := getattr(reply, "stream_finish_reason", None):
                         binding["stream_finish_reason"] = finish
@@ -3022,8 +3021,6 @@ class ToolDispatcher:
                     binding["tool_route"] = tool_route.receipt() if tool_route else None
                 if worker_turn and not guarded_worker:
                     binding["worker_usage"] = worker_turn.usage_record(reply.usage)
-                    if observed_usage := observed_worker_provider_usage(reply.assistant):
-                        binding["worker_provider_usage"] = observed_usage
                 if saved:
                     binding.update(attempt_sequence=recovered[0]["sequence"], assistant_id=saved.assistant.id)
                 elif (tool_calls or tool_rejection or steering_enabled or response_schema) and reply is None:

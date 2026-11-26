@@ -3241,16 +3241,30 @@ async def test_coding_swarm_worker_stops_after_repeated_native_failures(pinned_r
         await client.close()
 
 
-async def test_scheduled_guarded_swarm_confirms_two_occurrences_per_native_adapter(pinned_routes):
+@pytest.mark.parametrize("pooled", [False, True], ids=["direct", "pool"])
+async def test_scheduled_guarded_swarm_confirms_two_occurrences_per_native_adapter(pinned_routes, pooled):
     from llmcore.api import LLMCore
 
     from wairu.sessions.swarm_reads import read_receipts
     from wairu.sessions.swarm_receipts import read_swarm
+    from wairu.sessions.swarm_usage import read_swarm_usage
 
     if not getattr(LLMCore, "supports_saved_stream_tool_results", False):
         pytest.skip("requires saved guarded tool-result observations")
+    if pooled and not getattr(LLMCore, "supports_guarded_chat_pools", False):
+        pytest.skip("requires guarded pool streaming")
     config, calls = pinned_routes
+    kimi_route = KIMI
+    if pooled:
+        with config.open("a") as settings:
+            settings.write('\n[routing.pools.review]\nstrategy="priority"\ntargets=["kimi:kimi-fixture"]\n')
+        kimi_route = "pool:review"
     calls.stream_workers = True
+    calls.usage_override = {
+        "prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11,
+        "prompt_tokens_details": {"cached_tokens": 2}, "completion_tokens_details": {"reasoning_tokens": 1},
+        "cost": 0.000025, "cost_currency": "USD",
+    }
     (config.parent / "example.py").write_text("first café\nsecond réglage\n")
 
     async def read_or_finish(wire, default):
@@ -3274,8 +3288,8 @@ async def test_scheduled_guarded_swarm_confirms_two_occurrences_per_native_adapt
     client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
     try:
         swarm = await make_guarded_swarm(config, client, journal, budget, "native-stream-reader", "deepseek", 2)
-        swarm.set_enabled(True, budget_id=budget, guarded_streams=True, routes=[KIMI, DEEP])
-        result = await swarm.run("Inspect", "Review {{item}}", ["one", "two"], member_models=[KIMI, DEEP])
+        swarm.set_enabled(True, budget_id=budget, guarded_streams=True, routes=[kimi_route, DEEP])
+        result = await swarm.run("Inspect", "Review {{item}}", ["one", "two"], member_models=[kimi_route, DEEP])
         assert result["ok"], result.get("error") or [m.get("error") for m in result.get("members", [])]
         roster = read_swarm(journal, str(config.parent), result["batch_id"])
         assert roster["worker_transport"] == "guarded-native-v1"
@@ -3286,6 +3300,13 @@ async def test_scheduled_guarded_swarm_confirms_two_occurrences_per_native_adapt
         assert {record["call"] for record in reads} == {"same-read"}
         assert {record["confirmation"]["provider"] for record in reads} == {"kimi", "deepseek"}
         assert len(calls) == 6
+        usage = read_swarm_usage(journal, str(config.parent), result["batch_id"], details=True)
+        assert usage["settled"] == 66 and usage["held"] == 0
+        assert usage["usage_entries"] == usage["fee_calls"] == 6
+        assert usage["token_sources"] == {"provider": 6}
+        assert usage["reported_fees_usd"] == pytest.approx(0.000150)
+        assert usage["cached_input_tokens"] == 12 and usage["reasoning_tokens"] == 6
+        assert all(row["provider_usage"]["reported_cost_usd"] == 0.000025 for row in usage["attempts"])
 
         async def revisit(wire, default):
             feedback = [message for message in wire["messages"] if message["role"] == "tool"]

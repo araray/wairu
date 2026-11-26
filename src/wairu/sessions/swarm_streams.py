@@ -50,16 +50,6 @@ def valid_worker_provider_usage(value):
             and all(type(tokens) is int and tokens >= 0 for tokens in value.values()))
 
 
-def observed_worker_provider_usage(assistant):
-    metadata = getattr(assistant, "metadata", None)
-    usage = metadata.get("llmcore_provider_usage") if isinstance(metadata, dict) else None
-    if isinstance(usage, dict) and type(usage.get("version")) is int and usage["version"] == 1:
-        tokens = {field: usage.get(field) for field in sorted(_PROVIDER_TOKEN_FIELDS)}
-        if valid_worker_provider_usage(tokens):
-            return tokens
-    return None
-
-
 @dataclass(frozen=True)
 class RecordedWorker:
     journal: SessionJournal

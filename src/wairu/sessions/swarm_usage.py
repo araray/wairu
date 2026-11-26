@@ -9,6 +9,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from uuid import UUID
 
+from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.conversation_index import INTERACTIVE_TURN
 from wairu.sessions.journal import UninitializedJournal, default_journal
 from wairu.sessions.process_jobs import ProcessJobs, job_command_digest
@@ -20,7 +21,8 @@ from wairu.sessions.swarm_streams import valid_worker_provider_usage
 from wairu.sessions.swarm_submissions import operator_admission
 from wairu.sessions.swarm_timeline import swarm_batch_events, swarm_reader, swarm_worker_turns
 from wairu.sessions.swarm_wake import recorded_wake_source
-from wairu.sessions.usage import UsageRoute
+from wairu.sessions.turn_usage import valid_model_usage
+from wairu.sessions.usage import UsageRoute, format_reported_fees, nonnegative_usd
 from wairu.sessions.usage import format_token_sources as format_swarm_token_sources
 
 SWARM_USAGE = "wairu.swarm.usage.v1"
@@ -97,6 +99,51 @@ def _ledger_rows(db, receipt, budget, starts):
         }
 
 
+def _provider_usage(body):
+    observation = body.get("model_usage")
+    if observation is None and "model_usage" not in body:
+        return None
+    if not valid_model_usage(observation):
+        raise ValueError("Invalid recorded worker model usage")
+    if observation["source"] == "provider-reported":
+        return observation["fields"]
+    return None
+
+
+def _guarded_rows(db, receipt, manifest, starts, member):
+    journal, workspace = receipt.journal, receipt.workspace
+    ledger = {row["id"]: row for row in _ledger_rows(db, receipt, manifest["budget_id"], starts)}
+    for ordinal, origin, _, stream, _, worker in swarm_worker_turns(
+        journal, db, receipt, manifest, starts, member, {},
+    ):
+        start = None
+        for event in journal.replay_in(db, workspace, "swarm-turn", stream):
+            body = event["body"]
+            if event["kind"] == "attempt.started":
+                start = event
+            elif (event["kind"] in ("attempt.settled", "attempt.reconciled")
+                  and (usage := _provider_usage(body)) is not None):
+                spend = body["spend"]
+                charge = ledger.get(spend["attempt"], {})
+                opening = start["body"] if start else {}
+                generation = charge.get("generation")
+                key = opening.get("completion", {}).get("key")
+                candidates = worker.route.attempt_ids(key) if key and isinstance(worker.route, CodingPool) else [key]
+                if (not start or body.get("attempt_sequence", start["seq"]) != start["seq"]
+                        or body["step"] != opening.get("step") or generation != opening.get("worker_generation")
+                        or starts.get((ordinal, generation), {}).get("origin") != origin
+                        or charge.get("member") != ordinal or charge.get("state") != "settled"
+                        or spend["attempt"] not in candidates
+                        or spend["model"] != charge["model"]
+                        or _token_pair(spend, "prompt_tokens", "completion_tokens") != charge["usage"]
+                        or _token_pair(usage, "prompt_tokens", "completion_tokens") != charge["usage"]
+                        or any(usage.get(key) != charge[key] for key in ("provider", "configured_instance", "model")
+                               if key in charge) or "provider_usage" in charge):
+                    raise ValueError("Worker model usage does not match its spending receipt")
+                charge.update(provider_usage=usage, token_source="provider")
+    return list(ledger.values())
+
+
 def _buffered_rows(db, receipt, manifest, starts, member):
     journal, workspace = receipt.journal, receipt.workspace
     for ordinal, origin, iteration, stream, _, _ in swarm_worker_turns(
@@ -130,12 +177,15 @@ def _buffered_rows(db, receipt, manifest, starts, member):
                     usage = body.get("worker_usage")
                     if not isinstance(usage, dict):
                         raise ValueError("Buffered worker settlement has no usage receipt")
-                    observed = body.get("worker_provider_usage")
-                    if "worker_provider_usage" in body and not valid_worker_provider_usage(observed):
+                    legacy = body.get("worker_provider_usage")
+                    if "worker_provider_usage" in body and not valid_worker_provider_usage(legacy):
                         raise ValueError("Invalid recorded provider token counts")
-                    pending.update(_route(usage), usage=_token_pair(observed or usage, "prompt_tokens", "completion_tokens"))
+                    observed = _provider_usage(body) or legacy
+                    pending.update(_route({**usage, **(observed or {})}),
+                                   usage=_token_pair(observed or usage, "prompt_tokens", "completion_tokens"))
                     if observed:
                         pending["token_source"] = "provider"
+                        pending["provider_usage"] = observed
                 yield pending
                 pending = None
         if pending is not None:
@@ -168,11 +218,19 @@ def _totals(rows: list[dict], metered: bool) -> dict:
     samples = [row["usage"] for row in rows if row["usage"] is not None]
     sources = Counter(row.get("token_source", "ledger" if row["source"] == "ledger" else "recorded")
                       for row in rows if row["usage"] is not None)
+    observed = [row["provider_usage"] for row in rows if "provider_usage" in row]
+    fees = [usage["reported_cost_usd"] for usage in observed if "reported_cost_usd" in usage]
+    cached = [usage["cached_tokens"] for usage in observed if 0 <= usage.get("cached_tokens", -1) <= usage["prompt_tokens"]]
+    reasoning = [usage["reasoning_tokens"] for usage in observed
+                 if 0 <= usage.get("reasoning_tokens", -1) <= usage["completion_tokens"]]
     return {
         "states": dict(Counter(row["state"] for row in rows)),
         "usage_entries": len(rows), "usage_samples": len(samples),
         "token_sources": dict(sources),
         "partial_entries": sum(row.get("partial", False) for row in rows),
+        **({"reported_fees_usd": nonnegative_usd(sum(fees)), "fee_calls": len(fees)} if fees else {}),
+        **({"cached_input_tokens": sum(cached), "cached_input_samples": len(cached)} if cached else {}),
+        **({"reasoning_tokens": sum(reasoning), "reasoning_samples": len(reasoning)} if reasoning else {}),
         **{key: sum(sample[key] for sample in samples) if samples else None
            for key in ("input_tokens", "output_tokens")},
         **{key: sum(row[key] or 0 for row in rows) if metered else None
@@ -187,7 +245,7 @@ def _batch_usage_in(db, receipt, member=None, generation=None):
         raise ValueError("Unknown generation in this swarm")
     budget = manifest.get("budget_id")
     rows = (
-        list(_ledger_rows(db, receipt, budget, starts)) if budget is not None else
+        _guarded_rows(db, receipt, manifest, starts, member) if budget is not None else
         [*_buffered_rows(db, receipt, manifest, starts, member), *_legacy_rows(events, roster, starts)]
     )
     return {"through_seq": roster[-1]["sequence"], "current_generation": latest, "budget_id": budget}, rows
@@ -367,6 +425,12 @@ def _summary(row: dict) -> str:
         parts.append(f"{row['partial_entries']} partial worker results")
     if sources := format_swarm_token_sources(row.get("token_sources", {})):
         parts.append(sources)
+    if samples := row.get("cached_input_samples"):
+        parts.append(f"{row['cached_input_tokens']:,} cache-read tokens · {samples:,} records")
+    if samples := row.get("reasoning_samples"):
+        parts.append(f"{row['reasoning_tokens']:,} reasoning tokens · {samples:,} records")
+    if fees := format_reported_fees(row.get("reported_fees_usd"), row.get("fee_calls", 0), row["usage_entries"]):
+        parts.append(f"Provider fees {fees}")
     return " · ".join(parts)
 
 
@@ -377,7 +441,7 @@ def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
     ]
     if report["generation"] or report["member"]:
         lines.append(f"Selection · generation {report['generation'] or 'all'} · member {report['member'] or 'all'}")
-    lines.append(f"Workspace budget {report['budget_id']}" if report["metered"] else "Cost unavailable · no metered budget")
+    lines.append(f"Workspace budget {report['budget_id']}" if report["metered"] else "No local spending budget")
     lines.append(_summary(report) if report["usage_entries"] else "No recorded usage for this selection.")
     members = report["members"]
     attempts = report.get("attempts", ())
@@ -398,6 +462,8 @@ def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
             label += f" · worker result #{row['result_sequence']}"
         if row["usage"] is not None:
             label += f" · {row['usage']['input_tokens']:,} in / {row['usage']['output_tokens']:,} out"
+        if (fee := row.get("provider_usage", {}).get("reported_cost_usd")) is not None:
+            label += f" · provider fee ${fee:.6f} USD"
         lines.append(label)
     if row_limit is not None and max(len(members), len(attempts)) > row_limit:
         lines.append(f"Showing up to {row_limit:,} member rows and attempts. Filter by member or generation for more.")

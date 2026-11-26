@@ -1083,7 +1083,9 @@ class CodingReceipts(JournalWriter):
             if (("max_tool_rounds" in self.opened or self.opened.get("tool_limit_synthesis"))
                     and body["calls"] and body["step"] >= self.opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)):
                 raise ValueError("A coding turn cannot admit tools beyond its recorded round limit")
-            if "model_usage" in body and (not self.interactive or not valid_model_usage(body["model_usage"])):
+            if "model_usage" in body and (
+                (not self.interactive and self.stream_category != "swarm-turn") or not valid_model_usage(body["model_usage"])
+            ):
                 raise ValueError("Invalid recorded model usage")
             if "context_observation" in body and (
                 kind != "attempt.settled" or not self.interactive or not self.step_scoped

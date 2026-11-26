@@ -95,6 +95,13 @@ def nonnegative_usd(value) -> float | None:
     return None
 
 
+def format_reported_fees(total: float | None, reported: int, calls: int) -> str | None:
+    if not reported:
+        return None
+    amount = f"${total:.6f} USD" if nonnegative_usd(total) is not None else "Subtotal unavailable"
+    return f"{amount} · {reported:,}/{calls:,} reported"
+
+
 @dataclass
 class RouteUsage:
     input_tokens: int = 0

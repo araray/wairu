@@ -194,6 +194,18 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
             return super().answer_worker(path, messages, advertised)
 
     script = InterruptedSwarm("wairu", timeout) if partial and not saved_replies else ParentSwarm("wairu", timeout, "fresh")
+    if cut == "sealed":
+        complete = fixture.completion
+
+        def report_fees(request, answer):
+            content_type, content = complete(request, answer)
+            if content_type == "application/json":
+                response = json.loads(content)
+                response["usage"].update(cost=0.000125, cost_currency="USD", reasoning_tokens=1, cached_tokens=4)
+                return content_type, json.dumps(response)
+            return content_type, content
+
+        monkeypatch.setattr(fixture, "completion", report_fees)
     with fixture.serve(script) as base:
         env, _ = fixture.configure("wairu", tmp_path, base)
         env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
@@ -601,6 +613,10 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         assert conversation_usage["batches"] == 1
         for key in ("states", "usage_entries", "usage_samples", "input_tokens", "output_tokens"):
             assert conversation_usage[key] == swarm_usage[key]
+        if cut == "sealed":
+            assert swarm_usage["usage_entries"] == swarm_usage["fee_calls"] == 6
+            assert conversation_usage["reported_fees_usd"] == pytest.approx(0.00075)
+            assert conversation_usage["cached_input_tokens"] == 24 and conversation_usage["reasoning_tokens"] == 6
         assert read_conversation_swarm_usage(journal, str(workspace), "other") is None
         turn_usage = read_conversation_swarm_usage(journal, str(workspace), "owner", turn_id=turn)
         assert turn_usage == {**conversation_usage, "roots": [batch], "jobs": []}
