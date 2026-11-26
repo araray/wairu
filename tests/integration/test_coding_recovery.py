@@ -1343,7 +1343,7 @@ app()
         assert not fixture.failures
 
 
-def test_installed_next_delivers_the_verifier_tail_in_first_feedback(tmp_path, monkeypatch):
+def test_installed_next_delivers_the_verifier_tail_in_first_feedback(tmp_path, monkeypatch, capsys):
     pytest.importorskip("avui")
     from benchmarks import replacement
     from tests.integration.test_repl_route_picker import Script
@@ -1357,7 +1357,8 @@ def test_installed_next_delivers_the_verifier_tail_in_first_feedback(tmp_path, m
     verifier = tmp_path / "noisy_verifier.py"
     verifier.write_text(
         'import sys\n'
-        'sys.stderr.write("Fixture verifier started\\n" + "progress\\n" * 10000 + "assertion at item 27\\n")\n'
+        'sys.stderr.write("Fixture verifier started\\n" + "progress\\n" * 6 + "Only in saved verifier log\\n"\n'
+        '                 + "progress\\n" * 10000 + "assertion at item 27\\n")\n'
         'raise SystemExit(7)\n'
     )
 
@@ -1369,6 +1370,7 @@ def test_installed_next_delivers_the_verifier_tail_in_first_feedback(tmp_path, m
             [content] = feedback
             assert "Exit code: 7" in content and "Fixture verifier started" in content
             assert "assertion at item 27" in content and "chars omitted" in content
+            assert "Only in saved verifier log" not in content
             assert "Use read_tool_output with artifact" in content and len(content) < 1000
             return "Verifier found an assertion at item 27."
 
@@ -1403,8 +1405,36 @@ def test_installed_next_delivers_the_verifier_tail_in_first_feedback(tmp_path, m
             peer.terminal(b"Result receipt")
             peer.terminal(b"assertion at item 27")
             peer.terminal(b"Open retained output")
+            peer.send(b"/tools output\r")
+            peer.terminal(b"Retained artifacts")
+            peer.terminal(b"stderr")
+            peer.send(b"\r")
+            peer.terminal(b"verified bytes [0, 4096)")
+            peer.terminal(b"Only in saved verifier log")
+            peer.send(b"\x1b")
+            peer.terminal(b"Enter sends")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
+
+        from types import SimpleNamespace
+
+        from wairu.repl.commands import REPLCommandHandler
+
+        monkeypatch.setenv("HOME", env["HOME"])
+        monkeypatch.chdir(tmp_path)
+        reader = CodingReceipts(journal, str(tmp_path), turn["id"], parent=turn["parent"])
+        reader.load()
+        [output] = reader.output_records()
+        artifact = output["artifact_id"]
+        handler = REPLCommandHandler(SimpleNamespace(session_id=turn["parent"]))
+        assert asyncio.run(handler.handle(f"/tools output {turn['id']} {artifact}"))
+        rendered = capsys.readouterr().out
+        assert "Only in saved verifier log" in rendered
+        assert f"/tools output {turn['id']} {artifact} 4096" in rendered
+        unrelated = REPLCommandHandler(SimpleNamespace(session_id="unrelated"))
+        assert asyncio.run(unrelated.handle(f"/tools output {turn['id']} {artifact}"))
+        denied = capsys.readouterr().out
+        assert "outside this recorded conversation" in denied and "Only in saved verifier log" not in denied
     assert len(fixture.requests) == 2 and not fixture.failures
 
 

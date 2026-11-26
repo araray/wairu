@@ -1,5 +1,6 @@
 """Read the shell outcomes of a recorded coding turn for the owner terminal."""
 
+import asyncio
 from pathlib import Path
 from uuid import UUID
 
@@ -10,6 +11,7 @@ from wairu.sessions.tool_outcomes import shell_exit_label, shell_result_summary
 _EXCERPT_CHARS = 1200
 _EXCERPT_LINES = 10
 _DISPLAY_LIMIT = 20
+_OUTPUT_USAGE = "Use /tools output [TURN [ARTIFACT [OFFSET]]]."
 
 
 def _latest_check_turn(db, workspace, parent):
@@ -45,6 +47,78 @@ def _load_turn(journal, workspace, parent, requested):
         if requested is not None:
             raise ValueError("No recorded turn in this workspace.") from None
         return None
+
+
+def tool_output_access(parent: str, requested: str | None):
+    """Locate the conversation's retained tool output before granting a local reader."""
+    from wairu.host.artifact_access import ArtifactAccess
+
+    try:
+        ident = UUID(requested).hex if requested is not None else None
+    except ValueError:
+        raise ValueError(_OUTPUT_USAGE) from None
+    workspace = str(Path.cwd().resolve())
+    try:
+        with default_journal().transaction() as db:
+            if ident is None:
+                row = db.execute("""
+                    SELECT s.id FROM streams s
+                    WHERE s.workspace=? AND s.category='coding' AND s.parent=?
+                      AND EXISTS (
+                        SELECT 1 FROM events e WHERE e.stream=s.id AND e.kind='tool.result'
+                          AND (json_type(e.body,'$.result.output_artifacts')='object'
+                               OR json_type(e.body,'$.result.mcp_output')='object'
+                               OR json_type(e.body,'$.result.mcp_inline_output')='object')
+                      )
+                    ORDER BY s.rowid DESC LIMIT 1
+                """, (workspace, parent)).fetchone()
+            else:
+                row = db.execute(
+                    "SELECT id FROM streams WHERE workspace=? AND category='coding' AND parent=? AND id=?",
+                    (workspace, parent, ident),
+                ).fetchone()
+    except (FileNotFoundError, UninitializedJournal):
+        row = None
+    if row is None:
+        raise ValueError("The turn is outside this recorded conversation." if ident else
+                         "No saved tool output in this conversation.")
+    return ArtifactAccess(workspace, "turn", row["id"])
+
+
+async def tool_output_report(parent: str, arguments: str) -> str:
+    from wairu.host.artifact_access import format_artifact_page, visible_artifact_text
+
+    fields = arguments.split()
+    if len(fields) > 3:
+        raise ValueError(_OUTPUT_USAGE)
+    access = await asyncio.to_thread(tool_output_access, parent, fields[0] if fields else None)
+    if len(fields) <= 1:
+        report = await access.catalog()
+        lines = [f"Retained tool output · {access.stream_id}"]
+        for item in report["artifacts"]:
+            label = visible_artifact_text(item.get("label") or item.get("stream") or "output")
+            lines.append(f"{item['artifact_id']} · {label} · {item['state']} · {item['retained_bytes']:,} bytes")
+        if report["artifacts"]:
+            lines.append(f"/tools output {access.stream_id} ARTIFACT · Read a verified page")
+        else:
+            lines.append("No retained artifacts in this turn.")
+        if report["next_after"] is not None:
+            lines.append(f"wairu turn artifacts {access.stream_id} --after {report['next_after']} · More artifacts")
+        return "\n".join(lines)
+    try:
+        artifact = UUID(fields[1]).hex
+        if len(fields) == 3 and (len(fields[2]) > 19 or not fields[2].isascii() or not fields[2].isdecimal()):
+            raise ValueError
+        offset = int(fields[2]) if len(fields) == 3 else 0
+    except ValueError:
+        raise ValueError(_OUTPUT_USAGE) from None
+    page, data = await access.open(artifact, offset=offset)
+    item = page["artifact"]
+    text, end = format_artifact_page(item, data, page["start"], page["end"])
+    lines = [f"Verified bytes [{offset}, {end}) of {item['retained_bytes']:,} · {artifact}", text]
+    if end < item["retained_bytes"]:
+        lines.append(f"/tools output {access.stream_id} {artifact} {end} · Next bytes")
+    return "\n".join(lines)
 
 
 def recorded_shell_outcome(turn, key):
@@ -135,5 +209,5 @@ def checks_report(parent: str, query: str) -> str:
         if isinstance(payload, dict) and isinstance(output := payload.get(stream), str) and output:
             lines.extend([stream, _excerpt(output)])
     if execution.get("output_artifacts"):
-        lines.append(f"wairu turn artifacts {turn.id} --tui · Open retained output")
+        lines.append(f"/tools output {turn.id} · Open retained output")
     return "\n".join(lines)

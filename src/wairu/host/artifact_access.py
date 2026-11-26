@@ -1,7 +1,9 @@
 """Read the same artifact view directly or through an authenticated local host."""
 
 import asyncio
+import codecs
 import hashlib
+import unicodedata
 from contextlib import asynccontextmanager, nullcontext
 from io import BytesIO
 from pathlib import Path
@@ -18,6 +20,20 @@ from wairu.host.client import (
 )
 from wairu.plugins.workspace import stage_new_private_file
 from wairu.sessions.tool_artifacts import TRANSFER_CHUNK
+
+
+def visible_artifact_text(text):
+    return "".join(c if c in "\n\t" or unicodedata.category(c)[0] != "C" else repr(c)[1:-1] for c in text)
+
+
+def format_artifact_page(record, data, start, end):
+    """Render a verified page and keep the next text byte offset on a UTF-8 boundary."""
+    media_type = record.get("media_type", "text/plain")
+    if media_type.startswith("text/") or media_type == "application/json":
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        text = decoder.decode(data, final=end == record["retained_bytes"])
+        return visible_artifact_text(text), end - len(decoder.getstate()[0])
+    return "\n".join(f"{start + i:08x}  {data[i:i + 16].hex(' ')}" for i in range(0, len(data), 16)), end
 
 
 class ArtifactAccess:

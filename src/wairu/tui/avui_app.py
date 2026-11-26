@@ -211,6 +211,7 @@ class WairuAvui:
         self.recovery_view = None
         self.council_retry_view = None
         self.council_history = None
+        self.artifact_browser = None
         self.side_chat = None
         self.foreground_job_id = None
         self.turn: asyncio.Task | None = None
@@ -1426,7 +1427,7 @@ class WairuAvui:
                                                 self.route_picker, self.side_chat, self.tower_batches, self.task_browser,
                                                 self.settings_view, self.recovery_view, self.council_retry_view, self.rewind_view,
                                                 self.swarm_launch_view, self.swarm_comparison, self.swarm_history,
-                                                self.swarm_roster, self.council_history))
+                                                self.swarm_roster, self.council_history, self.artifact_browser))
 
     def _draft_files(self):
         from wairu.workspace_instructions import instruction_scope
@@ -2974,11 +2975,41 @@ class WairuAvui:
         from wairu.repl.tool_inventory import inventory_report
 
         try:
-            report = await asyncio.to_thread(inventory_report, self.session, args)
+            fields = args.split()
+            if fields and fields[0].casefold() == "output":
+                if len(fields) <= 2:
+                    await self._open_tool_output(fields[1] if len(fields) == 2 else None)
+                    return
+                from wairu.sessions.turn_checks import tool_output_report
+
+                report = await tool_output_report(self.session.session_id, " ".join(fields[1:]))
+            else:
+                report = await asyncio.to_thread(inventory_report, self.session, args)
         except (OSError, ValueError, sqlite3.Error) as exc:
             self._show_report(_escape_terminal_controls(str(exc)), TranscriptStatus.FAILED)
         else:
             self._show_report(_escape_terminal_controls(report))
+
+    async def _open_tool_output(self, turn_id):
+        from wairu.sessions.turn_checks import tool_output_access
+        from wairu.tui.artifact_browser import ArtifactBrowser
+
+        if self._inspection_open():
+            raise ValueError("Close the current inspection before opening tool output.")
+        access = await asyncio.to_thread(tool_output_access, self.session.session_id, turn_id)
+        catalog = await access.catalog()
+        if not self._closing:
+            def close():
+                asyncio.get_running_loop().call_soon(self._close_tool_output, view)
+
+            view = ArtifactBrowser(access, catalog, close)
+            self._mount_view(view, view.selection)
+            self.artifact_browser = view
+
+    def _close_tool_output(self, view):
+        if self.artifact_browser is view and self.surface.tree is not None:
+            self.artifact_browser = None
+            self._unmount_view(view)
 
     def _tower_report(self, text: str, status=TranscriptStatus.COMPLETE) -> None:
         from wairu.repl.commands import _escape_terminal_controls
@@ -3405,6 +3436,7 @@ class WairuAvui:
             and self.recovery_view is None
             and self.council_retry_view is None
             and self.council_history is None
+            and self.artifact_browser is None
             and self.file_picker is None
             and self.route_picker is None
             and self.question_inbox is None

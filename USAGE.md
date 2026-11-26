@@ -8158,8 +8158,11 @@ Shell commands show their exit code or timeout when they finish. Use
 in the current conversation. Use `/tools checks TURN CALL_NUMBER` to open one
 recorded command, its result receipt, and excerpts of stdout and stderr. The list
 also identifies denied commands, pending approvals, detached jobs, and commands
-whose exit is unconfirmed. Output retained as an artifact is available through
-the `wairu turn artifacts TURN --tui` command shown with the result.
+whose exit is unconfirmed. Use `/tools output` to browse saved stdout, stderr,
+and MCP results from the latest turn with retained output in this conversation.
+In AVUI it opens a paged viewer inside chat. In the classic terminal, the
+catalog lists IDs for `/tools output TURN ARTIFACT [OFFSET]` and gives the byte
+offset for the next page. Supply `/tools output TURN` to inspect an earlier turn.
 
 ### Reopen a recorded tool inventory
 

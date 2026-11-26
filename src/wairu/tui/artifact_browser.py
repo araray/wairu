@@ -1,8 +1,6 @@
 """Browse bounded catalog and byte ranges from settled artifacts."""
 
 import asyncio
-import codecs
-import unicodedata
 
 from avui import Application
 from avui.backend import ColorLevel
@@ -20,6 +18,7 @@ from avui.widgets import (
     TextWrap,
 )
 
+from wairu.host.artifact_access import format_artifact_page, visible_artifact_text
 from wairu.tui.artifact_images import (
     IMAGE_FORMATS,
     IMAGE_PREVIEW_BYTES,
@@ -29,25 +28,8 @@ from wairu.tui.artifact_images import (
 from wairu.tui.trace_browser import TraceEntryList
 
 
-def _visible(text):
-    return "".join(
-        c if c in "\n\t" or unicodedata.category(c)[0] != "C" else repr(c)[1:-1] for c in text
-    )
-
-
 def _label(record):
-    return _visible(record.get("label") or f"Step {record.get('step', '?')} · {record.get('stream', 'output')}")
-
-
-def _content(record, data, start, end):
-    media_type = record.get("media_type", "text/plain")
-    if media_type.startswith("text/") or media_type == "application/json":
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        text = decoder.decode(data, final=end == record["retained_bytes"])
-        end -= len(decoder.getstate()[0])
-        return _visible(text), end
-    lines = [f"{start + i:08x}  {data[i:i + 16].hex(' ')}" for i in range(0, len(data), 16)]
-    return "\n".join(lines), end
+    return visible_artifact_text(record.get("label") or f"Step {record.get('step', '?')} · {record.get('stream', 'output')}")
 
 
 class ArtifactBrowser(Stack):
@@ -193,7 +175,7 @@ class ArtifactBrowser(Stack):
                 raise ValueError("The retained media type differs from the reviewed catalog row")
             thumbnail = await asyncio.to_thread(decode_artifact_image, data, media_type)
         except (OSError, ValueError) as exc:
-            self._text(_visible(str(exc)))
+            self._text(visible_artifact_text(str(exc)))
         else:
             self.title.set_text(f"{_label(metadata)} · {thumbnail.width}x{thumbnail.height} · verified image")
             self._image(thumbnail)
@@ -206,7 +188,7 @@ class ArtifactBrowser(Stack):
             self.status.set_text("Verifying retained bytes…")
             page, data = await self.access.open(record["artifact_id"], offset=offsets[-1], expected=record["sha256"])
             metadata = page["artifact"]
-            text, display_end = _content(metadata, data, page["start"], page["end"])
+            text, display_end = format_artifact_page(metadata, data, page["start"], page["end"])
         except (OSError, ValueError) as exc:
             self._text(str(exc))
         else:
@@ -223,7 +205,7 @@ class ArtifactBrowser(Stack):
             self._rows(rows)
             self.title.set_text(f"{_label(metadata)} · verified bytes [{page['start']}, {display_end})")
             provenance = (
-                f"\nSource {_visible(metadata['source'])}" if "source" in metadata
+                f"\nSource {visible_artifact_text(metadata['source'])}" if "source" in metadata
                 else f"\n{metadata['observed_bytes']} bytes observed" if metadata.get("gap") else ""
             )
             self._text(

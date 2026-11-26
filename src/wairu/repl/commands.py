@@ -2407,13 +2407,14 @@ class REPLCommandHandler:
 
     @command(
         "tools",
-        options=("all", "checks", "explain", "limit", "limit default", "saved", "search", "sources"),
+        options=("all", "checks", "explain", "limit", "limit default", "output", "saved", "search", "sources"),
         help=(
             "Inspect the session tool catalog and explain availability\n"
             "/tools all             Include persona-blocked tools\n"
             "/tools checks [TURN [CALL_NUMBER]]    Inspect recorded shell exits and output\n"
             "/tools explain TOOL    Show origin, exposure, and approval policy\n"
             "/tools limit [N|default]    Set the tool-round limit for new Lite turns. Zero disables tools.\n"
+            "/tools output [TURN [ARTIFACT [OFFSET]]]    Browse or read verified retained output\n"
             "/tools saved [TURN [ATTEMPT_SEQUENCE]]    Reopen a tool inventory and provider outcomes\n"
             "/tools search TERMS    Search names, sources, and descriptions\n"
             "/tools sources [SOURCE]    Show readiness or one integration's details"
@@ -2426,6 +2427,10 @@ class REPLCommandHandler:
             parts = args.split(maxsplit=1)
             if parts and parts[0].casefold() == "limit":
                 report = self._tool_limit_report(parts[1].strip() if len(parts) == 2 else "")
+            elif parts and parts[0].casefold() == "output":
+                from wairu.sessions.turn_checks import tool_output_report
+
+                report = await tool_output_report(self.session.session_id, parts[1] if len(parts) == 2 else "")
             else:
                 report = await asyncio.to_thread(inventory_report, self.session, args)
         except (OSError, ValueError, sqlite3.Error) as exc:
