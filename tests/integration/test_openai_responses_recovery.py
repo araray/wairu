@@ -10,6 +10,7 @@ import pytest
 
 from benchmarks import replacement
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.patch_undo import PatchUndo
 from wairu.sessions.trace import inspect_trace
 from wairu.sessions.trace_export import export_shareable_trace
 from wairu.sessions.trace_http import format_http, inspect_http
@@ -229,10 +230,7 @@ def test_installed_responses_replays_native_feedback_after_a_pending_approval_re
     assert not script.failures and script.checks == list(replacement.MAIN_STEPS)
     assert [request["path"] for request in script.requests] == ["/v1/responses"] * 4
     assert executions.read_text().splitlines() == ["verified"]
-    undo = ".wairu/undo/1-edit_file"
-    result = replacement.grade(workspace, baseline, expected_artifacts=[
-        "verifier-count", ".wairu", ".wairu/undo", undo, f"{undo}/meta.json", f"{undo}/pre_image",
-    ])
+    result = replacement.grade(workspace, baseline, expected_artifacts=["verifier-count"])
     assert result["scoped_exact_edit"] and result["held_out_pass"], result["changed"]
     assert all(b"fixture-opaque-" not in log.read_bytes() for log in tmp_path.glob("*.log"))
     [capture] = captures.glob("*.jsonl")
@@ -258,6 +256,14 @@ def test_installed_responses_replays_native_feedback_after_a_pending_approval_re
     events = journal.events(str(workspace), "coding", turn["id"])
     assert events[0]["body"]["options"].get("effort") == effort
     assert sum(event["kind"] == "effect.started" for event in events) == 3
+    [proof] = [
+        event["body"]["proof"] for event in events if event["kind"] == "effect.started"
+        and "undo_token" in (event["body"].get("proof") or {})
+    ]
+    store = PatchUndo(journal, workspace)
+    [undo] = store.inverse_plan(proof["undo_token"], lambda path, *, write: Path(path).resolve(), approved=[proof])
+    assert undo.path == workspace / "quote.py"
+    assert undo.before == replacement.EXPECTED.encode() and undo.after == replacement.ORIGINAL.encode()
     attempts = [event["body"]["completion"] for event in events if event["kind"] == "attempt.started"]
     assert len(attempts) == 4
     assert all(bool(attempt.get("tool_stream")) is stream and bool(attempt.get("stream")) is stream for attempt in attempts)
@@ -326,7 +332,7 @@ def test_streamed_responses_keep_an_unverified_edit_pending(tmp_path, monkeypatc
                 peer.send(f"/model openai:{MODEL} --effort high\r".encode())
                 peer.terminal(b"Route selected")
             peer.send(replacement.PROMPT.encode() + b"\r")
-            peer.terminal(b"Unsupported value" if reject_effort else b"provider_outcome_unknown")
+            peer.terminal(b"HTTP 400" if reject_effort else b"provider_outcome_unknown")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
         with Peer([*command, "--resume", "owner"], env, workspace, 60, tmp_path / "resume.log") as peer:
@@ -343,6 +349,7 @@ def test_streamed_responses_keep_an_unverified_edit_pending(tmp_path, monkeypatc
     assert exchange["response"]["byte_count"] > 0
     if reject_effort:
         assert exchange["response"]["state"] == "eof"
+        assert b"Unsupported value" not in (tmp_path / "first.log").read_bytes()
     journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
     [turn] = journal.streams(str(workspace), "coding")
     events = journal.events(str(workspace), "coding", turn["id"])
