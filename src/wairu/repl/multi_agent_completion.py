@@ -118,6 +118,8 @@ def _saved_swarm_options(action, completed, fragment):
             options.extend((row["id"], swarm_batch_label(row)) for row in rows[:SWARM_BATCH_PAGE_SIZE]
                            if _BATCH_ID.fullmatch(row["id"]))
         return options
+    if action == "compare" and len(completed) == 2 and fragment and "previous".startswith(fragment.casefold()):
+        return [("previous", "Exact predecessor of the continued worker")]
     if (action in {"compare", "diff", "result"}
             and (len(completed) == 1 or (action == "compare" and len(completed) == 2))
             and re.fullmatch(r"[0-9]{0,3}", fragment)):

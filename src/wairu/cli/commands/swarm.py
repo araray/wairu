@@ -512,12 +512,12 @@ def worker_commit(
 @app.command("compare")
 def compare(
     batch_id: str,
-    left: str = typer.Argument(..., help="Member or MEMBER@GENERATION for the left report."),
-    right: str = typer.Argument(..., help="Member or MEMBER@GENERATION for the right report."),
+    left: str = typer.Argument(..., help="MEMBER[@GENERATION] or BATCH:MEMBER[@GENERATION]."),
+    right: str = typer.Argument(..., help="Member selector, BATCH:MEMBER[@GENERATION], or previous."),
     left_page: int = typer.Option(1, min=1),
     right_page: int = typer.Option(1, min=1),
 ) -> None:
-    """Show two saved reports from one batch with their result receipts."""
+    """Compare saved worker reports or inspect a continued worker against its predecessor."""
     from wairu.sessions.swarm_view import format_swarm_comparison, read_worker_comparison
 
     try:

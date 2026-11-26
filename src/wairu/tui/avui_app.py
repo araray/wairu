@@ -1769,23 +1769,27 @@ class WairuAvui:
             pages, hint = (view,), browser.hint
         else:
             return
+        if self._add_swarm_findings(pages, hint):
+            self._finish_tasks(browser)
+            self.notices.announce("Swarm findings added to draft · Enter sends")
+
+    def _add_swarm_findings(self, pages, hint):
         if any(page.state != "completed" for page in pages):
-            return
+            return False
         draft = self.composer.value
         if self.composer.submission_pending or self.composer.editor_active or draft.lstrip().startswith("/"):
             hint.set_text("Return to a chat draft before adding findings.")
-            return
+            return False
         quotes = [quote for page in pages if (quote := page.quote()) not in draft]
         if not quotes:
             hint.set_text("These pages are already in the draft · Esc back")
-            return
+            return False
         if not draft.strip():
             quotes.insert(0, "Review the saved swarm findings below and report what action the evidence supports.")
         if not self._append_draft_text("\n\n".join(quotes)):
             hint.set_text("The findings would exceed the draft limits.")
-            return
-        self._finish_tasks(browser)
-        self.notices.announce("Swarm findings added to draft · Enter sends")
+            return False
+        return True
 
     def _tasks_council(self, browser, batch, ordinal, digest, budget):
         if self.task_browser is not browser or not self._can_open_swarm_council(browser.hint):
@@ -2664,7 +2668,8 @@ class WairuAvui:
                 scope = active
             owner = self.session._swarm if scope == active else None
             view = SwarmInspector(*scope, close=self._close_swarm_roster, owner=owner,
-                                  close_label="Esc history" if history is not None else "Esc chat")
+                                  close_label="Esc history" if history is not None else "Esc chat",
+                                  stage_comparison=self._stage_roster_comparison)
             await view._update()
             if self._closing or (history is not None and self.swarm_history is not history):
                 return
@@ -2769,7 +2774,7 @@ class WairuAvui:
         if not self._closing:
             view = SwarmComparison(
                 reports, partial(read_worker_result_page, journal, workspace), self._close_swarm_comparison,
-                review=self._review_swarm_comparison,
+                review=self._review_swarm_comparison, stage=self._stage_swarm_comparison,
             )
             self._mount_view(view, view.focus)
             self.swarm_comparison = view
@@ -2778,6 +2783,23 @@ class WairuAvui:
         if self.swarm_comparison is view and self.surface.tree is not None:
             self.swarm_comparison = None
             self._unmount_view(view)
+
+    def _stage_swarm_comparison(self, view):
+        if self._closing or self.swarm_comparison is not view:
+            return
+        pages = tuple(row.page for row in view.reports)
+        if self._add_swarm_findings(pages, view.hint):
+            self._close_swarm_comparison(view)
+            self.notices.announce("Swarm findings added to draft · Enter sends")
+
+    def _stage_roster_comparison(self, roster, view):
+        if self._closing or self.swarm_roster is not roster or roster.comparison_view is not view:
+            return
+        if self._add_swarm_findings(tuple(row.page for row in view.reports), view.hint):
+            self._close_swarm_roster(roster)
+            if self.swarm_history is not None:
+                self._finish_swarm_history(self.swarm_history)
+            self.notices.announce("Swarm findings added to draft · Enter sends")
 
     def _launch_from_tasks(self, browser):
         from wairu.repl.swarm_launch import OperatorSwarmLaunch

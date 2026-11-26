@@ -1,5 +1,6 @@
 """Historical continuation pins and capture isolation for a stable worker."""
 
+import asyncio
 import json
 
 import pytest
@@ -9,6 +10,7 @@ from wairu.sessions.swarm_lineage import format_swarm_lineage, inspect_swarm_lin
 from wairu.sessions.swarm_receipts import SwarmReceipts
 from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.swarm_streams import RecordedWorker
+from wairu.sessions.swarm_view import WorkerResultRef, read_worker_comparison
 from wairu.sessions.trace import TraceRecorder
 from wairu.subagents import SubagentResult
 
@@ -23,7 +25,9 @@ async def lineage(tmp_path):
     successor = RecordedWorker(journal, workspace, parent, destination.id, 1, 1, 1, None, route, forked=True)
     stable = f"{origin.id}/2"
     history = {"session_id": source.session, "messages": 2, "digest": "0" * 64}
-    await origin.record("open", "batch.opened", {"version": 1, "items": ["other", "private original"]})
+    await origin.record("open", "batch.opened", {
+        "version": 1, "session_id": parent, "description": "Original review", "items": ["other", "private original"],
+    })
     await origin.member_event(2, None, stream_origin=1)
     await origin.member_event(2, SubagentResult(
         ok=True, session_id=source.session, transcript=history, summary="private result",
@@ -31,7 +35,8 @@ async def lineage(tmp_path):
     ))
     await origin.record("close", "batch.closed", {"state": "partial"})
     await destination.record("open", "batch.opened", {
-        "version": 3, "items": ["private original"], "member_prompts": ["private followup"],
+        "version": 3, "session_id": parent, "description": "Follow-up review",
+        "items": ["private original"], "member_prompts": ["private followup"],
         "member_routes": [route.record()],
         "continuations": [{
             "agent_id": stable, "source_id": stable, "generation": 1, "through_seq": 4,
@@ -117,3 +122,86 @@ def test_chain_rejects_substituted_parent(lineage):
         db.execute("UPDATE streams SET parent=? WHERE id=?", ("foreign-parent", successor.batch))
     with pytest.raises(ValueError, match="Invalid worker continuation chain"):
         inspect_swarm_lineage(journal, workspace, stable)
+
+
+async def test_compare_continued_worker_reopens_the_admitted_result_and_can_draft_both(lineage, monkeypatch):
+    from typer.testing import CliRunner
+
+    from wairu.cli.commands.swarm import app as swarm_cli
+
+    journal, workspace, _, source, successor = lineage
+    destination = SwarmReceipts(journal, workspace, successor.parent, successor.batch)
+    destination.tail = 2
+    await destination.member_event(1, SubagentResult(ok=True, summary="follow-up result"))
+    await destination.record("close", "batch.closed", {"state": "completed"})
+    current = WorkerResultRef(successor.batch, 1, 1, 3)
+    previous = WorkerResultRef(source.batch, 2, 1, 3)
+
+    def compare(right):
+        return read_worker_comparison(journal, workspace, successor.batch, "1@1", right)
+
+    left, right = compare("previous")
+    assert (left.page.ref, right.page.ref) == (current, previous)
+    assert compare(f"{source.batch}:2@1") == (left, right)
+    assert left.page.text == "follow-up result" and right.page.text == "private result"
+
+    monkeypatch.chdir(workspace)
+    monkeypatch.setattr("wairu.cli.commands.swarm.default_journal", lambda: journal)
+    result = CliRunner().invoke(swarm_cli, ["compare", successor.batch, "1@1", "previous"])
+    assert result.exit_code == 0, result.output
+    assert source.batch in result.output and successor.batch in result.output
+
+    pytest.importorskip("avui")
+    from avui.backend import HeadlessBackend, HeadlessConfig
+    from avui.core import Size
+    from avui.runtime import EventEmitter, VirtualClock
+
+    from tests.unit.test_avui_app import ReviewSession, wait_for
+    from wairu.tui.avui_app import WairuAvui
+
+    monkeypatch.setattr("wairu.tui.avui_app.default_journal", lambda: journal)
+    backend = HeadlessBackend(HeadlessConfig(Size(116, 26)))
+    host = WairuAvui(ReviewSession(), backend)
+    run = asyncio.create_task(host.run())
+    emitter = EventEmitter(lambda: 1, VirtualClock(), "swarm-comparison")
+
+    def press(key):
+        if len(key) == 1:
+            backend.push_event(emitter.emit("input.text", {"text": key}))
+        else:
+            backend.push_event(emitter.emit("input.key.pressed", {"key": key, "repeat": False}))
+
+    try:
+        await wait_for(lambda: host.composer.tree is not None)
+        host.composer.set_text(f"/swarm watch {successor.batch}")
+        assert host.composer.submit()
+        await wait_for(lambda: host.swarm_roster is not None and "o Result" in backend.plain_text())
+        roster = host.swarm_roster
+        tree_view = roster.graph.tree_view
+        tree_view.expand(roster.batch)
+        tree_view.move_cursor_edge(True)
+        roster.surface.tree.focus_manager.request_focus(tree_view, "select-continued-worker")
+        assert roster.graph.selected_node.task_id == f"{successor.batch}/1", backend.plain_text()
+        press("o")
+        await wait_for(lambda: roster.result_view is not None and "b Compare predecessor" in backend.plain_text())
+        press("b")
+        await wait_for(lambda: "follow-up result" in backend.plain_text() and "private result" in backend.plain_text())
+        press("Esc")
+        await wait_for(lambda: roster.comparison_view is None and "b Compare predecessor" in backend.plain_text())
+        press("b")
+        await wait_for(lambda: "a draft both" in backend.plain_text())
+        press("a")
+        await wait_for(lambda: host.swarm_roster is None)
+        assert left.page.quote() in host.composer.value and right.page.quote() in host.composer.value
+
+        host.composer.set_text(f"/swarm compare {successor.batch} 1@1 previous")
+        assert host.composer.submit()
+        await wait_for(lambda: host.swarm_comparison is not None and "a draft both" in backend.plain_text())
+        assert host.swarm_comparison.review is None
+        press("a")
+        await wait_for(lambda: host.swarm_comparison is None)
+        draft = host.composer.value
+        assert left.page.quote() in draft and right.page.quote() in draft
+    finally:
+        host.app.stop(reason="comparison verified")
+        await run

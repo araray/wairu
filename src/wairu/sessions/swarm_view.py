@@ -371,7 +371,7 @@ class ComparedWorkerResult:
 
     def text(self) -> str:
         context = (self.assignment, self.role, self.service, self.reads) if self.page.number == 1 else ()
-        return "\n".join(filter(None, (self.page.label, *context))) + "\n\n" + self.page.text
+        return "\n".join(filter(None, (f"Batch {self.page.ref.batch}", self.page.label, *context))) + "\n\n" + self.page.text
 
 
 def parse_worker_result_selector(selector: str) -> tuple[int, int | None]:
@@ -381,11 +381,12 @@ def parse_worker_result_selector(selector: str) -> tuple[int, int | None]:
     return int(number), int(selected_generation) if selected_generation else None
 
 
-def _comparison_result(batch, roster, selector: str, page: int) -> ComparedWorkerResult:
-    ordinal, generation = parse_worker_result_selector(selector)
+def _comparison_result(batch, roster, ordinal, generation, page, *, receipt=None) -> ComparedWorkerResult:
     member, attempt = select_worker_attempt(roster, ordinal, generation)
     if (ref := worker_result_ref(batch, ordinal, attempt)) is None:
-        raise ValueError(f"Worker {selector} has no saved result. Select a generation with a result.")
+        raise ValueError(f"Worker {ordinal} has no saved result. Select a generation with a result.")
+    if receipt is not None and ref.receipt != receipt:
+        raise ValueError("The source does not match the selected worker result receipt.")
     role = (attempt.get("role") or member.get("role") or {}).get("id")
     service = (attempt.get("result") or {}).get("last_service") or {}
     instance, model = service.get("configured_instance") or service.get("provider"), service.get("model")
@@ -398,19 +399,58 @@ def _comparison_result(batch, roster, selector: str, page: int) -> ComparedWorke
     )
 
 
-def read_worker_comparison(
-    journal, workspace, batch, left: str, right: str, *, left_page: int = 1, right_page: int = 1,
-) -> tuple[ComparedWorkerResult, ComparedWorkerResult]:
-    """Resolve both sides at the same roster snapshot, with independent result pages."""
+def _comparison_target(batch, selector):
+    target, sep, member = selector.partition(":")
+    if sep:
+        batch = _comparison_batch(target)
+    else:
+        member = selector
+    return batch, *parse_worker_result_selector(member)
+
+
+def _comparison_batch(value):
     try:
-        batch = UUID(batch).hex
+        return UUID(value).hex
     except ValueError:
         raise ValueError("Use a complete swarm batch ID.") from None
+
+
+def _previous_result(journal, workspace, member, current, page):
+    from wairu.sessions.swarm_lineage import inspect_swarm_lineage
+
+    if not member.get("source_id"):
+        raise ValueError("This worker was started in this batch and has no predecessor.")
+    lineage = inspect_swarm_lineage(journal, workspace, member["agent_id"])
+    position = next((item for item in lineage["positions"]
+                     if (item["batch_id"], item["member"]) == (current.batch, current.ordinal)), None)
+    if position is None or not (source := position["continued_from"]):
+        raise ValueError("The worker's predecessor could not be verified.")
+    batch = source["batch_id"]
     roster = read_swarm(journal, workspace, batch, include_result_sequences=True)
-    results = (_comparison_result(batch, roster, left, left_page), _comparison_result(batch, roster, right, right_page))
-    if results[0].page.ref == results[1].page.ref:
+    return _comparison_result(batch, roster, source["member"], source["generation"], page,
+                              receipt=source["result_sequence"])
+
+
+def read_worker_comparison(
+    journal, workspace, batch, left: str, right: str, *,
+    left_page: int = 1, right_page: int = 1, left_receipt: int | None = None,
+) -> tuple[ComparedWorkerResult, ComparedWorkerResult]:
+    """Compare two saved results, reusing the snapshot when both sides share a batch."""
+    batch = _comparison_batch(batch)
+    left_batch, left_member, left_generation = _comparison_target(batch, left)
+    left_roster = read_swarm(journal, workspace, left_batch, include_result_sequences=True)
+    current = _comparison_result(left_batch, left_roster, left_member, left_generation, left_page, receipt=left_receipt)
+    if right == "previous":
+        member = left_roster["members"][left_member - 1]
+        other = _previous_result(journal, workspace, member, current.page.ref, right_page)
+    else:
+        right_batch, right_member, right_generation = _comparison_target(batch, right)
+        right_roster = (left_roster if right_batch == left_batch else
+                        read_swarm(journal, workspace, right_batch, include_result_sequences=True))
+        other = _comparison_result(right_batch, right_roster, right_member, right_generation, right_page)
+    if current.page.ref == other.page.ref:
         raise ValueError("Choose two different saved results.")
-    return results
+    return current, other
 
 
 def parse_swarm_comparison(arguments: str) -> tuple[list[str], dict[str, int]]:

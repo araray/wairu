@@ -1439,6 +1439,14 @@ Use `/swarm compare BATCH 1@1 2@3` to compare specific saved generations.
 `wairu swarm compare BATCH 1@1 2@3` gives the same comparison in text.
 Omitting `@GENERATION` uses the member's current generation. Add
 `--left-page N` or `--right-page N` to open either report at a later page.
+Use `OTHER_BATCH:2@3` to read a report from another batch in this workspace.
+For a continued worker, use `/swarm compare BATCH 1 previous` to compare its
+result with the exact predecessor receipt that supplied its history. In a
+local AVUI swarm roster, open the continued worker's saved result with **o**
+and press **b** for the same comparison. **Esc** returns to the saved result.
+In chat, press **a** in either comparison to add both displayed completed
+findings to the draft. Each quote carries its batch, member, generation and
+receipt.
 
 For a quick review, put the exact assignments in the command.
 

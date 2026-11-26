@@ -130,9 +130,10 @@ class _InspectorSurface(Stack):
 
 
 class _WorkerResultView(Stack):
-    def __init__(self, page, refs, *, edits=False):
+    def __init__(self, page, refs, *, edits=False, predecessor=False):
         self.refs = refs
         self.edits = edits
+        self.predecessor = predecessor
         self.title = Label("")
         self.text = TextView(
             WidgetConfig("swarm-result-text", focusable=True),
@@ -156,13 +157,14 @@ class _WorkerResultView(Stack):
 
     def show_hint(self, prefix=""):
         hints = [prefix, "←/→ pages" if self.page.count > 1 else "",
-                 "[/] generations" if len(self.refs) > 1 else "", "p Edits" if self.edits else "", "Esc roster"]
+                 "[/] generations" if len(self.refs) > 1 else "", "p Edits" if self.edits else "",
+                 "b Compare predecessor" if self.predecessor else "", "Esc roster"]
         self.hint.set_text(" · ".join(filter(None, hints)))
 
 
 class SwarmInspector(AgentTaskActionService):
     def __init__(self, journal: SessionJournal | None, workspace: str, batch: str, *, socket_path=None, backend=None,
-                 close=None, owner=None, close_label="Esc chat"):
+                 close=None, owner=None, close_label="Esc chat", stage_comparison=None):
         self.journal = journal
         self.workspace = workspace
         self.batch = batch
@@ -170,6 +172,7 @@ class SwarmInspector(AgentTaskActionService):
         self.embedded_close = close
         self.close_label = close_label
         self.owner = owner
+        self.stage_comparison = stage_comparison
         self._service = HostService(journal, workspace, read_only=close is not None) if self.connection is None else None
         self.eligible: dict[str, tuple[int, int]] = {}
         self.retryable: dict[str, tuple[int, bool]] = {}
@@ -187,6 +190,7 @@ class SwarmInspector(AgentTaskActionService):
         self.usage_panel = self.usage_return_focus = None
         self.result_view = None
         self.result_return_focus = None
+        self.comparison_view = None
         self.diff_view = self.diff_return_focus = None
         self.live_dialog = WorkerLiveDialog(self._read_live)
         self.wake_dialog = Dialog(WidgetConfig("wake-history"))
@@ -573,7 +577,7 @@ class SwarmInspector(AgentTaskActionService):
             self.tree_view = None
 
     def _graph_key(self, context):
-        if self.diff_view is not None:
+        if self.diff_view is not None or self.comparison_view is not None:
             return
         event = context.event
         key = event.payload.get("text" if event.type == "input.text" else "key")
@@ -596,6 +600,8 @@ class SwarmInspector(AgentTaskActionService):
                     self._request_result(view.refs[index], 1, continuing=True)
             elif key == "p" and self.result_view.edits:
                 self._request_diff(self.result_view.page.ref)
+            elif key == "b" and self.result_view.predecessor:
+                self._request_comparison()
             else:
                 return
         elif (self.embedded_close is not None and key in ("Esc", "Escape") and self.tree_view is None
@@ -775,8 +781,14 @@ class SwarmInspector(AgentTaskActionService):
             refs = {ref}
             refs.update(candidate for node in self.last_roster["nodes"]
                         if (candidate := self._result_ref(node)) and candidate.ordinal == ref.ordinal)
+            position = f"{ref.batch}/{ref.ordinal}"
+            predecessor = self.connection is None and any(
+                node["id"] == position and node.get("worker_id") not in (None, position)
+                for node in self.last_roster["nodes"]
+            )
             view = _WorkerResultView(result, sorted(refs, key=lambda item: item.generation),
-                                     edits=self._permits(SWARM_DIFF_READ) and self._has_edits(ref))
+                                     edits=self._permits(SWARM_DIFF_READ) and self._has_edits(ref),
+                                     predecessor=predecessor)
             self.result_return_focus = tree.focused_widget
             tree.mount(self.surface, view)
             self.surface.set_tracks([Length.cells(0), Length.fill()])
@@ -788,6 +800,47 @@ class SwarmInspector(AgentTaskActionService):
             target.set_text(f"Cannot read result page · {exc}")
         finally:
             self.pending.pop(SWARM_RESULT_READ, None)
+
+    def _request_comparison(self):
+        if not self.pending.keys() & {SWARM_RESULT_READ, SWARM_DIFF_READ, "swarm.compare"}:
+            self.pending["swarm.compare"] = asyncio.create_task(self._open_comparison(self.result_view))
+
+    async def _open_comparison(self, result):
+        from wairu.sessions.swarm_view import read_worker_comparison, read_worker_result_page
+        from wairu.tui.swarm_comparison import SwarmComparison
+
+        try:
+            page = result.page
+            ref = page.ref
+            reports = await asyncio.to_thread(
+                read_worker_comparison, self.journal, self.workspace, ref.batch, f"{ref.ordinal}@{ref.generation}",
+                "previous", left_page=page.number, left_receipt=ref.receipt,
+            )
+            tree = self.surface.tree
+            if tree is None or self.result_view is not result or result.page is not page or self.diff_view is not None:
+                return
+            view = SwarmComparison(
+                reports, partial(read_worker_result_page, self.journal, self.workspace), self._close_comparison,
+                stage=partial(self.stage_comparison, self) if self.stage_comparison is not None else None,
+            )
+            tree.mount(self.surface, view)
+            self.surface.set_tracks([Length.cells(0), Length.cells(0), Length.fill()])
+            result.set_visibility(Visibility.HIDDEN)
+            self.comparison_view = view
+            tree.focus_manager.request_focus(view.focus, "compare-predecessor")
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            result.show_hint(str(exc))
+        finally:
+            self.pending.pop("swarm.compare", None)
+
+    def _close_comparison(self, view):
+        tree, result = self.surface.tree, self.result_view
+        if tree is not None and result is not None and self.comparison_view is view:
+            self.comparison_view = None
+            result.set_visibility(Visibility.VISIBLE)
+            tree.focus_manager.request_focus(result.text, "swarm-result")
+            tree.unmount(view.identifier)
+            self.surface.set_tracks([Length.cells(0), Length.fill()])
 
     def _close_result(self):
         tree, view = self.surface.tree, self.result_view
