@@ -157,6 +157,14 @@ class TestConfig:
         config = LongTermMemoryConfig.from_section({"recall_top_k": "many"})
         assert config.recall_top_k == 3
 
+    @pytest.mark.parametrize("settings", [
+        {"scope": "invalid"}, {"purpose": "coding"}, {"scope": "project", "owner": ""},
+        {"scope": "project", "purpose": "coding/review"},
+    ])
+    def test_invalid_scope_config_cannot_open_a_named_store(self, settings):
+        with pytest.raises(ValueError, match="Memory"):
+            LongTermMemoryConfig.from_section({"long_term": True, **settings})
+
     def test_empty_semantiscan_config_is_none(self):
         assert LongTermMemoryConfig.from_section({}).semantiscan_config() is None
 

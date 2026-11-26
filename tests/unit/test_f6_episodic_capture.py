@@ -86,6 +86,8 @@ def _fly_session(memory: Any, events: list[str] | None = None) -> AutonomousSess
     session._recent_source = None
     session._escalation_manager = None
     session._agent_state = None
+    session._research_check_cost = 0.0
+    session._research_check_tokens = 0
     return session
 
 

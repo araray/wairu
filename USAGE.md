@@ -8118,9 +8118,22 @@ true`; requires semantiscan installed). When enabled:
 ```toml
 [wairu.memory]
 long_term = true
-namespace = "wairu"     # "auto" scopes memories per project directory
+scope = "project"
+purpose = "coding"
 recall_top_k = 3
 ```
+
+Project scope follows the physical checkout, so starting from a subdirectory
+of the same Git checkout uses the same memories. Separate checkouts and linked
+worktrees each have their own scope. Outside Git, the launch directory is the
+scope. The default owner identity is local to the hostname and user account.
+Set an explicit `owner` label in a trusted profile to select an owner identity,
+and use labels such as `coding` or `review` for separate purposes. Use
+`/memory scope` to inspect the current scope.
+
+Existing `namespace = "NAME"` profiles use their named stores. The legacy
+`"auto"` namespace uses the working directory's basename. You can reopen
+either kind of profile to access the memories stored there.
 
 > Enabling this writes to a real metastore (SQLite by default at
 > `~/.llmcore/metastore.db`).
@@ -8436,7 +8449,7 @@ The supported keys are `wairu.interactive.tui` and `tui_backend`,
 | `[wairu.grimoire]` | `enabled`, `repo_path`, `register_plugin_tools`, `register_prompt_registry`, procedural-selection knobs |
 | `[wairu.grimoire.skills]` | `enabled`, `tags` (consume runes/rituals as skills — F8) |
 | `[wairu.persona]` | `default`; custom personas as `[wairu.personas.<name>]` |
-| `[wairu.memory]` | `long_term`, `namespace`, `recall_top_k`, `[wairu.memory.metastore]` (F6) |
+| `[wairu.memory]` | `long_term`, `scope`, `namespace`, `owner`, `purpose`, `recall_top_k`, `[wairu.memory.metastore]` |
 | `[wairu.semantiscan]` | `enabled`, `collection`, `strategy`, `top_k`, rerank/retrieval knobs (Darwin external memory) |
 | `[wairu.mcp.servers.<name>]` | `transport`, `command`/`args`/`env` (stdio) or `url`/`headers` (sse/http), `enabled`, `allow`, `expose_resources`, `deferred` |
 | `[wairu.mcp.serve]` | `allow` (mutating tools exposed by `wairu mcp serve`) |

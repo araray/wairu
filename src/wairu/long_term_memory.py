@@ -16,24 +16,29 @@ construction path — S-1).  Everything here is **opt-in and conservative**:
 Config (``[wairu.memory]``)::
 
     long_term = false      # master switch for cross-session memory
-    namespace = "wairu"    # memory scope; "auto" = current directory name
+    namespace = "wairu"    # named scope; "auto" = current directory name
+    # scope = "project"     # isolate by owner, checkout, and purpose
+    # purpose = "coding"
     recall_top_k = 3       # memories injected per turn/iteration
     [wairu.memory.metastore]           # passthrough to semantiscan's factory
     # backend = "sqlite"               # or "postgres"
     # sqlite_path = "~/.llmcore/metastore.db"
     [wairu.memory.memory]              # optional MemoryService tuning passthrough
 
-Memories are stored with ``tenant_id="wairu"`` and ``workspace_id=<namespace>``
-so wairu's memories live in their own vector collections
-(``mem_wairu_<namespace>``) and never mix with other semantiscan users.
+Named namespaces live under the ``wairu`` tenant. Project scopes live under
+the ``wairu-project`` tenant, with the scope digest as the workspace ID.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from hashlib import sha256
 from pathlib import Path
+from socket import gethostname
 from typing import Any
 
 from wairu.sessions.memory_recall import (
@@ -42,11 +47,13 @@ from wairu.sessions.memory_recall import (
     format_recall_block,
     recall_observation,
 )
+from wairu.workspace_instructions import instruction_scope
 
 logger = logging.getLogger(__name__)
 
 #: Fixed tenant for all wairu-owned memories (isolates wairu's collections).
 MEMORY_TENANT = "wairu"
+PROJECT_MEMORY_TENANT = "wairu-project"
 
 #: Default number of memories recalled per turn/iteration.
 DEFAULT_RECALL_TOP_K = 3
@@ -55,12 +62,20 @@ DEFAULT_RECALL_TOP_K = 3
 MAX_MEMORY_TEXT_CHARS = 4000
 
 _NAMESPACE_SAFE = re.compile(r"[^a-z0-9_-]+")
+_SCOPE_LABEL = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 
 
 def _sanitize_namespace(value: str) -> str:
     """Normalize a namespace to a collection-safe slug (fallback: ``wairu``)."""
     slug = _NAMESPACE_SAFE.sub("_", str(value).strip().lower()).strip("_")
     return slug[:48] or "wairu"
+
+
+@dataclass(frozen=True)
+class MemoryScope:
+    tenant: str
+    namespace: str
+    purpose: str | None = None
 
 
 @dataclass(frozen=True)
@@ -72,6 +87,10 @@ class LongTermMemoryConfig:
     recall_top_k: int = DEFAULT_RECALL_TOP_K
     metastore: dict[str, Any] = field(default_factory=dict)
     memory: dict[str, Any] = field(default_factory=dict)
+    scope: str = "namespace"
+    owner: str | None = None
+    purpose: str = "coding"
+    _bound_scope: MemoryScope | None = field(default=None, repr=False)
 
     @classmethod
     def from_section(cls, section: Any) -> "LongTermMemoryConfig":
@@ -84,16 +103,48 @@ class LongTermMemoryConfig:
             top_k = DEFAULT_RECALL_TOP_K
         metastore = section.get("metastore")
         memory = section.get("memory")
+        scope = section.get("scope", "namespace")
+        if scope not in ("namespace", "project"):
+            raise ValueError("Memory scope must be 'namespace' or 'project'")
+        if scope != "project" and {"owner", "purpose"} & section.keys():
+            raise ValueError("Memory owner and purpose require scope = 'project'")
+        for name in ("owner", "purpose"):
+            if name in section and (not isinstance(section[name], str) or not _SCOPE_LABEL.fullmatch(section[name])):
+                raise ValueError(f"Memory {name} must be a lowercase label")
         return cls(
             enabled=bool(section.get("long_term", False)),
             namespace=str(section.get("namespace", "wairu") or "wairu"),
             recall_top_k=top_k,
             metastore=dict(metastore) if isinstance(metastore, dict) else {},
             memory=dict(memory) if isinstance(memory, dict) else {},
+            scope=scope, owner=section.get("owner"), purpose=section.get("purpose", "coding"),
         )
 
+    def bind_project(self, workspace: Path) -> "LongTermMemoryConfig":
+        """Freeze a session's checkout before the lazy backend is opened."""
+        if self.enabled and self.scope == "project" and self._bound_scope is None:
+            return replace(self, _bound_scope=self.resolved_scope(workspace))
+        return self
+
+    def resolved_scope(self, workspace: Path | None = None) -> MemoryScope:
+        if self._bound_scope is not None:
+            return self._bound_scope
+        if self.scope == "namespace":
+            return MemoryScope(MEMORY_TENANT, self._named_namespace())
+        if self.scope != "project":
+            raise ValueError("Invalid memory scope")
+        root, _ = instruction_scope(workspace if workspace is not None else Path.cwd())
+        owner = ["configured", self.owner] if self.owner else [
+            "local", gethostname(), str(Path.home().resolve()), os.getuid() if hasattr(os, "getuid") else None,
+        ]
+        key = json.dumps([owner, str(root), self.purpose], ensure_ascii=True, separators=(",", ":"))
+        return MemoryScope(PROJECT_MEMORY_TENANT, f"p-{sha256(key.encode()).hexdigest()[:40]}", self.purpose)
+
     def resolved_namespace(self) -> str:
-        """The effective workspace namespace (``"auto"`` → cwd name)."""
+        """The effective workspace namespace."""
+        return self.resolved_scope().namespace
+
+    def _named_namespace(self) -> str:
         name = self.namespace.strip()
         if name.lower() in ("auto", "per-project", "per_project"):
             try:
@@ -157,6 +208,7 @@ class LongTermMemory:
         api: Optional owning ``SemantiscanAPI`` — closed by :meth:`close`.
         recall_top_k: Default number of memories for pre-turn recall
             injection (``[wairu.memory] recall_top_k``).
+        scope: Optional resolved tenant and workspace binding.
     """
 
     def __init__(
@@ -166,10 +218,12 @@ class LongTermMemory:
         namespace: str = "wairu",
         api: Any = None,
         recall_top_k: int = DEFAULT_RECALL_TOP_K,
+        scope: MemoryScope | None = None,
     ) -> None:
         self._service = service
         self._api = api
-        self.namespace = _sanitize_namespace(namespace)
+        self.scope = scope or MemoryScope(MEMORY_TENANT, _sanitize_namespace(namespace))
+        self.namespace = self.scope.namespace
         self.recall_top_k = max(1, int(recall_top_k))
 
     # ------------------------------------------------------------------
@@ -195,6 +249,7 @@ class LongTermMemory:
             logger.debug("Long-term memory unavailable: semantiscan is not installed")
             return None
         try:
+            scope = config.resolved_scope()
             api = SemantiscanAPI.from_llmcore(
                 llmcore,
                 auto_memory=True,
@@ -213,7 +268,7 @@ class LongTermMemory:
             return None
         return cls(
             service,
-            namespace=config.resolved_namespace(),
+            scope=scope,
             api=api,
             recall_top_k=config.recall_top_k,
         )
@@ -247,7 +302,7 @@ class LongTermMemory:
             tags=list(tags or []),
             importance=importance if importance is not None else 0.5,
             session_id=session_id,
-            tenant_id=MEMORY_TENANT,
+            tenant_id=self.scope.tenant,
             workspace_id=self.namespace,
         )
         stored = await self._service.add(item)
@@ -275,7 +330,7 @@ class LongTermMemory:
         request = MemoryQuery(
             text=text,
             limit=max(1, min(100, int(top_k))),
-            tenant_id=MEMORY_TENANT,
+            tenant_id=self.scope.tenant,
             workspace_id=self.namespace,
         )
         response = await search(request)
@@ -295,7 +350,7 @@ class LongTermMemory:
         ))
 
     def _owns(self, item: Any) -> bool:
-        return (getattr(item, "tenant_id", None) == MEMORY_TENANT
+        return (getattr(item, "tenant_id", None) == self.scope.tenant
                 and getattr(item, "workspace_id", None) == self.namespace)
 
     async def recent(self, limit: int = 10) -> list[dict[str, Any]]:
@@ -308,7 +363,7 @@ class LongTermMemory:
         meta = getattr(self._service, "meta_store", None)
         if meta is None:
             return []
-        prefix = f"memory_item://{MEMORY_TENANT}/{self.namespace}/"
+        prefix = f"memory_item://{self.scope.tenant}/{self.namespace}/"
         entities = await meta.search_entities(
             entity_type="memory_item", text=prefix, limit=limit * 5
         )
@@ -344,7 +399,7 @@ class LongTermMemory:
         """Forget through the scoped producer when it can verify cleanup."""
         forget = getattr(self._service, "forget_with_receipt", None)
         if callable(forget):
-            receipt = await forget(str(entity_id), tenant_id=MEMORY_TENANT, workspace_id=self.namespace)
+            receipt = await forget(str(entity_id), tenant_id=self.scope.tenant, workspace_id=self.namespace)
             return receipt.model_dump(mode="json")
         if await self.forget(entity_id):
             return {"status": "legacy"}

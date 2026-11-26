@@ -22,7 +22,7 @@ semantiscan = pytest.importorskip("semantiscan")
 from semantiscan.memory.service import MemoryService  # noqa: E402
 from semantiscan.metastore.sqlite_store import SqliteMetaStore  # noqa: E402
 
-from wairu.long_term_memory import LongTermMemory, capture_episode  # noqa: E402
+from wairu.long_term_memory import LongTermMemory, LongTermMemoryConfig, capture_episode  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Tiny vector plane (deterministic, in-process)
@@ -90,6 +90,56 @@ async def memory(tmp_path):
     memory = LongTermMemory(service, namespace="itest")
     yield memory
     await memory.close()
+
+
+async def test_project_memory_binds_checkout_owner_and_purpose_with_lexical_recall(tmp_path, monkeypatch):
+    from semantiscan.api import SemantiscanAPI
+
+    from wairu.plugins.builtin.memory import MemoryPlugin
+
+    original = tmp_path / "team-a" / "service"
+    other = tmp_path / "team-b" / "service"
+    subdir = original / "src"
+    for checkout in (original, other):
+        (checkout / ".git").mkdir(parents=True)
+    subdir.mkdir()
+    store = SqliteMetaStore(str(tmp_path / "shared.sqlite"))
+    await store.ensure_schema()
+    service = MemoryService(meta_store=store)
+    monkeypatch.setattr(SemantiscanAPI, "from_llmcore", lambda *_args, **_kwargs: SimpleNamespace(_memory_service=service))
+    settings = {"long_term": True, "scope": "project", "owner": "developer", "purpose": "coding"}
+    config = LongTermMemoryConfig.from_section(settings)
+    scope = config.resolved_scope(original)
+    monkeypatch.chdir(subdir)
+    plugin = MemoryPlugin(settings)
+    await plugin.initialize()
+    plugin.set_llmcore(object())
+
+    try:
+        monkeypatch.chdir(other)
+        saved = await plugin.memory_store("SQLite journal layout selected by the first checkout.")
+        assert saved["namespace"] == scope.namespace
+        reopened = LongTermMemory(service, scope=config.resolved_scope(original))
+        isolated = [
+            LongTermMemory(service, scope=config.resolved_scope(other)),
+            LongTermMemory(service, scope=LongTermMemoryConfig.from_section({**settings, "owner": "other"}).resolved_scope(original)),
+            LongTermMemory(service, scope=LongTermMemoryConfig.from_section({**settings, "purpose": "review"}).resolved_scope(original)),
+            LongTermMemory(service, namespace=scope.namespace),
+        ]
+        for number, memory in enumerate(isolated):
+            foreign = await memory.store(f"SQLite journal layout from isolated namespace {number}.")
+            assert [row["id"] for row in await memory.recall("SQLite journal")] == [foreign["id"]]
+            assert (await memory.forget_with_receipt(saved["id"]))["status"] == "not_found"
+
+        recall = await reopened.recall_with_explanation("SQLite journal", top_k=10, preview=True)
+        assert [row["id"] for row in recall.memories] == [saved["id"]]
+        assert recall.observation["strategy"] == "metastore_lexical"
+        assert [row["id"] for row in await reopened.recent()] == [saved["id"]]
+        assert (await reopened.forget_with_receipt(saved["id"]))["recall"] == "excluded"
+        assert not await reopened.recall("SQLite journal")
+    finally:
+        await plugin.shutdown()
+        await store.close()
 
 
 async def test_forget_receipt_through_llmcore_chroma(tmp_path):

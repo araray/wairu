@@ -2536,11 +2536,13 @@ class REPLCommandHandler:
 
     @command(
         "memory",
+        options=("explain", "forget", "recent", "scope", "search"),
         help=(
             "Inspect long-term memory (F6)\n"
             "/memory search <query>  Search stored memories\n"
             "/memory explain [query]  Inspect the latest recall or preview a query\n"
             "/memory recent          Show the most recent memories\n"
+            "/memory scope           Show the current memory scope\n"
             "/memory forget <id>     Exclude a memory and show cleanup evidence"
         ),
     )
@@ -2554,9 +2556,9 @@ class REPLCommandHandler:
         action = parts[0].lower() if parts else ""
         rest = parts[1].strip() if len(parts) > 1 else ""
 
-        if action not in ("search", "explain", "recent", "forget"):
+        if action not in ("search", "explain", "recent", "scope", "forget"):
             console.print(
-                "[dim]Usage: /memory search <query> | /memory explain [query] | /memory recent | /memory forget <id>[/dim]"
+                "[dim]Usage: /memory search <query> | /memory explain [query] | /memory recent | /memory scope | /memory forget <id>[/dim]"
             )
             return True
         if action == "explain" and not rest:
@@ -2577,7 +2579,11 @@ class REPLCommandHandler:
             return True
 
         try:
-            if action == "explain":
+            if action == "scope":
+                purpose = memory.scope.purpose
+                title = f"Project memory · purpose {purpose}" if purpose else "Named memory"
+                console.print(Text(f"{title} · namespace {memory.namespace}"))
+            elif action == "explain":
                 preview = await memory.recall_with_explanation(rest, top_k=memory.recall_top_k, preview=True)
                 self._render_memory_recall(preview.observation)
             elif action == "search":

@@ -531,10 +531,11 @@ default = ""
 # WARNING: enabling this writes to a real metastore (SQLite by default).
 long_term = false
 
-# Memory scope (semantiscan workspace). All wairu memories live under the
-# "wairu" tenant, so collections are named mem_wairu_<namespace>.
-# Special value "auto" scopes memories per project (current directory name).
+# Named memory scope. The legacy value "auto" uses the current directory name.
 namespace = "wairu"
+# scope = "project"    # Isolate by physical checkout, owner, and purpose.
+# purpose = "coding"   # A lowercase label for this project's memory.
+# owner = "work"      # Optional label for a separate owner profile.
 
 # Number of memories injected as pre-turn context (REPL turns / fly iterations).
 recall_top_k = 3

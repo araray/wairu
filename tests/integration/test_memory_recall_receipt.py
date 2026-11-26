@@ -11,7 +11,7 @@ import pytest
 
 from tests.integration.test_acp_recorded import EditorClient, _new, _prompt
 from tests.integration.test_reviewed_plan import plan_host as plan_host
-from wairu.long_term_memory import LongTermMemory
+from wairu.long_term_memory import LongTermMemory, LongTermMemoryConfig
 from wairu.sessions.journal import SessionJournal
 
 
@@ -23,16 +23,17 @@ async def test_recorded_acp_recall_reopens_after_forget_without_retrieval(plan_h
     store = store_module.SqliteMetaStore(str(database))
     await store.ensure_schema()
     service = service_module.MemoryService(meta_store=store)
-    memory = LongTermMemory(service, namespace="review")
+    settings = {"scope": "project", "owner": "team", "purpose": "review"}
+    memory = LongTermMemory(service, scope=LongTermMemoryConfig.from_section(settings).resolved_scope(workspace))
     fixture_text = "Memory fact about the SQLite design."
     saved = await memory.store(fixture_text, importance=0.9, session_id="source-session")
-    foreign = LongTermMemory(service, namespace="foreign")
+    foreign = LongTermMemory(service, namespace=memory.namespace)
     await foreign.store("Foreign scope only. SQLite design.", importance=1)
     config = Path(command[-1])
     base = await asyncio.to_thread(config.read_text)
     await asyncio.to_thread(
         config.write_text,
-        base + '\n[wairu.memory]\nlong_term=true\nnamespace="review"\nrecall_top_k=1\n'
+        base + '\n[wairu.memory]\nlong_term=true\nscope="project"\nowner="team"\npurpose="review"\nrecall_top_k=1\n'
         '[wairu.memory.metastore]\nbackend="sqlite"\n' + f"sqlite_path={json.dumps(str(database))}\n",
     )
     sent = []
@@ -66,7 +67,7 @@ async def test_recorded_acp_recall_reopens_after_forget_without_retrieval(plan_h
         item, = observed["items"]
         assert item["id"] == saved["id"] and item["source_session"] == "source-session"
         assert observed["placement"]["slot"] in ("system_prompt", "prompt")
-        assert observed["namespace"] == "review"
+        assert observed["namespace"] == memory.namespace
         assert observed["strategy"] in ("metastore_lexical", "metastore_lexical_fallback")
         assert item["contributions"]["relevance"] > 0
         events = await store.get_events(event_type="memory_searched")
@@ -85,6 +86,9 @@ async def test_recorded_acp_recall_reopens_after_forget_without_retrieval(plan_h
                     tmp_path / "memory-preview.log",
                 ) as terminal:
                     terminal.terminal(b"Enter sends")
+                    terminal.send(b"/memory scope\r")
+                    terminal.terminal(b"Project memory")
+                    terminal.terminal(b"purpose review")
                     terminal.send(b"/memory explain SQLite design\r")
                     terminal.terminal(b"Memory recall preview")
                     terminal.terminal(b"metastore lexical")
