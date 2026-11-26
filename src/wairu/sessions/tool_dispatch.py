@@ -3197,6 +3197,15 @@ class ToolDispatcher:
                     await asyncio.to_thread(verify_worktree_feedback, checkout, tool_calls, round_results)
                 elif not guarded_worker:
                     await asyncio.to_thread(verify_buffered_feedback, worker_turn.worker, tool_calls, round_results)
+                else:
+                    reads = [
+                        (call, result) for call, result in zip(tool_calls, round_results, strict=True)
+                        if worker_turn.effects.get(worker_turn.call_key(_round, call["id"]), {}).get("proof")
+                        == {"local_read": True}
+                    ]
+                    if reads:
+                        read_calls, read_results = zip(*reads)
+                        await asyncio.to_thread(verify_buffered_feedback, worker_turn.worker, read_calls, read_results)
             if worker_turn and request_id and feedback_messages:
                 feedback_messages, pending_reads = await asyncio.to_thread(
                     worker_turn.feedback, _round, request_id, round_results, feedback_messages, observe=observe_reads,
@@ -3884,11 +3893,21 @@ class ToolDispatcher:
         """Bind recovery to the exact messages that will prefix the next model request."""
         return (await saved_history(self._llmcore, self._session_id))["digest"]
 
-    def _local_read_eligible(self, definition, source):
+    def _local_read_eligible(self, definition, source, receipts=None):
         from wairu.sessions.session_plans import trusted_plan_read
 
+        if isinstance(receipts, RecordedWorkerTurn):
+            from wairu.subagents import ScopedToolSource
+
+            if (
+                not receipts.repeatable_file_reads or definition is None or definition.name != "read_file_lines"
+                or type(source) is not ScopedToolSource or source.direct_handler(definition.name) is not definition.handler
+            ):
+                return False
+        elif source is not None:
+            return False
         return (
-            definition is not None and source is None and definition.idempotent is True
+            definition is not None and definition.idempotent is True
             and definition.risk_level == "low" and getattr(definition, "exclusive", False) is not True
             and not (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
             and trusted_plan_read(definition)
@@ -3925,7 +3944,7 @@ class ToolDispatcher:
 
         if (
             not self.coding_loop or len(calls) < 2 or moderation_reason is not None
-            or (receipts and (not receipts.step_scoped or receipts.stream_category != "coding" or receipts.planning))
+            or (receipts and not receipts.repeatable_file_reads)
         ):
             return await invoke(calls, tools_executed, pending_approvals)
 
@@ -3938,7 +3957,7 @@ class ToolDispatcher:
                 effect = receipts.effects.get(key)
                 if effect and key not in receipts.results and not (effect.get("proof") or {}).get("local_read"):
                     return False
-            return self._local_read_eligible(*self._resolve_tool(name, entries))
+            return self._local_read_eligible(*self._resolve_tool(name, entries), receipts=receipts)
 
         results = []
         for parallel, group in groupby(calls, eligible):
@@ -4224,21 +4243,27 @@ class ToolDispatcher:
         ):
             trusted_read = (
                 self._job_wait_eligible(definition, source, receipts) if "job_wait_until" in read_proof
-                else self._local_read_eligible(definition, source)
+                else self._local_read_eligible(definition, source, receipts)
             )
             if (
                 moderation_reason is not None or not self._is_tool_allowed(call["name"])
                 or call["name"] not in (advertised_names or ()) or not trusted_read
             ):
                 raise UnsettledTurn("contract_changed", f"Current policy blocks repeating {call['name']}")
-            if receipts.interactive:
+            if receipts.interactive or isinstance(receipts, RecordedWorkerTurn):
                 from wairu.sessions.turn_cancellation import require_no_cancel
 
                 def check_cancel():
                     with receipts.journal.transaction() as db:
-                        require_no_cancel(db, receipts.workspace, receipts.id, "effect.started")
+                        if isinstance(receipts, RecordedWorkerTurn):
+                            receipts.worker.require_current(db)
+                        else:
+                            require_no_cancel(db, receipts.workspace, receipts.id, "effect.started")
 
-                await asyncio.to_thread(check_cancel)
+                try:
+                    await asyncio.to_thread(check_cancel)
+                except StopBeforeDispatch:
+                    raise asyncio.CancelledError(MEMBER_STOP) from None
             (result,) = await self._execute_tool_round(
                 [call], tool_entries, advertised_names=advertised_names, tools_executed=executed,
                 pending_approvals=pending, receipts=receipts, step=step, trace_ref=ref, repeat_read=read_proof,
@@ -4910,7 +4935,12 @@ class ToolDispatcher:
                 tool_source is None and type(handler_owner) in (AgentSkills, DeferredTools) and not has_tool_hooks
             )
             pure_worker_read = False
-            if isinstance(receipts, RecordedWorkerTurn) and not receipts.worker.guarded and not has_tool_hooks:
+            repeatable_file_read = (
+                receipts and receipts.repeatable_file_reads and self.coding_loop
+                and self._local_read_eligible(tool_def, tool_source, receipts)
+            )
+            if (isinstance(receipts, RecordedWorkerTurn) and not receipts.worker.guarded
+                    and not has_tool_hooks and not repeatable_file_read):
                 from wairu.plugins.builtin.files import FilesPlugin
                 from wairu.plugins.builtin.shell import ShellPlugin
                 from wairu.subagents import ScopedToolSource
@@ -4944,10 +4974,7 @@ class ToolDispatcher:
                 proof = {"swarm": recorded_swarm} if recorded_swarm else None
                 if isinstance(tool_source, MCPToolSource) and receipts.opened.get("mcp_output") == MCP_OUTPUT_VERSION:
                     proof = {"mcp_contract": tool_def.handler.mcp_contract}
-                if (
-                    self.coding_loop and receipts.step_scoped and receipts.stream_category == "coding"
-                    and self._local_read_eligible(tool_def, tool_source)
-                ):
+                if repeatable_file_read:
                     proof = {"local_read": True}
                 if call["name"] in JOB_WAIT_TOOLS and self._job_wait_eligible(tool_def, tool_source, receipts):
                     wait_seconds = execution_arguments.get("wait_seconds", MAX_JOB_WAIT_SECONDS)

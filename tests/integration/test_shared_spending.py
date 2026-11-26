@@ -3207,6 +3207,130 @@ async def test_two_native_swarm_readers_follow_revision_bound_columns(pinned_rou
         await client.close()
 
 
+@pytest.mark.parametrize(("routes", "guarded", "stale"), [
+    ("budgeted", True, False), ("budgeted", True, True), ("unbudgeted", False, False),
+], indirect=["routes"], ids=["guarded", "changed-source", "buffered"])
+async def test_recorded_swarm_worker_runs_line_reads_in_parallel_and_recovers(
+    pinned_routes, guarded, stale, monkeypatch,
+):
+    from collections import Counter
+    from pathlib import Path
+    from threading import Event
+
+    from wairu.sessions.swarm_submissions import OperatorSubmission, operator_parent
+
+    config, calls = pinned_routes
+    journal = default_journal()
+    workspace = str(config.parent)
+    budget = create("0.0004") if guarded else None
+    parent = operator_parent(workspace)
+    calls.stream_workers = budget is not None
+    paths = ("slow.txt", "fast.txt")
+    for name in paths:
+        (config.parent / name).write_text(f"Original {name}\n")
+    entered, release, stopped = Event(), Event(), Event()
+    reads = Counter()
+    original = FilesPlugin._read_line_page
+
+    def read(self, path, offset, limit, column, expected, budget, stop, tail_lines):
+        name = Path(path).name
+        reads[name] += 1
+        if name == paths[0] and reads[name] == 1:
+            entered.set()
+            while not release.is_set():
+                if stop.wait(.01):
+                    stopped.set()
+                    raise asyncio.CancelledError
+        return original(self, path, offset, limit, column, expected, budget, stop, tail_lines)
+
+    monkeypatch.setattr(FilesPlugin, "_read_line_page", read)
+
+    async def respond(payload, default):
+        if payload["model"] == "kimi-fixture":
+            return {"role": "assistant", "content": "Sibling finished. GOAL_COMPLETE"}
+        feedback = [m for m in payload["messages"] if m["role"] == "tool"]
+        if feedback:
+            assert [row["tool_call_id"] for row in feedback] == list(paths)
+            assert [json.loads(row["content"])["lines"] for row in feedback] == [
+                [f"1|Original {name}"] for name in paths
+            ]
+            return {"role": "assistant", "content": "Read both files. GOAL_COMPLETE"}
+        return {"role": "assistant", "content": None, "tool_calls": [
+            {"id": name, "type": "function", "function": {
+                "name": "read_file_lines", "arguments": json.dumps({"path": name, "limit": 1}),
+            }}
+            for name in paths
+        ]}
+
+    calls.scripted_reply = respond
+
+    async def controller(client):
+        swarm = await make_guarded_swarm(config, client, journal, budget, parent, "deepseek", 2)
+        swarm.dispatcher.coding_loop = True
+        swarm.set_enabled(True, budget_id=budget, routes=[DEEP, KIMI], guarded_streams=guarded)
+        return swarm
+
+    def tool_results(turn_id):
+        return [row["body"]["result"]["call_id"] for row in journal.events(workspace, "swarm-turn", turn_id)
+                if row["kind"] == "tool.result"]
+
+    def model_requests():
+        return [body["model"] for path, body in calls if path == "/v1/chat/completions"]
+
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    swarm = await controller(client)
+    args = dict(description="read", prompt_template="Inspect {{item}}",
+                items=["two files", "independent assignment"], member_models=[DEEP, KIMI])
+    submission = OperatorSubmission.bind(workspace, None, args, budget)
+    task = asyncio.create_task(swarm.run(**args, _operator_submission=submission))
+    try:
+        async with asyncio.timeout(8):
+            while not entered.is_set():
+                assert not task.done(), task.result() if task.done() else None
+                await asyncio.sleep(.01)
+            turn_id = next(
+                turn["id"] for turn in journal.streams(workspace, "swarm-turn")
+                if journal.events(workspace, "swarm-turn", turn["id"], limit=1)[0]["body"]["worker"]["member"] == 1
+            )
+            while (tool_results(turn_id) != [paths[1]]
+                   or read_swarm(journal, workspace, submission.batch)["members"][1]["state"] != "completed"):
+                assert not task.done(), task.result() if task.done() else None
+                await asyncio.sleep(.01)
+        assert sorted(model_requests()) == ["deepseek-fixture", "kimi-fixture"]
+        assert all(row["body"]["proof"] == {"local_read": True}
+                   for row in journal.events(workspace, "swarm-turn", turn_id) if row["kind"] == "effect.started")
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await asyncio.to_thread(stopped.wait, 5)
+    finally:
+        release.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await client.close()
+
+    if stale:
+        (config.parent / paths[1]).write_text("Changed after the interrupted turn\n")
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    try:
+        swarm = await controller(client)
+        resumed = await swarm.resume(submission.batch, members=[1], generation=1, retry_unknown=not guarded)
+        assert "members" in resumed, resumed
+        member = next(member for member in resumed["members"] if member["item"] == "two files")
+        assert reads == {paths[0]: 2, paths[1]: 1}
+        assert tool_results(turn_id) == [paths[1], paths[0]]
+        if stale:
+            assert not member["ok"] and "worker_source_changed" in member["error"]
+        else:
+            assert member["ok"], resumed
+        expected = ["deepseek-fixture", "kimi-fixture"]
+        if not stale:
+            expected.append("deepseek-fixture")
+        assert sorted(model_requests()) == sorted(expected)
+    finally:
+        await client.close()
+
+
 async def test_coding_swarm_worker_stops_after_repeated_native_failures(pinned_routes):
     config, calls = pinned_routes
 

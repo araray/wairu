@@ -1358,10 +1358,11 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Invalid recorded foreground job binding")
             if isinstance(proof, dict) and "local_read" in proof:
                 step = body.get("step")
+                readers = LOCAL_FILE_READS if self.stream_category == "coding" else {"read_file_lines"}
                 if (
-                    not self.step_scoped or self.stream_category != "coding" or self.planning or key in self.effects
+                    not self.repeatable_file_reads or key in self.effects
                     or set(proof) != {"local_read"} or proof["local_read"] is not True
-                    or not any(call["id"] == body["call_id"] and call["name"] in LOCAL_FILE_READS
+                    or not any(call["id"] == body["call_id"] and call["name"] in readers
                                and (call["name"] != READ_EDITOR_TOOL or self.opened.get("editor_reader") == EDITOR_READER_VERSION)
                                for call in self.steps.get(step, {}).get("calls", ()))
                 ):
@@ -2005,6 +2006,13 @@ class CodingReceipts(JournalWriter):
             CODING_RECEIPT_VERSION, BUDGETED_CODING_RECEIPT_VERSION, POOLED_CODING_RECEIPT_VERSION,
             *STRUCTURED_CODING_VERSIONS.values(),
         ) or self.interactive
+
+    @property
+    def repeatable_file_reads(self) -> bool:
+        return self.step_scoped and not self.planning and (
+            self.stream_category == "coding"
+            or (self.stream_category == "swarm-turn" and "worktree" not in self.opened.get("worker", {}))
+        )
 
     def is_response_repair(self, step: int | None) -> bool:
         return self.response_repair is not None and step == self.response_repair["step"]

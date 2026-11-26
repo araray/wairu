@@ -2412,6 +2412,12 @@ be adopted after a restart without a resend. A worker’s read can be selected
 for council evidence after the saved round proves delivery and its charge is
 verified. The confirmed read keeps its original generation.
 
+Recorded read-only Lite workers can run up to four consecutive
+`read_file_lines` calls at once. Results settle as each read finishes, and
+the model receives them in the order it requested them. After an interruption,
+Wairu repeats unfinished reads under the original scope and checks the
+recorded revisions before sending the results.
+
 Reopen the original parent session and enable its route grants again. The
 batch keeps its recorded transport and budget. Use `wairu swarm status BATCH_ID`
 for the current generation and member ordinals.
