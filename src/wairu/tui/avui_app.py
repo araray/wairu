@@ -481,6 +481,13 @@ class WairuAvui:
         elif token == "steer":
             self._start_steering(command, done)
             return
+        elif token in {"goal", "g"} and command.split()[1:] in (["pause"], ["cancel"]):
+            self._start_queue_action(self._control_conversation_goal, done, command.split()[1])
+            return
+        elif (token in {"goal", "g"} and command.split()[1:] in ([], ["status"])
+                and self.turn is not None and not self.turn.done()):
+            self._start_queue_action(self._control_conversation_goal, done, "status")
+            return
         elif token == "compact" and command.casefold().split(maxsplit=2)[1:2] in (["history"], ["show"]):
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
@@ -1237,6 +1244,9 @@ class WairuAvui:
         if action == "resume" or not self.followups.entries:
             self.followup_blocked = False
         self._show_report(format_followups(self.followups.entries))
+
+    async def _control_conversation_goal(self, action):
+        self._show_report(await self.session.conversation_goal_command(action))
 
     async def _cancel_with_queue(self, turn):
         self.followup_blocked = True
@@ -3149,6 +3159,10 @@ class WairuAvui:
                     ):
                         attempted, attempted_at = request.turn_id, now
                         self._start_foreground_chat(self._accept_attached_prompt, request)
+            if getattr(self.session, "conversation_goal_armed", None) and self.goal_idle():
+                round_ = await self.session.next_conversation_goal_round()
+                if round_ is not None and self.goal_idle():
+                    self._start_foreground_chat(self.session.run_conversation_goal_round, round_)
             await asyncio.sleep(0.25)
 
     async def _send_followup(self, request):

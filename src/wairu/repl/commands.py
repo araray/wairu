@@ -471,12 +471,15 @@ class REPLCommandHandler:
     @command(
         "goal",
         aliases=("g",),
+        options=("cancel", "clear", "complete", "history", "pause", "resume", "run", "set", "start", "status", "track"),
         help=(
             "Manage goals\n"
             "/goal            Show current goal\n"
-            "/goal set <text> Set a new goal\n"
-            "/goal clear      Clear current goal\n"
-            "/goal status     Inspect the current verified goal\n"
+            "/goal OBJECTIVE  Start a conversation goal with up to four recorded rounds\n"
+            "/goal pause|resume|cancel|complete   Control the conversation goal\n"
+            "/goal set <text> Set a goal for the legacy goal manager\n"
+            "/goal clear      Clear legacy goals\n"
+            "/goal status     Inspect conversation and verified goals\n"
             "/goal track ASSIGNMENT PLAN_REVISION DIGEST\n"
             "/goal run AT [--rounds N --route INSTANCE/MODEL --budget BUDGET]\n"
             "  Add --verify-rounds on the first run to use the enrolled verifier after each round\n"
@@ -492,9 +495,16 @@ class REPLCommandHandler:
         from wairu.sessions.journal import default_journal
         from wairu.sessions.verified_goals import VERIFIED_GOAL_ACTIONS, format_verified_goal, verified_goal_command
 
+        args = args.strip()
+        parts = args.split(maxsplit=1)
+        action = parts[0] if parts else ""
+        rest = parts[1] if len(parts) > 1 else ""
         if not args:
-            # Show current goal
-            await self._show_current_goal()
+            text = await self.session.conversation_goal_command("status")
+            if text == "No conversation goal.":
+                await self._show_current_goal()
+            else:
+                console.print(text, markup=False)
         elif args.startswith("set "):
             goal_text = args[4:].strip()
             if goal_text:
@@ -503,7 +513,12 @@ class REPLCommandHandler:
                 console.print("[red]Please provide goal text[/red]")
         elif args == "clear":
             await self._clear_goal()
-        elif (action := args.split()[0]) == "run" or action in VERIFIED_GOAL_ACTIONS:
+        elif action in {"pause", "resume", "complete", "cancel"} and not rest.strip():
+            try:
+                console.print(await self.session.conversation_goal_command(action), markup=False)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                console.print(str(exc), markup=False)
+        elif action == "run" or action in VERIFIED_GOAL_ACTIONS:
             try:
                 if action == "run":
                     view, state = await self.session.arm_goal(args[len(action):])
@@ -513,13 +528,17 @@ class REPLCommandHandler:
                         verified_goal_command, default_journal(), str(Path.cwd().resolve()), self.session.session_id, args,
                     )
                     if action == "status":
+                        console.print(await self.session.conversation_goal_command("status"), markup=False)
                         console.print(format_goal_driver(self.session.goal_driver_view()), markup=False, highlight=False)
                 console.print(format_verified_goal(view), markup=False, highlight=False)
             except (OSError, ValueError, sqlite3.Error) as exc:
                 console.print(str(exc), markup=False, highlight=False)
         else:
-            console.print(f"[yellow]Unknown goal action: {args}[/yellow]")
-            console.print("[dim]Usage: /goal [set <text>|clear][/dim]")
+            objective = args if action not in {"start", "--"} else rest.strip()
+            try:
+                console.print(await self.session.conversation_goal_command("start", objective), markup=False)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                console.print(str(exc), markup=False)
         return True
 
     async def _show_current_goal(self) -> None:

@@ -223,6 +223,7 @@ class TestREPLCommandHandler:
         mock_session = MagicMock()
         mock_session.session_id = "test-session"
         mock_session._goal_manager = None
+        mock_session.conversation_goal_command = AsyncMock(return_value="No conversation goal.")
         mock_session.get_session_info.return_value = {
             "session_id": "test-session",
             "turn_count": 5,

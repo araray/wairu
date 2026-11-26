@@ -202,6 +202,31 @@ def test_workspace_edit_permission_checks_the_entire_patch_scope(tmp_path):
     assert not workspace_edit_review(turn, request)
 
 
+async def test_goal_round_admission_fences_pause_and_stops_at_the_round_limit(tmp_path):
+    from wairu.sessions.conversation_goals import ROUNDS_PER_RUN, ConversationGoal
+
+    journal = SessionJournal(tmp_path / "journal")
+    workspace, parent = str(tmp_path), "owner"
+    goal = ConversationGoal(journal, workspace, parent)
+    started = goal.control("start", "Check the source.")
+    round_ = goal.next_round(started["id"])
+    held = CodingReceipts(journal, workspace, round_.turn_id, parent=parent)
+    goal.control("pause")
+    with pytest.raises(JournalConflict, match="changed before the round opened"):
+        await held.open_interactive(submission=round_, display_prompt=round_.text, llmcore_session_id=parent)
+    assert not journal.streams(workspace, "coding")
+
+    goal.control("resume")
+    for number in range(1, ROUNDS_PER_RUN + 1):
+        round_ = goal.next_round(started["id"])
+        turn = CodingReceipts(journal, workspace, round_.turn_id, parent=parent)
+        await turn.open_interactive(submission=round_, display_prompt=round_.text, llmcore_session_id=parent)
+        assert goal.next_round(started["id"]) is None
+        assert turn.opened["goal_round"] == {"goal_id": started["id"], "ordinal": number}
+        await turn.add("turn.closed", "", response="Work remains.")
+    assert goal.next_round(started["id"]) is None and goal.read()["phase"] == "limit"
+
+
 @pytest.mark.parametrize("condition", ["owner", "cancellation-wins", "retention-fails"])
 async def test_chat_mcp_observation_respects_owner_and_cancellation(tmp_path, monkeypatch, condition):
     from wairu.repl.recovery import TurnRecovery

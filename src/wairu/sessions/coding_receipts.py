@@ -764,6 +764,13 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Invalid recorded managed source binding")
             if "submission_id" in body and (version not in _INTERACTIVE_VERSIONS or not _valid_identifier(body["submission_id"])):
                 raise ValueError("Invalid attached prompt ID")
+            if "goal_round" in body:
+                origin = body["goal_round"]
+                if (version not in _INTERACTIVE_VERSIONS or not isinstance(origin, dict)
+                        or set(origin) != {"goal_id", "ordinal"} or not _valid_identifier(origin["goal_id"])
+                        or type(origin["ordinal"]) is not int or origin["ordinal"] < 1
+                        or "submission_id" in body or "background_reply" in body):
+                    raise ValueError("Invalid conversation goal round")
             if "attached_steering" in body and (
                 version not in _INTERACTIVE_VERSIONS or body["attached_steering"] is not True
             ):
@@ -1883,6 +1890,7 @@ class CodingReceipts(JournalWriter):
     async def open_interactive(self, *, submission=None, **body) -> None:
         from wairu.sessions.background_questions import BackgroundFollowup, bind_background_followup
         from wairu.sessions.coding_handoff import handoff_pin
+        from wairu.sessions.conversation_goals import ConversationGoal, GoalRound
         from wairu.sessions.followups import Followup, bind_followup
         from wairu.sessions.turn_steering import install_steering_inbox
         from wairu.sessions.turn_submissions import bind_submission
@@ -1946,9 +1954,12 @@ class CodingReceipts(JournalWriter):
 
         followup = submission if isinstance(submission, BackgroundFollowup) else None
         local_followup = submission if isinstance(submission, Followup) else None
+        goal_round = submission if isinstance(submission, GoalRound) else None
+        if goal_round is not None:
+            body["goal_round"] = {"goal_id": goal_round.goal_id, "ordinal": goal_round.ordinal}
         if followup is not None:
             body["background_reply"] = followup.provenance
-        if followup is not None or local_followup is not None:
+        if followup is not None or local_followup is not None or goal_round is not None:
             submission = None
 
         def require_idle(db):
@@ -1970,6 +1981,10 @@ class CodingReceipts(JournalWriter):
                               local_followup, options.get("attachments") or ())
             if followup is not None:
                 bind_background_followup(db, self.workspace, self.parent, self.id, body.get("display_prompt"), followup)
+            if goal_round is not None:
+                ConversationGoal(self.journal, self.workspace, self.parent).bind(
+                    db, goal_round, self.id, body.get("display_prompt"),
+                )
             owner_steering = body.get("owner_steering") is True
             if body.get("attached_steering") is True or owner_steering:
                 install_steering_inbox(db, owner=owner_steering)

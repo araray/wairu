@@ -322,6 +322,7 @@ class REPLSession:
         self._swarm = None
         self.worker_route: str | None = None
         self._goal_driver = None
+        self.conversation_goal_armed = None
         self._processing_input = False
         self._config_reload_lock = asyncio.Lock()
         # F1: MCP tool sources built from [wairu.mcp.servers.*]; connected
@@ -566,6 +567,10 @@ class REPLSession:
                     if followup and followup.turn_id != attempted_followup:
                         attempted_followup = followup.turn_id
                         await self.accept_attached_prompt(followup)
+                        continue
+                if self.conversation_goal_armed and not retained_draft:
+                    if goal_round := await self.next_conversation_goal_round():
+                        await self.run_conversation_goal_round(goal_round)
                         continue
                 user_input = await self._prompt_session.prompt_async(
                     f"wairu [{self.session_id}]> ", **({"default": retained_draft} if retained_draft else {}),
@@ -1028,6 +1033,60 @@ class REPLSession:
 
     def goal_driver_view(self):
         return self._goal_driver.view if self._goal_driver else {"state": "idle"}
+
+    def _conversation_goal(self):
+        from wairu.sessions.conversation_goals import ConversationGoal
+
+        return ConversationGoal(default_journal(), str(Path.cwd().resolve()), self.session_id)
+
+    async def conversation_goal_command(self, action, objective=""):
+        from wairu.sessions.conversation_goals import format_conversation_goal
+
+        store = self._conversation_goal()
+        if action == "status":
+            goal = await asyncio.to_thread(store.read)
+        else:
+            if not self._record_coding_turns or self.active_engine != "lite":
+                raise ValueError("Conversation goal rounds require recorded Lite.")
+            if action in {"start", "resume"} and self.response_schema is not None:
+                raise ValueError("Use an ordinary text conversation for goal rounds.")
+            goal = await asyncio.to_thread(store.control, action, objective)
+            self.conversation_goal_armed = goal["id"] if action in {"start", "resume"} else None
+        return format_conversation_goal(goal, armed=bool(goal and goal["id"] == self.conversation_goal_armed))
+
+    async def next_conversation_goal_round(self):
+        from wairu.sessions.conversation_goals import format_conversation_goal
+
+        armed = self.conversation_goal_armed
+        if armed is None:
+            return None
+        store = self._conversation_goal()
+        try:
+            round_ = await asyncio.to_thread(store.next_round, armed)
+            if round_ is not None:
+                return round_ if self.conversation_goal_armed == armed else None
+            goal = await asyncio.to_thread(store.read)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.conversation_goal_armed = None
+            self._recorded_notice(f"Conversation goal stopped: {exc}")
+            return None
+        if self.conversation_goal_armed == armed and (
+            goal is None or goal["id"] != armed or goal["phase"] not in {"active", "pending"}
+        ):
+            self.conversation_goal_armed = None
+            self._recorded_notice(format_conversation_goal(goal, armed=False))
+        return None
+
+    async def run_conversation_goal_round(self, selection):
+        if self.conversation_goal_armed != selection.goal_id:
+            return False
+        result = False
+        try:
+            result = await self._chat(selection.text, submission=selection)
+            return result
+        finally:
+            if not result:
+                self.conversation_goal_armed = None
 
     async def arm_goal(self, arguments):
         from wairu.sessions.foreground_goals import ForegroundGoalDriver

@@ -2605,6 +2605,94 @@ def _recorded_avui_terminal(workspace, monkeypatch):
     return terminal
 
 
+def test_installed_conversation_goal_pauses_resumes_and_waits_for_owner_review(tmp_path, monkeypatch):
+    from threading import Event
+
+    from benchmarks import replacement
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.conversation_goals import ConversationGoal
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed NEXT entry point")
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    first_inflight, release = Event(), Event()
+    objective = "Check the source and report the exact value"
+    (tmp_path / "answer.py").write_text("value = 17\n")
+
+    class GoalScript(Script):
+        def answer(self, body):
+            number = len(self.requests)
+            if number == 1:
+                assert objective in body["messages"][-1]["content"]
+                return "goal-read", "read_file_lines", {"path": "answer.py", "offset": 1, "limit": 1}
+            if number == 2:
+                def finish():
+                    assert any(row["role"] == "tool" and "value = 17" in row["content"]
+                               for row in body["messages"])
+                    first_inflight.set()
+                    assert release.wait(25)
+                    return "The source contains value 17. One more check remains."
+
+                return finish
+            assert objective in body["messages"][-1]["content"]
+            if number == 3:
+                return "The retained result still shows 17. I will summarize next."
+            assert number == 4 and "value = 17" in json.dumps(body["messages"])
+            return "The recorded source read verifies value 17.\nGOAL_READY_FOR_REVIEW"
+
+    with replacement.serve(script := GoalScript()) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", NO_PROXY="127.0.0.1")
+        journal = SessionJournal(tmp_path / "home/.local/share/wairu/journal")
+        goal = ConversationGoal(journal, str(tmp_path), "owner")
+        command = [str(entry), "--config", str(tmp_path / "wairu.toml"), "run", "--session", "owner",
+                   "--engine", "lite", "--tui-backend", "avui", "--record-turns"]
+        with Peer(command, env, tmp_path, 50, tmp_path / "goal-start.log") as peer:
+            try:
+                peer.terminal(b"Enter sends")
+                peer.send(f"/goal {objective}\r".encode())
+                assert first_inflight.wait(25)
+                peer.send(b"/goal pause\r")
+                peer.terminal("Conversation goal · paused".encode())
+                release.set()
+                peer.terminal(b"One more check remains.")
+                first = goal.read()
+                turn_id = first["turn"]
+                original = CodingReceipts(journal, str(tmp_path), turn_id, parent="owner")
+                while True:
+                    original.load()
+                    if original.closed:
+                        break
+                    assert peer.process.poll() is None and time.monotonic() < peer.deadline
+                    time.sleep(0.02)
+                assert first["state"] == "paused" and first["rounds"] == 1
+                peer.kill()
+            finally:
+                release.set()
+
+        with Peer(command, env, tmp_path, 50, tmp_path / "goal-resume.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/goal status\r")
+            peer.terminal("Conversation goal · paused".encode())
+            assert len(script.requests) == 2
+            peer.send(b"/goal resume\r")
+            peer.terminal(b"for your review")
+            snapshot = goal.read()
+            assert snapshot["phase"] == "review" and snapshot["rounds"] == 3
+            peer.send(b"/goal complete\r")
+            peer.terminal(b"completed")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    assert not script.failures and len(script.requests) == 4
+    assert goal.read()["state"] == "completed"
+    assert len(journal.streams(str(tmp_path), "coding")) == 3
+
+
 def test_avui_workspace_edit_permission_records_exact_edit_and_still_asks_for_shell(workspace, monkeypatch):
     terminal = _recorded_avui_terminal(workspace, monkeypatch)
     monkeypatch.chdir(workspace)

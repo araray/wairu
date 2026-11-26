@@ -6778,7 +6778,7 @@ message to the agent.
 |---------|---------|-------------|
 | `/help` | `/h`, `/?` | List available commands |
 | `/quit` | `/exit`, `/q` | Exit wairu |
-| `/goal [set <text>]` | `/g` | Show or set the current goal |
+| `/goal [OBJECTIVE]` | `/g` | Start or inspect a recorded conversation goal |
 | `/status [providers [INSTANCE]]` | `/s` | Session status and offline provider diagnostics |
 | `/clear` | `/cls` | Clear the screen |
 | `/history` | | Show conversation history |
@@ -6980,12 +6980,28 @@ for the current terminal. Use `/jobs read ID` for job output, and use the
 conversation's approval or question commands to respond to a waiting request.
 Tower activity in the main terminal also appears in this history.
 
-Sub-forms:
+### Keep working on a conversation goal
+
+In recorded Lite, type `/goal OBJECTIVE` to start working in the current
+checkout and conversation. For example, `/goal Fix the parser regression
+and run the relevant checks`. Wairu uses the active model, tools, and
+approval settings. It runs up to four ordinary recorded turns per run.
+In AVUI, it waits while you have a draft or a queued prompt to send.
+
+Use `/goal status` to inspect the objective and round count. In AVUI,
+`/goal pause` lets the current round settle and holds the next one. Closing
+Wairu saves the goal. Reopen the same conversation and use `/goal resume`
+to authorize up to four more rounds. Recover an interrupted turn through
+`/recovery` first. When the assistant says the work is ready, inspect its
+results and use `/goal complete` or `/goal resume`. Use `/goal cancel` to stop
+continuation while keeping the recorded conversation.
+
+The existing `/goal track` and `/goal run AT` commands support goals that
+require a pinned worktree verifier. `/goal set TEXT` retains its legacy behavior.
+
+### Other command forms
 
 ```
-/goal                     Show current goal
-/goal set <text>          Set a new goal
-
 /model                    Show current model
 /model <name>             Switch model
 /model auto               Toggle smart routing (needs [wairu.model_tiers])
