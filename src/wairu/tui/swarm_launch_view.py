@@ -4,6 +4,7 @@ import asyncio
 import re
 import sqlite3
 from functools import partial
+from pathlib import Path
 
 from avui.core import Visibility
 from avui.layout import Length
@@ -33,6 +34,8 @@ class SwarmLaunchView(Stack):
         self.model_overrides = {}
         self.role_overrides = {}
         self.profile_overrides = {}
+        self.worktree_overrides = {}
+        self.choosing_worktree = False
         self._router = self._keys = self._observer = None
         self.editor = AgentComposer(
             WidgetConfig("review-assignments", focusable=True, tab_index=1),
@@ -136,12 +139,17 @@ class SwarmLaunchView(Stack):
         labels = []
         for task, route in zip(self.worker_tasks, self._selected_models(self.worker_tasks), strict=True):
             role = self.role_overrides.get(task, self.launch.flags.role)
-            labels.append(f"{route or 'Choose model'} · {role.split('@', 1)[0] if role else 'No role'}")
+            if checkout := self.worktree_overrides.get(task):
+                detail = f"Writer · {Path(checkout['path']).name}"
+            else:
+                detail = role.split("@", 1)[0] if role else "Read-only"
+            labels.append(f"{route or 'Choose model'} · {detail}")
         return labels
 
     def _show_workers(self, selected=0):
         self.choice_worker = None
-        action = "Enter profile" if self.launch.reviewed_preset else "Enter model · F3 role"
+        self.choosing_worktree = False
+        action = "Enter profile" if self.launch.reviewed_preset else "Enter model · F3 role · F4 worktree"
         hint = f"{action} · Delete resets selection · Esc assignments"
         labels = [f"{index} · {worker} · {' '.join(task.split())[:90]}"
                   for index, (task, worker) in enumerate(zip(self.worker_tasks, self._worker_labels(), strict=True), 1)]
@@ -159,6 +167,8 @@ class SwarmLaunchView(Stack):
             self.roster.move_cursor(selected)
 
     def _choose_worker(self, index):
+        if self.task is not None:
+            return
         if self.saved_reviewers is not None:
             self._open_follow_editor(index)
         elif self.choice_worker is not None:
@@ -269,6 +279,9 @@ class SwarmLaunchView(Stack):
     def _open_roles(self, index):
         from wairu.sessions.swarm_roles import worker_catalog
 
+        if self.worker_tasks[index] in self.worktree_overrides:
+            self.roster_hint.set_text("Choose Read-only with F4 before assigning a review role.")
+            return
         runtime = getattr(self.launch.session, "_grimoire_runtime", None)
         try:
             roles = worker_catalog(runtime)
@@ -287,10 +300,42 @@ class SwarmLaunchView(Stack):
         self._show_options(f"Choose profile for worker {index + 1}", "Enter selects profile · Esc worker list",
                            [self._profile_label(profile) for profile in profiles])
 
+    def _open_worktrees(self, index):
+        self.roster_hint.set_text("Finding managed worktrees…")
+        self.task = asyncio.create_task(self._read_worktrees(index))
+
+    async def _read_worktrees(self, index):
+        try:
+            rows = await asyncio.to_thread(self.launch.available_worktrees)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.roster_hint.set_text(plain_output(str(exc)))
+        else:
+            task = self.worker_tasks[index]
+            used = {checkout["assignment"] for other in self.worker_tasks if other != task
+                    if (checkout := self.worktree_overrides.get(other))}
+            choices = [row for row in rows if row["assignment"] not in used]
+            self.choice_worker, self.choosing_worktree = index, True
+            self.choice_values = [None, *choices]
+            current = (self.worktree_overrides.get(task) or {}).get("assignment")
+            selected = next((i for i, row in enumerate(choices, 1) if row["assignment"] == current), 0)
+            labels = ["Read-only", *(
+                f"{Path(row['path']).name} · {row['assignment'][:8]} · {', '.join(row['owned_paths'])} · {row['path']}"
+                for row in choices
+            )]
+            hint = "Enter selects checkout · Esc worker list" if choices else "No clean unassigned worktrees · Esc worker list"
+            self._show_options(f"Choose worktree for worker {index + 1}", hint, labels, selected)
+        finally:
+            self.task = None
+
     def _apply_worker_choice(self, index):
         worker = self.choice_worker
         task = self.worker_tasks[worker]
-        if self.launch.reviewed_preset is not None:
+        if self.choosing_worktree:
+            if checkout := self.choice_values[index]:
+                self.worktree_overrides[task] = checkout
+            else:
+                self.worktree_overrides.pop(task, None)
+        elif self.launch.reviewed_preset is not None:
             self.profile_overrides[task] = self.choice_values[index]
         elif not self._set_role(task, index):
             return
@@ -331,7 +376,8 @@ class SwarmLaunchView(Stack):
     def _changed(self, _change):
         tasks = _assignments(self.editor.value)
         count = len(tasks)
-        selected = sum(task in self.model_overrides or task in self.role_overrides or task in self.profile_overrides
+        selected = sum(any(task in choices for choices in (self.model_overrides, self.role_overrides,
+                                                            self.profile_overrides, self.worktree_overrides))
                        for task in tasks)
         choices = f" · {selected} with worker choices" if selected else ""
         self.count.set_text(f"{count} {'assignment' if count == 1 else 'assignments'}{choices}")
@@ -365,10 +411,12 @@ class SwarmLaunchView(Stack):
             action = self._open_saved_reviewers
         elif key == "F5" and self.launch.reviewed_preset and not self.worker_tasks and self.task is None:
             action = self._reload_preset
-        elif (self.worker_tasks and self.model_picker is None and self.choice_worker is None
+        elif (self.worker_tasks and self.task is None and self.model_picker is None and self.choice_worker is None
               and isinstance(index := self.roster.cursor_key, int)):
             if key == "F3" and self.launch.reviewed_preset is None:
                 action = partial(self._open_roles, index)
+            elif key == "F4" and self.launch.reviewed_preset is None:
+                action = partial(self._open_worktrees, index)
             elif key == "Delete":
                 action = partial(self._reset_worker, index)
             else:
@@ -388,6 +436,7 @@ class SwarmLaunchView(Stack):
         self.model_overrides.pop(task, None)
         self.role_overrides.pop(task, None)
         self.profile_overrides.pop(task, None)
+        self.worktree_overrides.pop(task, None)
         self._show_workers(index)
 
     def _reload_preset(self):
@@ -443,8 +492,12 @@ class SwarmLaunchView(Stack):
                 if not all(models):
                     raise ValueError("Choose a model for each worker with F2.")
                 options["member_models"] = models
-            if any(task in self.role_overrides for task in tasks):
-                options["member_roles"] = [self.role_overrides.get(task, self.launch.flags.role) for task in tasks]
+            worktrees = [self.worktree_overrides.get(task) for task in tasks]
+            if any(worktrees):
+                options["reviewed_worktrees"] = worktrees
+            if any(worktrees) or any(task in self.role_overrides for task in tasks):
+                options["member_roles"] = [None if checkout else self.role_overrides.get(task, self.launch.flags.role)
+                                           for task, checkout in zip(tasks, worktrees, strict=True)]
             if any(task in self.profile_overrides for task in tasks):
                 options["member_workers"] = self._selected_profiles(tasks)
             report = await asyncio.to_thread(self.launch.queue, tasks, **options)

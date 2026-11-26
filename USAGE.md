@@ -5637,6 +5637,12 @@ same schedules and share the occurrence receipts.
 
 #### Give a swarm worker a writable worktree
 
+In AVUI, run `/swarm launch` and enter the assignments. Press **F2**, select
+the worker, then press **F4** to choose a clean unassigned managed checkout.
+The picker shows the checkout and its owned paths. Choose **Read-only** to
+remove the worktree grant. Press **Esc** to return to the draft and **Enter**
+to launch. Wairu checks the selected checkout again before queueing the job.
+
 To launch writers directly, create managed assignments with `wairu worktree
 create`, then put their IDs in `member_worktrees` in the JSON manifest. Use
 one entry per fresh item. For example, `"member_worktrees": [null, "ASSIGNMENT_ID"]`

@@ -36,6 +36,12 @@ WORKTREE_READS = frozenset({"read_file_lines"})
 WORKTREE_EDITS = frozenset({"patch_file", "edit_file"})
 
 
+def assigned_worktrees(db) -> set[str]:
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='swarm_worktree_owners'").fetchone():
+        return set()
+    return {row["assignment"] for row in db.execute("SELECT assignment FROM swarm_worktree_owners")}
+
+
 def _valid_checkpoint(checkpoint):
     return (
         isinstance(checkpoint, dict) and set(checkpoint) == {"version", "head", "content_sha256"}

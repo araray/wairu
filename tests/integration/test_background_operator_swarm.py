@@ -49,6 +49,92 @@ def _session_only_reviewer(monkeypatch, profile, journal, base, *, instance="dee
                            _swarm=SimpleNamespace(journal=journal))
 
 
+def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    origin, checkout = tmp_path / "origin", tmp_path / "writer-checkout"
+    origin.mkdir()
+    (origin / "source.txt").write_text("before\n")
+    replacement.git(origin, "init", "-q", "-b", "main")
+    replacement.git(origin, "add", ".")
+    replacement.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+
+    class GuidedWorktree(Script):
+        def answer(self, body):
+            messages = body["messages"]
+            tools = {row["function"]["name"] for row in body["tools"]}
+            if any("Inspect the origin" in row["content"] for row in messages if row["role"] == "user"):
+                assert "patch_file" not in tools
+                return "Verified read-only scope. GOAL_COMPLETE"
+            assert "patch_file" in tools
+            if replacement.native_feedback(messages, "apply"):
+                return "Edited my checkout. GOAL_COMPLETE"
+            if pair := replacement.native_feedback(messages, "read"):
+                return "apply", "patch_file", {
+                    "path": "source.txt", "old_string": "before", "new_string": "after",
+                    "expected_revision": json.loads(pair[-1][1])["revision"],
+                }
+            return "read", "read_file_lines", {"path": "source.txt"}
+
+    script = GuidedWorktree()
+    with replacement.serve(script) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1")
+        profile = tmp_path / "wairu.toml"
+        command = [str(entry), "--config", str(profile)]
+        created = subprocess.run(
+            [*command, "worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt"],
+            capture_output=True, check=True, cwd=origin, env=env, timeout=20,
+        )
+        assignment = json.loads(created.stdout)["assignment"]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        jobs = ProcessJobs(journal, origin, "owner")
+        command += ["run", "--engine", "lite", "--session", "owner", "--tui-backend", "avui",
+                    "--provider", "deepseek", "--model", replacement.MODEL]
+        with Peer(command, env, origin, 55, tmp_path / "worktree-draft.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/swarm launch\r")
+            peer.terminal(b"Launch review swarm")
+            peer.send(b"\x1b[200~Edit your assigned source\n\nInspect the origin\x1b[201~")
+            peer.terminal(b"Inspect the origin")
+            peer.send(b"\x1bOQ")  # F2
+            peer.terminal(b"Review swarm workers")
+            peer.send(b"\x1bOS")  # F4
+            peer.terminal(b"Choose worktree for worker 1")
+            peer.terminal(b"writer-checkout")
+            peer.send(b"\x1b[B\r")
+            peer.terminal(b"Writer \xc2\xb7 writer-checkout")
+            peer.send(b"\x1b")
+            peer.terminal(b"1 with worker choices")
+
+            (checkout / "source.txt").write_text("changed externally\n")
+            peer.send(b"\r")
+            peer.terminal(b"The selected worktree changed")
+            assert not jobs.list() and not script.requests
+            (checkout / "source.txt").write_text("before\n")
+            peer.send(b"\r")
+            peer.terminal(b"Background swarm")
+            [job] = jobs.list()
+            deadline = time.monotonic() + 30
+            while (finished := jobs.inspect(job["id"]))["state"] in ACTIVE_JOB_STATES:
+                assert time.monotonic() < deadline
+                time.sleep(.025)
+            assert finished["returncode"] == 0, jobs.read(job["id"], "stderr", 0, 4096)
+            writer, reviewer = read_swarm(journal, jobs.workspace, job["swarm_batch"])["members"]
+            assert writer["worktree"]["assignment"] == assignment and writer["state"] == "completed"
+            assert "worktree" not in reviewer and reviewer["state"] == "completed"
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    assert (checkout / "source.txt").read_text() == "after\n"
+    assert (origin / "source.txt").read_text() == "before\n" and not script.failures
+
+
 def test_avui_launch_mixes_fresh_and_saved_reviewers_and_fences_stale_drafts(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")

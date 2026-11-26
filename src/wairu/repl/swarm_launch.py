@@ -80,7 +80,7 @@ def _conversation_route(session) -> str | None:
 
 
 def _inline_submission(flags, default_route, tasks, continued, *, member_models=None, member_roles=None,
-                       reviewed_preset=None, member_workers=None):
+                       reviewed_preset=None, member_workers=None, member_worktrees=None):
     args = {"description": "Operator review", "prompt_template": "{{item}}", "items": list(tasks)}
     if continued:
         args["resume_agent_ids"] = continued
@@ -101,6 +101,8 @@ def _inline_submission(flags, default_route, tasks, continued, *, member_models=
         args["model"] = route
     if member_workers is not None:
         args["member_workers"] = member_workers
+    if member_worktrees is not None:
+        args["member_worktrees"] = member_worktrees
     preset = flags.preset
     if reviewed_preset is not None:
         preset = f"{reviewed_preset['name']}@{reviewed_preset['sha256']}"
@@ -222,6 +224,41 @@ class OperatorSwarmLaunch:
     def saved_reviewers(self):
         return recent_saved_reviewers(ProcessJobs(default_journal(), self.workspace, self.owner))
 
+    def available_worktrees(self):
+        """Find checkout grants a fresh writer can take in this repository."""
+        from wairu.sessions.swarm_worktrees import assigned_worktrees
+        from wairu.sessions.worktrees import Worktrees
+
+        manager = Worktrees(default_journal(), self.workspace)
+        rows = manager.list()
+        if not rows:
+            return []
+        with manager.journal.transaction() as db:
+            assigned = assigned_worktrees(db)
+        return [
+            {field: row[field] for field in ("assignment", "path", "branch", "base", "owned_paths")}
+            | {"common": str(manager.common)} for row in rows
+            if row["assignment"] not in assigned and row["state"] == "ready" and not row["dirty"]
+            and row["head"] == row["base"]
+        ]
+
+    def _check_draft_worktrees(self, worktrees):
+        from wairu.sessions.swarm_worktrees import assigned_worktrees
+        from wairu.sessions.worktrees import Worktrees
+
+        manager = Worktrees(default_journal(), self.workspace)
+        with manager.journal.transaction() as db:
+            assigned = assigned_worktrees(db)
+        for reviewed in worktrees:
+            if reviewed["assignment"] in assigned:
+                raise ValueError("The worktree already has a swarm assignment. Choose another with F4.")
+            try:
+                current = manager.bind_worker(reviewed["assignment"])
+            except (ValueError, OSError):
+                current = None
+            if current != reviewed:
+                raise ValueError("The selected worktree changed. Restore it or choose another with F4.")
+
     def select_reviewer(self, reviewer, instruction):
         worker = reviewer.pin["agent_id"]
         continued = {**self.continued, worker: instruction}
@@ -246,9 +283,11 @@ class OperatorSwarmLaunch:
         follow_reader_grants(jobs.session_journal, jobs.workspace, submission)
         return budget, submission
 
-    def queue(self, assignments=None, *, member_models=None, member_roles=None, member_workers=None) -> str:
+    def queue(self, assignments=None, *, member_models=None, member_roles=None, member_workers=None,
+              reviewed_worktrees=None) -> str:
         if (assignments is not None) != self.guided or (
-            not self.guided and any(value is not None for value in (member_models, member_roles, member_workers))
+            not self.guided and any(value is not None for value in (member_models, member_roles, member_workers,
+                                                                  reviewed_worktrees))
         ):
             raise ValueError(_LAUNCH_USAGE)
         path = None
@@ -263,6 +302,8 @@ class OperatorSwarmLaunch:
                 self.flags, self.default_route, tasks, self.continued,
                 member_models=member_models, member_roles=member_roles, member_workers=member_workers,
                 reviewed_preset=self.reviewed_preset,
+                member_worktrees=([row["assignment"] if row else None for row in reviewed_worktrees]
+                                  if reviewed_worktrees is not None else None),
             )
         jobs = ProcessJobs(default_journal(), self.workspace, self.owner)
         if args.get("resume_agent_ids"):
@@ -272,6 +313,8 @@ class OperatorSwarmLaunch:
             submission = OperatorSubmission.bind(jobs.workspace, self.request, args, budget)
 
         def preflight():
+            if reviewed_worktrees:
+                self._check_draft_worktrees([row for row in reviewed_worktrees if row is not None])
             preset = None
             if self.reviewed_preset is not None and "preset" in args:
                 preset = _configured_preset(self.config_path, self.workspace, args["preset"])
