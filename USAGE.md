@@ -1260,8 +1260,24 @@ conversation's selected model route. Pass `--model INSTANCE:MODEL` once for
 all tasks, or repeat it once per task in the same order. `--role ROLE` applies
 one Grimoire role to every task. `--preset NAME` selects a configured preset
 with its own model and role. Inline assignments are retained in the local job
-journal and limited to 16 KiB in total. Use a manifest for larger submissions
-or saved worker continuations.
+journal and limited to 16 KiB in total. Use a manifest for larger submissions.
+
+Add `--continue-worker WORKER "INSTRUCTION"` for each saved reviewer you want
+to include. Use the stable `agent_id` from the roster. The batch can also
+include fresh `--task` assignments. Continued reviewers appear first in the
+roster, keep their original histories and routes, and share their original
+reader scope and budget with the new batch. Model and role choices apply to
+fresh tasks.
+
+```text
+/swarm launch --continue-worker WORKER "Check whether your finding still applies" --task "Review the new regression test"
+/swarm launch --draft --continue-worker WORKER "Check whether your finding still applies"
+```
+
+In AVUI, `--draft` lets you add and configure fresh assignments before you
+queue the batch. If a saved reviewer advances while the draft is open, reopen
+the draft to use its latest settled result. A queued job also checks the saved
+positions again before dispatch.
 
 The launch uses the budget from an active `/swarm on --budget ID` grant,
 falling back to the conversation's workspace budget. Use `--budget ID` to

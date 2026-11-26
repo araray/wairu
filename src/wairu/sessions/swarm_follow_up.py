@@ -49,26 +49,59 @@ def _require_source(pin, expected):
         raise ValueError("The reviewer advanced. Refresh the roster and open its latest result before following up.")
 
 
-def bind_operator_follow(journal, workspace, args, request_id, *, expected=None):
-    """Bind a follow-up to the saved scope, or reopen an already admitted request."""
+def bind_operator_follow(journal, workspace, args, request_id, *, expected=None, expected_pins=None, budget=None):
+    """Bind saved reviewer heads for a follow-up or a mixed roster."""
     if request_id is not None:
         batch = OperatorSubmission.bind(workspace, request_id, args, None).batch
         if replay := operator_manifest(journal, workspace, batch):
             marker = replay["operator_submission"]
             pins = marker.get("source_pins", [])
             _require_source(pins[0] if len(pins) == 1 else None, expected)
-            budget = replay.get("budget_id")
-            return budget, OperatorSubmission.bind(
-                workspace, request_id, args, budget, readers=marker.get("readers"),
+            _require_pins(pins, expected_pins)
+            saved_budget = _original_budget([replay.get("budget_id")], budget)
+            return saved_budget, OperatorSubmission.bind(
+                workspace, request_id, args, saved_budget, readers=marker.get("readers"),
                 destinations=marker.get("destinations"), source_pins=marker.get("source_pins"),
             )
-    (agent,) = args["resume_agent_ids"]
-    marker, budget, worker, pin = _settled_reviewer(journal, workspace, agent)
-    _require_source(pin, expected)
-    if marker["version"] == 3:
-        grants = _bound_follow_up([(marker, budget, worker, pin)])
+    reviewers = [_settled_reviewer(journal, workspace, agent) for agent in args["resume_agent_ids"]]
+    pins = [row[3] for row in reviewers]
+    _require_source(pins[0] if len(pins) == 1 else None, expected)
+    _require_pins(pins, expected_pins)
+    budget = _original_budget([row[1] for row in reviewers], budget)
+    if not args.get("items") and all(row[0]["version"] == 3 for row in reviewers):
+        grants = _bound_follow_up(reviewers)
         return grants.budget, grants.submission(workspace, request_id, args)
-    return budget, OperatorSubmission.bind(workspace, request_id, args, budget, source_pins=[pin])
+    return budget, OperatorSubmission.bind(workspace, request_id, args, budget, source_pins=pins)
+
+
+def _require_pins(pins, expected):
+    if expected is not None and pins != expected:
+        raise ValueError("A reviewer advanced. Reopen the launch draft to review the current sources.")
+
+
+def _original_budget(budgets, selected):
+    original = budgets[0]
+    if any(original != other for other in budgets) or (selected is not None and selected != original):
+        raise ValueError("Use saved reviewers with the same original spending budget")
+    return original
+
+
+def follow_reader_grants(journal, workspace, submission):
+    """Recover the immutable reader policy from the exact pinned source batches."""
+    if submission.readers is not None or not submission.source_pins:
+        return submission.readers
+    policies = {}
+    for pin in submission.source_pins:
+        batch, _ = member_ref(pin["source_id"])
+        if batch not in policies:
+            opening = operator_manifest(journal, workspace, batch)
+            if opening is None:
+                raise ValueError("The saved reviewer source is unavailable")
+            policies[batch] = opening["policy"]["readers"]
+    original = next(iter(policies.values()))
+    if any(policy != original for policy in policies.values()):
+        raise ValueError("Use saved reviewers with the same original reader scope")
+    return original
 
 
 def _settled_reviewer(journal, workspace, agent, *, jobs=None):

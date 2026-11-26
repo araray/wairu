@@ -12,12 +12,14 @@ from llmcore.exceptions import LLMCoreError
 
 from wairu.sessions.journal import default_journal
 from wairu.sessions.operator_swarm_jobs import (
+    pinned_follow_routes,
     queue_operator_swarm,
     queue_swarm_follow,
     queue_swarm_retry,
     require_detached_credentials,
 )
 from wairu.sessions.process_jobs import ProcessJobs
+from wairu.sessions.swarm_follow_up import bind_operator_follow, follow_reader_grants
 from wairu.sessions.swarm_retry import parse_retry_options
 from wairu.sessions.swarm_submissions import (
     OperatorSubmission,
@@ -73,9 +75,13 @@ def _conversation_route(session) -> str | None:
     return None
 
 
-def _inline_submission(flags, default_route, tasks, *, member_models=None, member_roles=None,
+def _inline_submission(flags, default_route, tasks, continued, *, member_models=None, member_roles=None,
                        reviewed_preset=None, member_workers=None):
     args = {"description": "Operator review", "prompt_template": "{{item}}", "items": list(tasks)}
+    if continued:
+        args["resume_agent_ids"] = continued
+    if not tasks:
+        return validate_submission(args)
     if member_roles is not None:
         args["member_roles"] = member_roles
     elif flags.role is not None:
@@ -134,8 +140,9 @@ def retry_operator_swarm(arguments: str, *, owner: str, config_path, credential_
             f"Use /swarm status {batch} for progress or /jobs read {job} stderr for errors.")
 
 
-_LAUNCH_USAGE = ('Use /swarm launch --task "PROMPT" --task "PROMPT" [--model INSTANCE:MODEL ...] [--role ROLE], '
-                 'or /swarm launch --manifest PATH. Both accept --budget ID, --preset NAME and --request-id UUID.')
+_LAUNCH_USAGE = ('Use /swarm launch --task "PROMPT" [--task "PROMPT" ...], '
+                 'add --continue-worker WORKER "INSTRUCTION" to include saved reviewers, '
+                 'or use --manifest PATH. Use --draft in AVUI to write fresh assignments.')
 
 
 def _launch_flags(arguments):
@@ -144,12 +151,16 @@ def _launch_flags(arguments):
         parser.add_argument(flag)
     for flag in ("--task", "--model"):
         parser.add_argument(flag, action="append")
+    parser.add_argument("--continue-worker", action="append", nargs=2, default=[])
+    parser.add_argument("--draft", action="store_true")
     try:
         flags, rest = parser.parse_known_args(shlex.split(arguments))
     except argparse.ArgumentError as exc:
         raise ValueError(_LAUNCH_USAGE) from exc
     manifest_selected = flags.manifest is not None
-    if rest or (manifest_selected and (not flags.manifest or flags.task or flags.model or flags.role is not None)):
+    if rest or (flags.draft and (manifest_selected or flags.task)) or (manifest_selected and (
+        not flags.manifest or flags.task or flags.model or flags.role is not None or flags.continue_worker
+    )):
         raise ValueError(_LAUNCH_USAGE)
     if flags.preset is not None and (flags.model or flags.role is not None):
         raise ValueError("Choose a swarm preset or explicit model and role fields")
@@ -169,6 +180,10 @@ class OperatorSwarmLaunch:
         self.budget = self.flags.budget or inherited_budget
         self.session = session
         self.reviewed_preset = None
+        self.continued = dict(self.flags.continue_worker)
+        if len(self.continued) != len(self.flags.continue_worker):
+            raise ValueError("Choose each saved reviewer once")
+        self.reviewed_sources = None
 
     @classmethod
     def for_session(cls, session, arguments):
@@ -178,7 +193,7 @@ class OperatorSwarmLaunch:
 
     @property
     def guided(self):
-        return self.flags.manifest is None and self.flags.task is None
+        return self.flags.manifest is None and self.flags.task is None and (self.flags.draft or not self.continued)
 
     def models_for(self, count):
         if self.flags.model and len(self.flags.model) > 1:
@@ -190,6 +205,22 @@ class OperatorSwarmLaunch:
     def review_preset(self):
         if self.guided and self.flags.preset is not None:
             self.reviewed_preset = _configured_preset(self.config_path, self.workspace, self.flags.preset)
+
+    def review_sources(self):
+        if not self.continued:
+            return
+        jobs = ProcessJobs(default_journal(), self.workspace, self.owner)
+        args = _inline_submission(self.flags, self.default_route, (), self.continued)
+        self.budget, submission = self._bind_follow_up(jobs, args)
+        self.reviewed_sources = submission.source_pins
+
+    def _bind_follow_up(self, jobs, args):
+        budget, submission = bind_operator_follow(
+            jobs.session_journal, jobs.workspace, args, self.request, budget=self.flags.budget,
+            expected_pins=self.reviewed_sources,
+        )
+        follow_reader_grants(jobs.session_journal, jobs.workspace, submission)
+        return budget, submission
 
     def queue(self, assignments=None, *, member_models=None, member_roles=None, member_workers=None) -> str:
         if (assignments is not None) != self.guided or (
@@ -203,13 +234,18 @@ class OperatorSwarmLaunch:
                 raise ValueError("Choose a regular file for the swarm manifest.")
             args = read_submission(path, preset=self.flags.preset)
         else:
-            tasks = assignments if self.guided else self.flags.task
+            tasks = assignments if self.guided else self.flags.task or ()
             args = _inline_submission(
-                self.flags, self.default_route, tasks, member_models=member_models, member_roles=member_roles,
-                reviewed_preset=self.reviewed_preset, member_workers=member_workers,
+                self.flags, self.default_route, tasks, self.continued,
+                member_models=member_models, member_roles=member_roles, member_workers=member_workers,
+                reviewed_preset=self.reviewed_preset,
             )
         jobs = ProcessJobs(default_journal(), self.workspace, self.owner)
-        submission = OperatorSubmission.bind(jobs.workspace, self.request, args, self.budget)
+        if self.continued:
+            budget, submission = self._bind_follow_up(jobs, args)
+        else:
+            budget = self.budget
+            submission = OperatorSubmission.bind(jobs.workspace, self.request, args, budget)
 
         def preflight():
             preset = None
@@ -218,13 +254,15 @@ class OperatorSwarmLaunch:
                 profiles = {worker["name"] for worker in preset["workers"]}
                 if any(name not in profiles for name in args.get("member_workers", ())):
                     raise ValueError("Choose worker profiles from the reviewed preset.")
-            require_detached_credentials(self.session, lambda: _operator_route_grants(self.session, jobs, args, preset))
+            require_detached_credentials(self.session, lambda: _operator_route_grants(
+                self.session, jobs, args, preset, submission=submission,
+            ))
 
         receipt = queue_operator_swarm(
-            jobs, args, self.request, submission, config_path=self.config_path, budget=self.budget,
+            jobs, args, self.request, submission, config_path=self.config_path, budget=budget,
             path=path, preset=self.flags.preset, preflight=preflight,
         )
-        return _format_launch(receipt, budget=self.budget)
+        return _format_launch(receipt, budget=budget)
 
 
 def _configured_preset(path, workspace, selector):
@@ -241,7 +279,7 @@ def _configured_preset(path, workspace, selector):
     return resolve_swarm_preset(settings.get("swarm", {}), runtime, selector)
 
 
-def _operator_route_grants(session, jobs, args, compiled_preset=None):
+def _operator_route_grants(session, jobs, args, compiled_preset=None, *, submission=None):
     from wairu.config.resolver import resolve_config
     from wairu.sessions.swarm_submissions import continuation_routes, fresh_routes
 
@@ -264,7 +302,9 @@ def _operator_route_grants(session, jobs, args, compiled_preset=None):
             path, scope="cli", workspace=Path(jobs.workspace),
         ).values
         routes = fresh_routes(args.copy(), config)
-    return [*routes, *continuation_routes(jobs.session_journal, jobs.workspace, args.get("resume_agent_ids", {}))]
+    continued = (pinned_follow_routes(jobs.session_journal, jobs.workspace, submission) if submission and submission.source_pins
+                 else continuation_routes(jobs.session_journal, jobs.workspace, args.get("resume_agent_ids", {})))
+    return [*routes, *continued]
 
 
 def launch_operator_swarm(arguments: str, *, owner: str, config_path, inherited_budget: str | None,

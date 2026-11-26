@@ -71,10 +71,10 @@ def _swarm_argv(config_path, action):
     return [*argv, "swarm", action]
 
 
-def _saved_follow_routes(jobs, submission):
+def pinned_follow_routes(journal, workspace, submission):
     for pin in submission.source_pins or ():
         batch, ordinal = member_ref(pin["source_id"])
-        opening = operator_manifest(jobs.session_journal, jobs.workspace, batch)
+        opening = operator_manifest(journal, workspace, batch)
         if opening is None:
             raise ValueError("The reviewer source is unavailable")
         routes = manifest_routes(opening)
@@ -88,7 +88,7 @@ def queue_swarm_follow(jobs, worker, instruction, request, *, config_path, expec
     budget, submission = bind_operator_follow(jobs.session_journal, jobs.workspace, args, request, expected=expected)
 
     def preflight():
-        require_detached_credentials(credential_session, lambda: _saved_follow_routes(jobs, submission))
+        require_detached_credentials(credential_session, lambda: pinned_follow_routes(jobs.session_journal, jobs.workspace, submission))
 
     return queue_operator_swarm(jobs, args, request, submission, config_path=config_path, budget=budget,
                                 preflight=preflight)

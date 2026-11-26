@@ -1723,6 +1723,7 @@ class REPLCommandHandler:
             "[--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] "
             "[--route INSTANCE/MODEL|pool:NAME] [--role ROLE] | off\n"
             "/swarm presets [NAME] | roles [ID]\n"
+            '/swarm launch [--task "PROMPT"] [--continue-worker WORKER "INSTRUCTION"] [--draft]\n'
             "/swarm stop MEMBER | steer MEMBER TEXT | broadcast TEXT | address WORKER\n"
             "/swarm steer-worker WORKER TARGET GENERATION TEXT | wake-worker WORKER TARGET GENERATION TEXT\n"
             "/swarm revoke-peers GENERATION | revoke-peer-group ID | revoke-peer-wake GROUP GRANT\n"

@@ -10,6 +10,7 @@ import typer
 
 from wairu.cli.commands.swarm_board import app as board_app
 from wairu.sessions.journal import default_journal
+from wairu.sessions.operator_swarm_jobs import pinned_follow_routes
 from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.swarm_addresses import (
     inspect_worker_address,
@@ -19,7 +20,11 @@ from wairu.sessions.swarm_addresses import (
 from wairu.sessions.swarm_broadcast import broadcast_message, read_broadcast
 from wairu.sessions.swarm_continuations import WorkerAddress
 from wairu.sessions.swarm_control import request_member_stop, request_worker_stop
-from wairu.sessions.swarm_follow_up import bind_operator_follow, follow_arguments
+from wairu.sessions.swarm_follow_up import (
+    bind_operator_follow,
+    follow_arguments,
+    follow_reader_grants,
+)
 from wairu.sessions.swarm_inbox import read_message, submit_message
 from wairu.sessions.swarm_peer_groups import (
     create_peer_group,
@@ -148,8 +153,12 @@ def _submit_operator(ctx, journal, workspace, args, budget, request_id, *, expec
         routes, roles = [], []
         if selector is None:
             config = (ctx.obj or {}).get("early_config", {})
-            continued = (list(submission.destinations) if submission.destinations is not None
-                         else continuation_routes(journal, workspace, args.get("resume_agent_ids", {})))
+            if submission.destinations is not None:
+                continued = list(submission.destinations)
+            elif submission.source_pins:
+                continued = [route.grant for route in pinned_follow_routes(journal, workspace, submission)]
+            else:
+                continued = continuation_routes(journal, workspace, args.get("resume_agent_ids", {}))
             routes = [*fresh_routes(args, config), *continued]
             roles = [role for role in args.get("member_roles", [args.get("role")]) if role]
             if not roles:
@@ -165,7 +174,7 @@ def _submit_operator(ctx, journal, workspace, args, budget, request_id, *, expec
 
         result = asyncio.run(_coordinate_operator(
             ctx, journal, workspace, routes, budget, launch, roles=roles, preset_selector=selector,
-            reader_grants=submission.readers,
+            reader_grants=follow_reader_grants(journal, workspace, submission),
         ))
         if not operator_manifest(journal, workspace, submission.batch, submission=submission):
             raise ValueError(result.get("error", "Swarm submission was refused"))
@@ -197,8 +206,8 @@ def run_swarm(
             binding = {"batch": batch, "sha256": expected_submission}
             payload = ProcessJobs(journal, workspace, local_owner).swarm_input(local_job, binding=binding)
             args = validate_submission(payload)
-            if "resume_agent_ids" in args:
-                budget, submission = bind_operator_follow(journal, workspace, args, request_id)
+            if args.get("resume_agent_ids"):
+                budget, submission = bind_operator_follow(journal, workspace, args, request_id, budget=budget)
             else:
                 submission = OperatorSubmission.bind(workspace, request_id, args, budget)
             if submission.sha256 != expected_submission:

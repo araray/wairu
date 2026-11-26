@@ -41,9 +41,12 @@ class SwarmLaunchView(Stack):
         routes = launch.flags.model or [launch.default_route or "Choose with F2"]
         self.selection = Label(self._selection_text(routes))
         budget = f"Workspace budget {launch.budget}" if launch.budget else "No workspace budget selected"
+        guidance = "Separate at least two distinct reviewer assignments with a blank line."
+        if launch.continued:
+            guidance = f"Continuing {len(launch.continued)} saved · separate fresh assignments with a blank line."
         self.compose = Stack(
             Label("Launch review swarm"), self.selection, Label(plain_output(budget)),
-            Label("Separate at least two distinct reviewer assignments with a blank line."),
+            Label(guidance),
             self.count, self.editor, self.status, id="review-composer",
         )
         self.compose.set_tracks([*([Length.cells(1)] * 5), Length.fill(), Length.cells(1)])
@@ -81,8 +84,10 @@ class SwarmLaunchView(Stack):
         from wairu.plugins.swarm import MAX_MEMBERS
 
         tasks = _assignments(self.editor.value)
-        if not 2 <= len(tasks) <= MAX_MEMBERS or len(tasks) != len(set(tasks)):
-            self.status.set_text(f"Enter 2 to {MAX_MEMBERS} distinct assignments before choosing workers.")
+        minimum = 1 if self.launch.continued else 2
+        maximum = MAX_MEMBERS - len(self.launch.continued)
+        if not minimum <= len(tasks) <= maximum or len(tasks) != len(set(tasks)):
+            self.status.set_text(f"Enter {minimum} to {maximum} distinct fresh assignments before choosing workers.")
             return
         try:
             if self.launch.reviewed_preset is None:
@@ -307,7 +312,9 @@ class SwarmLaunchView(Stack):
             self._reject(done, "Wait for the current draft action.")
         elif self.editor.paste_region and self.editor.paste_region.transport_truncated:
             self._reject(done, "The terminal truncated the paste. Use a smaller draft or --manifest.")
-        elif len(tasks) < 2:
+        elif not tasks:
+            self._reject(done, "Enter a fresh assignment.")
+        elif len(tasks) < 2 and not self.launch.continued:
             self._reject(done, "Enter at least two assignments separated by a blank line.")
         else:
             self.status.set_text("Queueing review swarm…")

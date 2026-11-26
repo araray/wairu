@@ -49,6 +49,99 @@ def _session_only_reviewer(monkeypatch, profile, journal, base, *, instance="dee
                            _swarm=SimpleNamespace(journal=journal))
 
 
+def test_avui_launch_mixes_fresh_and_saved_reviewers_and_fences_stale_drafts(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    old_prompt, sibling_prompt = "Inspect original evidence", "Review the other path"
+    new_prompt, follow_prompt = "Review the fresh file", "Recheck your saved finding"
+    evidence, earlier = "ORIGINAL-EVIDENCE-51", "The saved reviewer found the evidence."
+    (tmp_path / "evidence.txt").write_text(evidence + "\n")
+
+    class MixedReview(Script):
+        def answer(self, body):
+            messages = body["messages"]
+            prompt = messages[-1]["content"] or ""
+            history = json.dumps(messages)
+            if prompt.endswith(old_prompt):
+                return "old-read", "read_file_lines", {"path": "evidence.txt", "offset": 1, "limit": 1}
+            if prompt.endswith(sibling_prompt):
+                return "Only the unrelated review. GOAL_COMPLETE"
+            if prompt.endswith(new_prompt):
+                assert evidence not in history and earlier not in history
+                return "Fresh reviewer completed. GOAL_COMPLETE"
+            if prompt.endswith(follow_prompt):
+                assert earlier in history and "Only the unrelated review" not in history
+                feedback = replacement.native_feedback(messages, "old-read")
+                assert len(feedback) == 2 and evidence in feedback[1][1]
+                return "Continued reviewer completed. GOAL_COMPLETE"
+            feedback = replacement.native_feedback(messages, "old-read")
+            assert len(feedback) == 2 and evidence in feedback[1][1]
+            return earlier + " GOAL_COMPLETE"
+
+    script = MixedReview()
+    with replacement.serve(script) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        profile = tmp_path / "wairu.toml"
+        prefix = ["--config", str(profile)]
+        manifest = tmp_path / "original.json"
+        manifest.write_text(json.dumps({
+            "description": "Original review", "prompt_template": "{{item}}", "items": [old_prompt, sibling_prompt],
+            "model": f"deepseek:{replacement.MODEL}",
+        }))
+        code, expired, output, error = replacement.invoke(
+            entry, [*prefix, "swarm", "run", "--manifest", str(manifest)], env, tmp_path, 25,
+        )
+        assert code == 0 and not expired, error.decode(errors="replace")
+        source = json.loads(output)["members"][0]["agent_id"]
+        workspace = str(tmp_path.resolve())
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        jobs = ProcessJobs(journal, workspace, "owner")
+        request = uuid4().hex
+        continuation = shlex.join(["--continue-worker", source, follow_prompt])
+        command = [str(entry), *prefix, "run", "--engine", "lite", "--session", "owner", "--record-turns",
+                   "--tui-backend", "avui", "--provider", "deepseek", "--model", replacement.MODEL]
+        with Peer(command, env, tmp_path, 65, tmp_path / "mixed-review.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(f"/swarm launch --draft {continuation} --request-id {request}\r".encode())
+            peer.terminal(b"Continuing 1 saved")
+            peer.send(f"{new_prompt}\r".encode())
+            peer.terminal(b"Background swarm")
+            [job] = jobs.list()
+            deadline = time.monotonic() + 30
+            while asyncio.run(wait_for_swarm(journal, jobs, job["id"], [1, 2], 10, mode="all"))["timed_out"]:
+                assert time.monotonic() < deadline, script.failures
+            roster = read_swarm(journal, workspace, job["swarm_batch"])
+            continued, fresh = roster["members"]
+            assert continued["agent_id"] == source and fresh["agent_id"] != source
+            assert "Continued reviewer completed" in continued["result"]["summary"]
+            assert "Fresh reviewer completed" in fresh["result"]["summary"]
+            [pin] = operator_manifest(journal, workspace, job["swarm_batch"])["operator_submission"]["source_pins"]
+            assert pin["source_id"] == source
+            inline = shlex.join(["--task", new_prompt, "--request-id", request])
+            peer.send(f"/swarm launch {continuation} {inline}\r".encode())
+            peer.terminal(b"is already admitted")
+
+            peer.send(f"/swarm launch --draft {continuation}\r".encode())
+            peer.terminal(b"Continuing 1 saved")
+            args = [*prefix, "swarm", "follow", source, follow_prompt]
+            code, expired, _, error = replacement.invoke(entry, args, env, tmp_path, 25)
+            assert code == 0 and not expired, error.decode(errors="replace")
+            peer.send(f"{new_prompt}\r".encode())
+            peer.terminal(b"A reviewer advanced")
+            assert [row["id"] for row in jobs.list()] == [job["id"]]
+            peer.send(b"\x1b")
+            peer.terminal(b"Enter sends")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+    assert not script.failures and len(script.requests) == 6
+
+
 @pytest.mark.parametrize("mode", ["manifest", "inline", "guided"])
 def test_avui_background_swarm_transfers_no_parent_context_and_survives_quit(tmp_path, monkeypatch, mode):
     pytest.importorskip("avui")
