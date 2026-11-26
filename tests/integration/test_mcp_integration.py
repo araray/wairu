@@ -293,8 +293,8 @@ class TestMCPEndToEnd:
         assert [json.loads(line) for line in calls.read_text().splitlines()] == [["disconnect", {}]]
         assert len(fixture.requests) == 2 and not fixture.failures
 
-    @pytest.mark.parametrize("committed", [True, False], ids=["settled", "unsettled"])
-    def test_oversized_native_result_reopens_without_reinvoking_mcp(self, tmp_path, committed):
+    @pytest.mark.parametrize("case", ["settled", "unsettled", "compact-inline"])
+    def test_oversized_native_result_reopens_without_reinvoking_mcp(self, tmp_path, case):
         from benchmarks import replacement
         from tests.integration.test_repl_route_picker import Script
         from wairu.host.client import connect_host
@@ -302,7 +302,9 @@ class TestMCPEndToEnd:
         from wairu.sessions.journal import SessionJournal
         from wairu.sessions.mcp_output import RecordedMCPOutputReader
 
-        content = {"document": "START é " + "l" * 12000 + "middle result ✅" + "r" * 12000 + " FINISH"}
+        inline = case == "compact-inline"
+        left, right = ("L " * 1300, "R " * 1300) if inline else ("l" * 12000, "r" * 12000)
+        content = {"document": "START é " + left + "middle result ✅" + right + " FINISH"}
         exact = json.dumps(content, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
         match = "middle result ✅".encode()
         page_at = exact.index(match)
@@ -327,8 +329,12 @@ class TestMCPEndToEnd:
                     return "document", source, {}
                 if feedback[-1]["tool_call_id"] == "document":
                     summary = json.loads(feedback[-1]["content"])
-                    assert summary["observed_bytes"] == summary["retained_bytes"] == len(exact)
-                    assert "START é" in summary["head"] and " FINISH" in summary["tail"]
+                    assert summary["retained_bytes"] == len(exact)
+                    if inline:
+                        assert summary["context_compacted"] is True and "START é" in summary["excerpt"]
+                    else:
+                        assert summary["observed_bytes"] == len(exact)
+                        assert "START é" in summary["head"] and " FINISH" in summary["tail"]
                     assert len(feedback[-1]["content"]) < 2000 and match.decode() not in feedback[-1]["content"]
                     assert "read_mcp_output" in definitions
                     return "page", "read_mcp_output", {"artifact_id": summary["artifact_id"],
@@ -343,11 +349,30 @@ import sys
 from wairu.cli.main import main
 from wairu.sessions.coding_receipts import CodingReceipts
 
-committed = sys.argv.pop(1) == 'settled'
+case = sys.argv.pop(1)
+if case == 'compact-inline':
+    from llmcore.memory.manager import MemoryManager
+    from llmcore.providers.deepseek_provider import DeepSeekProvider
+
+    async def window(self, adapter, model):
+        return 6000
+
+    async def count(self, messages, model=None):
+        return sum(len(m.content or '') * 3 if m.role == 'tool' else 16 for m in messages)
+
+    MemoryManager._get_precise_context_length = window
+    DeepSeekProvider.count_message_tokens = count
+    add = CodingReceipts.add
+    async def cut_after_projection(self, kind, key, **body):
+        await add(self, kind, key, **body)
+        if kind == 'feedback.compacted':
+            os._exit(75)
+    CodingReceipts.add = cut_after_projection
+
 add_call = CodingReceipts.add_call
 async def checkpoint(self, kind, step, wire_id, **body):
-    cutoff = kind == 'tool.result' and body['result']['tool_name'] == 'docs__document'
-    if cutoff and not committed:
+    cutoff = case != 'compact-inline' and kind == 'tool.result' and body['result']['tool_name'] == 'docs__document'
+    if cutoff and case == 'unsettled':
         os._exit(75)
     await add_call(self, kind, step, wire_id, **body)
     if cutoff:
@@ -369,7 +394,7 @@ main()
             flags = ["--provider", "deepseek", "--model", replacement.MODEL, "--allowed-tools", source,
                      "--output-format", "json"]
             code, timed_out, _, error = replacement.invoke(
-                sys.executable, ["-c", stop_at_commit, "settled" if committed else "unsettled",
+                sys.executable, ["-c", stop_at_commit, case,
                                  *root, *flags, "--record-turn", "-p", "Read the document."],
                 env, tmp_path, 45,
             )
@@ -379,7 +404,7 @@ main()
             [row] = journal.streams(str(tmp_path), "coding")
             turn = CodingReceipts(journal, str(tmp_path), row["id"])
             turn.load()
-            if not committed:
+            if case == "unsettled":
                 [published] = turn.output_directory.glob("*.bin")
                 assert not turn.status().get("tool_output")
                 with pytest.raises(ValueError, match="not linked"):
@@ -392,6 +417,11 @@ main()
                 assert calls.read_text().splitlines() == ["called"] and len(fixture.requests) == 1
                 return
             [artifact] = turn.status()["tool_output"]
+            if inline:
+                assert turn.rejections == {1: 1}
+                assert len(turn.compact_feedback[1]["document"]) < 640
+                [result] = turn.results.values()
+                assert result["result"]["result"] == content
             assert artifact["tool"] == source and artifact["stream"] == "mcp"
             identifier = artifact["artifact_id"]
             assert turn.read_output(identifier, page_at, len(match))[1] == match

@@ -7916,6 +7916,12 @@ expires after 24 hours. If the size limit or storage prevents retention, the
 feedback names the gap and keeps the excerpts. A reported tool error remains
 an error after projection.
 
+Successful inline results of at least 4 KiB can also keep a private copy. If
+llmcore confirms that required tool feedback exceeded the context window before
+sending a request, Wairu can retry with a shorter excerpt and a page reference
+to the verified JSON. This applies when the next request can use
+`read_mcp_output`. The recorded turn reuses the settled tool result on resume.
+
 The model can use `read_mcp_output` with an artifact ID, byte offset, and a
 limit up to 4 KiB. Each page verifies the bytes against the settled result.
 The reader checks that the original MCP tool and its catalog contract are

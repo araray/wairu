@@ -100,7 +100,9 @@ from wairu.sessions.editor_line_reader import (
     is_editor_line_reader,
 )
 from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR, build_post_tool_summary
-from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION, READ_MCP_OUTPUT, RecordedMCPOutputReader, retain_mcp_output
+from wairu.sessions.mcp_output import (
+    MCP_OUTPUT_VERSION, READ_MCP_OUTPUT, RecordedMCPOutputReader, compact_mcp_feedback, retain_mcp_output,
+)
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.journal import CoordinatorBusy, JournalConflict, contract_digest
 from wairu.sessions.live_response import (
@@ -2448,6 +2450,7 @@ class ToolDispatcher:
         output_reader = None if planning else self._output_reader(receipts, tool_entries)
         if output_reader:
             tool_entries.append((output_reader.definition(), None))
+        mcp_reader = None
         if receipts and not planning and receipts.opened.get("mcp_output") == MCP_OUTPUT_VERSION:
             mcp_sources = self._mcp_output_sources(tool_entries)
             if mcp_sources:
@@ -2461,8 +2464,8 @@ class ToolDispatcher:
                             and self._is_tool_allowed(READ_MCP_OUTPUT)
                             and source.has_current_tool_contract(name, record["source_contract"]))
 
-                mcp_output = RecordedMCPOutputReader(receipts, allowed_mcp_output)
-                tool_entries.append((mcp_output.tool_definition(mcp_output.read), None))
+                mcp_reader = RecordedMCPOutputReader(receipts, allowed_mcp_output)
+                tool_entries.append((mcp_reader.tool_definition(mcp_reader.read), None))
         if receipts and (profile := receipts.program_profile):
             from wairu.sessions.coding_program import (
                 CodingProgram,
@@ -2857,6 +2860,7 @@ class ToolDispatcher:
                                 tool.name == "read_file_lines" and "max_chars" in tool.parameters.get("properties", {})
                                 for tool in llmcore_tools or []
                             ),
+                            mcp_reader=mcp_reader if any(tool.name == READ_MCP_OUTPUT for tool in llmcore_tools or ()) else None,
                         )
                         if measure_context:
                             details = await read_live_context(self._llmcore, self._session_id)
@@ -3299,7 +3303,7 @@ class ToolDispatcher:
     async def _chat_recorded(
         self, receipts: CodingReceipts, step: int, request_text: str, system_prompt: str, options: dict[str, Any],
         *, output_reader: bool, file_reader: bool, runtime_digest: str, peer_input: dict | None = None,
-        tool_inventory: list[dict] | None = None, review_jobs=None,
+        tool_inventory: list[dict] | None = None, review_jobs=None, mcp_reader=None,
     ) -> Any:
         """Admit an exact request, using a smaller projection after a proved no-send."""
         from wairu.sessions.recorded_provider import record_provider_outcomes
@@ -3326,7 +3330,7 @@ class ToolDispatcher:
             if not projection and receipts.rejections.get(step) and options.get("required_tool_result_ids"):
                 projection = await asyncio.to_thread(
                     self._compact_recorded_feedback, receipts, step, options,
-                    output_reader=output_reader, file_reader=file_reader,
+                    output_reader=output_reader, file_reader=file_reader, mcp_reader=mcp_reader,
                 )
                 if projection:
                     await receipts.add("feedback.compacted", str(step), step=step, feedback=projection)
@@ -3380,7 +3384,7 @@ class ToolDispatcher:
                 if receipts.feedback_context_retry and input_options.get("required_tool_result_ids"):
                     compact_feedback = partial(
                         self._compact_recorded_feedback, receipts, step, input_options,
-                        output_reader=output_reader, file_reader=file_reader,
+                        output_reader=output_reader, file_reader=file_reader, mcp_reader=mcp_reader,
                     )
                 prepared_options = await recovery_options(
                     self._llmcore, receipts, step, request, input_options, compact_feedback=compact_feedback,
@@ -3839,7 +3843,7 @@ class ToolDispatcher:
 
     def _compact_recorded_feedback(
         self, receipts: CodingReceipts, step: int, options: dict[str, Any],
-        *, output_reader: bool, file_reader: bool,
+        *, output_reader: bool, file_reader: bool, mcp_reader=None,
     ) -> dict[str, str]:
         projected = {}
         for message in options["extra_messages"][1:]:
@@ -3847,6 +3851,16 @@ class ToolDispatcher:
             compact = None
             if saved.get("output_artifacts"):
                 compact = self._compact_shell_result(receipts, saved, output_reader=output_reader)
+            elif mcp_reader and (record := saved.get("mcp_output") or saved.get("mcp_inline_output")):
+                scope = {**record, "tool": saved["tool_name"]}
+                if mcp_reader.allowed(scope):
+                    try:
+                        read_artifact(receipts.output_directory, record, 0, 1)
+                    except (OSError, ValueError):
+                        pass
+                    else:
+                        if mcp_reader.allowed(scope):
+                            compact = compact_mcp_feedback(saved)
             elif file_reader and saved.get("file_page") is True:
                 page = compact_line_page(saved["result"])
                 if page is not None:
@@ -5176,6 +5190,7 @@ class ToolDispatcher:
                     and receipts.opened.get("mcp_output") == MCP_OUTPUT_VERSION):
                 exec_result = await asyncio.to_thread(
                     retain_mcp_output, receipts, call["name"], tool_def.handler.mcp_contract, exec_result,
+                    retain_inline=self._is_tool_allowed(READ_MCP_OUTPUT),
                 )
             if not planning_read:
                 await self._run_post_tool_hook(tool_def, exec_result)

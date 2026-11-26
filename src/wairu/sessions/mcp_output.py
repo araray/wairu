@@ -24,6 +24,7 @@ MCP_OUTPUT_VERSION = 1
 READ_MCP_OUTPUT = "read_mcp_output"
 MCP_INLINE_BYTES = 8192
 MCP_ARTIFACT_BYTES = 16 * 1024 * 1024
+MCP_FEEDBACK_RETAIN_BYTES = 4096
 _EXCERPT_BYTES = 512
 _HEX_32 = re.compile(r"[a-f0-9]{32}")
 _DIGEST = re.compile(r"[a-f0-9]{64}")
@@ -50,19 +51,21 @@ def _json_capture(value):
     return payload, observed, digest.hexdigest(), head.decode(errors="replace"), tail.decode(errors="replace")
 
 
-def retain_mcp_output(turn, tool, contract, execution):
+def retain_mcp_output(turn, tool, contract, execution, *, retain_inline=False):
     """Publish complete JSON or settle a bounded, explicitly incomplete result."""
     try:
         payload, observed, digest, head, tail = _json_capture(execution["result"])
     except (TypeError, ValueError, RecursionError):
         return {**execution, "result": {"error": "The MCP result could not be represented as JSON."}}
-    if observed <= MCP_INLINE_BYTES:
+    inline = observed <= MCP_INLINE_BYTES
+    ok = tool_outcome_ok(tool, execution)
+    if inline and (not retain_inline or observed < MCP_FEEDBACK_RETAIN_BYTES or not ok):
         return execution
     summary = {
         "format": "application/json", "observed_bytes": observed, "head": head, "tail": tail,
         "retained_bytes": 0, "sha256": digest, "truncated": True,
     }
-    if not tool_outcome_ok(tool, execution):
+    if not ok:
         summary["error"] = "The MCP tool reported an error. Review the saved excerpts or retained result."
     if payload is None:
         return {**execution, "result": {**summary, "gap": "size_limit"}}
@@ -74,7 +77,9 @@ def retain_mcp_output(turn, tool, contract, execution):
     try:
         publish_snapshot(turn.output_directory, artifact, payload, WorkspaceOutputQuota(turn.journal, turn.workspace))
     except (OSError, ValueError, sqlite3.Error):
-        return {**execution, "result": {**summary, "gap": "storage_unavailable"}}
+        return execution if inline else {**execution, "result": {**summary, "gap": "storage_unavailable"}}
+    if inline:
+        return {**execution, "mcp_inline_output": artifact}
     return {
         **execution, "mcp_output": artifact,
         "result": {**summary, "artifact_id": artifact["artifact_id"], "retained_bytes": artifact["retained_bytes"],
@@ -83,7 +88,7 @@ def retain_mcp_output(turn, tool, contract, execution):
     }
 
 
-def valid_mcp_output(record, summary):
+def _valid_mcp_record(record, minimum, maximum):
     return (
         isinstance(record, dict) and record.keys() == {
             "artifact_id", "sha256", "media_type", "observed_bytes", "retained_bytes", "expires_at", "source_contract",
@@ -92,14 +97,54 @@ def valid_mcp_output(record, summary):
         and all(isinstance(record[key], str) and _DIGEST.fullmatch(record[key]) is not None
                 for key in ("sha256", "source_contract"))
         and record["media_type"] == "application/json"
-        and type(record["retained_bytes"]) is int and MCP_INLINE_BYTES < record["retained_bytes"] <= MCP_ARTIFACT_BYTES
+        and type(record["retained_bytes"]) is int and minimum <= record["retained_bytes"] <= maximum
         and type(record["observed_bytes"]) is int and record["observed_bytes"] == record["retained_bytes"]
         and type(record["expires_at"]) is int and record["expires_at"] > 0
+    )
+
+
+def valid_mcp_output(record, summary):
+    return (
+        _valid_mcp_record(record, MCP_INLINE_BYTES + 1, MCP_ARTIFACT_BYTES)
         and isinstance(summary, dict) and summary.get("truncated") is True
         and summary.get("format") == record["media_type"]
         and all(summary.get(key) == record[key] for key in ("artifact_id", "observed_bytes", "retained_bytes", "sha256"))
         and all(isinstance(summary.get(key), str) and len(summary[key]) <= _EXCERPT_BYTES for key in ("head", "tail"))
     )
+
+
+def _inline_json(value):
+    text = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return text.encode("utf-8", errors="backslashreplace")
+
+
+def valid_mcp_inline_output(record, result):
+    if not _valid_mcp_record(record, MCP_FEEDBACK_RETAIN_BYTES, MCP_INLINE_BYTES):
+        return False
+    try:
+        payload = _inline_json(result)
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return record["retained_bytes"] == len(payload) and record["sha256"] == sha256(payload).hexdigest()
+
+
+def compact_mcp_feedback(result):
+    artifact = result.get("mcp_output") or result.get("mcp_inline_output")
+    if not artifact or not tool_outcome_ok(result["tool_name"], result):
+        return None
+    identifier = artifact["artifact_id"]
+    payload = result["result"]
+    excerpt = payload["head"] if "mcp_output" in result else _inline_json(payload).decode("utf-8")
+    compact = {
+        "artifact_id": identifier, "format": "application/json", "retained_bytes": artifact["retained_bytes"],
+        "sha256": artifact["sha256"], "context_compacted": True,
+        "excerpt": excerpt[:128],
+        "next_read": {"artifact_id": identifier, "offset": 0, "limit": 512},
+        "hint": "Read the settled JSON with read_mcp_output.",
+    }
+    if result.get("recovery") == "mcp_operator_observation":
+        compact["source"] = "operator_observation"
+    return json.dumps(compact, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 class RecordedMCPOutputReader:

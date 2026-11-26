@@ -33,7 +33,7 @@ from wairu.sessions.journal import (
     UninitializedJournal,
     contract_digest,
 )
-from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION, valid_mcp_output
+from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION, compact_mcp_feedback, valid_mcp_inline_output, valid_mcp_output
 from wairu.sessions.mcp_recovery import MCP_OWNER_RESULT, validate_mcp_owner_result
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, mutation_target_path
 from wairu.sessions.patch_undo import single_edit_undo_token
@@ -1390,16 +1390,21 @@ class CodingReceipts(JournalWriter):
             key = self.call_key(body.get("step"), result["call_id"])
             if "mcp_owner_result" in body or result.get("recovery") == MCP_OWNER_RESULT:
                 validate_mcp_owner_result(self, body, sequence)
-            if "mcp_output" in result and (
-                self.opened.get("mcp_output") != MCP_OUTPUT_VERSION or not self.step_scoped
-                or key not in self.effects or key in self.results or body.get("executed") is not True
-                or body.get("pending") is not None or result.get("success") is not True
-                or not any(call["id"] == result["call_id"] and call["name"] == result["tool_name"]
-                           for call in self.steps.get(body.get("step"), {}).get("calls", ()))
-                or not valid_mcp_output(result["mcp_output"], result.get("result"))
-                or self.effects[key].get("proof") != {"mcp_contract": result["mcp_output"]["source_contract"]}
-            ):
-                raise ValueError("MCP output does not match its settled tool result")
+            mcp_fields = result.keys() & {"mcp_output", "mcp_inline_output"}
+            if mcp_fields:
+                field = next(iter(mcp_fields))
+                check = valid_mcp_inline_output if field == "mcp_inline_output" else valid_mcp_output
+                artifact = result[field]
+                if (
+                    len(mcp_fields) != 1 or self.opened.get("mcp_output") != MCP_OUTPUT_VERSION or not self.step_scoped
+                    or key not in self.effects or key in self.results or body.get("executed") is not True
+                    or body.get("pending") is not None or result.get("success") is not True
+                    or not any(call["id"] == result["call_id"] and call["name"] == result["tool_name"]
+                               for call in self.steps.get(body.get("step"), {}).get("calls", ()))
+                    or not check(artifact, result.get("result"))
+                    or self.effects[key].get("proof") != {"mcp_contract": artifact["source_contract"]}
+                ):
+                    raise ValueError("MCP output does not match its settled tool result")
             if "provider_tool_usage" in body:
                 tool, _ = read_tool_usage(body)
                 if (not self.step_scoped or key not in self.effects or key in self.results or not any(
@@ -2062,6 +2067,7 @@ class CodingReceipts(JournalWriter):
             result = saved.get("result", {})
             if not isinstance(content, str) or not saved.get("executed") or not (
                 result.get("output_artifacts") or result.get("file_page") is True
+                or content == compact_mcp_feedback(result)
                 or content == compact_search_feedback(result)
             ):
                 return False
@@ -2406,7 +2412,7 @@ class CodingReceipts(JournalWriter):
             result = event["result"]
             if not event["executed"] or not result["success"]:
                 continue
-            if artifact := result.get("mcp_output"):
+            if artifact := result.get("mcp_output") or result.get("mcp_inline_output"):
                 yield self.result_sequences[key], {
                     **artifact, "stream": "mcp", "tool": result["tool_name"], "label": f"{result['tool_name']}.json",
                     "step": event.get("step"), "call_id": result["call_id"],

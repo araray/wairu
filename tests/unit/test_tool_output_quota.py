@@ -157,3 +157,30 @@ def test_oversized_mcp_error_settles_a_bounded_result_when_it_cannot_be_retained
     original = json.dumps(result["result"], ensure_ascii=False, separators=(",", ":")).encode()
     assert summary["sha256"] == hashlib.sha256(original).hexdigest()
     assert "artifact_id" not in summary and not list(turn.output_directory.glob("*.bin"))
+
+
+@pytest.mark.parametrize("enough_quota", [True, False])
+def test_mcp_inline_snapshot_preserves_the_first_feedback(tmp_path, monkeypatch, enough_quota):
+    from wairu.sessions import mcp_output
+
+    monkeypatch.setattr(artifacts, "ensure_output_reaper", lambda _root: None)
+    if not enough_quota:
+        monkeypatch.setattr(artifacts, "TURN_LIMIT", 4096)
+    turn = open_turn(SessionJournal(tmp_path / "journal"), tmp_path)
+    payload = {"document": "Original é " + "x" * 4300}
+    result = {"success": True, "tool_name": "notes__find", "result": payload}
+    with turn.claim():
+        saved = mcp_output.retain_mcp_output(turn, "notes__find", "a" * 64, result, retain_inline=True)
+
+    assert saved["result"] == payload
+    if not enough_quota:
+        assert saved == result and mcp_output.compact_mcp_feedback(saved) is None
+        return
+    record = saved["mcp_inline_output"]
+    assert mcp_output.valid_mcp_inline_output(record, payload)
+    assert not mcp_output.valid_mcp_inline_output(record, {"document": payload["document"].replace("Original", "Modified")})
+    preview = json.loads(mcp_output.compact_mcp_feedback(saved))
+    assert preview["next_read"]["artifact_id"] == record["artifact_id"]
+    assert len(preview["excerpt"]) <= 128 and preview["context_compacted"] is True
+    data = artifacts.read_artifact(turn.output_directory, record, 0, record["retained_bytes"])
+    assert json.loads(data) == payload and data.decode().startswith(preview["excerpt"])
