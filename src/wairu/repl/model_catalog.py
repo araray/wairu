@@ -158,13 +158,14 @@ async def invalidate_catalog(session, name):
 
 
 def _catalog_config(session, client):
+    client = client if client is not None else getattr(session, "_llmcore", None)
+    if client is not None:
+        return client.config
+
     from llmcore.api import LLMCore
 
     from wairu.config import llmcore_config_path
 
-    client = client if client is not None else getattr(session, "_llmcore", None)
-    if client is not None:
-        return client.config
     return LLMCore.load_config(llmcore_config_path(session.config_path))
 
 
