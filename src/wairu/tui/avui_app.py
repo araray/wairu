@@ -202,6 +202,7 @@ class WairuAvui:
         self.managed_jobs = None
         self.task_browser = None
         self.swarm_comparison = None
+        self.swarm_history = None
         self.swarm_roster = None
         self.swarm_roster_watch: asyncio.Task | None = None
         self.session_browser = None
@@ -1408,7 +1409,8 @@ class WairuAvui:
                                                 self.swarm_board, self.job_output, self.managed_jobs, self.session_browser,
                                                 self.route_picker, self.side_chat, self.tower_batches, self.task_browser,
                                                 self.settings_view, self.recovery_view, self.council_retry_view, self.rewind_view,
-                                                self.swarm_launch_view, self.swarm_comparison, self.swarm_roster))
+                                                self.swarm_launch_view, self.swarm_comparison, self.swarm_history,
+                                                self.swarm_roster))
 
     def _draft_files(self):
         from wairu.workspace_instructions import instruction_scope
@@ -2602,15 +2604,18 @@ class WairuAvui:
         read_scope = getattr(getattr(self.session, "_swarm", None), "active_batch_scope", None)
         return read_scope() if callable(read_scope) else None
 
-    async def _open_swarm_roster(self, args="", *, scope=None):
+    async def _open_swarm_roster(self, args="", *, scope=None, history=None):
         from wairu.repl.commands import _escape_terminal_controls
         from wairu.tui.swarm_inspector import SwarmInspector
 
         try:
             tokens = shlex.split(args)
             if len(tokens) > 1:
-                raise ValueError("Use /swarm watch [BATCH]")
+                raise ValueError("Use /swarm watch [BATCH|history]")
             active = self._active_swarm_scope()
+            if (tokens and tokens[0].casefold() == "history") or (not tokens and scope is None and active is None):
+                await self._open_swarm_history(active)
+                return
             if tokens:
                 batch = UUID(tokens[0]).hex
                 scope = active if active is not None and active[2] == batch else (
@@ -2618,20 +2623,47 @@ class WairuAvui:
                 )
             if scope is None:
                 scope = active
-            if scope is None:
-                raise ValueError("No active swarm. Use /swarm watch BATCH to inspect a saved batch.")
             owner = self.session._swarm if scope == active else None
-            view = SwarmInspector(*scope, close=self._close_swarm_roster, owner=owner)
+            view = SwarmInspector(*scope, close=self._close_swarm_roster, owner=owner,
+                                  close_label="Esc history" if history is not None else "Esc chat")
             await view._update()
-            if self._closing:
+            if self._closing or (history is not None and self.swarm_history is not history):
                 return
-            self._mount_view(view.surface, view.graph.tree_view)
+            self._mount_view(view.surface, view.graph.tree_view, covered=history)
             self.swarm_roster = view
             watch = self.swarm_roster_watch = asyncio.create_task(view.follow_in_owner())
             self.member_actions.add(watch)
             watch.add_done_callback(self.member_actions.discard)
         except (OSError, ValueError, sqlite3.Error) as exc:
-            self._show_report(_escape_terminal_controls(str(exc)), TranscriptStatus.FAILED)
+            message = _escape_terminal_controls(str(exc))
+            if history is not None and self.swarm_history is history:
+                history.hint.set_text(message)
+            elif history is None:
+                self._show_report(message, TranscriptStatus.FAILED)
+
+    async def _open_swarm_history(self, active):
+        from wairu.sessions.swarm_view import read_swarm_batch_page
+        from wairu.tui.swarm_history import SwarmHistory
+
+        journal, workspace = active[:2] if active else (default_journal(), str(Path.cwd().resolve()))
+        page = await asyncio.to_thread(read_swarm_batch_page, journal, workspace)
+        if not self._closing:
+            view = SwarmHistory(journal, workspace, page, self._select_swarm_history, self._close_swarm_history)
+            self._mount_view(view, view.selection)
+            self.swarm_history = view
+
+    def _select_swarm_history(self, view, batch):
+        if self.swarm_history is view and (self.inspection is None or self.inspection.done()):
+            scope = view.journal, view.workspace, batch
+            self.inspection = asyncio.create_task(self._open_swarm_roster(scope=scope, history=view))
+
+    def _close_swarm_history(self, view):
+        asyncio.get_running_loop().call_soon(self._finish_swarm_history, view)
+
+    def _finish_swarm_history(self, view):
+        if self.swarm_history is view and self.swarm_roster is None and self.surface.tree is not None:
+            self.swarm_history = None
+            self._unmount_view(view)
 
     def _close_swarm_roster(self, view):
         if self.swarm_roster is view:
@@ -2640,7 +2672,15 @@ class WairuAvui:
                 self.swarm_roster_watch.cancel()
                 self.swarm_roster_watch = None
             if view.surface.tree is not None:
-                self._unmount_view(view.surface)
+                history = self.swarm_history
+                if history is None:
+                    self._unmount_view(view.surface)
+                else:
+                    tree = self.surface.tree
+                    tree.unmount(view.surface.identifier)
+                    self.surface.set_tracks([Length.cells(0)] * 3 + [Length.fill()])
+                    history.set_visibility(Visibility.VISIBLE)
+                    tree.focus_manager.request_focus(history.selection, "swarm-history-return")
 
     async def _inspect_swarm_usage(self, args: str) -> None:
         from wairu.sessions.swarm_usage import format_swarm_usage, swarm_usage_command

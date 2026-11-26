@@ -1157,8 +1157,11 @@ stop the highlighted worker, or use Space to mark several workers first.
 When the batch supports steering, highlight one queued or running worker and
 press `m`, type a follow-up instruction, and press Enter to queue it for that
 worker's current generation.
-`/swarm watch BATCH` opens a saved batch for inspection. `/swarm off` closes
-new admissions. Switching engine or attaching
+When no swarm is active, `/swarm watch` opens this workspace's saved batches.
+Use `/swarm watch history` to browse while another swarm runs, or `/swarm watch
+BATCH` to open a saved roster by ID. Select a batch by description and press
+Enter. Esc returns to the same place in history. `/swarm off` closes new
+admissions. Switching engine or attaching
 to another session clears the setting. The journal records local review progress
 across restarts.
 

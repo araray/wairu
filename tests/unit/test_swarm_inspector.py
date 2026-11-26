@@ -16,7 +16,14 @@ from wairu.host.service import HostService
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 from wairu.sessions.swarm_retry import batch_retries
-from wairu.sessions.swarm_view import format_swarm_progress, project_swarm_view, read_swarm_roster
+from wairu.sessions.swarm_view import (
+    SWARM_BATCH_PAGE_SIZE,
+    format_swarm_progress,
+    project_swarm_view,
+    read_swarm_batch_page,
+    read_swarm_roster,
+    swarm_batch_label,
+)
 from wairu.subagents import SubagentResult
 from wairu.tui.swarm_inspector import SwarmInspector
 
@@ -29,6 +36,28 @@ def test_progress_keeps_settled_siblings_and_counts_only_current_worker_activity
         {"state": "saved tool request", "generation": 2},
     ]}
     assert format_swarm_progress(roster) == "Swarm g2 · 1/4 completed · 1 running · 1 queued · 1 unconfirmed"
+
+
+def test_batch_history_is_workspace_scoped_and_paginates_equal_timestamps(tmp_path):
+    journal = SessionJournal(tmp_path)
+    assert read_swarm_batch_page(journal, "workspace") == []
+    assert not journal.path.exists()
+    batches = [f"{index:032x}" for index in range(SWARM_BATCH_PAGE_SIZE + 2)]
+    for batch in batches:
+        journal.append(stream=batch, workspace="workspace", parent="parent", category="swarm", expected_tail=0,
+                       command="open", kind="batch.opened", body={"description": "Review\nworkspace", "items": ["x"]})
+    journal.append(stream="foreign", workspace="elsewhere", parent="parent", category="swarm", expected_tail=0,
+                   command="open", kind="batch.opened", body={"description": "Foreign", "items": ["y"]})
+    journal.append(stream=batches[-1], workspace="workspace", parent="parent", category="swarm", expected_tail=1,
+                   command="close", kind="batch.closed", body={"state": "completed"})
+    with journal.transaction(write=True) as db:
+        db.execute("UPDATE streams SET created='2026-01-01T00:00:00Z'")
+    first = read_swarm_batch_page(journal, "workspace")
+    assert [row["id"] for row in first] == batches[:SWARM_BATCH_PAGE_SIZE + 1]
+    anchor = first[SWARM_BATCH_PAGE_SIZE - 1]
+    second = read_swarm_batch_page(journal, "workspace", (anchor["created"], anchor["id"]))
+    assert [row["id"] for row in second] == batches[SWARM_BATCH_PAGE_SIZE:]
+    assert "Review workspace · 1 worker · completed" in swarm_batch_label(second[-1])
 
 
 def test_full_batch_keeps_selected_worker_across_generation_change_and_history_rollover(tmp_path):

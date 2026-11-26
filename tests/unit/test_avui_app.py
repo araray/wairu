@@ -1753,7 +1753,7 @@ asyncio.run(WairuAvui(ReviewSession()).run())
     )
 
 
-@pytest.mark.parametrize("action", ["timeline", "lineage", "watch"])
+@pytest.mark.parametrize("action", ["timeline", "lineage", "watch", "history"])
 def test_real_terminal_reads_swarm_timeline_during_pending_approval(tmp_path, action):
     import os
     import sys
@@ -1767,6 +1767,14 @@ def test_real_terminal_reads_swarm_timeline_during_pending_approval(tmp_path, ac
                    expected_tail=0, command="open", kind="batch.opened",
                    body={"version": 1, "items": ["private task"], "session_id": "original-session",
                          "description": "Recorded review"})
+    if action == "history":
+        from wairu.sessions.swarm_view import SWARM_BATCH_PAGE_SIZE
+
+        for index in range(SWARM_BATCH_PAGE_SIZE):
+            journal.append(stream=f"{index:032x}", workspace=str(tmp_path), parent="another-session", category="swarm",
+                           expected_tail=0, command="open", kind="batch.opened",
+                           body={"version": 1, "items": ["later task"], "session_id": "another-session",
+                                 "description": f"Newer review {index + 1}"})
     program = """import asyncio
 from tests.unit.test_avui_app import ReviewSession
 from wairu.tui.avui_app import WairuAvui
@@ -1774,16 +1782,28 @@ from wairu.tui.avui_app import WairuAvui
 asyncio.run(WairuAvui(ReviewSession()).run())
 """
     selector = batch if action == "watch" else f"{batch}/1" if action == "lineage" else f"{batch} --member 1"
+    command = "/swarm watch" if action == "history" else f"/swarm {action} {selector}"
     heading = b"Original assignment" if action == "lineage" else b"Roster admitted"
     actions = [
         (b"Enter sends", b"review edit\r"),
-        (b"/allow 1", f"/swarm {action} {selector}\r".encode()),
-        *([(b"Read-only roster", b"\x1b")] if action == "watch" else [
-            (heading, b"\x1b[F\x1b[A\r"), (b"No recorded worker turn receipts", b"\x1b"),
-        ]),
+        (b"/allow 1", (command + "\r").encode()),
+    ]
+    if action == "history":
+        actions.extend([
+            ((b"Swarm history", b"Newer review"), b"\x1b[F\x1b[A\r"),
+            (b"Recorded review", b"\r"),
+            ((b"Read-only roster", b"Esc history"), b"\x1b"),
+            ((b"Swarm history", b"Enter opens roster"), b"\x1b[B\r"),
+            (b"Newer review", b"\x1b"),
+        ])
+    elif action == "watch":
+        actions.append((b"Read-only roster", b"\x1b"))
+    else:
+        actions.extend([(heading, b"\x1b[F\x1b[A\r"), (b"No recorded worker turn receipts", b"\x1b")])
+    actions.extend([
         (b"/allow 1", b"/allow 1\r"),
         (b"Approved.", b"/quit\r"),
-    ]
+    ])
     run_terminal_case(
         [sys.executable, "-c", program], {**os.environ, "TERM": "xterm-256color", "HOME": str(home)},
         actions, cwd=tmp_path, dimensions=(24, 80), line_input=False,

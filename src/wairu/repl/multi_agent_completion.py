@@ -93,6 +93,8 @@ def multi_agent_completions(session, command, suffix):
     action, *completed = tokens
     if action == "presets":
         options = _preset_options(session, command) if not completed or (command == "council" and completed == ["--forget"]) else []
+    elif (command, action) == ("swarm", "watch"):
+        options = [] if completed else [("history", "Browse saved rosters in this workspace")]
     elif (command, action) in {("swarm", "launch"), ("council", "run")}:
         if command == "swarm":
             from wairu.repl.swarm_launch import LAUNCH_OPTIONS

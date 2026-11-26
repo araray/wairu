@@ -162,12 +162,13 @@ class _WorkerResultView(Stack):
 
 class SwarmInspector(AgentTaskActionService):
     def __init__(self, journal: SessionJournal | None, workspace: str, batch: str, *, socket_path=None, backend=None,
-                 close=None, owner=None):
+                 close=None, owner=None, close_label="Esc chat"):
         self.journal = journal
         self.workspace = workspace
         self.batch = batch
         self.connection = SwarmConnection(socket_path, workspace) if socket_path is not None else None
         self.embedded_close = close
+        self.close_label = close_label
         self.owner = owner
         self._service = HostService(journal, workspace, read_only=close is not None) if self.connection is None else None
         self.eligible: dict[str, tuple[int, int]] = {}
@@ -1240,7 +1241,7 @@ class SwarmInspector(AgentTaskActionService):
                 navigation.append("wairu swarm stop")
         elif self.connection is not None or self.embedded_close is not None:
             navigation.insert(0, "Read-only roster")
-        navigation.append("Esc chat" if self.embedded_close is not None else "Ctrl+Q Quit")
+        navigation.append(self.close_label if self.embedded_close is not None else "Ctrl+Q Quit")
         self.graph_hint.set_text(" · ".join(navigation))
         shortcuts = ["o Result"] if SWARM_RESULT_READ in optional else []
         if SWARM_LIVE in optional:

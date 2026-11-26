@@ -47,7 +47,12 @@ from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.spending import BudgetLedger, format_budget_choice, format_usd
 from wairu.sessions.swarm_reads import inspect_read_evidence, read_confirmation_label, read_receipts
 from wairu.sessions.swarm_routes import guarded_pool_names
-from wairu.sessions.swarm_view import parse_worker_result_selector
+from wairu.sessions.swarm_view import (
+    SWARM_BATCH_PAGE_SIZE,
+    parse_worker_result_selector,
+    read_swarm_batch_page,
+    swarm_batch_label,
+)
 from wairu.tui.worker_read_view import format_worker_read
 
 _READS_PER_PAGE = 20
@@ -606,24 +611,27 @@ class CouncilPicker:
         scope = f"Worker {edit['member']} · generation {edit['generation']} · result #{edit['receipt']} · {edit['state']}"
         self.menu("Recorded worker edit", [("Back to brief", self.brief)], details=f"{scope}\n\n{edit['diff']}")
 
-    def choose_swarm_batch(self, select):
+    def choose_swarm_batch(self, select, before=None):
         self.menu("Loading recent swarms", [])
-        self.pending = asyncio.create_task(self.load_swarm_batches(select))
+        self.pending = asyncio.create_task(self.load_swarm_batches(select, before))
 
-    async def load_swarm_batches(self, select):
+    async def load_swarm_batches(self, select, before):
         try:
-            batches = await asyncio.to_thread(default_journal().streams, str(Path.cwd().resolve()), "swarm", limit=30)
-        except FileNotFoundError:
-            batches = []
-        except Exception as exc:
+            page = await asyncio.to_thread(read_swarm_batch_page, default_journal(), str(Path.cwd().resolve()), before)
+        except (ValueError, OSError, sqlite3.Error) as exc:
             self.brief()
             self.hint.set_text(str(exc))
             return
+        batches = page[:SWARM_BATCH_PAGE_SIZE]
         choices = [
-            (f"{batch['created'][:16].replace('T', ' ')} · {batch['id']}", partial(select, batch["id"]))
-            for batch in batches
+            (swarm_batch_label(row, full_id=True), partial(select, row["id"])) for row in batches
         ]
-        self.menu("Recent swarms" if batches else "No recorded swarms", [*choices, ("Back to brief", self.brief)])
+        if len(page) > len(batches):
+            next_page = batches[-1]["created"], batches[-1]["id"]
+            choices.append(("Older swarms", partial(self.choose_swarm_batch, select, next_page)))
+        if before is not None:
+            choices.append(("Newest swarms", partial(self.choose_swarm_batch, select)))
+        self.menu("Saved swarms" if batches else "No recorded swarms", [*choices, ("Back to brief", self.brief)])
 
     def select_read_batch(self, batch):
         self.read_batch = batch

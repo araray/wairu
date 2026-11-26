@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
-from wairu.sessions.journal import JournalWriter, default_journal
+from wairu.sessions.journal import JournalWriter, UninitializedJournal, default_journal
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_peer_groups import read_peer_group
 from wairu.sessions.swarm_receipts import read_swarm
@@ -27,6 +27,43 @@ SWARM_RESULT_READ = "swarm.result.page"
 _RESULT_SCHEMA = "wairu.swarm.result.page.v1"
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _RESULT_PAGE_CHARS = 1800
+SWARM_BATCH_PAGE_SIZE = 24
+
+
+def read_swarm_batch_page(journal, workspace: str, before: tuple[str, str] | None = None) -> list[dict]:
+    """List saved admissions in one checkout without replaying worker results."""
+    params = [workspace]
+    older = ""
+    if before is not None:
+        created, batch = before
+        older = "AND (s.created < ? OR (s.created = ? AND s.id > ?))"
+        params.extend((created, created, batch))
+    try:
+        with journal.transaction() as db:
+            rows = db.execute(f"""
+                SELECT s.id, s.created,
+                       substr(json_extract(opening.body,'$.description'),1,256) AS description,
+                       json_array_length(opening.body,'$.items') AS members,
+                       CASE WHEN latest.kind='batch.closed' THEN json_extract(latest.body,'$.state') END AS settled
+                FROM streams s
+                JOIN events opening ON opening.stream=s.id AND opening.seq=1 AND opening.kind='batch.opened'
+                JOIN events latest ON latest.stream=s.id AND latest.seq=s.tail
+                WHERE s.workspace=? AND s.category='swarm' {older}
+                ORDER BY s.created DESC,s.id LIMIT ?
+            """, (*params, SWARM_BATCH_PAGE_SIZE + 1)).fetchall()
+    except (FileNotFoundError, UninitializedJournal):
+        return []
+    return [dict(row) for row in rows]
+
+
+def swarm_batch_label(row: dict, *, full_id: bool = False) -> str:
+    description = clip_swarm_text(" ".join(str(row["description"] or "Review swarm").split()), 40)
+    state = clip_swarm_text(str(row["settled"] or "unsettled"), 16)
+    members = row["members"] or 0
+    count = "1 worker" if members == 1 else f"{members} workers"
+    if full_id:
+        return f"{description} · {row['id']} · {count} · {state}"
+    return f"{description} · {count} · {state} · {row['id'][:8]}"
 
 
 
