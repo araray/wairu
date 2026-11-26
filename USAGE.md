@@ -1313,6 +1313,9 @@ snapshots, or omit `--follow` for one snapshot. The preview keeps up to 32 KiB
 of visible text from one admitted attempt. It omits model reasoning and tool
 payloads. It stays in memory and ends when the worker settles or the selected
 generation ends.
+Between responses, the live view shows how many tool calls in the current
+step have started or settled. The JSON snapshot includes the worker turn and
+proposal receipt so you can identify the exact round.
 Buffered workers provide their saved results through `swarm result`.
 
 In the swarm roster, press **d** on a saved result, select another reviewer,

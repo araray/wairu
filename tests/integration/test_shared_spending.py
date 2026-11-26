@@ -1125,9 +1125,10 @@ async def test_guarded_swarm_worker_sends_its_selected_effort(pinned_routes, mon
         await client.close()
 
 
-async def test_live_guarded_swarm_worker_preview_is_scoped_and_volatile(pinned_routes):
+async def test_live_guarded_swarm_worker_preview_is_scoped_and_volatile(pinned_routes, monkeypatch):
     import os
     import sys
+    from threading import Event
 
     from llmcore.api import LLMCore
 
@@ -1141,12 +1142,32 @@ async def test_live_guarded_swarm_worker_preview_is_scoped_and_volatile(pinned_r
         pytest.skip("requires local peer credentials and guarded native streams")
     config, calls = pinned_routes
     entered, release = asyncio.Event(), asyncio.Event()
+    reading, release_read = Event(), Event()
     calls.stream_workers = True
-    calls.hold_worker_stream = ("live preview", entered, release)
+    (config.parent / "private-source.txt").write_text("private fixture content\n")
+    read_page = FilesPlugin._read_line_page
+
+    def read_file(files, path, *args):
+        if path == "private-source.txt":
+            reading.set()
+            assert release_read.wait(30)
+        return read_page(files, path, *args)
+
+    monkeypatch.setattr(FilesPlugin, "_read_line_page", read_file)
 
     async def reply(request, message):
-        if request["messages"][-1]["content"].endswith("live preview"):
-            return {**message, "content": "<think>Private draft</think>A live finding."}
+        last = request["messages"][-1]
+        feedback = [row["content"] for row in request["messages"] if row["role"] == "tool"]
+        if feedback:
+            assert json.loads(feedback[-1])["lines"] == ["1|private fixture content"]
+            calls.hold_worker_stream = (last["content"], entered, release)
+            return {**message, "content": "<think>Private draft</think>A live finding.\nGOAL_COMPLETE"}
+        if last["content"].endswith("live preview"):
+            return {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "inspect", "type": "function", "function": {
+                    "name": "read_file_lines", "arguments": json.dumps({"path": "private-source.txt", "limit": 1}),
+                },
+            }]}
         return message
 
     calls.scripted_reply = reply
@@ -1161,15 +1182,42 @@ async def test_live_guarded_swarm_worker_preview_is_scoped_and_volatile(pinned_r
         job = asyncio.create_task(swarm.execute("agent_swarm", {
             "description": "Live judgment", "prompt_template": "Review {{item}}", "items": ["live preview", "sibling"],
         }))
-        await asyncio.wait_for(entered.wait(), timeout=12)
+        assert await asyncio.to_thread(reading.wait, 12)
         [record] = journal.streams(workspace, "swarm", limit=2)
         batch = record["id"]
         service = HostService(journal, workspace, read_only=True)
         target = {"batch_id": batch, "member": 1, "generation": 1}
         assert SWARM_LIVE in service.capabilities
+        waiting = await asyncio.to_thread(service.call, SWARM_LIVE, target)
+        assert waiting["state"] == "waiting" and "text" not in waiting
+        activity = waiting["activity"]
+        assert activity["phase"] == "tools" and activity["step"] == 0
+        assert (activity["calls"], activity["started"], activity["settled"]) == (1, 1, 0)
+        assert activity["proposal_seq"] < activity["through_seq"]
+        assert "private-source.txt" not in json.dumps(waiting)
+        stale = await asyncio.to_thread(service.call, SWARM_LIVE, {**target, "generation": 2})
+        assert stale["state"] == "generation_changed" and "activity" not in stale
+        assert await asyncio.to_thread(cli, ["swarm", "live", batch, "1"]) == waiting
+
+        env = {**os.environ, "TERM": "xterm-256color"}
+        companion = f"""
+import asyncio
+from wairu.sessions.journal import default_journal
+from wairu.tui.swarm_inspector import SwarmInspector
+asyncio.run(SwarmInspector(default_journal(), {workspace!r}, {batch!r}).run())
+"""
+
+        await asyncio.to_thread(
+            run_terminal_case, [sys.executable, "-c", companion], env, [
+                (b"L Live", b"\x1b[BL"), (b"0/1 tool calls settled", b"\x11"),
+            ], cwd=workspace, line_input=False, dimensions=(24, 80),
+        )
+        release_read.set()
+        await asyncio.wait_for(entered.wait(), timeout=12)
         report = await asyncio.to_thread(service.call, SWARM_LIVE, target)
-        assert report["state"] == "streaming" and report["text"] == "A live finding."
+        assert report["state"] == "streaming" and report["text"].strip() == "A live finding."
         assert report["batch_id"] == batch and report["offset"] == 0
+        assert report["turn_id"] == activity["turn_id"] and report["attempt_seq"] > activity["through_seq"]
         assert await asyncio.to_thread(cli, ["swarm", "live", batch, "1"]) == report
         stale = await asyncio.to_thread(service.call, SWARM_LIVE, {**target, "generation": 2})
         assert stale["state"] == "generation_changed" and "text" not in stale
@@ -1178,13 +1226,6 @@ async def test_live_guarded_swarm_worker_preview_is_scoped_and_volatile(pinned_r
         with pytest.raises(HostError) as foreign:
             await asyncio.to_thread(HostService(journal, "/foreign").call, SWARM_LIVE, target)
         assert foreign.value.error["code"] == "not_found"
-        env = {**os.environ, "TERM": "xterm-256color"}
-        companion = f"""
-import asyncio
-from wairu.sessions.journal import default_journal
-from wairu.tui.swarm_inspector import SwarmInspector
-asyncio.run(SwarmInspector(default_journal(), {workspace!r}, {batch!r}).run())
-"""
         owner = """
 import asyncio
 from tests.unit.test_avui_app import ReviewSession
@@ -1208,6 +1249,7 @@ asyncio.run(WairuAvui(ReviewSession()).run())
         assert settled["state"] == "ended" and "text" not in settled
         assert not list(journal.path.parent.glob("*live*"))
     finally:
+        release_read.set()
         release.set()
         if job is not None and not job.done():
             job.cancel()

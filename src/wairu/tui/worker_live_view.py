@@ -37,7 +37,7 @@ class WorkerLiveDialog(Dialog):
             return True
         title = f"Worker {member} · live response"
         self.set_title(title)
-        self.set_body(title)
+        self.set_body("Live response and tool progress. Use the arrow keys to scroll.")
         self.preview.set_text(_LABELS["waiting"])
         if not self.open():
             return False
@@ -65,11 +65,17 @@ class WorkerLiveDialog(Dialog):
                         (state != "generation_changed" and report.get("generation") != generation)):
                     raise ValueError("Live response identity changed")
                 if state == "streaming":
-                    text = plain_output(report["text"]) or _LABELS["waiting"]
+                    text = plain_output(report["text"]).rstrip("\r\n") or _LABELS["waiting"]
                     if report["offset"]:
                         text = "Earlier live text omitted\n\n" + text
                 else:
                     text = _LABELS[state]
+                    activity = report.get("activity") if state == "waiting" else None
+                    if activity and activity["phase"] == "tools":
+                        text = (f"{activity['settled']}/{activity['calls']} tool calls settled"
+                                f" · {activity['started']} started")
+                    elif activity and activity["phase"] == "model_request":
+                        text = "Model request admitted · waiting for visible response…"
             except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
                 state, text = "unavailable", "Live preview unavailable. Retrying while this view is open."
             if text != previous:
