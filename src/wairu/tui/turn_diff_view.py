@@ -9,14 +9,17 @@ from avui.widgets import Label, Stack, TextView, TextWrap
 
 from wairu.host.job_access import plain_output
 from wairu.sessions.turn_diff import format_turn_diff
+from wairu.sessions.turn_undo import format_turn_undo
 from wairu.tui.trace_browser import TraceEntryList
 
 
 class TurnDiffView(Stack):
-    def __init__(self, report, workspace, read, close):
+    def __init__(self, report, workspace, read, close, *, undo=None):
         self.workspace, self.read, self.close = workspace, read, close
         self.report = report
-        self.router = self.key_handler = self.pending = None
+        self.undo = undo
+        self.undo_report = self.router = self.pending = None
+        self.key_handlers = []
         self.list = TraceEntryList(self._activate, identifier="turn-diff-operations")
         self.detail = TextView(WidgetConfig("turn-diff-preview", focusable=True, tab_index=2))
         self.detail.set_selectable(True)
@@ -38,21 +41,36 @@ class TurnDiffView(Stack):
     def on_mount(self):
         super().on_mount()
         self.router = self.tree.router
-        self.key_handler = self.router.add_handler(self, "input.key.pressed", self._key, capture=True)
+        self.key_handlers = [
+            self.router.add_handler(self, kind, self._key, capture=True)
+            for kind in ("input.key.pressed", "input.text")
+        ]
 
     def on_unmount(self):
-        if self.key_handler is not None:
-            self.router.remove_handler(self.key_handler)
-            self.key_handler = self.router = None
+        for handler in self.key_handlers:
+            self.router.remove_handler(handler)
+        self.key_handlers.clear()
+        self.router = None
         if self.pending is not None:
             self.pending.cancel()
         super().on_unmount()
 
     def _key(self, context):
-        key = context.event.payload.get("key")
+        key = context.event.payload.get("text" if context.event.type == "input.text" else "key")
         if key in {"Esc", "Escape"}:
-            asyncio.get_running_loop().call_soon(self.close, self)
-        elif key in {"Left", "Right"}:
+            if not self._busy():
+                if self.undo_report is not None:
+                    self._render(self.report)
+                else:
+                    asyncio.get_running_loop().call_soon(self.close, self)
+        elif key == "u" and self._undo_available():
+            if not self._busy():
+                self.pending = asyncio.create_task(self._load_undo())
+        elif key == "a" and self.undo_report is not None:
+            if self.undo_report["state"] == "ready" and not self._busy():
+                self.hint.set_text("Restoring the selected patch…")
+                self.pending = asyncio.create_task(self._load_undo(self.undo_report["digest"]))
+        elif key in {"Left", "Right"} and self.undo_report is None:
             current = self.report["selected"]
             page = current["page"] + (1 if key == "Right" else -1)
             if 1 <= page <= current["page_count"]:
@@ -66,8 +84,11 @@ class TurnDiffView(Stack):
     def _activate(self, key):
         return self._start(int(key), 1)
 
+    def _busy(self):
+        return self.pending is not None and not self.pending.done()
+
     def _start(self, operation, page):
-        if self.pending is not None and not self.pending.done():
+        if self._busy():
             return False
         self.pending = asyncio.create_task(self._load(operation, page))
         return True
@@ -80,8 +101,26 @@ class TurnDiffView(Stack):
         else:
             self._render(report)
 
+    def _undo_available(self):
+        selected = self.report["selected"]
+        return self.undo is not None and selected["recorded_patch"] and selected["result_sequence"] is not None
+
+    async def _load_undo(self, expected=None):
+        try:
+            report = await self.undo(operation=self.report["selected"]["operation"], expected=expected)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            self.hint.set_text(plain_output(str(exc)))
+        else:
+            self.undo_report = report
+            self.detail.set_text(plain_output(format_turn_undo(report)))
+            self.detail.scroll_to_line(0)
+            self.hint.set_text("a applies undo · Esc diff" if report["state"] == "ready" else "u refreshes · Esc diff")
+            self.tree.focus_manager.request_focus(self.detail, "undo-preview")
+
     def _render(self, report):
+        self.undo_report = None
         self.report = report
         self.detail.set_text(format_turn_diff(report, self.workspace, inventory=False))
         self.detail.scroll_to_line(0)
-        self.hint.set_text("Enter selects · Tab to diff · ←/→ pages · Esc chat")
+        undo = " · u undo preview" if self._undo_available() else ""
+        self.hint.set_text(f"Enter selects · Tab to diff · ←/→ pages{undo} · Esc chat")

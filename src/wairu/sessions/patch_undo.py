@@ -9,6 +9,7 @@ from threading import Event
 from uuid import UUID, uuid5
 
 from wairu.plugins.patch_files import PreparedFile, apply_prepared_files, inspect_patch_files
+from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.journal import (
     JournalWriter,
     SessionJournal,
@@ -68,7 +69,7 @@ class PatchUndo:
         except (FileNotFoundError, UninitializedJournal):
             return None
 
-    def reverse(self, token: str, resolve) -> tuple[tuple[PreparedFile, ...], dict]:
+    def inverse_plan(self, token: str, resolve, *, approved=None) -> tuple[PreparedFile, ...]:
         with self.journal.transaction() as db:
             tables = {row["name"] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             rows = []
@@ -83,6 +84,8 @@ class PatchUndo:
                     WHERE workspace=? AND token=? ORDER BY ordinal""", (self.workspace, token)).fetchall()
         if not rows:
             raise ValueError("The patch undo entry is no longer available")
+        if approved is not None:
+            self._check_images(rows, approved)
         move_sources = {row["move_to"]: Path(row["path"]) for row in rows if row["move_to"] is not None}
         inverse = [PreparedFile(Path(row["path"]), row["post_image"], row["pre_image"], row["post_mode"],
                                 installed_mode=row["pre_mode"] if row["post_image"] is None else None,
@@ -91,7 +94,30 @@ class PatchUndo:
         for edit in plan:
             if resolve(str(edit.path), write=True) != edit.path:
                 raise ValueError(f"The patch target path changed: {edit.path}")
+        return plan
 
+    @staticmethod
+    def _check_images(rows, approved):
+        if len(rows) != len(approved):
+            raise ValueError("Saved undo targets differ from the approved patch")
+        for row, original in zip(rows, approved, strict=True):
+            pre, post = row["pre_image"], row["post_image"]
+            before = "absent" if pre is None else byte_revision(pre)
+            after = "absent" if post is None else byte_revision(post)
+            if (row["path"], before, after, row["pre_mode"], row["move_to"]) != (
+                original["path"], original["before"], original["after"], original["mode"], original.get("move_to"),
+            ):
+                raise ValueError("Saved undo images differ from the approved patch")
+            mode = row["post_mode"]
+            expected = original.get("post_mode", original["mode"])
+            if ((post is None and mode is not None)
+                    or (post is not None and (type(mode) is not int or not 0 <= mode <= 0o7777
+                                              or (expected is not None and mode != expected)))):
+                raise ValueError("Saved undo permissions differ from the approved patch")
+
+    def reverse(self, token: str, resolve, *, plan=None) -> tuple[tuple[PreparedFile, ...], dict]:
+        if plan is None:
+            plan = self.inverse_plan(token, resolve)
         # The stable reverse name lets a retry discard matching staged copies
         # from a stopped undo while leaving forward staging in its own namespace.
         reverse_token = uuid5(UUID(hex=token), "undo").hex

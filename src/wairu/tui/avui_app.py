@@ -2396,7 +2396,9 @@ class WairuAvui:
                 self._show_report(format_turn_diff(report, workspace))
                 return
             read = partial(read_turn_diff, default_journal(), str(workspace), report["turn_id"], parent=parent)
-            view = TurnDiffView(report, workspace, read, self._close_turn_diff)
+            undo = getattr(getattr(self.session, "_tool_dispatcher", None), "undo_patch_at", None)
+            view = TurnDiffView(report, workspace, read, self._close_turn_diff,
+                                undo=partial(undo, report["turn_id"]) if callable(undo) else None)
             self._mount_view(view, view.list)
             self.turn_diff_view = view
         except (OSError, ValueError, sqlite3.Error) as exc:

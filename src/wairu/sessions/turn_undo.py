@@ -1,0 +1,109 @@
+"""Preview and reverse one exact recorded local patch."""
+
+from __future__ import annotations
+
+import re
+import shlex
+from pathlib import Path
+from uuid import UUID
+
+from wairu.plugins.patch_files import inspect_patch_files
+from wairu.sessions.batch_patch import PATCH_FILES
+from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.journal import contract_digest
+from wairu.sessions.mutation_preview import workspace_patch_diff
+from wairu.sessions.patch_undo import PatchUndo
+from wairu.sessions.turn_diff import recorded_file_edits
+
+_HASH = re.compile(r"[0-9a-f]{64}")
+_PATH_STATES = {
+    "before": "can restore",
+    "after": "already original",
+    "diverged": "changed since the patch",
+}
+
+
+def parse_turn_undo(args: str) -> tuple[str, dict]:
+    fields = shlex.split(args)
+    options = dict(zip(fields[1::2], fields[2::2], strict=False))
+    if not fields or len(fields) != 1 + 2 * len(options) or options.keys() - {"--operation", "--apply"}:
+        raise ValueError("Use /undo TURN [--operation N] [--apply DIGEST]")
+    try:
+        turn_id = UUID(fields[0]).hex
+        operation = int(options["--operation"]) if "--operation" in options else None
+        if operation is not None and operation < 1:
+            raise ValueError
+    except ValueError:
+        raise ValueError("Use a full turn ID and a positive operation number") from None
+    expected = options.get("--apply")
+    if expected is not None and not _HASH.fullmatch(expected):
+        raise ValueError("Use the digest from the undo preview")
+    return turn_id, {"operation": operation, "expected": expected}
+
+
+def _bound_patch(journal, workspace, turn_id, operation):
+    turn = CodingReceipts(journal, str(workspace), turn_id)
+    turn.load()
+    edits = recorded_file_edits(turn)
+    selected = len(edits) if operation is None else operation
+    if not 1 <= selected <= len(edits):
+        raise ValueError("No edit at that operation number")
+    step, call = edits[selected - 1]
+    key = turn.call_key(step, call["id"])
+    proof = (turn.effects.get(key, {}).get("proof") or {}).get("patch_files")
+    if call["name"] != PATCH_FILES or proof is None:
+        raise ValueError("Select a recorded local patch_files operation with saved undo images")
+    if key not in turn.results:
+        raise ValueError("Settle the interrupted patch before undoing it")
+    return proof, {"turn": turn.id, "operation": selected, "effect": turn.effect_sequences[key],
+                   "result": turn.result_sequences[key]}
+
+
+def _prepare(store, proof, source, resolve):
+    plan = store.inverse_plan(proof["token"], resolve, approved=proof["files"])
+    observed = inspect_patch_files([edit.receipt() for edit in plan], None, resolve)
+    digest = contract_digest({"source": source, "files": observed})
+    return plan, {
+        **source, "digest": digest,
+        "state": "conflict" if any(row["state"] == "diverged" for row in observed) else "ready",
+        "files": [{"path": row["path"], "state": _PATH_STATES[row["state"]]} for row in observed],
+    }
+
+
+def undo_recorded_patch(journal, workspace: Path, turn_id: str, resolve, *, operation=None, expected=None) -> dict:
+    """Observe the exact inverse, or recheck and apply it under the patch writer lease."""
+    proof, source = _bound_patch(journal, workspace, UUID(turn_id).hex, operation)
+    store = PatchUndo(journal, workspace)
+    if expected is None:
+        plan, report = _prepare(store, proof, source, resolve)
+    else:
+        with store.claim():
+            plan, report = _prepare(store, proof, source, resolve)
+            if report["digest"] != expected:
+                report["state"] = "changed"
+            elif report["state"] == "ready":
+                _, result = store.reverse(proof["token"], resolve, plan=plan)
+                report["state"] = "applied" if result["status"] == "applied" else "stopped"
+                report["files"] = [
+                    {"path": row["path"], "state": _PATH_STATES[row["state"]]} for row in result["files"]
+                ]
+    if report["state"] != "applied":
+        report["diff"] = workspace_patch_diff(plan, workspace)
+    return report
+
+
+def format_turn_undo(report: dict) -> str:
+    messages = {
+        "ready": "Exact post-images can be restored.",
+        "conflict": "A patch target changed. Review the saved inverse before merging.",
+        "changed": "The file observations changed since preview. Run the preview again.",
+        "stopped": "Undo stopped before all paths were restored. Preview the current file states.",
+        "applied": "Restored the selected patch.",
+    }
+    lines = [f"Undo · turn {report['turn']} · operation {report['operation']}", messages[report["state"]]]
+    lines.extend(f"{row['path']} · {row['state']}" for row in report["files"])
+    if diff := report.get("diff"):
+        lines.extend(("", "Reverse diff", diff.rstrip("\n")))
+    if report["state"] == "ready":
+        lines.append(f"/undo {report['turn']} --operation {report['operation']} --apply {report['digest']}")
+    return "\n".join(lines)

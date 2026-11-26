@@ -2169,9 +2169,10 @@ class REPLCommandHandler:
 
     @command(
         "undo",
+        options=("--operation", "--apply"),
         help=(
-            "Revert the most recent file mutation\n"
-            "Restores a reviewed patch or the most recent single-file snapshot."
+            "Revert the most recent file mutation, or preview an exact recorded patch\n"
+            "/undo TURN [--operation N] [--apply DIGEST]"
         ),
     )
     async def _cmd_undo(self, args: str) -> bool:
@@ -2181,6 +2182,19 @@ class REPLCommandHandler:
             console.print("[yellow]Undo not available — tool calling is not initialized[/yellow]")
             return True
         dispatcher = getattr(self.session, "_tool_dispatcher", None)
+        if args.strip():
+            from wairu.sessions.turn_undo import format_turn_undo, parse_turn_undo
+
+            try:
+                turn_id, options = parse_turn_undo(args)
+                if dispatcher is None:
+                    raise ValueError("Local patch undo is unavailable in the current session")
+                report = await dispatcher.undo_patch_at(turn_id, **options)
+            except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                console.print(Text(_escape_terminal_controls(str(exc)), style="yellow"))
+            else:
+                console.print(Text(_escape_terminal_controls(format_turn_undo(report))), soft_wrap=True)
+            return True
         result = await dispatcher.undo_last() if dispatcher else await asyncio.to_thread(undo.undo_last)
         message = ("✓ " if result.ok else "") + result.message
         console.print(Text(_escape_terminal_controls(message), style="green" if result.ok else "yellow"))

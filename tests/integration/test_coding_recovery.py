@@ -1523,8 +1523,15 @@ def write_patch_group(workspace, states, *, denied=False):
 
 @pytest.mark.parametrize("denied", [False, True], ids=["approved", "denied"])
 def test_native_patch_binds_all_files_to_one_approval(workspace, denied):
+    from threading import Event
+    from uuid import uuid4
+
+    from wairu.plugins.patch_files import prepare_files
+    from wairu.plugins.text_edits import byte_revision
+    from wairu.plugins.workspace import resolve_workspace_path
     from wairu.sessions.patch_undo import PatchUndo
     from wairu.sessions.turn_diff import read_turn_diff
+    from wairu.sessions.turn_undo import undo_recorded_patch
 
     write_patch_group(workspace, ["after", "after"], denied=denied)
     flags = ["--record-turn", "-p", PROMPT]
@@ -1541,6 +1548,30 @@ def test_native_patch_binds_all_files_to_one_approval(workspace, denied):
     report = read_turn_diff(turn.journal, str(workspace), turn.id)["selected"]
     assert report["state"] == ("denied" if denied else "applied")
     assert report["reviewed_diff"] == approval["diff"] and "+value = 2" in report["reviewed_diff"]
+    if not denied:
+        store = PatchUndo(turn.journal, workspace)
+
+        def resolve(path, *, write):
+            return resolve_workspace_path(path, [str(workspace)])
+
+        latest = uuid4().hex
+        other = workspace / "later.txt"
+        other.write_bytes(b"original\n")
+        newer = prepare_files([{"path": str(other), "expected_revision": byte_revision(b"original\n"),
+                                "edits": [{"old": "original", "new": "later"}]}], resolve)
+        assert store.apply(newer, latest, resolve, Event())["status"] == "applied"
+        preview = undo_recorded_patch(turn.journal, workspace, turn.id, resolve, operation=1)
+        assert preview["state"] == "ready" and "+value = 1" in preview["diff"]
+        changed = workspace / "sibling.txt"
+        mode = changed.stat().st_mode & 0o777
+        changed.chmod(mode ^ 0o100)
+        stale = undo_recorded_patch(turn.journal, workspace, turn.id, resolve, operation=1, expected=preview["digest"])
+        assert stale["state"] == "changed" and (workspace / "answer.py").read_bytes() == b"value = 2\n"
+        changed.chmod(mode)
+        applied = undo_recorded_patch(turn.journal, workspace, turn.id, resolve, operation=1, expected=preview["digest"])
+        assert applied["state"] == "applied" and (workspace / "answer.py").read_bytes() == b"value = 1\n"
+        assert changed.read_bytes() == b"old\r\n" and other.read_bytes() == b"later\n"
+        assert store.latest()[0] == latest
 
 
 @pytest.mark.parametrize("operator_edit", [False, True], ids=["untouched", "changed"])

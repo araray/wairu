@@ -2498,6 +2498,17 @@ Wairu verifies every file before installation. A move installs and verifies its 
 
 Use `/undo` in the terminal from the same workspace to reverse its latest recorded patch. Wairu checks the saved bytes and permissions and restores removed files or move sources when their old paths are still absent. It removes a moved destination only after verifying the restored source. If any file conflicts, Wairu preserves the group and shows the saved reverse diff. Use a fresh reviewed patch to merge with newer changes. If an undo stops between files, run `/undo` again to finish any remaining exact matches.
 
+To reverse a particular recorded `patch_files` operation, open `/diff` in
+AVUI and press **u** on the selected operation. The preview shows the reverse
+diff and which paths can be restored. Press **a** to apply that preview, or
+**Esc** to return to the saved diff. In either terminal, `/undo TURN --operation N`
+shows the same preview and prints the exact command to apply it.
+
+Applying a preview rechecks all paths against the retained images and modes.
+An intervening edit invalidates the preview and leaves the files in place.
+After an interrupted undo, open a fresh preview to restore the remaining
+paths. The original edit receipt remains visible in `/diff`.
+
 ### Navigate code with a language server
 
 Add a profile to your Wairu config for a local language server you already use.

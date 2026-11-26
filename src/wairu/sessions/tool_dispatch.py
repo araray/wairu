@@ -2021,6 +2021,13 @@ class ToolDispatcher:
         patch = self._local_patch_binding(self._aggregate_tools(local_only=True), self._undo_manager.workspace)
         return await asyncio.to_thread(self._undo_manager.undo_last, resolve_patch=patch.resolve if patch else None)
 
+    async def undo_patch_at(self, turn_id, *, operation=None, expected=None):
+        patch = self._local_patch_binding(self._aggregate_tools(local_only=True), self._undo_manager.workspace)
+        return await asyncio.to_thread(
+            self._undo_manager.undo_patch_at, turn_id, operation=operation, expected=expected,
+            resolve_patch=patch.resolve if patch else None,
+        )
+
     def _deferred_candidates(self, entries, max_tool_rounds, *, schema_budget):
         if (self.coding_loop and max_tool_rounds > 1 and self._is_tool_allowed(FIND_TOOLS)
                 and all(td.name != FIND_TOOLS for td, _ in entries)):

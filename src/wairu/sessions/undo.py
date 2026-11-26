@@ -269,6 +269,15 @@ class UndoManager:
         self.discard(snapshot)
         return result
 
+    def undo_patch_at(self, turn_id, *, resolve_patch, operation=None, expected=None):
+        from wairu.sessions.turn_undo import undo_recorded_patch
+
+        if resolve_patch is None or self._patches is None:
+            raise ValueError("The current session does not allow local patch undo")
+        return undo_recorded_patch(
+            self._patches.journal, self.workspace, turn_id, resolve_patch, operation=operation, expected=expected,
+        )
+
     def _undo_patch(self, group, resolve) -> UndoResult:
         if resolve is None:
             return UndoResult(ok=False, message="The current session does not allow local patch undo.")

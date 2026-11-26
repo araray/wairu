@@ -83,6 +83,7 @@ def _entry(turn, step, call, index):
         "approval_sequence": turn.approval_sequences.get(key),
         "effect_sequence": turn.effect_sequences.get(key),
         "result_sequence": turn.result_sequences.get(key),
+        "recorded_patch": bool((effect.get("proof") or {}).get("patch_files")),
         "has_reviewed_diff": isinstance(diff, str),
     }, diff
 
@@ -100,6 +101,12 @@ def _latest_edit_turn(db, workspace, parent):
         ORDER BY opening.rowid DESC LIMIT 1
     """, (workspace, parent, *_EDIT_TOOLS)).fetchone()
     return row["id"] if row else None
+
+
+def recorded_file_edits(turn):
+    """List the turn's native edit proposals in stable operation order."""
+    return [(step, call) for step, value in sorted(turn.steps.items()) for call in value["calls"]
+            if call["name"] in _EDIT_TOOLS]
 
 
 def read_turn_diff(journal, workspace: str, turn_id: str | None = None, *, parent: str | None = None,
@@ -123,8 +130,7 @@ def read_turn_diff(journal, workspace: str, turn_id: str | None = None, *, paren
             raise ValueError("No recorded turn in this workspace") from None
         return {"turn_id": None, "operations": [], "selected": None}
 
-    edits = [(step, call) for step, value in sorted(turn.steps.items()) for call in value["calls"]
-             if call["name"] in _EDIT_TOOLS]
+    edits = recorded_file_edits(turn)
     rows = [_entry(turn, step, call, index) for index, (step, call) in enumerate(edits, 1)]
     selected = None
     if operation is not None and not 1 <= operation <= len(rows):

@@ -94,17 +94,35 @@ def test_avui_reviews_one_patch_for_two_observed_files(tmp_path, monkeypatch, mo
                 assert not (root / "first.txt").exists() and not (root / "second.txt").exists()
             else:
                 assert (root / "second.txt").read_text() == "new second\n"
-            (root / "second.txt").write_text("operator edit\n")
-            peer.send(b"/undo\r")
-            peer.terminal(b"Saved reverse diff for review")
-            assert new_path.read_text() == "new first\n"
-            assert (root / "second.txt").read_text() == "operator edit\n"
             if move_and_delete:
+                peer.send(b"/diff\r")
+                peer.terminal(b"u undo preview")
+                peer.send(b"u")
+                peer.terminal(b"a applies undo")
+                (root / "second.txt").write_text("operator edit\n")
+                peer.send(b"a")
+                peer.terminal(b"observations changed since preview")
+                assert new_path.read_text() == "new first\n"
+                assert (root / "second.txt").read_text() == "operator edit\n"
+                assert not (root / "first.txt").exists()
                 (root / "second.txt").unlink()
+                peer.send(b"u")
+                peer.terminal(b"a applies undo")
+                peer.send(b"a")
+                peer.terminal(b"Restored the selected patch.")
+                peer.send(b"\x1b")
+                peer.terminal(b"Esc chat")
+                peer.send(b"\x1b")
+                peer.terminal(b"turn 1")
             else:
+                (root / "second.txt").write_text("operator edit\n")
+                peer.send(b"/undo\r")
+                peer.terminal(b"Saved reverse diff for review")
+                assert new_path.read_text() == "new first\n"
+                assert (root / "second.txt").read_text() == "operator edit\n"
                 (root / "second.txt").write_text("new second\n")
-            peer.send(b"/undo\r")
-            peer.terminal(f"Reverted patch across {len(expected_paths)} files.".encode())
+                peer.send(b"/undo\r")
+                peer.terminal(b"Reverted patch across 2 files.")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
     assert script.step == 4 and not script.failures
