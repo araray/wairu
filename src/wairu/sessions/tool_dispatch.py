@@ -1216,9 +1216,8 @@ def format_tool_result_content(tool_result: dict[str, Any], *, include_error_cod
 def _format_result_value(tool_name: str, result: Any) -> str:
     """Format a single tool result for LLM consumption.
 
-    For command-like results (dicts with ``stdout``/``stderr``),
-    extracts and presents the output as plain text.  For other
-    results, serialises to compact JSON.
+    Formats text command streams as plain text. Structured streams remain
+    in their original JSON envelope.
 
     Args:
         tool_name: Name of the tool that produced the result.
@@ -1230,6 +1229,9 @@ def _format_result_value(tool_name: str, result: Any) -> str:
     if isinstance(result, dict):
         # Command-like results: extract stdout/stderr directly
         if "stdout" in result or "stderr" in result:
+            stdout, stderr = result.get("stdout"), result.get("stderr")
+            if any(value is not None and not isinstance(value, str) for value in (stdout, stderr)):
+                return json.dumps(result, indent=2, default=str)
             lines: list[str] = []
             if tool_name == "run_command" and "job_id" in result:
                 lines.append(f"Job ID: {result['job_id']}")
@@ -1237,14 +1239,12 @@ def _format_result_value(tool_name: str, result: Any) -> str:
             if returncode is not None:
                 lines.append(f"Exit code: {returncode}")
 
-            stdout = result.get("stdout", "")
             if stdout and stdout.strip():
                 lines.append("--- stdout ---")
                 lines.append(stdout.rstrip())
             else:
                 lines.append("(no stdout output)")
 
-            stderr = result.get("stderr", "")
             if stderr and stderr.strip():
                 lines.append("--- stderr ---")
                 lines.append(stderr.rstrip())

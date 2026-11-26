@@ -195,20 +195,24 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     repeat_case = repeat.read_text() if repeat.exists() else None
     reject = workspace / "proposal-repair"
     reject_case = reject.read_text() if reject.exists() else None
-    handler_failure = (workspace / "handler-failure").exists()
+    handler_fixture = workspace / "handler-failure"
+    handler_case = handler_fixture.read_text() if handler_fixture.exists() else None
+    structured_result = {"stdout": ["first", "second"], "stderr": {"warnings": []}, "content": "summary"}
     legacy_error_feedback = (workspace / "legacy-error-feedback").exists()
     if legacy_error_feedback and crash:
         from wairu.cli.commands import print_cmd
         from wairu.sessions.tool_outcomes import LEGACY_HOST_TOOL_VALIDATION_POLICY
 
         print_cmd.HOST_TOOL_VALIDATION_POLICY = LEGACY_HOST_TOOL_VALIDATION_POLICY
-    if handler_failure:
+    if handler_case is not None:
         from wairu.plugins.builtin.files import FilesPlugin
 
-        def broken_read(self, *args):
+        def fixture_read(self, *args):
+            if handler_case == "structured":
+                return structured_result
             raise TypeError("private fixture implementation detail")
 
-        FilesPlugin._read_line_page = broken_read
+        FilesPlugin._read_line_page = fixture_read
     editor_handoff = workspace / "acp-edit-handoff"
     handoff_tool = (editor_handoff.read_text().strip() or "patch_file") if editor_handoff.exists() else None
     dispatcher = None
@@ -321,11 +325,18 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 "id": wire_id, "type": "function",
                 "function": {"name": name, "arguments": json.dumps(args)},
             }]}}
-        if handler_failure:
+        if handler_case is not None:
+            wire_id = "structured-read" if handler_case == "structured" else "failing-read"
             content = context[-1].content
             if feedback:
-                assert [row.tool_call_id for row in feedback] == ["failing-read"]
+                assert [row.tool_call_id for row in feedback] == [wire_id]
                 content = feedback[0].content
+            if handler_case == "structured" and (feedback or content.startswith("=== read_file_lines ")):
+                if not feedback:
+                    assert content.startswith("=== read_file_lines executed successfully ===")
+                    content = content.split("\n", 1)[1].split("\n=== end of read_file_lines output ===", 1)[0]
+                assert json.loads(content) == structured_result
+                return {"message": {"role": "assistant", "content": "Used the complete structured result."}}
             if feedback or content.startswith("=== read_file_lines FAILED ==="):
                 assert "Tool read_file_lines failed while executing." in content
                 assert ("[execution_failed]" in content) is not legacy_error_feedback
@@ -333,7 +344,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 assert "Invalid arguments" not in content
                 return {"message": {"role": "assistant", "content": "The read failed inside the tool."}}
             return {"message": {"role": "assistant", "content": "", "tool_calls": [{
-                "id": "failing-read", "type": "function",
+                "id": wire_id, "type": "function",
                 "function": {"name": "read_file_lines", "arguments": '{"path":"answer.py"}'},
             }]}}
         if (workspace / "host-proposal").exists():
@@ -915,6 +926,22 @@ main()
     assert outcome["sequence"] == settled["at"] and outcome["outcome"] == "failed"
     assert b"private fixture implementation detail" not in completed.stdout
     assert "private fixture implementation detail" not in format_timeline(timeline)
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
+    assert (workspace / "requests").read_text().splitlines() == ["request", "request"]
+
+
+@pytest.mark.parametrize("feedback", ["native", "flat"])
+def test_structured_tool_streams_reach_the_model_after_restart(workspace, feedback):
+    (workspace / "handler-failure").write_text("structured")
+    if feedback == "flat":
+        with (workspace / "fixture.toml").open("a") as config:
+            config.write('\n[wairu.protocol]\ntool_role="off"\n')
+    turn = interrupted(workspace, "tool.result")
+    key = turn.call_key(0, "structured-read")
+    assert turn.results[key]["result"]["result"]["stdout"] == ["first", "second"]
+    code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 0, stderr
+    assert result["response"] == "Used the complete structured result."
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
     assert (workspace / "requests").read_text().splitlines() == ["request", "request"]
 
