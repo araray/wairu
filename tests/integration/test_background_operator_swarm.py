@@ -69,6 +69,12 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
     class GuidedWorktree(Script):
         def answer(self, body):
             messages = body["messages"]
+            wire = messages[-1]["content"]
+            if isinstance(wire, str) and "Should we keep this recorded edit?" in wire:
+                assert "recorded worker edit" in wire and "+after" in wire
+                assert "later owner edit" not in wire and "writer-checkout" not in wire
+                return json.dumps({"choice": "approve", "rationale": "The recorded edit is clear.",
+                                   "strongest_objection": "A wider check may be needed.", "verification": "Run tests."})
             tools = {row["function"]["name"] for row in body["tools"]}
             if any("Inspect the origin" in row["content"] for row in messages if row["role"] == "user"):
                 assert "patch_file" not in tools
@@ -88,6 +94,9 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
         env, _ = replacement.configure("wairu", tmp_path, base)
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1")
         profile = tmp_path / "wairu.toml"
+        with profile.open("a") as settings:
+            settings.write(f'\n[wairu.council.presets.edit-review]\nrevision=1\n'
+                           f'seats=["reviewer=deepseek/{replacement.MODEL}","maintainer=deepseek/deepseek-chat"]\n')
         command = [str(entry), "--config", str(profile)]
         created = subprocess.run(
             [*command, "worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt"],
@@ -98,7 +107,7 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
         jobs = ProcessJobs(journal, origin, "owner")
         command += ["run", "--engine", "lite", "--session", "owner", "--tui-backend", "avui",
                     "--provider", "deepseek", "--model", replacement.MODEL]
-        with Peer(command, env, origin, 55, tmp_path / "worktree-draft.log") as peer:
+        with Peer(command, env, origin, 75, tmp_path / "worktree-draft.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/swarm launch\r")
             peer.terminal(b"Launch review swarm")
@@ -139,12 +148,17 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
             peer.send(b"\x1b[Bp")
             peer.terminal(b"Recorded file edits")
             peer.terminal(b"+after")
-            peer.send(b"\x1b")
-            peer.terminal(b"Esc tasks")
-            peer.send(b"\x1b")
-            peer.terminal(b"Esc chat")
-            peer.send(b"\x1b")
-            peer.terminal(b"Enter sends")
+            peer.send(b"v")
+            peer.terminal(b"Preset")
+            peer.terminal(b"edit-review")
+            peer.send(b"\r")
+            peer.terminal(b"Recorded worker edit")
+            sent = len(script.requests)
+            peer.send(b"\x1b[B" * 5 + b"\r")
+            peer.terminal(b"Start recorded vote")
+            assert len(script.requests) == sent
+            peer.send(b"\x1b[B\r")
+            peer.terminal(b"Recommendation")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
         diff = subprocess.run([str(entry), "--config", str(profile), "swarm", "diff", job["swarm_batch"], "1", "--json"],
@@ -152,6 +166,14 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
         selected = json.loads(diff.stdout)["selected"]
         assert selected["state"] == "applied" and "+after" in selected["reviewed_diff"]
         assert "later owner edit" not in selected["reviewed_diff"]
+        from wairu.sessions.council_memo import read_council_memo
+
+        [council] = journal.streams(jobs.workspace, "council")
+        memo = read_council_memo(journal, jobs.workspace, council["id"])
+        assert memo["recorded_edit"]["receipt"] == json.loads(diff.stdout)["receipt"]
+        assert memo["recorded_edit"]["result_sequence"] == selected["result_sequence"]
+        assert "recorded_edit" not in read_council_memo(journal, jobs.workspace, council["id"], shareable=True)
+        assert sum("Should we keep this recorded edit?" in str(row["body"]["messages"]) for row in script.requests) == 2
 
         if sys.platform.startswith("linux"):
             from tests.integration.test_companion_socket import local_host, ready_socket

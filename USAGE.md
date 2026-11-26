@@ -5696,6 +5696,13 @@ wairu swarm diff BATCH_ID MEMBER --generation N --operation 1
 Use `--receipt SEQ` to select the exact worker result and `--page N` for a
 long diff. `/swarm diff` takes the same arguments in chat.
 
+Press **v** on a saved edit in the AVUI `/tasks` diff viewer to ask a council
+about that operation. The preview includes the saved patch, recorded outcome,
+and selected seats. The private memo links back to the exact result and edit.
+For the CLI, use `wairu council run --swarm-edit BATCH/MEMBER@GENERATION:OPERATION`
+with the question, options, and roster. The council inherits any budget
+recorded on the source swarm.
+
 `wairu swarm status BATCH` and `wairu swarm attach BATCH` show the worktree and
 latest recorded review. The operator can then use the existing `worktree`
 commands to review and prepare a fast-forward branch.

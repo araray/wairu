@@ -20,10 +20,11 @@ from wairu.tui.trace_browser import TraceEntryList
 
 
 class TaskBrowser(Stack):
-    def __init__(self, store, rows, close, open_council, review_comparison):
+    def __init__(self, store, rows, close, open_council, review_comparison, review_edit=None):
         self.store, self.close = store, close
         self.open_council = open_council
         self.review_comparison = review_comparison
+        self.review_edit = review_edit
         self.batch = self.worker = self.output = self.operation = None
         self.watch = None
         self.output_scroll = 0
@@ -404,7 +405,8 @@ class TaskBrowser(Stack):
             self.hint.set_text("No recorded file edits for this worker result.")
             return
         view = TurnDiffView(report, Path(report["checkout"]), read, self._close_worker_diff,
-                            formatter=format_swarm_diff, return_to="result" if self.result_page else "roster")
+                            formatter=format_swarm_diff, return_to="result" if self.result_page else "roster",
+                            review=partial(self.review_edit, self) if self.review_edit else None)
         self.tree.mount(self, view)
         self.worker_diff = view
         self.panel.set_visibility(Visibility.HIDDEN)

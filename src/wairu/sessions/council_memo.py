@@ -120,6 +120,11 @@ def _project(memo, rounds, seals, *, shareable):
         report["interrupted_round"] = {"round": number, "unconfirmed": len(interrupted.get("unconfirmed", ()))}
     if not shareable:
         report["question"] = memo["question"]
+        if isinstance(evidence := memo.get("review_evidence"), dict):
+            from wairu.sessions.council_swarm_edit import SWARM_EDIT_EVIDENCE, edit_metadata
+
+            if evidence.get("schema") == SWARM_EDIT_EVIDENCE:
+                report["recorded_edit"] = {"batch_id": evidence["batch_id"], **edit_metadata(evidence["edit"])}
         if rounds and "blind_swarm" in memo:
             report["blind_swarm"] = memo["blind_swarm"]
             report["blind_findings"] = memo["review_evidence"]["findings"]
@@ -213,6 +218,12 @@ def format_council_memo(report: dict) -> str:
         lines.extend((f"**Council** `{source['id']}` · memo #{source['memo_seq']}",
                       "", "## Decision question", "", _md(report["question"])))
     lines.extend(("", "## Options", "", *(f"{n}. {label}" for n, label in options.items())))
+    if edit := report.get("recorded_edit"):
+        lines.extend(("", "## Recorded worker edit", "",
+                      f"Worker {edit['member']} · generation {edit['generation']} · result #{edit['receipt']} · "
+                      f"operation {edit['operation']} · {_md(edit['state'])}",
+                      f"`wairu swarm diff {edit['batch_id']} {edit['member']} --generation {edit['generation']} "
+                      f"--receipt {edit['receipt']} --operation {edit['operation']}`"))
     if attribution := report.get("blind_swarm"):
         lines.extend(("", "## Blind swarm attribution", ""))
         findings = {row["id"]: row["summary"] for row in report["blind_findings"]}

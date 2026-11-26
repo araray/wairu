@@ -29,6 +29,7 @@ from wairu.cli.commands.council import (
     CouncilEvidenceChanged,
     preview_evidence,
     preview_roster,
+    read_swarm_edit_evidence,
     read_swarm_evidence,
     swarm_evidence_rows,
 )
@@ -64,7 +65,7 @@ class _Menu(ListView):
 
 class CouncilPicker:
     def __init__(self, session, section, close, *, read_batch=None, source_ref=None, source_workspace=False,
-                 findings=None, finding_budget=None, saved_findings=None):
+                 findings=None, finding_budget=None, saved_findings=None, worker_edit=None):
         self.session = session
         self.llm = session._llmcore
         self.section = section
@@ -76,8 +77,9 @@ class CouncilPicker:
         self.rounds = 1
         self.order = "concurrent"
         self.knowledge = "previous-round"
-        self.question = ""
-        self.options = []
+        self.question = "Should we keep this recorded edit?" if worker_edit else ""
+        self.options = ["approve", "changes-requested"] if worker_edit else []
+        self.worker_edit = worker_edit
         self.pause_rounds = False
         self.budget = None
         self.guarded_stream = False
@@ -119,6 +121,7 @@ class CouncilPicker:
         self.cite_reads = list(prior.cite_reads)
         self.finding_batch, self.findings = prior.finding_batch, dict(prior.findings)
         self.finding_budget = prior.finding_budget
+        self.worker_edit = prior.worker_edit
         self.saved_findings = prior.saved_findings
         if self.saved_findings:
             self.finding_rows = dict(prior.finding_rows)
@@ -399,6 +402,8 @@ class CouncilPicker:
 
     @property
     def source_budget(self):
+        if self.worker_edit:
+            return self.worker_edit[2]
         return self.finding_budget if self.findings else None
 
     def brief(self):
@@ -426,8 +431,17 @@ class CouncilPicker:
         choices.append(("Change roster", self.home if self.selected else self.custom))
         choices.append((f"Worker reads · {len(self.cite_reads)} selected",
                         self.choose_reads if self.read_batch else partial(self.choose_swarm_batch, self.select_read_batch)))
-        choices.append((f"Blind swarm findings · {len(self.findings)} selected", self.choose_findings))
+        if self.worker_edit:
+            edit = self.worker_edit[1]["edit"]
+            choices.append((f"Recorded worker edit · operation {edit['operation']}", self.show_worker_edit))
+        else:
+            choices.append((f"Blind swarm findings · {len(self.findings)} selected", self.choose_findings))
         self.menu("Council brief", choices)
+
+    def show_worker_edit(self):
+        edit = self.worker_edit[1]["edit"]
+        scope = f"Worker {edit['member']} · generation {edit['generation']} · result #{edit['receipt']} · {edit['state']}"
+        self.menu("Recorded worker edit", [("Back to brief", self.brief)], details=f"{scope}\n\n{edit['diff']}")
 
     def choose_swarm_batch(self, select):
         self.menu("Loading recent swarms", [])
@@ -737,6 +751,13 @@ class CouncilPicker:
                 args.extend(("--swarm-evidence", self.finding_batch, "--blind-swarm"))
                 for selector in selected_workers:
                     args.extend(("--finding" if self.saved_findings else "--member", str(selector)))
+            elif self.worker_edit:
+                selector, reviewed, expected_budget = self.worker_edit
+                swarm, source_budget = await asyncio.to_thread(read_swarm_edit_evidence, selector,
+                                                                receipt=reviewed["edit"]["receipt"])
+                if swarm != reviewed or expected_budget != source_budget:
+                    raise CouncilEvidenceChanged("The recorded worker edit differs from the selection. Open the diff again.")
+                args.extend(("--swarm-edit", selector))
             budget = bind_swarm_budget(budget, source_budget)
             guarded_stream = self.guarded_stream and budget is not None
             if budget:
@@ -820,6 +841,12 @@ class CouncilPicker:
                     worker = row["id"].rsplit("/", 1)[-1]
                     lines.append(f"{row['finding_id']} · worker {worker} · generation {row['generation']}"
                                  f" · result #{row['result_sequence']}")
+            if self.worker_edit:
+                edit = swarm["edit"]
+                lines.extend(("", f"Recorded worker edit · member {edit['member']} · generation {edit['generation']} · "
+                                  f"result #{edit['receipt']} · operation {edit['operation']} · {edit['state']}",
+                              "\n".join(f"{file['path']} · {file['state']}" for file in edit["files"]),
+                              edit["diff"]))
             if packet:
                 label = "workspace snapshot" if self.source_workspace else f"Git {packet['commit']}"
                 lines.extend(("", f"Worker evidence · {label}"))

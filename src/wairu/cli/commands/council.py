@@ -181,6 +181,13 @@ def swarm_evidence(batch: str, ordinals: list[int], *, blind: bool = False) -> d
     return packet
 
 
+def read_swarm_edit_evidence(selector: str, *, receipt=None):
+    from wairu.sessions.council_swarm_edit import freeze_swarm_edit
+
+    packet, budget = freeze_swarm_edit(selector, receipt=receipt)
+    return _seal_swarm_packet(packet), budget
+
+
 def preview_evidence(evidence: dict | None, packet: dict | None, *, blind_swarm: dict | None = None) -> dict:
     """Identify the prepared inputs without printing passage or summary text."""
     inputs = {"version": 1, "swarm": evidence, "sources": packet}
@@ -194,6 +201,10 @@ def preview_evidence(evidence: dict | None, packet: dict | None, *, blind_swarm:
         result["swarm"] = {
             **evidence, "members": members,
         }
+        if edit := evidence.get("edit"):
+            from wairu.sessions.council_swarm_edit import edit_metadata
+
+            result["swarm"]["edit"] = edit_metadata(edit)
     if packet is not None:
         entries = {
             entry_id: {
@@ -686,6 +697,7 @@ async def consult_options(
     decision_method: str | None = None,
     blind_swarm: bool = False,
     finding: list[str] | None = None,
+    swarm_edit: str | None = None,
 ) -> dict:
     worktrees = None
     policy = None
@@ -695,6 +707,8 @@ async def consult_options(
         raise ValueError("--blind-swarm requires --swarm-evidence")
     if finding and (not blind_swarm or member):
         raise ValueError("Use --finding with --blind-swarm and without --member.")
+    if swarm_edit and (swarm or worktree):
+        raise ValueError("Choose a recorded swarm edit, swarm findings, or a verified worktree candidate.")
     if trace_context and (trace_file is None or preview_only):
         raise ValueError("--trace-context requires a traced council run")
     if trace_http and (trace_file is None or preview_only):
@@ -779,14 +793,17 @@ async def consult_options(
             evidence, source_budget = await asyncio.to_thread(
                 read_swarm_evidence, swarm, member, blind=blind_swarm, **({"saved": finding} if finding else {}),
             )
+        if swarm_edit:
+            evidence, source_budget = await asyncio.to_thread(read_swarm_edit_evidence, swarm_edit)
+            record = True
         if blind_swarm:
             swarm_packet = evidence
             evidence, anonymous_sources = freeze_blind_swarm(evidence)
     except ValueError as exc:
-        if expected_evidence is not None and blind_swarm:
+        if expected_evidence is not None and (blind_swarm or swarm_edit):
             raise CouncilEvidenceChanged(f"Council evidence changed since preview. {exc}") from exc
         raise
-    if blind_swarm:
+    if blind_swarm or swarm_edit:
         budget = bind_swarm_budget(budget, source_budget)
     if guarded_stream and not budget:
         raise ValueError("--guarded-stream requires --budget")
@@ -810,7 +827,7 @@ async def consult_options(
     )
     if expected_evidence is not None:
         if evidence_preview is None:
-            raise ValueError("--expect-evidence requires swarm summaries or cited passages")
+            raise ValueError("--expect-evidence requires council evidence")
         if blind_swarm and not finding and evidence_preview["sha256"] != expected_evidence:
             # Preserve the wire IDs approved by older previews at either cursor.
             legacy = _legacy_selected_swarm_packet(swarm_packet)
@@ -1620,6 +1637,9 @@ def run(
     finding: list[str] = typer.Option(
         [], "--finding", help="Include one saved MEMBER@GENERATION in blind review. Repeat to select reports."
     ),
+    swarm_edit: str | None = typer.Option(
+        None, "--swarm-edit", help="Review one saved BATCH/MEMBER@GENERATION:OPERATION preview and outcome.",
+    ),
     worktree: str | None = typer.Option(None, "--worktree", help="Send the selected managed worktree diff to the reviewers."),
     worktree_base: str | None = typer.Option(None, "--base", help="Exact target base for the worktree review."),
     worktree_head: str | None = typer.Option(None, "--head", help="Exact worktree candidate to review."),
@@ -1809,6 +1829,9 @@ def format_memo(report: dict) -> str:
     if report.get("knowledge") == "latest":
         lines.append("Ballot visibility · earlier voters in this round")
     evidence = report.get("review_evidence") or {}
+    if edit := evidence.get("edit"):
+        lines.append(f"Recorded worker edit · {evidence['batch_id']}/{edit['member']}@{edit['generation']}"
+                     f" · result #{edit['receipt']} · operation {edit['operation']} · {edit['state']}")
     if attribution := report.get("blind_swarm"):
         lines.append(f"Blind swarm findings · {attribution['batch_id']} through #{attribution['through_seq']}")
         for row in attribution["members"]:
@@ -1994,7 +2017,7 @@ def _preview_run_draft(context, report: dict, section: dict) -> str:
     if selector := context.params["preset"]:
         preset = resolve_preset(section, selector).snapshot()
         args.append(f"--preset={preset['name']}@{preset['sha256']}")
-    inherited = context.params["blind_swarm"] and context.params["budget"] is None
+    inherited = (context.params["blind_swarm"] or context.params["swarm_edit"]) and context.params["budget"] is None
     if inherited and (budget := report["roster_preview"]["budget_id"]):
         args.append(f"--budget={budget}")
     args.extend(("--expect-roster", report["roster_preview"]["sha256"],

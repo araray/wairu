@@ -14,8 +14,7 @@ SWARM_DIFF_PAGE = "swarm.diff.page"
 SWARM_DIFF_SCHEMA = "wairu.swarm.diff.v1"
 
 
-def read_swarm_diff(journal, workspace, batch, member, *, generation=None, receipt=None, operation=None, page=1):
-    """Read a member's journal prefix without opening its checkout or contacting a model."""
+def _edit_snapshot(journal, workspace, batch, member, generation, receipt):
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
@@ -57,9 +56,26 @@ def read_swarm_diff(journal, workspace, batch, member, *, generation=None, recei
     except (FileNotFoundError, UninitializedJournal):
         raise ValueError("No recorded swarm journal in this workspace") from None
 
-    return {"schema": SWARM_DIFF_SCHEMA, **ref.coordinates(), "state": result["outcome"],
-            "worktree": binding["assignment"], "checkout": binding["path"],
-            "operations": [entry for entry, _ in edits], "selected": select_edit_page(edits, operation, page)}
+    scope = {"schema": SWARM_DIFF_SCHEMA, **ref.coordinates(), "state": result["outcome"],
+             "worktree": binding["assignment"], "checkout": binding["path"]}
+    return scope, edits, opening.get("budget_id")
+
+
+def read_swarm_diff(journal, workspace, batch, member, *, generation=None, receipt=None, operation=None, page=1):
+    """Read a member's journal prefix without opening its checkout or contacting a model."""
+    scope, edits, _ = _edit_snapshot(journal, workspace, batch, member, generation, receipt)
+    return {**scope, "operations": [entry for entry, _ in edits], "selected": select_edit_page(edits, operation, page)}
+
+
+def read_swarm_edit(journal, workspace, batch, member, generation, operation, *, receipt=None):
+    """Read one unpaginated saved preview for an explicitly selected council input."""
+    scope, edits, budget = _edit_snapshot(journal, workspace, batch, member, generation, receipt)
+    if not 1 <= operation <= len(edits):
+        raise ValueError("No edit at that operation number")
+    entry, diff = edits[operation - 1]
+    if not diff:
+        raise ValueError("This operation has no saved text diff")
+    return scope, entry, diff, budget
 
 
 def decode_swarm_diff(report, ref: WorkerResultRef, *, operation=None, page=1):

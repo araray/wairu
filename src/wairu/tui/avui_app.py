@@ -1446,7 +1446,8 @@ class WairuAvui:
             store = ConversationTasks.for_session(self.session)
             rows = await asyncio.to_thread(store.rows)
             if not self._closing:
-                browser = TaskBrowser(store, rows, self._close_tasks, self._tasks_council, self._review_swarm_comparison)
+                browser = TaskBrowser(store, rows, self._close_tasks, self._tasks_council, self._review_swarm_comparison,
+                                      review_edit=self._tasks_edit_council)
                 self._mount_view(browser, browser.selection)
                 self.task_browser = browser
         except (OSError, ValueError, sqlite3.Error) as exc:
@@ -1466,6 +1467,12 @@ class WairuAvui:
         self.turn = asyncio.create_task(self._open_picker(
             read_args=batch, findings={ordinal: digest}, finding_budget=budget, from_tasks=browser,
         ))
+
+    def _tasks_edit_council(self, browser, view):
+        if self.task_browser is browser and browser.worker_diff is view and self._can_open_swarm_council(view.hint):
+            self.turn = asyncio.create_task(self._open_picker(
+                read_args=view.report["batch_id"], from_tasks=browser, from_edit=view,
+            ))
 
     def _can_open_swarm_council(self, hint):
         if self._closing:
@@ -1844,7 +1851,7 @@ class WairuAvui:
 
     async def _open_picker(
         self, prior=None, reason=None, *, read_args="", findings=None, finding_budget=None,
-        from_tasks=None, from_comparison=None,
+        from_tasks=None, from_comparison=None, from_edit=None,
     ) -> None:
         from wairu.cli.main import _load_toml_config
         from wairu.tui.council_picker import CouncilPicker
@@ -1873,6 +1880,16 @@ class WairuAvui:
             config = await asyncio.to_thread(_load_toml_config, self.session.config_path)
             section = config.get("wairu", {}).get("council", {})
             saved_findings = None
+            worker_edit = None
+            if from_edit is not None:
+                from wairu.cli.commands.council import read_swarm_edit_evidence
+
+                report = from_edit.report
+                selector = (f"{batch}/{report['member']}@{report['generation']}:{report['selected']['operation']}")
+                packet, budget = await asyncio.to_thread(read_swarm_edit_evidence, selector, receipt=report["receipt"])
+                if from_tasks.worker_diff is not from_edit or from_edit.report is not report:
+                    return
+                worker_edit = selector, packet, budget
             if from_comparison is not None:
                 from wairu.cli.commands.council import read_swarm_evidence
 
@@ -1889,7 +1906,7 @@ class WairuAvui:
             picker = CouncilPicker(
                 self.session, section, self._close_picker, read_batch=batch, source_ref=source_ref,
                 source_workspace=source_workspace, findings=findings, finding_budget=finding_budget,
-                saved_findings=saved_findings,
+                saved_findings=saved_findings, worker_edit=worker_edit,
             )
             if prior is not None:
                 picker.restore(prior, reason)
@@ -1905,6 +1922,8 @@ class WairuAvui:
             message = f"Could not open council picker. {exc}"
             if from_comparison is not None and self._comparison_is_open(from_comparison, from_tasks):
                 from_comparison.hint.set_text(plain_output(message))
+            elif from_edit is not None and self.task_browser is from_tasks and from_tasks.worker_diff is from_edit:
+                from_edit.hint.set_text(plain_output(message))
             elif from_tasks is not None and self.task_browser is from_tasks:
                 from_tasks.hint.set_text(plain_output(message))
             else:
@@ -2482,12 +2501,17 @@ class WairuAvui:
             f"Up to {roster['max_model_calls']} calls · one attempt per call · {price}",
         ]
         if swarm := evidence.get("swarm"):
-            members = ", ".join(
-                f"{row['id'].rsplit('/', 1)[-1]} ({row['state']}, result #{row['result_sequence']})"
-                if "result_sequence" in row else f"{row['id'].rsplit('/', 1)[-1]} ({row['state']})"
-                for row in swarm["members"]
-            )
-            lines.append(f"All voters · swarm {swarm['batch_id']} through #{swarm['through_seq']} · members {members}")
+            if edit := swarm.get("edit"):
+                lines.append(f"All voters · worker {edit['member']}@{edit['generation']} · result #{edit['receipt']}"
+                             f" · operation {edit['operation']} · {edit['state']}")
+                lines.extend(f"  {file['path']} · {file['state']}" for file in edit["files"])
+            else:
+                members = ", ".join(
+                    f"{row['id'].rsplit('/', 1)[-1]} ({row['state']}, result #{row['result_sequence']})"
+                    if "result_sequence" in row else f"{row['id'].rsplit('/', 1)[-1]} ({row['state']})"
+                    for row in swarm["members"]
+                )
+                lines.append(f"All voters · swarm {swarm['batch_id']} through #{swarm['through_seq']} · members {members}")
             if swarm.get("blind"):
                 lines.append("Blind findings · separate order per seat · attribution in the saved memo")
         sources = evidence.get("sources") or {}
