@@ -897,9 +897,8 @@ def test_provider_key_storage_and_hidden_input_in_terminal(tmp_path, monkeypatch
         with Peer(command, env, tmp_path, 90, transcript) as peer:
             def submit_after_reply(text, marker):
                 peer.send(text + b"\r")
-                if peer.terminal(marker, b"Press Enter to retry.") != marker:
+                while peer.terminal(marker, b"Press Enter to retry.") != marker:
                     peer.send(b"\r")
-                    peer.terminal(marker)
 
             peer.terminal(ready)
             peer.send(b"/provider opena")
@@ -974,7 +973,7 @@ def test_provider_key_storage_and_hidden_input_in_terminal(tmp_path, monkeypatch
             if backend == "avui":
                 peer.terminal(b"Filter providers")
                 peer.send(b"\x1b")
-                peer.terminal(b"Enter opens model picker")
+                peer.terminal(draft)
                 peer.send(b"\r")
                 peer.terminal(b"Filter providers")
                 peer.send(b"openai missing\r")
