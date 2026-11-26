@@ -120,8 +120,9 @@ def test_guided_provider_setup_keeps_the_key_off_disk(tmp_path, monkeypatch, bac
 
             if backend == "avui":
                 peer.send(b"/model\r")
-                peer.terminal(b"Add OpenAI-compatible endpoint")
-                peer.send(b"\x1b[F\x1b[A\r")
+                peer.terminal(b"Saved routes")
+                # From Return to chat, pass Saved routes to reach Add endpoint.
+                peer.send(b"\x1b[F\x1b[A\x1b[A\r")
             else:
                 peer.send(b"/provider add\r")
             peer.terminal(b"Provider name")
@@ -148,9 +149,9 @@ def test_guided_provider_setup_keeps_the_key_off_disk(tmp_path, monkeypatch, bac
                 peer.send(b"\r")
                 peer.terminal(b"Choose effort")
                 peer.send(b"\r")
-            peer.terminal(b"Route selected")
             if backend == "classic":
-                peer.terminal(ready)
+                peer.terminal(b"Route selected")
+            peer.terminal(ready)
             peer.send(b"/model pick discovered\r")
             if backend == "avui":
                 peer.terminal(b"Filter models")
@@ -162,9 +163,9 @@ def test_guided_provider_setup_keeps_the_key_off_disk(tmp_path, monkeypatch, bac
             else:
                 peer.terminal(b"Choose a model on discovered")
                 peer.send(b"=team/custom-chat\r")
-            peer.terminal(b"Route selected")
             if backend == "classic":
-                peer.terminal(ready)
+                peer.terminal(b"Route selected")
+            peer.terminal(ready)
             assert not authorizations
             peer.send(b"Verify the new provider route.\r")
             peer.terminal(b"Wairu route verified.")

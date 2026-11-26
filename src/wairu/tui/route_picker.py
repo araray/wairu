@@ -99,6 +99,8 @@ class _RouteSearch(TextInput):
             self.route_list.move_cursor(-1 if key == "Up" else 1)
         elif key in {"PageUp", "PageDown"}:
             self.route_list.move_cursor_page(-1 if key == "PageUp" else 1)
+        elif key in {"Home", "End"} and not self.value:
+            self.route_list.move_cursor_edge(key == "End")
         else:
             return
         context.mark_handled()
