@@ -41,6 +41,7 @@ def swarm_finding(member):
         "state": member["state"],
         "generation": member.get("generation", 1),
         "summary": result.get("summary"),
+        **({"result_sequence": member["result_sequence"]} if "result_sequence" in member else {}),
         **({key: member[key] for key in ("agent_id", "source_id", "source_generation")}
            if member.get("source_id") else {}),
         **({"requested_route": member["requested_route"]} if "requested_route" in member else {}),
@@ -74,6 +75,13 @@ def freeze_blind_swarm(packet):
 def validate_blind_swarm(evidence, private):
     try:
         members = private["members"]
+        sequences = [member.get("result_sequence") for member in members]
+        if any("result_sequence" in member for member in members) and (
+            not all(type(sequence) is int and sequence > 0 for sequence in sequences)
+            or len(set(sequences)) != len(sequences)
+            or max(sequences) != private["through_seq"]
+        ):
+            raise ValueError("Invalid swarm result sequence")
         seed = contract_digest({"schema": _SCHEMA, "source_sha256": private["source_sha256"]})
         findings = evidence["findings"]
         pairs = [

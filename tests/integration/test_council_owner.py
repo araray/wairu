@@ -476,7 +476,7 @@ def test_resume_first_round_reaches_its_original_owner_boundary(workspace, monke
 def test_blind_swarm_findings_keep_the_same_wire_briefs_after_a_process_cut(workspace):
     pytest.importorskip("semantiscan.indexing.passages")
     from wairu.sessions.council_blind import blind_material
-    from wairu.sessions.council_memo import read_council_memo
+    from wairu.sessions.council_memo import format_council_memo, read_council_memo
     from wairu.sessions.journal import default_journal
 
     journal = default_journal()
@@ -494,7 +494,8 @@ def test_blind_swarm_findings_keep_the_same_wire_briefs_after_a_process_cut(work
                 "last_service": {"provider": f"private-adapter-{i}", "model": f"private-model-{i}"},
             }}),
         ])
-    events.append(("batch.closed", {"state": "partial"}))
+    selected_sequences = [seq for seq, (kind, _) in enumerate(events, 1) if kind == "member.result"]
+    events.append(("member.started", {"ordinal": 4}))
     for i, (kind, body) in enumerate(events):
         journal.append(**scope, expected_tail=i, command=str(i), kind=kind, body=body)
     (workspace / "notes.txt").write_text("Only the lead may see this source passage.\n")
@@ -502,8 +503,15 @@ def test_blind_swarm_findings_keep_the_same_wire_briefs_after_a_process_cut(work
                "--cite", "lead=notes.txt:1-1", "--member", "1", "--member", "2", "--member", "3"]
     preview = invoke([*command, "--preview-roster"])["evidence_preview"]
     assert preview["swarm"]["blind"] is True and all("summary" not in row for row in preview["swarm"]["members"])
+    assert [row["result_sequence"] for row in preview["swarm"]["members"]] == selected_sequences
+    assert preview["swarm"]["through_seq"] == max(selected_sequences)
     invoke(command[:-6], error="select completed reviewers")
     assert not (workspace / "calls").exists()
+    sibling_receipt = journal.append(
+        **scope, expected_tail=len(events), command="sibling", kind="member.result",
+        body={"ordinal": 4, "result": {"ok": True, "summary": "An unselected finding."}},
+    )
+    assert invoke([*command, "--preview-roster"])["evidence_preview"] == preview
     command.extend(("--expect-evidence", preview["sha256"]))
     invoke([flag for flag in command if flag != "--blind-swarm"], error="evidence changed since preview")
     assert not (workspace / "calls").exists()
@@ -518,13 +526,12 @@ def test_blind_swarm_findings_keep_the_same_wire_briefs_after_a_process_cut(work
                 break
             assert time.monotonic() < deadline
 
-    # Another journal event changes the source cursor. The admitted evidence
-    # remains the original brief, including each voter's order and file grants.
-    journal.append(**scope, expected_tail=len(events), command="later", kind="batch.closed", body={"state": "partial"})
+    # Closing the swarm after the cut leaves the admitted findings and file grants intact.
+    journal.append(**scope, expected_tail=sibling_receipt, command="later", kind="batch.closed", body={"state": "completed"})
     resume = ["council", "resume", council]
     invoke(resume, error="unconfirmed")
     first = invoke([*resume, "--retry-unknown-at", str(display["through_seq"])])
-    assert first["status"] == "awaiting_owner" and first["blind_swarm"]["through_seq"] == len(events)
+    assert first["status"] == "awaiting_owner" and first["blind_swarm"]["through_seq"] == max(selected_sequences)
     advice = invoke(["council", "review", council, "pass", "--seal", str(first["boundary"]["seal_seq"]), "--revision", "1"])
     assert advice["rounds"][0] == first["rounds"][0]
 
@@ -551,7 +558,11 @@ def test_blind_swarm_findings_keep_the_same_wire_briefs_after_a_process_cut(work
     assert private["blind_swarm"] == advice["blind_swarm"]
     assert private["blind_findings"] == advice["review_evidence"]["findings"]
     assert {row["id"] for row in private["blind_swarm"]["members"]} == {f"{batch}/{i}" for i in range(1, 4)}
+    assert [row["result_sequence"] for row in private["blind_swarm"]["members"]] == selected_sequences
+    memo_text = format_council_memo(private)
+    assert all(f"result #{seq}" in memo_text for seq in selected_sequences)
     assert shared.keys().isdisjoint({"blind_swarm", "blind_findings"}) and batch not in json.dumps(shared)
+    assert "result_sequence" not in json.dumps(shared)
 
 
 def test_killed_voter_replays_its_own_frozen_role_without_the_grimoire_pack(workspace, monkeypatch):

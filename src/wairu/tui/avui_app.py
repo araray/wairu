@@ -2304,7 +2304,11 @@ class WairuAvui:
             f"Up to {roster['max_model_calls']} calls · one attempt per call · {price}",
         ]
         if swarm := evidence.get("swarm"):
-            members = ", ".join(f"{row['id'].rsplit('/', 1)[-1]} ({row['state']})" for row in swarm["members"])
+            members = ", ".join(
+                f"{row['id'].rsplit('/', 1)[-1]} ({row['state']}, result #{row['result_sequence']})"
+                if "result_sequence" in row else f"{row['id'].rsplit('/', 1)[-1]} ({row['state']})"
+                for row in swarm["members"]
+            )
             lines.append(f"All voters · swarm {swarm['batch_id']} through #{swarm['through_seq']} · members {members}")
             if swarm.get("blind"):
                 lines.append("Blind findings · separate order per seat · attribution in the saved memo")

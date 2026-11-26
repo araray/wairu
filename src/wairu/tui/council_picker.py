@@ -577,6 +577,8 @@ class CouncilPicker:
             choices.append(("Remove finding", partial(self.set_finding, ordinal, None)))
         choices.extend((("Back to findings", partial(self.findings_menu, ordinal)), ("Back to brief", self.brief)))
         header = f"Worker {ordinal} · generation {row['generation']} · {row['state']} · {self.finding_batch}"
+        if sequence := row.get("result_sequence"):
+            header += f" · result #{sequence}"
         summary = plain_output(row["summary"]) if completed_finding(row) else "No completed finding is available."
         self.menu("Review swarm finding", choices, details=f"{header}\n\n{summary}")
 
@@ -797,8 +799,10 @@ class CouncilPicker:
                 lines.extend(["", "Common voting instructions", report["ballot_instructions"]])
             if blind:
                 lines.extend(("", f"Blind swarm findings · {blind['batch_id']} through #{blind['through_seq']}"))
-                lines.extend(f"{row['finding_id']} · worker {row['id'].rsplit('/', 1)[-1]} · generation {row['generation']}"
-                             for row in blind["members"])
+                for row in blind["members"]:
+                    worker = row["id"].rsplit("/", 1)[-1]
+                    lines.append(f"{row['finding_id']} · worker {worker} · generation {row['generation']}"
+                                 f" · result #{row['result_sequence']}")
             if packet:
                 label = "workspace snapshot" if self.source_workspace else f"Git {packet['commit']}"
                 lines.extend(("", f"Worker evidence · {label}"))

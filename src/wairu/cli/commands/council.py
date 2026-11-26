@@ -110,7 +110,7 @@ def _evidence_roster(batch: str, *, include_result_sequences: bool = False) -> d
 
 
 def swarm_evidence_rows(batch: str) -> tuple[dict[int, dict], str | None]:
-    roster = _evidence_roster(batch)
+    roster = _evidence_roster(batch, include_result_sequences=True)
     return {member["ordinal"]: swarm_finding(member) for member in roster["members"]}, roster.get("budget_id")
 
 
@@ -134,10 +134,22 @@ def read_swarm_evidence(batch: str, ordinals: list[int], *, blind: bool = False)
         "members": findings,
         "provenance": "worker-reported; source freshness unverified",
     }
+    return _seal_swarm_packet(packet), roster.get("budget_id")
+
+
+def _seal_swarm_packet(packet: dict) -> dict:
     encoded = json.dumps(packet, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
     if len(encoded) > SWARM_EVIDENCE_BYTES:
         raise ValueError("Review evidence exceeds 64 KiB. Select fewer ordinals with --member.")
-    return {**packet, "sha256": hashlib.sha256(encoded).hexdigest()}, roster.get("budget_id")
+    return {**packet, "sha256": hashlib.sha256(encoded).hexdigest()}
+
+
+def _legacy_selected_swarm_packet(packet: dict) -> dict:
+    legacy = {key: value for key, value in packet.items() if key != "sha256"}
+    legacy["members"] = [
+        {key: value for key, value in row.items() if key != "result_sequence"} for row in packet["members"]
+    ]
+    return _seal_swarm_packet(legacy)
 
 
 def swarm_evidence(batch: str, ordinals: list[int], *, blind: bool = False) -> dict:
@@ -739,6 +751,7 @@ async def consult_options(
         if swarm:
             evidence, source_budget = await asyncio.to_thread(read_swarm_evidence, swarm, member, blind=blind_swarm)
         if blind_swarm:
+            swarm_packet = evidence
             evidence, anonymous_sources = freeze_blind_swarm(evidence)
     except ValueError as exc:
         if expected_evidence is not None and blind_swarm:
@@ -770,17 +783,20 @@ async def consult_options(
         if evidence_preview is None:
             raise ValueError("--expect-evidence requires swarm summaries or cited passages")
         if blind_swarm and evidence_preview["sha256"] != expected_evidence:
-            # Earlier approvals bound the entire batch cursor. Reuse their
-            # original wire IDs if the full preview still matches exactly.
-            try:
-                legacy, legacy_budget = await asyncio.to_thread(read_swarm_evidence, swarm, member)
-                legacy_evidence, legacy_sources = freeze_blind_swarm(legacy)
-            except ValueError:
-                pass
-            else:
-                approved = preview_evidence(legacy_evidence, source_packet, blind_swarm=legacy_sources)
-                if approved["sha256"] == expected_evidence and legacy_budget == source_budget:
-                    evidence, anonymous_sources, evidence_preview = legacy_evidence, legacy_sources, approved
+            # Preserve the wire IDs approved by older previews at either cursor.
+            legacy = _legacy_selected_swarm_packet(swarm_packet)
+            legacy_evidence, legacy_sources = freeze_blind_swarm(legacy)
+            approved = preview_evidence(legacy_evidence, source_packet, blind_swarm=legacy_sources)
+            if approved["sha256"] != expected_evidence:
+                try:
+                    legacy, legacy_budget = await asyncio.to_thread(read_swarm_evidence, swarm, member)
+                    if legacy_budget == source_budget:
+                        legacy_evidence, legacy_sources = freeze_blind_swarm(legacy)
+                        approved = preview_evidence(legacy_evidence, source_packet, blind_swarm=legacy_sources)
+                except ValueError:
+                    pass
+            if approved["sha256"] == expected_evidence:
+                evidence, anonymous_sources, evidence_preview = legacy_evidence, legacy_sources, approved
         if evidence_preview["sha256"] != expected_evidence:
             raise CouncilEvidenceChanged("Council evidence changed since preview. Run --preview-roster again.")
     if preview_only:
@@ -1759,8 +1775,11 @@ def format_memo(report: dict) -> str:
     evidence = report.get("review_evidence") or {}
     if attribution := report.get("blind_swarm"):
         lines.append(f"Blind swarm findings · {attribution['batch_id']} through #{attribution['through_seq']}")
-        lines.extend(f"  {row['finding_id']} · worker {row['id']} · generation {row['generation']}"
-                     for row in attribution["members"])
+        for row in attribution["members"]:
+            finding = f"  {row['finding_id']} · worker {row['id']} · generation {row['generation']}"
+            if sequence := row.get("result_sequence"):
+                finding += f" · result #{sequence}"
+            lines.append(finding)
     if evidence.get("schema") == WORKTREE_REVIEW_SCHEMA:
         lines.extend((
             f"Worktree {evidence['assignment']}",

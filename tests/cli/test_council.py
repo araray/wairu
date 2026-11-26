@@ -1,5 +1,6 @@
 """Offline council runs through the public CLI and shared Grimoire pack."""
 
+import hashlib
 import json
 import subprocess
 from types import SimpleNamespace
@@ -581,16 +582,22 @@ def test_council_uses_selected_swarm_evidence_and_sealed_previous_round(tmp_path
     assert json.loads(cli.invoke(app, ["council", "list"]).stdout)[0]["id"] == report["council_id"]
     reopened = cli.invoke(app, ["council", "show", report["council_id"]])
     assert json.loads(reopened.stdout) == report
-    approved, attribution = freeze_blind_swarm(swarm_evidence(batch, [1]))
-    legacy = preview_evidence(approved, None, blind_swarm=attribution)["sha256"]
     pinned = {"p:a#p": outcomes["p:a"], "q:b#q": outcomes["q:b"]}
-    recorded, provider = run_council(
-        tmp_path, monkeypatch, seats, pinned, *args, "--blind-swarm", "--expect-evidence", legacy,
-    )
-    assert recorded.exit_code == 0, (recorded.output, recorded.exception)
-    approved_report = json.loads(recorded.stdout)
-    assert approved_report["blind_swarm"] == attribution
-    assert all(json.loads(call[0])["review_evidence"] == approved for call in provider.calls)
+    # Older previews pinned either the selected result cursor or the full batch cursor.
+    previous = swarm_evidence(batch, [1])
+    del previous["sha256"]
+    for cursor in (3, 4):
+        packet = {**previous, "through_seq": cursor}
+        serialized = json.dumps(packet, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+        approved, attribution = freeze_blind_swarm({**packet, "sha256": hashlib.sha256(serialized).hexdigest()})
+        legacy = preview_evidence(approved, None, blind_swarm=attribution)["sha256"]
+        recorded, provider = run_council(
+            tmp_path, monkeypatch, seats, pinned, *args, "--blind-swarm", "--expect-evidence", legacy,
+        )
+        assert recorded.exit_code == 0, (recorded.output, recorded.exception)
+        approved_report = json.loads(recorded.stdout)
+        assert approved_report["blind_swarm"] == attribution
+        assert all(json.loads(call[0])["review_evidence"] == approved for call in provider.calls)
     elsewhere = tmp_path / "other"
     elsewhere.mkdir()
     monkeypatch.chdir(elsewhere)

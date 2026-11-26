@@ -286,6 +286,9 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
         expected_findings.add("Compatibility finding.")
     assert memo["blind_swarm"]["through_seq"] == max(result_sequences[i] for i in range(1, len(generations) + 1))
     assert [row["generation"] for row in memo["blind_swarm"]["members"]] == generations
+    assert [row["result_sequence"] for row in memo["blind_swarm"]["members"]] == [
+        result_sequences[i] for i in range(1, len(generations) + 1)
+    ]
     assert len(council_http.calls) == 2
     if budget:
         assert memo["budget"]["budget_id"] == memo["roster_preview"]["budget_id"] == budget

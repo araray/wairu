@@ -3635,8 +3635,9 @@ Add `--blind-swarm` to review selected completed findings under anonymous
 IDs. Each voter and the facilitator receive the finding text in a separate,
 reproducible order. Wairu sends the summaries verbatim and keeps the worker
 IDs, assignments, routes, and roles in the private record. The recorded
-request can replay the same order after a restart. The private memo maps
-finding IDs back to worker positions. `council memo --shareable` omits that
+request can replay the same order after a restart. The private preview and
+memo associate each finding with its worker, generation, and exact result
+sequence. `council memo --shareable` omits that
 mapping. Use `--preview-roster` and `--expect-evidence` to pin the reviewed
 selection before dispatch. The receipt cursor identifies the last result
 among the selected findings. Other workers can finish without changing the

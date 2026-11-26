@@ -218,7 +218,10 @@ def format_council_memo(report: dict) -> str:
         findings = {row["id"]: row["summary"] for row in report["blind_findings"]}
         for row in attribution["members"]:
             identifier = row["finding_id"]
-            lines.append(f"- `{identifier}` · worker {_md(row['id'])} · generation {row['generation']}")
+            finding = f"- `{identifier}` · worker {_md(row['id'])} · generation {row['generation']}"
+            if sequence := row.get("result_sequence"):
+                finding += f" · result #{sequence}"
+            lines.append(finding)
             lines.append(f"  - {_md(findings[identifier])}")
     for decision in report["rounds"]:
         lines.extend(("", f"## Round {decision['round']} · brief {decision['brief_revision']}", ""))
