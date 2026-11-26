@@ -485,7 +485,7 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
                 assert current["wake_ancestry"] == final["wake_ancestry"]
 
         with Peer([sys.executable, "-c", PAUSE_CHILD, *launch, "--record-turns", "--session", "owner"],
-                  {**env, "WAIRU_FIXTURE_NESTED_CUT": cut}, workspace, 65 if cut == "owner_wake" else 40,
+                  {**env, "WAIRU_FIXTURE_NESTED_CUT": cut}, workspace, 65 if cut in {"owner_wake", "sealed"} else 40,
                   tmp_path / "original.log") as peer:
             peer.terminal(b"Enter sends")
             if depth == 3 and cut == "sent":
@@ -552,6 +552,32 @@ def test_native_nested_review_admission_and_recovery(tmp_path, monkeypatch, cut,
             while read_swarm(journal, str(workspace), root["id"])["members"][1]["state"] != "completed":
                 assert peer.process.poll() is None and time.monotonic() < deadline
                 time.sleep(.025)
+            if cut == "sealed":
+                from wairu.sessions.tasks import ConversationTasks
+
+                owner = ConversationTasks(journal, workspace, "owner", "owner")
+                assert [row["id"] for row in owner.rows() if row["kind"] == "swarm"] == [root["id"]]
+                stranger = ConversationTasks(journal, workspace, "other", "other")
+                with pytest.raises(ValueError, match="this conversation"):
+                    stranger.swarm_tree(nested["id"])
+                requests = len(script.requests)
+                peer.send(b"/tasks\r")
+                peer.terminal(b"Esc chat")
+                peer.send(b"\r")
+                peer.terminal(b"n tree")
+                peer.send(b"n")
+                peer.terminal(b"2 batches \xc2\xb7 1/1 nested reviewers")
+                peer.send(b"\x1b[Br")
+                peer.terminal(nested["id"].encode())
+                peer.send(b"o")
+                peer.terminal(b"root roster")
+                peer.send(b"\x1b[Bo")
+                peer.terminal(b"Leaf confirmed original sample.")
+                peer.send(b"\x1b")
+                peer.terminal(b"root roster")
+                peer.send(b"\x1b")
+                peer.terminal(root["id"].encode())
+                assert len(script.requests) == requests
             if cut == "stop":
                 if depth == 3:
                     cursor = asyncio.run(_stop_via_host([*command, "host"], env, workspace, root["id"], nested["id"]))

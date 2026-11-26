@@ -29,12 +29,16 @@ _TIMELINE_KEYS = "↑↓ Choose · Enter inspect · Tab read · Esc close"
 
 class TraceTimelineView(Stack):
     def __init__(self, report, close, *, selected=None, return_label="Return to chat", tree_loader=None,
-                 inbox_reader=None):
+                 inbox_reader=None, open_roster=None):
         self.report = report
         self.close = close
         self.return_label = return_label
         self.start = 0
         self.tree_loader = tree_loader
+        self.open_roster = open_roster
+        self.timeline_keys = (
+            "↑↓ Choose · Enter inspect · o roster · r refresh · Esc back" if open_roster else _TIMELINE_KEYS
+        )
         self.tree_load = None
         self.inbox_reader = inbox_reader
         self.archive = None
@@ -63,7 +67,7 @@ class TraceTimelineView(Stack):
         self.details.set_wrap(TextWrap.WORD)
         self.details.set_selectable(True)
         self.title = Label(title)
-        self.instructions = Label(_TIMELINE_KEYS)
+        self.instructions = Label(self.timeline_keys)
         super().__init__(
             self.title, self.selection, self.instructions,
             self.details, id="trace-timeline",
@@ -100,9 +104,18 @@ class TraceTimelineView(Stack):
         if not isinstance(payload, dict):
             return
         key = payload.get("key")
+        shortcut = key or payload.get("text")
         if key in ("Esc", "Escape"):
             self._close_inbox() if self.inbox_open else self.close()
-        elif (key or payload.get("text")) in ("r", "R") and self.archive and not self.inbox_open:
+        elif (self.swarm_tree and self.open_roster is not None and shortcut in ("o", "r")
+              and self.tree_load is None):
+            cursor = self.selection.cursor_key
+            batch = self.report["nodes"][cursor]["batch_id"] if type(cursor) is int else self.report["selected_batch"]
+            if shortcut == "o" and type(cursor) is int:
+                self.open_roster(batch)
+            elif shortcut == "r" and self.tree_loader is not None:
+                self.tree_load = asyncio.create_task(self._load_tree(None, batch=batch))
+        elif shortcut in ("r", "R") and self.archive and not self.inbox_open:
             self._open_inbox()
         else:
             return
@@ -164,7 +177,7 @@ class TraceTimelineView(Stack):
             self.close()
         elif key in ("next", "previous"):
             self.archive = None
-            self.instructions.set_text(_TIMELINE_KEYS)
+            self.instructions.set_text(self.timeline_keys)
             self.start += _PAGE_SIZE if key == "next" else -_PAGE_SIZE
             self._populate()
         elif key in ("older-wakes", "latest-wakes") and self.tree_load is None:
@@ -174,7 +187,7 @@ class TraceTimelineView(Stack):
             text, archive = self._entry(key)
             self.archive = (key, *archive) if archive else None
             self.instructions.set_text(
-                "R Open inbox · ↑↓ Choose · Enter inspect · Esc close" if archive else _TIMELINE_KEYS,
+                "R Open inbox · ↑↓ Choose · Enter inspect · Esc close" if archive else self.timeline_keys,
             )
             self.details.set_text(text)
             self.details.scroll_to_line(0)
@@ -225,9 +238,9 @@ class TraceTimelineView(Stack):
                                   + _escape_terminal_controls(text))
         self.details.scroll_to_line(0)
 
-    async def _load_tree(self, before):
+    async def _load_tree(self, before, *, batch=None):
         try:
-            report = await self.tree_loader(self.report["root_batch"], before=before)
+            report = await self.tree_loader(batch or self.report["root_batch"], before=before)
         except (OSError, ValueError) as exc:
             self.details.set_text(str(exc))
         else:

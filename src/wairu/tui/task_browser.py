@@ -30,6 +30,8 @@ class TaskBrowser(Stack):
         self.review_edit = review_edit
         self.review_result = review_result
         self.batch = self.worker = self.output = self.operation = None
+        self.swarm_tree_view = self.tree_root = None
+        self.has_review_tree = False
         self.watch = None
         self.output_scroll = 0
         self.router = None
@@ -106,7 +108,7 @@ class TaskBrowser(Stack):
             await self.output.shutdown()
 
     def _key(self, context):
-        if self.comparison is not None or self.worker_diff is not None:
+        if self.comparison is not None or self.worker_diff is not None or self.swarm_tree_view is not None:
             return
         payload = context.event.payload
         key = payload.get("text") if context.event.type == "input.text" else payload.get("key")
@@ -148,12 +150,16 @@ class TaskBrowser(Stack):
                     self.hint.set_text("Queuing follow-up…" if self.follow_up else "Sending message…")
                 else:
                     self._close_message()
+            elif self.tree_root:
+                self._start(self._refresh_swarm, self.tree_root)
             elif self.batch:
                 self._start(self._refresh_tasks)
             else:
                 self.close(self)
         elif self.output is not None or self.message_target is not None:
             return
+        elif key == "n" and self.has_review_tree:
+            self._start(self._open_swarm_tree)
         elif key == "i" and self.batch:
             position = self._selected_worker()
             if position not in self.message_inboxes:
@@ -284,6 +290,8 @@ class TaskBrowser(Stack):
             self.watch.cancel()
             self.watch = None
         self.batch = self.worker = None
+        self.tree_root = None
+        self.has_review_tree = False
         self.nodes = {}
         self.stop_targets = {}
         self.message_targets = {}
@@ -340,12 +348,12 @@ class TaskBrowser(Stack):
             raise ValueError("The saved review no longer matches this result receipt.")
         await self._open_worker_result(refs, ref, 1)
 
-    async def _refresh_swarm(self, batch, following=False):
+    async def _refresh_swarm(self, batch, following=False, *, tree_root=None):
         finished_retry = None
         if (self.message_target is not None or self.retry_review is not None or self.result_page is not None
                 or self.comparison is not None or self.worker_diff is not None):
             return
-        if self.retry_job is not None:
+        if self.batch == batch and self.retry_job is not None:
             job = await asyncio.to_thread(self.store.jobs.inspect, self.retry_job)
             if job["state"] not in ACTIVE_JOB_STATES:
                 finished_retry = job
@@ -371,8 +379,13 @@ class TaskBrowser(Stack):
             return
         previous = self.selection.cursor_key if self.batch == batch else batch
         if self.batch != batch:
+            if self.watch is not None:
+                self.watch.cancel()
+                self.watch = None
+            self.tree_root = tree_root
             self.worker = None
             self.retry_marks.clear()
+            self.retry_attempt = self.retry_job = None
             self.retry_failure = None
             self.compare_ref = None
         if finished_retry:
@@ -380,6 +393,7 @@ class TaskBrowser(Stack):
             if (finished_retry["state"], finished_retry["returncode"]) != ("exited", 0):
                 self.retry_failure = finished_retry["id"]
         self.batch = batch
+        self.has_review_tree = view.get("has_review_tree", False)
         self.nodes = nodes
         self.stop_targets = targets
         self.message_targets = messages
@@ -414,7 +428,10 @@ class TaskBrowser(Stack):
             for key, node in self.nodes.items()
         ], previous)
         self._show_detail(self.nodes.get(self.worker, self.nodes[self.batch])["detail"])
-        actions = ["Esc reviews" if self.review_page is not None else "Esc tasks", "Enter details"]
+        back = "Esc root roster" if self.tree_root else "Esc reviews" if self.review_page is not None else "Esc tasks"
+        actions = [back, "Enter details"]
+        if self.has_review_tree:
+            actions.append("n tree")
         if self.retry_targets:
             actions.append("Space mark")
         if self.retry_marks:
@@ -445,9 +462,41 @@ class TaskBrowser(Stack):
     async def _follow_swarm(self, batch):
         while self.batch == batch:
             await asyncio.sleep(1)
-            if (self.batch == batch and self.message_target is None and self.retry_review is None
+            if (self.batch == batch and self.swarm_tree_view is None
+                    and self.message_target is None and self.retry_review is None
                     and self.result_page is None and self.comparison is None and self.worker_diff is None):
                 self._start(self._refresh_swarm, batch, True)
+
+    async def _load_swarm_tree(self, batch, *, before=None):
+        return await asyncio.to_thread(self.store.swarm_tree, batch, before=before)
+
+    async def _open_swarm_tree(self):
+        from wairu.tui.trace_timeline_view import TraceTimelineView
+
+        report = await self._load_swarm_tree(self.batch)
+        view = TraceTimelineView(
+            report, lambda: asyncio.get_running_loop().call_soon(self._close_swarm_tree),
+            return_label="Return to roster", tree_loader=self._load_swarm_tree,
+            open_roster=lambda batch: self._start(self._enter_tree_roster, batch, report["root_batch"]),
+        )
+        self.tree.mount(self, view)
+        self.swarm_tree_view = view
+        self.set_tracks([Length.cells(0), Length.fill()])
+        self.panel.set_visibility(Visibility.HIDDEN)
+        self._focus(view.selection)
+
+    def _close_swarm_tree(self):
+        view = self.swarm_tree_view
+        if view is not None and self.tree is not None:
+            self.swarm_tree_view = None
+            self.panel.set_visibility(Visibility.VISIBLE)
+            self.tree.unmount(view.identifier)
+            self.set_tracks([Length.fill()])
+            self._focus(self.selection)
+
+    async def _enter_tree_roster(self, batch, root):
+        self._close_swarm_tree()
+        await self._refresh_swarm(batch, tree_root=root if batch != root else None)
 
     async def _open_worker_result(self, refs, ref, page):
         result = await asyncio.to_thread(self.store.worker_result, ref, page)

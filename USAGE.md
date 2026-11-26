@@ -1418,6 +1418,12 @@ attempts. The delivery state updates while the inbox is open. Press `r` to
 refresh or Esc to return to the roster. You can use the inbox while the parent
 agent is busy.
 
+If the swarm can delegate reviews, press `n` from its roster to open the
+recorded tree. Select a batch and press `o` to open its worker roster, or
+press `r` to refresh the tree. You can read a completed nested worker's
+report while the root swarm is still running. Esc from a nested roster
+returns to the root roster.
+
 Ask the parent to give one or more settled chat-launched reviewers a follow-up.
 It proposes `follow_swarm_review` with each stable `agent_id` from `wait_swarm`
 and the new instruction. The usual tool approval shows the source position and

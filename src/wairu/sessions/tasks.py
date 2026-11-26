@@ -80,11 +80,15 @@ class ConversationTasks:
                        JOIN events opened ON opened.stream=s.id AND opened.seq=1 AND opened.kind='batch.opened'
                        WHERE s.workspace=? AND s.parent=? AND s.category='swarm' AND (? IS NULL OR s.id=?)
                        AND json_type(opened.body,'$.operator_submission') IS NULL
+                       AND (? IS NOT NULL OR (
+                           json_type(opened.body,'$.parent_effect.root_batch') IS NULL
+                           AND json_type(opened.body,'$.wake_ancestry.native_group') IS NULL
+                       ))
                        ORDER BY (SELECT e.kind FROM events e WHERE e.stream=s.id
                                  AND e.kind IN ('batch.opened','batch.resumed','batch.closed')
                                  ORDER BY e.seq DESC LIMIT 1) = 'batch.closed', s.created DESC, s.id
                        LIMIT ?""",
-                    (self.workspace, self.parent, batch, batch, _MAX_SWARMS),
+                    (self.workspace, self.parent, batch, batch, batch, _MAX_SWARMS),
                 ).fetchall()
         except (FileNotFoundError, UninitializedJournal):
             return []
@@ -155,6 +159,7 @@ class ConversationTasks:
         roster = read_swarm_roster(self.journal, self.workspace, batch, include_result_sequences=True)
         background = roster.get("submission") == "operator"
         view = project_swarm_view(batch, roster)
+        view["has_review_tree"] = any(key in roster for key in ("nested_reviewers", "delegated_by", "peer_tree_root"))
         generation = view["generation"]
         active = {
             member["id"]: WorkerAddress(member["agent_id"], member["id"], generation)
@@ -195,6 +200,14 @@ class ConversationTasks:
                 if member.get("worktree"):
                     view["edit_targets"][member["id"]] = refs
         return view
+
+    def swarm_tree(self, batch: str, *, before=None) -> dict:
+        from wairu.sessions.swarm_tree import inspect_swarm_tree
+
+        self._batch_parent(batch)
+        report = inspect_swarm_tree(self.journal, self.workspace, batch, before=before)
+        self._batch_parent(report["root_batch"])
+        return report
 
     def worker_result(self, ref: WorkerResultRef, page: int):
         self._batch_parent(ref.batch)
