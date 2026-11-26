@@ -91,7 +91,8 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "job.list", "job.read", "job.completions", "job.review-completions",
          "artifact.list", "artifact.open", "artifact.transfer", "artifact.transfer.page", "workflow.view", "workflow.view.page",
          "workflow.approval.read", "workflow.approval.status", "workflow.timeline",
-         "conversation.transcript", "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
+         "conversation.transcript", "conversation.usage", "conversation.usage.page",
+         "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
          "turn.steer.status", "turn.provider_retry.inspect", "turn.archive.inspect", "interaction.read",
          "turn.tools", TURN_TOOLS_TRANSPORT, "turn.tools.page",
          "question.pending", "question.read",
@@ -268,6 +269,20 @@ class HostService:
                         db, self.workspace, anchor, after, through, limit,
                         include_tool_text=_boolean(params.get("include_tool_text", False), "include_tool_text"),
                     )
+            case "conversation.usage":
+                from wairu.repl.usage_stats import recorded_conversation_usage_json
+                from wairu.sessions.turn_usage import read_recorded_conversation_usage
+
+                require_fields(params, ("anchor_turn_id",))
+                anchor = _stream_id(params["anchor_turn_id"], "anchor_turn_id")
+                report = read_recorded_conversation_usage(self.journal, self.workspace, self._parent(anchor))
+                return self._open_view("conversation usage", {
+                    "anchor_turn_id": anchor, "usage": recorded_conversation_usage_json(report),
+                })
+            case "conversation.usage.page":
+                require_fields(params, ("snapshot_id", "offset"))
+                return self._view_page("conversation usage", _stream_id(params["snapshot_id"], "snapshot_id"),
+                                       _number(params["offset"], "offset", 0, MAX_VIEW_BYTES))
             case "session.transcript.text":
                 require_fields(params, ("turn_id", "seq"), ("offset", "limit", "include_tool_text"))
                 turn = _stream_id(params["turn_id"], "turn_id")

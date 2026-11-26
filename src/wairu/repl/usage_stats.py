@@ -984,6 +984,35 @@ def recorded_conversation_usage_json(report):
     }
 
 
+def format_attached_conversation_usage(report) -> str:
+    """Summarize the shared journal snapshot for an attached terminal."""
+    turns, missing = report["turns"], report["unavailable_turns"]
+    lines = [f"Journaled conversation usage · {turns - missing:,}/{turns:,} turns verified"]
+    lines.extend(f"{label} · {value}" for label, value in _model_request_rows(report["model_requests"]))
+    totals = report["model_steps"]
+    steps = totals["steps"]
+    sources = totals["usage_sources"]
+    provenance = [f"{sources[source]:,} {source}" for source in ("provider-reported", "locally estimated")
+                  if source in sources]
+    if incomplete := totals["incomplete_steps"]:
+        provenance.append(f"{incomplete:,} incomplete")
+    lines.append(" · ".join((f"Model steps · {steps:,}", *provenance)))
+    for key, label in (("input", "Input"), ("output", "Output"), ("cache_read", "Cache read"),
+                       ("cache_write", "Cache write"), ("reasoning", "Reasoning")):
+        coverage = totals[f"{key}_coverage"]
+        if coverage or key in {"input", "output"}:
+            lines.append(f"{label} tokens · {_tokens(totals[f'{key}_tokens'])} · {coverage:,}/{steps:,} steps")
+    if fees := format_reported_fees(totals["reported_fees_usd"], totals["fee_coverage"], steps):
+        lines.append(f"Provider-reported fees · {fees}")
+    routes = report["routes"]
+    for route in routes[:12]:
+        lines.append(f"{_display(route['route'])[:96]} · {_tokens(route['input_tokens'])} in / "
+                     f"{_tokens(route['output_tokens'])} out · {route['steps']:,} steps")
+    if len(routes) > 12:
+        lines.append(f"{len(routes) - 12:,} more routes · use wairu session usage with --socket for JSON")
+    return "\n".join(lines)
+
+
 def _model_request_rows(counts: Mapping[str, int]) -> Rows:
     if not counts:
         return []

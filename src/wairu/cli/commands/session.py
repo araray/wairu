@@ -58,8 +58,25 @@ def show(
 
 
 @app.command("usage")
-def session_usage(session_id: str) -> None:
+def session_usage(
+    session_id: str = typer.Argument(..., help="Conversation ID, or an anchor turn ID with --socket."),
+    socket_path: Path | None = typer.Option(None, "--socket", help="Read usage from this shared local Wairu host."),
+) -> None:
     """Summarize journaled coding usage for a conversation in this checkout."""
+    if socket_path is not None:
+        from wairu.host.client import attach_host
+
+        async def read_shared():
+            async with attach_host(socket_path, workspace=Path.cwd()) as client:
+                return await client.read_conversation_usage(session_id)
+
+        try:
+            result = asyncio.run(read_shared())
+        except (OSError, ValueError) as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        typer.echo(json.dumps(result, ensure_ascii=False))
+        return
+
     from wairu.repl.usage_stats import recorded_conversation_usage_json
     from wairu.sessions.turn_usage import read_recorded_conversation_usage
 

@@ -289,6 +289,18 @@ class HostClient:
         return self._transcript_pages(UUID(anchor_turn_id).hex, after_position, limit, follow,
                                       conversation=True, include_tool_text=include_tool_text)
 
+    async def read_conversation_usage(self, anchor_turn_id: str) -> dict[str, Any]:
+        """Read journaled usage for the conversation containing this interactive turn."""
+        if "conversation.usage" not in self.hello["capabilities"]:
+            raise HostConnectionError("Conversation usage is unavailable on this host")
+        anchor = UUID(anchor_turn_id).hex
+        view = await self._read_view("conversation.usage", "conversation.usage.page", anchor_turn_id=anchor)
+        usage = view.get("usage")
+        if (view.get("anchor_turn_id") != anchor or not isinstance(usage, dict)
+                or usage.get("schema") != "wairu.conversation.usage.v1"):
+            raise HostConnectionError("Invalid conversation usage snapshot")
+        return usage
+
     async def read_live_response(self, turn_id: str, *, conversation: bool = False) -> dict[str, Any]:
         """Inspect a transient snapshot separately from the committed cursor."""
         identity = "anchor_turn_id" if conversation else "turn_id"

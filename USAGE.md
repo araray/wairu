@@ -4644,6 +4644,9 @@ uses it when saved model usage is unavailable. Local estimates, provider
 measurements and provider-reported fees have separate coverage. Older steps
 without usage receipts count as incomplete. `wairu session usage SESSION_ID`
 returns the same journaled model totals and serving-route breakdown as JSON.
+From another terminal in the same workspace, use `wairu session usage
+ANCHOR_TURN_ID --socket PATH`. In `wairu turn attach --conversation`, enter
+`/usage` to inspect the latest journal snapshot while the owner keeps working.
 
 `/usage session` reports recorded provider-tool calls alongside chat and swarm
 usage. Vision and native search show input and output when the adapter supplies

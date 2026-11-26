@@ -244,6 +244,8 @@ class TurnObserver:
                     hint = "Enter sends · /review · /allow · /deny · /notices · Ctrl+Q" if (
                         self.conversation and "turn.submit" in methods
                     ) else self.approval_hint
+                    if self.conversation and "conversation.usage" in methods:
+                        hint = hint.replace("/notices", "/usage · /notices")
                     if "turn.cancel" in methods:
                         hint = hint.replace("Ctrl+Q", "Ctrl+C stops · Ctrl+Q")
                     if "turn.steer" in methods:
@@ -357,6 +359,10 @@ class TurnObserver:
                     raise ValueError("Use /notices")
                 if not self.notices.open_history():
                     raise ValueError("Notification history unavailable")
+            elif command == "/usage":
+                if rest or not self.conversation:
+                    raise ValueError("Use /usage when attached with --conversation")
+                await self._show_usage()
             elif command == "/cancel" and not rest:
                 await self._cancel_turn()
             elif command == "/steer":
@@ -436,6 +442,15 @@ class TurnObserver:
                 raise ValueError("This shared host does not accept answers")
             raise ValueError("Review unavailable")
         return self.client
+
+    async def _show_usage(self):
+        from wairu.repl.usage_stats import format_attached_conversation_usage
+
+        if self.client is None:
+            raise ValueError("Wait for the shared host to reconnect")
+        report = await self.client.read_conversation_usage(self.turn_id)
+        text = format_attached_conversation_usage(report)
+        self.model.append_block(TranscriptRole.SYSTEM, text, 0, TranscriptStatus.COMPLETE)
 
     async def _job_command(self, args):
         if args[:1] != ["follow"]:

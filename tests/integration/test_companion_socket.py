@@ -9,6 +9,7 @@ import subprocess
 import sys
 from base64 import b64decode
 from contextlib import asynccontextmanager, contextmanager, suppress
+from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -130,6 +131,88 @@ def test_socket_refuses_to_replace_an_unrelated_path(tmp_path):
             assert process.wait(timeout=8) == 1
             assert "unrecognized file" in process.stderr.read().decode()
         assert endpoint.read_text() == "existing file"
+
+
+async def test_read_only_socket_usage_matches_the_local_journal(tmp_path, monkeypatch):
+    from wairu.sessions.coding_receipts import CodingReceipts
+
+    workspace, home, observer_home = (tmp_path / name for name in ("project", "owner-home", "observer-home"))
+    for folder in (workspace, home, observer_home):
+        folder.mkdir()
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+
+    async def close_turn(parent, input_tokens, *, directory=workspace):
+        turn = CodingReceipts(journal, str(directory), parent=parent)
+        await turn.open_interactive(llmcore_session_id=parent, display_prompt="Private fixture prompt")
+        await turn.add("attempt.started", "0", step=0)
+        await turn.add("attempt.settled", "0", step=0, text="Private fixture answer", calls=[], model_usage={
+            "version": 1, "source": "provider-reported", "fields": {
+                "provider": "openrouter", "configured_instance": "research", "model": "team/chat-model",
+                "prompt_tokens": input_tokens, "completion_tokens": 3, "cached_tokens": 2,
+                "reported_cost_usd": 0.0,
+            },
+        })
+        await turn.add("turn.closed", "", response="Private fixture answer")
+        return turn.id
+
+    anchor = await close_turn("owner", 12)
+    await close_turn("neighbor", 10000)
+    outside = await close_turn("owner", 10000, directory=tmp_path)
+
+    def usage_cli(*args, user_home):
+        return json.loads(subprocess.check_output(
+            [sys.executable, "-c", "from wairu.cli.main import main; main()", "session", "usage", *args],
+            cwd=workspace, env={**os.environ, "HOME": str(user_home)}, timeout=25,
+        ))
+
+    with TemporaryDirectory(prefix="wairu-usage-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with local_host(workspace, home, endpoint, "--read-only") as process:
+            async with ready_socket(process, endpoint, workspace) as client:
+                first = await client.read_conversation_usage(anchor)
+                assert first["model_steps"]["input_tokens"] == 12
+                with pytest.raises(HostError, match="Unknown recorded interactive turn"):
+                    await client.read_conversation_usage(outside)
+                with pytest.raises(HostError, match="unexpected parameter"):
+                    await client.call("conversation.usage", anchor_turn_id=anchor, parent="neighbor")
+                await close_turn("owner", 8)
+                current = await client.read_conversation_usage(anchor)
+                assert current["turns"] == 2
+                assert current["model_steps"]["input_tokens"] == 20
+                assert current["model_steps"]["reported_fees_usd"] == 0.0
+                assert current["routes"][0]["model"] == "team/chat-model"
+                assert "Private fixture" not in json.dumps(current)
+                local, remote = await asyncio.gather(
+                    asyncio.to_thread(usage_cli, "owner", user_home=home),
+                    asyncio.to_thread(usage_cli, anchor, "--socket", str(endpoint), user_home=observer_home),
+                )
+                assert current == local == remote
+
+            if find_spec("avui") is not None:
+                from avui.backend import HeadlessBackend, HeadlessConfig
+                from avui.core import Size
+
+                from wairu.tui.turn_observer import TurnObserver
+
+                monkeypatch.setenv("HOME", str(observer_home))
+                backend = HeadlessBackend(HeadlessConfig(Size(105, 24)))
+                observer = TurnObserver(endpoint, str(workspace), anchor, conversation=True, backend=backend)
+                run = asyncio.create_task(observer.run())
+                try:
+                    async with asyncio.timeout(8):
+                        while observer.client is None or observer.composer.tree is None:
+                            await asyncio.sleep(0.01)
+                        observer.composer.set_text("/usage")
+                        assert observer.composer.submit()
+                        while "Journaled conversation usage" not in backend.plain_text():
+                            await asyncio.sleep(0.01)
+                    text = backend.plain_text()
+                    assert "2/2 turns verified" in text and "Input tokens · 20" in text
+                    assert "Cache read tokens · 4" in text
+                    assert "Provider-reported fees · $0.000000 USD" in text
+                finally:
+                    observer.app.stop(reason="test complete")
+                    await run
 
 
 async def test_swarm_view_pages_freeze_full_roster_per_connection(tmp_path):
