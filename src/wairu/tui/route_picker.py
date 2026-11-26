@@ -226,19 +226,21 @@ class RoutePicker:
         terms = query.casefold().split()
         visible = [row for row in rows if all(term in f"{row.name} {row.credential}".casefold() for term in terms)]
         pools = [name for name in self.pools if all(term in f"pool:{name}".casefold() for term in terms)]
-        self.matches = len(visible) + len(pools)
+        saved = (not self.worker and not self.provider_only and not self.vision_required
+                 and all(term in "saved routes" for term in terms))
+        self.matches = len(visible) + len(pools) + int(saved and bool(terms))
         choices = [(str(row), partial(self.select_provider, row.name)) for row in visible]
         choices.extend((f"pool:{name} · guarded provider pool", partial(self._select_pool, name)) for name in pools)
         subdued = {i for i, row in enumerate(visible) if row.needs_key or row.credential == "external setup"
                    or (self.assignment and row.credential == "session key")}
         if not self.worker and not self.assignment:
             choices.append(("Add OpenAI-compatible endpoint", self.add_endpoint))
-            if not self.provider_only:
-                if not self.vision_required:
-                    choices.append(("Saved routes", self.saved_routes))
-                choices.append(("Find models across providers", self.find_models))
+        if saved:
+            choices.append(("Saved routes", self.saved_routes))
+        if not (self.worker or self.assignment or self.provider_only):
+            choices.append(("Find models across providers", self.find_models))
         if terms:
-            kind = "route" if pools else "provider"
+            kind = "route" if pools or saved else "provider"
             title = f"{self.matches} matching {kind}{'' if self.matches == 1 else 's'} · {title}"
         elif not choices:
             title = "No configured providers · Check /auth"
@@ -290,10 +292,15 @@ class RoutePicker:
         self.pending = asyncio.create_task(self._apply_saved_route(saved))
 
     async def _apply_saved_route(self, saved):
-        from wairu.repl.startup_route import apply_named_route
+        from wairu.repl.startup_route import apply_named_route, prepare_saved_worker_route
 
         try:
-            route = await apply_named_route(self.session, saved)
+            if self.assignment:
+                await self.close_draft()
+                self.draft_client = await prepare_saved_worker_route(self.session, saved, detached=True)
+                route = saved
+            else:
+                route = await apply_named_route(self.session, saved)
         except ValueError as exc:
             self.hint.set_text(str(exc))
         else:

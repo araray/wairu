@@ -348,10 +348,10 @@ class OperatorSwarmLaunch:
         return budget, submission
 
     def queue(self, assignments=None, *, member_models=None, member_roles=None, member_workers=None,
-              reviewed_worktrees=None) -> str:
+              reviewed_worktrees=None, route_scopes=None) -> str:
         if (assignments is not None) != self.guided or (
             not self.guided and any(value is not None for value in (member_models, member_roles, member_workers,
-                                                                  reviewed_worktrees))
+                                                                  reviewed_worktrees, route_scopes))
         ):
             raise ValueError(_LAUNCH_USAGE)
         path = None
@@ -377,6 +377,17 @@ class OperatorSwarmLaunch:
             submission = OperatorSubmission.bind(jobs.workspace, self.request, args, budget)
 
         def preflight():
+            if route_scopes:
+                from llmcore.api import LLMCore
+
+                from wairu.config import llmcore_config_path
+                from wairu.repl.model_catalog import require_provider_scopes
+
+                try:
+                    config = LLMCore.load_config(llmcore_config_path(self.config_path))
+                except LLMCoreError as exc:
+                    raise ValueError("Could not load the provider configuration for the saved worker routes.") from exc
+                require_provider_scopes(config, route_scopes)
             if reviewed_worktrees:
                 self._check_draft_worktrees([row for row in reviewed_worktrees if row is not None])
             preset = None
@@ -394,7 +405,7 @@ class OperatorSwarmLaunch:
 
         receipt = queue_operator_swarm(
             jobs, args, self.request, submission, config_path=self.config_path, budget=budget,
-            path=path, preset=self.flags.preset, preflight=preflight,
+            path=path, preset=self.flags.preset, preflight=preflight, route_scopes=route_scopes,
         )
         return _format_launch(receipt, budget=budget)
 

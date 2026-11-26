@@ -12,6 +12,7 @@ from avui.widget import WidgetConfig
 from avui.widgets import AgentComposer, AgentComposerConfig, Label, Stack
 
 from wairu.host.job_access import plain_output
+from wairu.repl.startup_route import StartupRoute
 from wairu.tui.trace_browser import TraceEntryList
 
 
@@ -34,6 +35,7 @@ class SwarmLaunchView(Stack):
         self.saved_rows = []
         self.saved_index = None
         self.model_overrides = {}
+        self.saved_model_routes: dict[str | None, StartupRoute] = {}
         self.role_overrides = {}
         self.profile_overrides = {}
         self.worktree_overrides = {}
@@ -354,12 +356,18 @@ class SwarmLaunchView(Stack):
         if route is not None:
             from wairu.sessions.swarm_routes import worker_grant
 
+            task = None if index is None else self.worker_tasks[index]
+            if isinstance(route, StartupRoute):
+                self.saved_model_routes[task] = route
+                route = route.choice
+            else:
+                self.saved_model_routes.pop(task, None)
             spec = route if isinstance(route, str) else worker_grant(route.provider, route.model, route.effort).replace("/", ":", 1)
             if index is None:
                 self.launch.flags.model = [spec]
                 self.selection.set_text(self._selection_text())
             else:
-                self.model_overrides[self.worker_tasks[index]] = spec
+                self.model_overrides[task] = spec
         if index is None:
             self._return_to_editor()
         else:
@@ -533,6 +541,7 @@ class SwarmLaunchView(Stack):
     def _reset_worker(self, index):
         task = self.worker_tasks[index]
         self.model_overrides.pop(task, None)
+        self.saved_model_routes.pop(task, None)
         self.role_overrides.pop(task, None)
         self.profile_overrides.pop(task, None)
         self.worktree_overrides.pop(task, None)
@@ -592,6 +601,9 @@ class SwarmLaunchView(Stack):
                 if any(task in self.profile_overrides for task in tasks):
                     options["member_workers"] = self._selected_profiles(tasks)
             else:
+                scopes = self._saved_route_scopes(tasks)
+                if scopes:
+                    options["route_scopes"] = scopes
                 if any(task in self.model_overrides for task in tasks):
                     models = self._selected_models(tasks)
                     if not all(models):
@@ -611,6 +623,16 @@ class SwarmLaunchView(Stack):
             self.close(self, report)
         finally:
             self.task = None
+
+    def _saved_route_scopes(self, tasks):
+        scopes = {}
+        for task in tasks:
+            key = task if task in self.model_overrides else None
+            if route := self.saved_model_routes.get(key):
+                name = route.choice.provider
+                if scopes.setdefault(name, route.scope) != route.scope:
+                    raise ValueError(f"Workers use different saved configurations for {name}. Choose their routes again.")
+        return scopes
 
     async def shutdown(self):
         if self.model_picker is not None:

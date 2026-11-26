@@ -35,11 +35,11 @@ from wairu.cli.commands.council import (
     swarm_evidence_rows,
 )
 from wairu.host.job_access import plain_output
-from wairu.repl.model_catalog import discovered_models, provider_config_scope, refresh_catalogs, session_provider_scope
+from wairu.repl.model_catalog import discovered_models, provider_config_scope, refresh_catalogs
 from wairu.repl.route_picker import (
-    close_provider_draft, detached_route_choice, prepare_provider_selection, provider_choices, route_candidates,
+    close_provider_draft, prepare_provider_selection, provider_choices, route_candidates,
 )
-from wairu.repl.startup_route import read_named_routes
+from wairu.repl.startup_route import prepare_saved_worker_route, read_named_routes
 from wairu.sessions.council import TEXT_COUNCIL_TYPES, Seat, parse_seats
 from wairu.sessions.council_blind import bind_swarm_budget, completed_finding, freeze_blind_swarm
 from wairu.sessions.council_decision import METHODS, council_quorum, format_quorum, method_rounds, validate_method_inputs
@@ -491,18 +491,9 @@ class CouncilPicker:
         choice = saved.choice
         try:
             await self.close_draft()
-            scope = await asyncio.to_thread(session_provider_scope, self.session, choice.provider)
-            if scope != saved.scope:
-                raise ValueError("The saved provider configuration changed. Select the route in chat and save it again.")
-            if saved.listed_effort:
-                raise ValueError("This saved route uses a catalog-only effort. Choose the model with default effort.")
-            self.draft_client = await prepare_provider_selection(self.session, choice.provider)
-            if provider_config_scope(self.llm, choice.provider) != saved.scope:
-                raise ValueError("The saved provider configuration changed. Select the route in chat and save it again.")
-            route = detached_route_choice(
-                self.session, choice.provider, choice.model, effort=choice.effort or "default", draft_client=self.llm,
-            )
-            self.assign_route(worker_grant(route.provider, route.model, route.effort), moderator, index, back, saved=saved)
+            self.draft_client = await prepare_saved_worker_route(self.session, saved)
+            self.assign_route(worker_grant(choice.provider, choice.model, choice.effort), moderator, index,
+                              back, saved=saved)
         except (OSError, ValueError) as exc:
             self.hint.set_text(str(exc))
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -94,7 +95,9 @@ def queue_swarm_follow(jobs, worker, instruction, request, *, config_path, expec
                                 preflight=preflight)
 
 
-def queue_operator_swarm(jobs, args, request, submission, *, config_path, budget, path=None, preset=None, preflight=None):
+def queue_operator_swarm(
+    jobs, args, request, submission, *, config_path, budget, path=None, preset=None, preflight=None, route_scopes=None,
+):
     from wairu.plugins.swarm import GENERATION_SECONDS
 
     batch = submission.batch
@@ -107,6 +110,8 @@ def queue_operator_swarm(jobs, args, request, submission, *, config_path, budget
     job_id = contract_digest({"workspace": jobs.workspace, "owner": jobs.owner, "swarm_request": request})[:32]
     if path is None:
         argv.extend((f"--local-job={job_id}", f"--local-owner={jobs.owner}"))
+        if route_scopes:
+            argv.append("--expected-route-scopes=" + json.dumps(route_scopes, sort_keys=True, separators=(",", ":")))
     else:
         argv.append(f"--manifest={path}")
     argv.extend((f"--request-id={request}", f"--expected-submission={submission.sha256}"))

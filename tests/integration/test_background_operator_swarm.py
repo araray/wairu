@@ -732,7 +732,7 @@ def test_avui_background_swarm_transfers_no_parent_context_and_survives_quit(tmp
     assert len(script.requests) == (7 if inline else 6) and not script.failures
 
 
-@pytest.mark.parametrize("mode", ["explicit", "preset"])
+@pytest.mark.parametrize("mode", ["explicit", "saved", "preset"])
 def test_avui_guided_swarm_picks_each_workers_route_and_role_in_the_draft(tmp_path, monkeypatch, mode):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
@@ -775,6 +775,14 @@ def test_avui_guided_swarm_picks_each_workers_route_and_role_in_the_draft(tmp_pa
                    "--provider", "deepseek", "--model", replacement.MODEL, "--tui-backend", "avui"]
         with Peer(command, env, tmp_path, 100, tmp_path / "guided-workers.log") as peer:
             peer.terminal(b"Enter sends")
+            if mode == "saved":
+                for name, provider, effort in (("parser", "deepseek", "max"), ("shared", "review-backend", "high")):
+                    peer.send(f"/model {provider}:deepseek-v4-flash --effort {effort}\r".encode())
+                    peer.terminal(b"Route selected")
+                    peer.send(f"/model save {name}\r".encode())
+                    peer.terminal(f"Saved route {name}".encode())
+                peer.send(f"/model deepseek:{replacement.MODEL} --effort default\r".encode())
+                peer.terminal(b"Route selected")
             options = f" --model review-backend:{replacement.MODEL}" if mode == "preset" else ""
             peer.send(f"/swarm launch{options}\r".encode())
             peer.terminal(b"Launch review swarm")
@@ -792,6 +800,15 @@ def test_avui_guided_swarm_picks_each_workers_route_and_role_in_the_draft(tmp_pa
                 if peer.terminal(b"Choose effort", chosen) == b"Choose effort":
                     peer.send(b"\r")
                     peer.terminal(chosen)
+            if mode == "saved":
+                peer.send(b"\x1bOR")
+                peer.terminal(b"Saved routes")
+                peer.send(b"saved")
+                peer.terminal(b"1 matching route")
+                peer.send(b"\r")
+                peer.terminal(b"shared")
+                peer.send(b"\x1b[B\r")
+                peer.terminal(b"review-backend:deepseek-v4-flash?effort=high")
             if mode == "preset":
                 peer.send(b"\x1b[17~")  # F6
                 peer.terminal(b"Choose a worker preset")
@@ -814,13 +831,21 @@ def test_avui_guided_swarm_picks_each_workers_route_and_role_in_the_draft(tmp_pa
                 peer.send(b"\x1b[B\r")
             else:
                 peer.terminal(b"Choose a worker provider")
-                peer.send(b"\r")
-                peer.terminal(b"model on deepseek")
-                peer.send(b"\r")
-                chosen = f"1 \u00b7 deepseek:{replacement.MODEL}".encode()
-                if peer.terminal(b"Choose effort", chosen) == b"Choose effort":
+                if mode == "saved":
+                    peer.send(b"saved")
+                    peer.terminal(b"1 matching route")
                     peer.send(b"\r")
-                    peer.terminal(chosen)
+                    peer.terminal(b"parser")
+                    peer.send(b"\r")
+                    peer.terminal(b"deepseek:deepseek-v4-flash?effort=max")
+                else:
+                    peer.send(b"\r")
+                    peer.terminal(b"model on deepseek")
+                    peer.send(b"\r")
+                    chosen = f"1 \u00b7 deepseek:{replacement.MODEL}".encode()
+                    if peer.terminal(b"Choose effort", chosen) == b"Choose effort":
+                        peer.send(b"\r")
+                        peer.terminal(chosen)
                 peer.send(b"\x1bOR")  # F3
                 peer.terminal(b"Choose role for worker 1")
                 peer.send(b"\x1b[B\x1b[B\r")
@@ -828,6 +853,13 @@ def test_avui_guided_swarm_picks_each_workers_route_and_role_in_the_draft(tmp_pa
             peer.send(b"\x1b")
             peer.terminal(b"1 with worker choices")
             assert not jobs.list() and not primary.requests and not alternative.requests
+            if mode == "saved":
+                original = profile.read_text()
+                profile.write_text(original.replace(f"{alternate_base}/v1", f"{alternate_base}/changed/v1"))
+                peer.send(b"\r")
+                peer.terminal(b"Saved route for review-backend has a different provider configuration")
+                assert not jobs.list() and not primary.requests and not alternative.requests
+                profile.write_text(original)
             if mode == "preset":
                 updated_role = "wairu/subagents/roles/recovery"
                 profile.write_text(profile.read_text().replace(f'role="{ROLE}"', f'role="{updated_role}"'))
@@ -855,6 +887,14 @@ def test_avui_guided_swarm_picks_each_workers_route_and_role_in_the_draft(tmp_pa
             assert first["role"]["id"] in {ROLE, "wairu/subagents/roles/recovery"}
             assert len(first["role"]["sha256"]) == 64 and "role" not in second
             assert all(member["state"] == "completed" for member in roster["members"])
+            if mode == "saved":
+                for fixture, effort in ((primary, "max"), (alternative, "high")):
+                    [request] = fixture.requests
+                    assert request["body"]["model"] == "deepseek-v4-flash"
+                    assert request["body"]["reasoning_effort"] == effort
+                peer.send(b"/model show\r")
+                peer.terminal(b"Current route")
+                peer.terminal(f"deepseek:{replacement.MODEL}".encode())
             if mode == "preset":
                 assert first["role"]["id"] == updated_role
                 opening = operator_manifest(journal, jobs.workspace, job["swarm_batch"])

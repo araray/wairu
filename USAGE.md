@@ -1442,6 +1442,9 @@ You can open the draft with `--model`, `--role`, `--preset`, `--budget` or
 Press **F3** in the assignment editor to choose one provider, model and effort
 for all fresh assignments that use the shared route. Per-worker selections
 made with F2 take precedence. A named preset supplies its own routes.
+Filter for **Saved routes** in either picker to reuse a route from `/model save`.
+Wairu checks the provider configuration before queueing and again before the
+background coordinator starts the workers. A queue-time change leaves the draft open.
 Press **F7** to browse workspace budgets by available balance and output cap,
 or restore the conversation default. Saved reviewers keep their original budget.
 `wairu budget list` shows the same balances in JSON.

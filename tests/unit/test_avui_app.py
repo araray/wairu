@@ -771,8 +771,9 @@ async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_e
 
         monkeypatch.setattr(route_picker, "provider_choices", providers)
         monkeypatch.setattr(route_picker, "prepare_provider_selection", prepare)
-        monkeypatch.setattr(route_picker, "model_capability_inventory", lambda *_args, **_kwargs: {"gateway/worker-model": ()})
-        monkeypatch.setattr(route_picker, "discovered_models", lambda *_args: set())
+        monkeypatch.setattr(route_picker, "model_picker_options", lambda *_args, **_kwargs: (
+            {"gateway/worker-model": ()}, {"gateway/worker-model": "gateway/worker-model"},
+        ))
         monkeypatch.setattr(route_picker, "catalog_status", lambda *_args: None)
         monkeypatch.setattr(route_picker, "model_preview", lambda *_args, **_kwargs: ())
         monkeypatch.setattr(route_picker, "worker_effort_choices", lambda *_args, **_kwargs: ("default", "high"))

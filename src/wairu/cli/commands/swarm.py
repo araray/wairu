@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import sqlite3
 import uuid
 from pathlib import Path
@@ -101,7 +102,7 @@ def remove_capacity(
 
 async def _coordinate_operator(
     ctx, journal, workspace, routes, budget, action, *, roles=(), preset_selector=None, recovering_preset=False,
-    reader_grants=None, worktrees=None,
+    reader_grants=None, worktrees=None, route_scopes=None,
 ):
     from llmcore.exceptions import LLMCoreError
 
@@ -131,6 +132,10 @@ async def _coordinate_operator(
     try:
         client = await _create_llmcore(options.get("config_path"), provider, model, grimoire_instance=runtime.grimoire)
         try:
+            if route_scopes:
+                from wairu.repl.model_catalog import require_provider_scopes
+
+                require_provider_scopes(client.config, route_scopes)
             swarm = await operator_swarm(
                 client, journal, workspace, config, runtime, routes=grants, budget=budget,
                 roles=roles or None, worker_preset=preset,
@@ -143,7 +148,9 @@ async def _coordinate_operator(
         raise ValueError("The review worker model client could not be used") from exc
 
 
-def _submit_operator(ctx, journal, workspace, args, budget, request_id, *, expected_submission=None, submission=None):
+def _submit_operator(
+    ctx, journal, workspace, args, budget, request_id, *, expected_submission=None, submission=None, route_scopes=None,
+):
     if submission is None:
         if args.get("resume_agent_ids"):
             budget, submission = bind_operator_follow(journal, workspace, args, request_id, budget=budget)
@@ -180,7 +187,7 @@ def _submit_operator(ctx, journal, workspace, args, budget, request_id, *, expec
         result = asyncio.run(_coordinate_operator(
             ctx, journal, workspace, routes, budget, launch, roles=roles, preset_selector=selector,
             reader_grants=follow_reader_grants(journal, workspace, submission),
-            worktrees=submission.worktrees,
+            worktrees=submission.worktrees, route_scopes=route_scopes,
         ))
         if not operator_manifest(journal, workspace, submission.batch, submission=submission):
             raise ValueError(result.get("error", "Swarm submission was refused"))
@@ -197,6 +204,7 @@ def run_swarm(
     request_id: str | None = typer.Option(None, "--request-id", help="Reuse this UUID to read the same batch."),
     preset: str | None = typer.Option(None, "--preset", help="Use a configured worker preset, optionally pinned as NAME@SHA256."),
     expected_submission: str | None = typer.Option(None, "--expected-submission", hidden=True),
+    expected_route_scopes: str | None = typer.Option(None, "--expected-route-scopes", hidden=True),
     local_job: str | None = typer.Option(None, "--local-job", hidden=True),
     local_owner: str | None = typer.Option(None, "--local-owner", hidden=True),
 ) -> None:
@@ -204,6 +212,17 @@ def run_swarm(
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
         submission = None
+        route_scopes = None
+        if expected_route_scopes is not None:
+            try:
+                route_scopes = json.loads(expected_route_scopes)
+            except ValueError:
+                route_scopes = None
+            if not (local_job and isinstance(route_scopes, dict) and route_scopes and all(
+                re.fullmatch(r"[\w.-]+", name) and isinstance(scope, str) and re.fullmatch(r"[a-f0-9]{64}", scope)
+                for name, scope in route_scopes.items()
+            )):
+                raise ValueError("Invalid saved provider configuration for the inline swarm launch")
         if local_job is not None or local_owner is not None:
             if (manifest is not None or preset is not None
                     or not all((local_job, local_owner, request_id, expected_submission))):
@@ -223,7 +242,7 @@ def run_swarm(
         else:
             raise ValueError("Supply --manifest PATH.")
         report = _submit_operator(ctx, journal, workspace, args, budget, request_id,
-                                  expected_submission=expected_submission, submission=submission)
+                                  expected_submission=expected_submission, submission=submission, route_scopes=route_scopes)
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(report))

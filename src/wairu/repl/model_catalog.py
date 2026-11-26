@@ -96,6 +96,13 @@ def session_provider_scope(session, name) -> str | None:
     return _catalog_scope(name, settings) if settings is not None else None
 
 
+def require_provider_scopes(config, scopes) -> None:
+    providers = _configured(config)
+    for name, scope in scopes.items():
+        if name not in providers or _catalog_scope(name, providers[name]) != scope:
+            raise ValueError(f"Saved route for {name} has a different provider configuration. Choose the route again.")
+
+
 def _current_catalog(session, name, client):
     snapshot = getattr(session, "_model_catalogs", {}).get(name)
     if snapshot is not None:

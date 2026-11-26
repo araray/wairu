@@ -28,8 +28,11 @@ from wairu.repl.route_picker import (
     _effort_unavailable,
     _validate_route,
     apply_route,
+    close_provider_draft,
     current_route,
+    detached_route_choice,
     effort_choices,
+    prepare_provider_selection,
     route_request,
 )
 from wairu.sessions.journal import UninitializedJournal, default_journal
@@ -328,6 +331,26 @@ async def apply_named_route(session, route: StartupRoute) -> RouteChoice:
     choice = route.choice
     return await apply_route(session, provider=choice.provider, model=choice.model, effort=choice.effort or "default",
                              saved_scope=route.scope, saved_listed_effort=route.listed_effort)
+
+
+async def prepare_saved_worker_route(session, route: StartupRoute, *, detached=False):
+    """Prepare an exact saved route for a worker without selecting it in chat."""
+    choice = route.choice
+    expected = route.scope
+    changed = "The saved provider configuration changed. Select the route in chat and save it again."
+    if await asyncio.to_thread(session_provider_scope, session, choice.provider) != expected:
+        raise ValueError(changed)
+    draft = await prepare_provider_selection(session, choice.provider, detached=detached)
+    try:
+        client = draft if draft is not None else session._llmcore
+        if provider_config_scope(client, choice.provider) != expected:
+            raise ValueError(changed)
+        detached_route_choice(session, choice.provider, choice.model, effort=choice.effort or "default",
+                              draft_client=client)
+    except (Exception, asyncio.CancelledError):
+        await close_provider_draft(session, draft)
+        raise
+    return draft
 
 
 async def named_route_command(session, words) -> str:
