@@ -2298,10 +2298,11 @@ class REPLCommandHandler:
 
     @command(
         "usage",
-        options=("session", "run", "last", "account"),
+        options=("session", "run", "last", "turn", "account"),
         help=(
             "Show token, caching, context and cost coverage\n"
             "/usage [session|run|last]    Saved conversation, process, or latest turn\n"
+            "/usage turn TURN_ID        Inspect a recorded turn in this conversation\n"
             "/usage account [INSTANCE]  Query the provider for an account balance"
         ),
     )

@@ -451,6 +451,9 @@ async def test_usage_last_attributes_legacy_steps_to_the_bound_storage_and_curre
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     journal = default_journal()
+    older = CodingReceipts(journal, str(tmp_path), parent="owner")
+    await older.open_interactive(llmcore_session_id="older-history")
+    await older.add("turn.closed", "", response="Done")
     turn = CodingReceipts(journal, str(tmp_path), parent="owner")
     await turn.open_interactive(llmcore_session_id="original-history")
     await turn.add("attempt.started", "0", step=0)
@@ -473,6 +476,13 @@ async def test_usage_last_attributes_legacy_steps_to_the_bound_storage_and_curre
     assert rows["Recorded input / output"] == "16 / 4 tokens · 20 total"
     assert rows["Saved model steps"] == "1 record · 1 locally estimated"
     assert rows["Model requests"] == "2 recorded · 1 settled · 1 not sent"
+    historical = dict(await usage_rows(session(client), f"turn {older.id}"))
+    assert older.id in historical["Recorded turn"]
+    assert historical["Saved model steps"] == "No settled model usage observed yet"
+    selected = dict(await usage_rows(session(client), f"turn {turn.id}"))
+    assert selected["Recorded input / output"] == rows["Recorded input / output"]
+    with pytest.raises(ValueError, match="in this conversation"):
+        await usage_rows(session(client), f"turn {foreign.id}")
     current = session(client, _record_coding_turns=True)
     active = dict(await usage_rows(current, "last", activity=TerminalActivity("Resuming", False, turn.id)))
     assert active["Current recorded turn"] == rows["Last recorded turn"]

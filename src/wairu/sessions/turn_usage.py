@@ -134,21 +134,36 @@ def pending_saved_reply(turn, snapshot):
 
 def read_last_turn_usage(journal, workspace, parent, *, turn_id=None):
     """Read a specific interactive turn or the newest admission in this conversation."""
+    return _read_turn_usage(journal, workspace, parent, turn_id)
+
+
+def read_turn_usage(journal, workspace, turn_id):
+    """Read one exact turn in the local workspace, including headless turns."""
+    return _read_turn_usage(journal, workspace, None, turn_id)
+
+
+def _read_turn_usage(journal, workspace, parent, turn_id):
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.turn_recovery import describe_recovery_phase, turn_recovery_in
 
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
-            row = db.execute(f"""
-                SELECT s.id FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
-                WHERE s.workspace=? AND s.parent=? AND {INTERACTIVE_TURN}
-                    AND (? IS NULL OR s.id=?)
-                ORDER BY opening.rowid DESC LIMIT 1
-            """, (workspace, parent, turn_id, turn_id)).fetchone()
+            if parent is None:
+                row = db.execute(
+                    "SELECT id, parent FROM streams WHERE workspace=? AND category='coding' AND id=?",
+                    (workspace, turn_id),
+                ).fetchone()
+            else:
+                row = db.execute(f"""
+                    SELECT s.id, s.parent FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
+                    WHERE s.workspace=? AND s.parent=? AND {INTERACTIVE_TURN}
+                        AND (? IS NULL OR s.id=?)
+                    ORDER BY opening.rowid DESC LIMIT 1
+                """, (workspace, parent, turn_id, turn_id)).fetchone()
             if row is None:
                 return None
-            turn = CodingReceipts(journal, workspace, row["id"], parent=parent)
+            turn = CodingReceipts(journal, workspace, row["id"], parent=row["parent"])
             turn.load_in(db)
             snapshot = turn_recovery_in(db, turn, live=turn.claimed())
             requests = model_request_counts(db, turn, snapshot)
@@ -159,7 +174,8 @@ def read_last_turn_usage(journal, workspace, parent, *, turn_id=None):
                     tools.extend((tool, call) for call in calls)
             return {
                 "turn_id": turn.id, "through_seq": turn.tail, "phase": describe_recovery_phase(snapshot),
-                "session_id": turn.opened.get("llmcore_session_id"), "steps": list(_model_steps(db, turn)),
+                "session_id": turn.opened.get("llmcore_session_id"), "parent_session": row["parent"],
+                "steps": list(_model_steps(db, turn)),
                 "model_requests": requests,
                 "pending_reply": pending_saved_reply(turn, snapshot) if requests.get("unconfirmed") else None,
                 "tools": tools, "budget_id": turn.budget_id, "spending": snapshot.get("spending"),

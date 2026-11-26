@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import UUID
 
 from wairu import __version__
 from wairu.sessions.context_observation import read_live_context, read_saved_context
@@ -40,9 +41,15 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
         from wairu.repl.account_balance import account_balance_rows
 
         return await account_balance_rows(session, fields[1] if len(fields) == 2 else None)
+    if len(fields) == 2 and fields[0].lower() == "turn":
+        try:
+            turn_id = UUID(fields[1]).hex
+        except ValueError:
+            raise ValueError("Enter a turn ID with /usage turn TURN_ID.") from None
+        return await _last_turn_usage_rows(session, turn_id=turn_id, explicit=True)
     scope = args.strip().lower()
     if scope not in {"", "session", "run", "last"}:
-        raise ValueError("Usage: /usage [session|run|last] or /usage account [INSTANCE].")
+        raise ValueError("Usage: /usage [session|run|last], /usage turn TURN_ID, or /usage account [INSTANCE].")
 
     current_turn_meter = activity.current_turn_meter if activity else None
     recorded_turn_id = activity.recorded_turn_id if activity else None
@@ -811,13 +818,15 @@ def _provider_tool_rows(observations, client) -> Rows:
     return rows
 
 
-async def _last_turn_usage_rows(session, *, turn_id: str | None = None) -> Rows:
+async def _last_turn_usage_rows(session, *, turn_id: str | None = None, explicit: bool = False) -> Rows:
     from wairu.sessions.journal import default_journal
-    from wairu.sessions.turn_usage import read_last_turn_usage, read_pending_model_usage
+    from wairu.sessions.turn_usage import read_last_turn_usage
 
-    title = "Current recorded turn" if turn_id else "Last recorded turn"
+    title = "Recorded turn" if explicit else ("Current recorded turn" if turn_id else "Last recorded turn")
     parent = _text(session.get_session_info().get("session_id"))
     if parent is None:
+        if explicit:
+            raise ValueError("No recorded turn with that ID in this conversation.")
         return []
     workspace = str(Path.cwd().resolve())
     journal = default_journal()
@@ -829,8 +838,18 @@ async def _last_turn_usage_rows(session, *, turn_id: str | None = None) -> Rows:
         logger.debug("Saved turn usage unavailable (%s)", type(exc).__name__)
         return [(title, "Recorded usage could not be verified")]
     if report is None:
+        if explicit:
+            raise ValueError("No recorded turn with that ID in this conversation.")
         return [(title, "Recorded usage could not be verified")] if turn_id else []
-    client = getattr(session, "_llmcore", None)
+    return await recorded_turn_usage_rows(
+        report, journal, workspace, client=getattr(session, "_llmcore", None), title=title,
+    )
+
+
+async def recorded_turn_usage_rows(report, journal, workspace, *, client=None, title="Recorded turn") -> Rows:
+    from wairu.sessions.turn_usage import read_pending_model_usage
+
+    parent = report["parent_session"]
     legacy_ids = {step["assistant_id"] for step in report["steps"] if _text(step.get("assistant_id"))}
     by_id = {}
     if legacy_ids:
@@ -844,7 +863,7 @@ async def _last_turn_usage_rows(session, *, turn_id: str | None = None) -> Rows:
         else:
             calls.append(by_id.pop(step["assistant_id"], None) or _Call.from_record({}, None, source="unavailable"))
     rows = [(title, f"{report['turn_id']} · #{report['through_seq']} · {report['phase']}")]
-    counts = report["model_requests"]
+    counts = report["model_requests"].copy()
     reply = await read_pending_model_usage(client, journal, workspace, parent, report["pending_reply"])
     if reply:
         counts["unconfirmed"] -= 1
@@ -864,7 +883,8 @@ async def _last_turn_usage_rows(session, *, turn_id: str | None = None) -> Rows:
         rows.append(("Saved reply awaiting recovery", item))
     rows.extend(_provider_tool_rows(report["tools"], client))
     rows.extend(_turn_spending_rows(report["budget_id"], report["spending"]))
-    rows.extend(await asyncio.to_thread(_turn_swarm_rows, workspace, parent, report["turn_id"]))
+    if parent:
+        rows.extend(await asyncio.to_thread(_turn_swarm_rows, workspace, parent, report["turn_id"]))
     return rows
 
 

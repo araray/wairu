@@ -39,6 +39,15 @@ def test_offline_inspection_cursor_scope_and_closed_output(tmp_path, monkeypatch
         asyncio.run(turn.add("turn.closed", "", **payload))
     metadata = cli.invoke(app, ["turn", "show", turn.id])
     assert json.loads(metadata.stdout)["closed"] and "private question" not in metadata.stdout
+    usage = cli.invoke(app, ["turn", "usage", turn.id, "--json"])
+    assert usage.exit_code == 0, usage.output
+    report = json.loads(usage.stdout)
+    assert report["turn_id"] == turn.id and report["through_seq"] == 2
+    assert report["model_requests"] == {} and report["steps"] == []
+    assert "pending_reply" not in report and "private question" not in usage.stdout
+    human_usage = cli.invoke(app, ["turn", "usage", turn.id])
+    assert human_usage.exit_code == 0
+    assert f"Recorded turn: {turn.id}" in human_usage.stdout
     rows = json.loads(cli.invoke(app, ["turn", "show", turn.id, "--events"]).stdout)
     assert rows[0]["body"]["prompt"] == "private question" and rows[-1]["body"] == payload
     replay = cli.invoke(app, ["--resume-turn", turn.id, "--output-format", "json"])
@@ -47,6 +56,7 @@ def test_offline_inspection_cursor_scope_and_closed_output(tmp_path, monkeypatch
     elsewhere.mkdir()
     monkeypatch.chdir(elsewhere)
     assert cli.invoke(app, ["turn", "show", turn.id]).exit_code != 0
+    assert cli.invoke(app, ["turn", "usage", turn.id]).exit_code != 0
     assert json.loads(cli.invoke(app, ["turn", "list"]).stdout) == []
 
 

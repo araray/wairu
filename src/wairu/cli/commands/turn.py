@@ -105,6 +105,30 @@ def turn_recovery(turn_id: str, json_output: bool = typer.Option(False, "--json"
                else format_turn_recovery(snapshot, surface="cli", can_authorize=True))
 
 
+@app.command("usage")
+def turn_usage(turn_id: str, json_output: bool = typer.Option(False, "--json")) -> None:
+    """Show a recorded turn's model, provider-tool, and worker usage."""
+    from wairu.repl.usage_stats import recorded_turn_usage_rows
+    from wairu.sessions.turn_usage import read_turn_usage
+
+    workspace = str(Path.cwd().resolve())
+    journal = default_journal()
+    try:
+        report = read_turn_usage(journal, workspace, UUID(turn_id).hex)
+        if report is None:
+            raise ValueError("Unknown recorded turn in this workspace")
+        rows = asyncio.run(recorded_turn_usage_rows(report, journal, workspace))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if json_output:
+        fields = ("turn_id", "through_seq", "phase", "model_requests", "steps", "tools", "budget_id", "spending")
+        payload = {key: report[key] for key in fields}
+        payload["rows"] = [{"metric": label, "value": value} for label, value in rows]
+        typer.echo(json.dumps(payload, ensure_ascii=False))
+    else:
+        typer.echo("\n".join(f"{label}: {value}" for label, value in rows))
+
+
 @app.command("tools")
 def turn_tools(
     turn_id: str,

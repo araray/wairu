@@ -4617,6 +4617,11 @@ such as model, status code and elapsed time. It makes no provider request.
 calls and spending holds, including receipts from before a restart. While idle
 it shows the newest recorded turn, including an interrupted one. Older turns
 use identifiable saved replies when available and mark gaps in token coverage.
+Use `/usage turn TURN_ID` for a specific recorded turn in this conversation.
+From the shell, `wairu turn usage TURN_ID [--json]` reads that turn's journal
+in the current workspace, including headless turns, without initializing a
+provider client. The shell report marks legacy usage as incomplete when its
+token counts only exist in llmcore history.
 `/usage last` and pending-turn `/status` also count the model requests Wairu
 recorded. The count distinguishes settled replies, known pre-send stops,
 rate limits and unconfirmed replies. An unanswered request stays visible
