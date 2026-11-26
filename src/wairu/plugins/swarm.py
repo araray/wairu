@@ -610,21 +610,30 @@ class LocalSwarm:
         return asyncio.to_thread(request_members_stop, self.journal, receipt.workspace, receipt.id,
                                  receipt.generation, ordinals)
 
-    def stop_roster_members(self, batch: str, generation: int, members: list[int] | None) -> Awaitable[dict]:
-        """Bind a roster action to the foreground batch and its displayed generation."""
+    def _require_active_roster(self, batch: str, generation: int) -> None:
         if self._active_batch is None:
             raise ValueError("This swarm is no longer active in this terminal")
         receipt, _ = self._active_batch
         if (receipt.id, receipt.generation) != (batch, generation):
-            raise ValueError("The active swarm or its generation changed. Inspect the current roster before stopping workers.")
+            raise ValueError("The active swarm or its generation changed. Inspect the current roster and try again.")
+
+    def stop_roster_members(self, batch: str, generation: int, members: list[int] | None) -> Awaitable[dict]:
+        self._require_active_roster(batch, generation)
         return self.stop_active_members(members)
 
-    def steer_active_member(self, ordinal: int, text: str) -> Awaitable[dict]:
+    def steer_roster_member(
+        self, batch: str, generation: int, ordinal: int, text: str, *, message_id: str,
+    ) -> Awaitable[dict]:
+        self._require_active_roster(batch, generation)
+        return self.steer_active_member(ordinal, text, message_id=message_id)
+
+    def steer_active_member(self, ordinal: int, text: str, *, message_id: str | None = None) -> Awaitable[dict]:
         if not self.enabled or self._active_batch is None:
             raise ValueError("No active swarm in this session")
         receipt, _ = self._active_batch
         return asyncio.to_thread(submit_message, self.journal, receipt.workspace, receipt.parent,
-                                 receipt.id, ordinal, receipt.generation, uuid.uuid4().hex, text)
+                                 receipt.id, ordinal, receipt.generation,
+                                 uuid.uuid4().hex if message_id is None else message_id, text)
 
     def broadcast_active_members(self, text: str) -> Awaitable[dict]:
         if not self.enabled or self._active_batch is None:

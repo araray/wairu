@@ -92,6 +92,7 @@ _USAGE_ROW_LIMIT = 512
 _READ_PAGE = "swarm.reads"
 _READ_EVIDENCE = "swarm.read.evidence"
 _STOPS = {"swarm.stop", "swarm.stop.members"}
+_OWNER_ACTIONS = _STOPS | {"swarm.steer.member"}
 _PEER_COMMANDS = {
     "/peer-group-create": ("create_group", ()),
     "/link-peers": ("link", ("sender", "recipient")),
@@ -438,7 +439,7 @@ class SwarmInspector(AgentTaskActionService):
 
     def _permits(self, method):
         if self.embedded_close is not None and self._service is not None:
-            if method in _STOPS:
+            if method in _OWNER_ACTIONS:
                 return (not self.read_error and self.owner is not None
                         and self.owner.active_batch_scope() == (self.journal, self.workspace, self.batch))
             return not self.read_error and method in self._service.capabilities
@@ -457,6 +458,11 @@ class SwarmInspector(AgentTaskActionService):
         if field:
             command_id = self._unconfirmed.get(key) or uuid.uuid4().hex
             params = {**params, field: command_id}
+        if self.owner is not None and method == "swarm.steer.member":
+            return await self.owner.steer_roster_member(
+                self.batch, params["generation"], params["member"], params["text"],
+                message_id=params["message_id"],
+            )
         if self.connection is None:
             return await asyncio.to_thread(self._service.call, method, params)
         try:
@@ -656,6 +662,20 @@ class SwarmInspector(AgentTaskActionService):
         return next((entry.get("worker_id") for entry in self.last_roster["nodes"] if entry["id"] == node.task_id), None)
 
     def _queue_worker_draft(self, node):
+        if self.owner is not None:
+            if not self.last_roster or not self.last_roster.get("steering") or not self._permits("swarm.steer.member"):
+                self.status.set_text("Steering is unavailable for this roster")
+                return
+            target = self.eligible.get(node.task_id) if node else None
+            if target is None or len(self.graph.selected_task_ids) > 1:
+                self.status.set_text("Select one queued or running worker to message")
+                return
+            if self.composer.value or self.composer.submission_pending:
+                self.status.set_text("The composer already has a draft")
+                return
+            member, generation = target
+            self._stage_worker_message(f"{generation} {member} ", f"Message to member {member} · g{generation} · Enter queues")
+            return
         if not self._can_draft_worker_message():
             self.status.set_text("Worker messaging is unavailable on this host")
             return
@@ -697,14 +717,17 @@ class SwarmInspector(AgentTaskActionService):
             if self.composer.value or self.composer.submission_pending:
                 raise ValueError("The composer already has a draft")
             prefix = f"{command} {worker} {target} {generation} "
-            self.composer.set_text(prefix)
-            self.composer.set_cursor(TextLocation(self.composer.cursor.line_id, len(prefix)))
-            tree.focus_manager.request_focus(self.composer, "worker-message")
-            self.status.set_text(f"{heading} {target} · g{generation} · Enter queues")
+            self._stage_worker_message(prefix, f"{heading} {target} · g{generation} · Enter queues")
         except (KeyError, TypeError, ValueError, OSError, sqlite3.Error) as exc:
             self.status.set_text(str(exc))
         finally:
             self.pending.pop("swarm.address", None)
+
+    def _stage_worker_message(self, prefix, status):
+        self.composer.set_text(prefix)
+        self.composer.set_cursor(TextLocation(self.composer.cursor.line_id, len(prefix)))
+        self.surface.tree.focus_manager.request_focus(self.composer, "worker-message")
+        self.status.set_text(status)
 
     def _can_draft_worker_message(self):
         address, *actions = _WORKER_MESSAGES
@@ -1198,7 +1221,10 @@ class SwarmInspector(AgentTaskActionService):
                     if self._permits(method)}
         commands = self._composer_commands(view)
         has_worker = any(node.get("worker_id") for node in view["nodes"])
-        can_message = has_worker and self._can_draft_worker_message()
+        if self.owner is not None:
+            can_message = bool(view.get("steering") and view["eligible"] and self._permits("swarm.steer.member"))
+        else:
+            can_message = has_worker and self._can_draft_worker_message()
         if self.composer is None and (commands or can_message or _PEER_APPLY in optional):
             self._show_composer()
         if self.composer is not None:

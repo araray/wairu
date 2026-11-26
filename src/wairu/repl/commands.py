@@ -1996,7 +1996,7 @@ class REPLCommandHandler:
             '/swarm follow WORKER "INSTRUCTION" [--request-id UUID]\n'
             "/swarm retry BATCH --generation G --member N [--retry-unknown]    Retry owned background workers\n"
             "/swarm status [BATCH]\n"
-            "/swarm watch [BATCH]    Inspect workers in AVUI. F2 opens the active roster. Press c to stop selected workers.\n"
+            "/swarm watch [BATCH]    Inspect workers in AVUI. F2 opens the active roster. Press m to message or c to stop.\n"
             "/swarm usage BATCH [--member N] [--generation G] [--attempts]\n"
             "/swarm timeline BATCH [--member N] [--capture FILE ...]\n"
             "/swarm lineage WORKER [--capture FILE ...] | tree BATCH [--before SEQUENCE]\n"

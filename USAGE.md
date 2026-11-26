@@ -1154,6 +1154,9 @@ shows live swarm progress above the composer. Press F2 or enter `/swarm watch`
 to open the active roster. Use the arrow keys and Enter for worker details,
 `o` for a saved result, and Esc or F2 to return to your draft. Press `c` to
 stop the highlighted worker, or use Space to mark several workers first.
+When the batch supports steering, highlight one queued or running worker and
+press `m`, type a follow-up instruction, and press Enter to queue it for that
+worker's current generation.
 `/swarm watch BATCH` opens a saved batch for inspection. `/swarm off` closes
 new admissions. Switching engine or attaching
 to another session clears the setting. The journal records local review progress

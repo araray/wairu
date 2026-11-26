@@ -24,6 +24,103 @@ def require_steering():
         pytest.skip("requires feedback forks")
 
 
+async def test_owner_steers_the_selected_review_and_returns_to_the_chat_draft(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    require_steering()
+    from avui.backend import HeadlessBackend, HeadlessConfig
+    from avui.core import Size
+    from avui.runtime import EventEmitter, VirtualClock
+
+    from wairu.tui.avui_app import WairuAvui
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "notes.txt").write_text("current evidence\n")
+    entered, release = asyncio.Event(), asyncio.Event()
+    guidance = "Check the new requirement."
+    draft = "Keep the unsent chat draft."
+    received = []
+
+    async def generate(*, context, **kwargs):
+        last = context[-1].content
+        if last == "Task: Review alpha":
+            entered.set()
+            await release.wait()
+            return {"content": "", "model": "review", "message": {"content": "", "tool_calls": [{
+                "id": "alpha-read", "type": "function", "function": {
+                    "name": "read_file_lines", "arguments": json.dumps({"path": str(tmp_path / "notes.txt")}),
+                },
+            }]}}
+        if guidance in last:
+            received.append(context[-2].tool_call_id)
+        return {"content": "Reviewed. GOAL_COMPLETE", "model": "review"}
+
+    client, swarm = await open_swarm(tmp_path, generate_override=generate)
+
+    class Parent:
+        _swarm = swarm
+
+        def get_transcript(self):
+            return []
+
+        def attach_ui(self, ui):
+            pass
+
+        async def _chat(self, prompt):
+            self.result = await swarm.run("Review", "Review {{item}}", ["alpha", "beta"])
+
+    session = Parent()
+    backend = HeadlessBackend(HeadlessConfig(Size(80, 24)))
+    host = WairuAvui(session, backend)
+    emitter = EventEmitter(lambda: 1, VirtualClock(), "owner-roster-message")
+    mounted = asyncio.create_task(host.run())
+
+    def keypress(key):
+        backend.push_event(emitter.emit("input.key.pressed", {"key": key, "repeat": False}))
+
+    def type_text(text):
+        backend.push_event(emitter.emit("input.text", {"text": text}))
+
+    async def wait_for(check):
+        async with asyncio.timeout(5):
+            while not check():
+                await asyncio.sleep(0.01)
+
+    try:
+        await wait_for(lambda: host.composer.tree is not None)
+        host.composer.set_text("Review both")
+        assert host.composer.submit()
+        await asyncio.wait_for(entered.wait(), 5)
+        host.composer.set_text(draft)
+        keypress("F2")
+        await wait_for(lambda: host.swarm_roster is not None and "m Message" in backend.plain_text())
+        view = host.swarm_roster
+        keypress("Down")
+        await wait_for(lambda: view.graph.selected_node.task_id == f"{view.batch}/1")
+        type_text("m")
+        await wait_for(lambda: view.composer.value == "1 1 ")
+        with pytest.raises(ValueError, match="generation changed"):
+            await view._action("swarm.steer.member", {"generation": 2, "member": 1, "text": guidance})
+        type_text(guidance)
+        keypress("Enter")
+        await wait_for(lambda: "Queued message" in backend.plain_text())
+        keypress("Esc")
+        await wait_for(lambda: host.swarm_roster is None)
+        assert host.composer.value == draft
+        release.set()
+        await wait_for(host.turn.done)
+        assert session.result["ok"]
+        assert received == ["alpha-read"]
+        roster = read_swarm(swarm.journal, str(tmp_path), view.batch)
+        assert [row["state"] for row in roster["members"][0]["messages"]] == ["delivered"]
+        assert "messages" not in roster["members"][1]
+    finally:
+        release.set()
+        host.app.stop(reason="test complete")
+        await mounted
+        await client.close()
+
+
 async def test_live_broadcast_tracks_two_workers_and_a_closed_inbox(tmp_path, monkeypatch):
     require_steering()
     monkeypatch.chdir(tmp_path)
