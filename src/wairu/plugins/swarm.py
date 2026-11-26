@@ -29,7 +29,7 @@ from wairu.sessions.swarm_continuations import (
     current_member,
     member_ref,
 )
-from wairu.sessions.swarm_control import member_stops, request_member_stop
+from wairu.sessions.swarm_control import member_stops, request_member_stop, request_members_stop
 from wairu.sessions.swarm_history import ParentHistory
 from wairu.sessions.swarm_inbox import WorkerInbox, submit_message
 from wairu.sessions.swarm_parent import recorded_swarm_result, require_parent_effect, validate_swarm_scope
@@ -569,6 +569,13 @@ class LocalSwarm:
             ordinal,
             receipt.generation,
         )
+
+    def stop_active_members(self, ordinals: list[int] | None) -> Awaitable[dict]:
+        if self._active_batch is None:
+            raise ValueError("No active swarm in this session")
+        receipt, _ = self._active_batch
+        return asyncio.to_thread(request_members_stop, self.journal, receipt.workspace, receipt.id,
+                                 receipt.generation, ordinals)
 
     def steer_active_member(self, ordinal: int, text: str) -> Awaitable[dict]:
         if not self.enabled or self._active_batch is None:

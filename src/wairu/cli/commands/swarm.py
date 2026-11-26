@@ -19,7 +19,7 @@ from wairu.sessions.swarm_addresses import (
 )
 from wairu.sessions.swarm_broadcast import broadcast_message, read_broadcast
 from wairu.sessions.swarm_continuations import WorkerAddress
-from wairu.sessions.swarm_control import request_member_stop, request_worker_stop
+from wairu.sessions.swarm_control import request_member_stop, request_members_stop, request_worker_stop
 from wairu.sessions.swarm_follow_up import (
     bind_operator_follow,
     follow_arguments,
@@ -591,14 +591,21 @@ def retry_status(request_id: str, parent: str = typer.Option(...)) -> None:
 @app.command("stop")
 def stop(
     batch_id: str,
-    member: int = typer.Option(..., min=1, help="Original member ordinal from swarm status."),
+    member: list[int] | None = typer.Option(None, min=1, help="Member ordinal from swarm status. Repeat to select several."),
     generation: int | None = typer.Option(None, min=1, help="Require this observed generation."),
+    all_members: bool = typer.Option(False, "--all", help="Stop all unfinished members in the observed generation."),
 ) -> None:
-    """Ask the current coordinator to stop one member. Siblings keep running."""
+    """Request a stop for selected swarm members or the observed generation."""
     try:
-        receipt = request_member_stop(
-            default_journal(), str(Path.cwd().resolve()), batch_id, member, generation
-        )
+        if bool(member) == all_members:
+            raise ValueError("Choose --member N or --all.")
+        journal, workspace = default_journal(), str(Path.cwd().resolve())
+        if member and len(member) == 1:
+            receipt = request_member_stop(journal, workspace, batch_id, member[0], generation)
+        else:
+            if generation is None:
+                raise ValueError("Use --generation with --all or multiple --member selections.")
+            receipt = request_members_stop(journal, workspace, batch_id, generation, member or None)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(receipt))

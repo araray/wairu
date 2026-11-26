@@ -213,6 +213,7 @@ async def test_second_process_stops_active_and_queued_members_while_siblings_fin
 
     from wairu.cli.main import app
     from wairu.sessions.journal import default_journal
+    from wairu.sessions.swarm_control import member_stops
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -233,12 +234,24 @@ async def test_second_process_stops_active_and_queued_members_while_siblings_fin
                 ["swarm", "stop", batch, "--member", str(member), "--generation", str(generation)],
             )
 
+        def stop_selected(*selection, generation=1):
+            return cli.invoke(app, ["swarm", "stop", batch, "--generation", str(generation), *selection])
+
         assert stop(2, generation=2).exit_code != 0
         assert stop(1).exit_code != 0
         assert stop(5).exit_code != 0
+        assert stop_selected("--member", "2", "--member", "5").exit_code != 0
+        assert stop_selected("--all", generation=2).exit_code != 0
+        assert not member_stops(journal, str(tmp_path), batch)
         first = stop(3)
         assert first.exit_code == 0, first.output
         assert json.loads(first.stdout) == json.loads(stop(3).stdout)
+        selected = stop_selected("--member", "1", "--member", "2", "--member", "3")
+        assert selected.exit_code == 0, selected.output
+        selection = json.loads(selected.stdout)
+        assert selection["finished"] == [1]
+        assert [row["member"] for row in selection["requested"]] == [2, 3]
+        assert selection["requested"][1] == json.loads(first.stdout)
         active = f"{batch}/2"
         stopped = cli.invoke(app, [
             "swarm", "stop-worker", active, "--parent", stream["parent"],
@@ -262,6 +275,9 @@ async def test_second_process_stops_active_and_queued_members_while_siblings_fin
         assert (tmp_path / "invocations").read_text().splitlines() == ["alpha", "beta", "delta"]
         assert stop(4).exit_code != 0
         assert json.loads(stop(3).stdout) == json.loads(first.stdout)
+        stopped_all = stop_selected("--all")
+        assert stopped_all.exit_code == 0, stopped_all.output
+        assert json.loads(stopped_all.stdout) == {**selection, "finished": [1, 4]}
         recovered = await make_swarm(tmp_path)
         recovered.journal = journal
         assert "No eligible members" in (await recovered.resume(batch, retry_unknown=True))["error"]

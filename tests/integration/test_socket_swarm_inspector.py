@@ -21,6 +21,50 @@ from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 pytestmark = pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
 
 
+async def test_socket_avui_stops_marked_members_with_one_generation_request(tmp_path):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+    from wairu.host.protocol import HostError
+    from wairu.host.service import HostService
+
+    workspace, home, observer = (tmp_path / name for name in ("workspace", "host", "observer"))
+    workspace.mkdir()
+    observer.mkdir()
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+    batch = SwarmReceipts(journal, str(workspace), "owner")
+    await batch.record("open", "batch.opened", {
+        "version": 1, "session_id": "owner", "description": "Review", "items": ["alpha", "beta", "gamma"],
+        "member_control": 1, "generation_deadline": time.time() + 300,
+    })
+    params = {"batch_id": batch.id, "generation": 1, "members": None}
+    read_only = HostService(journal, str(workspace), read_only=True)
+    with pytest.raises(HostError, match="read-only"):
+        read_only.call("swarm.stop.members", params)
+    assert not member_stops(journal, str(workspace), batch.id)
+
+    with TemporaryDirectory(prefix="wairu-sock-") as directory, batch.claim():
+        endpoint = Path(directory) / "host.sock"
+        with local_host(workspace, home, endpoint):
+            command = [sys.executable, "-c", "from wairu.cli.main import main; main()",
+                       "swarm", "attach", batch.id, "--socket", str(endpoint)]
+
+            def stop_all():
+                assert set(member_stops(journal, str(workspace), batch.id)) == {(1, 1), (1, 2)}
+                return b"\t/stop 1 all\r"
+
+            def all_requested():
+                return set(member_stops(journal, str(workspace), batch.id)) == {(1, 1), (1, 2), (1, 3)}
+
+            await asyncio.to_thread(
+                run_terminal_case, command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
+                [(b"roster verified", b"\x1b[B \x1b[B c"),
+                 (b"stop requested for members 1, 2", stop_all),
+                 (all_requested, b"\x11")],
+                cwd=workspace, dimensions=(24, 110), line_input=False,
+            )
+            assert set(member_stops(journal, str(workspace), batch.id)) == {(1, 1), (1, 2), (1, 3)}
+
+
 async def test_socket_avui_broadcast_and_inspect_original_recipients(tmp_path):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case

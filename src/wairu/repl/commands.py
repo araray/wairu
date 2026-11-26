@@ -1860,7 +1860,7 @@ class REPLCommandHandler:
             "[--route INSTANCE/MODEL|pool:NAME] [--role ROLE] | off\n"
             "/swarm presets [NAME] | roles [ID]\n"
             '/swarm launch [--task "PROMPT"] [--continue-worker WORKER "INSTRUCTION"] [--draft]\n'
-            "/swarm stop MEMBER | steer MEMBER TEXT | broadcast TEXT | address WORKER\n"
+            "/swarm stop MEMBER [MEMBER …] | stop all | steer MEMBER TEXT | broadcast TEXT | address WORKER\n"
             "/swarm steer-worker WORKER TARGET GENERATION TEXT | wake-worker WORKER TARGET GENERATION TEXT\n"
             "/swarm revoke-peers GENERATION | revoke-peer-group ID | revoke-peer-wake GROUP GRANT\n"
             "/swarm accept REQUEST | activate REQUEST\n"
@@ -2013,12 +2013,12 @@ class REPLCommandHandler:
             except (ValueError, OSError, sqlite3.Error) as exc:
                 console.print(str(exc), markup=False)
         elif choice.split()[:1] == ["stop"]:
-            tokens = args.split()
+            from wairu.sessions.swarm_control import format_members_stop, prepare_active_stop
+
+            tokens = choice.split()[1:]
             try:
-                if len(tokens) != 2 or not tokens[1].isascii() or not tokens[1].isdecimal():
-                    raise ValueError("Usage: /swarm stop MEMBER")
-                receipt = await swarm.stop_active_member(int(tokens[1]))
-                console.print(f"Stop requested for member {receipt['member']} in generation {receipt['generation']}.")
+                receipt = await prepare_active_stop(swarm, tokens)
+                console.print(format_members_stop(receipt), markup=False)
             except (ValueError, OSError, sqlite3.Error) as exc:
                 console.print(str(exc), markup=False)
         elif choice.split()[:1] in (["accept"], ["activate"]):

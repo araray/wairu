@@ -2140,7 +2140,9 @@ Revoke future sends with `wairu swarm revoke-peer-group GROUP --parent PARENT`,
 `/swarm revoke-peer-group GROUP` in the parent, or `/revoke-peer-group GROUP`
 in the attached composer. Accepted observations keep their delivery receipts.
 
-### Stop one swarm member while the others finish
+<a id="stop-one-swarm-member-while-the-others-finish"></a>
+
+### Stop selected swarm members or the current batch
 
 In the active AVUI composer, enter `/swarm status` to see member numbers and
 item previews, then `/swarm stop 2` to stop the second item. The same operation
@@ -2149,12 +2151,21 @@ is available from another terminal in the batch's working directory.
 ```sh
 wairu swarm status BATCH_ID
 wairu swarm stop BATCH_ID --member 2 --generation 1
+wairu swarm stop BATCH_ID --generation 1 --member 2 --member 3
+wairu swarm stop BATCH_ID --generation 1 --all
 ```
+
+In the running conversation, use `/swarm stop 2 3` or `/swarm stop all`.
+Group stops are recorded together against one generation. The receipt separates
+stop requests from members that already finished. A newer generation requires a
+fresh selection.
 
 To select the worker visually from a separate terminal, use
 `wairu swarm attach BATCH_ID`. The AVUI graph opens on the current journal
 snapshot. Move the cursor with the arrow keys, press Enter for details,
-Esc to return to the tree, and `c` to stop the selected eligible member.
+and Esc to return to the tree. Press Space on each worker to mark it, then `c`
+to stop the selection. In the inspector composer, use `/stop 1 2 3` for members
+2 and 3 of generation 1, or `/stop 1 all` for that generation.
 Ctrl+Q closes the inspector. Closing and reopening it leaves the coordinator
 running. The graph shows the current result and up to five earlier generations
 per member. The JSON roster retains the full history. Older AVUI builds can

@@ -29,7 +29,54 @@ def request_member_stop(
 ) -> dict:
     """Fence a stop against the latest admission and committed member outcome."""
     with journal.transaction(write=True) as db:
-        return _record_stop(db, workspace, batch, member, generation)
+        return _stop_one(db, workspace, batch, member, generation)
+
+
+def request_members_stop(
+    journal: SessionJournal, workspace: str, batch: str, generation: int, members: list[int] | None = None
+) -> dict:
+    """Request stops for exact positions in one generation. None selects the whole admission."""
+    if type(generation) is not int or generation < 1:
+        raise ValueError("Use the generation displayed in the swarm roster")
+    if members is not None and (
+        not members or any(type(member) is not int or member < 1 for member in members)
+        or len(set(members)) != len(members)
+    ):
+        raise ValueError("Choose unique positive member ordinals")
+    with journal.transaction(write=True) as db:
+        current, admitted, steering = _stop_admission(db, workspace, batch, generation)
+        selected = admitted if members is None else sorted(members)
+        if any(member not in admitted for member in selected):
+            raise ValueError("A selected member was not admitted in this generation")
+        ensure_stop_table(db)
+        requested, finished = [], []
+        for member in selected:
+            receipt = _record_stop(db, batch, current, member, steering)
+            if receipt is None:
+                finished.append(member)
+            else:
+                requested.append(receipt)
+        return {"batch_id": batch, "generation": current, "requested": requested, "finished": finished}
+
+
+def format_members_stop(receipt: dict) -> str:
+    if "member" in receipt:
+        return f"Stop requested for member {receipt['member']} in generation {receipt['generation']}."
+    requested = ", ".join(str(row["member"]) for row in receipt["requested"])
+    lines = [f"Generation {receipt['generation']} · stop requested for members {requested}"] if requested else []
+    if receipt["finished"]:
+        lines.append("Already finished · " + ", ".join(map(str, receipt["finished"])))
+    return "\n".join(lines)
+
+
+def prepare_active_stop(swarm, tokens):
+    """Capture the live batch before its command handler yields to the coordinator."""
+    if tokens == ["all"]:
+        return swarm.stop_active_members(None)
+    if not tokens or not all(value.isascii() and value.isdecimal() for value in tokens):
+        raise ValueError("Use /swarm stop MEMBER [MEMBER …] or /swarm stop all.")
+    members = [int(value) for value in tokens]
+    return swarm.stop_active_member(members[0]) if len(members) == 1 else swarm.stop_active_members(members)
 
 
 def request_worker_stop(journal: SessionJournal, workspace: str, parent: str, target: WorkerAddress) -> dict:
@@ -41,11 +88,11 @@ def request_worker_stop(journal: SessionJournal, workspace: str, parent: str, ta
         head = stable_worker_head(db, workspace, parent, target.worker_id)
         if head != target.position:
             raise JournalConflict(f"Worker moved to {head}. Inspect the current address before requesting a stop.")
-        receipt = _record_stop(db, workspace, batch, member, target.generation)
+        receipt = _stop_one(db, workspace, batch, member, target.generation)
     return {**receipt, "worker_id": target.worker_id, "target": target.position}
 
 
-def _record_stop(db, workspace, batch, member, generation):
+def _stop_admission(db, workspace, batch, generation):
     admission = db.execute(
         """SELECT e.kind,e.body FROM events e JOIN streams s ON s.id=e.stream
         WHERE s.workspace=? AND s.category='swarm' AND s.id=?
@@ -67,9 +114,21 @@ def _record_stop(db, workspace, batch, member, generation):
         if admission["kind"] == "batch.resumed"
         else range(1, len(body["items"]) + 1)
     )
+    return current, members, body.get("steering") == 1
+
+
+def _stop_one(db, workspace, batch, member, generation):
+    current, members, steering = _stop_admission(db, workspace, batch, generation)
     if member not in members:
         raise ValueError("Member was not admitted in this generation")
     ensure_stop_table(db)
+    receipt = _record_stop(db, batch, current, member, steering)
+    if receipt is None:
+        raise ValueError("This member or its batch already finished")
+    return receipt
+
+
+def _record_stop(db, batch, current, member, steering):
     key = (batch, current, member)
     prior = db.execute(
         "SELECT requested_at FROM swarm_member_stops WHERE batch=? AND generation=? AND member=?",
@@ -82,13 +141,13 @@ def _record_stop(db, workspace, batch, member, generation):
             "SELECT kind FROM events WHERE stream=? AND command IN (?,?) LIMIT 1",
             (batch, f"{current}:result-{member}", f"{current}:close"),
         ).fetchone()
-        if body.get("steering") == 1 and not terminal:
+        if steering and not terminal:
             terminal = db.execute(
                 "SELECT 1 FROM swarm_inbox_closed WHERE batch=? AND generation=? AND member=?",
                 key,
             ).fetchone()
         if terminal:
-            raise ValueError("This member or its batch already finished")
+            return None
         when = time.time()
         db.execute("INSERT INTO swarm_member_stops VALUES(?,?,?,?)", (*key, when))
     return {"batch_id": batch, "generation": current, "member": member, "requested_at": when}

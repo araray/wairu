@@ -777,14 +777,13 @@ class WairuAvui:
             action.add_done_callback(self.member_actions.discard)
             return
         elif command.split()[:2] == ["/swarm", "stop"]:
-            tokens = command.split()
+            from wairu.sessions.swarm_control import prepare_active_stop
+
             swarm = getattr(self.session, "_swarm", None)
             try:
-                if len(tokens) != 3 or not tokens[2].isascii() or not tokens[2].isdecimal():
-                    raise ValueError("Usage: /swarm stop MEMBER")
                 if swarm is None:
                     raise ValueError("Local swarm unavailable")
-                request = swarm.stop_active_member(int(tokens[2]))
+                request = prepare_active_stop(swarm, command.casefold().split()[2:])
             except ValueError as exc:
                 done(False, str(exc))
                 return
@@ -2131,10 +2130,10 @@ class WairuAvui:
         done(True, "")
 
     async def _report_member_stop(self, request) -> None:
+        from wairu.sessions.swarm_control import format_members_stop
+
         try:
-            receipt = await request
-            text = f"Stop requested for member {receipt['member']} in generation {receipt['generation']}."
-            self._append(TranscriptRole.SYSTEM, text)
+            self._append(TranscriptRole.SYSTEM, format_members_stop(await request))
         except Exception as exc:
             self._append(TranscriptRole.SYSTEM, f"Could not stop member: {exc}", TranscriptStatus.FAILED)
 

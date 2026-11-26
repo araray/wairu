@@ -37,6 +37,7 @@ from wairu.host.service import HostService
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_addresses import worker_message_args
 from wairu.sessions.swarm_broadcast import format_broadcast
+from wairu.sessions.swarm_control import format_members_stop
 from wairu.sessions.swarm_diff import SWARM_DIFF_READ, format_swarm_diff, read_swarm_diff
 from wairu.sessions.swarm_peer_authority import (
     PEER_AUTHORITY_PLAN,
@@ -213,7 +214,7 @@ class SwarmInspector(AgentTaskActionService):
             **({"agent_task_action_service": self} if supports_actions else {}),
         )
         self.graph_help = (
-            "↑↓ Select · Enter Details · c Stop selected member · r Retry · l Reads/Wakes"
+            "↑↓ Select · Space Mark · Enter Details · c Stop selected members · r Retry · l Reads/Wakes"
             if supports_actions
             else "↑↓ Select · Enter Details · use wairu swarm stop to cancel"
         )
@@ -236,6 +237,8 @@ class SwarmInspector(AgentTaskActionService):
             else "/retry GEN CURSOR MEMBER … [--retry-unknown]"
         )
         hint = ("Tab · /usage · " if self._permits(_USAGE) else "Tab · ") + hint
+        if self._permits("swarm.stop.members"):
+            hint += " · /stop GEN MEMBER … or all"
         if self._permits("swarm.broadcast"):
             hint += " · /broadcast GEN TEXT"
         elif self._permits("swarm.broadcast.status"):
@@ -326,6 +329,22 @@ class SwarmInspector(AgentTaskActionService):
             target = self.batch
             method = "swarm.broadcast.status"
             params = {"batch_id": self.batch, "broadcast_id": parts[1]}
+        elif parts[:1] == ["/stop"]:
+            generation, *members = draft.split()[1:] or [""]
+            all_members = members == ["all"]
+            if (not generation.isascii() or not generation.isdecimal() or len(generation) > 19
+                    or not members or (not all_members and any(self._member_ordinal(f"{self.batch}/{member}") is None
+                                                               for member in members))):
+                self._reject(done, "Enter /stop GEN MEMBER … or /stop GEN all")
+                return
+            generation = int(generation)
+            if generation != self.last_roster["generation"]:
+                self._reject(done, "Use the generation displayed in the roster")
+                return
+            target = self.batch
+            method = "swarm.stop.members"
+            params = {"batch_id": self.batch, "generation": generation,
+                      "members": None if all_members else list(map(int, members))}
         elif parts[:1] == ["/revoke-peer-wake"]:
             if len(parts) != 3 or parts[1] != self.last_roster.get("peer_group") or len(parts[2].split()) != 1:
                 self._reject(done, "Enter /revoke-peer-wake GROUP GRANT for the inspected group")
@@ -376,6 +395,8 @@ class SwarmInspector(AgentTaskActionService):
             else:
                 if "broadcast_id" in receipt:
                     self.status.set_text(format_broadcast(receipt))
+                elif method == "swarm.stop.members":
+                    self.status.set_text(format_members_stop(receipt).replace("\n", " · "))
                 elif receipt.get("peer_messages") == "revoked":
                     self.status.set_text(f"Peer messaging revoked for generation {receipt['generation']}")
                 elif receipt.get("revoked") and "activation_limit" in receipt:
@@ -799,32 +820,44 @@ class SwarmInspector(AgentTaskActionService):
         finally:
             self.pending.pop(_PEER_APPLY, None)
 
+    def _stop_selection(self, node):
+        selected = self.graph.selected_task_ids
+        if not selected and self.graph.selected_node == node:
+            selected = (node.task_id,)
+        if (node.task_id not in selected or self.batch in self.pending
+                or any(task_id not in self.eligible or task_id in self.pending for task_id in selected)):
+            return None
+        return [self.eligible[task_id] for task_id in selected]
+
     def can_cancel(self, node, context) -> bool:
-        return (
-            self._permits("swarm.stop")
-            and self.graph.selected_node == node
-            and node.task_id in self.eligible
-            and node.task_id not in self.pending
-            and len(self.graph.selected_task_ids) <= 1
-        )
+        selection = self._stop_selection(node)
+        if not selection:
+            return False
+        method = "swarm.stop" if len(selection) == 1 else "swarm.stop.members"
+        return self._permits(method) and len({generation for _, generation in selection}) == 1
 
     def cancel(self, node, context) -> CommandResult:
         if not self.can_cancel(node, context):
-            return CommandResult.failed("Select one active member")
-        member, generation = self.eligible[node.task_id]
-        self.pending[node.task_id] = asyncio.create_task(
-            self._stop(node.task_id, member, generation)
-        )
+            return CommandResult.failed("Select active members of the current generation")
+        selection = self._stop_selection(node)
+        member, generation = selection[0]
+        if len(selection) == 1:
+            target = node.task_id
+            method, params = "swarm.stop", {"member": member}
+        else:
+            target = self.batch
+            method, params = "swarm.stop.members", {"members": [ordinal for ordinal, _ in selection]}
+        self.pending[target] = asyncio.create_task(self._stop(target, method, generation, params))
         return CommandResult.pending()
 
-    async def _stop(self, node_id, member, generation) -> None:
+    async def _stop(self, target, method, generation, params) -> None:
         try:
-            await self._action("swarm.stop", {"batch_id": self.batch, "member": member, "generation": generation})
-            self.status.set_text(f"Stop requested for member {member} in generation {generation}")
+            receipt = await self._action(method, {"batch_id": self.batch, "generation": generation, **params})
+            self.status.set_text(format_members_stop(receipt).replace("\n", " · "))
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.status.set_text(str(exc))
         finally:
-            self.pending.pop(node_id, None)
+            self.pending.pop(target, None)
 
     def can_retry(self, node, context):
         return (
