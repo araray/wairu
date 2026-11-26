@@ -2927,6 +2927,10 @@ tool invocations. The wall time merges overlapping windows, while combined time
 adds each measured duration. The report separates unmeasured windows and time
 outside known categories. Omit `--tree` for JSON with the longest windows and
 their capture-relative offsets.
+Use `/trace timing latest` for this conversation's latest saved capture. In
+AVUI's private trace browser, press F6 for timing. When following an active
+capture, the timing view updates as requests and tool calls settle. Enter on
+a listed item returns to its details.
 
 The recorder exclusively creates a private file. Numbered records correlate each
 model call observed at the Wairu boundary with tool proposals, decisions and

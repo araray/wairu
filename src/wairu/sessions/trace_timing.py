@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import BinaryIO
 
 from wairu.sessions.trace_export import SHAREABLE_HTTP_SCHEMA, SHAREABLE_SCHEMA, read_trace_report
 from wairu.sessions.trace_tool_calls import TraceBoundary, ToolTraceCall, observed_call, observed_interval
@@ -33,21 +34,25 @@ def _closed_window(group, start, ending):
     return observed_interval(group.get(start), ends[0]) if len(ends) == 1 else None
 
 
-class _CaptureWindows:
+class TraceTiming:
     def __init__(self):
         self.last = self.gaps = 0
         self.last_elapsed = None
+        self.clock_invalid = False
         self.opening = self.closing = None
         self.host, self.provider, self.tools = {}, {}, {}
 
     def observe(self, row):
+        if self.clock_invalid:
+            return
         sequence, kind = row["seq"], row["kind"]
         self.gaps += sequence - self.last - 1
         self.last = sequence
         boundary = TraceBoundary.read(row, self.gaps)
         if boundary is not None:
             if self.last_elapsed is not None and boundary.elapsed_ns < self.last_elapsed:
-                raise ValueError("The capture's elapsed clock moved backwards.")
+                self.clock_invalid = True
+                return
             self.last_elapsed = boundary.elapsed_ns
         if kind == "run.started" and sequence == 1:
             self.opening = boundary
@@ -62,6 +67,8 @@ class _CaptureWindows:
             self.tools.setdefault(call, ToolTraceCall(call)).observe(row, self.gaps)
 
     def report(self, trace):
+        if self.clock_invalid:
+            raise ValueError("The capture's elapsed clock moved backwards.")
         groups = {key: [] for key in _LABELS}
         for attempt, row in self.host.items():
             interval = _closed_window(row, "attempt.started", ("attempt.returned", "attempt.failed"))
@@ -111,10 +118,19 @@ class _CaptureWindows:
             "categories": categories,
         }
 
+    def augment(self, snapshot):
+        """Attach timing to one browser snapshot without invalidating other observations."""
+        if snapshot["schema"] not in (SHAREABLE_SCHEMA, SHAREABLE_HTTP_SCHEMA):
+            try:
+                snapshot["timing"] = self.report(snapshot)
+            except ValueError as exc:
+                snapshot["timing_error"] = str(exc)
+        return snapshot
 
-def inspect_trace_timing(path: Path) -> dict:
-    windows = _CaptureWindows()
-    trace = read_trace_report(path, on_record=windows.observe)
+
+def inspect_trace_timing(path: Path | BinaryIO, *, extent: int | None = None) -> dict:
+    windows = TraceTiming()
+    trace = read_trace_report(path, on_record=windows.observe, extent=extent)
     if trace["schema"] in (SHAREABLE_SCHEMA, SHAREABLE_HTTP_SCHEMA):
         raise ValueError("Timing breakdown requires the original private capture.")
     return windows.report(trace)

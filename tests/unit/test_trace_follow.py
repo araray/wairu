@@ -9,6 +9,7 @@ from wairu.sessions.trace import TraceProjection, inspect_trace
 from wairu.sessions.trace_follow import TraceFollower, TraceSourceChanged
 from wairu.sessions.trace_http import HTTP_KIND
 from wairu.sessions.trace_liveness import WRITER_LOCK, hold_writer_lock
+from wairu.sessions.trace_timing import inspect_trace_timing
 
 
 def test_follow_merges_complete_records_once_and_keeps_previous_snapshots(tmp_path, monkeypatch):
@@ -34,6 +35,10 @@ def test_follow_merges_complete_records_once_and_keeps_previous_snapshots(tmp_pa
         first = follower.poll()
         assert first.state == "following"
         assert first.report["provider_attempts"][0]["outcome"] == "unconfirmed"
+        assert "timing" not in first.report
+        timed = follower.poll(include_timing=True)
+        assert timed.report["timing"]["categories"]["provider_adapter"]["unmeasured"] == 1
+        assert follower.poll(include_timing=True).report is None
         partial = rows[resolved + 1]
         producer.write(partial[:-3])
         assert follower.poll().report is None
@@ -41,7 +46,7 @@ def test_follow_merges_complete_records_once_and_keeps_previous_snapshots(tmp_pa
         producer.write(partial[-3:] + b"".join(rows[resolved + 2:]))
         final = follower.poll()
         assert final.terminal and final.state == "closed"
-        assert final.report == inspect_trace(path, include_context=True)
+        assert final.report == {**inspect_trace(path, include_context=True), "timing": inspect_trace_timing(path)}
     assert accepted == list(range(1, len(rows) + 1))
     assert first.report["provider_attempts"][0]["phases"] == ["resolved"]
     assert final.report["provider_attempts"][0]["outcome"] == "failed"

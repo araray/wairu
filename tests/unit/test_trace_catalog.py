@@ -41,6 +41,7 @@ async def test_lookup_scopes_recent_and_exact_captures_and_keeps_receipt_cursors
     assert recent.index(latest) < recent.index(older)
     assert another not in recent and foreign not in recent and str(captures) not in recent
     assert "Recorded turn " + "b" * 32 in conversation_trace("latest", "owner").show()
+    assert "Trace timing" in conversation_trace("timing latest", "owner")
     saved = conversation_trace(f"open {older}", "owner")
     _, first = saved.follow()
     assert first.state == "closed" and first.report["run"] == older
@@ -73,6 +74,6 @@ async def test_lookup_checks_saved_file_before_showing_or_following(tmp_path, mo
         path.chmod(0o644)
 
     assert run in conversation_trace("recent", "owner")
-    for read in (saved.show, saved.follow):
+    for read in (saved.show, saved.follow, saved.timing):
         with pytest.raises(ValueError, match="unavailable|replaced|header does not match|no longer private"):
             read()

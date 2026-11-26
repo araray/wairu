@@ -1911,6 +1911,8 @@ asyncio.run(WairuAvui(ReviewSession()).run())
 
 
 async def test_follow_updates_the_selected_tool_call_timing(tmp_path):
+    from avui.runtime import Event
+
     from wairu.sessions.trace import TraceRecorder
 
     path = tmp_path / "tool trace.jsonl"
@@ -1927,13 +1929,16 @@ async def test_follow_updates_the_selected_tool_call_timing(tmp_path):
         await wait_for(lambda: "Approval prompted" in backend.plain_text())
         browser = host.trace_browser
         assert browser.selection.cursor_key == "call:1"
-        assert browser.selection.activate_cursor()
+        host.surface.tree.router.dispatch_input(Event("input.key.pressed", source="test", payload={"key": "F6"}))
+        await wait_for(lambda: "Trace timing" in browser.details.export_text)
+        assert "Approval waits · unavailable wall" in browser.details.export_text
         recorder._event("approval.granted", call=call, elapsed_ns=310_000_000)
         recorder._event("effect.started", call=call, elapsed_ns=320_000_000)
-        await wait_for(lambda: "Invocation start observed" in browser.details.export_text)
-        assert "Approval wait · 300.0 ms" in browser.details.export_text
-        assert "Invocation window" not in browser.details.export_text
+        await wait_for(lambda: "Approval waits · 300.0 ms wall" in browser.details.export_text)
+        assert "Tool invocations · unavailable wall" in browser.details.export_text
         recorder._event("effect.succeeded", call=call, elapsed_ns=360_000_000)
+        await wait_for(lambda: "Tool invocations · 40.0 ms wall" in browser.details.export_text)
+        assert browser.selection.activate_cursor()
         await wait_for(lambda: "Invocation window · 40.0 ms" in browser.details.export_text)
         assert browser.selection.cursor_key == "call:1"
     finally:
@@ -2002,6 +2007,7 @@ async def test_browser_effect_details_follow_only_matching_receipts(tmp_path, mo
         assert host.composer.submit()
         await wait_for(lambda: "Saved trace" in backend.plain_text())
         browser = host.trace_browser
+        assert "F6 timing" in browser.instructions.text
         browser.selection.move_cursor(2)
         browser.selection.activate_cursor()
         await wait_for(lambda: "Approved post-image observed" in backend.plain_text())
@@ -2043,6 +2049,7 @@ async def test_browser_opens_export_without_its_source_or_journal(tmp_path, monk
         assert host.composer.submit()
         await wait_for(lambda: "Shareable trace" in backend.plain_text())
         browser = host.trace_browser
+        assert "F6 timing" not in browser.instructions.text
         browser.selection.toggle_selection()
         browser.selection.move_cursor(1)
         browser.selection.activate_cursor()

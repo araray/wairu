@@ -49,13 +49,25 @@ class RecordedTrace:
         except OSError:
             raise ValueError(f"Recorded trace {self.binding.run_id} is unavailable at its saved path") from None
 
+    def timing(self):
+        from wairu.sessions.trace_timing import format_trace_timing, inspect_trace_timing
+
+        try:
+            with open_capture(self.path, binding=self.binding) as (stream, info):
+                return format_trace_timing(inspect_trace_timing(stream, extent=info.st_size))
+        except OSError:
+            raise ValueError(f"Recorded trace {self.binding.run_id} is unavailable at its saved path") from None
+
 
 def conversation_trace(args: str, conversation: str | None) -> str | RecordedTrace | None:
     """Handle conversation lookups, leaving explicit file commands to the regular parser."""
     words = args.split()
-    if not words or words[0] not in ("recent", "latest", "open"):
+    if words == ["timing", "latest"]:
+        action, params = "timing", []
+    elif not words or words[0] not in ("recent", "latest", "open"):
         return None
-    action, *params = words
+    else:
+        action, *params = words
     run = None
     if action == "open" and len(params) == 1 and re.fullmatch(r"[0-9a-f]{32}", params[0]):
         run = params[0]
@@ -67,6 +79,8 @@ def conversation_trace(args: str, conversation: str | None) -> str | RecordedTra
             raise ValueError("Unknown trace capture in this conversation")
         return ("No saved trace captures for this conversation. "
                 "Start Wairu with --record-turns and --trace-dir DIR to capture new turns.")
+    if action == "timing":
+        return captures[0].timing()
     if action != "recent":
         return captures[0]
     lines = [

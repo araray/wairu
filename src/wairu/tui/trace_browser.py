@@ -25,6 +25,7 @@ from wairu.sessions.trace_find import format_trace_query
 from wairu.sessions.trace_follow import TraceFollower, TraceSourceChanged
 from wairu.sessions.trace_http import format_http, inspect_http
 from wairu.sessions.trace_links import describe_effect_link, format_effect_link, inspect_effect_link
+from wairu.sessions.trace_timing import TraceTiming, format_trace_timing
 from wairu.sessions.trace_tool_calls import describe_tool_call, tool_call_timings
 from wairu.sessions.trace_tools import format_attempt_tools
 
@@ -36,7 +37,9 @@ def read_browser_snapshot(path: Path) -> dict:
         path = path.expanduser()
     except RuntimeError as exc:
         raise ValueError("Could not expand the trace path") from exc
-    return read_trace_report(path, include_context=True)
+    timing = TraceTiming()
+    snapshot = read_trace_report(path, include_context=True, on_record=timing.observe)
+    return timing.augment(snapshot)
 
 
 class TraceEntryList(ListView):
@@ -76,6 +79,7 @@ class TraceBrowser(Stack):
         self.base: str | None = None
         self.detail_attempt: tuple[str, str | None] | None = None
         self.detail_tool: str | None = None
+        self.detail_timing = False
         self.follow_task: asyncio.Task | None = None
         self.lookup: asyncio.Task | None = None
         self.router = None
@@ -146,7 +150,7 @@ class TraceBrowser(Stack):
         while True:
             await asyncio.sleep(0.05 if self.follow_state == "catching up" else 0.25)
             try:
-                update = await asyncio.to_thread(follower.poll)
+                update = await asyncio.to_thread(follower.poll, include_timing=self.detail_timing)
             except TraceSourceChanged:
                 self._set_follow_state("source changed")
                 return
@@ -160,7 +164,9 @@ class TraceBrowser(Stack):
                 had_rows = bool(self.row_keys)
                 self._load_report(update.report)
                 self._populate(reset=not had_rows)
-                if not had_rows and self.row_keys:
+                if self.detail_timing:
+                    self._show_timing(reset_scroll=False)
+                elif not had_rows and self.row_keys:
                     self._initial_detail()
                 elif self.detail_attempt:
                     self._show_attempt(reset_scroll=False)
@@ -173,7 +179,7 @@ class TraceBrowser(Stack):
     def _set_follow_state(self, state):
         self.follow_state = state
         self.title.set_text(self._title())
-        if not self.row_keys:
+        if not self.row_keys and not self.detail_timing:
             self._initial_detail()
 
     def _key(self, context):
@@ -183,12 +189,22 @@ class TraceBrowser(Stack):
         if payload.get("key") == "Esc":
             self.close()
             context.mark_handled()
+        elif payload.get("key") == "F6" and self._has_timing():
+            if self.lookup is not None:
+                self.lookup.cancel()
+                self.lookup = None
+            self.detail_attempt = self.detail_tool = None
+            self.detail_timing = True
+            self._show_timing()
+            context.mark_handled()
+            context.prevent_default()
         elif (payload.get("key") == "F4" and "council_id" in self.report
               and (index := self.attempt_indices.get(self.selection.cursor_key)) is not None):
             if self.lookup is not None:
                 self.lookup.cancel()
             self.detail_attempt = None
             self.detail_tool = None
+            self.detail_timing = False
             self._set_detail("Looking up local council sources…")
             self.lookup = asyncio.create_task(self._open_local_sources(self.report, str(index + 1)))
             context.mark_handled()
@@ -257,7 +273,19 @@ class TraceBrowser(Stack):
             prompt = f"Base attempt {number} · Enter compare · Space clear/change · Tab read · Esc close"
         if "council_id" in self.report:
             prompt += " · F4 local sources"
+        if self._has_timing():
+            prompt = "F6 timing · " + prompt
         self.instructions.set_text(prompt)
+
+    def _has_timing(self):
+        return not self.portable and (self.follow_state is not None or "timing" in self.report or "timing_error" in self.report)
+
+    def _show_timing(self, *, reset_scroll=True):
+        if timing := self.report.get("timing"):
+            text = format_trace_timing(timing)
+        else:
+            text = self.report.get("timing_error") or "Waiting for trace timing…"
+        self._set_detail(text, reset_scroll=reset_scroll)
 
     def _set_detail(self, text, *, reset_scroll=True):
         line = 0 if reset_scroll else self.details.scroll_line
@@ -335,16 +363,19 @@ class TraceBrowser(Stack):
             self.page_start += _PAGE_SIZE if key == "next" else -_PAGE_SIZE
             self._populate(reset=True)
         elif key in self.attempt_indices:
+            self.detail_timing = False
             self.detail_tool = None
             self.detail_attempt = (key, self.base if self.base != key else None)
             self._show_attempt()
         elif key in self.effects:
+            self.detail_timing = False
             self.detail_attempt = None
             self.detail_tool = None
             link = self.effects[key]
             self._set_detail(f"Looking up effect receipt #{link['journal_seq']}…")
             self.lookup = asyncio.create_task(self._open_effect(link))
         elif key in self.tool_calls:
+            self.detail_timing = False
             self.detail_attempt = None
             self.detail_tool = key
             self._show_tool_call()

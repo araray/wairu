@@ -11,6 +11,7 @@ from pathlib import Path
 from wairu.sessions.trace import _RECORD_LIMIT, TraceProjection
 from wairu.sessions.trace_export import _PREFIXES
 from wairu.sessions.trace_liveness import writer_lock_held
+from wairu.sessions.trace_timing import TraceTiming
 
 _RECORDS_PER_POLL = 256
 
@@ -75,6 +76,7 @@ class TraceFollower:
         except RuntimeError as exc:
             raise ValueError("Could not expand the trace path") from exc
         self.projection = TraceProjection(include_context=True)
+        self.timing = TraceTiming()
         self.binding = binding
         self.identity: tuple[int, int] | None = None
         self.header = b""
@@ -83,8 +85,9 @@ class TraceFollower:
         self.extent = 0
         self.backlog = False
         self.published_sequence: int | None = None
+        self.published_timing = False
 
-    def poll(self) -> TraceFollowUpdate:
+    def poll(self, *, include_timing=False) -> TraceFollowUpdate:
         with open_capture(self.path, binding=self.binding) as (stream, info):
             identity = (info.st_dev, info.st_ino)
             if self.identity is None:
@@ -103,9 +106,13 @@ class TraceFollower:
                 self.extent = info.st_size
             state = self._state(stream)
         report = None
-        if self.published_sequence != self.projection.seq:
+        timed = include_timing or state in ("closed", "interrupted")
+        if self.published_sequence != self.projection.seq or (timed and not self.published_timing):
             report = self.projection.snapshot()
+            if timed:
+                self.timing.augment(report)
             self.published_sequence = self.projection.seq
+            self.published_timing = timed
         return TraceFollowUpdate(report, state)
 
     def _consume(self, stream, extent):
@@ -118,8 +125,10 @@ class TraceFollower:
                 raise TraceSourceChanged("Trace source was truncated while reading")
             if not self.header and raw.startswith(_PREFIXES):
                 raise ValueError("Use /trace browse for a shareable report")
-            if self.projection.accept_line(raw) is None:
+            row = self.projection.accept_line(raw)
+            if row is None:
                 return False
+            self.timing.observe(row)
             if not self.header:
                 self.header = raw
             self.tail = self.offset, raw
