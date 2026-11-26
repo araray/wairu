@@ -61,10 +61,24 @@ def conversation_trace(args: str, conversation: str | None) -> str | RecordedTra
         run = params[0]
     elif action == "open" or params:
         raise ValueError("Use /trace recent, /trace latest or /trace open CAPTURE_ID")
+    captures = recorded_traces(conversation, run=run, limit=10 if action == "recent" else 1)
+    if not captures:
+        if run is not None:
+            raise ValueError("Unknown trace capture in this conversation")
+        return ("No saved trace captures for this conversation. "
+                "Start Wairu with --record-turns and --trace-dir DIR to capture new turns.")
+    if action != "recent":
+        return captures[0]
+    lines = [
+        f"{item.binding.run_id}  Turn {item.binding.turn_id}  {item.at}"
+        for item in captures
+    ]
+    return "\n".join(["Recent traces for this conversation", *lines, "Open with /trace latest or /trace open CAPTURE_ID"])
+
+
+def recorded_traces(conversation: str | None, *, run: str | None = None, limit: int) -> list[RecordedTrace]:
     if not conversation:
         raise ValueError("No open Wairu conversation")
-
-    limit = 10 if action == "recent" else 1
     workspace = str(Path.cwd().resolve())
     try:
         with default_journal().transaction() as db:
@@ -77,21 +91,9 @@ def conversation_trace(args: str, conversation: str | None) -> str | RecordedTra
             ).fetchall()
     except (FileNotFoundError, UninitializedJournal):
         rows = []
-    if not rows:
-        if run is not None:
-            raise ValueError("Unknown trace capture in this conversation")
-        return ("No saved trace captures for this conversation. "
-                "Start Wairu with --record-turns and --trace-dir DIR to capture new turns.")
-
     captures = []
     for row in rows:
         body = json.loads(row["body"])
         binding = TraceBinding(row["id"], body["turn"], body["device"], body["inode"])
         captures.append(RecordedTrace(Path(body["path"]), binding, row["at"]))
-    if action != "recent":
-        return captures[0]
-    lines = [
-        f"{item.binding.run_id}  Turn {item.binding.turn_id}  {item.at}"
-        for item in captures
-    ]
-    return "\n".join(["Recent traces for this conversation", *lines, "Open with /trace latest or /trace open CAPTURE_ID"])
+    return captures

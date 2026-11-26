@@ -1872,6 +1872,7 @@ class WairuAvui:
     async def _inspect_recorded_trace(self, args: str) -> None:
         from wairu.sessions.trace import inspect_trace_command
         from wairu.sessions.trace_catalog import RecordedTrace, conversation_trace
+        from wairu.sessions.trace_find import TraceSearch, trace_find_command
 
         try:
             action = args.split(maxsplit=1)[:1]
@@ -1881,7 +1882,21 @@ class WairuAvui:
             if action == ["timeline"]:
                 await self._open_trace_timeline(args)
                 return
-            text = await asyncio.to_thread(conversation_trace, args, getattr(self.session, "session_id", None))
+            conversation = getattr(self.session, "session_id", None)
+            if action == ["find"]:
+                text = await asyncio.to_thread(
+                    trace_find_command, shlex.split(args), conversation=conversation, interactive_recent=True,
+                )
+                if isinstance(text, TraceSearch):
+                    from wairu.tui.trace_browser import TraceSearchView
+
+                    view = TraceSearchView(text, str(Path.cwd().resolve()), self._close_trace_browser)
+                    self._mount_view(view, view.selection)
+                    self.trace_browser = view
+                    return
+                self._show_report(text)
+                return
+            text = await asyncio.to_thread(conversation_trace, args, conversation)
             if isinstance(text, RecordedTrace):
                 follower, first = await asyncio.to_thread(text.follow)
                 self._mount_trace_browser(first.report, follower=follower, update=first)

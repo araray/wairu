@@ -151,8 +151,8 @@ def test_conflicting_completion_links_still_rejected(tmp_path):
         inspect_trace(path)
 
 
-def write_provider_trace(path):
-    recorder = TraceRecorder(path, provider_attempts=True)
+def write_provider_trace(path, *, turn_id=None, model="review"):
+    recorder = TraceRecorder(path, provider_attempts=True, turn_id=turn_id)
 
     def backend(*, attempt_observer=None):
         pass
@@ -162,7 +162,7 @@ def write_provider_trace(path):
             **{
                 "request_id": "a" * 32, "attempt_id": "b" * 32, "ordinal": 1, "sequence": 1,
                 "elapsed_ns": 0, "phase": "resolved", "streaming": False,
-                "dropped_before": 0, "provider": "deepseek", "model": "review",
+                "dropped_before": 0, "provider": "deepseek", "model": model,
                 "configured_instance": "review-seat", "requested_pool": "daily",
                 "payload": "private and unrecognized", **changes,
             }

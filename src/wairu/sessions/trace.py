@@ -1017,7 +1017,7 @@ def format_trace(summary: dict) -> str:
     return "\n".join(lines)
 
 
-def inspect_trace_command(args: str) -> str:
+def inspect_trace_command(args: str, *, conversation=None) -> str:
     from wairu.sessions.trace_council_inputs import format_council_inputs, inspect_council_inputs
     from wairu.sessions.trace_export import format_trace_report, read_trace_report
 
@@ -1031,7 +1031,7 @@ def inspect_trace_command(args: str) -> str:
     if parts and parts[0] in ("find", "queries"):
         from wairu.sessions.trace_find import trace_find_command
 
-        return trace_find_command(parts)
+        return trace_find_command(parts, conversation=conversation)
     if parts and parts[0] in ("note", "notes", "checkpoint"):
         from wairu.sessions.trace_notes import trace_note_command
 

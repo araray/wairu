@@ -11,7 +11,7 @@ from typer.testing import CliRunner
 
 from tests.unit.test_trace import write_provider_trace
 from wairu.cli.main import app
-from wairu.sessions.journal import SessionJournal
+from wairu.sessions.journal import SessionJournal, default_journal
 from wairu.sessions.trace import inspect_trace_command
 from wairu.sessions.trace_export import export_shareable_trace, read_trace_report
 from wairu.sessions.trace_find import (
@@ -19,6 +19,7 @@ from wairu.sessions.trace_find import (
     forget_trace_query,
     list_trace_queries,
     save_trace_query,
+    trace_find_command,
 )
 
 
@@ -28,6 +29,18 @@ def captures(tmp_path):
     write_provider_trace(native)
     export_shareable_trace(native, shareable)
     return native, shareable
+
+
+def recorded_capture(journal, path, workspace, conversation, turn_id, *, model):
+    write_provider_trace(path, turn_id=turn_id, model=model)
+    with path.open() as stream:
+        run = json.loads(stream.readline())["run"]
+    info = path.stat()
+    journal.append(stream=run, workspace=str(workspace), parent=conversation, category="trace-capture",
+                   expected_tail=0, command="open", kind="capture.opened", body={
+                       "path": str(path), "turn": turn_id, "device": info.st_dev, "inode": info.st_ino,
+                   })
+    return run
 
 
 def test_search_pages_preserve_the_same_attempt_coordinates(tmp_path):
@@ -127,6 +140,66 @@ def test_cli_and_slash_share_presets_and_multi_capture_results(tmp_path, monkeyp
     assert "@throttle" in inspect_trace_command("queries")
     assert runner.invoke(app, ["trace", "queries", "--forget", "throttle"]).exit_code == 0
     assert "No saved queries" in inspect_trace_command("queries")
+
+
+def test_recent_trace_search_uses_catalog_scope_and_refuses_file_replacement(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    journal = SessionJournal(tmp_path / "journal")
+    monkeypatch.setattr("wairu.sessions.trace_catalog.default_journal", lambda: journal)
+    command = "find --recent --where rate-limits"
+    assert "0 matches" in inspect_trace_command(command, conversation="owner")
+    valid = recorded_capture(journal, tmp_path / "valid", tmp_path, "owner", "a" * 32, model="review")
+    replaced = tmp_path / "replaced"
+    bad = recorded_capture(journal, replaced, tmp_path, "owner", "b" * 32, model="replaced")
+    recorded_capture(journal, tmp_path / "foreign", tmp_path, "other", "c" * 32, model="foreign-conversation")
+    recorded_capture(journal, tmp_path / "workspace", tmp_path / "child", "owner", "d" * 32, model="foreign-workspace")
+    original = replaced.rename(tmp_path / "moved")
+    replaced.write_bytes(original.read_bytes())
+    replaced.chmod(0o600)
+
+    search = trace_find_command(shlex.split(command), conversation="owner", interactive_recent=True)
+    assert [(row["run"], row["state"]) for row in search.report["captures"]] == [(bad, "binding_changed"), (valid, "read")]
+    assert search.report["matched"] == 1 and search.report["undetermined"] == 1
+    [match] = search.report["matches"]
+    assert (match["capture"], match["attempt"]) == (2, 1)
+    assert list(search.snapshots) == [2] and search.snapshots[2]["run"] == valid
+    text = inspect_trace_command(command, conversation="owner")
+    assert "recent conversation captures · 2 captures" in text and "duration-ms 0 (reconstructed)" in text
+    assert "foreign-" not in text and f"/trace open {valid}" in text
+    with pytest.raises(ValueError, match="Use /trace find --recent"):
+        inspect_trace_command("find valid --recent", conversation="owner")
+
+
+def test_avui_recent_trace_search_opens_the_selected_attempt_and_returns(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    journal = default_journal()
+    earlier = tmp_path / "earlier"
+    recorded_capture(journal, earlier, tmp_path, "owner", "a" * 32, model="earlier-review")
+    recorded_capture(journal, tmp_path / "later", tmp_path, "owner", "b" * 32, model="later-review")
+    script = """import asyncio
+from tests.unit.test_avui_app import ReviewSession
+from wairu.tui.avui_app import WairuAvui
+
+session = ReviewSession()
+session.session_id = "owner"
+asyncio.run(WairuAvui(session).run())
+"""
+
+    def select_from_snapshot():
+        earlier.rename(tmp_path / "moved-after-search")
+        return b"\x1b[B\r"
+
+    run_terminal_case([sys.executable, "-B", "-c", script], os.environ.copy(), [
+        (b"Enter sends", b"/trace find --recent --where fallbacks\r"),
+        (b"Capture 2 / Attempt 2", select_from_snapshot),
+        (b"Attempt 2 \xc2\xb7 route 2 \xc2\xb7 fallback-seat/earlier-review", b"\x1b"),
+        (b"Trace search", b"\x1b"),
+        (b"Enter sends", b"/quit\r"),
+    ], cwd=tmp_path, dimensions=(30, 116), line_input=False)
 
 
 def test_real_avui_saves_and_runs_a_trace_query(tmp_path):

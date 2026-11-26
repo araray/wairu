@@ -5,15 +5,18 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
+from avui.core import Visibility
 from avui.layout import Length
 from avui.widget import WidgetConfig
 from avui.widgets import Label, ListSelectionMode, ListView, Stack, TextBuffer, TextView, TextWrap
 
+from wairu.host.job_access import plain_output
 from wairu.sessions.journal import default_journal
 from wairu.sessions.trace_ancestry import format_ancestry, inspect_ancestry
 from wairu.sessions.trace_context import compare_contexts, format_context_diff
 from wairu.sessions.trace_council_inputs import format_council_inputs, inspect_council_inputs
 from wairu.sessions.trace_export import SHAREABLE_HTTP_SCHEMA, SHAREABLE_SCHEMA, read_trace_report
+from wairu.sessions.trace_find import format_trace_query
 from wairu.sessions.trace_follow import TraceFollower, TraceSourceChanged
 from wairu.sessions.trace_http import format_http, inspect_http
 from wairu.sessions.trace_links import describe_effect_link, format_effect_link, inspect_effect_link
@@ -56,12 +59,14 @@ class TraceEntryList(ListView):
 
 
 class TraceBrowser(Stack):
-    def __init__(self, report, workspace, close, *, follow_state=None):
+    def __init__(self, report, workspace, close, *, follow_state=None, attempt=None, close_label="Return to chat"):
         self._load_report(report)
         self.workspace = workspace
         self.close = close
+        self.close_label = close_label
         self.follow_state = follow_state
-        self.page_start = 0
+        position = (attempt or 1) - 1
+        self.page_start = position // _PAGE_SIZE * _PAGE_SIZE
         self.base: str | None = None
         self.detail_attempt: tuple[str, str | None] | None = None
         self.follow_task: asyncio.Task | None = None
@@ -78,7 +83,11 @@ class TraceBrowser(Stack):
         super().__init__(self.title, self.selection, self.instructions, self.details, id="trace-browser")
         self._populate(reset=True)
         self._instructions()
-        self._initial_detail()
+        if attempt is None:
+            self._initial_detail()
+        else:
+            self.selection.move_cursor(position - self.page_start)
+            self.activate(self.row_keys[position])
 
     def _load_report(self, report):
         self.report = report
@@ -200,7 +209,7 @@ class TraceBrowser(Stack):
             rows.append({"id": key, "label": label})
         if end < len(self.row_keys):
             rows.append({"id": "next", "label": "Next entries"})
-        rows.append({"id": "close", "label": "Return to chat"})
+        rows.append({"id": "close", "label": self.close_label})
         if rows != self.page_rows:
             self.selection.model.replace_all(rows)
             self.page_rows = rows
@@ -239,6 +248,8 @@ class TraceBrowser(Stack):
         item = self.attempts[index]
         status = f" · HTTP {item['status_code']}" if item.get("status_code") else ""
         sections = [f"{self._route(index)}\nOutcome · {item['outcome']}{status}"]
+        if not self.portable and (duration := item.get("duration_ns")) is not None:
+            sections.append(f"Elapsed · {duration / 1_000_000:,.1f} ms")
         if self.portable:
             request, response = (item["directions"][key]["completeness"] for key in ("request", "response"))
             sections.append(f"Semantic evidence · request {request} · response {response}")
@@ -316,3 +327,81 @@ class TraceBrowser(Stack):
             self._set_detail(f"Effect receipt #{link['journal_seq']} unavailable in the local journal for this workspace.")
         else:
             self._set_detail(format_effect_link(detail))
+
+
+class TraceSearchView(Stack):
+    def __init__(self, search, workspace, close):
+        self.search, self.workspace, self.close = search, workspace, close
+        self.browser = None
+        self.router = None
+        self.key_handler = None
+        self.selection = TraceEntryList(self._select, identifier="trace-search-results")
+        title, _, coverage = format_trace_query(search.report, include_matches=False).partition("\n")
+        details = TextView(WidgetConfig("trace-search-coverage", focusable=True, tab_index=2), TextBuffer())
+        details.set_wrap(TextWrap.WORD)
+        details.set_selectable(True)
+        details.set_text(plain_output(coverage))
+        entries = []
+        for index, row in enumerate(search.report["matches"]):
+            fields = row["fields"]
+            model = fields["model"]["value"] or "Unknown model"
+            instance = fields["instance"]["value"]
+            route = f"{instance}:{model}" if instance else model
+            status = fields["http-status"]["value"]
+            duration = fields["duration-ms"]["value"]
+            label = [f"Capture {row['capture']} / Attempt {row['attempt']}", fields["outcome"]["value"], route]
+            if status is not None:
+                label.append(f"HTTP {status}")
+            if duration is not None:
+                label.append(f"{duration:,} ms")
+            entries.append({"id": index, "label": plain_output(" · ".join(label))})
+        entries.append({"id": "close", "label": "Return to chat"})
+        self.selection.model.replace_all(entries)
+        self.selection.move_cursor_edge(False)
+        hint = Label("↑↓ Choose · Enter inspect · Tab read coverage · Esc close")
+        self.results = Stack(Label(title), self.selection, hint, details, id="trace-search-page")
+        self.results.set_tracks([Length.cells(1), Length.cells(min(7, len(entries))), Length.cells(1), Length.fill()])
+        super().__init__(self.results, id="trace-search")
+        self.set_tracks([Length.fill()])
+
+    def on_mount(self):
+        super().on_mount()
+        self.router = self.tree.router
+        self.key_handler = self.router.add_handler(self, "input.key.pressed", self._key, capture=True)
+
+    def on_unmount(self):
+        if self.key_handler is not None:
+            self.router.remove_handler(self.key_handler)
+            self.key_handler = self.router = None
+        super().on_unmount()
+
+    def _key(self, context):
+        payload = context.event.payload
+        if self.browser is None and isinstance(payload, dict) and payload.get("key") == "Esc":
+            self.close()
+            context.mark_handled()
+
+    def _select(self, index):
+        if index == "close":
+            self.close()
+            return
+        row = self.search.report["matches"][index]
+        snapshot = self.search.snapshots[row["capture"]]
+        self.browser = TraceBrowser(snapshot, self.workspace, self._return,
+                                    attempt=row["attempt"], close_label="Return to search results")
+        self.tree.mount(self, self.browser)
+        self.results.set_visibility(Visibility.HIDDEN)
+        self.set_tracks([Length.cells(0), Length.fill()])
+        self.tree.focus_manager.request_focus(self.browser.selection, "trace-search")
+
+    def _return(self):
+        asyncio.get_running_loop().call_soon(self._show_results)
+
+    def _show_results(self):
+        if self.browser is None or self.tree is None:
+            return
+        self.tree.unmount(self.browser.identifier)
+        self.browser = None
+        self.results.set_visibility(Visibility.VISIBLE)
+        self.set_tracks([Length.fill()])
+        self.tree.focus_manager.request_focus(self.selection, "trace-search")

@@ -1557,6 +1557,7 @@ class REPLCommandHandler:
               "/trace diff FILE LEFT RIGHT         Compare prepared inputs\n"
               "/trace explain FILE [CALL]                     Follow a tool call and its receipts\n"
               "/trace find FILE [FILE ...] --where CONDITION   Search captured attempts\n"
+              "/trace find --recent [--where CONDITION]        Search this conversation's captures\n"
               "/trace find --where CONDITION --save NAME      Save a workspace predicate\n"
               "/trace queries [--forget NAME]                  List or remove predicates\n"
               "/trace tools FILE [ATTEMPT]          Inspect tool declarations and changes\n"
@@ -1570,11 +1571,12 @@ class REPLCommandHandler:
         from wairu.sessions.trace_catalog import RecordedTrace, conversation_trace
 
         try:
-            result = await asyncio.to_thread(conversation_trace, args, getattr(self.session, "session_id", None))
+            conversation = getattr(self.session, "session_id", None)
+            result = await asyncio.to_thread(conversation_trace, args, conversation)
             if isinstance(result, RecordedTrace):
                 result = await asyncio.to_thread(result.show)
             elif result is None:
-                result = await asyncio.to_thread(inspect_trace_command, args)
+                result = await asyncio.to_thread(inspect_trace_command, args, conversation=conversation)
             console.print(result, markup=False, highlight=False)
         except (OSError, ValueError, sqlite3.Error) as exc:
             console.print(str(exc), markup=False, highlight=False)

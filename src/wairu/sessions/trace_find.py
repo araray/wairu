@@ -11,8 +11,9 @@ from pathlib import Path
 from uuid import uuid4
 
 from wairu.sessions.journal import UninitializedJournal, contract_digest, default_journal
+from wairu.sessions.trace_catalog import RecordedTrace, recorded_traces
 from wairu.sessions.trace_export import SHAREABLE_HTTP_SCHEMA, SHAREABLE_SCHEMA, read_trace_report
-from wairu.sessions.trace_follow import open_capture
+from wairu.sessions.trace_follow import TraceSourceChanged, open_capture
 from wairu.sessions.trace_provider import _OUTCOMES, _PHASE_ORDER
 
 _BUILTINS = {
@@ -41,6 +42,12 @@ _MAX_CAPTURES = 16
 _MAX_BYTES = 64 * 1024 * 1024
 _MAX_CLAUSES = 8
 _MAX_RESULTS = 500
+
+
+@dataclass(frozen=True)
+class TraceSearch:
+    report: dict
+    snapshots: dict[int, dict]
 
 
 @dataclass(frozen=True)
@@ -195,29 +202,41 @@ def _observe(item, field, portable):
     return ("reconstructed" if field == "outcome" and not item["finished"] else "observed"), value
 
 
-def find_trace_attempts(paths, where=(), *, offset=0, limit=50, journal=None, workspace=None):
-    if not 1 <= len(paths) <= _MAX_CAPTURES or offset < 0 or not 1 <= limit <= _MAX_RESULTS:
+def find_trace_attempts(paths, where=(), *, offset=0, limit=50, journal=None, workspace=None,
+                        recent=False, snapshots=None):
+    minimum = 0 if recent else 1
+    if not minimum <= len(paths) <= _MAX_CAPTURES or offset < 0 or not 1 <= limit <= _MAX_RESULTS:
         raise ValueError(f"Choose 1 to {_MAX_CAPTURES} captures, a nonnegative offset and a limit of 1 to {_MAX_RESULTS}")
     saved = {}
     if any(clause.startswith("@") for clause in where):
         saved = {row["name"]: row for row in list_trace_queries(journal=journal, workspace=workspace)["queries"]}
     conditions = _resolve(where, saved)
-    fields = sorted({condition.field for condition in conditions} | {"outcome", "http-status", "route", "model", "instance"})
+    fields = {condition.field for condition in conditions} | {"outcome", "http-status", "route", "model", "instance"}
+    if recent:
+        fields.add("duration-ms")
+    fields = sorted(fields)
     coverage = {field: Counter() for field in fields}
     rows, captures = [], []
     matched = undetermined = 0
     remaining_bytes = _MAX_BYTES
     for source, requested in enumerate(paths, 1):
-        path = Path(requested)
+        saved_trace = requested if isinstance(requested, RecordedTrace) else None
+        path = saved_trace.path if saved_trace else Path(requested)
         capture = {"number": source, "file": path.name}
+        binding = saved_trace.binding if saved_trace else None
+        if saved_trace:
+            capture.update(run=binding.run_id, turn=binding.turn_id, at=saved_trace.at)
         captures.append(capture)
         try:
-            with open_capture(path.expanduser()) as (stream, info):
+            with open_capture(path.expanduser(), binding=binding) as (stream, info):
                 if info.st_size > remaining_bytes:
                     capture["state"] = "byte_limit"
                     continue
                 remaining_bytes -= info.st_size
-                report = read_trace_report(stream, extent=info.st_size)
+                report = read_trace_report(stream, extent=info.st_size, include_context=snapshots is not None)
+        except TraceSourceChanged:
+            capture["state"] = "binding_changed"
+            continue
         except (ValueError, RecursionError):
             capture["state"] = "invalid"
             continue
@@ -250,16 +269,21 @@ def find_trace_attempts(paths, where=(), *, offset=0, limit=50, journal=None, wo
                 continue
             matched += 1
             if matched > offset and len(rows) < limit:
+                if snapshots is not None:
+                    snapshots[source] = report
                 rows.append({"capture": source, "attempt": number, "fields": {
                     field: {"state": state, "value": value} for field, (state, value) in values.items()
                 }})
     remaining = max(0, matched - offset - len(rows))
-    return {
+    result = {
         "schema": "wairu.trace.find.v1", "where": [condition.text() for condition in conditions],
         "captures": captures, "coverage": {key: dict(value) for key, value in coverage.items()},
         "matched": matched, "undetermined": undetermined, "matches": rows,
         "offset": offset, "next_offset": offset + len(rows) if remaining else None,
     }
+    if recent:
+        result["scope"] = "recent conversation captures"
+    return result
 
 
 def run_trace_query(action, paths=(), *, where=(), save=None, forget=None, offset=None, limit=None):
@@ -282,7 +306,7 @@ def _printable(text):
     return "".join(char if char.isprintable() else "?" for char in text)
 
 
-def format_trace_query(report):
+def format_trace_query(report, *, include_matches=True):
     if saved := report.get("saved"):
         return f"Saved trace query @{saved['name']} · revision {saved['revision']}\n" + " and ".join(saved["where"])
     if forgotten := report.get("forgotten"):
@@ -298,10 +322,14 @@ def format_trace_query(report):
         lines.extend(["", "Fields · " + ", ".join(report["fields"])])
         return "\n".join(lines)
     lines = [f"Trace search · {report['matched']} matches · {report['undetermined']} undetermined"]
+    if "scope" in report:
+        lines.append(f"Scope · {report['scope']} · {len(report['captures'])} captures")
     if report["where"]:
         lines.append("Where · " + " and ".join(report["where"]))
     for capture in report["captures"]:
         title = f"Capture {capture['number']} · {_printable(capture['file'])}"
+        if "run" in capture:
+            title = f"Capture {capture['number']} · {capture['at']} · /trace open {capture['run']}"
         if capture["state"] != "read":
             lines.append(f"{title} · {capture['state'].replace('_', ' ')}")
             continue
@@ -312,7 +340,7 @@ def format_trace_query(report):
             observed += f" · {unavailable} calls without provider capture"
         lines.append(f"{title} · {state} · {capture['attempts']} attempts · "
                      f"{capture['missing_file_events']} missing records · {observed}")
-    for row in report["matches"]:
+    for row in report["matches"] if include_matches else ():
         fields = []
         for name, evidence in row["fields"].items():
             value, state = evidence["value"], evidence["state"]
@@ -329,7 +357,7 @@ def format_trace_query(report):
     return "\n".join(lines)
 
 
-def trace_find_command(parts):
+def trace_find_command(parts, *, conversation=None, interactive_recent=False):
     action, *args = parts
     parser = argparse.ArgumentParser(prog=f"/trace {action}", add_help=False, allow_abbrev=False, exit_on_error=False)
     parser.add_argument("paths", nargs="*")
@@ -338,10 +366,22 @@ def trace_find_command(parts):
     parser.add_argument("--forget")
     parser.add_argument("--offset", type=int)
     parser.add_argument("--limit", type=int)
+    if action == "find":
+        parser.add_argument("--recent", action="store_true")
     try:
         parsed, unknown = parser.parse_known_intermixed_args(args)
     except argparse.ArgumentError as exc:
         raise ValueError(str(exc)) from exc
     if unknown:
         raise ValueError("Use /help trace for query options")
+    if vars(parsed).pop("recent", False):
+        if parsed.paths or parsed.save is not None or parsed.forget is not None:
+            raise ValueError("Use /trace find --recent with predicates and an optional result range")
+        captures = recorded_traces(conversation, limit=_MAX_CAPTURES)
+        snapshots = {} if interactive_recent else None
+        report = find_trace_attempts(
+            captures, parsed.where, offset=0 if parsed.offset is None else parsed.offset,
+            limit=50 if parsed.limit is None else parsed.limit, recent=True, snapshots=snapshots,
+        )
+        return TraceSearch(report, snapshots) if snapshots is not None else format_trace_query(report)
     return format_trace_query(run_trace_query(action, **vars(parsed)))

@@ -2967,6 +2967,15 @@ wairu trace queries --tree
 ```
 
 Use `/trace find` and `/trace queries` in either composer and omit `--tree`.
+Use `/trace find --recent --where failures` to search the current
+conversation’s recorded captures, newest first. The same form accepts
+saved predicates and duration queries such as `--where 'duration-ms>5000'`.
+In AVUI, select a match and press Enter to open the exact attempt from the
+search snapshot. Esc returns to the results. Tab opens the coverage details,
+including unavailable or replaced captures. The classic terminal lists the
+capture IDs and commands to open them. Each `--recent` invocation selects
+the latest captures again.
+
 The `queries` command lists the supported fields and workspace presets.
 Use `trace queries --forget NAME` to remove a preset. Each saved query keeps
 the conditions it resolved when you saved it.
