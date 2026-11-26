@@ -91,6 +91,22 @@ def headless_env(monkeypatch: Any, llm: Any, tools: list[ToolDefinition]):
 
 
 class TestHeadlessOutput:
+    def test_zero_tool_rounds_advertises_no_tools(self, monkeypatch, make_mock_llmcore):
+        llm = make_mock_llmcore(first_text="Chat only.")
+        tool, calls = make_tool()
+        chat = llm.chat
+
+        async def check_tools(**kwargs):
+            assert kwargs.get("tools") is None
+            return await chat(**kwargs)
+
+        monkeypatch.setattr(llm, "chat", check_tools)
+        with headless_env(monkeypatch, llm, [tool]):
+            result = runner.invoke(app, ["-p", "Read the workspace", "--max-tool-rounds", "0", "--output-format", "json"])
+        assert result.exit_code == 0, result.stderr
+        assert json.loads(result.stdout)["tool_calls"] == []
+        assert llm.call_count == 1 and not calls
+
     def test_text_output(self, monkeypatch, make_mock_llmcore):
         llm = make_mock_llmcore(final_text="All done.")
         tool, calls = make_tool()

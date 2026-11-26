@@ -336,6 +336,9 @@ def main_callback(
         None, "--effort", help="Reasoning effort for a new direct Lite route.",
     ),
     route: str | None = typer.Option(None, "--route", metavar="NAME", help="Launch with a route saved by /model save NAME."),
+    max_tool_rounds: int | None = typer.Option(
+        None, "--max-tool-rounds", min=0, metavar="N", help="Limit tool-capable steps for new Lite turns. Zero disables tools.",
+    ),
     engine: Optional[str] = typer.Option(
         None,
         "--engine",
@@ -384,6 +387,8 @@ def main_callback(
         raise typer.BadParameter("Place --effort after the run subcommand, or use it with --print.")
     if route is not None and ctx.invoked_subcommand is not None:
         raise typer.BadParameter("Place --route after the run subcommand, or use it with --print.")
+    if max_tool_rounds is not None and ctx.invoked_subcommand is not None:
+        raise typer.BadParameter("Place --max-tool-rounds after the run subcommand, or use it with --print.")
 
     # Headless one-shot mode (F11): wairu -p "PROMPT" [--output-format json]
     if record_turn and print_prompt is None:
@@ -427,6 +432,7 @@ def main_callback(
                 model=model,
                 **({"effort": effort} if effort is not None else {}),
                 **({"route": route} if route is not None else {}),
+                **({"tool_round_limit": max_tool_rounds} if max_tool_rounds is not None else {}),
                 output_format=output_format,
                 **({"response_schema_path": response_schema} if response_schema is not None else {}),
                 allowed_tools=allowed_tools,
@@ -462,6 +468,7 @@ def main_callback(
             **({"engine": engine} if engine is not None or next_profile else {}),
             **({"effort": effort} if effort is not None else {}),
             **({"route": route} if route is not None else {}),
+            **({"tool_round_limit": max_tool_rounds} if max_tool_rounds is not None else {}),
             **({"continue_session": True} if continue_session else {}),
             **({"resume_session": resume_session} if resume_session is not None else {}),
         )
@@ -747,6 +754,9 @@ def run(
     ),
     effort: str | None = typer.Option(None, "--effort", help="Reasoning effort for a new direct Lite route."),
     route: str | None = typer.Option(None, "--route", metavar="NAME", help="Launch with a route saved by /model save NAME."),
+    max_tool_rounds: int | None = typer.Option(
+        None, "--max-tool-rounds", min=0, metavar="N", help="Limit tool-capable steps for new Lite turns. Zero disables tools.",
+    ),
     session: Optional[str] = typer.Option(
         None,
         "--session",
@@ -868,6 +878,7 @@ def run(
         **({"pool": pool} if pool is not None else {}),
         **({"effort": effort} if effort is not None else {}),
         **({"route": route} if route is not None else {}),
+        **({"tool_round_limit": max_tool_rounds} if max_tool_rounds is not None else {}),
         **({"response_schema": schema} if schema is not None else {}),
         **trace_options,
     )

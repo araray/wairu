@@ -148,6 +148,7 @@ def print_command(
     response_schema_path: Path | None = None,
     effort: str | None = None,
     route: str | None = None,
+    tool_round_limit: int | None = None,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
 
@@ -159,6 +160,7 @@ def print_command(
         model: Model override.
         effort: Reasoning effort for a direct Lite route.
         route: Profile-local named provider, model and effort.
+        tool_round_limit: Tool-capable steps for a new Lite turn.
         output_format: ``"text"``, ``"json"`` or ``"jsonl"``.
         allowed_tools: Comma-separated tool names auto-approved by policy.
         permission_mode: See :data:`wairu.sessions.approval_policy.PERMISSION_MODES`.
@@ -254,9 +256,12 @@ def print_command(
         wairu_config.get("protocol", {}) if isinstance(wairu_config, dict) else {}
     )
     tool_role = tool_role_mode_from_config(protocol_section)
+    round_settings = protocol_section if resume_turn is None else {}
+    if tool_round_limit is not None:
+        round_settings = {"max_tool_rounds": tool_round_limit}
     try:
         tool_schema_budget = tool_schema_budget_from_config(protocol_section)
-        max_tool_rounds = max_tool_rounds_from_config(protocol_section)
+        max_tool_rounds = max_tool_rounds_from_config(round_settings)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_FATAL
@@ -275,6 +280,9 @@ def print_command(
             return EXIT_FATAL
         engine = "lite"
     effective_engine = engine or str(darwin_section.get("engine", "") or "").strip() or "lite"
+    if tool_round_limit is not None and effective_engine != "lite":
+        print("Error: --max-tool-rounds requires --engine lite.", file=sys.stderr)
+        return EXIT_FATAL
     if effort is not None:
         effort = effort.casefold()
         if effort not in ("default", *EFFORTS):
@@ -407,6 +415,11 @@ def print_command(
                 receipts.load()
                 if receipts.interactive:
                     raise ValueError("Resume an interactive turn with wairu run --resume-turn ID")
+                if tool_round_limit is not None and tool_round_limit != receipts.opened.get(
+                    "max_tool_rounds", DEFAULT_TOOL_ROUNDS,
+                ):
+                    print("Error: Resume with the recorded tool round limit.", file=sys.stderr)
+                    return EXIT_FATAL
                 if "headless_route" in receipts.opened:
                     saved_route = read_route_record(receipts.opened["headless_route"])
                     selected = saved_route.choice

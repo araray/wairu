@@ -2401,12 +2401,13 @@ class REPLCommandHandler:
 
     @command(
         "tools",
-        options=("all", "checks", "explain", "saved", "search", "sources"),
+        options=("all", "checks", "explain", "limit", "limit default", "saved", "search", "sources"),
         help=(
             "Inspect the session tool catalog and explain availability\n"
             "/tools all             Include persona-blocked tools\n"
             "/tools checks [TURN [CALL_NUMBER]]    Inspect recorded shell exits and output\n"
             "/tools explain TOOL    Show origin, exposure, and approval policy\n"
+            "/tools limit [N|default]    Set the tool-round limit for new Lite turns. Zero disables tools.\n"
             "/tools saved [TURN [ATTEMPT_SEQUENCE]]    Reopen a tool inventory and provider outcomes\n"
             "/tools search TERMS    Search names, sources, and descriptions\n"
             "/tools sources [SOURCE]    Show readiness or one integration's details"
@@ -2416,12 +2417,29 @@ class REPLCommandHandler:
         from wairu.repl.tool_inventory import inventory_report
 
         try:
-            report = await asyncio.to_thread(inventory_report, self.session, args)
+            parts = args.split(maxsplit=1)
+            if parts and parts[0].casefold() == "limit":
+                report = self._tool_limit_report(parts[1].strip() if len(parts) == 2 else "")
+            else:
+                report = await asyncio.to_thread(inventory_report, self.session, args)
         except (OSError, ValueError, sqlite3.Error) as exc:
             console.print(Text(_escape_terminal_controls(str(exc)), style="red"), soft_wrap=True)
         else:
             console.print(Text(_escape_terminal_controls(report)), soft_wrap=True)
         return True
+
+    def _tool_limit_report(self, value: str) -> str:
+        if value.casefold() == "default":
+            self.session.set_tool_round_limit(None)
+        elif value:
+            if not value.isdecimal():
+                raise ValueError("Use /tools limit [N|default] with a non-negative integer.")
+            self.session.set_tool_round_limit(int(value))
+        limit = self.session.tool_round_limit
+        dispatcher = self.session._tool_dispatcher
+        if dispatcher is not None and not dispatcher.coding_loop:
+            limit = min(limit, 1)
+        return f"Tool rounds per new Lite turn · {limit}"
 
     @command("diff", options=("--operation", "--page"),
              help="Review file edits and receipts. /diff [TURN] [--operation N] [--page N]")

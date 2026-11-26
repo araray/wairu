@@ -119,6 +119,7 @@ class FreshConversation:
     pending_turn: str | None
     target_session: str | None = None
     reloading: bool = False
+    tool_round_limit: int | None = None
 
 
 class _UnavailableReply(str):
@@ -251,12 +252,16 @@ class REPLSession:
         startup_route_is_explicit: bool = False,
         response_schema: ResponseSchema | None = None,
         scoped_instructions_default: bool = False,
+        tool_round_limit: int | None = None,
     ):
         from wairu.repl.recovery import TurnRecovery
 
         self.config_path = config_path
         self.turn_recovery = TurnRecovery(self)
         self.response_schema = response_schema
+        self._tool_round_limit = (
+            max_tool_rounds_from_config({"max_tool_rounds": tool_round_limit}) if tool_round_limit is not None else None
+        )
         self._owns_provider_keys = provider_keys is None
         self._session_provider_keys = provider_keys if provider_keys is not None else SessionProviderKeys()
         self.provider = provider
@@ -990,6 +995,7 @@ class REPLSession:
             pending_turn=pending,
             target_session=target_session,
             reloading=reloading,
+            tool_round_limit=self._tool_round_limit,
         )
         return pending
 
@@ -1589,7 +1595,7 @@ class REPLSession:
                 steering["attached_steering" if attached else "owner_steering"] = True
             if callback := getattr(self._ui, "recorded_turn_preparing", None):
                 callback(receipts)
-            max_tool_rounds = max_tool_rounds_from_config(self._wairu_config_section("protocol"))
+            max_tool_rounds = self.tool_round_limit
             tool_limits = {"tool_limit_synthesis": TOOL_LIMIT_SYNTHESIS_POLICY}
             if max_tool_rounds != DEFAULT_TOOL_ROUNDS:
                 tool_limits["max_tool_rounds"] = max_tool_rounds
@@ -2310,7 +2316,7 @@ class REPLSession:
                 tool_role=tool_role_mode_from_config(self._wairu_config_section("protocol")),
                 coding_loop=self._record_coding_turns or coding_loop_from_config(self._wairu_config_section("protocol")),
                 tool_schema_budget=tool_schema_budget_from_config(self._wairu_config_section("protocol")),
-                max_tool_rounds=max_tool_rounds_from_config(self._wairu_config_section("protocol")),
+                max_tool_rounds=self.tool_round_limit,
                 tool_limit_synthesis=True,
                 local_skills=True,
                 skilldocs=self._require_grimoire_runtime().skilldocs,
@@ -3137,6 +3143,19 @@ class REPLSession:
             return {}
         section = wairu_section.get(name, {})
         return section if isinstance(section, dict) else {}
+
+    @property
+    def tool_round_limit(self) -> int:
+        if self._tool_round_limit is not None:
+            return self._tool_round_limit
+        return max_tool_rounds_from_config(self._wairu_config_section("protocol"))
+
+    def set_tool_round_limit(self, limit: int | None) -> None:
+        settings = self._wairu_config_section("protocol") if limit is None else {"max_tool_rounds": limit}
+        rounds = max_tool_rounds_from_config(settings)
+        self._tool_round_limit = limit
+        if self._tool_dispatcher is not None:
+            self._tool_dispatcher.max_tool_rounds = rounds
 
     def draft_editor_command(self):
         return self._wairu_config_section("editor").get("command")

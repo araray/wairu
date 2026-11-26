@@ -2653,6 +2653,32 @@ def _recorded_avui_terminal(workspace, monkeypatch):
     return terminal
 
 
+def test_terminal_changes_the_limit_for_new_turns(workspace, monkeypatch):
+    terminal = _recorded_avui_terminal(workspace, monkeypatch)
+    (workspace / "one-tool-round").touch()
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write("\n[wairu.protocol]\nmax_tool_rounds=4\n")
+    with terminal("tool-limit.log", "--session", "owner", "--record-turns", "--max-tool-rounds", "3") as peer:
+        peer.terminal(b"Enter sends")
+        for command, rounds in (("/tools limit", 3), ("/tools limit 1", 1)):
+            peer.send(command.encode() + b"\r")
+            peer.terminal(f"Tool rounds per new Lite turn · {rounds}".encode())
+        peer.send(PROMPT.encode() + b"\r")
+        peer.terminal(b"Inspected the file. The edit is pending.")
+        peer.terminal(b"tokens: in")
+        peer.send(b"/tools limit default\r")
+        restored = "Tool rounds per new Lite turn · 4".encode()
+        if peer.terminal(restored, b"Turn in progress. Press Enter to retry.") != restored:
+            peer.send(b"\r")
+            peer.terminal(restored)
+        peer.send(b"/quit\r")
+        assert peer.process.wait(timeout=10) == 0
+    turn = _turn(workspace)
+    assert turn.opened["max_tool_rounds"] == turn.closed["tool_round_limit_reached"] == 1
+    assert (workspace / "answer.py").read_text() == "value = 1\n"
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
+
+
 @pytest.mark.parametrize("repeated", [False, True], ids=["redrafted", "still-incomplete"])
 def test_recorded_output_limit_redraft_reuses_the_settled_tools_after_restart(workspace, monkeypatch, repeated):
     from wairu.host.transcript import read_page

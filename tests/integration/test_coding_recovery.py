@@ -689,8 +689,8 @@ def run_host(workspace, flags, *, crash=None, legacy_feedback=False):
         result.close()
 
 
-def interrupted(workspace, name, *, legacy_feedback=False):
-    run_host(workspace, ["--record-turn", "-p", PROMPT], crash=name, legacy_feedback=legacy_feedback)
+def interrupted(workspace, name, *, legacy_feedback=False, launch_options=()):
+    run_host(workspace, ["--record-turn", "-p", PROMPT, *launch_options], crash=name, legacy_feedback=legacy_feedback)
     journal = SessionJournal(workspace / ".local/share/wairu/journal")
     (stream,) = journal.streams(str(workspace), "coding")
     turn = CodingReceipts(journal, str(workspace), stream["id"])
@@ -700,19 +700,33 @@ def interrupted(workspace, name, *, legacy_feedback=False):
 
 
 @pytest.mark.parametrize("cut", ["response-saved/0", "tool.result", "response-saved/1"])
-def test_headless_resume_keeps_the_recorded_tool_round_limit(workspace, cut):
+def test_headless_resume_keeps_the_recorded_tool_round_limit(workspace, monkeypatch, cut):
     from llmcore.api import LLMCore
 
     if not hasattr(LLMCore, "get_saved_chat_completion"):
         pytest.skip("requires llmcore saved completions")
     config = workspace / "fixture.toml"
     original = config.read_text()
-    config.write_text(original + '\n[wairu.protocol]\nmax_tool_rounds = 1\n')
+    cli_override = cut == "response-saved/0"
+    config.write_text(original + f'\n[wairu.protocol]\nmax_tool_rounds = {5 if cli_override else 1}\n')
     (workspace / "one-tool-round").touch()
-    turn = interrupted(workspace, cut)
+    turn = interrupted(workspace, cut, launch_options=("--max-tool-rounds", "1") if cli_override else ())
     assert turn.status()["max_tool_rounds"] == 1
     assert turn.status().get("tool_round_limit_reached") == (None if cut == "response-saved/0" else 1)
     config.write_text(original + '\n[wairu.protocol]\nmax_tool_rounds = 8\n')
+    if cli_override:
+        from wairu.cli.main import app
+
+        with monkeypatch.context() as local:
+            local.chdir(workspace)
+            local.setenv("HOME", str(workspace))
+            local.setenv("XDG_DATA_HOME", str(workspace / ".local/share"))
+            mismatched = CliRunner().invoke(app, ["--config", "fixture.toml", "--resume-turn", turn.id,
+                                                  "--max-tool-rounds", "2"])
+        assert mismatched.exit_code == 1 and "recorded tool round limit" in mismatched.stderr
+        sequence = turn.tail
+        turn.load()
+        assert turn.tail == sequence
     code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
     assert code == 0, (result, stderr)
     assert result["response"] == "Inspected the file. The edit is pending."

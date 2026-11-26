@@ -119,6 +119,7 @@ def run_command(
     effort: str | None = None,
     route: str | None = None,
     response_schema: "ResponseSchema | None" = None,
+    tool_round_limit: int | None = None,
 ) -> None:
     """
     Start Wairu in interactive REPL mode.
@@ -275,6 +276,7 @@ def run_command(
                 **({"budget": budget} if budget is not None else {}),
                 **({"pool": pool} if pool is not None else {}),
                 **({"response_schema": response_schema} if response_schema is not None else {}),
+                **({"tool_round_limit": tool_round_limit} if tool_round_limit is not None else {}),
                 **({"trace_dir": trace_dir, "trace_context": trace_context} if trace_dir is not None else {}),
                 **({"trace_workers": True} if trace_workers else {}),
                 **({"trace_http": True} if trace_http else {}),
@@ -346,6 +348,7 @@ async def _run_interactive(
     resume_draft: str = "",
     response_schema: "ResponseSchema | None" = None,
     scoped_instructions_default: bool = False,
+    tool_round_limit: int | None = None,
 ) -> SessionSelection | FreshConversation | None:
     """
     Run the interactive session.
@@ -362,6 +365,7 @@ async def _run_interactive(
     if fresh is not None:
         provider, model, persona, engine = fresh.provider, fresh.model, fresh.persona, fresh.engine
         record_turns, budget, pool = fresh.record_turns, fresh.budget, fresh.pool
+        tool_round_limit = fresh.tool_round_limit
         launch_effort = None
         named_launch_route = None
         if fresh.reloading and budget is None:
@@ -514,6 +518,7 @@ async def _run_interactive(
         **({"record_turns": True} if record_turns else {}),
         **({"scoped_instructions_default": True} if scoped_instructions_default else {}),
         **({"response_schema": response_schema} if response_schema is not None else {}),
+        **({"tool_round_limit": tool_round_limit} if tool_round_limit is not None else {}),
         **({"resume_turn": receipts} if receipts else {}),
         **({"budget": budget} if budget is not None else {}),
         **({"pool": pool} if pool and receipts is None else {}),
