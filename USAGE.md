@@ -6705,16 +6705,18 @@ the draft until you send it and keeps the staged text if the file changes.
 ### Find and quote code from search
 
 Use `/search parse_request` to find a live identifier in the current workspace.
-Phrase queries use the published keyword index. Both routes work without a
-provider request. Use `--strategy dependency` for live dependency queries or
-select `dense`, `hybrid`, or `auto` when you want to use configured retrieval.
+Configured language servers can contribute exact declarations. Questions such as
+`/search what imports acme.store?` use the live dependency graph. Other phrases
+use the published keyword index. These defaults work without a provider request.
+Select `dense`, `hybrid`, or `auto` when you want to use configured retrieval.
 Dense and hybrid retrieval can call the configured embedding provider.
 Budgeted conversations fall back to the keyword index for embedding searches.
 
 In AVUI, Enter inspects a match and Space adds its exact excerpt to the draft.
-Wairu rechecks the file revision when you add it. Run the search again if the
-source changed. The excerpt includes its path, line range and revision, and
-stays in the draft until you send it.
+Wairu rechecks the file revision and the exact excerpt against its recorded
+line and column range. A dependency hit also rechecks the imported files.
+Run the search again if any of those sources changed. The quote stays in the
+draft until you send it.
 
 ### Edit a draft in an external editor
 

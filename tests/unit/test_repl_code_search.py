@@ -29,6 +29,61 @@ async def test_classic_search_reads_live_code_without_opening_a_provider(tmp_pat
     assert "0 matches · sparse" in text and "embedding budget unavailable" in text
 
 
+async def test_default_search_finds_live_imports_and_rechecks_the_dependency_target(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    from wairu.repl.code_search import search_workspace
+    from wairu.tui.file_picker import DraftFiles
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+    async def provider(*_args):
+        pytest.fail("A dependency question must stay local by default")
+
+    monkeypatch.setattr("wairu.sessions.code_index_job._client", provider)
+    (tmp_path / "store.py").write_text("value = 1\n")
+    (tmp_path / "service.py").write_text("from store import value\n")
+    report = await search_workspace(SimpleNamespace(config_path=None), "what imports store?")
+    assert report["status"] == "success" and report["strategy_requested"] == "dependency"
+    [hit] = report["results"]
+    assert hit["file_path"] == "service.py"
+    files = DraftFiles(tmp_path, [tmp_path])
+    assert "from store import value" in files.quote_search_hit(hit)
+    (tmp_path / "store.py").write_text("value = 2\n")
+    with pytest.raises(ValueError, match="Imported source changed since the search"):
+        files.quote_search_hit(hit)
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_quote_checks_the_exact_live_or_indexed_span(tmp_path, indexed):
+    pytest.importorskip("avui")
+    from wairu.plugins.text_edits import byte_revision
+    from wairu.tui.file_picker import DraftFiles
+
+    source = tmp_path / "native.py"
+    data = "# another line\r\nα😀 verified\r\n".encode()
+    source.write_bytes(data)
+    if indexed:
+        excerpt = "# another line\nα😀 verified"
+        locator = {"chunk_id": "fixture", "start_line": 1, "end_line": 2}
+    else:
+        excerpt = "verified"
+        locator = {"content_offset": 3, "start_line": 2, "end_line": 2}
+    hit = {
+        "status": "current", "source_kind": "working_tree", "file_path": source.name,
+        "file_revision": byte_revision(data), "excerpt_revision": byte_revision(excerpt.encode()), "content": excerpt,
+        **locator,
+    }
+    files = DraftFiles(tmp_path, [tmp_path])
+    quote = files.quote_search_hit(hit)
+    assert f"\n{excerpt}\n" in quote
+    if not indexed:
+        assert "from column 3 to column 11 exclusive" in quote
+    altered = excerpt.replace("verified", "modified")
+    with pytest.raises(ValueError, match="does not match its source span"):
+        files.quote_search_hit({**hit, "content": altered, "excerpt_revision": byte_revision(altered.encode())})
+
+
 def test_avui_search_revalidates_the_excerpt_and_stages_it_without_sending(tmp_path):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case

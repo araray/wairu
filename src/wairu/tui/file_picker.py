@@ -25,6 +25,11 @@ from wairu.plugins.lexical_search import (
 )
 from wairu.plugins.text_edits import byte_revision
 from wairu.plugins.workspace import resolve_workspace_path
+from wairu.sessions.code_search_receipt import (
+    MAX_SEARCH_SOURCE_BYTES,
+    search_hit_locator,
+    search_source_excerpt,
+)
 from wairu.sessions.handoff_images import (
     MAX_BYTES,
     MAX_IMAGES,
@@ -197,7 +202,26 @@ class DraftFiles:
         """Stage the observed excerpt after rechecking the exact file revision."""
         if hit.get("status") != "current" or hit.get("source_kind") != "working_tree":
             raise ValueError("Choose a verified working-tree match")
-        source = Path(hit["file_path"])
+        relative, data = self._search_snapshot(hit["file_path"])
+        revision = byte_revision(data)
+        if revision != hit["file_revision"]:
+            raise ValueError("Source changed since the search. Run /search again.")
+        span = search_hit_locator(hit, indexed="chunk_id" in hit)
+        excerpt = search_source_excerpt(data, span)
+        if excerpt != hit["content"] or byte_revision(excerpt.encode("utf-8")) != hit["excerpt_revision"]:
+            raise ValueError("The recorded excerpt does not match its source span. Run /search again.")
+        for path, expected in {(edge["imported"], edge["imported_revision"]) for edge in hit.get("relationships", ())}:
+            _, target = self._search_snapshot(path)
+            if byte_revision(target) != expected:
+                raise ValueError("Imported source changed since the search. Run /search again.")
+        label = json.dumps(relative, ensure_ascii=False)
+        locator = f"{label} lines {span['start_line']}-{span['end_line']}"
+        if hit.get("content_offset") or hit.get("excerpt_truncated"):
+            locator += f" from column {span['start_column']} to column {span['end_column']} exclusive"
+        return self._render_quote(f"Search excerpt from {locator} ({revision})", excerpt)
+
+    def _search_snapshot(self, filename):
+        source = Path(filename)
         if source.is_absolute() or ".." in source.parts:
             raise ValueError("Choose a workspace source")
         candidate = self.workspace / source
@@ -205,18 +229,10 @@ class DraftFiles:
         if path != candidate:
             raise ValueError("Source path changed since the search. Run /search again.")
         try:
-            data = snapshot_text(path, _SOURCE_BYTES, Event())
+            data = snapshot_text(path, MAX_SEARCH_SOURCE_BYTES, Event())
         except (SearchSkip, FileNotFoundError) as exc:
             raise ValueError("Source unavailable for quoting. Run /search again.") from exc
-        revision = byte_revision(data)
-        if revision != hit["file_revision"]:
-            raise ValueError("Source changed since the search. Run /search again.")
-        excerpt = hit["content"]
-        if byte_revision(excerpt.encode("utf-8")) != hit["excerpt_revision"]:
-            raise ValueError("The recorded excerpt could not be verified")
-        label = json.dumps(relative, ensure_ascii=False)
-        locator = f"{label} lines {hit['start_line']}-{hit['end_line']}"
-        return self._render_quote(f"Search excerpt from {locator} ({revision})", excerpt)
+        return relative, data
 
     @staticmethod
     def _render_quote(label, excerpt):

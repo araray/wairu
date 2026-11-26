@@ -18,7 +18,7 @@ from wairu.sessions.journal import contract_bytes
 
 SCHEMA = "wairu.code-search-receipt.v1"
 _MAX_BYTES = 128 * 1024
-_MAX_SOURCE = 5_000_000
+MAX_SEARCH_SOURCE_BYTES = 5_000_000
 _MAX_HITS = 50
 _REVISION = re.compile(r"sha256:[a-f0-9]{64}")
 _GENERATION = re.compile(r"[a-f0-9]{32}")
@@ -61,22 +61,41 @@ def _portable_chunk_id(chunk_id: str, path: str, source: str) -> bool:
     )
 
 
+def search_hit_locator(row: dict, *, indexed: bool) -> dict:
+    start = row.get("content_offset", 0)
+    _check(_integer(start), "Invalid search excerpt column")
+    end = len(row["content"].rsplit("\n", 1)[-1]) + (start if row["start_line"] == row["end_line"] else 0)
+    return {
+        "normalization": "indexed-lines-v1" if indexed else "numbered-lines-v1",
+        "start_line": row["start_line"], "end_line": row["end_line"],
+        "start_column": start, "end_column": end,
+    }
+
+
+def search_source_excerpt(data: bytes, span: dict) -> str:
+    """Read exactly the recorded one-based lines and half-open Unicode columns."""
+    first, last = span["start_line"], span["end_line"]
+    start, end = span["start_column"], span["end_column"]
+    _check(_integer(first, 1) and _integer(last, first) and _integer(start) and _integer(end),
+           "Invalid search excerpt span")
+    lines = indexed_lines(data) if span["normalization"] == "indexed-lines-v1" else list(display_lines(data))
+    part = lines[first - 1:last]
+    _check(len(part) == last - first + 1 and start <= len(part[0]) and end <= len(part[-1])
+           and (first != last or start <= end), "Search excerpt span is outside the file")
+    part[-1] = part[-1][:end]
+    part[0] = part[0][start:]
+    return "\n".join(part)
+
+
 def _hit(row: dict, rank: int, *, indexed: bool, source: str) -> dict:
     _check(row["status"] == "current", "Only current search evidence can be saved")
-    text = row["content"]
-    start = row.get("content_offset", 0)
-    end = len(text.rsplit("\n", 1)[-1]) + (start if row["start_line"] == row["end_line"] else 0)
     result = {
         "rank": rank,
         "path": row["file_path"],
         "file_revision": row["file_revision"],
         "excerpt_revision": row["excerpt_revision"],
-        "excerpt": text,
-        "locator": {
-            "normalization": "indexed-lines-v1" if indexed else "numbered-lines-v1",
-            "start_line": row["start_line"], "end_line": row["end_line"],
-            "start_column": start, "end_column": end,
-        },
+        "excerpt": row["content"],
+        "locator": search_hit_locator(row, indexed=indexed),
         "strategy": row["strategy"],
         "score": row["score"],
     }
@@ -236,7 +255,7 @@ def _source_checks(root: Path, hits: list[dict]) -> list[dict]:
         try:
             if path.resolve(strict=True) != path:
                 return "unverifiable", None, None
-            data = snapshot_text(path, _MAX_SOURCE, stop)
+            data = snapshot_text(path, MAX_SEARCH_SOURCE_BYTES, stop)
         except FileNotFoundError:
             return "missing", None, None
         except (OSError, RuntimeError, SearchSkip):
@@ -252,18 +271,12 @@ def _source_checks(root: Path, hits: list[dict]) -> list[dict]:
         status, data = check(hit["path"], hit["file_revision"])
         row = {"rank": hit["rank"], "path": hit["path"], "status": status}
         if status == "current":
-            span = hit["locator"]
-            lines = (indexed_lines(data) if span["normalization"] == "indexed-lines-v1"
-                     else list(display_lines(data)))
-            part = lines[span["start_line"] - 1:span["end_line"]]
-            start, end = span["start_column"], span["end_column"]
-            if (len(part) != span["end_line"] - span["start_line"] + 1
-                    or start > len(part[0]) or end > len(part[-1])):
+            try:
+                excerpt = search_source_excerpt(data, hit["locator"])
+            except ValueError:
                 row["status"] = "span_mismatch"
             else:
-                part[-1] = part[-1][:end]
-                part[0] = part[0][start:]
-                if "\n".join(part) != hit["excerpt"]:
+                if excerpt != hit["excerpt"]:
                     row["status"] = "span_mismatch"
         if "relationships" in hit:
             row["imported_sources"] = [
