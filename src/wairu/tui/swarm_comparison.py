@@ -12,10 +12,12 @@ from wairu.host.job_access import plain_output
 
 
 class SwarmComparison(Stack):
-    def __init__(self, reports, load_page, close):
+    def __init__(self, reports, load_page, close, *, review=None):
         self.reports = list(reports)
         self.load_page, self.close = load_page, close
-        self.task = self.router = self.key_handler = None
+        self.review = review if all(row.page.state == "completed" for row in reports) else None
+        self.task = self.router = None
+        self.key_handlers = []
         self.views = [
             TextView(WidgetConfig(f"swarm-compare-{side}", focusable=True, tab_index=index))
             for index, side in enumerate(("left", "right"), 1)
@@ -42,12 +44,16 @@ class SwarmComparison(Stack):
     def on_mount(self):
         super().on_mount()
         self.router = self.tree.router
-        self.key_handler = self.router.add_handler(self, "input.key.pressed", self._key, capture=True)
+        self.key_handlers = [
+            self.router.add_handler(self, kind, self._key, capture=True)
+            for kind in ("input.key.pressed", "input.text")
+        ]
 
     def on_unmount(self):
-        if self.key_handler is not None:
-            self.router.remove_handler(self.key_handler)
-            self.key_handler = self.router = None
+        for handler in self.key_handlers:
+            self.router.remove_handler(handler)
+        self.key_handlers.clear()
+        self.router = None
         if self.task is not None:
             self.task.cancel()
         super().on_unmount()
@@ -56,10 +62,11 @@ class SwarmComparison(Stack):
         view = self.views[index]
         view.set_text(plain_output(self.reports[index].text()))
         view.scroll_to_line(0)
-        self.hint.set_text("Tab switches reports · ←/→ pages · ↑/↓ scroll · Esc back")
+        review = " · v council" if self.review else ""
+        self.hint.set_text(f"Tab switches · ←/→ pages · ↑/↓ scroll{review} · Esc back")
 
     def _key(self, context):
-        key = context.event.payload.get("key")
+        key = context.event.payload.get("text" if context.event.type == "input.text" else "key")
         if key in {"Esc", "Escape"}:
             asyncio.get_running_loop().call_soon(self.close, self)
         elif key in {"Left", "Right"}:
@@ -68,6 +75,8 @@ class SwarmComparison(Stack):
             target = page.number + (1 if key == "Right" else -1)
             if 1 <= target <= page.count and (self.task is None or self.task.done()):
                 self.task = asyncio.create_task(self._load(index, page.ref, target))
+        elif key == "v" and self.review is not None:
+            asyncio.get_running_loop().call_soon(self.review, self)
         else:
             return
         context.mark_handled()

@@ -64,7 +64,7 @@ class _Menu(ListView):
 
 class CouncilPicker:
     def __init__(self, session, section, close, *, read_batch=None, source_ref=None, source_workspace=False,
-                 findings=None, finding_budget=None):
+                 findings=None, finding_budget=None, saved_findings=None):
         self.session = session
         self.llm = session._llmcore
         self.section = section
@@ -86,8 +86,10 @@ class CouncilPicker:
         self.cite_reads = []
         self.finding_batch = read_batch
         self.finding_budget = finding_budget
-        self.finding_rows = {}
-        self.findings = dict(findings or {})
+        self.saved_findings = saved_findings is not None
+        self.finding_rows = dict(saved_findings or {})
+        self.findings = ({key: contract_digest(row) for key, row in self.finding_rows.items()}
+                         if self.saved_findings else dict(findings or {}))
         self.pending = None
         self.title = Label("")
         self.list = _Menu()
@@ -117,6 +119,9 @@ class CouncilPicker:
         self.cite_reads = list(prior.cite_reads)
         self.finding_batch, self.findings = prior.finding_batch, dict(prior.findings)
         self.finding_budget = prior.finding_budget
+        self.saved_findings = prior.saved_findings
+        if self.saved_findings:
+            self.finding_rows = dict(prior.finding_rows)
         if isinstance(reason, CouncilEvidenceChanged):
             self.selected = prior.selected
             self.brief()
@@ -517,6 +522,9 @@ class CouncilPicker:
         self.read_review(report, after)
 
     def choose_findings(self):
+        if self.saved_findings:
+            self.findings_menu()
+            return
         if self.finding_batch is None:
             self.choose_swarm_batch(self.select_finding_batch)
             return
@@ -524,9 +532,10 @@ class CouncilPicker:
         self.pending = asyncio.create_task(self.load_findings())
 
     def select_finding_batch(self, batch):
-        if batch != self.finding_batch:
+        if batch != self.finding_batch or self.saved_findings:
             self.findings.clear()
             self.finding_budget = None
+            self.saved_findings = False
         self.finding_batch = batch
         self.choose_findings()
 
@@ -555,8 +564,10 @@ class CouncilPicker:
         if self.findings:
             choices.append(("Clear selected findings", self.clear_findings))
         batch_label = "Change batch and clear selection" if self.findings else "Change batch"
-        choices.extend(((batch_label, partial(self.choose_swarm_batch, self.select_finding_batch)),
-                        ("Refresh findings", self.choose_findings), ("Back to brief", self.brief)))
+        choices.append((batch_label, partial(self.choose_swarm_batch, self.select_finding_batch)))
+        if not self.saved_findings:
+            choices.append(("Refresh findings", self.choose_findings))
+        choices.append(("Back to brief", self.brief))
         self.menu("Blind swarm findings", choices)
         if position:
             self.list.move_cursor(position)
@@ -710,16 +721,22 @@ class CouncilPicker:
                 elif self.source_ref:
                     args.extend(("--source-ref", self.source_ref))
             if self.findings:
-                ordinals = sorted(self.findings)
+                selected_workers = sorted(self.findings)
                 selected, source_budget = await asyncio.to_thread(
-                    read_swarm_evidence, self.finding_batch, ordinals, blind=True,
+                    read_swarm_evidence, self.finding_batch, [] if self.saved_findings else selected_workers,
+                    blind=True, **({"saved": selected_workers} if self.saved_findings else {}),
                 )
-                if [contract_digest(row) for row in selected["members"]] != [self.findings[i] for i in ordinals]:
+                observed = {
+                    row["id"].rsplit("/", 1)[-1] if self.saved_findings else int(row["id"].rsplit("/", 1)[-1]):
+                        contract_digest(row)
+                    for row in selected["members"]
+                }
+                if observed != self.findings:
                     raise CouncilEvidenceChanged("A selected swarm finding changed. Review it again under Blind swarm findings.")
                 swarm, blind = freeze_blind_swarm(selected)
                 args.extend(("--swarm-evidence", self.finding_batch, "--blind-swarm"))
-                for i in ordinals:
-                    args.extend(("--member", str(i)))
+                for selector in selected_workers:
+                    args.extend(("--finding" if self.saved_findings else "--member", str(selector)))
             budget = bind_swarm_budget(budget, source_budget)
             guarded_stream = self.guarded_stream and budget is not None
             if budget:

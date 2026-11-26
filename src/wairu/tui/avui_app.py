@@ -1439,7 +1439,7 @@ class WairuAvui:
             store = ConversationTasks.for_session(self.session)
             rows = await asyncio.to_thread(store.rows)
             if not self._closing:
-                browser = TaskBrowser(store, rows, self._close_tasks, self._tasks_council)
+                browser = TaskBrowser(store, rows, self._close_tasks, self._tasks_council, self._review_swarm_comparison)
                 self._mount_view(browser, browser.selection)
                 self.task_browser = browser
         except (OSError, ValueError, sqlite3.Error) as exc:
@@ -1454,18 +1454,35 @@ class WairuAvui:
             self._unmount_view(browser)
 
     def _tasks_council(self, browser, batch, ordinal, digest, budget):
-        if self._closing or self.task_browser is not browser:
-            return
-        if ((self.turn is not None and not self.turn.done()) or (self.pending is not None and not self.pending.done())
-                or (self.pending_question is not None and not self.pending_question[1].done()) or self._queue_busy()):
-            browser.hint.set_text("Wait for the current turn before opening a council.")
-            return
-        if getattr(self.session, "_llmcore", None) is None:
-            browser.hint.set_text("Choose a model in chat before opening a council.")
+        if self.task_browser is not browser or not self._can_open_swarm_council(browser.hint):
             return
         self.turn = asyncio.create_task(self._open_picker(
             read_args=batch, findings={ordinal: digest}, finding_budget=budget, from_tasks=browser,
         ))
+
+    def _can_open_swarm_council(self, hint):
+        if self._closing:
+            return False
+        if ((self.turn is not None and not self.turn.done()) or (self.pending is not None and not self.pending.done())
+                or (self.pending_question is not None and not self.pending_question[1].done()) or self._queue_busy()):
+            hint.set_text("Wait for the current turn before opening a council.")
+            return False
+        if getattr(self.session, "_llmcore", None) is None:
+            hint.set_text("Choose a model in chat before opening a council.")
+            return False
+        return True
+
+    def _comparison_is_open(self, view, browser):
+        if browser is not None:
+            return self.task_browser is browser and browser.comparison is view
+        return self.swarm_comparison is view
+
+    def _review_swarm_comparison(self, view, *, browser=None):
+        if self._comparison_is_open(view, browser) and self._can_open_swarm_council(view.hint):
+            batch = view.reports[0].page.ref.batch
+            self.turn = asyncio.create_task(self._open_picker(
+                read_args=batch, from_tasks=browser, from_comparison=view,
+            ))
 
     async def _job_command(self, args):
         from wairu.tui.job_output import open_job_output
@@ -1819,7 +1836,8 @@ class WairuAvui:
             self.composer.set_text(shlex.join(["/council", *arguments]))
 
     async def _open_picker(
-        self, prior=None, reason=None, *, read_args="", findings=None, finding_budget=None, from_tasks=None,
+        self, prior=None, reason=None, *, read_args="", findings=None, finding_budget=None,
+        from_tasks=None, from_comparison=None,
     ) -> None:
         from wairu.cli.main import _load_toml_config
         from wairu.tui.council_picker import CouncilPicker
@@ -1847,9 +1865,24 @@ class WairuAvui:
                         raise ValueError("Use /council pick [BATCH] [--source-ref COMMIT | --source-workspace]")
             config = await asyncio.to_thread(_load_toml_config, self.session.config_path)
             section = config.get("wairu", {}).get("council", {})
+            saved_findings = None
+            if from_comparison is not None:
+                from wairu.cli.commands.council import read_swarm_evidence
+
+                refs = [report.page.ref for report in from_comparison.reports]
+                bound = {f"{ref.ordinal}@{ref.generation}": ref.receipt for ref in refs}
+                packet, finding_budget = await asyncio.to_thread(
+                    read_swarm_evidence, batch, [], blind=True, saved=list(bound),
+                )
+                saved_findings = {row["id"].rsplit("/", 1)[-1]: row for row in packet["members"]}
+                if {key: row["result_sequence"] for key, row in saved_findings.items()} != bound:
+                    raise ValueError("A compared report changed. Open the saved results again.")
+                if self._closing or not self._comparison_is_open(from_comparison, from_tasks):
+                    return
             picker = CouncilPicker(
                 self.session, section, self._close_picker, read_batch=batch, source_ref=source_ref,
                 source_workspace=source_workspace, findings=findings, finding_budget=finding_budget,
+                saved_findings=saved_findings,
             )
             if prior is not None:
                 picker.restore(prior, reason)
@@ -1857,11 +1890,15 @@ class WairuAvui:
                 if self._closing or self.task_browser is not from_tasks or from_tasks.batch != batch:
                     return
                 self._finish_tasks(from_tasks)
+            elif from_comparison is not None:
+                self._close_swarm_comparison(from_comparison)
             self._mount_view(picker.root, picker.list)
             self.picker = picker
         except Exception as exc:
             message = f"Could not open council picker. {exc}"
-            if from_tasks is not None and self.task_browser is from_tasks:
+            if from_comparison is not None and self._comparison_is_open(from_comparison, from_tasks):
+                from_comparison.hint.set_text(plain_output(message))
+            elif from_tasks is not None and self.task_browser is from_tasks:
                 from_tasks.hint.set_text(plain_output(message))
             else:
                 self.error(message)
@@ -2144,7 +2181,10 @@ class WairuAvui:
         fields, pages = parse_swarm_comparison(args)
         reports = await asyncio.to_thread(read_worker_comparison, journal, workspace, *fields, **pages)
         if not self._closing:
-            view = SwarmComparison(reports, partial(read_worker_result_page, journal, workspace), self._close_swarm_comparison)
+            view = SwarmComparison(
+                reports, partial(read_worker_result_page, journal, workspace), self._close_swarm_comparison,
+                review=self._review_swarm_comparison,
+            )
             self._mount_view(view, view.focus)
             self.swarm_comparison = view
 

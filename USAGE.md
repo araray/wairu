@@ -1252,6 +1252,15 @@ available. Use **Tab** to switch reports and **Left** or **Right** to change
 the focused report's page. The selection stays on the original receipts
 if a retry starts while you are reading.
 
+With two completed findings open, press **v** to bring both exact reports
+into the council picker. Enter a question and options, then preview and
+approve the vote. You can compare findings from two generations of the same
+reviewer. The brief sends anonymous summaries and the local memo keeps the
+generation and receipt for each one.
+
+For `wairu council run` or `/council run`, select the same reports with
+`--swarm-evidence BATCH --blind-swarm --finding 1@1 --finding 1@2`.
+
 Use `/swarm compare BATCH 1@1 2@3` to compare specific saved generations.
 `wairu swarm compare BATCH 1@1 2@3` gives the same comparison in text.
 Omitting `@GENERATION` uses the member's current generation. Add

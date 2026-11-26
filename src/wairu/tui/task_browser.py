@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+from functools import partial
 from uuid import uuid4
 
 from avui.core import Visibility
@@ -19,9 +20,10 @@ from wairu.tui.trace_browser import TraceEntryList
 
 
 class TaskBrowser(Stack):
-    def __init__(self, store, rows, close, open_council):
+    def __init__(self, store, rows, close, open_council, review_comparison):
         self.store, self.close = store, close
         self.open_council = open_council
+        self.review_comparison = review_comparison
         self.batch = self.worker = self.output = self.operation = None
         self.watch = None
         self.output_scroll = 0
@@ -389,7 +391,10 @@ class TaskBrowser(Stack):
         from wairu.tui.swarm_comparison import SwarmComparison
 
         reports = await asyncio.to_thread(self.store.compare_workers, left, right)
-        view = SwarmComparison(reports, self.store.worker_result, self._close_comparison)
+        view = SwarmComparison(
+            reports, self.store.worker_result, self._close_comparison,
+            review=partial(self.review_comparison, browser=self),
+        )
         self.tree.mount(self, view)
         self.comparison = view
         self.panel.set_visibility(Visibility.HIDDEN)

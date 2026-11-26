@@ -278,12 +278,16 @@ class ComparedWorkerResult:
         return "\n".join(filter(None, (self.page.label, *context))) + "\n\n" + self.page.text
 
 
-def _comparison_result(batch, roster, selector: str, page: int) -> ComparedWorkerResult:
+def parse_worker_result_selector(selector: str) -> tuple[int, int | None]:
     if not re.fullmatch(r"[0-9]{1,3}(?:@[0-9]{1,12})?", selector):
         raise ValueError("Use MEMBER or MEMBER@GENERATION for each saved report.")
     number, _, selected_generation = selector.partition("@")
-    ordinal = int(number)
-    member, attempt = select_worker_attempt(roster, ordinal, int(selected_generation) if selected_generation else None)
+    return int(number), int(selected_generation) if selected_generation else None
+
+
+def _comparison_result(batch, roster, selector: str, page: int) -> ComparedWorkerResult:
+    ordinal, generation = parse_worker_result_selector(selector)
+    member, attempt = select_worker_attempt(roster, ordinal, generation)
     if (ref := worker_result_ref(batch, ordinal, attempt)) is None:
         raise ValueError(f"Worker {selector} has no saved result. Select a generation with a result.")
     role = (attempt.get("role") or member.get("role") or {}).get("id")

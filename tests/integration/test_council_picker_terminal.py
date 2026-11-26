@@ -396,6 +396,79 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
         assert all(value not in brief for value in hidden)
 
 
+def test_terminal_council_uses_both_compared_generations_after_another_retry(tmp_path, council_http):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+    from wairu.sessions.journal import SessionJournal
+
+    with (tmp_path / "wairu.toml").open("a") as profile:
+        profile.write('\n[wairu.council.presets.pair]\nrevision=1\n'
+                      'seats=["reader=aa-kimi/moonshot-v1-8k","critic=ab-deep/deepseek-chat"]\n')
+    batch = "c" * 32
+    journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+    scope = {"stream": batch, "category": "swarm", "workspace": str(tmp_path), "parent": "worker-parent"}
+    tail = 0
+
+    def append(kind, body):
+        nonlocal tail
+        tail = journal.append(**scope, expected_tail=tail, command=str(tail), kind=kind, body=body)
+        return tail
+
+    def settle(generation, summary):
+        if generation > 1:
+            append("batch.resumed", {"generation": generation, "ordinals": [1]})
+        append("member.started", {"ordinal": 1})
+        sequence = append("member.result", {"ordinal": 1, "result": {"ok": True, "summary": summary}})
+        append("batch.closed", {"state": "completed"})
+        return sequence
+
+    append("batch.opened", {"version": 1, "session_id": "worker-parent", "description": "Review both revisions",
+                            "items": ["Private reviewer assignment"]})
+    older = "The original review favors a staged rollout."
+    newer = "The later review favors switching immediately."
+    expected_receipts = [settle(1, older), settle(2, newer)]
+    latest = "This report arrived after the comparison."
+    down, enter = b"\x1b[B", b"\r"
+
+    def vote():
+        assert not council_http.calls and not council_http.estimates
+        assert council_http.cli("council", "list") == []
+        settle(3, latest)
+        return down + enter
+
+    actions = [
+        (b"Enter sends", b"/tasks\r"), (b"Esc chat", enter),
+        (b"d compare", down + b"o"), (newer.encode(), b"d"),
+        (b"Pinned 1@2", b"["), (b"original review", b"d"),
+        (b"Compare swarm reports", b"v"),
+        (b"Preset", enter), (b"enter question", enter),
+        (b"Decision question", b"Which rollout should we use?\r"), (b"Council brief", down + enter),
+        (b"Decision option", b"A\r"), (b"Council brief", down * 2 + enter),
+        (b"Decision option", b"B\r"), (b"2 selected", down * 5 + enter),
+        (b"Start recorded vote", vote), (b"Recommendation", b"/quit\r"),
+    ]
+    run_terminal_case(
+        [*council_http.exe, "run", "--tui-backend", "avui", "--engine", "lite",
+         "--provider", "aa-kimi", "--model", "moonshot-v1-8k", "--session", "worker-parent"],
+        council_http.env, actions, cwd=tmp_path, dimensions=(28, 95), line_input=False,
+    )
+
+    [record] = council_http.cli("council", "list")
+    memo = council_http.cli("council", "show", record["id"])
+    blind = memo["blind_swarm"]
+    assert blind["through_seq"] == expected_receipts[-1]
+    assert [(row["id"], row["generation"], row["result_sequence"]) for row in blind["members"]] == [
+        (f"{batch}/1@1", 1, expected_receipts[0]), (f"{batch}/1@2", 2, expected_receipts[1]),
+    ]
+    assert len(council_http.calls) == 2
+    for _, wire in council_http.calls:
+        text = wire["messages"][-1]["content"]
+        assert all(value not in text for value in (batch, latest, "Private reviewer assignment"))
+        findings = json.loads(text)["review_evidence"]["findings"]
+        assert {row["summary"] for row in findings} == {older, newer}
+        assert {row["id"] for row in findings} == {row["finding_id"] for row in blind["members"]}
+
+
 def test_terminal_previews_a_changed_json_value_before_drafting_approval(tmp_path, council_http):
     pytest.importorskip("avui")
     pytest.importorskip("semantiscan.indexing.passage_stream")
