@@ -34,12 +34,7 @@ def _restart_keys(previous: Any, proposed: Any, path: tuple[str, ...] = ()) -> l
 
 
 async def reload_mcp_configuration(session) -> str:
-    dispatcher = session._tool_dispatcher
-    if session.active_engine != "lite" or dispatcher is None:
-        raise ValueError("Configuration reload requires a running Lite dispatcher")
-    if await session._pending_recorded_turn():
-        raise ValueError("Settle the pending recorded turn before reloading settings")
-
+    await _check_mcp_update(session)
     snapshot = await asyncio.to_thread(resolve_config, session.config_path, scope="runtime",
                                        track_provenance=True, include_mcp=True)
     for layer in snapshot.layers:
@@ -52,6 +47,31 @@ async def reload_mcp_configuration(session) -> str:
         raise ValueError(f"Restart required for {detail}")
 
     configs = load_mcp_server_configs(snapshot.mcp, strict=True)
+    changed = await _replace_mcp_sources(session, configs, snapshot=snapshot)
+    if not changed:
+        return "MCP configuration is current."
+    return f"Reloaded MCP configuration. {len(session._mcp_sources)} enabled servers."
+
+
+async def reconnect_mcp_server(session, name: str) -> str:
+    """Reconnect one enabled server using its configuration in this session."""
+    await _check_mcp_update(session)
+    if not any(source.server.name == name for source in session._mcp_sources):
+        raise ValueError("Choose an enabled server from /mcp.")
+    configs = [source.server for source in session._mcp_sources]
+    await _replace_mcp_sources(session, configs, reconnect=name)
+    source = next(source for source in session._mcp_sources if source.server.name == name)
+    return f"Reconnected MCP server {name}. {source.health()['tools']} tools."
+
+
+async def _check_mcp_update(session):
+    if session.active_engine != "lite" or session._tool_dispatcher is None:
+        raise ValueError("MCP updates require a running Lite dispatcher.")
+    if await session._pending_recorded_turn():
+        raise ValueError("Settle the pending recorded turn before updating MCP servers.")
+
+
+async def _replace_mcp_sources(session, configs, *, snapshot=None, reconnect=None):
     previous = {source.server.name: source for source in session._mcp_sources}
     sources = []
     staged = []
@@ -59,38 +79,37 @@ async def reload_mcp_configuration(session) -> str:
         if not config.enabled:
             continue
         current = previous.get(config.name)
-        if current is not None and current.server == config:
+        if current is not None and current.server == config and config.name != reconnect:
             sources.append(current)
         else:
             source = MCPToolSource(config)
             sources.append(source)
             staged.append(source)
     retired = [source for source in previous.values() if source not in sources]
-    if not staged and not retired and sources == session._mcp_sources:
-        session._config = snapshot.values
-        session._config_snapshot = snapshot
-        session._mcp_server_configs = configs
-        return "MCP configuration is current."
+    changed = sources != session._mcp_sources
 
     published = False
     try:
         definitions = await asyncio.gather(*(asyncio.to_thread(source.get_tool_definitions) for source in staged))
-        if await session._pending_recorded_turn():
-            raise ValueError("Settle the pending recorded turn before reloading settings")
+        await _check_mcp_update(session)
         for source in staged:
             if not source.catalog_ready:
-                raise ValueError(f"MCP reload could not discover {source.server.name!r}")
+                action = "reconnect" if reconnect else "reload"
+                reason = (source.health()["reason"] or "catalog unavailable").replace("_", " ")
+                raise ValueError(f"MCP {action} could not discover {source.server.name!r} ({reason}).")
 
-        if session._rune_catalog is not None:
-            session._rune_catalog.replace_mcp_sources(
-                {source.name for source in retired},
-                [(source.name, tools) for source, tools in zip(staged, definitions, strict=True)],
-            )
-        dispatcher.replace_mcp_sources(sources)
-        session._mcp_sources = sources
-        session._mcp_server_configs = configs
-        session._config = snapshot.values
-        session._config_snapshot = snapshot
+        if changed:
+            if session._rune_catalog is not None:
+                session._rune_catalog.replace_mcp_sources(
+                    {source.name for source in retired},
+                    [(source.name, tools) for source, tools in zip(staged, definitions, strict=True)],
+                )
+            session._tool_dispatcher.replace_mcp_sources(sources)
+            session._mcp_sources = sources
+        if snapshot is not None:
+            session._config = snapshot.values
+            session._config_snapshot = snapshot
+            session._mcp_server_configs = configs
         published = True
     finally:
         closing = retired if published else staged
@@ -101,4 +120,4 @@ async def reload_mcp_configuration(session) -> str:
             except asyncio.CancelledError:
                 await asyncio.shield(cleanup)
                 raise
-    return f"Reloaded MCP configuration. {len(sources)} enabled servers."
+    return changed

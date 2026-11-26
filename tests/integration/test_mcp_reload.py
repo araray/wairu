@@ -72,16 +72,18 @@ def test_live_reload_keeps_old_tools_on_failure_and_revokes_the_old_grant(tmp_pa
                 return "MCP reload fixture"
             prompt = next(row["content"] for row in reversed(messages) if row["role"] == "user" and "Reload probe " in str(row["content"]))
             label = prompt.split("Reload probe ", 1)[1].split(".", 1)[0]
-            names = {tool["function"]["name"] for tool in message.get("tools", [])}
+            tools = {tool["function"]["name"]: tool["function"] for tool in message.get("tools", [])}
             if label == "retired":
-                assert remote not in names
+                assert remote not in tools
                 return "The retired tool is absent."
             call_id = f"reload-{label}"
             reply = fixture.native_feedback(messages, call_id)
             if reply:
                 assert json.loads(reply[-1][1]) == {"text": "Received record_message"}
                 return f"Probe {label} recorded."
-            assert remote in names
+            assert remote in tools
+            if label == "retained":
+                assert tools[remote]["description"] == "Revised description"
             return call_id, remote, {"text": label}
 
     script = Script()
@@ -124,6 +126,13 @@ def test_live_reload_keeps_old_tools_on_failure_and_revokes_the_old_grant(tmp_pa
             peer.terminal(b"no per-call prompt")
 
             profile.write_text("[broken-profile\n")
+            old_calls.with_suffix(".descriptor").touch()
+            peer.send(b"/mcp reconnect demo\r")
+            peer.terminal(b"Reconnected MCP server demo. 3 tools.")
+            with pytest.raises(ProcessLookupError):
+                os.kill(old_pid, 0)
+            old_pid = int(old_calls.with_suffix(".pid").read_text())
+            os.kill(old_pid, 0)
             peer.send(b"/config reload\r")
             peer.terminal(b"Configuration reload rejected the cli layer")
             write_profile(new_calls, bad_server=True)

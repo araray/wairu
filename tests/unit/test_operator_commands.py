@@ -152,6 +152,7 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     session = SimpleNamespace(
         config_path=None,
         _llmcore=client, _completion_providers={"other": {"type": "deepseek"}},
+        _mcp_sources=[SimpleNamespace(server=SimpleNamespace(name="catalog"))],
         _model_catalogs={"openrouter": ModelCatalog(provider_config_scope(client, "openrouter"), {route: ("none", "high")})},
         get_session_info=lambda: {"provider": "openrouter", "model": route},
     )
@@ -168,6 +169,7 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     ]
     assert [text for text, _ in complete("/provider refresh op")] == ["/provider refresh openrouter"]
     assert [text for text, _ in complete("/provider list op")] == ["/provider list openrouter"]
+    assert complete("/mcp reconnect ca") == [("/mcp reconnect catalog", "Reconnect an enabled server")]
     add = "/provider add lab https://gateway.example/v1 team/model --no-key"
     assert [text for text, _ in complete(add + " --pro")] == [add + " --protocol"]
     assert complete(add + " --protocol openai-r") == [(add + " --protocol openai-responses", "OpenAI Responses")]

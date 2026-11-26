@@ -272,6 +272,13 @@ class REPLCommandHandler:
 
     def _argument_options(self, command: str, suffix: str) -> list[tuple[str, str]]:
         try:
+            if command == "mcp":
+                action, space, prefix = suffix.partition(" ")
+                if action != "reconnect" or not space:
+                    return []
+                names = sorted(source.server.name for source in getattr(self.session, "_mcp_sources", ()))
+                return [(f"reconnect {name}", "Reconnect an enabled server") for name in names
+                        if name.startswith(prefix)]
             if command in {"swarm", "council"}:
                 from wairu.repl.multi_agent_completion import multi_agent_completions
 
@@ -2254,12 +2261,22 @@ class REPLCommandHandler:
             console.print(Text(str(exc)))
         return True
 
-    @command("mcp", help="Show live MCP server status")
+    @command(
+        "mcp", options=("list", "reconnect"),
+        help="Show live MCP server status. /mcp [list] or /mcp reconnect SERVER",
+    )
     async def _cmd_mcp(self, args: str) -> bool:
         from rich.markup import escape
 
-        if args.strip():
-            console.print("Usage: /mcp")
+        parts = args.split()
+        if len(parts) == 2 and parts[0] == "reconnect":
+            try:
+                console.print(Text(await self.session.reconnect_mcp_server(parts[1])))
+            except ValueError as exc:
+                console.print(Text(str(exc), style="yellow"))
+            return True
+        if parts not in ([], ["list"]):
+            console.print("Use /mcp, /mcp list or /mcp reconnect SERVER.")
             return True
         sources = getattr(self.session, "_mcp_sources", ())
         if not sources:

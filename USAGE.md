@@ -8043,7 +8043,12 @@ If your persona restricts tools, include `find_tools` among its allowed
 tools to use discovery. The server inventory is still fetched at turn start.
 
 Use `/mcp` to see live server status, available tools and the remaining retry
-delay. If a call loses its reply after dispatch, Lite stops the turn with an
+delay. Between Lite turns, `/mcp reconnect SERVER` opens a fresh connection
+with that server's loaded settings and fetches its tool catalog. A successful
+reconnect replaces the old connection and updates the available tools. A
+failed reconnect preserves the current source.
+
+If a call loses its reply after dispatch, Lite stops the turn with an
 unknown outcome. A recorded turn keeps the admitted call pending for review.
 Use `/recovery` or `wairu turn recovery TURN_ID` to inspect it and verify the
 effect with the server. To continue the conversation from its verified history,

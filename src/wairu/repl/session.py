@@ -2325,6 +2325,12 @@ class REPLSession:
         async with self._config_reload_lock:
             return await reload_mcp_configuration(self)
 
+    async def reconnect_mcp_server(self, name: str) -> str:
+        from wairu.repl.config_reload import reconnect_mcp_server
+
+        async with self._config_reload_lock:
+            return await reconnect_mcp_server(self, name)
+
     def _build_mcp_sources(self) -> list[Any]:
         """Construct MCP tool sources from ``[wairu.mcp.servers.*]`` (F1).
 
