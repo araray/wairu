@@ -28,11 +28,11 @@ from wairu.repl.route_picker import (
     effort_choices,
     local_model_routes,
     matching_local_routes,
-    matching_model_ids,
+    matching_model_capabilities,
+    model_capability_inventory,
     model_preview,
     prepare_provider_selection,
     provider_choices,
-    route_candidates,
     worker_effort_choices,
     worker_route_text,
 )
@@ -415,7 +415,7 @@ class RoutePicker:
         self.pending = asyncio.create_task(self._prepare_provider(provider, model))
 
     def _show_models(self, provider, query, notice=""):
-        models = route_candidates(self.session, provider, draft_client=self.draft_client)
+        models = model_capability_inventory(self.session, provider, draft_client=self.draft_client)
         listed = discovered_models(self.session, provider, self.draft_client)
         status = catalog_status(self.session, provider, self.draft_client)
         self._show_filter("Filter models", query)
@@ -445,7 +445,7 @@ class RoutePicker:
         provider, models, listed, status = self.model_page
         query = query.strip()
         special = query.startswith("=") or query == ":refresh"
-        matches = matching_model_ids(models, "" if special else query)
+        matches = matching_model_capabilities(models, "" if special else query, models.__getitem__)
         source = "listed by provider" if status is None else status["source"]
         choices = [(f"{model} · {source}" if model in listed else model,
                     partial(self.select_model, provider, model)) for model in matches]
@@ -460,7 +460,7 @@ class RoutePicker:
             title += f" · {count} models"
         self.title.set_text(title)
         self._options(choices, back=self.providers)
-        self.hint.set_text(notice or "Type to filter · ↑↓ Choose · Enter selects · :refresh lists · =MODEL enters an ID")
+        self.hint.set_text(notice or "Filter by name or has:vision · ↑↓ Choose · :refresh lists · =MODEL enters an ID")
 
     def _submit_search(self, query):
         if self.pending is not None:

@@ -1264,19 +1264,22 @@ def test_model_parser_preserves_namespaces_and_tags(monkeypatch):
 async def test_classic_model_pick_opens_the_requested_provider(monkeypatch, capsys):
     import prompt_toolkit
     from llmcore.model_cards import ModelCard
+    from llmcore.model_cards.schema import ModelCardSummary
 
     from wairu.repl.commands import REPLCommandHandler
 
     session = picker_session(monkeypatch)
     session._prompt_session = object()
+    session._llmcore.config = {"providers": {"openrouter": {"type": "openrouter"}}}
     card = ModelCard.model_validate({
         "model_id": "team/custom-chat", "provider": "openrouter", "model_type": "chat", "source": "user",
         "context": {"max_input_tokens": 131072, "max_output_tokens": 32768},
         "capabilities": {"tool_use": True, "vision": True, "structured_output": True},
         "pricing": {"per_million_tokens": {"input": 0.35, "output": 0.75}},
     })
+    session._llmcore.list_chat_model_cards = lambda _provider: [ModelCardSummary.from_card(card)]
     session._llmcore.get_chat_model_card = lambda provider, model: card if model == card.model_id else None
-    replies = iter(("?team/custom-chat", "?team/unknown-chat", "=team/custom-chat"))
+    replies = iter(("?team/custom-chat", "?team/unknown-chat", "team has:vision has:tools", "1"))
 
     async def answer(_):
         assert session.model == "fixture-override"
@@ -1287,17 +1290,23 @@ async def test_classic_model_pick_opens_the_requested_provider(monkeypatch, caps
     commands = REPLCommandHandler(session)
     await commands.handle("/model pick OPENROUTER")
     assert session.model == "team/custom-chat"
-    initial, known, unknown = (call.args[0] for call in prompt.await_args_list)
+    initial, known, unknown, filtered = (call.args[0] for call in prompt.await_args_list)
     assert "Choose a model on openrouter" in initial and "?MODEL" in initial
     assert "openrouter:team/custom-chat" in known
     assert "131,072 input tokens · 32,768 output tokens · local card" in known
     assert "Card lists tools, vision, schemas" in known
     assert "Card base USD/1M tokens · 0.35 in · 0.75 out" in known
     assert "openrouter:team/unknown-chat" in unknown and "No model card" in unknown
+    assert "1. team/custom-chat" in filtered and "fixture-default" not in filtered
 
+    capsys.readouterr()
+    await commands.handle("/provider list openrouter has:vision has:tools")
+    catalog = capsys.readouterr().out
+    assert "Models on openrouter · 1 of " in catalog
+    assert "team/custom-chat · " in catalog and "fixture-default" not in catalog
     await commands.handle("/model pick bad-instance extra")
     assert "Use /model pick [INSTANCE]." in capsys.readouterr().out
-    assert prompt.await_count == 3
+    assert prompt.await_count == 4
 
 
 def _install_capable_model(session, model):
@@ -1457,6 +1466,7 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     session = picker_session(monkeypatch)
     session._llmcore.config = {"providers": {"openrouter": {"type": "openrouter"}}}
+    _install_capable_model(session, "team/vision-model")
     monkeypatch.setattr(credentials, "configured_providers", lambda session, **kwargs: {
         "missing": {"type": "openai", "default_model": "thinkingmachines/inkling-2-mini"},
     })
@@ -1558,6 +1568,9 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         search = host.route_picker.route_search
         assert search.tree.focused_widget is search
         fetch.assert_not_awaited()
+        search.set_value("team has:vision has:schemas")
+        await until(lambda: "1 match for team has:vision has:schemas" in backend.plain_text())
+        assert "team/vision-model" in backend.plain_text() and "fixture-default" not in backend.plain_text()
         search.set_value("no-such-id")
         await until(lambda: "0 matches for no-such-id" in backend.plain_text())
         assert not search.submit()

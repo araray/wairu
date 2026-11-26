@@ -1100,7 +1100,7 @@ class REPLCommandHandler:
             "/provider             Open the provider picker\n"
             "/provider INSTANCE    Select that provider's preferred or configured model\n"
             "/provider list        List configured providers\n"
-            "/provider list INSTANCE [QUERY]    Search local model IDs and show their sources\n"
+            "/provider list INSTANCE [QUERY]    Filter local models by name or a capability such as has:vision\n"
             "/provider default [INSTANCE [MODEL|--clear]]    Show, save or clear a preferred model\n"
             "/provider refresh [INSTANCE]    Fetch one provider's model list or all ready lists\n"
             "/provider add                  Open guided endpoint setup\n"

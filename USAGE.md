@@ -4560,10 +4560,11 @@ provider and model together. The search uses local catalogs and cards, puts
 ready providers first, and opens key setup only if you choose a route that
 needs it. Confirm the model and effort to switch.
 
-Use `/model find has:vision has:tools` to require both capabilities. You can
-also filter with `has:schemas` for structured output and `has:reasoning` for
-reasoning. Combine these terms with names in either picker. Capability
-matches require a local model card that declares every requested feature.
+Use `/model find has:vision has:tools` to require both capabilities. The
+same filters work after choosing a provider in the picker and in
+`/provider list INSTANCE [QUERY]`. Use `has:schemas` for structured output
+and `has:reasoning` for reasoning. Combine these terms with model names.
+Capability matches require a local model card that declares every requested feature.
 
 A typed route uses `INSTANCE:MODEL`, so slashes in model IDs are
 preserved. The older `INSTANCE/MODEL` spelling also works for configured

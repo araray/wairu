@@ -208,11 +208,13 @@ def model_catalog_rows(session, tokens: list[str]) -> list[str]:
     instance = provider_instance_name(tokens[0])
     if instance is None:
         raise ValueError("Use /provider list INSTANCE [QUERY].")
-    models, _ = _model_inventory(session, instance)
+    models, find_card = _model_inventory(session, instance)
     preferred = load_provider_model_preference(session.config_path, instance, session_provider_scope(session, instance))
     if preferred:
         models = {preferred: ("saved preference", *models.pop(preferred, ())), **models}
-    matches = matching_model_ids(models, " ".join(tokens[1:]))
+    matches = matching_model_capabilities(
+        models, " ".join(tokens[1:]), lambda model: _model_capabilities(find_card(model)),
+    )
     rows = [f"Models on {instance} · {len(matches)} of {len(models)}"]
     if status := catalog_status(session, instance):
         rows.append(format_catalog_status(status))
@@ -222,6 +224,13 @@ def model_catalog_rows(session, tokens: list[str]) -> list[str]:
     if not models:
         rows.append(f"Use /model {instance}:MODEL to enter an ID or /provider refresh {instance} to request a listing.")
     return rows
+
+
+def model_capability_inventory(
+    session, provider: str, *, draft_client=None, configured=None,
+) -> dict[str, tuple[str, ...]]:
+    models, find_card = _model_inventory(session, provider, draft_client=draft_client, configured=configured)
+    return {model: _model_capabilities(find_card(model)) for model in models}
 
 
 async def provider_choices(session, *, configured=None) -> list[ProviderChoice]:
@@ -245,10 +254,10 @@ async def local_model_routes(session) -> dict[str, LocalModelRoute]:
     def collect():
         rows = {}
         for provider in providers:
-            models, find_card = _model_inventory(session, provider.name, configured=configured)
+            models = model_capability_inventory(session, provider.name, configured=configured)
             rows.update({
-                f"{provider.name}:{model}": LocalModelRoute(provider, _model_capabilities(find_card(model)))
-                for model in models if MODEL_ID.fullmatch(model) and model.isprintable()
+                f"{provider.name}:{model}": LocalModelRoute(provider, capabilities)
+                for model, capabilities in models.items() if MODEL_ID.fullmatch(model) and model.isprintable()
             })
         return rows
 
@@ -256,11 +265,19 @@ async def local_model_routes(session) -> dict[str, LocalModelRoute]:
 
 
 def matching_local_routes(rows: dict[str, LocalModelRoute], query: str) -> list[str]:
+    return matching_model_capabilities(rows, query, lambda model: rows[model].capabilities)
+
+
+def matching_model_capabilities(
+    models: Collection[str], query: str, capabilities: Callable[[str], Collection[str]],
+) -> list[str]:
     terms = query.casefold().split()
     required = {term.removeprefix("has:") for term in terms if term.startswith("has:")}
-    names = [term for term in terms if not term.startswith("has:")]
-    return [reference for reference in matching_model_ids(rows, " ".join(names))
-            if required.issubset(rows[reference].capabilities)]
+    names = " ".join(term for term in terms if not term.startswith("has:"))
+    return [
+        model for model in matching_model_ids(models, names)
+        if not required or required.issubset(capabilities(model))
+    ]
 
 
 async def ensure_provider_credential(session, name: str, *, detached=False) -> None:
@@ -676,7 +693,7 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
                 return visible[int(reply) - 1]
             if refresh and reply == ":refresh":
                 choices, labels, notice = await refresh()
-                matches = choices
+                matches = match(choices, query)
                 continue
             if refresh and reply.startswith("="):
                 return reply[1:].strip()
@@ -688,7 +705,8 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
                 continue
             if reply in choices:
                 return reply
-            matches = match(choices, reply)
+            query = reply
+            matches = match(choices, query)
 
     draft_client = None
     try:
@@ -716,7 +734,7 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
         draft_client = await prepare_provider_selection(session, provider)
 
         def models():
-            choices = route_candidates(session, provider, draft_client=draft_client)
+            choices = model_capability_inventory(session, provider, draft_client=draft_client)
             listed = discovered_models(session, provider, draft_client)
             status = catalog_status(session, provider, draft_client)
             source = "listed by provider" if status is None else status["source"]
@@ -733,9 +751,14 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
         if model is None:
             choices, labels = models()
             status = catalog_status(session, provider, draft_client)
-            notice = format_catalog_status(status) if status else ""
-            model = await choose(f"Choose a model on {provider}", choices, labels=labels, refresh=refresh,
-                                 preview=preview, notice=notice)
+            notice = f"Filter by {_CAPABILITY_FILTERS}."
+            if status:
+                notice += f"\n{format_catalog_status(status)}"
+            model = await choose(
+                f"Choose a model on {provider}", choices, labels=labels, refresh=refresh,
+                preview=preview, notice=notice,
+                match=lambda rows, query: matching_model_capabilities(rows, query, rows.__getitem__),
+            )
         if model is None:
             return None
         select_effort = worker_effort_choices if worker else effort_choices
