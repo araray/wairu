@@ -530,6 +530,47 @@ async def test_prune_preserves_live_searches_and_other_collections(
 
 
 @pytest.mark.asyncio
+async def test_prune_keeps_a_swarm_generation_without_a_live_lease(
+    repositories, backend, monkeypatch, tmp_path,
+):
+    first, second = repositories
+    (first / "source.py").write_text("def example(): return 1\n")
+    nested = first / "nested"
+    nested.mkdir()
+    plugin, _ = await plugin_for(first, backend, monkeypatch, strategy="vector")
+    older = (await plugin.index_code(collection="review"))["generation"]
+    await plugin.index_code(collection="review")
+    journal = SessionJournal(tmp_path / "journal")
+    grant = {"collection": "review", "generation": older, "source_root": "."}
+
+    def record(batch, workspace, tail, kind):
+        return journal.append(
+            stream=batch, workspace=str(workspace), parent="session", category="swarm",
+            expected_tail=tail, command=f"{kind}/{tail}", kind=kind,
+            body={"code_index_grant": grant} if kind != "batch.closed" else {},
+        )
+
+    tail = record("review-batch", nested, 0, "batch.opened")
+    record("other-checkout", second, 0, "batch.opened")
+    retained = {"generation": older, "status": "retained_for_swarm", "batch": "review-batch"}
+    for dry_run in (True, False):
+        report = await plugin.prune_workspace_index("review", keep=1, dry_run=dry_run)
+        assert report["generations"] == [retained]
+    old_keyword = tmp_path / "journal" / "keyword-index" / f"{older}.sqlite3"
+    assert old_keyword.is_file()
+    assert f"wairu-code-{older}" in await backend.list_collections()
+
+    tail = record("review-batch", nested, tail, "batch.closed")
+    tail = record("review-batch", nested, tail, "batch.resumed")
+    report = await plugin.prune_workspace_index("review", keep=1, dry_run=False)
+    assert report["generations"] == [retained]
+    record("review-batch", nested, tail, "batch.closed")
+    report = await plugin.prune_workspace_index("review", keep=1, dry_run=False)
+    assert report["generations"] == [{"generation": older, "status": "pruned", "keyword_removed": True}]
+    assert not old_keyword.exists()
+
+
+@pytest.mark.asyncio
 async def test_prune_waits_for_a_nonempty_generation_in_its_original_backend(
     repositories,
     backend,

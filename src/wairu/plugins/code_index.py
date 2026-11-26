@@ -359,10 +359,27 @@ class WorkspaceCodeIndex:
         except (FileNotFoundError, UninitializedJournal):
             return None, []
 
+    def _pending_swarm(self, db, collection: str, generation: CodeGeneration) -> str | None:
+        prefix = str(self.root).rstrip("/") + "/"
+        batch = db.execute(
+            """SELECT s.id FROM streams s
+               JOIN events o ON o.stream=s.id AND o.seq=1 AND o.kind='batch.opened'
+               WHERE s.category='swarm' AND (s.workspace=? OR substr(s.workspace, 1, length(?))=?)
+                 AND json_extract(o.body,'$.code_index_grant.collection')=?
+                 AND json_extract(o.body,'$.code_index_grant.generation')=?
+                 AND json_extract(o.body,'$.code_index_grant.source_root')=?
+                 AND (SELECT kind FROM events WHERE stream=s.id
+                      AND kind IN ('batch.opened','batch.resumed','batch.closed')
+                      ORDER BY seq DESC LIMIT 1)<>'batch.closed'
+               ORDER BY s.id LIMIT 1""",
+            (str(self.root), prefix, prefix, collection, generation.generation, generation.source_root),
+        ).fetchone()
+        return batch["id"] if batch else None
+
     async def prune(
         self, api: Any, collection: str, *, keep: int = 2, dry_run: bool = False
     ) -> dict:
-        """Remove superseded generations, skipping any with a live reader lease."""
+        """Remove superseded generations unless a reader or an open swarm needs them."""
         if type(keep) is not int or keep < 1:
             raise ValueError("Keep at least the active index generation")
         journal = default_journal()
@@ -392,7 +409,12 @@ class WorkspaceCodeIndex:
             if not self._allowed(self.root / generation.source_root):
                 row["status"] = "outside_file_scope"
             elif dry_run:
-                row["status"] = "eligible"
+                with journal.transaction() as db:
+                    batch = self._pending_swarm(db, collection, generation)
+                if batch:
+                    row.update(status="retained_for_swarm", batch=batch)
+                else:
+                    row["status"] = "eligible"
             else:
                 row.update(
                     await self._prune_generation(
@@ -425,6 +447,9 @@ class WorkspaceCodeIndex:
                         (stream, seq),
                     ).fetchone():
                         return {"status": "pruned"}
+                    # Swarm admission takes the shared generation lease before journaling its grant.
+                    if batch := self._pending_swarm(db, collection, generation):
+                        return {"status": "retained_for_swarm", "batch": batch}
                 keyword_path = _keyword_path(journal, generation.generation)
                 removed = keyword_path.is_file()
                 try:

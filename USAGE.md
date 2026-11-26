@@ -1091,8 +1091,10 @@ The indexed directory must fit within their numbered file grants. This lookup
 uses local keywords and works in buffered and guarded recorded workers.
 
 `/swarm status BATCH` shows the admitted code index. A rebuild can publish a
-new generation while workers run. Pruning skips generations held by running
-batches, and retry uses the original generation as long as it is retained.
+new generation while workers run. Pruning preserves the admitted generation
+until the batch closes, including after a coordinator crash. Pruning reports
+`retained_for_swarm` and the batch ID when an open batch needs that generation.
+A retry of a closed batch can use the original generation while it is still retained.
 
 In an ACP editor, send `/swarm task TEXT` or `/swarm TEXT` and review the batch
 through the editor's permission prompt. The grant lasts one recorded turn.
