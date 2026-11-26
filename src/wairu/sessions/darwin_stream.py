@@ -477,7 +477,7 @@ def build_darwin_tool_handler(
     Replaces the three divergent per-surface closures (fly manager, REPL,
     headless) with one pipeline in a FIXED enforcement order:
 
-        persona → argument schema → pre_tool → moderation → approval → execute →
+        persona → argument schema → pre_tool → moderation → approval → persona → execute →
         record-result → post_tool
 
     Rationale (plan §3.4): the persona allowlist is the cheapest security
@@ -494,7 +494,7 @@ def build_darwin_tool_handler(
     Args:
         tool_def: The wairu :class:`~wairu.plugins.base.ToolDefinition`.
         persona_allow: Zero-arg supplier of the ACTIVE persona's tool
-            allowlist, evaluated per call (personas can change mid-session);
+            allowlist, evaluated at admission and again before execution;
             ``None``/returning ``None`` = no restriction.  A forbidden tool
             raises ``PermissionError`` before anything else runs.
         hooks: Zero-arg supplier of the F3
@@ -533,10 +533,7 @@ def build_darwin_tool_handler(
     name = tool_def.name
     schema = deepcopy(tool_argument_schema(tool_def))
 
-    async def handler(**arguments: Any) -> Any:
-        risk = str(getattr(tool_def, "risk_level", "unknown"))
-
-        # 1. Persona allowlist — the cheapest security boundary, first.
+    def require_persona() -> None:
         allow = persona_allow() if persona_allow is not None else None
         if allow is not None and name not in allow:
             logger.warning(
@@ -546,11 +543,15 @@ def build_darwin_tool_handler(
             _emit_outcome(on_outcome, name, False, False)
             raise PermissionError(TOOL_NOT_ALLOWED_ERROR.format(name=name))
 
+    async def handler(**arguments: Any) -> Any:
+        risk = str(getattr(tool_def, "risk_level", "unknown"))
+        require_persona()
         try:
             validate_tool_arguments(arguments, schema, label=f"Tool '{name}'")
         except ValueError:
             _emit_outcome(on_outcome, name, False, False)
             raise
+        arguments = deepcopy(arguments)
 
         # 2. pre_tool — the operator's deterministic veto, before paying for
         # remote moderation.  Only a deliberate block (falsy return) stops
@@ -559,7 +560,7 @@ def build_darwin_tool_handler(
         if runner is not None and getattr(runner, "has_pre_tool", False):
             try:
                 allowed = await asyncio.to_thread(
-                    runner.run_pre_tool, name, risk, arguments
+                    runner.run_pre_tool, name, risk, deepcopy(arguments)
                 )
             except Exception as exc:
                 logger.warning("pre_tool hook invocation failed: %s — tool allowed", exc)
@@ -587,14 +588,18 @@ def build_darwin_tool_handler(
             try:
                 if approval is None:
                     raise PermissionError(f"Tool '{name}' requires a host approval strategy")
-                bound = await approval(tool_def, arguments)
+                reviewed = deepcopy(arguments)
+                bound = await approval(tool_def, reviewed)
+                if reviewed != arguments:
+                    raise PermissionError(f"Tool '{name}' arguments changed during approval")
                 if bound is not None:
                     execution_arguments = bound
             except PermissionError:
                 _emit_outcome(on_outcome, name, False, False)
                 raise
 
-        # 5. Execute.
+        # Policy may have changed while a hook, moderator, or approver was waiting.
+        require_persona()
         result = await execute_tool(tool_def, execution_arguments)
         ok = bool(result.get("success"))
         structured = result.get("result")

@@ -4,7 +4,7 @@
 ``build_darwin_tool_handler`` replaces the three divergent per-surface
 closures with a FIXED enforcement order::
 
-    persona → argument schema → pre_tool → moderation → approval → execute →
+    persona → argument schema → pre_tool → moderation → approval → persona → execute →
     record-result → post_tool
 
 Covered here:
@@ -126,7 +126,7 @@ class TestFixedOrder:
         assert outcomes == [("probe", False, False)]
 
         assert await handler(path="target") == {"out": "fine"}
-        assert recorder.events[2:] == ["pre_tool", "moderation", "approval", "execute", "record", "post_tool"]
+        assert recorder.events[2:] == ["pre_tool", "moderation", "approval", "persona", "execute", "record", "post_tool"]
         assert outcomes[-1] == ("probe", True, True)
 
     async def test_gated_tool_without_approval_strategy_is_denied(self):
@@ -155,6 +155,7 @@ class TestFixedOrder:
             "pre_tool",
             "moderation",
             "approval",
+            "persona",
             "execute",
             "record",
             "post_tool",
@@ -191,6 +192,51 @@ class TestFixedOrder:
         with pytest.raises(PermissionError, match="not permitted by the active persona"):
             await handler()
         assert recorder.events == []  # nothing ran
+
+    async def test_persona_revocation_during_approval_blocks_the_handler(self):
+        recorder = _Recorder()
+        allow = ["probe"]
+
+        async def approve(tool, arguments):
+            allow.clear()
+
+        tool = _make_tool(recorder, requires_approval=True)
+        handler = build_darwin_tool_handler(tool, persona_allow=lambda: allow, approval=approve)
+        with pytest.raises(PermissionError, match="not permitted by the active persona"):
+            await handler()
+        assert recorder.events == []
+
+    async def test_approval_cannot_mutate_nested_arguments(self):
+        recorder = _Recorder()
+        data = {"path": "original"}
+
+        async def approve(tool, arguments):
+            arguments["data"]["path"] = "changed"
+
+        tool = _make_tool(recorder, requires_approval=True)
+        handler = build_darwin_tool_handler(tool, approval=approve)
+        with pytest.raises(PermissionError, match="arguments changed during approval"):
+            await handler(data=data)
+        assert data == {"path": "original"}
+        assert recorder.events == []
+
+    async def test_pre_tool_hook_gets_a_private_copy_of_the_proposal(self):
+        recorder = _Recorder()
+        reviewed = []
+
+        def pre_tool(name, risk, arguments):
+            arguments["data"]["path"] = "changed"
+            return True
+
+        async def approve(tool, arguments):
+            reviewed.append(arguments["data"]["path"])
+
+        tool = _make_tool(recorder, requires_approval=True)
+        hooks = SimpleNamespace(has_pre_tool=True, run_pre_tool=pre_tool)
+        handler = build_darwin_tool_handler(tool, hooks=lambda: hooks, approval=approve)
+        await handler(data={"path": "original"})
+        assert reviewed == ["original"]
+        assert recorder.events == ["execute"]
 
     async def test_pre_tool_veto_blocks_before_moderation_and_approval(self):
         recorder = _Recorder()
