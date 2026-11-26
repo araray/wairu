@@ -1,5 +1,6 @@
 """Shared interpretation of Wairu's tool results."""
 
+import json
 from typing import Any
 
 from wairu.sessions.journal import contract_digest
@@ -51,6 +52,40 @@ def tool_error_summary(result: dict) -> dict[str, str]:
     if result.get("success") is False and isinstance(code, str) and code in TOOL_ERROR_CODES:
         return {"error_code": code}
     return {}
+
+
+def compact_search_feedback(saved: dict) -> str | None:
+    """Keep verified search citations while deferring their text to revision-checked reads."""
+    if saved.get("workspace_search") is not True or saved.get("tool_name") != "search_code":
+        return None
+    report = saved.get("result")
+    if not isinstance(report, dict) or report.get("status") != "success":
+        return None
+    matches = report.get("results")
+    if not isinstance(matches, list):
+        return None
+    projected = []
+    omitted = 0
+    for match in matches:
+        if isinstance(match, dict):
+            revision = match.get("file_revision")
+            next_read = match.get("next_read")
+            if (
+                match.get("status") == "current" and match.get("source_kind") == "working_tree"
+                and isinstance(match.get("content"), str) and match["content"]
+                and isinstance(revision, str) and revision.startswith("sha256:")
+                and isinstance(next_read, dict) and next_read.get("expected_revision") == revision
+            ):
+                projected.append({key: value for key, value in match.items() if key != "content"})
+                omitted += 1
+                continue
+        projected.append(match)
+    if not omitted:
+        return None
+    return json.dumps({
+        **report, "results": projected, "omitted_excerpts": omitted,
+        "hint": "Use read_file_lines with a match's next_read arguments to see its text.",
+    }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 def failed_tool_round(calls: list[dict], results: list[dict]) -> str | None:

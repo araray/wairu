@@ -178,6 +178,7 @@ from wairu.sessions.tool_outcomes import (
     TOOL_STALLED,
     TOOL_STALL_MESSAGE,
     TOOL_STALL_SYNTHESIS,
+    compact_search_feedback,
     failed_tool_round,
     shell_detached,
     tool_effect_ok,
@@ -674,6 +675,16 @@ def _is_builtin_file_reader(tool) -> bool:
     return (
         type(getattr(handler, "__self__", None)) is FilesPlugin
         and getattr(handler, "__func__", None) is FilesPlugin.read_file_lines
+    )
+
+
+def _is_builtin_code_search(tool) -> bool:
+    from wairu.plugins.builtin.semantiscan import SemantiscanPlugin
+
+    handler = tool.handler
+    return (
+        type(getattr(handler, "__self__", None)) is SemantiscanPlugin
+        and getattr(handler, "__func__", None) is SemantiscanPlugin.search_code
     )
 
 
@@ -3843,6 +3854,8 @@ class ToolDispatcher:
                 page = compact_line_page(saved["result"])
                 if page is not None:
                     compact = json.dumps(page, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            elif file_reader:
+                compact = compact_search_feedback(saved)
             if compact is not None and len(compact.encode("utf-8")) < len(message.content.encode("utf-8")):
                 projected[message.tool_call_id] = compact
         return projected
@@ -5091,6 +5104,11 @@ class ToolDispatcher:
                 and exec_result["success"] and exec_result["result"].get("revision")
             ):
                 exec_result["file_page"] = True
+            if (
+                receipts and tool_source is None and call["name"] == "search_code"
+                and _is_builtin_code_search(tool_def) and exec_result["success"]
+            ):
+                exec_result["workspace_search"] = True
             if undo_snapshot is not None and not _mutation_succeeded(exec_result):
                 # The tool failed (or reported an error): usually nothing
                 # was mutated and the snapshot would make /undo a no-op

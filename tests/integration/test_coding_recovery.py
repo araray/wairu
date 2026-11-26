@@ -184,6 +184,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     get_context_window = MemoryManager._get_precise_context_length
     spill_fixture = (workspace / "feedback-spill").exists()
     reject_compact = (workspace / "reject-compact").exists()
+    search_feedback = (workspace / "search-feedback").exists()
+    changed_search_source = (workspace / "search-source-changed").exists()
     reader_config = workspace / "reader-case"
     reader_case = reader_config.read_text() if reader_config.exists() else ""
     foreign_id = (workspace / "foreign-id").read_text() if reader_case == "foreign" else None
@@ -223,9 +225,11 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
 
     async def context_window(self, adapter, model):
         actions = workspace / "handlers"
-        if file_case and actions.exists():
-            # Leave room for the advertised schemas and the bounded continuation.
+        if search_feedback and actions.exists():
             return 4352
+        if file_case and actions.exists():
+            # Leave room for the schemas, bounded page and absolute continuation path.
+            return 4608
         if (spill_fixture or reader_case == "compact") and actions.exists() and "run_command" in actions.read_text():
             if reject_compact:
                 return 512
@@ -295,6 +299,28 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     }]
                 return {"message": reply}
         feedback = [m for m in context if m.role == "tool"]
+        if search_feedback:
+            if not feedback:
+                assert any(tool.name == "search_code" for tool in tools)
+                name, wire_id, args = "search_code", "search", {"query": "fixtureMarker", "top_k": 45}
+            elif feedback[-1].tool_call_id == "search":
+                compact = json.loads(feedback[-1].content)
+                assert compact["omitted_excerpts"] == compact["count"] > 16
+                match = compact["results"][0]
+                assert match["citation"]["start_line"] == match["next_read"]["offset"]
+                assert "content" not in match
+                name, wire_id, args = "read_file_lines", "excerpt", match["next_read"]
+            else:
+                assert feedback[-1].tool_call_id == "excerpt"
+                if changed_search_source:
+                    assert "File revision changed" in json.loads(feedback[-1].content)["error"]
+                else:
+                    assert json.loads(feedback[-1].content)["lines"][0].startswith("1|fixtureMarker payload")
+                return {"message": {"role": "assistant", "content": "Handled the search continuation."}}
+            return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                "id": wire_id, "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)},
+            }]}}
         if handler_failure:
             content = context[-1].content
             if feedback:
@@ -1321,6 +1347,38 @@ def test_spilled_feedback_reduces_once_and_reuses_settled_command(workspace, cut
     assert (workspace / "checks").read_text() == "file checked\n"
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_compact_search_feedback_replays_without_searching_again(workspace, changed):
+    from llmcore.api import LLMCore
+
+    if "required_tool_result_ids" not in inspect.signature(LLMCore.chat).parameters:
+        pytest.skip("requires llmcore required feedback preflight")
+    pytest.importorskip("semantiscan")
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write('\n[wairu.plugins.semantiscan]\nenabled=true\nstrategy="lexical"\ntarget_path="code"\n')
+    (workspace / "search-feedback").touch()
+    source = workspace / "code"
+    source.mkdir()
+    for index in range(32):
+        (source / f"source_{index:02d}.py").write_text("fixtureMarker " + "payload " * 130 + "\n")
+
+    turn = interrupted(workspace, "feedback.compacted")
+    assert turn.rejections == {1: 1} and turn.inflight is None
+    original = turn.results[turn.call_key(0, "search")]["result"]["result"]
+    assert sum(len(row["content"]) for row in original["results"]) > 15000
+    projection = json.loads(turn.compact_feedback[1]["search"])
+    assert [row["next_read"] for row in projection["results"]] == [row["next_read"] for row in original["results"]]
+    assert (workspace / "requests").read_text().splitlines() == ["request"]
+    if changed:
+        (workspace / "search-source-changed").touch()
+        Path(original["results"][0]["next_read"]["path"]).write_text("replacement content\n")
+
+    code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 0 and result["response"] == "Handled the search continuation.", (result, stderr)
+    assert (workspace / "handlers").read_text().splitlines() == ["search_code", "read_file_lines"]
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
 
 
 def test_resume_context_refusal_reuses_completed_patch_without_another_provider_send(workspace):

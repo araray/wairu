@@ -66,7 +66,8 @@ from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, read_artifact
 from wairu.sessions.tool_outcomes import (
     DEFAULT_TOOL_ROUNDS, HOST_TOOL_REJECTION, HOST_TOOL_VALIDATION_POLICY, LEGACY_HOST_TOOL_VALIDATION_POLICY,
-    REPEATED_TOOL_FAILURE_POLICY, TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_REJECTED, TOOL_STALLED, TOOL_STALL_MESSAGE, failed_tool_round,
+    REPEATED_TOOL_FAILURE_POLICY, TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_REJECTED, TOOL_STALLED, TOOL_STALL_MESSAGE,
+    compact_search_feedback, failed_tool_round,
     tool_error_summary, tool_failure,
 )
 from wairu.sessions.tool_routes import ToolRoute
@@ -2002,6 +2003,7 @@ class CodingReceipts(JournalWriter):
             result = saved.get("result", {})
             if not isinstance(content, str) or not saved.get("executed") or not (
                 result.get("output_artifacts") or result.get("file_page") is True
+                or content == compact_search_feedback(result)
             ):
                 return False
         return True
