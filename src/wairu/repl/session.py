@@ -66,7 +66,9 @@ from wairu.sessions.tool_dispatch import (
     coding_loop_from_config,
     tool_role_mode_from_config,
 )
-from wairu.sessions.tool_outcomes import DEFAULT_TOOL_ROUNDS, max_tool_rounds_from_config
+from wairu.sessions.tool_outcomes import (
+    DEFAULT_TOOL_ROUNDS, TOOL_LIMIT_SYNTHESIS_POLICY, max_tool_rounds_from_config, tool_limit_notice,
+)
 from wairu.sessions.usage import UsageTally
 from wairu.tui.components import (
     StreamRenderer,
@@ -1094,6 +1096,7 @@ class REPLSession:
         self, policy: str | None = None, *, managed_source: bool = False, frozen_swarm_preset: bool = False,
         config: dict[str, Any] | None = None,
         max_tool_rounds: int = DEFAULT_TOOL_ROUNDS,
+        tool_limit_synthesis: int | None = None,
     ) -> str:
         project = ""
         if not self._scoped_recorded_instructions():
@@ -1134,6 +1137,7 @@ class REPLSession:
         return contract_digest({
             "config": config,
             **({"max_tool_rounds": max_tool_rounds} if max_tool_rounds != DEFAULT_TOOL_ROUNDS else {}),
+            **({"tool_limit_synthesis": tool_limit_synthesis} if tool_limit_synthesis is not None else {}),
             "project_context": project,
             "engine": self.active_engine,
             "provider": self.provider, "model": self.model,
@@ -1389,6 +1393,9 @@ class REPLSession:
             if callback := getattr(self._ui, "recorded_turn_preparing", None):
                 callback(receipts)
             max_tool_rounds = max_tool_rounds_from_config(self._wairu_config_section("protocol"))
+            tool_limits = {"tool_limit_synthesis": TOOL_LIMIT_SYNTHESIS_POLICY}
+            if max_tool_rounds != DEFAULT_TOOL_ROUNDS:
+                tool_limits["max_tool_rounds"] = max_tool_rounds
             await receipts.open_interactive(
                 submission=submission,
                 llmcore_session_id=self.llmcore_session_id,
@@ -1399,9 +1406,9 @@ class REPLSession:
                 local_skills=GRIMOIRE_SKILLDOC_PROFILE,
                 **({"tool_schema_budget": self._tool_dispatcher.tool_schema_budget}
                    if not planning and self._tool_dispatcher.tool_schema_budget else {}),
-                **({"max_tool_rounds": max_tool_rounds} if max_tool_rounds != DEFAULT_TOOL_ROUNDS else {}),
+                **tool_limits,
                 binding=self._recorded_binding(
-                    RECORDED_PROJECT_BINDING, frozen_swarm_preset=frozen_swarm_preset, max_tool_rounds=max_tool_rounds,
+                    RECORDED_PROJECT_BINDING, frozen_swarm_preset=frozen_swarm_preset, **tool_limits,
                 ),
                 archive_history_digest=history.pop("archive_digest"), history=history,
                 **steering,
@@ -1418,7 +1425,7 @@ class REPLSession:
                 **({"swarm_scope": swarm_scope} if swarm_scope else {}),
                 **({"program_profile": program_profile} if program_profile else {}),
                 **({"managed_source_binding": self._recorded_binding(
-                    managed_source=True, frozen_swarm_preset=frozen_swarm_preset, max_tool_rounds=max_tool_rounds,
+                    managed_source=True, frozen_swarm_preset=frozen_swarm_preset, **tool_limits,
                 )}
                    if not planning and self._tool_dispatcher.supports_managed_source() else {}),
                 **({"plan_policy": planning} if planning else {}),
@@ -1555,7 +1562,8 @@ class REPLSession:
             raise UnsettledTurn("session_changed", "The admitted llmcore session is unavailable")
         frozen_swarm_preset = bool(opened.get("swarm_scope", {}).get("worker_preset"))
         binding_options = {"frozen_swarm_preset": frozen_swarm_preset,
-                           "max_tool_rounds": opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)}
+                           "max_tool_rounds": opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS),
+                           "tool_limit_synthesis": opened.get("tool_limit_synthesis")}
         if not self._matches_recorded_binding(
             opened["binding"], opened.get("binding_policy"), **binding_options,
         ):
@@ -1616,11 +1624,14 @@ class REPLSession:
                         **({"budget_id": receipts.budget_id} if receipts.budget_id else {}),
                         **receipts.question_markers,
                         **({"tool_stop": turn.tool_stop} if turn.tool_stop else {}),
+                        **({"tool_round_limit_reached": turn.tool_round_limit_reached} if turn.tool_round_limit_reached else {}),
                         **({"before_insert": lambda db: require_steering_drained(db, receipts)}
                            if receipts.steering_enabled else {}),
                     )
                 except SteeringAdvanced:
                     continue
+                if turn.tool_round_limit_reached:
+                    self._recorded_notice(tool_limit_notice(turn.tool_round_limit_reached))
                 if receipts.planning and (await self._session_plan()).get("turn") == receipts.id:
                     self._recorded_notice("Plan ready for review. Use /plan show to inspect the exact revision.")
                 return response
@@ -1869,6 +1880,8 @@ class REPLSession:
                 with self._one_turn_swarm() if swarm_task else nullcontext():
                     turn = await self._tool_dispatcher.run_turn(message, system_prompt, **run_kwargs, **handoff_options)
                 reply = clean_assistant_text(turn.response_text)
+                if turn.tool_round_limit_reached:
+                    self._recorded_notice(tool_limit_notice(turn.tool_round_limit_reached))
                 return _UnavailableReply(reply) if turn.moderation is not None else reply
             except Exception as e:
                 if self._record_coding_turns or swarm_task or handoff_options or draft_images:
@@ -2041,6 +2054,7 @@ class REPLSession:
                 coding_loop=self._record_coding_turns or coding_loop_from_config(self._wairu_config_section("protocol")),
                 tool_schema_budget=tool_schema_budget_from_config(self._wairu_config_section("protocol")),
                 max_tool_rounds=max_tool_rounds_from_config(self._wairu_config_section("protocol")),
+                tool_limit_synthesis=True,
                 local_skills=True,
                 skilldocs=self._require_grimoire_runtime().skilldocs,
                 tool_inventory_sources=self._tool_inventory_sources,

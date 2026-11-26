@@ -24,6 +24,7 @@ from wairu.host.client import attach_host
 from wairu.host.job_access import HostJobAccess, JobNotices, run_job_command
 from wairu.host.protocol import HostError
 from wairu.sessions.coding_archive import describe_archive
+from wairu.sessions.tool_outcomes import tool_limit_notice
 from wairu.sessions.transcript_tool_text import TOOL_TEXT_KIND
 from wairu.sessions.turn_cancellation import describe_cancellation
 from wairu.sessions.turn_recovery import format_turn_recovery, resend_cursor
@@ -211,6 +212,8 @@ class TurnObserver:
             text = _SYSTEM_ROWS[kind]
         timestamp = int(datetime.fromisoformat(row["at"]).timestamp() * 1000)
         self.model.append_block(role, text, timestamp, status)
+        if kind == "turn.closed" and (limit := row.get("tool_round_limit_reached")):
+            self.model.append_block(TranscriptRole.SYSTEM, tool_limit_notice(limit), timestamp)
 
     def _sync_approval_notices(self):
         for position in self.approval_notices.keys() - self.pending.keys():

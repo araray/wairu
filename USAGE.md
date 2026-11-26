@@ -92,6 +92,14 @@ most one tool round. `/status` shows the limit for new turns. Recorded
 turns resume with their original limit and keep the existing approval and
 spending rules.
 
+When a tool group settles at the limit, Wairu asks for a final answer with
+tools disabled. That request asks the model to report verified results and
+any remaining work. The terminal displays the limit when reached. Headless
+JSON and JSONL results include `tool_round_limit_reached`, and recorded turns
+expose it in `wairu turn status TURN_ID` once the last group has settled.
+The field describes the tool boundary. Completion and verification still
+depend on the results of the individual calls.
+
 On a compatible llmcore build, native tool results attach to the assistant
 message that requested them. A reviewer can read a file, read it again after
 an edit in a later assignment, and compare both results even when the service

@@ -172,6 +172,8 @@ from wairu.sessions.tool_outcomes import (
     HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICY,
     REPEATED_TOOL_FAILURE_POLICY,
+    TOOL_LIMIT_SYNTHESIS,
+    TOOL_LIMIT_SYNTHESIS_POLICY,
     TOOL_REJECTED,
     TOOL_STALLED,
     TOOL_STALL_MESSAGE,
@@ -1297,6 +1299,7 @@ class ToolTurnResult:
     moderation: Optional[Any] = None
     structured_output: dict[str, Any] | None = None
     tool_stop: str | None = None
+    tool_round_limit_reached: int | None = None
 
 
 class ToolDispatcher:
@@ -1436,6 +1439,7 @@ class ToolDispatcher:
         stream_tools: bool = False,
         tool_schema_budget: int = 0,
         max_tool_rounds: int = DEFAULT_TOOL_ROUNDS,
+        tool_limit_synthesis: bool = False,
         recorder: Optional["TraceRecorder"] = None,
         provider_attempts: LastProviderAttempt | None = None,
         moderation: Optional["ModerationGuard"] = None,
@@ -1473,6 +1477,7 @@ class ToolDispatcher:
         self.coding_loop = coding_loop
         self.tool_schema_budget = tool_schema_budget
         self.max_tool_rounds = max_tool_rounds
+        self._tool_limit_synthesis = tool_limit_synthesis
         self._recorder = recorder
         self._provider_attempts = provider_attempts
         self._llmcore = llmcore
@@ -2193,8 +2198,8 @@ class ToolDispatcher:
         """
         worker_turn = receipts if isinstance(receipts, RecordedWorkerTurn) else None
         if receipts and receipts.stream_category == "coding":
-            if "max_tool_rounds" in receipts.opened:
-                admitted = receipts.opened["max_tool_rounds"]
+            if "max_tool_rounds" in receipts.opened or "tool_limit_synthesis" in receipts.opened:
+                admitted = receipts.opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
                 if max_tool_rounds is not None and max_tool_rounds != admitted:
                     raise UnsettledTurn("contract_changed", "The turn has a different recorded tool round limit")
                 max_tool_rounds = admitted
@@ -2202,6 +2207,11 @@ class ToolDispatcher:
                 max_tool_rounds = DEFAULT_TOOL_ROUNDS
         if max_tool_rounds is None:
             max_tool_rounds = self.max_tool_rounds
+        limit_synthesis = self.coding_loop and (
+            self._tool_limit_synthesis if receipts is None
+            else receipts.opened.get("tool_limit_synthesis") == TOOL_LIMIT_SYNTHESIS_POLICY
+        )
+        limit_reached = receipts.tool_round_limit_reached if receipts and limit_synthesis else None
         route_options: dict[str, Any] = {}
         if manual_route:
             from wairu.repl.route_picker import route_request
@@ -2563,6 +2573,8 @@ class ToolDispatcher:
                 runtime["response_repair_request"] = response_repair_instruction
             if policy := receipts.opened.get("repeated_tool_failure"):
                 runtime["repeated_tool_failure"] = policy
+            if limit_synthesis:
+                runtime["tool_limit_synthesis"] = TOOL_LIMIT_SYNTHESIS_POLICY
             if host_tool_validation:
                 runtime["host_tool_validation"] = HOST_TOOL_VALIDATION_POLICY
             if repair_tools:
@@ -3109,6 +3121,8 @@ class ToolDispatcher:
                 ] or None
             else:
                 llmcore_tools = None
+            if limit_synthesis and _round + 1 == max_tool_rounds:
+                limit_reached = max_tool_rounds
             if receipts and receipts.step_scoped:
                 # The journal sorts object keys. Render the same arguments and
                 # results before and after reopening a recorded step.
@@ -3135,6 +3149,8 @@ class ToolDispatcher:
                     prepare_reads, worker_inbox, self._session_id, request_id, round_results, feedback_messages[1:]
                 )
             continuation = TOOL_STALL_SYNTHESIS if tool_stall else self._continuation
+            if not tool_stall and limit_reached:
+                continuation = TOOL_LIMIT_SYNTHESIS
             results_text = format_tool_results_as_message(round_results, continuation=continuation)
             if feedback_messages is not None:
                 request_text = continuation
@@ -3158,6 +3174,7 @@ class ToolDispatcher:
             pending_approvals=pending_approvals,
             structured_output=structured_output,
             tool_stop=TOOL_STALLED if tool_stall else TOOL_REJECTED if tool_rejection else None,
+            tool_round_limit_reached=limit_reached,
         )
 
     async def _prepare_file_guidance(self, receipts: CodingReceipts, step: int, tool_entries: list) -> str | None:

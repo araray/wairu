@@ -686,11 +686,15 @@ async def test_coding_round_limit_ends_with_tools_disabled(tool_role, limit):
         chat_texts=[""] * limit + ["bounded answer"],
         raw_seq=[_openai_raw((f"id-{index}", "read", {})) for index in range(limit)],
     )
-    dispatcher = ToolDispatcher(llm, "sid", tools=[tool], coding_loop=True, tool_role=tool_role)
+    dispatcher = ToolDispatcher(
+        llm, "sid", tools=[tool], coding_loop=True, tool_role=tool_role, tool_limit_synthesis=True,
+    )
     result = await dispatcher.run_turn("inspect", "SYS", max_tool_rounds=limit)
     assert [bool(call["tools"]) for call in llm.chat_calls] == [True] * limit + [False]
     assert handler.await_count == limit
     assert result.response_text == "bounded answer"
+    assert result.tool_round_limit_reached == limit
+    assert "This turn reached its tool round limit." in llm.chat_calls[-1]["message"]
 
 
 @pytest.mark.parametrize("failure", [None, TypeError, TimeoutError])

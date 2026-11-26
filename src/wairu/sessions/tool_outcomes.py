@@ -7,6 +7,7 @@ from wairu.sessions.journal import contract_digest
 REPEATED_TOOL_FAILURE_POLICY = 1
 HOST_TOOL_VALIDATION_POLICY = 1
 DEFAULT_TOOL_ROUNDS = 5
+TOOL_LIMIT_SYNTHESIS_POLICY = 1
 HOST_TOOL_REJECTION = "host_validation"
 EXIT_TOOL_STALLED = 6
 EXIT_TOOL_REJECTED = 7
@@ -16,6 +17,11 @@ TOOL_STALL_MESSAGE = "Tool loop stopped after two identical failed rounds."
 TOOL_STALL_SYNTHESIS = (
     "The last two tool rounds failed in the same way. Explain the blocker and any verified progress. "
     "Do not call tools or claim that the failed operations succeeded."
+)
+TOOL_LIMIT_SYNTHESIS = (
+    "This turn reached its tool round limit. Tools are disabled for this answer. "
+    "Summarize the settled results and identify any work or verification that remains pending. "
+    "Only claim actions and checks confirmed by those results."
 )
 TOOL_ERROR_CODES = frozenset({
     "invalid_args", "unknown_tool", "denied", "stale_target", "unavailable", "timeout", "execution_failed",
@@ -27,6 +33,10 @@ def max_tool_rounds_from_config(section: object) -> int:
     if type(rounds) is not int or rounds < 0:
         raise ValueError("wairu.protocol.max_tool_rounds must be a non-negative integer")
     return rounds
+
+
+def tool_limit_notice(limit: int) -> str:
+    return f"Tool round limit reached ({limit}). The final request had tools disabled."
 
 
 def tool_failure(code: str, message: str) -> dict:

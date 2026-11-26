@@ -346,6 +346,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         if (workspace / "one-tool-round").exists() and feedback:
             assert not tools and len(feedback) == 1
             assert feedback[0].tool_call_id == "read_file_lines" and "value = 1" in feedback[0].content
+            assert "This turn reached its tool round limit." in context[-1].content
             return {"message": {"role": "assistant", "content": "Inspected the file. The edit is pending."}}
         if not feedback:
             if crash == "model":
@@ -617,7 +618,8 @@ def interrupted(workspace, name, *, legacy_feedback=False):
     return turn
 
 
-def test_headless_resume_keeps_the_recorded_tool_round_limit(workspace):
+@pytest.mark.parametrize("cut", ["response-saved/0", "tool.result", "response-saved/1"])
+def test_headless_resume_keeps_the_recorded_tool_round_limit(workspace, cut):
     from llmcore.api import LLMCore
 
     if not hasattr(LLMCore, "get_saved_chat_completion"):
@@ -626,15 +628,19 @@ def test_headless_resume_keeps_the_recorded_tool_round_limit(workspace):
     original = config.read_text()
     config.write_text(original + '\n[wairu.protocol]\nmax_tool_rounds = 1\n')
     (workspace / "one-tool-round").touch()
-    turn = interrupted(workspace, "response-saved/0")
+    turn = interrupted(workspace, cut)
     assert turn.status()["max_tool_rounds"] == 1
+    assert turn.status().get("tool_round_limit_reached") == (None if cut == "response-saved/0" else 1)
     config.write_text(original + '\n[wairu.protocol]\nmax_tool_rounds = 8\n')
     code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
     assert code == 0, (result, stderr)
     assert result["response"] == "Inspected the file. The edit is pending."
+    assert result["tool_round_limit_reached"] == 1
     assert [call["name"] for call in result["tool_calls"]] == ["read_file_lines"]
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
     assert (workspace / "answer.py").read_text() == "value = 1\n"
+    turn.load()
+    assert turn.closed == result and turn.status()["tool_round_limit_reached"] == 1
 
 
 @pytest.mark.parametrize("cut", ["before-tool-stall", "tools.stalled"])

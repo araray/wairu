@@ -1293,8 +1293,17 @@ def test_saved_interactive_patch_still_requires_approval(workspace, monkeypatch,
         )
         code, result, error = output.get(timeout=50)
         assert code == 0 and "Verified the edit." in result, (result, error)
+        assert "Tool round limit reached (3)" in " ".join(result.split())
     finally:
         _stop(process, output)
+
+    async def replay_closure():
+        async with connect_host(workspace, command=HOST, read_only=True) as client:
+            return [row async for page in client.conversation_pages(turn.id) for row in page["records"]
+                    if row["kind"] == "turn.closed" and row["turn_id"] == turn.id]
+
+    [closed] = asyncio.run(replay_closure())
+    assert closed["tool_round_limit_reached"] == 3
     assert (workspace / "checks").read_text().splitlines() == ["file checked"]
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]

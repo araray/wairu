@@ -85,10 +85,12 @@ from wairu.sessions.tool_outcomes import (
     EXIT_TOOL_STALLED,
     HOST_TOOL_VALIDATION_POLICY,
     REPEATED_TOOL_FAILURE_POLICY,
+    TOOL_LIMIT_SYNTHESIS_POLICY,
     TOOL_REJECTED,
     detached_shell_summary,
     max_tool_rounds_from_config,
     tool_error_summary,
+    tool_limit_notice,
 )
 from wairu.sessions.trace import TraceRecorder
 
@@ -377,7 +379,13 @@ def print_command(
             if effective_engine != "darwin" and (resume_turn is None or receipts.opened.get("headless_mcp")):
                 mcp_sources = build_mcp_sources(load_mcp_config(config))
             if receipts:
-                recorded_rounds = receipts.opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS) if resume_turn else max_tool_rounds
+                if resume_turn is not None:
+                    tool_limits = {key: receipts.opened[key] for key in ("max_tool_rounds", "tool_limit_synthesis")
+                                   if key in receipts.opened}
+                else:
+                    tool_limits = {"max_tool_rounds": max_tool_rounds} if max_tool_rounds != DEFAULT_TOOL_ROUNDS else {}
+                    if CODING_RECEIPT_VERSION > 1:
+                        tool_limits["tool_limit_synthesis"] = TOOL_LIMIT_SYNTHESIS_POLICY
                 binding = contract_digest({
                     "provider": effective_provider,
                     "model": effective_model,
@@ -389,7 +397,7 @@ def print_command(
                     "allowed_tools": sorted(parse_allowed_tools(allowed_tools)),
                     "permission_mode": permission_mode,
                     "persona_allow": persona_tool_allow,
-                    **({"max_tool_rounds": recorded_rounds} if recorded_rounds != DEFAULT_TOOL_ROUNDS else {}),
+                    **tool_limits,
                     **({"mcp_sources": [asdict(source.server) for source in mcp_sources]} if mcp_sources else {}),
                 })
                 if resume_turn is not None:
@@ -441,7 +449,7 @@ def print_command(
                             **({"headless_mcp": True} if mcp_sources else {}),
                             local_skills=GRIMOIRE_SKILLDOC_PROFILE,
                             **({"tool_schema_budget": tool_schema_budget} if tool_schema_budget else {}),
-                            **({"max_tool_rounds": recorded_rounds} if recorded_rounds != DEFAULT_TOOL_ROUNDS else {}),
+                            **tool_limits,
                             prompt=resolved_prompt,
                             attachments=attachments,
                             binding=binding,
@@ -648,6 +656,7 @@ async def _run_headless(
             coding_loop=coding_loop,
             tool_schema_budget=tool_schema_budget,
             max_tool_rounds=max_tool_rounds,
+            tool_limit_synthesis=True,
             **({"on_stream_preview": stream.token} if stream and receipts and not moderation and not response_schema else {}),
             **({"on_token": stream.token} if stream and not receipts and not moderation and not response_schema else {}),
             **({"on_tool_activity": stream.tool_activity} if stream and not receipts else {}),
@@ -716,6 +725,7 @@ async def _run_headless(
                 "tokens_used": await _tokens_used(llmcore, dispatcher.session_id),
                 "tool_calls": _summarize_tool_calls(turn),
                 **({"tool_stop": turn.tool_stop} if turn.tool_stop else {}),
+                **({"tool_round_limit_reached": turn.tool_round_limit_reached} if turn.tool_round_limit_reached else {}),
             }
             if receipts:
                 payload["turn_id"] = receipts.id
@@ -726,6 +736,8 @@ async def _run_headless(
                 await receipts.add("turn.closed", "", **payload)
             return _emit_headless(payload, output_format, stream)
         print(answer["response"])
+        if turn.tool_round_limit_reached:
+            print(tool_limit_notice(turn.tool_round_limit_reached), file=sys.stderr)
         return _tool_stop_code(turn.tool_stop)
     finally:
         if mcp_sources:
@@ -753,6 +765,8 @@ def _emit_headless(payload: dict[str, Any], output_format: str, stream: Headless
         print(json.dumps(payload, ensure_ascii=False))
     elif not invalid:
         print(payload["response"])
+        if limit := payload.get("tool_round_limit_reached"):
+            print(tool_limit_notice(limit), file=sys.stderr)
     if invalid:
         return EXIT_INVALID_RESPONSE
     return _tool_stop_code(payload.get("tool_stop"))

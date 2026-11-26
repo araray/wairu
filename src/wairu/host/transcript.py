@@ -40,6 +40,7 @@ _TEXT_COLUMN = f"""
 _RECORD_COLUMNS = f"""
     seq, at, kind, {_TEXT_COLUMN} AS text,
     CASE WHEN kind='turn.closed' THEN json_extract(body,'$.tool_stop') END AS tool_stop,
+    CASE WHEN kind='turn.closed' THEN json_extract(body,'$.tool_round_limit_reached') END AS tool_round_limit_reached,
     CASE WHEN kind='turn.opened' THEN json_type(body,'$.background_reply')='object' END AS background_reply,
     CASE WHEN kind IN ('approval.requested','approval.decided')
          THEN json_extract(body,'$.request_id') END AS request_id,
@@ -68,6 +69,8 @@ def _record(row):
             record["background_reply"] = True
         if row["tool_stop"] in (TOOL_REJECTED, TOOL_STALLED):
             record["tool_stop"] = row["tool_stop"]
+        if limit := row["tool_round_limit_reached"]:
+            record["tool_round_limit_reached"] = limit
     elif kind in ("approval.requested", "approval.decided") and row["request_id"]:
         record["request_id"] = row["request_id"]
         if kind == "approval.requested":

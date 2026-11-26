@@ -20,11 +20,13 @@ class CodingProvider:
     def __init__(self):
         self.calls = []
         self.schemas = []
+        self.prompts = []
         self.raw = None
 
     async def chat(self, message, *, tools=None, extra_messages=None, **kwargs):
         names = {tool.name for tool in tools or []}
         self.schemas.append(names)
+        self.prompts.append(message)
         if extra_messages:
             request, result = extra_messages
             assert request.tool_calls[0]["id"] == result.tool_call_id == self.calls[-1]
@@ -135,6 +137,15 @@ def test_configured_round_limit_disables_tools_for_the_final_request(coding_cli,
     assert [bool(names) for names in provider.schemas] == [True] * limit + [False]
     assert [call["name"] for call in result["tool_calls"]] == expected
     assert Path("answer.py").read_text() == ("value = 2\n" if limit == 2 else "value = 1\n")
+    if limit:
+        assert result["tool_round_limit_reached"] == limit
+        assert "This turn reached its tool round limit." in provider.prompts[-1]
+        assert "verification that remains pending" in provider.prompts[-1]
+        assert "If you need another tool" not in provider.prompts[-1]
+        assert all("This turn reached its tool round limit." not in prompt for prompt in provider.prompts[:-1])
+    else:
+        assert "tool_round_limit_reached" not in result
+        assert "This turn reached its tool round limit." not in provider.prompts[-1]
 
 
 @pytest.mark.parametrize("protocol", ["auto", "off"])

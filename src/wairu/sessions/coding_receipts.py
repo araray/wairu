@@ -65,8 +65,8 @@ from wairu.sessions.swarm_parent import swarm_effect, validate_swarm_scope
 from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, read_artifact
 from wairu.sessions.tool_outcomes import (
-    HOST_TOOL_REJECTION, HOST_TOOL_VALIDATION_POLICY,
-    REPEATED_TOOL_FAILURE_POLICY, TOOL_REJECTED, TOOL_STALLED, TOOL_STALL_MESSAGE, failed_tool_round,
+    DEFAULT_TOOL_ROUNDS, HOST_TOOL_REJECTION, HOST_TOOL_VALIDATION_POLICY,
+    REPEATED_TOOL_FAILURE_POLICY, TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_REJECTED, TOOL_STALLED, TOOL_STALL_MESSAGE, failed_tool_round,
     tool_error_summary, tool_failure,
 )
 from wairu.sessions.tool_routes import ToolRoute
@@ -432,6 +432,11 @@ class CodingReceipts(JournalWriter):
         if kind not in {"recovery.blocked", "archive.requested", "turn.archived"}:
             self.blocked = None
         if kind == "turn.opened":
+            if "tool_limit_synthesis" in body and (
+                self.stream_category != "coding" or type(body["tool_limit_synthesis"]) is not int
+                or body["tool_limit_synthesis"] != TOOL_LIMIT_SYNTHESIS_POLICY
+            ):
+                raise ValueError("Unsupported tool limit synthesis policy")
             if "repeated_tool_failure" in body and (
                 type(body["repeated_tool_failure"]) is not int or body["repeated_tool_failure"] != REPEATED_TOOL_FAILURE_POLICY
             ):
@@ -1055,7 +1060,8 @@ class CodingReceipts(JournalWriter):
         elif kind in {"attempt.settled", "attempt.reconciled"}:
             if self.tool_stall and body["calls"]:
                 raise ValueError("A stalled coding turn cannot admit more tools")
-            if "max_tool_rounds" in self.opened and body["calls"] and body["step"] >= self.opened["max_tool_rounds"]:
+            if (("max_tool_rounds" in self.opened or self.opened.get("tool_limit_synthesis"))
+                    and body["calls"] and body["step"] >= self.opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)):
                 raise ValueError("A coding turn cannot admit tools beyond its recorded round limit")
             if "model_usage" in body and (not self.interactive or not valid_model_usage(body["model_usage"])):
                 raise ValueError("Invalid recorded model usage")
@@ -1535,6 +1541,9 @@ class CodingReceipts(JournalWriter):
             expected_stop = TOOL_STALLED if self.tool_stall else TOOL_REJECTED if last else None
             if body.get("tool_stop") != expected_stop or (last and last["repair"]):
                 raise ValueError("The closed result differs from the tool failure receipt")
+            reached = body.get("tool_round_limit_reached")
+            if (reached is not None and type(reached) is not int) or reached != self.tool_round_limit_reached:
+                raise ValueError("The closed result differs from the recorded tool round limit")
             if self.tool_stall and not self.response_schema and body.get("response") != TOOL_STALL_MESSAGE:
                 raise ValueError("The closed response differs from the tool failure outcome")
             self.closed = body
@@ -1952,6 +1961,16 @@ class CodingReceipts(JournalWriter):
         return self.response_repair is not None and step == self.response_repair["step"]
 
     @property
+    def tool_round_limit_reached(self) -> int | None:
+        if not self.opened.get("tool_limit_synthesis"):
+            return None
+        limit = self.opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
+        calls = self.steps.get(limit - 1, {}).get("calls", [])
+        if calls and all(self.call_key(limit - 1, call["id"]) in self.results for call in calls):
+            return limit
+        return None
+
+    @property
     def budget_id(self) -> str | None:
         return self.opened.get("budget_id")
 
@@ -2367,11 +2386,13 @@ class CodingReceipts(JournalWriter):
             for event in self.instruction_activations.values()
         ]
         no_send = self.provider_no_send_source() if self.provider_retry_eligible else None
+        limit_reached = self.tool_round_limit_reached
         return {
             "turn_id": self.id,
             "through_seq": self.tail,
             "closed": self.closed is not None,
             **({"max_tool_rounds": self.opened["max_tool_rounds"]} if "max_tool_rounds" in self.opened else {}),
+            **({"tool_round_limit_reached": limit_reached} if limit_reached is not None else {}),
             **({"tool_schema_budget": self.opened["tool_schema_budget"]} if "tool_schema_budget" in self.opened else {}),
             **({"program_capability": {
                 "state": "available" if self.program_profile else "unavailable" if self.program_admission else "pending",
