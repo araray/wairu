@@ -151,7 +151,7 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     )
     session = SimpleNamespace(
         config_path=None,
-        _llmcore=client, _completion_providers={"other": {"type": "deepseek"}},
+        _llmcore=client, _completion_providers={"other": {"type": "deepseek"}, "lab": {"type": "vllm"}},
         _mcp_sources=[SimpleNamespace(server=SimpleNamespace(name="catalog"))],
         _model_catalogs={"openrouter": ModelCatalog(provider_config_scope(client, "openrouter"), {route: ("none", "high")})},
         get_session_info=lambda: {"provider": "openrouter", "model": route},
@@ -176,6 +176,11 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     assert not complete(add + " --key")
     assert not complete(add + " fixture-private-key --pro")
     assert not complete(add.replace("/v1", "/v1?token=fixture-private-key") + " --pro")
+    edit = "/providers edit lab"
+    assert complete("/providers edit la") == [(edit, "OpenAI-compatible gateway")]
+    assert complete(edit + " --protocol openai-r") == [(edit + " --protocol openai-responses", "OpenAI Responses")]
+    assert not complete(edit + " --prompt-key --key")
+    assert not complete(edit + " --url https://gateway.example/v1?token=fixture-private-key --mo")
     assert [text for text, _ in complete("/auth session ot")] == ["/auth session other"]
     assert [text for text, _ in complete("/auth save ot")] == ["/auth save other"]
     assert not complete("/auth add openrouter fixture-private-key")
@@ -260,6 +265,7 @@ def test_file_history_ignores_potential_secret_input(tmp_path):
     history.append_string("Review the tests")
     history.append_string("  /LoGin openai accidental-entry")
     history.append_string('/providers "add" lab https://example.org/v1?key=accidental-entry model')
+    history.append_string('/providers "edit" lab --url https://example.org/v1?key=accidental-entry')
     history.append_string("/btw private side question")
     history.append_string("/auth list")
     assert "accidental-entry" not in path.read_text()

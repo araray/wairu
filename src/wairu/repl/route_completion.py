@@ -87,6 +87,42 @@ def _provider_setup_options(context):
     ) if flag not in used and (flag not in auth_flags or not auth_flags & used)]
 
 
+def _provider_edit_options(session, context, providers, configured):
+    from wairu.config.provider_setup import PROVIDER_PROTOCOLS, parse_provider_edit
+
+    if len(context) == 1:
+        return [(name, "OpenAI-compatible gateway") for name in providers
+                if configured.get(name, {}).get("type") == "vllm"]
+    instance = provider_instance_name(context[1])
+    if instance not in providers:
+        return []
+    flags = context[2:]
+    known = flags[:-1] if flags[-1:] in (["--model"], ["--protocol"]) else flags
+    if known:
+        try:
+            parse_provider_edit([instance, *known])
+        except ValueError:
+            return []
+    if flags[-1:] == ["--protocol"]:
+        return list(PROVIDER_PROTOCOLS.items())
+    if flags[-1:] == ["--model"]:
+        return [(model, "Chat model") for model in route_candidates(session, instance, configured=configured)
+                if _model_token(model) and not model.startswith("-")]
+    if flags[-1:] in (["--url"], ["--key-env"], ["--context"]):
+        return []
+    available = {
+        "--url": "Change the gateway address", "--model": "Change the default model",
+        "--protocol": "Change the API protocol", "--key-env": "Use a named environment variable",
+        "--prompt-key": "Use hidden key entry", "--no-key": "Use an endpoint without authentication",
+        "--context": "Set the input window", "--clear-context": "Restore the default input window",
+    }
+    used = {word.partition("=")[0] for word in flags if word.startswith("--")}
+    for group in ({"--key-env", "--prompt-key", "--no-key"}, {"--context", "--clear-context"}):
+        if group & used:
+            used.update(group)
+    return [(flag, hint) for flag, hint in available.items() if flag not in used]
+
+
 def _inventory(session):
     client = getattr(session, "_llmcore", None)
     configured = {
@@ -124,10 +160,12 @@ def route_argument_completions(session, command, suffix):
     loaded = set(client.get_available_providers()) if client is not None else set()
     if command == "provider" and context and context[0].casefold() == "add":
         options = _provider_setup_options(context)
+    elif command == "provider" and context and context[0].casefold() == "edit":
+        options = _provider_edit_options(session, context, providers, configured)
     elif ((command in {"provider", "login", "logout"} and not context)
             or (command == "provider" and len(context) == 1 and context[0].casefold() in {"default", "list", "refresh"})
             or (command == "auth" and len(context) == 1 and context[0] in AUTH_PROVIDER_OPERATIONS)):
-        reserved = {"add", "default", "list", "pick", "refresh"} if command == "provider" and not context else set()
+        reserved = {"add", "default", "edit", "list", "pick", "refresh"} if command == "provider" and not context else set()
         options = ((name, "Provider client loaded" if name in loaded else "Configured provider")
                    for name in providers if name not in reserved)
     elif (command == "provider" and len(context) == 2 and context[0].casefold() == "default"

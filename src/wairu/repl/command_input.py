@@ -36,9 +36,9 @@ def is_credential_command(line: str) -> bool:
             try:
                 action = shlex.shlex(parts[1], posix=True)
                 action.whitespace_split = True
-                return (action.get_token() or "").casefold() == "add"
+                return (action.get_token() or "").casefold() in {"add", "edit"}
             except ValueError:
-                return parts[1].lstrip("\"'").casefold().startswith("add")
+                return parts[1].lstrip("\"'").casefold().startswith(("add", "edit"))
     return False
 
 

@@ -50,6 +50,48 @@ def test_concurrent_provider_adds_preserve_both_entries(tmp_path):
     assert list(tmp_path.iterdir()) == [profile]
 
 
+async def test_provider_edit_preserves_other_settings_and_requires_a_key_choice(tmp_path, capsys):
+    from wairu.repl.commands import REPLCommandHandler
+
+    profile = tmp_path / "profile.toml"
+    profile.write_text(
+        '# keep this note\n[providers.gateway]\ntype = "vllm"\ntransport = "httpx"\n'
+        'base_url = "https://old.example/v1" # original gateway\ndefault_model = "public/chat"\n'
+        'wairu_auth = "key"\napi_key_env_var = "OLD_KEY"\nfallback_context_length = 4096\ntimeout = 99\n'
+        '[providers.keep]\ntype = "deepseek"\n'
+    )
+    command = REPLCommandHandler(REPLSession(config_path=profile, enable_tui=False)).handle
+    before = profile.read_bytes()
+    await command("/provider edit gateway --url https://new.example/v1")
+    assert "Choose the new endpoint's key source" in capsys.readouterr().out
+    assert profile.read_bytes() == before
+    await command("/provider edit keep --model newer")
+    assert "Choose a gateway created with /provider add" in capsys.readouterr().out
+    assert profile.read_bytes() == before
+
+    await command(
+        "/providers edit gateway --url https://new.example/v1 --model team/chat:2026 "
+        "--protocol openai-responses --prompt-key --clear-context"
+    )
+    assert "Reopen Wairu" in capsys.readouterr().out
+    result = profile.read_text()
+    assert "# keep this note" in result and "# original gateway" in result
+    assert tomllib.loads(result)["providers"] == {
+        "gateway": {
+            "type": "vllm", "transport": "httpx", "base_url": "https://new.example/v1",
+            "default_model": "team/chat:2026", "wairu_auth": "key", "api_key_env_var": "",
+            "responses_api": "always", "timeout": 99,
+        },
+        "keep": {"type": "deepseek"},
+    }
+    with_inline_key = result.replace('wairu_auth = "key"', 'wairu_auth = "key"\napi_key = "fixture-inline-key"')
+    profile.write_text(with_inline_key)
+    await command("/provider edit gateway --url https://other.example/v1 --no-key")
+    refusal = capsys.readouterr().out
+    assert "Remove the inline API key" in refusal and "fixture-inline-key" not in refusal
+    assert profile.read_text() == with_inline_key
+
+
 def test_installed_status_reports_one_provider_offline(tmp_path):
     entry = Path(sys.executable).with_name("wairu")
     if not entry.is_file():
@@ -345,6 +387,8 @@ async def test_new_endpoint_uses_its_vault_key_with_no_ambient_fallback(tmp_path
 
     script = Script()
     key = "fixture-custom-vault-key"
+    moved_key = "fixture-moved-vault-key"
+    keys = iter((key, moved_key))
     entries = {}
 
     class Vault:
@@ -362,7 +406,7 @@ async def test_new_endpoint_uses_its_vault_key_with_no_ambient_fallback(tmp_path
 
     async def prompt(message):
         assert message.startswith("Enter key for vault-endpoint (")
-        return key
+        return next(keys)
 
     async def choose_storage(instance):
         assert instance == "vault-endpoint"
@@ -388,10 +432,12 @@ async def test_new_endpoint_uses_its_vault_key_with_no_ambient_fallback(tmp_path
             assert adapter.api_key == key
             assert key not in capsys.readouterr().out and key not in config.read_text()
             assert await session._run_cognitive_cycle("Reply with the fixture answer.") == "Wairu route verified."
+            await session.process_input(f"/provider edit vault-endpoint --url {base}/moved/v1 --model moved-chat")
+            assert "Reopen Wairu" in capsys.readouterr().out
+            assert session._llmcore.get_provider("vault-endpoint") is adapter
         finally:
             await session._llmcore.close()
-        config.write_text(config.read_text().replace("/vault/v1", "/moved/v1"))
-        changed = REPLSession(config_path=config, provider="vault-endpoint", model="custom-chat", enable_tui=False)
+        changed = REPLSession(config_path=config, provider="vault-endpoint", model="moved-chat", enable_tui=False)
         await changed.initialize()
         assert changed._llmcore is None
         assert credentials.credential_states(changed)["vault-endpoint"] == "missing"
@@ -399,9 +445,20 @@ async def test_new_endpoint_uses_its_vault_key_with_no_ambient_fallback(tmp_path
         default_profile.parent.mkdir(parents=True)
         default_profile.write_bytes(config.read_bytes())
         with pytest.raises(ValueError, match="needs its own API key"):
-            await _create_llmcore(None, "vault-endpoint", "custom-chat")
-    assert len(entries) == 1 and script.requests[0]["body"]["model"] == "custom-chat"
-    assert len(script.requests) == 1
+            await _create_llmcore(None, "vault-endpoint", "moved-chat")
+        assert len(script.requests) == 1
+        await changed.process_input("/provider vault-endpoint")
+        try:
+            assert changed._llmcore.get_provider("vault-endpoint").api_key == moved_key
+            assert moved_key not in capsys.readouterr().out and moved_key not in config.read_text()
+            assert await changed._run_cognitive_cycle("Reply at the new destination.") == "Wairu route verified."
+        finally:
+            await changed._llmcore.close()
+    assert len(entries) == 2
+    assert [(call["path"], call["body"]["model"]) for call in script.requests] == [
+        ("/vault/v1/chat/completions", "custom-chat"),
+        ("/moved/v1/chat/completions", "moved-chat"),
+    ]
 
 
 @pytest.mark.parametrize(("adapter", "model"), [("openai", "gpt-4.1-mini"), ("vllm", "custom-chat")])

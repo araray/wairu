@@ -4545,6 +4545,14 @@ the endpoint does not report its model's context window.
 /provider response-gateway
 ```
 
+Use `/provider edit NAME` with `--model MODEL`, `--url BASE_URL`,
+`--protocol openai-chat|openai-responses`, or `--context TOKENS` to update
+a gateway created with `/provider add`. Use `--clear-context` to restore the
+default window. When changing an address that uses an environment key,
+choose the new destination's key source with `--key-env VARIABLE`,
+`--prompt-key` for hidden key entry, or `--no-key`. Reopen Wairu to load the
+updated profile. A saved key belongs to its original destination.
+
 Type `/model` to choose a provider, a chat model and its supported reasoning
 effort. If AVUI has no usable model client, Enter opens the picker and keeps
 your prompt in the composer. After selecting a route, press Enter to send it.

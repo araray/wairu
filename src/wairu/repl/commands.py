@@ -1094,7 +1094,7 @@ class REPLCommandHandler:
     @command(
         "provider",
         aliases=("providers",),
-        options=("add", "default", "list", "refresh"),
+        options=("add", "default", "edit", "list", "refresh"),
         help=(
             "Choose a provider, with key setup for missing credentials\n"
             "/provider             Open the provider picker\n"
@@ -1106,7 +1106,10 @@ class REPLCommandHandler:
             "/provider add                  Open guided endpoint setup\n"
             "/provider add NAME BASE_URL MODEL [--protocol openai-chat|openai-responses]\n"
             "    [--key-env VARIABLE | --no-key] [--context TOKENS]\n"
-            "    Add an OpenAI-compatible endpoint"
+            "    Add an OpenAI-compatible endpoint\n"
+            "/provider edit NAME [--url BASE_URL] [--model MODEL] [--protocol openai-chat|openai-responses]\n"
+            "    [--key-env VARIABLE | --prompt-key | --no-key] [--context TOKENS | --clear-context]\n"
+            "    Update a gateway created with /provider add. Reopen to apply the changes."
         ),
     )
     async def _cmd_provider(self, args: str) -> bool:
@@ -1119,6 +1122,10 @@ class REPLCommandHandler:
                 from wairu.repl.startup_route import provider_default_command
 
                 console.print(Text(await provider_default_command(self.session, parts[1:])))
+            elif parts and parts[0].casefold() == "edit":
+                from wairu.config.provider_setup import edit_provider
+
+                console.print(Text(await edit_provider(self.session, parts[1:])))
             elif parts and parts[0].casefold() == "add":
                 from wairu.config.provider_setup import add_provider, prompt_provider_setup
 

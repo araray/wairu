@@ -1,4 +1,4 @@
-"""Add operator-selected OpenAI-compatible endpoints to the active TOML profile."""
+"""Manage operator-selected OpenAI-compatible endpoints in the active TOML profile."""
 
 from __future__ import annotations
 
@@ -23,6 +23,9 @@ _ENV = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 PROVIDER_PROTOCOLS = {"openai-chat": "OpenAI Chat Completions", "openai-responses": "OpenAI Responses"}
 _ADD_USAGE = ("Use /provider add NAME BASE_URL MODEL [--protocol openai-chat|openai-responses] "
               "[--key-env VARIABLE | --no-key] [--context TOKENS].")
+_EDIT_USAGE = ("Use /provider edit NAME [--url BASE_URL] [--model MODEL] "
+               "[--protocol openai-chat|openai-responses] [--key-env VARIABLE | --prompt-key | --no-key] "
+               "[--context TOKENS | --clear-context].")
 
 
 @dataclass(frozen=True)
@@ -47,14 +50,18 @@ class ProviderSetup:
 
 
 class _SetupParser(argparse.ArgumentParser):
+    def __init__(self, usage):
+        super().__init__(add_help=False, allow_abbrev=False)
+        self.usage = usage
+
     def error(self, message):
-        raise ValueError(_ADD_USAGE)
+        raise ValueError(self.usage)
 
 
 def _provider_name(value: str) -> str:
     name = value.lower()
-    if not _NAME.fullmatch(name) or name in {"add", "default", "list", "pick", "refresh"}:
-        raise ValueError("Choose a new provider name using letters, digits, hyphens or underscores.")
+    if not _NAME.fullmatch(name) or name in {"add", "default", "edit", "list", "pick", "refresh"}:
+        raise ValueError("Use a provider name with letters, digits, hyphens or underscores.")
     return name
 
 
@@ -155,7 +162,7 @@ async def prompt_provider_setup() -> ProviderSetup | None:
 
 
 def parse_provider_setup(parts) -> ProviderSetup:
-    parser = _SetupParser(add_help=False, allow_abbrev=False)
+    parser = _SetupParser(_ADD_USAGE)
     for field in ("name", "url", "model"):
         parser.add_argument(field)
     auth = parser.add_mutually_exclusive_group()
@@ -171,6 +178,38 @@ def parse_provider_setup(parts) -> ProviderSetup:
     )
 
 
+def parse_provider_edit(parts) -> tuple[str, dict[str, str | int | None]]:
+    parser = _SetupParser(_EDIT_USAGE)
+    parser.add_argument("name")
+    parser.add_argument("--url", type=_base_url)
+    parser.add_argument("--model", type=_chat_model)
+    parser.add_argument("--protocol", choices=PROVIDER_PROTOCOLS)
+    auth = parser.add_mutually_exclusive_group()
+    auth.add_argument("--key-env", type=_key_env)
+    auth.add_argument("--prompt-key", action="store_true")
+    auth.add_argument("--no-key", action="store_true")
+    context = parser.add_mutually_exclusive_group()
+    context.add_argument("--context", type=int)
+    context.add_argument("--clear-context", action="store_true")
+    options = parser.parse_args(parts)
+    changes: dict[str, str | int | None] = {}
+    if options.url is not None:
+        changes["base_url"] = options.url
+    if options.model is not None:
+        changes["default_model"] = options.model
+    if options.protocol is not None:
+        changes["responses_api"] = "always" if options.protocol == "openai-responses" else "never"
+    if options.key_env is not None or options.prompt_key or options.no_key:
+        if options.key_env == "":
+            raise ValueError("Enter an environment variable name, or use --prompt-key.")
+        changes.update(api_key_env_var=options.key_env or "", wairu_auth="none" if options.no_key else "key")
+    if options.context is not None or options.clear_context:
+        changes["fallback_context_length"] = _context_length(options.context)
+    if not changes:
+        raise ValueError(_EDIT_USAGE)
+    return _provider_name(options.name), changes
+
+
 def _read(filename):
     try:
         descriptor = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -183,7 +222,7 @@ def _read(filename):
         return b"", 0o600
 
 
-def _append_table(original, name, settings):
+def _update_table(original, name, changes, *, edit=False):
     import tomlkit
     from tomlkit.items import InlineTable
 
@@ -196,48 +235,54 @@ def _append_table(original, name, settings):
         providers = document["providers"]
         if not isinstance(providers, MutableMapping):
             raise ValueError
-        if isinstance(providers, InlineTable):
-            table = tomlkit.inline_table()
-            table.update(settings)
+        if edit:
+            table = providers[name]
+            for key, value in changes.items():
+                if value is None:
+                    table.pop(key, None)
+                else:
+                    table[key] = value
         else:
-            table = tomlkit.table()
-            table.update(settings)
-        providers[name] = table
+            table = tomlkit.inline_table() if isinstance(providers, InlineTable) else tomlkit.table()
+            table.update(changes)
+            providers[name] = table
         updated = document.as_string()
-        expected = {**before, "providers": {**before.get("providers", {}), name: settings}}
+        previous = before.get("providers", {})
+        settings = {key: value for key, value in {**previous.get(name, {}), **changes}.items() if value is not None}
+        expected = {**before, "providers": {**previous, name: settings}}
         if tomllib.loads(updated) != expected:
             raise ValueError
     except (ValueError, TypeError, tomlkit.exceptions.TOMLKitError):
-        raise ValueError("Could not add this provider while preserving the existing TOML profile.") from None
+        raise ValueError("Could not update this provider while preserving the existing TOML profile.") from None
     return updated.encode("utf-8")
 
 
-def _write_provider(config_path, setup, occupied):
-    import fcntl
-
+def _provider_tables(logical, original):
     from llmcore.api import LLMCore
-    from llmcore.providers.manager import PROVIDER_MAP
+
+    try:
+        existing = tomllib.loads(original.decode()).get("providers", {})
+        effective = LLMCore.load_config(str(logical) if logical.is_file() else None).get("providers", {})
+    except (OSError, ValueError, TypeError):
+        raise ValueError("Could not read the active TOML config profile.") from None
+    if not isinstance(existing, Mapping) or not isinstance(effective, Mapping):
+        raise ValueError("Expected a providers table in the TOML config profile.")
+    return existing, effective
+
+
+def _write_profile(config_path, transform):
+    import fcntl
 
     logical = Path(config_path) if config_path is not None else get_user_config_path()
     if logical.suffix.lower() != ".toml":
-        raise ValueError("Choose a .toml config profile to add a provider.")
+        raise ValueError("Choose a .toml config profile to configure a provider.")
     filename = logical.resolve()
     filename.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     directory = os.open(filename.parent, os.O_RDONLY | os.O_DIRECTORY)
-    settings = setup.settings()
     try:
         fcntl.flock(directory, fcntl.LOCK_EX)
         original, mode = _read(filename)
-        try:
-            existing = tomllib.loads(original.decode()).get("providers", {})
-            effective = LLMCore.load_config(str(logical) if filename.exists() else None).get("providers", {})
-        except (OSError, ValueError, TypeError):
-            raise ValueError("Could not read the active TOML config profile.") from None
-        if not isinstance(existing, Mapping) or not isinstance(effective, Mapping):
-            raise ValueError("Expected a providers table in the TOML config profile.")
-        if setup.name in {name.casefold() for name in (*occupied, *existing, *effective, *PROVIDER_MAP)}:
-            raise ValueError("That provider name already exists. Choose a new name.")
-        updated = _append_table(original, setup.name, settings)
+        updated = transform(logical, original)
         temporary = None
         try:
             with NamedTemporaryFile(dir=filename.parent, prefix=".wairu-config-", delete=False) as stream:
@@ -256,7 +301,55 @@ def _write_provider(config_path, setup, occupied):
                     temporary.unlink()
     finally:
         os.close(directory)
-    return filename, settings
+    return filename
+
+
+def _write_provider(config_path, setup, occupied):
+    from llmcore.providers.manager import PROVIDER_MAP
+
+    settings = setup.settings()
+
+    def add(logical, original):
+        existing, effective = _provider_tables(logical, original)
+        if setup.name in {name.casefold() for name in (*occupied, *existing, *effective, *PROVIDER_MAP)}:
+            raise ValueError("That provider name already exists. Choose a new name.")
+        return _update_table(original, setup.name, settings)
+
+    return _write_profile(config_path, add), settings
+
+
+def _edit_provider(config_path, name, changes):
+    def edit(logical, original):
+        existing, effective = _provider_tables(logical, original)
+        saved = existing.get(name)
+        if (not isinstance(saved, Mapping) or saved.get("type") != "vllm"
+                or saved.get("transport") != "httpx" or saved.get("wairu_auth") not in ("key", "none")):
+            raise ValueError("Choose a gateway created with /provider add in this TOML profile.")
+        current = effective.get(name, saved)
+        if not isinstance(current, Mapping):
+            raise ValueError("Could not read this gateway's effective settings.")
+        changed_url = "base_url" in changes and changes["base_url"] != current.get("base_url")
+        if (changed_url or "wairu_auth" in changes) and current.get("api_key"):
+            raise ValueError("Remove the inline API key from the profile before changing this gateway's URL or key source.")
+        if changed_url and current.get("api_key_env_var") and "wairu_auth" not in changes:
+            raise ValueError("Choose the new endpoint's key source with --key-env, --prompt-key or --no-key.")
+        return _update_table(original, name, changes, edit=True)
+
+    return _write_profile(config_path, edit)
+
+
+async def edit_provider(session, parts: Sequence[str]) -> str:
+    name, changes = parse_provider_edit(parts)
+    task = asyncio.create_task(asyncio.to_thread(_edit_provider, session.config_path, name, changes))
+    try:
+        profile = await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with suppress(OSError, ImportError, ValueError):
+            await task
+        raise
+    except (OSError, ImportError):
+        raise ValueError("Could not write the active TOML config profile.") from None
+    return f"Updated provider {name} in {profile}. Reopen Wairu to use the updated settings."
 
 
 async def add_provider(session, source: ProviderSetup | Sequence[str]) -> str:
