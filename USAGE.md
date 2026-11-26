@@ -96,7 +96,7 @@ When a tool group settles at the limit, Wairu asks for a final answer with
 tools disabled. That request asks the model to report verified results and
 any remaining work. The terminal displays the limit when reached. Headless
 JSON and JSONL results include `tool_round_limit_reached`, and recorded turns
-expose it in `wairu turn status TURN_ID` once the last group has settled.
+expose it in `wairu turn show TURN_ID` once the last group has settled.
 The field describes the tool boundary. Completion and verification still
 depend on the results of the individual calls.
 
