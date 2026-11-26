@@ -1745,7 +1745,8 @@ class REPLCommandHandler:
         console.print(message, markup=False, highlight=False)
         return True
 
-    @command("index", help="Rebuild the code index in a background job with /index [DIRECTORY]")
+    @command("index", options=("--keyword-only",),
+             help="Rebuild in a background job with /index [DIRECTORY] [--keyword-only]")
     async def _cmd_index(self, args: str) -> bool:
         import shlex
 
@@ -1753,10 +1754,14 @@ class REPLCommandHandler:
 
         try:
             paths = shlex.split(args)
-            if len(paths) > 1:
-                raise ValueError("Use /index [DIRECTORY]. Quote paths with spaces.")
+            keyword_only = "--keyword-only" in paths
+            if keyword_only:
+                paths.remove("--keyword-only")
+            if len(paths) > 1 or "--keyword-only" in paths:
+                raise ValueError("Use /index [DIRECTORY] [--keyword-only]. Quote paths with spaces.")
             request = await asyncio.to_thread(
                 prepare_index_request, self.session.config_path, paths[0] if paths else "",
+                keyword_only=keyword_only,
             )
             job = await asyncio.to_thread(start_index_job, request, owner=self.session.session_id)
             message = f"Code index job {job['job_id']}. Use /jobs read {job['job_id']} for output."

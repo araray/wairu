@@ -34,6 +34,11 @@ class IndexRequest:
     profile_stamp: str
     config_scope: str = "runtime"
     backend_stamp: str | None = None
+    keyword_only: bool = False
+
+    def __post_init__(self):
+        if type(self.keyword_only) is not bool or (self.keyword_only and self.backend_stamp is not None):
+            raise IndexRequestError("Invalid keyword-only index request.")
 
 
 @dataclass(frozen=True)
@@ -43,7 +48,10 @@ class IndexLaunch:
 
     @property
     def argv(self) -> list[str]:
-        return [sys.executable, "-P", "-m", __name__, json.dumps(asdict(self.request))]
+        body = asdict(self.request)
+        if not self.request.keyword_only:
+            body.pop("keyword_only")
+        return [sys.executable, "-P", "-m", __name__, json.dumps(body)]
 
     @property
     def label(self) -> str:
@@ -122,7 +130,7 @@ def _configuration_stamp(effective) -> str:
     return contract_digest({"layers": identities})
 
 
-def _prepare(config, target, collection, scope="runtime"):
+def _prepare(config, target, collection, scope="runtime", *, keyword_only=False):
     path, effective, settings = _profile(config, scope)
     root, cwd, allowed_dirs = settings["_workspace_scope"]
     index = WorkspaceCodeIndex(root, cwd, allowed_dirs)
@@ -137,14 +145,15 @@ def _prepare(config, target, collection, scope="runtime"):
         str(path) if path else None,
         _configuration_stamp(effective),
         scope,
+        keyword_only=keyword_only,
     )
     return request, effective, settings
 
 
 def prepare_index_request(
-    config: str | Path | None, target: str = "", collection: str = ""
+    config: str | Path | None, target: str = "", collection: str = "", *, keyword_only: bool = False,
 ) -> IndexRequest:
-    request, _, _ = _prepare(config, target, collection)
+    request, _, _ = _prepare(config, target, collection, keyword_only=keyword_only)
     return request
 
 
@@ -235,6 +244,7 @@ async def run_index_build(
         request.target,
         request.collection,
         request.config_scope,
+        keyword_only=request.keyword_only,
     )
     if actual != replace(request, backend_stamp=None):
         raise IndexRequestError(
@@ -242,26 +252,27 @@ async def run_index_build(
         )
     plugin = SemantiscanPlugin(settings)
     await plugin.initialize()
-    client = await _client(request.config, effective.values)
+    client = None
     try:
-        if await asyncio.to_thread(_configuration_stamp, effective) != request.profile_stamp:
-            raise IndexRequestError("The indexing profile changed while opening the backend.")
-        if request.backend_stamp is not None and not hmac.compare_digest(
-            request.backend_stamp,
-            await asyncio.to_thread(_backend_stamp, client, settings),
-        ):
-            raise IndexRequestError(
-                "The background backend differs from the session's index backend."
-            )
-        plugin.set_llmcore(client)
+        if not request.keyword_only:
+            client = await _client(request.config, effective.values)
+            if await asyncio.to_thread(_configuration_stamp, effective) != request.profile_stamp:
+                raise IndexRequestError("The indexing profile changed while opening the backend.")
+            if request.backend_stamp is not None and not hmac.compare_digest(
+                request.backend_stamp,
+                await asyncio.to_thread(_backend_stamp, client, settings),
+            ):
+                raise IndexRequestError("The background backend differs from the session's index backend.")
+            plugin.set_llmcore(client)
         report = await plugin.build_workspace_index(
-            request.target, request.collection, progress=progress
+            request.target, request.collection, progress=progress, keyword_only=request.keyword_only,
         )
     finally:
         try:
             await plugin.shutdown()
         finally:
-            await client.close()
+            if client is not None:
+                await client.close()
     report["error_count"] = len(report.pop("errors", []))
     report["warning_count"] = len(report.pop("warnings", []))
     return report
@@ -340,23 +351,28 @@ async def run_index_prune(
     path, effective, settings = await asyncio.to_thread(_profile, config)
     plugin = SemantiscanPlugin(settings)
     await plugin.initialize()
-    preview = await plugin.prune_workspace_index(collection, keep=keep, dry_run=True)
-    if dry_run or not any(row["status"] == "eligible" for row in preview["generations"]):
-        if not dry_run and preview["generations"]:
-            preview["status"] = "partial"
-        return {**preview, "dry_run": dry_run}
+    client = None
     try:
-        client = await _client(path, effective.values)
-    except Exception:
-        return await plugin.prune_workspace_index(collection, keep=keep, dry_run=False)
-    try:
-        plugin.set_llmcore(client)
+        preview = await plugin.prune_workspace_index(collection, keep=keep, dry_run=True)
+        eligible = [row for row in preview["generations"] if row["status"] == "eligible"]
+        if dry_run or not eligible:
+            if not dry_run and preview["generations"]:
+                preview["status"] = "partial"
+            return {**preview, "dry_run": dry_run}
+        if any(row.get("vector_index", True) for row in eligible):
+            try:
+                client = await _client(path, effective.values)
+            except Exception:
+                pass
+            else:
+                plugin.set_llmcore(client)
         return await plugin.prune_workspace_index(collection, keep=keep, dry_run=False)
     finally:
         try:
             await plugin.shutdown()
         finally:
-            await client.close()
+            if client is not None:
+                await client.close()
 
 
 def main() -> int:

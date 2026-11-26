@@ -65,6 +65,93 @@ def test_cli_answers_import_questions_without_a_model_or_published_index(tmp_pat
     assert not (home / ".local/share/wairu/journal").exists()
 
 
+async def test_keyword_only_build_search_and_prune_stay_local(tmp_path, monkeypatch):
+    pytest.importorskip("semantiscan.retrieval.keyword_snapshot")
+    from wairu.plugins.code_index import WorkspaceCodeIndex
+    from wairu.sessions import code_index_job
+    from wairu.sessions.journal import default_journal
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    await asyncio.to_thread(subprocess.run, ["git", "init", "--quiet", str(workspace)], check=True)
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    source = workspace / "store.py"
+    source.write_text("def durableReceipt(): return 17\n")
+    (workspace / ".gitignore").write_text("ignored.py\n")
+    (workspace / "ignored.py").write_text("def durableReceipt(): return 99\n")
+    (workspace / "alias.py").symlink_to(source)
+
+    async def unexpected(*args):
+        pytest.fail("A keyword-only operation initialized a provider")
+
+    monkeypatch.setattr(code_index_job, "_client", unexpected)
+    request = code_index_job.prepare_index_request(None, keyword_only=True)
+    original = await code_index_job.run_index_build(request)
+    assert original["status"] == "success" and original["keyword_index"] and not original["vector_index"]
+    assert original["chunks_stored"] == 1 and original["chunks_embedded"] == 0
+    argv = code_index_job.IndexLaunch(request, 1800).argv
+    assert json.loads(argv[-1])["keyword_only"] is True
+
+    report = await code_index_job.run_index_search(None, "durable receipt")
+    assert report["retrieval_components"] == ["bm25"] and report["degradation"] == ["vector_not_indexed"]
+    [hit] = report["results"]
+    assert hit["file_path"] == "store.py" and hit["content"] == "def durableReceipt(): return 17"
+    dense = await code_index_job.run_index_search(None, "durable receipt", strategy="dense")
+    assert dense["status"] == "error" and dense["degradation"] == ["vector_not_indexed"]
+
+    source.write_text("def durableReceipt(): return 29\n")
+    stale = await code_index_job.run_index_search(None, "durable receipt", strategy="sparse")
+    assert not stale["results"] and stale["withheld"][0]["status"] == "stale"
+
+    journal = default_journal()
+    directory = journal.path.parent / "keyword-index"
+    abandoned = "f" * 32
+    (directory / f"{abandoned}.sqlite3").touch()
+    index = WorkspaceCodeIndex(workspace, workspace, ())
+    with journal.transaction(write=True) as db:
+        db.execute("INSERT INTO code_index_keyword_staging VALUES (?, ?)",
+                   (index.collection_stream(request.collection), abandoned))
+    latest = await code_index_job.run_index_build(request)
+    assert latest["staging_reclaimed"] == 1 and not (directory / f"{abandoned}.sqlite3").exists()
+    pruned = await code_index_job.run_index_prune(None, collection="", keep=1, dry_run=False)
+    assert pruned["active_generation"] == latest["generation"] and pruned["status"] == "success"
+    assert not (directory / f"{original['generation']}.sqlite3").exists()
+    assert (directory / f"{latest['generation']}.sqlite3").is_file()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX local jobs")
+def test_keyword_only_background_cli_publishes_a_searchable_generation(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from wairu.cli.main import app
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.process_jobs import ProcessJobs
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    subprocess.run(["git", "init", "--quiet", str(workspace)], check=True)
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    config = tmp_path / "profile.toml"
+    config.write_text('[embedding]\nenabled=false\n[storage.vector]\ntype=""\n')
+    (workspace / "sample.py").write_text("def publishedIndex(): return 101\n")
+    runner = CliRunner()
+    launch = runner.invoke(app, ["--config", str(config), "index", "build", "--keyword-only", "--session", "owner"])
+    assert launch.exit_code == 0, launch.output
+    job = json.loads(launch.stdout)["job_id"]
+    jobs = ProcessJobs(default_journal(), workspace, "owner")
+    deadline = time.monotonic() + 25
+    while (row := jobs.inspect(job))["state"] in {"queued", "running", "stopping"} and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert row["returncode"] == 0, jobs.read(job, "stderr", 0, 8192)
+    result = runner.invoke(app, ["--config", str(config), "index", "search", "published index"])
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)
+    assert report["vector_index"] is False and report["retrieval_components"] == ["bm25"]
+    assert [hit["file_path"] for hit in report["results"]] == ["sample.py"]
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX local jobs")
 def test_background_index_can_be_observed_stopped_and_rebuilt(tmp_path):
     pytest.importorskip("chromadb")

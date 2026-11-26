@@ -6712,6 +6712,12 @@ Select `dense`, `hybrid`, or `auto` when you want to use configured retrieval.
 Dense and hybrid retrieval can call the configured embedding provider.
 Budgeted conversations fall back to the keyword index for embedding searches.
 
+Use `/index --keyword-only` or `wairu index build --keyword-only` to build a
+BM25 snapshot with local SQLite FTS5. Add `--foreground` to wait in the shell.
+The build publishes a generation with verified source coordinates. Hybrid
+search uses keyword results for that generation and reports its coverage.
+Use a regular build when you want vector retrieval as well.
+
 In AVUI, Enter inspects a match and Space adds its exact excerpt to the draft.
 Wairu rechecks the file revision and the exact excerpt against its recorded
 line and column range. A dependency hit also rechecks the imported files.

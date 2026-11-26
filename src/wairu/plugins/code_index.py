@@ -13,7 +13,7 @@ import stat
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from contextlib import ExitStack, asynccontextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -55,6 +55,12 @@ _COLLECTION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 _STAGING_SCHEMA = """CREATE TABLE IF NOT EXISTS code_index_staging (
     stream TEXT NOT NULL, generation TEXT NOT NULL, PRIMARY KEY (stream, generation)
 ) WITHOUT ROWID"""
+_KEYWORD_STAGING = "code_index_keyword_staging"
+_VECTOR_STAGING = "code_index_staging"
+_STAGING_SCHEMAS = {
+    _VECTOR_STAGING: _STAGING_SCHEMA,
+    _KEYWORD_STAGING: _STAGING_SCHEMA.replace(_VECTOR_STAGING, _KEYWORD_STAGING),
+}
 _PRUNED_SCHEMA = """CREATE TABLE IF NOT EXISTS code_index_pruned (
     stream TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (stream, seq)
 ) WITHOUT ROWID"""
@@ -117,10 +123,13 @@ class CodeGeneration:
     source_root: str
     chunks: int
     keyword_index: bool = False
+    vector_index: bool = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.generation, str) or not _GENERATION.fullmatch(self.generation):
             raise ValueError("Invalid code index generation")
+        if type(self.vector_index) is not bool or (not self.vector_index and self.keyword_index is not True):
+            raise ValueError("Invalid index generation capabilities")
 
     @property
     def physical_collection(self) -> str:
@@ -163,16 +172,16 @@ def _read_for_index(root: Path, path: Path) -> bytes | None:
     return _read_source(path)
 
 
-def _staged_generations(journal: SessionJournal, stream: str) -> list[str]:
+def _staged_generations(journal: SessionJournal, stream: str, table: str) -> list[str]:
     try:
         with journal.transaction() as db:
             if db.execute(
-                "SELECT 1 FROM sqlite_schema WHERE name = 'code_index_staging'"
+                "SELECT 1 FROM sqlite_schema WHERE name = ?", (table,),
             ).fetchone():
                 return [
                     row["generation"]
                     for row in db.execute(
-                        "SELECT generation FROM code_index_staging WHERE stream = ?",
+                        f"SELECT generation FROM {table} WHERE stream = ?",
                         (stream,),
                     )
                 ]
@@ -181,20 +190,20 @@ def _staged_generations(journal: SessionJournal, stream: str) -> list[str]:
     return []
 
 
-def _still_staged(journal: SessionJournal, stream: str, generation: str) -> bool:
+def _still_staged(journal: SessionJournal, stream: str, generation: str, table: str) -> bool:
     with journal.transaction() as db:
         return (
             db.execute(
-                "SELECT 1 FROM code_index_staging WHERE stream = ? AND generation = ?",
+                f"SELECT 1 FROM {table} WHERE stream = ? AND generation = ?",
                 (stream, generation),
             ).fetchone()
             is not None
         )
 
 
-def _retire_stage(db: sqlite3.Connection, stream: str, generation: str) -> None:
+def _retire_stage(db: sqlite3.Connection, stream: str, generation: str, table: str) -> None:
     db.execute(
-        "DELETE FROM code_index_staging WHERE stream = ? AND generation = ?",
+        f"DELETE FROM {table} WHERE stream = ? AND generation = ?",
         (stream, generation),
     )
 
@@ -348,6 +357,8 @@ class WorkspaceCodeIndex:
                 logger.debug("Could not list old code collections: %s", type(exc).__name__)
         for seq, generation in obsolete:
             row = {"generation": generation.generation}
+            if not generation.vector_index:
+                row["vector_index"] = False
             if not self._allowed(self.root / generation.source_root):
                 row["status"] = "outside_file_scope"
             elif dry_run:
@@ -390,13 +401,14 @@ class WorkspaceCodeIndex:
                     _drop_keyword_index(keyword_path)
                 except OSError:
                     return {"status": "keyword_deletion_failed"}
-                if present is None:
-                    return {"status": "vector_store_unavailable", "keyword_removed": removed}
-                visible = generation.physical_collection in present
-                if not visible and generation.chunks:
-                    return {"status": "vector_collection_not_visible", "keyword_removed": removed}
-                if visible and not await _delete_collection(api, generation.physical_collection):
-                    return {"status": "vector_deletion_unconfirmed", "keyword_removed": removed}
+                if generation.vector_index:
+                    if present is None:
+                        return {"status": "vector_store_unavailable", "keyword_removed": removed}
+                    visible = generation.physical_collection in present
+                    if not visible and generation.chunks:
+                        return {"status": "vector_collection_not_visible", "keyword_removed": removed}
+                    if visible and not await _delete_collection(api, generation.physical_collection):
+                        return {"status": "vector_deletion_unconfirmed", "keyword_removed": removed}
                 with journal.transaction(write=True) as db:
                     db.execute("INSERT INTO code_index_pruned VALUES (?, ?)", (stream, seq))
                 return {"status": "pruned", "keyword_removed": removed}
@@ -410,32 +422,35 @@ class WorkspaceCodeIndex:
         collection: str,
         api: Any,
     ) -> int:
-        staged = _staged_generations(journal, stream)
-        if not staged:
-            return 0
+        staged = _staged_generations(journal, stream, _VECTOR_STAGING) if api is not None else []
+        keyword_staged = _staged_generations(journal, stream, _KEYWORD_STAGING)
+        present = set()
         try:
-            present = set(await api.list_collections())
+            if staged:
+                present = set(await api.list_collections())
         except Exception as exc:
             logger.debug("Could not list unpublished code collections: %s", type(exc).__name__)
-            present = set()
         reclaimed = 0
-        for generation in staged:
+        stages = [(generation, _VECTOR_STAGING) for generation in staged]
+        stages.extend((generation, _KEYWORD_STAGING) for generation in keyword_staged)
+        for generation, table in stages:
             name = _physical_collection(generation)
             keyword_path = _keyword_path(journal, generation)
-            if name not in present and not keyword_path.is_file():
+            keyword_only = table == _KEYWORD_STAGING
+            if not keyword_only and name not in present and not keyword_path.is_file():
                 continue
             try:
                 with JournalWriter(
                     journal, str(self.root), collection, _CATEGORY, generation
                 ).claim():
-                    if not _still_staged(journal, stream, generation):
+                    if not _still_staged(journal, stream, generation, table):
                         # The builder may have published while storage was being listed.
                         continue
                     _drop_keyword_index(keyword_path)
                     # Absence may mean this process uses a different vector store.
-                    if name in present and await _delete_collection(api, name):
+                    if keyword_only or (name in present and await _delete_collection(api, name)):
                         with journal.transaction(write=True) as db:
-                            _retire_stage(db, stream, generation)
+                            _retire_stage(db, stream, generation, table)
                         reclaimed += 1
             except CoordinatorBusy:
                 continue
@@ -487,9 +502,11 @@ class WorkspaceCodeIndex:
         source_root = path.relative_to(self.root).as_posix()
         physical = _physical_collection(generation)
         keyword_path = _keyword_path(journal, generation)
+        keyword_only = api is None
+        table = _KEYWORD_STAGING if keyword_only else _VECTOR_STAGING
         with journal.transaction(write=True) as db:
-            db.execute(_STAGING_SCHEMA)
-            db.execute("INSERT INTO code_index_staging VALUES (?, ?)", (stream, generation))
+            db.execute(_STAGING_SCHEMAS[table])
+            db.execute(f"INSERT INTO {table} VALUES (?, ?)", (stream, generation))
         published = False
         report: dict[str, Any] = {
             "path": source_root,
@@ -500,48 +517,59 @@ class WorkspaceCodeIndex:
             try:
                 keyword = KeywordSnapshot.create(keyword_path)
             except KeywordIndexUnavailableError:
+                if keyword_only:
+                    return {**report, "status": "error", "error": "Keyword builds require SQLite FTS5"}
                 keyword = None
 
             async def store_keywords(chunks):
                 await asyncio.to_thread(keyword.add_chunks, chunks)
 
-            stats = await api.index_codebase(
-                str(path),
-                collection=physical,
-                config=config,
-                snapshot_reader=partial(_read_for_index, path),
-                snapshot_sink=store_keywords if keyword is not None else None,
-                progress_callback=progress,
-            )
+            if keyword_only:
+                from wairu.plugins.code_keyword_build import build_keyword_snapshot
+
+                counts = await build_keyword_snapshot(path, config, partial(_read_for_index, path), keyword, progress)
+                stored = counts["chunks_created"]
+            else:
+                stats = await api.index_codebase(
+                    str(path),
+                    collection=physical,
+                    config=config,
+                    snapshot_reader=partial(_read_for_index, path),
+                    snapshot_sink=store_keywords if keyword is not None else None,
+                    progress_callback=progress,
+                )
+                counts, stored = stats.to_dict(), stats.chunks_embedded
             report = {
-                **stats.to_dict(),
+                **counts,
                 **report,
-                "chunks_stored": stats.chunks_embedded,
+                "chunks_stored": stored,
                 "keyword_index": keyword is not None,
+                **({"vector_index": False} if keyword_only else {}),
             }
-            if stats.has_errors or stats.chunks_created != stats.chunks_embedded:
+            if not keyword_only and (stats.has_errors or stats.chunks_created != stored):
                 return {
                     **report,
                     "status": "error",
                     "error": "Index build did not acknowledge every chunk",
                 }
-            if stats.chunks_embedded:
+            if not keyword_only and stored:
                 info = await api.collection_info(physical)
-                if info.count != stats.chunks_embedded:
+                if info.count != stored:
                     return {
                         **report,
                         "status": "error",
                         "error": "Stored chunk count differs from the build",
                     }
-            if keyword is not None and keyword.count() != stats.chunks_embedded:
+            if keyword is not None and keyword.count() != stored:
                 return {
                     **report,
                     "status": "error",
                     "error": "Keyword chunk count differs from the build",
                 }
-            pointer = CodeGeneration(
-                generation, source_root, stats.chunks_embedded, keyword is not None
-            )
+            pointer = {"generation": generation, "source_root": source_root, "chunks": stored,
+                       "keyword_index": keyword is not None}
+            if keyword_only:
+                pointer["vector_index"] = False
             try:
                 with journal.transaction(write=True) as db:
                     journal.append_in_transaction(
@@ -553,9 +581,9 @@ class WorkspaceCodeIndex:
                         expected_tail=previous_tail,
                         command=generation,
                         kind="code-index.published",
-                        body=asdict(pointer),
+                        body=pointer,
                     )
-                    _retire_stage(db, stream, generation)
+                    _retire_stage(db, stream, generation, table)
             except JournalConflict:
                 _, active = self._active(journal, stream)
                 return {
@@ -567,11 +595,11 @@ class WorkspaceCodeIndex:
             published = True
             return {**report, "status": "success", "generation": generation}
         finally:
-            if not published and _still_staged(journal, stream, generation):
+            if not published and _still_staged(journal, stream, generation, table):
                 _drop_keyword_index(keyword_path)
-                if await _delete_collection(api, physical):
+                if keyword_only or await _delete_collection(api, physical):
                     with journal.transaction(write=True) as db:
-                        _retire_stage(db, stream, generation)
+                        _retire_stage(db, stream, generation, table)
 
     def _live_source_root(self, collection: str, target_path: str) -> Path:
         stream = self.collection_stream(collection)
@@ -824,6 +852,15 @@ class WorkspaceCodeIndex:
                 "error": "Indexed root is outside the permitted directories",
             }
         report["source_root"] = active.source_root
+        if not active.vector_index:
+            report["vector_index"] = False
+            if strategy not in ("sparse", "hybrid"):
+                return {
+                    **report, "status": "error", "degradation": ["vector_not_indexed"],
+                    "error": "This generation has only a keyword index. Use sparse search or rebuild with embeddings.",
+                }
+            if strategy == "hybrid":
+                report["degradation"].append("vector_not_indexed")
         if not active.chunks:
             return report
         limit = max(1, min(top_k, _MAX_HITS))
@@ -908,6 +945,10 @@ class WorkspaceCodeIndex:
             if not components:
                 degraded.append("sparse_unavailable")
             if strategy == "sparse":
+                if not components:
+                    report["status"] = "error"
+                return keywords
+            if not active.vector_index:
                 if not components:
                     report["status"] = "error"
                 return keywords

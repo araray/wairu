@@ -266,12 +266,14 @@ class SemantiscanPlugin(WairuPlugin):
 
     async def build_workspace_index(
         self, path: str, collection: str, *, progress: Callable[[int, int], None] | None = None,
+        keyword_only: bool = False,
     ) -> dict[str, Any]:
         """Rebuild the bound checkout using the session's storage and embedding adapters."""
         if self._workspace_index is None:
             raise ValueError("No workspace code index is bound.")
         return await self._workspace_index.build(
-            self._get_api(), path, collection, self._get_config_dict(), progress=progress,
+            None if keyword_only else self._get_api(),
+            path, collection, self._get_config_dict(), progress=progress,
         )
 
     async def prune_workspace_index(self, collection: str, *, keep: int, dry_run: bool) -> dict:

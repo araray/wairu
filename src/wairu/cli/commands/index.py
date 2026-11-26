@@ -33,6 +33,9 @@ def build(
     foreground: bool = typer.Option(
         False, "--foreground", help="Wait for the build and print its result."
     ),
+    keyword_only: bool = typer.Option(
+        False, "--keyword-only", help="Build a local BM25 generation without embeddings or vector storage."
+    ),
     timeout: int = typer.Option(
         1800, "--timeout", min=1, max=86400, help="Background time limit in seconds."
     ),
@@ -48,7 +51,9 @@ def build(
     )
 
     def launch():
-        request = prepare_index_request((ctx.obj or {}).get("config_path"), target, collection)
+        request = prepare_index_request(
+            (ctx.obj or {}).get("config_path"), target, collection, keyword_only=keyword_only,
+        )
         if foreground:
             return asyncio.run(run_index_build(request))
         return start_index_job(request, owner=session, timeout=timeout)
