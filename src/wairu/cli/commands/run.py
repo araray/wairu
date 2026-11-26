@@ -112,6 +112,7 @@ def run_command(
     continue_session: bool = False,
     resume_session: str | None = None,
     next_profile: bool = False,
+    effort: str | None = None,
 ) -> None:
     """
     Start Wairu in interactive REPL mode.
@@ -119,7 +120,8 @@ def run_command(
     Args:
         config: Path to configuration file
         provider: LLM provider override
-        model: Model override
+        model: Model ID or INSTANCE:MODEL override
+        effort: Explicit reasoning effort for a new direct Lite session
         session: Session ID to resume
         tui: Tri-state interface selector (F2 "Full"). ``True`` (``--tui``)
             launches the full-screen Textual app; ``False`` (``--no-tui``) uses
@@ -150,7 +152,7 @@ def run_command(
             raise ConfigurationError(
                 f"{selector} requires recorded Lite. Omit --no-record-turns and choose the Lite engine."
             )
-        if any(value is not None for value in (provider, model, persona, budget, pool)):
+        if any(value is not None for value in (provider, model, persona, budget, pool, effort)):
             raise ConfigurationError(
                 f"{selector} loads the saved conversation. Omit route, persona, and budget options."
             )
@@ -173,6 +175,21 @@ def run_command(
 
     if record_turns is False and resume_turn is not None:
         raise ConfigurationError("--no-record-turns conflicts with --resume-turn.")
+    from wairu.repl.route_picker import EFFORTS, parse_launch_model
+    from wairu.router import is_auto_model
+
+    if effort is not None:
+        effort = effort.casefold()
+        if effort not in ("default", *EFFORTS):
+            raise ConfigurationError(f"Choose --effort from default, {', '.join(EFFORTS)}.")
+        if is_auto_model(model) or resume_turn is not None or budget is not None or pool is not None:
+            raise ConfigurationError("--effort requires a new direct route. Choose the effort in a saved or budgeted route.")
+    try:
+        provider, model, qualified = parse_launch_model(config, provider, model)
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)) from None
+    # A provider-qualified model called 'auto' is still an exact model ID.
+    exact_launch = effort is not None or qualified
     # Use provided early_config or load fresh (for direct invocation without CLI)
     if early_config is None:
         early_config = _load_config_early(config)
@@ -222,6 +239,7 @@ def run_command(
                 persona=persona,
                 engine=engine,
                 launch_textual=launch_textual,
+                **({"launch_effort": effort or "default"} if exact_launch and resume_turn is None and budget is None else {}),
                 **({"launch_avui": True} if launch_avui else {}),
                 **({"record_turns": True} if record_turns else {}),
                 **({"resume_turn": resume_turn} if resume_turn else {}),
@@ -244,7 +262,7 @@ def run_command(
 
 
 async def _run_conversations(**options) -> None:
-    launch_route = {key: options.get(key) for key in ("provider", "model", "persona")}
+    launch_route = {key: options.get(key) for key in ("provider", "model", "persona", "launch_effort")}
     provider_keys = SessionProviderKeys()
     try:
         while True:
@@ -257,7 +275,7 @@ async def _run_conversations(**options) -> None:
             options.pop("fresh", None)
             options.update(session_id=selection.session_id, resume_turn=selection.turn_id, record_turns=True,
                            engine="lite", provider=None, model=None, persona=None, budget=None, pool=None,
-                           conversation_resume=True)
+                           launch_effort=None, conversation_resume=True)
             if selection.turn_id is None:
                 options.update(launch_route)
     finally:
@@ -288,6 +306,7 @@ async def _run_interactive(
     fresh: FreshConversation | None = None,
     provider_keys: SessionProviderKeys | None = None,
     conversation_resume: bool = False,
+    launch_effort: str | None = None,
 ) -> SessionSelection | FreshConversation | None:
     """
     Run the interactive session.
@@ -304,8 +323,9 @@ async def _run_interactive(
     if fresh is not None:
         provider, model, persona, engine = fresh.provider, fresh.model, fresh.persona, fresh.engine
         record_turns, budget, pool = fresh.record_turns, fresh.budget, fresh.pool
+        launch_effort = None
 
-    explicit_launch_route = provider is not None or model is not None
+    explicit_launch_route = provider is not None or model is not None or launch_effort is not None
     receipts = None
     if resume_turn:
         from wairu.sessions.coding_receipts import CodingReceipts
@@ -354,8 +374,8 @@ async def _run_interactive(
     # (never routed — same rule as `wairu fly`); the special value
     # `--model auto` instead opts in to routing for this session.
     router_enabled = fresh.router_enabled if fresh is not None else None
-    explicit_model = model is not None or provider is not None
-    if is_auto_model(model):
+    explicit_model = provider is not None or model is not None or launch_effort is not None
+    if launch_effort is None and is_auto_model(model):
         model = None
         explicit_model = False
         router_enabled = True
@@ -396,7 +416,7 @@ async def _run_interactive(
     # Display welcome banner with actual values. Skipped for the full-screen
     # app — it renders its own header, and a rich banner would flash then be
     # cleared when the alternate screen takes over.
-    display_after_initialize = startup_route is not None or restore_session_route
+    display_after_initialize = startup_route is not None or restore_session_route or launch_effort is not None
     if not display_after_initialize and not (launch_textual or launch_avui):
         display_welcome(
             version=__version__,
@@ -408,10 +428,11 @@ async def _run_interactive(
     # Initialize REPL session.
     # Pass the effective (resolved) provider/model so the session always has
     # the correct values even when no CLI overrides were given.
+    provider_default_model = launch_effort is not None and provider is not None and model is None
     repl_session = REPLSession(
         config_path=config,
         provider=None if pool else (effective_provider if effective_provider != "default" else provider),
-        model=None if pool else (effective_model if effective_model != "default" else model),
+        model=None if pool or provider_default_model else (effective_model if effective_model != "default" else model),
         session_id=session_id,
         enable_tui=enable_tui,
         explicit_model=explicit_model,
@@ -419,6 +440,7 @@ async def _run_interactive(
         persona=persona,
         engine=engine,
         provider_keys=provider_keys,
+        **({"launch_effort": launch_effort} if launch_effort is not None else {}),
         **({"restore_session_route": True} if restore_session_route else {}),
         **({"startup_route": startup_route} if startup_route else {}),
         **({"record_turns": True} if record_turns else {}),

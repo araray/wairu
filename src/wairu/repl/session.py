@@ -238,6 +238,7 @@ class REPLSession:
         startup_route: Optional["StartupRoute"] = None,
         provider_keys: SessionProviderKeys | None = None,
         restore_session_route: bool = False,
+        launch_effort: str | None = None,
     ):
         from wairu.repl.recovery import TurnRecovery
 
@@ -255,6 +256,7 @@ class REPLSession:
         self.reasoning_effort: str | None = saved_route.get("effort")
         self.listed_effort_required = saved_route.get("listed_effort") is True
         self._startup_route = startup_route
+        self._launch_effort = launch_effort
         self._restore_session_route = restore_session_route
         self.startup_route_notice = ""
         # F5 smart router: built in initialize() from [wairu.router] +
@@ -3421,6 +3423,17 @@ class REPLSession:
             if reason is None:
                 return
             self.startup_route_notice = f"Using the configured startup route. {reason}"
+
+        if self._launch_effort is not None:
+            from wairu.repl.startup_route import apply_exact_launch_route
+
+            if self.provider:
+                problem = await apply_exact_launch_route(self, self.provider, self.model, self._launch_effort)
+            else:
+                problem = "Choose a provider with --provider or /model."
+            if problem:
+                self.startup_route_notice = f"Could not use the requested launch route. {problem}"
+            return
 
         try:
             self._llmcore = await self._build_route_client(self.provider, self.model)

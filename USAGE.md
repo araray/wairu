@@ -4246,6 +4246,20 @@ saved turn uses the effort from its original admission.
 /effort default
 ```
 
+You can select the same route before opening the terminal:
+
+```bash
+wairu-next --model deepseek:deepseek-v4-flash --effort max
+wairu run --model openrouter:thinkingmachines/inkling-2-mini
+```
+
+`--model INSTANCE:MODEL` leaves slashes in the model ID intact. An explicit
+`--effort` applies to a new direct Lite conversation. For native OpenRouter
+models whose bundled metadata doesn't cover the selected effort, startup
+checks the provider's model listing before accepting the route. If validation
+fails, the terminal explains why and lets you choose another route. Headless
+`wairu -p` also accepts `--model INSTANCE:MODEL`.
+
 These switches apply to the current conversation. `/model ... --effort LEVEL`
 selects an explicit supported effort in Lite. Wairu remembers explicit route
 choices and the `/model auto` setting for that conversation in the same

@@ -11,14 +11,16 @@ from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
 from wairu.config import get_user_config_path
-from wairu.repl.model_catalog import MODEL_ID, discovered_efforts, provider_config_scope
+from wairu.repl.model_catalog import MODEL_ID, discovered_efforts, provider_config_scope, refresh_catalogs
 from wairu.repl.route_picker import (
     _INSTANCE,
     EFFORTS,
     RouteChoice,
+    _adapter,
     _effort_unavailable,
     _validate_route,
     current_route,
+    effort_choices,
     route_request,
 )
 from wairu.sessions.journal import UninitializedJournal, default_journal
@@ -172,20 +174,41 @@ async def startup_route_command(session, tokens) -> str:
 async def apply_startup_route(session, saved: StartupRoute) -> str | None:
     """Use a validated exact route, or return a diagnostic before the configured fallback."""
     route = saved.choice
-    listed_effort = saved.listed_effort
-    if route.effort is not None and (reason := _effort_unavailable(session)):
+    return await apply_exact_launch_route(
+        session, route.provider, route.model, route.effort, scope=saved.scope, listed_effort=saved.listed_effort,
+    )
+
+
+async def apply_exact_launch_route(
+    session, provider: str, model: str | None, effort: str | None, *, scope=None, listed_effort=False,
+) -> str | None:
+    """Open and validate the exact launch route before publishing its client."""
+    if effort not in (None, "default") and (reason := _effort_unavailable(session)):
         return reason
     try:
-        client = await session._build_route_client(route.provider, route.model)
+        client = await session._build_route_client(provider, model)
     except Exception:
-        return "The saved provider could not initialize. Check /auth or choose another route."
+        return "The selected provider could not initialize. Check /auth or choose another route."
     try:
-        if provider_config_scope(client, route.provider) != saved.scope:
+        if scope is not None and provider_config_scope(client, provider) != scope:
             return "The saved provider configuration changed. Select the route and save it again."
-        _validate_route(session, client, route, route.provider, route.model, "default" if listed_effort else route.effort)
+        previous = RouteChoice(provider, model or "default")
+        route = _validate_route(session, client, previous, provider, model, "default")
+        model = route.model
+        if scope is None and effort not in (None, "default"):
+            instance = client.get_provider(provider)
+            if (_adapter(instance) == "openrouter" and "reasoning_effort" in instance.get_supported_parameters(model)
+                    and effort not in effort_choices(session, provider, model, draft_client=client)):
+                [result] = await refresh_catalogs(session, provider, client=client)
+                if result.problem:
+                    return result.problem
+                listed_effort = effort in (discovered_efforts(session, provider, model, client) or ())
+        if effort not in (None, "default") and (scope is None or not listed_effort):
+            route = _validate_route(session, client, previous, provider, model, effort)
         if listed_effort:
-            route_request(client, route.provider, route.model, route.effort, listed_effort=True)
-        session.provider, session.model, session.reasoning_effort = route.provider, route.model, route.effort
+            route_request(client, provider, model, effort, listed_effort=True)
+        session.provider, session.model = provider, model
+        session.reasoning_effort = effort if listed_effort else route.effort
         session.manual_route = True
         session.listed_effort_required = listed_effort
         session._explicit_model = True
@@ -193,7 +216,7 @@ async def apply_startup_route(session, saved: StartupRoute) -> str | None:
     except ValueError as exc:
         return str(exc)
     except Exception:
-        return "The saved route could not be validated with the configured provider."
+        return "The selected route could not be validated with the configured provider."
     finally:
         if session._llmcore is not client:
             with suppress(Exception):

@@ -39,6 +39,16 @@ class TestCLIBasic:
         assert result.exit_code == 0
         assert "interactive" in result.stdout.lower() or "repl" in result.stdout.lower()
 
+    def test_qualified_model_keeps_adapter_namespace_and_tags(self, monkeypatch):
+        from wairu.repl.route_picker import parse_launch_model
+
+        monkeypatch.setattr("wairu.credentials.configured_providers", lambda session: {"openrouter": {}, "ollama": {}})
+        assert parse_launch_model(None, None, "openrouter:team/model") == ("openrouter", "team/model", True)
+        assert parse_launch_model(None, "ollama", "llama3:8b") == ("ollama", "llama3:8b", False)
+        assert parse_launch_model(None, "openrouter", "ollama/model") == ("openrouter", "ollama/model", False)
+        with pytest.raises(ValueError, match="different provider instances"):
+            parse_launch_model(None, "ollama", "openrouter:team/model")
+
     def test_fly_help(self):
         """Test fly command help."""
         result = runner.invoke(app, ["fly", "--help"])

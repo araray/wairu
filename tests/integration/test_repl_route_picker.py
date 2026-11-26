@@ -666,7 +666,20 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
         finally:
             await fresh.cleanup()
 
-    assert not fake.failures and len(fake.requests) == (5 if record else 4)
+        before, before_list = len(fake.requests), len(catalog_requests)
+        launched = REPLSession(config_path=config, provider="openrouter", model=model, enable_tui=False,
+                               record_turns=record, launch_effort="high")
+        try:
+            await launched.initialize()
+            assert launched.listed_effort_required and launched.reasoning_effort == "high"
+            assert len(catalog_requests) == before_list + 1 and len(fake.requests) == before
+            assert await launched._chat("Verify the selected launch route.")
+            [request] = fake.requests[before:]
+            assert request["body"]["model"] == model and request["body"]["reasoning_effort"] == "high"
+        finally:
+            await launched.cleanup()
+
+    assert not fake.failures and len(fake.requests) == (6 if record else 5)
 
 
 @pytest.mark.parametrize(("provider", "env_name", "separator", "model"), [

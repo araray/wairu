@@ -188,6 +188,13 @@ def print_command(
     if pool is not None and (not budget or not pool.strip() or provider is not None or model is not None):
         print("Error: --pool requires --budget and selects the route for this recorded turn", file=sys.stderr)
         return EXIT_FATAL
+    from wairu.repl.route_picker import parse_launch_model
+
+    try:
+        provider, model, _ = parse_launch_model(config, provider, model)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_FATAL
     resolved_prompt = _resolve_prompt(prompt) if resume_turn is None else ""
     if resume_turn is None and not resolved_prompt.strip():
         print("Error: empty prompt", file=sys.stderr)

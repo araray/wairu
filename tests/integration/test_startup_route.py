@@ -1,6 +1,7 @@
 """Save an operator route in AVUI and use it in a fresh CLI process."""
 
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -14,10 +15,12 @@ from wairu.repl.route_picker import RouteChoice
 from wairu.sessions.journal import SessionJournal
 
 
-@pytest.mark.parametrize("provider", ["deepseek", "openai"], ids=["explicit-route", "degraded-with-exported-key"])
-def test_installed_next_defaults_to_recorded_avui_and_reopens_the_conversation(tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("entry_name,provider", [
+    ("wairu-next", "deepseek"), ("wairu", "deepseek"), ("wairu-next", "openai"),
+], ids=["next-exact-route", "run-exact-route", "degraded-with-exported-key"])
+def test_installed_next_defaults_to_recorded_avui_and_reopens_the_conversation(tmp_path, monkeypatch, entry_name, provider):
     pytest.importorskip("avui")
-    entry = Path(sys.executable).with_name("wairu-next")
+    entry = Path(sys.executable).with_name(entry_name)
     if not entry.is_file():
         pytest.skip("Requires a Wairu package installed with its NEXT entry point")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -28,13 +31,14 @@ def test_installed_next_defaults_to_recorded_avui_and_reopens_the_conversation(t
         env, _ = replacement.configure("wairu", tmp_path, base)
         env.update(TERM="xterm-256color", WAIRU_NEXT_FIXTURE_KEY=replacement.KEY)
         profile = tmp_path / "wairu.toml"
-        model = "deepseek-chat"
+        model = "deepseek-v4-flash"
         profile.write_text(
             profile.read_text().replace(f'api_key="{replacement.KEY}"', 'api_key_env_var="WAIRU_NEXT_FIXTURE_KEY"')
             + '\n[wairu.interactive]\ntui=false\nrecord_turns=false\n'
         )
         call = [str(entry), "--config", str(profile)]
-        launch = [*call, "--provider", "deepseek", "--model", model]
+        run_flags = ["run", "--record-turns", "--tui-backend", "avui"] if entry_name == "wairu" else []
+        launch = [*call, *run_flags, "--model", f"deepseek:{model}", "--effort", "max"]
         if provider == "openai":
             model = "gpt-6-luna"
             profile = Path(env["XDG_CONFIG_HOME"]) / "wairu/config.toml"
@@ -64,17 +68,39 @@ def test_installed_next_defaults_to_recorded_avui_and_reopens_the_conversation(t
         closed = [event["body"] for event in journal.replay(str(tmp_path), "coding", turn["id"])
                   if event["kind"] == "turn.closed"]
         assert len(closed) == 1 and closed[0]["response"] == "Wairu route verified."
-        with Peer([*call, "--continue"], env, tmp_path, 65, tmp_path / "next-reopen.log") as peer:
+        with Peer([*call, *run_flags, "--continue"], env, tmp_path, 65, tmp_path / "next-reopen.log") as peer:
             peer.terminal(b"Wairu route verified.")
             peer.send(b"/model show\r")
             peer.terminal(f"{provider}:{model}".encode())
+            if provider == "deepseek":
+                peer.terminal(b"effort max")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 
     [request] = fixture.requests
     assert request["body"]["model"] == model
+    if provider == "deepseek":
+        assert request["body"]["reasoning_effort"] == "max"
     assert not fixture.failures and profile.read_bytes() == original
     assert replacement.KEY.encode() not in (tmp_path / "next.log").read_bytes()
+
+
+def test_headless_qualified_model_uses_the_named_instance_and_keeps_the_namespace(tmp_path):
+    fixture = Script()
+    with replacement.serve(fixture) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        profile = tmp_path / "wairu.toml"
+        profile.write_text(profile.read_text().replace('[providers.deepseek]', '[providers.alt]\ntype="deepseek"'))
+        command = [sys.executable, "-m", "wairu.cli.main", "--config", str(profile), "-p", "Reply with the fixture answer."]
+        result = subprocess.run(
+            [*command, "--model", "alt:example-team/a-model"], cwd=tmp_path, env=env,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "Wairu route verified." in result.stdout
+
+    [request] = fixture.requests
+    assert request["body"]["model"] == "example-team/a-model" and not fixture.failures
 
 
 def test_startup_route_is_scoped_to_the_config_profile_and_can_be_cleared(tmp_path, monkeypatch):

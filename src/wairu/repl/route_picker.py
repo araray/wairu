@@ -275,6 +275,24 @@ def parse_model_reference(session, reference: str) -> tuple[str | None, str]:
     return provider, model
 
 
+def parse_launch_model(config_path, provider: str | None, model: str | None) -> tuple[str | None, str | None, bool]:
+    """Resolve a configured instance prefix while preserving an adapter's slash IDs and tags."""
+    from types import SimpleNamespace
+
+    from wairu.credentials import configured_providers, provider_instance_name
+
+    if model is not None and ":" in model:
+        prefix, _, reference = model.partition(":")
+        instance = provider_instance_name(prefix)
+        if instance and instance in configured_providers(SimpleNamespace(config_path=config_path)):
+            if provider is not None and provider_instance_name(provider) != instance:
+                raise ValueError("--provider and --model select different provider instances.")
+            if not MODEL_ID.fullmatch(reference):
+                raise ValueError("Use --model INSTANCE:MODEL with a valid model ID.")
+            return instance, reference, True
+    return provider, model, False
+
+
 async def apply_route(session, *, provider: str | None = None, model: str | None = None,
                       effort: str | None = None, default_model: bool = False, draft_client=None) -> RouteChoice:
     """Validate all selection fields before mutating the session."""
