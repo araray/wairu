@@ -452,7 +452,10 @@ async def test_usage_last_attributes_legacy_steps_to_the_bound_storage_and_curre
     monkeypatch.setenv("HOME", str(tmp_path))
     journal = default_journal()
     older = CodingReceipts(journal, str(tmp_path), parent="owner")
-    await older.open_interactive(llmcore_session_id="older-history")
+    await older.open_interactive(
+        llmcore_session_id="older-history", provider="gateway", model="org/older:1",
+        options={"manual_route": True, "provider": "gateway", "model": "org/older:1", "effort": "high"},
+    )
     await older.add("turn.closed", "", response="Done")
     turn = CodingReceipts(journal, str(tmp_path), parent="owner")
     await turn.open_interactive(llmcore_session_id="original-history")
@@ -478,6 +481,7 @@ async def test_usage_last_attributes_legacy_steps_to_the_bound_storage_and_curre
     assert rows["Model requests"] == "2 recorded · 1 settled · 1 not sent"
     historical = dict(await usage_rows(session(client), f"turn {older.id}"))
     assert older.id in historical["Recorded turn"]
+    assert historical["Recorded route"] == "gateway:org/older:1 · effort high"
     assert historical["Saved model steps"] == "No settled model usage observed yet"
     selected = dict(await usage_rows(session(client), f"turn {turn.id}"))
     assert selected["Recorded input / output"] == rows["Recorded input / output"]

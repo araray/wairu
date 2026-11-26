@@ -174,6 +174,7 @@ def _read_turn_usage(journal, workspace, parent, turn_id):
                     tools.extend((tool, call) for call in calls)
             return {
                 "turn_id": turn.id, "through_seq": turn.tail, "phase": describe_recovery_phase(snapshot),
+                "recorded_route": snapshot.get("recorded_route"),
                 "session_id": turn.opened.get("llmcore_session_id"), "parent_session": row["parent"],
                 "steps": list(_model_steps(db, turn)),
                 "model_requests": requests,

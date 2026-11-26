@@ -44,18 +44,23 @@ def recorded_turn_route(turn: CodingReceipts) -> dict[str, str]:
     if turn.pool_name:
         return {"pool": turn.pool_name}
     if budget_route := turn.opened.get("budget_route"):
-        from wairu.sessions.swarm_routes import split_route
+        from wairu.sessions.swarm_routes import split_worker_route
 
-        provider, model = split_route(budget_route["grant"])
-        return {"provider": provider, "model": model}
-    if saved := turn.opened.get("headless_route"):
+        provider, model, effort = split_worker_route(budget_route["grant"])
+        choice = {"provider": provider, "model": model, "effort": effort}
+    elif saved := turn.opened.get("headless_route"):
         choice = saved["choice"]
-        return {"provider": choice["provider"], "model": choice["model"]}
-    if not turn.interactive:
+    elif turn.interactive:
+        options = turn.opened.get("options") or {}
+        choice = {
+            "provider": options.get("provider") or turn.opened.get("provider"),
+            "model": options.get("model") or turn.opened.get("model"),
+            "effort": options.get("effort"),
+        }
+    else:
         return {}
-    options = turn.opened.get("options") or {}
-    return {key: value for key in ("provider", "model")
-            if isinstance(value := options.get(key) or turn.opened.get(key), str) and value}
+    return {key: value for key in ("provider", "model", "effort")
+            if isinstance(value := choice.get(key), str) and value}
 
 
 def turn_recovery_in(db, turn, *, live, include_spending=True):
@@ -196,6 +201,17 @@ def _tool_text(value):
     return "".join(char if char.isprintable() else " " for char in value[:100])
 
 
+def recorded_route_row(route: dict[str, str]) -> tuple[str, str]:
+    if pool := route.get("pool"):
+        return "Recorded pool", _tool_text(pool)
+    selection = _tool_text(route["provider"])
+    if model := route.get("model"):
+        selection += f":{_tool_text(model)}"
+    if effort := route.get("effort"):
+        selection += f" · effort {_tool_text(effort)}"
+    return "Recorded route", selection
+
+
 def format_turn_recovery(snapshot, *, surface, can_authorize=False):
     """Render receipt coordinates and the actions available in this client."""
     ident, at = snapshot["turn_id"], snapshot["through_seq"]
@@ -203,13 +219,8 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
     live = snapshot.get("coordinator_active")
     lines = [f"Turn {ident} · review through #{at}", describe_recovery_phase(snapshot)]
     if route := snapshot.get("recorded_route"):
-        if pool := route.get("pool"):
-            lines.append(f"Recorded pool · {_tool_text(pool)}")
-        else:
-            selection = _tool_text(route["provider"])
-            if model := route.get("model"):
-                selection += f":{_tool_text(model)}"
-            lines.append(f"Recorded route · {selection}")
+        label, value = recorded_route_row(route)
+        lines.append(f"{label} · {value}")
     if requirement := snapshot.get("credential_required"):
         detail = f"API key required for {_tool_text(requirement['provider'])}"
         if requirement["provider"] != snapshot.get("recorded_route", {}).get("provider"):

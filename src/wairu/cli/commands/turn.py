@@ -121,7 +121,10 @@ def turn_usage(turn_id: str, json_output: bool = typer.Option(False, "--json")) 
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     if json_output:
-        fields = ("turn_id", "through_seq", "phase", "model_requests", "steps", "tools", "budget_id", "spending")
+        fields = (
+            "turn_id", "through_seq", "phase", "recorded_route", "model_requests",
+            "steps", "tools", "budget_id", "spending",
+        )
         payload = {key: report[key] for key in fields}
         payload["rows"] = [{"metric": label, "value": value} for label, value in rows]
         typer.echo(json.dumps(payload, ensure_ascii=False))

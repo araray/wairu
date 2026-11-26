@@ -4622,6 +4622,8 @@ From the shell, `wairu turn usage TURN_ID [--json]` reads that turn's journal
 in the current workspace, including headless turns, without initializing a
 provider client. The shell report marks legacy usage as incomplete when its
 token counts only exist in llmcore history.
+These views show the route admitted for the saved turn, including explicit
+reasoning effort. Pending-turn `/status` and `/recovery` show the same route.
 `/usage last` and pending-turn `/status` also count the model requests Wairu
 recorded. The count distinguishes settled replies, known pre-send stops,
 rate limits and unconfirmed replies. An unanswered request stays visible

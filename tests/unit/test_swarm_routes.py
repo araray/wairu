@@ -41,6 +41,12 @@ def test_worker_effort_is_pinned_with_the_configured_target():
     }
     with pytest.raises(ValueError, match="supported .*effort"):
         MemberRoute("gateway/team/model?effort=high&temperature=1", "deepseek", "gateway")
+    from wairu.sessions.turn_recovery import recorded_route_row, recorded_turn_route
+
+    turn = SimpleNamespace(pool_name=None, opened={"budget_route": route.record()})
+    recorded = recorded_turn_route(turn)
+    assert recorded == {"provider": "gateway", "model": "team/model:tag", "effort": "high"}
+    assert recorded_route_row(recorded) == ("Recorded route", "gateway:team/model:tag · effort high")
 
 
 def test_selected_retry_routes_preserve_legacy_bootstrap_order():

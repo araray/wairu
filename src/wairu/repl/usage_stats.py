@@ -375,7 +375,7 @@ def _read_recorded_provider_state(journal, workspace, parent, turn_id):
     from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
     from wairu.sessions.recorded_provider import format_route_outcome
     from wairu.sessions.swarm_scheduling import RouteScheduler
-    from wairu.sessions.turn_recovery import describe_recovery_phase, turn_recovery_in
+    from wairu.sessions.turn_recovery import describe_recovery_phase, recorded_route_row, turn_recovery_in
     from wairu.sessions.turn_usage import model_request_counts, pending_saved_reply
 
     with journal.transaction() as db:
@@ -388,6 +388,8 @@ def _read_recorded_provider_state(journal, workspace, parent, turn_id):
         turn.load_in(db)
         snapshot = turn_recovery_in(db, turn, live=live)
         rows = _turn_spending_rows(turn.budget_id, snapshot.get("spending"))
+        if route := snapshot.get("recorded_route"):
+            rows.insert(0, recorded_route_row(route))
         counts = model_request_counts(db, turn, snapshot)
         if capacity:
             return capacity, None, None, None, rows, counts, None
@@ -847,6 +849,7 @@ async def _last_turn_usage_rows(session, *, turn_id: str | None = None, explicit
 
 
 async def recorded_turn_usage_rows(report, journal, workspace, *, client=None, title="Recorded turn") -> Rows:
+    from wairu.sessions.turn_recovery import recorded_route_row
     from wairu.sessions.turn_usage import read_pending_model_usage
 
     parent = report["parent_session"]
@@ -863,6 +866,8 @@ async def recorded_turn_usage_rows(report, journal, workspace, *, client=None, t
         else:
             calls.append(by_id.pop(step["assistant_id"], None) or _Call.from_record({}, None, source="unavailable"))
     rows = [(title, f"{report['turn_id']} · #{report['through_seq']} · {report['phase']}")]
+    if route := report["recorded_route"]:
+        rows.append(recorded_route_row(route))
     counts = report["model_requests"].copy()
     reply = await read_pending_model_usage(client, journal, workspace, parent, report["pending_reply"])
     if reply:
