@@ -4368,8 +4368,9 @@ model IDs for the current profile and gateway in the private local journal.
 The picker labels a restored list and shows when it was fetched. You can also
 see that date with `/status providers INSTANCE`. If a refresh fails, the last
 matching listing remains available. Listings fetched with a session-only key
-last until you exit Wairu. Refresh leaves the active route alone and does not
-send a chat request.
+last until you exit Wairu. A credential change clears the previous listing and
+discards any outstanding refresh under that credential. When refreshes overlap,
+the most recent request can update the inventory.
 
 For a loaded vLLM gateway, including one being selected in `/model`, refresh
 also gives llmcore the context window reported for each served model. Use

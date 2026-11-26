@@ -1,8 +1,10 @@
 """Completion, focused help and the credential input boundary."""
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
 from prompt_toolkit.document import Document
 from prompt_toolkit.history import FileHistory
 
@@ -37,6 +39,46 @@ def test_saved_catalog_is_advisory_profile_data_and_credential_changes_fence_old
     assert write_saved_catalog(profile, "example", 2, snapshot)
     assert not read_saved_catalogs(profile, scopes)
     assert read_saved_catalogs(other, scopes)
+
+
+@pytest.mark.parametrize("invalidate", [False, True])
+async def test_late_model_list_cannot_replace_newer_state(tmp_path, monkeypatch, invalidate):
+    from wairu import credentials
+    from wairu.repl import model_catalog
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(credentials, "credential_states", lambda _: {"gateway": "environment"})
+    client = SimpleNamespace(config={"providers": {"gateway": {"type": "openai"}}})
+    profile = cache_profile(tmp_path / "wairu.toml")
+    session = SimpleNamespace(_llmcore=client, _model_catalogs={}, _catalog_cache_profile=profile)
+    fetching = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def fetch(*args, **kwargs):
+        if fetching.is_set():
+            return {"current-model": ("low",)}
+        fetching.set()
+        await finish.wait()
+        return {"old-model": ("high",)}
+
+    monkeypatch.setattr(model_catalog, "_fetch", fetch)
+    older = asyncio.create_task(model_catalog.refresh_catalogs(session, "gateway"))
+    try:
+        await asyncio.wait_for(fetching.wait(), timeout=3)
+        if invalidate:
+            await model_catalog.invalidate_catalog(session, "gateway")
+        else:
+            [latest] = await model_catalog.refresh_catalogs(session, "gateway")
+            assert latest.count == 1 and not latest.problem
+    finally:
+        finish.set()
+        [discarded] = await older
+    assert "superseded" in discarded.problem
+    expected = set() if invalidate else {"current-model"}
+    assert model_catalog.discovered_models(session, "gateway") == expected
+    scopes = {"gateway": model_catalog.provider_config_scope(client, "gateway")}
+    saved = read_saved_catalogs(profile, scopes)
+    assert {model for snapshot in saved.values() for model in snapshot.ids} == expected
 
 
 async def test_registry_drives_help_and_alias_completion(capsys):

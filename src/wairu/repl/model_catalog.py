@@ -140,12 +140,21 @@ def discovered_efforts(session, name, model, client=None) -> tuple[str, ...] | N
     return snapshot.models.get(model) if snapshot is not None and not snapshot.saved else None
 
 
+def _catalog_refresh_starts(session) -> dict[str, int]:
+    starts = getattr(session, "_catalog_refresh_starts", None)
+    if starts is None:
+        starts = session._catalog_refresh_starts = {}
+    return starts
+
+
 async def invalidate_catalog(session, name):
+    invalidated_ns = time.time_ns()
+    _catalog_refresh_starts(session)[name] = invalidated_ns
     catalogs = getattr(session, "_model_catalogs", None)
     if catalogs is not None:
         catalogs.pop(name, None)
     if profile := getattr(session, "_catalog_cache_profile", None):
-        await asyncio.to_thread(write_saved_catalog, profile, name, time.time_ns(), None)
+        await asyncio.to_thread(write_saved_catalog, profile, name, invalidated_ns, None)
 
 
 def _catalog_config(session, client):
@@ -290,6 +299,7 @@ async def refresh_catalogs(session, name: str | None = None, *, client=None) -> 
     states = await asyncio.to_thread(credential_states, session)
     batches = asyncio.Semaphore(_PARALLEL_DISCOVERIES)
     catalogs = session._model_catalogs
+    starts = _catalog_refresh_starts(session)
     profile = getattr(session, "_catalog_cache_profile", None)
 
     async def refresh(provider):
@@ -298,7 +308,13 @@ async def refresh_catalogs(session, name: str | None = None, *, client=None) -> 
             return CatalogRefresh(provider, problem="Live catalog is unavailable for this adapter. Bundled models are still available.")
         if states.get(provider) in NEEDS_PROVIDER_KEY:
             return CatalogRefresh(provider, problem=f"Credentials required. Use /auth add {provider} or /auth session {provider}.")
+        superseded = CatalogRefresh(provider, problem="A newer refresh or credential change superseded this listing.")
+        if starts.get(provider, 0) > started_ns:
+            return superseded
+        starts[provider] = started_ns
         async with batches:
+            if starts[provider] != started_ns:
+                return superseded
             scope = _catalog_scope(provider, settings)
             try:
                 models = await _fetch(provider, settings, client=client,
@@ -307,6 +323,8 @@ async def refresh_catalogs(session, name: str | None = None, *, client=None) -> 
                 return CatalogRefresh(provider, problem="Model listing timed out.")
             except Exception as exc:
                 return CatalogRefresh(provider, problem=_listing_problem(exc))
+        if starts[provider] != started_ns:
+            return superseded
         previous = catalogs.get(provider)
         old_models = previous.models.keys() if previous is not None and previous.scope == scope else set()
         observed_at = int(time.time())
@@ -316,6 +334,8 @@ async def refresh_catalogs(session, name: str | None = None, *, client=None) -> 
             saved = SavedCatalog(scope, observed_at, tuple(models))
             if not await asyncio.to_thread(write_saved_catalog, profile, provider, started_ns, saved):
                 note = "Listing available for this run"
+            if starts[provider] != started_ns:
+                return superseded
         return CatalogRefresh(provider, len(models), len(models.keys() - old_models), len(old_models - models.keys()), note=note)
 
     names = [name] if name is not None else [
