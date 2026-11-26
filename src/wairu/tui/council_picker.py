@@ -35,8 +35,11 @@ from wairu.cli.commands.council import (
     swarm_evidence_rows,
 )
 from wairu.host.job_access import plain_output
-from wairu.repl.model_catalog import discovered_models, refresh_catalogs
-from wairu.repl.route_picker import close_provider_draft, prepare_provider_selection, provider_choices, route_candidates
+from wairu.repl.model_catalog import discovered_models, provider_config_scope, refresh_catalogs, session_provider_scope
+from wairu.repl.route_picker import (
+    close_provider_draft, detached_route_choice, prepare_provider_selection, provider_choices, route_candidates,
+)
+from wairu.repl.startup_route import read_named_routes
 from wairu.sessions.council import TEXT_COUNCIL_TYPES, Seat, parse_seats
 from wairu.sessions.council_blind import bind_swarm_budget, completed_finding, freeze_blind_swarm
 from wairu.sessions.council_decision import METHODS, council_quorum, format_quorum, method_rounds, validate_method_inputs
@@ -46,7 +49,7 @@ from wairu.sessions.council_sources import freeze_evidence, scan_evidence_in_thr
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.spending import BudgetLedger, format_budget_choice, format_usd
 from wairu.sessions.swarm_reads import inspect_read_evidence, read_confirmation_label, read_receipts
-from wairu.sessions.swarm_routes import guarded_pool_names
+from wairu.sessions.swarm_routes import guarded_pool_names, worker_grant
 from wairu.sessions.swarm_view import (
     SWARM_BATCH_PAGE_SIZE,
     parse_worker_result_selector,
@@ -91,6 +94,7 @@ class CouncilPicker:
         self.return_to = return_to
         self.selected = None
         self.seats = []
+        self.saved_seat_routes = {}
         self.roles = {}
         self.moderator = None
         self.method = None
@@ -142,6 +146,7 @@ class CouncilPicker:
         self.knowledge = prior.knowledge
         self.minimum_votes, self.required_seats = prior.minimum_votes, set(prior.required_seats)
         self.seats, self.rounds, self.moderator = list(prior.seats), prior.rounds, prior.moderator
+        self.saved_seat_routes = dict(prior.saved_seat_routes)
         self.cite_reads = list(prior.cite_reads)
         self.finding_batch, self.findings = prior.finding_batch, dict(prior.findings)
         self.finding_budget = prior.finding_budget
@@ -354,6 +359,7 @@ class CouncilPicker:
         self.rounds = n
         if n == 1:
             self.moderator = None
+            self.saved_seat_routes.pop(None, None)
             if self.order == "facilitator":
                 self.order = "fixed"
         self.custom()
@@ -364,6 +370,7 @@ class CouncilPicker:
         def remove():
             self.roles.pop(seat.name, None)
             self.required_seats.discard(seat.name)
+            self.saved_seat_routes.pop(seat.name, None)
             self.seats.pop(index)
             self.custom()
 
@@ -430,11 +437,12 @@ class CouncilPicker:
         try:
             await self.close_draft()
             choices = await provider_choices(self.session)
-            self._provider_menu(choices, moderator, index)
+            saved = await asyncio.to_thread(read_named_routes, self.session.config_path)
+            self._provider_menu(choices, moderator, index, saved)
         except ValueError as exc:
             self.hint.set_text(str(exc))
 
-    def _provider_menu(self, rows, moderator, index):
+    def _provider_menu(self, rows, moderator, index, saved):
         choices = [
             (str(row), partial(self.select_provider, row.name, moderator, index))
             for row in rows
@@ -446,10 +454,13 @@ class CouncilPicker:
                 ))
                 for name in guarded_pool_names(self.llm)
             )
+        if saved:
+            choices.append(("Saved routes", partial(self.saved_routes, saved, moderator, index)))
         if moderator and self.moderator:
 
             def remove():
                 self.moderator = None
+                self.saved_seat_routes.pop(None, None)
                 if self.order == "facilitator":
                     self.order = "fixed"
                 self.custom()
@@ -463,6 +474,37 @@ class CouncilPicker:
     @property
     def llm(self):
         return self.draft_client if self.draft_client is not None else self.session._llmcore
+
+    def saved_routes(self, routes, moderator, index):
+        back = partial(self.instances, moderator, index)
+        retry = partial(self.saved_routes, routes, moderator, index)
+        entries = [(f"{name} · {route.choice}", partial(self.select_saved_route, route, moderator, index, retry))
+                   for name, route in routes.items()]
+        title = "Saved routes for facilitator" if moderator else "Saved routes for voting seat"
+        self.menu(title, [*entries, ("Back", back)])
+
+    def select_saved_route(self, saved, moderator, index, back):
+        self.hint.set_text("Checking saved route…")
+        self.pending = asyncio.create_task(self._select_saved_route(saved, moderator, index, back))
+
+    async def _select_saved_route(self, saved, moderator, index, back):
+        choice = saved.choice
+        try:
+            await self.close_draft()
+            scope = await asyncio.to_thread(session_provider_scope, self.session, choice.provider)
+            if scope != saved.scope:
+                raise ValueError("The saved provider configuration changed. Select the route in chat and save it again.")
+            if saved.listed_effort:
+                raise ValueError("This saved route uses a catalog-only effort. Choose the model with default effort.")
+            self.draft_client = await prepare_provider_selection(self.session, choice.provider)
+            if provider_config_scope(self.llm, choice.provider) != saved.scope:
+                raise ValueError("The saved provider configuration changed. Select the route in chat and save it again.")
+            route = detached_route_choice(
+                self.session, choice.provider, choice.model, effort=choice.effort or "default", draft_client=self.llm,
+            )
+            self.assign_route(worker_grant(route.provider, route.model, route.effort), moderator, index, back, saved=saved)
+        except (OSError, ValueError) as exc:
+            self.hint.set_text(str(exc))
 
     def select_provider(self, instance, moderator, index):
         self.hint.set_text(f"Preparing {instance}…")
@@ -513,7 +555,6 @@ class CouncilPicker:
 
     def assign(self, instance, moderator, index, model):
         from wairu.repl.route_picker import model_effort_choices
-        from wairu.sessions.swarm_routes import worker_grant
 
         models = partial(self.models, instance, moderator, index)
         Seat.from_spec(f"candidate={instance}/{model}")
@@ -531,7 +572,13 @@ class CouncilPicker:
 
         choose()
 
-    def assign_route(self, spec, moderator, index, back):
+    def assign_route(self, spec, moderator, index, back, *, saved=None):
+        def track_saved(key):
+            if saved is None:
+                self.saved_seat_routes.pop(key, None)
+            else:
+                self.saved_seat_routes[key] = saved
+
         def save(name):
             seat = Seat.from_spec(f"{name}={spec}")
             if any(s.name == name and i != index for i, s in enumerate(self.seats)):
@@ -540,12 +587,14 @@ class CouncilPicker:
                 self.seats.append(seat)
             else:
                 previous = self.seats[index].name
+                self.saved_seat_routes.pop(previous, None)
                 if previous != name and previous in self.roles:
                     self.roles[name] = self.roles.pop(previous)
                 if previous in self.required_seats:
                     self.required_seats.remove(previous)
                     self.required_seats.add(name)
                 self.seats[index] = seat
+            track_saved(name)
             if seat.pool_name:
                 self.guarded_stream = True
             self.custom()
@@ -553,6 +602,7 @@ class CouncilPicker:
         candidate = Seat.from_spec(f"facilitator={spec}")
         if moderator:
             self.moderator = candidate
+            track_saved(None)
             if candidate.pool_name:
                 self.guarded_stream = True
             self.custom()
@@ -995,6 +1045,12 @@ class CouncilPicker:
             client = self.llm
             if client is None:
                 client = self.draft_client = await interactive_council_client(self.session, seats)
+            if self.selected is None:
+                for key, route in self.saved_seat_routes.items():
+                    if key is None and moderator is None:
+                        continue
+                    if provider_config_scope(client, route.choice.provider) != route.scope:
+                        raise ValueError("A saved council route changed. Select that route again before previewing.")
             report = await preview_roster(
                 client, seats, moderator, rounds, budget,
                 selectors=selectors, runtime=self.session._require_grimoire_runtime() if selectors or method else None,

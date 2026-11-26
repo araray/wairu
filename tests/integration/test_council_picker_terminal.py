@@ -785,6 +785,78 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
     assert len(calls) == len(balance["attempts"]) == 2 and balance["held"] == 0
 
 
+def test_terminal_reuses_a_saved_council_route_and_fences_destination_changes(tmp_path, council_http, monkeypatch):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    from wairu.repl import startup_route
+    from wairu.repl.route_picker import RouteChoice
+    from wairu.sessions.journal import SessionJournal
+
+    profile = tmp_path / "wairu.toml"
+    model = "deepseek-v4-flash"
+    config = SimpleNamespace(config_path=profile)
+    journal = SessionJournal(Path(council_http.env["HOME"]) / ".local/share/wairu/journal")
+    monkeypatch.setattr(startup_route, "default_journal", lambda: journal)
+    scope = startup_route.session_provider_scope(config, "ab-deep")
+    assert scope
+    startup_route._write_named_route(
+        profile, "critic-route", startup_route.StartupRoute(RouteChoice("ab-deep", model, "max"), scope),
+    )
+    down = b"\x1b[B"
+    enter = b"\r"
+
+    def start_vote():
+        assert not council_http.calls and council_http.cli("council", "list") == []
+        return down + enter
+
+    run_terminal_case(
+        [*council_http.exe, "run", "--tui-backend", "avui", "--engine", "lite",
+         "--provider", "aa-kimi", "--model", "moonshot-v1-8k"],
+        council_http.env,
+        [
+            (b"Enter sends", b"/council\r"),
+            (b"Build a custom roster", enter),
+            (b"Add voting seat", enter),
+            (b"Choose a configured instance", enter),
+            (b"model on aa-kimi", enter),
+            (b"Name the seat", b"reader\r"),
+            (b"Add voting seat", down + enter),
+            (b"Choose a configured instance", b"Saved routes\r"),
+            ((b"Saved routes for voting seat", b"critic-route"), enter),
+            (b"Name the seat", b"critic\r"),
+            (b"Use this roster", down * 3 + enter),
+            (b"enter question", enter),
+            (b"Decision question", b"Ship the parser?\r"),
+            (b"Council brief", down + enter),
+            (b"Decision option", b"A\r"),
+            (b"Council brief", down * 2 + enter),
+            (b"Decision option", b"B\r"),
+            (b"Council brief", down * 5 + enter),
+            ((b"Provider destinations pinned", b"effort max"), start_vote),
+            (b"Recommendation", b"/model show\r"),
+            (b"aa-kimi:moonshot-v1-8k", b"/quit\r"),
+        ],
+        cwd=tmp_path, dimensions=(24, 80), line_input=False,
+    )
+    [row] = council_http.cli("council", "list")
+    memo = council_http.cli("council", "show", row["id"])
+    report = memo["roster_preview"]
+    assert report["budget_id"] is None
+    assert all(seat["destination_revision"] for seat in report["seats"])
+    assert report["seats"][1]["instance"] == "ab-deep" and report["seats"][1]["effort"] == "max"
+    assert memo["votes"] == {"A": 1, "B": 1}, memo["seats"]
+    assert len(council_http.calls) == 2
+    [critic] = [wire for path, wire in council_http.calls if path.startswith("/west/")]
+    assert critic["model"] == model and critic["reasoning_effort"] == "max"
+
+    profile.write_text(profile.read_text().replace("/west/v1", "/changed/v1"))
+    council_http.cli("council", "run", "--record", "--question", "Ship the parser?", "--option", "A", "--option", "B",
+                     "--seat", "reader=aa-kimi:moonshot-v1-8k", "--seat", f"critic=ab-deep:{model}?effort=max",
+                     "--expect-roster", report["sha256"], error="Preview the roster again")
+    assert len(council_http.calls) == 2
+
+
 @pytest.mark.parametrize("cut", ["provider-prefix", "settled-before-ballot"])
 def test_killed_guarded_voter_requires_owner_retry_and_preserves_ledger(tmp_path, council_http, cut):
     from wairu.sessions.journal import SessionJournal

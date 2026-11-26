@@ -3683,6 +3683,9 @@ offered, and name the seat. The provider list shows which credentials are
 ready. Selecting a provider that needs a key opens hidden entry. Type to
 jump to a provider or model by name. Choose **Refresh from provider** to list
 live model IDs, or **Enter a model ID** for an exact deployment.
+Choose **Saved routes** to use a provider, model, and supported effort saved
+with `/model save NAME` for a voter or facilitator. The saved provider binding
+is checked when you select it and again when you preview the roster.
 Custom seats also work when the chat's default provider could not start.
 Selecting a seat leaves the chat route in place. A custom roster needs at least
 two distinct seat names. For a second or third round, you can also select a facilitator
@@ -3693,9 +3696,11 @@ On the command line, use a seat such as
 `--facilitator 'deepseek:deepseek-v4-pro?effort=high'`. Presets use the same
 route suffix. The preview and saved council pin each effort. Different effort
 settings on the same model do not count as different models in the tally.
-New budgeted roster previews also pin the provider destinations when llmcore
-supports destination binding. If a configured instance changes its endpoint,
-the reviewed roster must be previewed again before the council can send.
+New roster previews pin provider destinations on adapters that report a
+destination revision. If a pinned instance changes its endpoint, preview
+the roster again before starting the council.
+Wairu checks the configuration before and after each unbudgeted ballot.
+Budgeted ballots check the destination at dispatch through llmcore.
 
 Set **Voting order** to **fixed** to send requests one at a time. Select a seat
 and use **Move seat earlier** or **Move seat later** to change its position.

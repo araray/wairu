@@ -126,7 +126,9 @@ class Seat:
             raise ValueError("Invalid recorded council pool")
         return seat
 
-    def pin(self, llm, output_limit: int | None, *, guarded_stream: bool = False, bind_destinations: bool = False) -> Seat:
+    def pin(
+        self, llm, output_limit: int | None, *, guarded_stream: bool = False, bind_destinations: bool | None = False,
+    ) -> Seat:
         from llmcore.exceptions import ConfigError
 
         if self.pool_name:
@@ -136,7 +138,7 @@ class Seat:
             ):
                 raise ValueError("Council pools require --budget, --guarded-stream and llmcore guarded pool support")
             return replace(self, pool=CodingPool.preview(llm, self.pool_name, output_limit,
-                                                        bind_destinations=bind_destinations))
+                                                        bind_destinations=bool(bind_destinations)))
         preview = getattr(llm, "preview_chat_target", None)
         if not callable(preview):
             raise ValueError("Configured council presets require llmcore target preview")
@@ -155,7 +157,13 @@ class Seat:
             choices = model_effort_choices(llm, resolved.instance, self.model)
             if self.effort not in choices:
                 raise ValueError(f"Choose an effort supported by {resolved.instance}:{self.model} ({', '.join(choices)}).")
-        revision = checked_destination(llm, resolved.spec()) if bind_destinations else None
+        revision = None
+        if bind_destinations is None:
+            # A mixed unbudgeted roster can still use adapters without revisions.
+            destination = llm.preview_chat_destination(resolved.spec())
+            revision = destination.revision if destination.status == "resolved" else None
+        elif bind_destinations:
+            revision = checked_destination(llm, resolved.spec())
         return replace(self, instance=resolved.instance, adapter=resolved.provider, destination_revision=revision)
 
     def destination_bindings(self) -> dict[str, str]:
@@ -219,7 +227,7 @@ def council_knowledge(value: str, order: str) -> str:
 def council_roster(
     llm: Any, seats: list[Seat] | tuple[Seat, ...], facilitator: Seat | None,
     rounds: int, budget_id: str | None, output_limit: int | None, *, roles: dict | None = None,
-    guarded_stream: bool = False, bind_destinations: bool = False, order: str = "concurrent",
+    guarded_stream: bool = False, bind_destinations: bool | None = False, order: str = "concurrent",
     knowledge: str = "previous-round", evidence_requests: bool = False, decision_method: str | None = None,
     decision_prompts_sha256: str | None = None, quorum: dict | None = None,
 ) -> tuple[list[Seat], Seat | None, dict]:
@@ -320,13 +328,14 @@ def council_roster(
 def reviewed_council_roster(
     llm, seats, facilitator, rounds, budget_id, output_limit, *, bind_destinations=None, expected=None, **options,
 ):
-    """Pin reviewed budgeted requests when the client can enforce the destination."""
+    """Pin reviewed requests when the client can enforce the destination."""
     assemble = partial(council_roster, llm, seats, facilitator, rounds, budget_id, output_limit, **options)
     if bind_destinations is not None:
         return assemble(bind_destinations=bind_destinations)
+    chat = getattr(llm, "chat_with_usage", None)
     if (
-        not budget_id or not callable(getattr(llm, "preview_chat_destination", None))
-        or "expected_destinations" not in inspect.signature(llm.chat_with_usage).parameters
+        not callable(getattr(llm, "preview_chat_destination", None))
+        or not callable(chat) or "expected_destinations" not in inspect.signature(chat).parameters
     ):
         return assemble()
     # A digest from an older preview remains valid under its original contract.
@@ -334,7 +343,7 @@ def reviewed_council_roster(
         legacy = assemble()
         if legacy[2]["sha256"] == expected:
             return legacy
-    return assemble(bind_destinations=True)
+    return assemble(bind_destinations=True if budget_id is not None else None)
 
 
 def _read_object(text: str) -> dict:
@@ -387,6 +396,18 @@ def _output_cap_parameter(llm, seat: Seat) -> str:
     return "max_tokens"
 
 
+def _check_direct_destination(llm: Any, target: str, revision: str) -> None:
+    from llmcore.exceptions import ConfigError
+    from llmcore.routing.reservations import DestinationChanged
+
+    try:
+        current = checked_destination(llm, target)
+    except (ConfigError, ValueError) as exc:
+        raise DestinationChanged() from exc
+    if current != revision:
+        raise DestinationChanged()
+
+
 async def _ask(
     llm: Any,
     seat: Seat,
@@ -422,6 +443,10 @@ async def _ask(
             if diagnostics is not None:
                 observation = observe_provider_options(chat, observation, diagnostics)
             observation = observed_usage.options(chat, observation)
+            if destinations and guard is None:
+                # llmcore's dispatch binding requires a spending guard.
+                for target, revision in destinations.items():
+                    _check_direct_destination(llm, target, revision)
             request = chat(
                 brief,
                 system_message=system,
@@ -433,7 +458,7 @@ async def _ask(
                 **({"spend_guard": guard} if guard else {}),
                 **({"stream": True} if guarded_stream else {}),
                 **({"request_schedule": schedule} if schedule else {}),
-                **({"expected_destinations": destinations} if destinations else {}),
+                **({"expected_destinations": destinations} if destinations and guard is not None else {}),
                 **observation,
             )
             try:
@@ -479,10 +504,21 @@ async def _ask(
     if isinstance(instance, str) and instance:
         record["configured_instance"] = instance
     if destinations:
-        revision = getattr(usage, "destination_revision", None)
-        if not revision or destinations.get(f"{provider}:{model}#{instance}") != revision:
+        target = f"{provider}:{model}#{instance}"
+        expected = destinations.get(target)
+        if not expected:
             return {**record, "status": "route_mismatch"}
-        record["destination_revision"] = revision
+        if guard is None:
+            from llmcore.routing.reservations import DestinationChanged
+
+            try:
+                _check_direct_destination(llm, target, expected)
+            except DestinationChanged:
+                return {**record, "status": "destination_changed"}
+            record["destination_verification"] = "configuration"
+        elif getattr(usage, "destination_revision", None) != expected:
+            return {**record, "status": "route_mismatch"}
+        record["destination_revision"] = expected
     if seat.pool:
         try:
             charge = getattr(usage, "spend_attempt_id", None)
