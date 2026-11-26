@@ -20,9 +20,7 @@ def read_council_round_diff(journal, workspace, council_id, before=None, after=N
     except (ValueError, AttributeError):
         raise ValueError("Supply a recorded council ID") from None
     events = list(journal.replay(workspace, "council", identifier))
-    if not events or events[0]["kind"] != "council.opened":
-        raise ValueError("Missing council opening receipt")
-    seals = [event for event in events if event["kind"] == "round.sealed"]
+    seals, decisions = sealed_council_rounds(identifier, events)
     if len(seals) < 2:
         raise ValueError("A round comparison needs two sealed rounds")
     if after is None:
@@ -31,25 +29,18 @@ def read_council_round_diff(journal, workspace, council_id, before=None, after=N
         before = after - 1
     if type(before) is not int or type(after) is not int or not 1 <= before < after <= len(seals):
         raise ValueError("Choose two sealed rounds in chronological order")
-    by_round = [(event["seq"], event["body"]) for event in seals]
-    if any(seal.get("round") != number for number, (_, seal) in enumerate(by_round, 1)):
-        raise ValueError("Council seals do not follow round order")
-    if events[-1]["kind"] == "council.closed":
-        decisions = closed_round_decisions(identifier, events[-1]["body"], by_round)
-    else:
-        decisions = [seal.get("decision") for _, seal in by_round]
     first, last = decisions[before - 1], decisions[after - 1]
     if first is None or last is None:
         raise ValueError("An older metadata-only seal needs its closed memo before comparison")
     if first["options"] != last["options"]:
         raise ValueError("The sealed rounds differ in their decision options")
-    start, end = by_round[before - 1], by_round[after - 1]
-    old_packet = _sealed_packet(events, start[0], first)
-    new_packet = _sealed_packet(events, end[0], last)
+    start, end = ((row["seq"], row["body"]) for row in (seals[before - 1], seals[after - 1]))
+    old_packet = sealed_source_packet(events, start[0], first)
+    new_packet = sealed_source_packet(events, end[0], last)
     history = [event for event in events if start[0] < event["seq"] < end[0] and event["kind"] == "owner.decided"]
-    old_votes, new_votes = _seat_votes(first), _seat_votes(last)
-    old = _boundary(before, start, first, old_packet)
-    new = _boundary(after, end, last, new_packet)
+    old_votes, new_votes = sealed_seat_votes(first), sealed_seat_votes(last)
+    old = sealed_round_summary(before, start, first, old_packet)
+    new = sealed_round_summary(after, end, last, new_packet)
     seats = []
     for name in dict.fromkeys((*old_votes, *new_votes)):
         prior, current = old_votes.get(name), new_votes.get(name)
@@ -67,7 +58,20 @@ def read_council_round_diff(journal, workspace, council_id, before=None, after=N
     }
 
 
-def _sealed_packet(events, sequence, decision):
+def sealed_council_rounds(identifier, events):
+    if not events or events[0]["kind"] != "council.opened":
+        raise ValueError("Missing council opening receipt")
+    seals = [event for event in events if event["kind"] == "round.sealed"]
+    if any(seal["body"].get("round") != number for number, seal in enumerate(seals, 1)):
+        raise ValueError("Council seals do not follow round order")
+    if events[-1]["kind"] == "council.closed":
+        decisions = closed_round_decisions(identifier, events[-1]["body"], [(s["seq"], s["body"]) for s in seals])
+    else:
+        decisions = [seal["body"].get("decision") for seal in seals]
+    return seals, decisions
+
+
+def sealed_source_packet(events, sequence, decision):
     packet = packet_at(events, sequence)
     digest = packet["sha256"] if packet else None
     if decision.get("source_packet_sha256", digest) != digest or (
@@ -77,7 +81,7 @@ def _sealed_packet(events, sequence, decision):
     return packet
 
 
-def _boundary(number, seal, decision, packet):
+def sealed_round_summary(number, seal, decision, packet):
     at, body = seal
     support = decision.get("support", {})
     tally = []
@@ -94,7 +98,7 @@ def _boundary(number, seal, decision, packet):
     }
 
 
-def _seat_votes(decision):
+def sealed_seat_votes(decision):
     options, votes = decision["options"], Counter()
     recommendation = decision["recommendation"]
     if (decision["status"] not in {"advisory", "unresolved"}

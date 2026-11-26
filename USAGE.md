@@ -4234,6 +4234,15 @@ with its original round. Add `1 3` to compare specific rounds and `--json` to
 include exact seal and evidence IDs. The report reads the saved journal while
 the council awaits your decision or after it closes.
 
+To compare independent runs, use `wairu council compare ID ID [MORE...]` or
+`/council compare` with two to four IDs. Append `@ROUND` to inspect an earlier
+seal. The comparison shows whether the questions, options and admitted evidence
+matched, then shows each method's recommendation, dissent, earlier objections,
+verification proposals, recorded requests, time from opening to seal and sealed spending.
+In AVUI, open `/council history`, mark decisions with **Space** and press **d**.
+Add `--json` to the compare command for the exact seal coordinates and all
+earlier objections.
+
 If the process stops, use `wairu council show "$id"` to inspect it. Use
 `wairu council resume "$id"` to finish the admitted round, including an
 interrupted opening round. This stops again at the next owner boundary.

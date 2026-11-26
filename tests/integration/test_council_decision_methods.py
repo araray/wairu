@@ -199,6 +199,26 @@ def test_incomplete_first_assessment_closes_without_critique(comparison):
     assert script.phases == [("initial_assessment", PRIMARY)]
 
 
+def test_compare_all_four_methods_reads_only_sealed_evidence_usage_and_dissent(comparison):
+    script, cli, args, _, _, _ = comparison
+    methods = ["single", "self-critique", "paired", "facilitated"]
+    memos = [cli(*args(method)) for method in methods]
+    ids = [memo["council_id"] for memo in memos]
+    report = cli("council", "compare", *ids, "--json")
+    assert all(report["matching_basis"].values())
+    runs = report["runs"]
+    assert [row["method"] for row in runs] == methods
+    assert [row["recommendation"] for row in runs] == ["snapshot-only", *["replay-writes"] * 3]
+    assert [row["usage"]["request_count"] for row in runs] == [1, 2, 3, 5]
+    assert [row["spend"]["settled"] for row in runs] == [memo["spend"]["settled"] for memo in memos]
+    for row in runs[2:]:
+        assert any(item["objection"] == OBJECTION and item["round"] == 1 for item in row["earlier_objections"])
+    earlier = cli("council", "compare", ids[0], f"{ids[2]}@1", "--json")["runs"][1]
+    assert earlier["round"] == 1 and earlier["usage"]["request_count"] == 2 and earlier["recommendation"] is None
+    assert 0 < earlier["spend"]["settled"] < runs[2]["spend"]["settled"]
+    assert len(script.phases) == sum([1, 2, 3, 5])
+
+
 def test_incomplete_facilitation_closes_without_followup_ballots(comparison):
     script, cli, args, _, _, _ = comparison
     script.malformed_facilitator = True

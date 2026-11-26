@@ -1777,12 +1777,13 @@ class REPLCommandHandler:
 
     @command(
         "council",
-        options=("diff", "discuss", "history", "history --workspace", "index-search", "index-search-revoke", "inspect",
+        options=("compare", "diff", "discuss", "history", "history --workspace", "index-search", "index-search-revoke", "inspect",
                  "list", "memo", "pause", "plan", "poll", "polls", "presets",
                  "reads", "requests", "resume", "review", "roles", "run", "show", "sources", "timeline", "usage",
                  "workgroup", "workgroups"),
         help=("Consult selected models and inspect recorded decisions. Use /council for options.\n"
-              "/council history [--workspace]    Browse sealed decisions"),
+              "/council history [--workspace]    Browse sealed decisions\n"
+              "/council compare ID[@ROUND] ID[@ROUND] [MORE...]    Compare recorded decisions"),
     )
     async def _cmd_council(self, args: str) -> bool:
         from wairu.cli.commands.council import council_command

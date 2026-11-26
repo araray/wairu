@@ -97,11 +97,11 @@ def _activity(row: dict, owner_prefix: str) -> dict:
     }
 
 
-def _observations(db, council_id):
+def _observations(db, council_id, *, through=None):
     events = db.execute(
-        "SELECT seq, kind, body FROM events WHERE stream=? "
+        "SELECT seq, kind, body FROM events WHERE stream=? AND (? IS NULL OR seq<=?) "
         "AND kind IN ('seat.started', 'seat.returned', 'facilitator.started', 'facilitator.returned') ORDER BY seq",
-        (council_id,),
+        (council_id, through, through),
     )
     pending = {}
     observations = []
@@ -163,6 +163,11 @@ def _total(rows: list[dict], metered: bool) -> dict:
         "token_sources": dict(sources),
         **({"cached_input_tokens": cached_tokens, "cached_input_samples": cached_samples} if cached_samples else {}),
     }
+
+
+def council_observations_through(db, council_id, sequence):
+    rows = _observations(db, council_id, through=sequence)
+    return {"request_count": len(rows), **_total(rows, False)}
 
 
 def _totals_by_route(rows, *, metered):

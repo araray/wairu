@@ -350,6 +350,25 @@ def compare_rounds(
         raise typer.BadParameter(str(exc)) from exc
 
 
+def _compare_saved_decisions(selections, json_output):
+    from wairu.sessions.council_comparison import format_council_comparison, read_council_comparison
+
+    report = read_council_comparison(default_journal(), str(Path.cwd().resolve()), selections)
+    return json.dumps(report, ensure_ascii=True, indent=2) if json_output else format_council_comparison(report)
+
+
+@app.command("compare")
+def compare_decisions(
+    selections: list[str] = typer.Argument(..., help="Two to four COUNCIL_ID or COUNCIL_ID@ROUND selectors."),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Compare sealed decisions, recorded inputs, usage, and dissent across runs."""
+    try:
+        typer.echo(_compare_saved_decisions(selections, json_output))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
 class MemoFormat(str, Enum):
     markdown = "markdown"
     json = "json"
@@ -2146,7 +2165,7 @@ def _council_context(tokens):
     verb, *values = tokens
     cmd = get_command(app).commands.get(verb)
     if cmd is None:
-        raise ValueError("Use /council run, poll, polls, plan, memo, discuss, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list, show, diff, timeline or usage")
+        raise ValueError("Use /council run, poll, polls, plan, memo, discuss, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list, show, diff, compare, timeline or usage")
     try:
         context = cmd.make_context(f"/council {verb}", values, help_option_names=[])
     except Exception as exc:
@@ -2280,6 +2299,8 @@ async def council_command(
             return on_discussion(text) if on_discussion else text
         if verb == "diff":
             return await asyncio.to_thread(_round_diff, **context.params)
+        if verb == "compare":
+            return await asyncio.to_thread(_compare_saved_decisions, **context.params)
         if verb == "plan":
             if context.params["at"] is not None and (not session._record_coding_turns or session.active_engine != "lite"):
                 raise ValueError("Planning requires --engine lite --record-turns")

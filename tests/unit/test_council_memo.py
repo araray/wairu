@@ -238,6 +238,38 @@ asyncio.run(WairuAvui(ReviewSession()).run())
     )
 
 
+async def test_avui_compares_council_decisions_selected_from_history(tmp_path):
+    import os
+    import sys
+
+    from tests.unit.test_avui_app import run_terminal_case
+
+    journal, workspace = SessionJournal(tmp_path / ".local/share/wairu/journal"), str(tmp_path)
+    for question in ("Should we expand first?", "Should we validate the rollback?"):
+        writer = JournalWriter(journal, workspace, "owner", "council")
+        saved = decision(question, 1)
+        await writer.record("open", "council.opened", {"question": question, "conversation_id": "owner"})
+        await writer.record("seal", "round.sealed", {"round": 1, "decision": saved})
+        await writer.record("close", "council.closed", {**saved, "council_id": writer.id, "rounds": [saved]})
+    program = """import asyncio
+from tests.unit.test_avui_app import ReviewSession
+from wairu.tui.avui_app import WairuAvui
+
+class Session(ReviewSession):
+    session_id = "owner"
+
+asyncio.run(WairuAvui(Session()).run())
+"""
+    await asyncio.to_thread(
+        run_terminal_case, [sys.executable, "-B", "-c", program], {**os.environ, "TERM": "xterm-256color", "HOME": workspace},
+        [(b"Enter sends", b"/council history\r"), (b"Space marks", b" "), (b"1 marked", b"\x1b[B "),
+         (b"[x] Advisory \xc2\xb7 Should we expand first?", b"d"),
+         ((b"Compare council decisions", b"Question", b"different", b"private objection"), b"\x1b"),
+         (b"2 marked", b"\x1b"), (b"Enter sends", b"/quit\r")],
+        cwd=workspace, line_input=False,
+    )
+
+
 async def test_ended_council_shows_unconfirmed_requests_without_inventing_votes(tmp_path):
     journal, workspace = SessionJournal(tmp_path), "/fixture"
     writer = JournalWriter(journal, workspace, "owner", "council")

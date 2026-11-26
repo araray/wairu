@@ -735,7 +735,8 @@ class WairuAvui:
                 done(False, "Close the current inspection before opening council history")
                 return
             self.inspection = asyncio.create_task(self._open_council_history(whole_workspace=bool(args)))
-        elif command.split()[:2] in (["/council", "list"], ["/council", "polls"], ["/council", "show"], ["/council", "diff"], ["/council", "sources"],
+        elif command.split()[:2] in (["/council", "list"], ["/council", "polls"], ["/council", "show"], ["/council", "diff"],
+                                     ["/council", "compare"], ["/council", "sources"],
                                      ["/council", "reads"], ["/council", "requests"], ["/council", "presets"],
                                      ["/council", "memo"], ["/council", "discuss"], ["/council", "usage"], ["/council", "workgroups"],
                                      ["/council", "index-search-revoke"], ["/council", "pause"]):
@@ -3403,6 +3404,7 @@ class WairuAvui:
             self.inspection = asyncio.create_task(self._open_council_history())
 
     async def _open_council_history(self, *, whole_workspace=False):
+        from wairu.sessions.council_comparison import read_council_comparison
         from wairu.sessions.council_history import read_council_decision_page
         from wairu.sessions.council_memo import read_council_memo
         from wairu.tui.council_history import CouncilHistory
@@ -3416,6 +3418,9 @@ class WairuAvui:
         async def read_memo(identifier):
             return await asyncio.to_thread(read_council_memo, journal, workspace, identifier)
 
+        async def compare(selections):
+            return await asyncio.to_thread(read_council_comparison, journal, workspace, selections)
+
         def close(view, memo=None):
             asyncio.get_running_loop().call_soon(self._close_council_history, view, memo)
 
@@ -3424,7 +3429,7 @@ class WairuAvui:
             if not self._closing:
                 view = CouncilHistory(
                     page, scope="workspace" if whole_workspace else "conversation",
-                    read_page=read_page, read_memo=read_memo, add_to_draft=close, close=close,
+                    read_page=read_page, read_memo=read_memo, compare=compare, add_to_draft=close, close=close,
                 )
                 self._mount_view(view, view.selection)
                 self.council_history = view
