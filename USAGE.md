@@ -1445,8 +1445,7 @@ launch digest before admitting it. Inspect startup errors with
 `wairu swarm resume`. Use `/jobs stop JOB_ID` to stop the whole launch, or
 `wairu swarm stop BATCH_ID --member N` to stop one worker.
 
-With the [jobs tools enabled](#run-commands-in-the-background), give the parent
-conversation `JOB_ID` and ask it to use the reviewers' findings while the batch
+Give the parent conversation `JOB_ID` and ask it to use the reviewers' findings while the batch
 runs. Its `wait_swarm` tool takes one to four member numbers, returns their
 states in the requested order, and includes a bounded summary for each
 settled member. It defaults to waiting for any selected member. Use `mode=all`
@@ -1455,9 +1454,13 @@ ten seconds and leaves the reviewers running if it times out or you steer the
 parent. After a retry, use the current batch generation shown by the tool.
 The tool accepts job IDs from the conversation that launched the reviews.
 
-In a [recorded Lite session](#capture-a-recorded-interactive-turn) with the jobs
-tools enabled, you can ask Wairu to propose a background review directly in
-chat. `start_swarm_review` takes a common `prompt_template` with `{{item}}` and
+In a [recorded Lite session](#capture-a-recorded-interactive-turn), you can
+ask Wairu to propose a background review directly in chat.
+Set `background_reviews = false` under `[wairu.plugins.jobs]` to hide the
+background review tools from the model. General background shell tools still
+use their own `enabled` setting.
+
+`start_swarm_review` takes a common `prompt_template` with `{{item}}` and
 two or more distinct `items`. Review the assignments, model routes, reader
 roots and active budget at the usual tool approval. If a route uses a
 session-only key, Wairu reports it before showing the approval, and checks

@@ -1,5 +1,6 @@
 """A recovered result describes the observed target and the approved edit's scope."""
 
+import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -7,6 +8,7 @@ from uuid import uuid4
 import pytest
 
 from wairu.plugins.builtin.files import FilesPlugin
+from wairu.plugins.builtin.jobs import ProcessJobsPlugin
 from wairu.plugins.builtin.shell import ShellPlugin
 from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.coding_archive import _archive_outcomes, _prefix
@@ -20,7 +22,32 @@ from wairu.sessions.coding_receipts import (
 )
 from wairu.sessions.journal import JournalConflict, SessionJournal
 from wairu.sessions.mutation_preview import compute_mutation_preview
-from wairu.sessions.tool_dispatch import tool_outcome_ok
+from wairu.sessions.process_jobs import READ_SWARM_RESULT, SWARM_REVIEW_TOOLS
+from wairu.sessions.tool_dispatch import _swarm_review_admitted, tool_outcome_ok
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires the local job supervisor")
+@pytest.mark.parametrize("settings", [
+    {"background_reviews": True}, {"enabled": True}, {"enabled": True, "background_reviews": False},
+])
+async def test_background_review_catalog_respects_config_and_recorded_admission(settings):
+    plugin = ProcessJobsPlugin(settings)
+    await plugin.initialize()
+    plugin.jobs = object()
+    tools = {tool.name: tool for tool in plugin.get_tools()}
+    reviews = tools.keys() & SWARM_REVIEW_TOOLS
+    assert reviews == (SWARM_REVIEW_TOOLS if plugin.background_reviews else set())
+    assert ("start_job" in tools) == settings.get("enabled", False)
+    latest = SimpleNamespace(opened={"default_swarm_reviews": True, "swarm_result_reader": True})
+    previous = SimpleNamespace(opened={"swarm_result_reader": True})
+    legacy = SimpleNamespace(opened={})
+    assert all(_swarm_review_admitted(tools[name], latest) for name in reviews)
+    assert {name for name in reviews if _swarm_review_admitted(tools[name], previous)} == (
+        reviews if settings.get("enabled") else set()
+    )
+    assert {name for name in reviews if _swarm_review_admitted(tools[name], legacy)} == (
+        reviews - {READ_SWARM_RESULT} if settings.get("enabled") else set()
+    )
 
 
 @pytest.mark.parametrize(("source", "older_unknown", "unknown_step"), [

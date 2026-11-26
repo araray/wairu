@@ -2082,6 +2082,8 @@ class REPLSession:
                     self._wairu_config_section("managed_execution") if self._record_coding_turns else None
                 ),
             )
+            if self._record_coding_turns:
+                plugin_config.setdefault("jobs", {}).setdefault("background_reviews", True)
             memory_section = self._wairu_config_section("memory")
             if memory_section:
                 plugin_config["memory"] = dict(memory_section)

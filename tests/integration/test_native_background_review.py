@@ -11,7 +11,7 @@ import pytest
 from benchmarks import replacement
 from tests.integration.test_repl_route_picker import Script
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, ProcessJobs
+from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, SWARM_REVIEW_TOOLS, ProcessJobs
 from wairu.sessions.swarm_submissions import operator_manifest
 from wairu.sessions.swarm_usage import read_conversation_swarm_usage, read_swarm_usage
 from wairu.sessions.trace import inspect_trace
@@ -62,7 +62,8 @@ main()
 @pytest.mark.parametrize("decision", ["allow", "allow-budget", "allow-overflow", "deny", "change-profile", "credential-late"])
 def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path, monkeypatch, decision):
     pytest.importorskip("avui")
-    entry = Path(sys.executable).with_name("wairu")
+    default_profile = decision == "allow"
+    entry = Path(sys.executable).with_name("wairu-next" if default_profile else "wairu")
     if not entry.is_file():
         pytest.skip("Requires the installed Wairu entry point")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -107,7 +108,9 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                     "receipt": page["receipt"], "page": page["next_page"],
                 }
             if request == parent_prompt:
-                assert {"start_swarm_review", "wait_swarm"} <= names
+                assert SWARM_REVIEW_TOOLS <= names
+                general_jobs = {"start_job", "start_terminal", "read_job", "list_jobs", "wait_jobs", "stop_job"}
+                assert names.isdisjoint(general_jobs) if default_profile else general_jobs <= names
                 return "launch-reviews", "start_swarm_review", {
                     "description": "Review two fixtures", "items": ["fast.txt", "slow.txt"],
                     "prompt_template": "Inspect {{item}} independently.",
@@ -179,16 +182,18 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                    TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
         profile = tmp_path / "wairu.toml"
         with profile.open("a") as settings:
-            settings.write('\n[wairu.plugins.jobs]\nenabled=true\n'
-                           '[wairu.subagents]\nallow_tools=["list_dir","read_file_lines"]\n')
+            if not default_profile:
+                settings.write('\n[wairu.plugins.jobs]\nenabled=true\n')
+            settings.write('\n[wairu.subagents]\nallow_tools=["list_dir","read_file_lines"]\n')
         (tmp_path / "independent.txt").write_text(own_source + "\n")
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         workspace = str(tmp_path.resolve())
         jobs = ProcessJobs(journal, workspace, "owner")
         captures = tmp_path / "captures"
         captures.mkdir()
-        command = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--session", "owner",
-                   "--record-turns", "--tui-backend", "avui", "--trace-dir", str(captures)]
+        command = [str(entry), "--config", str(profile), "run", "--session", "owner", "--trace-dir", str(captures)]
+        if not default_profile:
+            command.extend(("--engine", "lite", "--record-turns", "--tui-backend", "avui"))
         if decision == "allow-overflow":
             command = [sys.executable, "-c", _REFUSE_NOTICE_ONCE, *command[1:]]
         elif decision == "credential-late":

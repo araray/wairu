@@ -118,12 +118,13 @@ def _plugin_status(session, counts: Counter) -> list[SourceStatus]:
             backend = "dispatcher unavailable" if registry is None else "plugin unavailable"
         elif (not registry.is_enabled(name)
               or (name in switches and not plugin.config.get("enabled", name == "media"))
-              or (name in {"jobs", "managed_jobs"} and plugin.config.get("enabled") is not True)):
+              or (name == "jobs" and not any(plugin.config.get(key) is True for key in ("enabled", "background_reviews")))
+              or (name == "managed_jobs" and plugin.config.get("enabled") is not True)):
             profile, backend = "disabled", "off in profile"
         elif name == "managed_jobs" and plugin.config.get("native", True) is not True:
             profile, backend = "native tools disabled", "off in profile"
         else:
-            profile = "enabled"
+            profile = "review tools only" if name == "jobs" and plugin.config.get("enabled") is not True else "enabled"
             if name == "jobs" and os.name != "posix":
                 backend = "unsupported platform"
             elif name == "llmcore_sandbox" and not counts[name]:

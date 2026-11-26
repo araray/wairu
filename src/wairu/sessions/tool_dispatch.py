@@ -139,6 +139,7 @@ from wairu.sessions.process_jobs import (
     STEER_SWARM,
     SWARM_JOB_APPROVAL_TOOLS,
     SWARM_JOB_START_TOOLS,
+    SWARM_REVIEW_TOOLS,
     SWARM_REVIEW_RECONCILED,
     TERMINAL_ADOPTED,
     TERMINAL_CONTROL_TOOLS,
@@ -751,6 +752,15 @@ def _recorded_job_store(definition, receipts, method):
     if jobs and jobs.workspace == receipts.workspace and jobs.owner == owner:
         return jobs
     return None
+
+
+def _swarm_review_admitted(definition, receipts):
+    name = definition.name
+    if name not in SWARM_REVIEW_TOOLS or not (plugin := _native_job_plugin(definition, name)):
+        return True
+    if name == READ_SWARM_RESULT and not receipts.opened.get("swarm_result_reader"):
+        return False
+    return plugin.commands_enabled or receipts.opened.get("default_swarm_reviews") is True
 
 
 def _recorded_swarm_job_store(definition, receipts, hooks):
@@ -2413,9 +2423,9 @@ class ToolDispatcher:
         tool_entries = [(td, source) for td, source in tool_entries
                         if td.name not in SWARM_JOB_APPROVAL_TOOLS or not _native_job_plugin(td, td.name)
                         or (source is None and self.coding_loop and _recorded_swarm_job_store(td, receipts, self._hooks))]
-        if receipts and not receipts.opened.get("swarm_result_reader"):
+        if receipts:
             tool_entries = [(td, source) for td, source in tool_entries
-                            if td.name != READ_SWARM_RESULT or not _native_job_plugin(td, READ_SWARM_RESULT)]
+                            if _swarm_review_admitted(td, receipts)]
         job_waits = [td for td, source in tool_entries if source is None and td.name in JOB_WAIT_TOOLS
                      and _native_job_plugin(td, td.name)]
         review_jobs = next((_recorded_job_store(td, receipts, WAIT_SWARM) for td in job_waits
