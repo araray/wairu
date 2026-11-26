@@ -9,7 +9,7 @@ from pathlib import Path
 from avui.core import Visibility
 from avui.layout import Length
 from avui.widget import WidgetConfig
-from avui.widgets import AgentComposer, AgentComposerConfig, Label, Stack, TextView, TextWrap
+from avui.widgets import AgentComposer, AgentComposerConfig, Label, Stack, TextBuffer, TextBufferConfig, TextView, TextWrap
 
 from wairu.exceptions import ConfigurationError
 from wairu.host.job_access import plain_output
@@ -27,6 +27,7 @@ class SwarmLaunchView(Stack):
         self.launch, self.close = launch, close
         self.task = None
         self.model_picker = self._picker_cleanup = None
+        self.patch_preview = None
         self.worker_tasks = ()
         self.choice_worker = None
         self.choice_values = []
@@ -51,7 +52,10 @@ class SwarmLaunchView(Stack):
             AgentComposerConfig(persist_history=False),
         )
         self.editor.set_submission_handler(self._submit)
-        self.count = Label("0 assignments")
+        changes = self.launch.change_assignments
+        if changes:
+            self.editor.set_text("\n\n".join(changes))
+        self.count = Label(f"{len(changes)} assignments")
         self.status = Label(self._editor_hint())
         self.selection = Label(self._selection_text())
         self.index_label = Label("")
@@ -88,7 +92,8 @@ class SwarmLaunchView(Stack):
     def _editor_hint(self):
         workers = "F2 profiles · F5 reload" if self.launch.reviewed_preset else "F2 workers · F3 shared route"
         budget = "" if self.launch.continued else " · F7 budget"
-        return f"Enter launches · {workers} · F4 saved · F6 presets{budget} · Esc cancels"
+        saved = "" if self.launch.change_assignments else " · F4 saved"
+        return f"Enter launches · {workers}{saved} · F6 presets{budget} · Esc cancels"
 
     def _update_sources(self):
         budget = self.launch.budget
@@ -101,6 +106,9 @@ class SwarmLaunchView(Stack):
             index = self.launch.flags.code_index
             label = f"Index {index} · F11 changes" if index else "F11 chooses a keyword index"
         self.index_label.set_text(plain_output(label))
+        if self.launch.change_assignments:
+            self.guidance.set_text("Captured Git changes · Remove rows to skip files · F2 then F8 to inspect a patch")
+            return
         self.guidance.set_text(f"Continuing {count} saved · original budget · Ctrl+J for newlines." if count else
                                "Separate two or more distinct assignments with a blank line · Ctrl+J for newlines.")
 
@@ -118,6 +126,8 @@ class SwarmLaunchView(Stack):
         children = [self.compose, self.options, self.follow_panel]
         if self.model_picker is not None:
             children.append(self.model_picker.root)
+        if self.patch_preview is not None:
+            children.append(self.patch_preview)
         for child in children:
             child.set_visibility(Visibility.VISIBLE if child is page else Visibility.HIDDEN)
         self.set_tracks([Length.fill() if child is page else Length.cells(0) for child in children])
@@ -127,6 +137,9 @@ class SwarmLaunchView(Stack):
         from wairu.plugins.swarm import MAX_MEMBERS
 
         tasks = _assignments(self.editor.value)
+        if self.launch.change_assignments and any(task not in self.launch.change_assignments for task in tasks):
+            self.status.set_text("Keep or remove captured Git assignments. Use --review to change their focus.")
+            return
         minimum = 1 if self.launch.continued else 2
         maximum = MAX_MEMBERS - len(self.launch.continued)
         if not minimum <= len(tasks) <= maximum or len(tasks) != len(set(tasks)):
@@ -171,12 +184,35 @@ class SwarmLaunchView(Stack):
     def _show_workers(self, selected=0):
         self.choice_worker = None
         self.choosing_worktree = False
-        action = "Enter profile" if self.launch.reviewed_preset else "Enter model · F3 role · F4 worktree"
+        action = "Enter profile" if self.launch.reviewed_preset else "Enter model · F3 role"
+        if self.launch.change_assignments:
+            action += " · F8 patch"
+        elif not self.launch.reviewed_preset:
+            action += " · F4 worktree"
         hint = f"{action} · Delete resets selection · Esc assignments"
         labels = [f"{index} · {worker} · {' '.join(task.split())[:90]}"
                   for index, (task, worker) in enumerate(zip(self.worker_tasks, self._worker_labels(), strict=True), 1)]
         self._show_options("Review swarm workers", hint, labels, selected)
         self._show_page(self.options, self.roster)
+
+    def _open_patch(self, index):
+        prompt = self.launch.change_assignments[self.worker_tasks[index]]
+        patch = TextView(WidgetConfig("swarm-git-patch-text", focusable=True),
+                         TextBuffer(TextBufferConfig(max_lines=49152, max_line_bytes=49152)))
+        patch.set_wrap(TextWrap.CHAR)
+        patch.set_selectable(True)
+        patch.set_text(plain_output(prompt))
+        panel = Stack(Label("Captured Git assignment"), patch, Label("↑↓ Scroll · Esc workers"), id="swarm-git-patch")
+        panel.set_tracks([Length.cells(1), Length.fill(), Length.cells(1)])
+        self.tree.mount(self, panel)
+        self.patch_preview = panel
+        self._show_page(panel, patch)
+
+    def _close_patch(self):
+        panel, self.patch_preview = self.patch_preview, None
+        if panel is not None and self.tree is not None:
+            self.tree.unmount(panel.identifier)
+            self._show_workers(self.roster.cursor_key or 0)
 
     def _show_options(self, title, hint, labels, selected=0):
         self.roster_title.set_text(title)
@@ -566,7 +602,9 @@ class SwarmLaunchView(Stack):
     def _key(self, context):
         key = context.event.payload.get("key")
         if key in ("Esc", "Escape"):
-            if self.model_picker is not None:
+            if self.patch_preview is not None:
+                action = self._close_patch
+            elif self.model_picker is not None:
                 action = partial(self.model_picker.close, None)
             elif self.task is not None:
                 action = None
@@ -582,7 +620,7 @@ class SwarmLaunchView(Stack):
                 action = self._return_to_editor
             else:
                 action = partial(self.close, self)
-        elif (self.model_picker is not None or self.preset_choices is not None
+        elif (self.patch_preview is not None or self.model_picker is not None or self.preset_choices is not None
               or self.budget_choices is not None or self.index_choices is not None):
             return
         elif self.saved_reviewers is not None:
@@ -595,7 +633,7 @@ class SwarmLaunchView(Stack):
             action = self._open_workers
         elif key == "F3" and not self.worker_tasks and self.launch.reviewed_preset is None and self.task is None:
             action = self._open_model_picker
-        elif key == "F4" and not self.worker_tasks and self.task is None:
+        elif key == "F4" and not self.worker_tasks and self.task is None and not self.launch.change_assignments:
             action = self._open_saved_reviewers
         elif key == "F5" and self.launch.reviewed_preset and not self.worker_tasks and self.task is None:
             action = self._reload_preset
@@ -609,8 +647,10 @@ class SwarmLaunchView(Stack):
               and isinstance(index := self.roster.cursor_key, int)):
             if key == "F3" and self.launch.reviewed_preset is None:
                 action = partial(self._open_roles, index)
-            elif key == "F4" and self.launch.reviewed_preset is None:
+            elif key == "F4" and self.launch.reviewed_preset is None and not self.launch.change_assignments:
                 action = partial(self._open_worktrees, index)
+            elif key == "F8" and self.launch.change_assignments:
+                action = partial(self._open_patch, index)
             elif key == "Delete":
                 action = partial(self._reset_worker, index)
             else:

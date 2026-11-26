@@ -2759,6 +2759,7 @@ class WairuAvui:
             elif action == "launch":
                 launch = OperatorSwarmLaunch.for_session(self.session, args)
                 if launch.guided:
+                    await launch.capture_changes()
                     if launch.continued:
                         await asyncio.to_thread(launch.review_sources)
                     if launch.flags.preset is not None:

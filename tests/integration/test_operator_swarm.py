@@ -72,6 +72,62 @@ class DirectReviews:
         return f"Verified {name}. GOAL_COMPLETE"
 
 
+@pytest.mark.parametrize("committed", [False, True])
+def test_cli_git_review_gives_each_worker_its_own_exact_patch(tmp_path, committed):
+    pytest.importorskip("openai")
+    from benchmarks import replacement
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(workspace), *args], text=True).strip()
+
+    git("init", "-q")
+    for name in ("alpha", "beta", "excluded"):
+        (workspace / f"{name}.txt").write_text(f"old {name}\n")
+    git("add", ".")
+    git("-c", "user.name=Wairu Test", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    base = git("rev-parse", "HEAD")
+    (workspace / "alpha.txt").write_text("staged alpha\n")
+    git("add", "alpha.txt")
+    (workspace / "beta.txt").unlink()
+    (workspace / "excluded.txt").write_text("excluded change\n")
+    (workspace / "untracked.txt").write_text("untracked content\n")
+    comparison = "HEAD"
+    if committed:
+        git("add", "-u")
+        git("-c", "user.name=Wairu Test", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "head")
+        comparison = f"{base}..HEAD"
+        (workspace / "alpha.txt").write_text("later working copy\n")
+    observed = set()
+
+    class PatchReviews(DirectReviews):
+        def answer(self, body):
+            prompt = body["messages"][-1]["content"]
+            path, marker = ("alpha", "+staged alpha") if '"alpha.txt"' in prompt else ("beta", "-old beta")
+            assert marker in prompt and base in prompt and "Check the exceptional inputs" in prompt
+            assert "diff --git" in prompt and "Patch SHA-256" in prompt and "later working copy" not in prompt
+            other = "beta" if path == "alpha" else "alpha"
+            assert f"{other}.txt" not in prompt and "excluded change" not in prompt and "untracked content" not in prompt
+            observed.add(path)
+            return f"Verified {path}. GOAL_COMPLETE"
+
+    with replacement.serve(script := PatchReviews(False)) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        status, expired, output, error = replacement.invoke(
+            Path(sys.executable).with_name("wairu"),
+            ["--config", str(tmp_path / "wairu.toml"), "swarm", "run", "--changes", comparison,
+             "--model", f"deepseek:{replacement.MODEL}",
+             "--change-path", "alpha.txt", "--change-path", "beta.txt", "--review", "Check the exceptional inputs"],
+            env, workspace, 45,
+        )
+        assert not expired and status == 0, error.decode(errors="replace")
+        report = json.loads(output)
+        assert report["state"] == "completed" and len(report["members"]) == 2
+        assert observed == {"alpha", "beta"} and not script.failures
+
+
 def test_operator_swarm_keeps_its_keyword_index_for_a_cold_mixed_followup(tmp_path):
     pytest.importorskip("openai")
     pytest.importorskip("semantiscan.indexing.passages")

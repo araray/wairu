@@ -208,14 +208,21 @@ def run_swarm(
     preset: str | None = typer.Option(None, "--preset", help="Use a configured worker preset, optionally pinned as NAME@SHA256."),
     code_index: str | None = typer.Option(None, "--code-index", metavar="COLLECTION[@GENERATION]",
                                          help="Give read-only workers a workspace keyword index."),
+    changes: str | None = typer.Option(None, "--changes", metavar="BASE[..HEAD]",
+                                      help="Create one review assignment per tracked Git change."),
+    change_path: list[str] = typer.Option([], "--change-path", help="Restrict Git changes to a literal workspace path."),
+    review: str | None = typer.Option(None, "--review", help="Set the review focus for Git changes."),
+    model: str | None = typer.Option(None, "--model", help="Set one common worker model for Git changes."),
     expected_submission: str | None = typer.Option(None, "--expected-submission", hidden=True),
     expected_route_scopes: str | None = typer.Option(None, "--expected-route-scopes", hidden=True),
     local_job: str | None = typer.Option(None, "--local-job", hidden=True),
     local_owner: str | None = typer.Option(None, "--local-owner", hidden=True),
 ) -> None:
-    """Run the exact assignments in a JSON manifest without a parent model call."""
+    """Run a JSON manifest or capture tracked Git changes for independent reviewers."""
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
+        if changes is None and (change_path or review is not None or model is not None):
+            raise ValueError("--change-path, --review and --model require --changes.")
         submission = None
         route_scopes = None
         if expected_route_scopes is not None:
@@ -229,7 +236,7 @@ def run_swarm(
             )):
                 raise ValueError("Invalid saved provider configuration for the inline swarm launch")
         if local_job is not None or local_owner is not None:
-            if (manifest is not None or preset is not None or code_index is not None
+            if (manifest is not None or preset is not None or code_index is not None or changes is not None
                     or not all((local_job, local_owner, request_id, expected_submission))):
                 raise ValueError("Invalid inline swarm launch")
             batch = OperatorSubmission.bind(workspace, request_id, {}, budget).batch
@@ -243,9 +250,19 @@ def run_swarm(
             if submission.sha256 != expected_submission:
                 raise ValueError("The inline swarm assignments differ from the original launch")
         elif manifest is not None:
+            if changes is not None:
+                raise ValueError("Choose --manifest or --changes.")
             args = read_submission(manifest, preset=preset, code_index=code_index)
+        elif changes is not None:
+            from wairu.sessions.swarm_changes import capture_git_assignments
+
+            assignments = asyncio.run(capture_git_assignments(Path(workspace), changes, paths=change_path, focus=review))
+            args = validate_submission({
+                "description": "Git change review", "prompt_template": "{{item}}", "items": list(assignments.values()),
+                **({"model": model} if model is not None else {}),
+            }, preset=preset, code_index=code_index)
         else:
-            raise ValueError("Supply --manifest PATH.")
+            raise ValueError("Supply --manifest PATH or --changes BASE[..HEAD].")
         report = _submit_operator(ctx, journal, workspace, args, budget, request_id,
                                   expected_submission=expected_submission, submission=submission, route_scopes=route_scopes)
     except (ValueError, OSError, sqlite3.Error) as exc:

@@ -46,6 +46,7 @@ MAX_ACTIVE = 4
 MAX_JOB_WAIT_SECONDS = 10
 COMPLETION_LIMIT = 24
 MAX_SWARM_INPUT_BYTES = 16 * 1024
+MAX_LARGE_SWARM_INPUT_BYTES = 1024 * 1024
 ACTIVE_JOB_STATES = frozenset(("queued", "running", "stopping"))
 _ID = re.compile(r"[a-f0-9]{32}")
 _ACTIVE = frozenset(("queued", "running"))
@@ -216,6 +217,7 @@ class ProcessJobs:
     def start(
         self, argv, *, cwd=".", label="", timeout_seconds=1800, blocked=(), job_id=None,
         foreground_turn=None, detach_after_seconds=0, terminal=False, swarm_review=None, swarm_input=None,
+        large_swarm_input=False,
     ):
         if os.name != "posix":
             raise JobError("Persistent local jobs require POSIX process groups")
@@ -234,8 +236,10 @@ class ProcessJobs:
             if swarm_review is None or not isinstance(swarm_input, dict):
                 raise JobError("Inline assignments require a bound background swarm")
             swarm_input = json.dumps(swarm_input, ensure_ascii=False, allow_nan=False)
-            if len(swarm_input.encode()) > MAX_SWARM_INPUT_BYTES:
-                raise JobError("Inline assignments must fit within 16 KiB. Use --manifest for larger reviews.")
+            limit = MAX_LARGE_SWARM_INPUT_BYTES if large_swarm_input else MAX_SWARM_INPUT_BYTES
+            if len(swarm_input.encode()) > limit:
+                raise JobError("Captured Git assignments exceed 1 MiB. Narrow the selected paths." if large_swarm_input else
+                               "Inline assignments must fit within 16 KiB. Use --manifest for larger reviews.")
         if (not isinstance(argv, list) or not 1 <= len(argv) <= 128
                 or any(not isinstance(part, str) or "\0" in part for part in argv) or not argv[0]):
             raise JobError("Supply a nonempty executable and argument array")

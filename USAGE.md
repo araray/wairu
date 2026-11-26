@@ -1454,6 +1454,21 @@ For a quick review, put the exact assignments in the command.
 /swarm launch --task "Check retry behavior in src/parser.py" --task "Review error messages in src/formatter.py"
 ```
 
+To review Git changes with one read-only worker per file, use
+`/swarm launch --changes HEAD --review "Find regressions and missing tests"`.
+`HEAD` compares tracked working-tree changes, including staged additions, with
+the base commit. Use `--changes main..HEAD` for a commit-to-commit review.
+Repeat `--change-path PATH` to scope the comparison to literal paths in the
+current workspace. In AVUI, press **F2**, then **F8** on a worker to read its
+captured assignment and patch. Remove rows from the draft to skip files.
+Press **Enter** from the draft to launch. The queued assignments retain the
+captured patches if the checkout changes afterward.
+
+For a direct shell run, use
+`wairu swarm run --changes main..HEAD --model INSTANCE:MODEL`.
+Git reviews accept 2–128 files, up to 48 KiB of patch per file and 384 KiB
+across the review. Use `--change-path` to narrow larger comparisons.
+
 In AVUI, `/swarm` lists the conversation's recent review batches. Press **F2** to open
 a new review draft, **Enter** to inspect an existing batch, or **Esc** to chat
 while the workers run. Press **r** to refresh the list.

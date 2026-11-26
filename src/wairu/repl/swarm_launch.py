@@ -37,7 +37,10 @@ from wairu.sessions.swarm_submissions import (
 async def operator_swarm_command(session, action: str, arguments: str) -> str:
     if action == "launch":
         launch = OperatorSwarmLaunch.for_session(session, arguments)
-        return await asyncio.to_thread(launch.queue)
+        if launch.flags.draft:
+            raise ValueError("Open Wairu in AVUI to review a swarm draft.")
+        await launch.capture_changes()
+        return await asyncio.to_thread(launch.queue, tuple(launch.change_assignments) if launch.change_assignments else None)
     if action == "follow":
         return await asyncio.to_thread(
             follow_operator_swarm, arguments, owner=session.session_id, config_path=session.config_path,
@@ -192,10 +195,13 @@ def retry_operator_swarm(arguments: str, *, owner: str, config_path, credential_
 
 _LAUNCH_USAGE = ('Use /swarm launch --task "PROMPT" [--task "PROMPT" ...], '
                  'add --continue-worker WORKER "INSTRUCTION" to include saved reviewers, '
-                 'or use --manifest PATH. Use --draft in AVUI to write fresh assignments.')
+                 'or use --manifest PATH or --changes BASE[..HEAD]. Use --draft in AVUI to write fresh assignments.')
 
 LAUNCH_OPTIONS = {
     "--manifest": (1, False, "Read assignments from a local manifest"),
+    "--changes": (1, False, "Capture tracked changes against BASE or between BASE..HEAD"),
+    "--change-path": (1, True, "Include a literal path or directory in a Git change review"),
+    "--review": (1, False, "Set the review focus for a Git change review"),
     "--budget": (1, False, "Use a workspace spending budget"),
     "--code-index": (1, False, "Grant a keyword index as COLLECTION[@GENERATION]"),
     "--preset": (1, False, "Choose a configured swarm preset"),
@@ -230,6 +236,11 @@ def _launch_flags(arguments):
         not flags.manifest or flags.task or flags.model or flags.role is not None or flags.continue_worker
     )):
         raise ValueError(_LAUNCH_USAGE)
+    if flags.changes is not None:
+        if manifest_selected or flags.task or flags.continue_worker:
+            raise ValueError("Use --changes with its generated assignments, or choose manual assignments.")
+    elif flags.change_path or flags.review is not None:
+        raise ValueError("--change-path and --review require --changes.")
     if flags.preset is not None and (flags.model or flags.role is not None):
         raise ValueError("Choose a swarm preset or explicit model and role fields")
     if flags.code_index is not None:
@@ -256,6 +267,7 @@ class OperatorSwarmLaunch:
             raise ValueError("Choose each saved reviewer once")
         self.reviewed_sources = None
         self.inherited_code_index = None
+        self.change_assignments = {}
 
     @classmethod
     def for_session(cls, session, arguments):
@@ -269,6 +281,14 @@ class OperatorSwarmLaunch:
     def guided(self):
         return (self.flags.manifest is None and self.flags.task is None
                 and (self.flags.draft or not self.flags.continue_worker))
+
+    async def capture_changes(self):
+        if self.flags.changes is not None and not self.change_assignments:
+            from wairu.sessions.swarm_changes import capture_git_assignments
+
+            self.change_assignments = await capture_git_assignments(
+                self.workspace, self.flags.changes, paths=self.flags.change_path or (), focus=self.flags.review,
+            )
 
     def models_for(self, count):
         if self.flags.model and len(self.flags.model) > 1:
@@ -423,6 +443,12 @@ class OperatorSwarmLaunch:
             args = read_submission(path, preset=self.flags.preset, code_index=self.flags.code_index)
         else:
             tasks = assignments if self.guided else self.flags.task or ()
+            if self.flags.changes is not None:
+                if any(task not in self.change_assignments for task in tasks):
+                    raise ValueError("Keep or remove captured Git assignments. Use --review to change their focus.")
+                if any(reviewed_worktrees or ()):
+                    raise ValueError("Git change assignments use read-only workers.")
+                tasks = [self.change_assignments[task] for task in tasks]
             args = _inline_submission(
                 self.flags, self.default_route, tasks, self.continued,
                 member_models=member_models, member_roles=member_roles, member_workers=member_workers,
@@ -467,6 +493,7 @@ class OperatorSwarmLaunch:
         receipt = queue_operator_swarm(
             jobs, args, self.request, submission, config_path=self.config_path, budget=budget,
             path=path, preset=self.flags.preset, code_index=self.flags.code_index, preflight=preflight, route_scopes=route_scopes,
+            **({"large_inline": True} if self.change_assignments else {}),
         )
         return _format_launch(receipt, budget=budget)
 
@@ -521,8 +548,14 @@ def _operator_route_grants(session, jobs, args, compiled_preset=None, *, submiss
 
 def launch_operator_swarm(arguments: str, *, owner: str, config_path, inherited_budget: str | None,
                           default_route: str | None = None) -> str:
-    return OperatorSwarmLaunch(arguments, owner=owner, config_path=config_path,
-                               inherited_budget=inherited_budget, default_route=default_route).queue()
+    launch = OperatorSwarmLaunch(arguments, owner=owner, config_path=config_path,
+                                 inherited_budget=inherited_budget, default_route=default_route)
+    if launch.flags.draft:
+        raise ValueError("Open Wairu in AVUI to review a swarm draft.")
+    if launch.flags.changes is not None:
+        asyncio.run(launch.capture_changes())
+        return launch.queue(tuple(launch.change_assignments))
+    return launch.queue()
 
 
 def _format_launch(receipt, *, budget=None):

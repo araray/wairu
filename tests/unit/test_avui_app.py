@@ -913,6 +913,69 @@ async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_e
         await run
 
 
+async def test_git_swarm_draft_previews_and_queues_the_captured_patch(tmp_path, monkeypatch):
+    import subprocess
+    from avui.runtime import Event
+
+    from wairu.sessions.process_jobs import ProcessJobs
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    subprocess.run(["git", "init", "-q"], check=True)
+    files = [tmp_path / "a.txt", tmp_path / "b.txt"]
+    for path in files:
+        path.write_text("original\n")
+    subprocess.run(["git", "add", "--", *(path.name for path in files)], check=True)
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-qm", "original"], check=True)
+    for path in files:
+        path.write_text(f"captured text for {path.name}\n")
+    jobs = []
+
+    def start(_jobs, argv, **options):
+        jobs.append((argv, options))
+        return {"job_id": options["job_id"]}
+
+    monkeypatch.setattr(ProcessJobs, "start", start)
+    session = ReviewSession()
+    session.session_id, session.config_path = "owner", None
+    session.get_session_info = lambda: {"provider": "fixture", "model": "review"}
+    backend = HeadlessBackend(HeadlessConfig(Size(112, 24)))
+    host = WairuAvui(session, backend)
+    run = asyncio.create_task(host.run())
+
+    def key(value):
+        host.surface.tree.router.dispatch_input(Event("input.key.pressed", source="test", payload={"key": value}))
+
+    try:
+        await wait_for(lambda: host.composer.tree is not None)
+        host.composer.set_text("/swarm launch --changes HEAD")
+        assert host.composer.submit()
+        await wait_for(lambda: host.swarm_launch_view is not None and "Captured Git changes" in backend.plain_text())
+        view = host.swarm_launch_view
+        assert view.editor.value == 'Review change for "a.txt"\n\nReview change for "b.txt"'
+        assert jobs == []
+        key("F2")
+        await wait_for(lambda: host.surface.tree.focused_widget is view.roster)
+        key("F8")
+        await wait_for(lambda: "+captured text for a.txt" in backend.plain_text())
+        files[0].write_text("different working copy after preview\n")
+        key("Esc")
+        await wait_for(lambda: view.patch_preview is None and host.surface.tree.focused_widget is view.roster)
+        key("Esc")
+        await wait_for(lambda: host.surface.tree.focused_widget is view.editor)
+        assert view.editor.submit()
+        await wait_for(lambda: host.swarm_launch_view is None)
+        (argv, options), = jobs
+        assert options["large_swarm_input"] is True
+        first, second = options["swarm_input"]["items"]
+        assert "+captured text for a.txt" in first and "+captured text for b.txt" in second
+        assert "different working copy" not in first and not any("captured text" in part for part in argv)
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_tasks_reads_the_original_report_after_retry(tmp_path, monkeypatch):
     from avui.runtime import Event
     from typer.testing import CliRunner

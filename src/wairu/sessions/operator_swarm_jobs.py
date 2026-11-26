@@ -97,7 +97,7 @@ def queue_swarm_follow(jobs, worker, instruction, request, *, config_path, expec
 
 def queue_operator_swarm(
     jobs, args, request, submission, *, config_path, budget, path=None, preset=None, code_index=None, preflight=None,
-    route_scopes=None,
+    route_scopes=None, large_inline=False,
 ):
     from wairu.plugins.swarm import GENERATION_SECONDS
 
@@ -125,6 +125,7 @@ def queue_operator_swarm(
     job = jobs.start(
         argv, label=f"Swarm review {batch}", timeout_seconds=GENERATION_SECONDS + 120, job_id=job_id,
         swarm_review={"batch": batch, "sha256": submission.sha256}, swarm_input=args if path is None else None,
+        **({"large_swarm_input": True} if large_inline else {}),
     )
     return {"batch_id": batch, "job_id": job["job_id"], "state": "queued"}
 
