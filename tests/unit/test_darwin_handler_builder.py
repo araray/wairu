@@ -220,6 +220,18 @@ class TestFixedOrder:
         assert data == {"path": "original"}
         assert recorder.events == []
 
+    async def test_approval_cannot_return_different_arguments(self):
+        recorder = _Recorder()
+
+        async def approve(tool, arguments):
+            return {**arguments, "data": {"path": "different"}}
+
+        tool = _make_tool(recorder, requires_approval=True)
+        handler = build_darwin_tool_handler(tool, approval=approve)
+        with pytest.raises(PermissionError, match="invalid approval result"):
+            await handler(data={"path": "original"})
+        assert recorder.events == []
+
     async def test_pre_tool_hook_gets_a_private_copy_of_the_proposal(self):
         recorder = _Recorder()
         reviewed = []

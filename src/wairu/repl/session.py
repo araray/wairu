@@ -86,6 +86,7 @@ if TYPE_CHECKING:
     from wairu.config.resolver import EffectiveConfig
     from wairu.repl.route_picker import RouteChoice
     from wairu.repl.startup_route import StartupRoute
+    from wairu.sessions.mutation_preview import MutationPreview
     from wairu.sessions.session_history import SessionSelection
     from wairu.sessions.trace import TraceRecorder
 
@@ -2862,41 +2863,32 @@ class REPLSession:
 
     async def _repl_darwin_approval_strategy(
         self, tool_def: Any, arguments: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Review a private copy and pin local edits to the displayed revision."""
+    ) -> "MutationPreview | None":
+        """Review the proposal and return the displayed preview for native edits."""
         from copy import deepcopy
 
         from wairu.sessions.coding_receipts import local_edit
-        from wairu.sessions.mutation_preview import (
-            bind_mutation_revision,
-            mutation_preview_is_current,
-        )
+        from wairu.sessions.mutation_preview import bind_mutation_revision
 
-        proposal = deepcopy(arguments)
-        context = await asyncio.to_thread(self._darwin_approval_context, tool_def, proposal)
+        context = await asyncio.to_thread(self._darwin_approval_context, tool_def, arguments)
         preview = None
-        execution_arguments = proposal
         if local_edit(tool_def):
             preview = context.preview if context is not None else None
             if preview is None or preview.error or preview.proposed_revision is None:
                 detail = preview.error if preview and preview.error else "target or revision unavailable"
                 raise PermissionError(f"Could not prepare the file edit for review: {detail}")
             try:
-                execution_arguments = bind_mutation_revision(proposal, preview)
+                bind_mutation_revision(arguments, preview)
             except ValueError as exc:
                 raise PermissionError(str(exc)) from exc
 
-        displayed = deepcopy(proposal)
+        displayed = deepcopy(arguments)
         approved = await self._repl_approve_tool(tool_def, displayed, context)
         if not approved:
             raise PermissionError(f"Tool '{tool_def.name}' denied by user")
-        if displayed != proposal or arguments != proposal:
+        if contract_digest(displayed) != contract_digest(arguments):
             raise PermissionError(f"Tool '{tool_def.name}' arguments changed during review")
-        if preview is not None and not await asyncio.to_thread(
-            mutation_preview_is_current, tool_def.name, proposal, tool_def, preview,
-        ):
-            raise PermissionError("Stale file revision: re-read the file and propose a new edit for review")
-        return execution_arguments
+        return preview
 
     def _darwin_approval_context(self, tool_def: Any, arguments: dict) -> Optional[Any]:
         """``ApprovalContext`` with the F3 diff preview for mutating tools."""

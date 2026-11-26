@@ -43,7 +43,10 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequen
 from contextlib import aclosing
 from copy import deepcopy
 from datetime import datetime
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
+
+if TYPE_CHECKING:
+    from wairu.sessions.mutation_preview import MutationPreview
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +62,7 @@ logger = logging.getLogger(__name__)
 #:   a "no" raises ("denied by user").
 #: * headless: the declarative approval policy decides; a denial raises
 #:   ("denied by approval policy").
-ApprovalStrategy = Callable[[Any, dict[str, Any]], Awaitable[dict[str, Any] | None]]
+ApprovalStrategy = Callable[[Any, dict[str, Any]], Awaitable["MutationPreview | None"]]
 
 DARWIN_INTERRUPTED_MESSAGE = (
     "Darwin stopped before returning an answer. Check for effects from this turn before retrying."
@@ -462,6 +465,24 @@ def _emit_outcome(
         logger.debug("Darwin tool outcome callback failed: %s", exc)
 
 
+async def _bind_reviewed_edit(
+    tool: Any, arguments: dict[str, Any], preview: MutationPreview,
+) -> dict[str, Any]:
+    from wairu.sessions.coding_receipts import local_edit
+    from wairu.sessions.mutation_preview import MutationPreview, bind_mutation_revision, mutation_preview_is_current
+
+    if not isinstance(preview, MutationPreview) or not local_edit(tool):
+        raise PermissionError(f"Tool '{tool.name}' received an invalid approval result")
+    if preview.error or preview.proposed_revision is None:
+        raise PermissionError(f"Tool '{tool.name}' received an incomplete file preview")
+    if not await asyncio.to_thread(mutation_preview_is_current, tool.name, arguments, tool, preview):
+        raise PermissionError("Stale file revision: re-read the file and propose a new edit for review")
+    try:
+        return bind_mutation_revision(arguments, preview)
+    except ValueError as exc:
+        raise PermissionError(str(exc)) from exc
+
+
 def build_darwin_tool_handler(
     tool_def: Any,
     *,
@@ -508,9 +529,9 @@ def build_darwin_tool_handler(
             ``RuntimeError('blocked by moderation: ...')``.
         approval: The per-surface :data:`ApprovalStrategy`; consulted only
             when ``tool_def.requires_approval`` and expected to RAISE
-            ``PermissionError`` to deny. It can return revision-bound
-            arguments for the writer. A tool that requires approval is denied
-            when the host has no approval strategy.
+            ``PermissionError`` to deny. It can return the reviewed file
+            preview to bind the writer to its pre-image. A tool that requires
+            approval is denied when the host has no approval strategy.
         recorder: Optional F9 raw-result sink ``(tool_name, structured)`` —
             called on success BEFORE ``post_tool`` so records carry the dict
             shape source-extraction needs (fly passes
@@ -589,11 +610,11 @@ def build_darwin_tool_handler(
                 if approval is None:
                     raise PermissionError(f"Tool '{name}' requires a host approval strategy")
                 reviewed = deepcopy(arguments)
-                bound = await approval(tool_def, reviewed)
+                preview = await approval(tool_def, reviewed)
                 if reviewed != arguments:
                     raise PermissionError(f"Tool '{name}' arguments changed during approval")
-                if bound is not None:
-                    execution_arguments = bound
+                if preview is not None:
+                    execution_arguments = await _bind_reviewed_edit(tool_def, arguments, preview)
             except PermissionError:
                 _emit_outcome(on_outcome, name, False, False)
                 raise

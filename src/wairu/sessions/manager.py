@@ -17,7 +17,6 @@ import json
 import logging
 import uuid
 from collections.abc import AsyncIterator
-from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -27,6 +26,7 @@ from wairu.sessions.context_window import ContextWindowPolicy
 from wairu.sessions.correlation import correlation_scope, record_attribution
 from wairu.sessions.deferred_approvals import DeferredToolApprovals
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.mutation_preview import MutationPreview
 from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.signals import parse_control_signal
 from wairu.sessions.tool_dispatch import (
@@ -1710,7 +1710,7 @@ class AutonomousSession:
 
     async def _darwin_approval_strategy(
         self, tool_def: Any, arguments: dict[str, Any],
-    ) -> dict[str, Any] | None:
+    ) -> MutationPreview | None:
         """Offer the exact invocation or consume its one-use approval."""
         if tool_def.name in self._approved_tools:
             return None
@@ -1719,37 +1719,29 @@ class AutonomousSession:
         from wairu.sessions.mutation_preview import (
             bind_mutation_revision,
             compute_mutation_preview,
-            mutation_preview_is_current,
         )
 
-        proposal = deepcopy(arguments)
         preview = None
         bound = None
         if local_edit(tool_def):
             preview = await asyncio.to_thread(
-                compute_mutation_preview, tool_def.name, proposal, definition=tool_def,
+                compute_mutation_preview, tool_def.name, arguments, definition=tool_def,
             )
             if preview is None or preview.error or preview.proposed_revision is None:
                 detail = preview.error if preview and preview.error else "target or revision unavailable"
                 raise PermissionError(f"Could not prepare the file edit for review: {detail}")
             try:
-                bound = bind_mutation_revision(proposal, preview)
+                bound = bind_mutation_revision(arguments, preview)
             except ValueError as exc:
                 raise PermissionError(str(exc)) from exc
 
-        offer = self._deferred_tool_approvals.review(tool_def, proposal, preview, bound)
+        offer = self._deferred_tool_approvals.review(tool_def, arguments, preview, bound)
         if offer is not None:
             if offer not in self._darwin_pending_tool_approval:
                 self._darwin_pending_tool_approval.append(offer)
             raise PermissionError(f"Tool '{tool_def.name}' requires Wairu approval before execution")
 
-        if preview is not None and not await asyncio.to_thread(
-            mutation_preview_is_current, tool_def.name, proposal, tool_def, preview,
-        ):
-            raise PermissionError("Stale file revision: re-read the file and propose a new edit for review")
-        if arguments != proposal:
-            raise PermissionError("Tool arguments changed after approval. Request a new approval.")
-        return bound if bound is not None else proposal
+        return preview
 
     def _reset_darwin_tool_results(self) -> None:
         """Drop any buffered raw tool results before a fresh Darwin run/stream."""
