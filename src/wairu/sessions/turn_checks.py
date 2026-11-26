@@ -5,7 +5,7 @@ from uuid import UUID
 
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import UninitializedJournal, default_journal
-from wairu.sessions.tool_outcomes import shell_detached, shell_exit_details, shell_exit_label
+from wairu.sessions.tool_outcomes import shell_exit_label, shell_result_summary
 
 _EXCERPT_CHARS = 1200
 _EXCERPT_LINES = 10
@@ -58,10 +58,14 @@ def recorded_shell_outcome(turn, key):
             return "awaiting approval", {}
         return "no execution recorded", {}
     execution = saved["result"]
-    if details := shell_exit_details("run_command", execution):
-        return shell_exit_label(details), execution
-    if shell_detached("run_command", execution):
-        return f"detached · job {execution['result']['job_id']}", execution
+    outcome = shell_result_summary("run_command", execution)
+    if "exit_code" in outcome:
+        return shell_exit_label(outcome), execution
+    state = outcome.get("state")
+    if state == "detached":
+        return f"detached · job {outcome['job_id']}", execution
+    if state in ("blocked", "cancelled", "failed"):
+        return state, execution
     return "exit unconfirmed" if saved["executed"] else "did not run", execution
 
 

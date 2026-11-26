@@ -73,7 +73,7 @@ from wairu.sessions.tool_outcomes import (
     OUTPUT_LIMIT_REDRAFT_POLICY,
     REPEATED_TOOL_FAILURE_POLICY, TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_REJECTED, TOOL_STALLED, TOOL_STALL_MESSAGE,
     compact_search_feedback, failed_tool_round,
-    output_limited_answer, tool_error_summary, tool_failure,
+    output_limited_answer, shell_result_summary, tool_error_summary, tool_failure,
 )
 from wairu.sessions.tool_routes import ToolRoute
 from wairu.sessions.turn_usage import valid_model_usage
@@ -2578,6 +2578,8 @@ class CodingReceipts(JournalWriter):
                     if "versioned" in offer:
                         item["editor_handoff"]["mode"] = "versioned"
                 saved = self.results.get(key, {})
+                if saved and (shell := shell_result_summary(call["name"], saved["result"])):
+                    item["shell_outcome"] = shell
                 if "shell_completion" in saved:
                     item["shell_completion"] = {
                         "effect_sequence": saved["shell_completion"], "result_sequence": saved["sequence"],

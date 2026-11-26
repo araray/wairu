@@ -128,20 +128,45 @@ def shell_detached(tool_name: str, execution: dict) -> bool:
     )
 
 
-def detached_shell_summary(tool_name: str, execution: dict) -> dict:
-    if not shell_detached(tool_name, execution):
+def shell_result_summary(tool_name: str, execution: dict) -> dict:
+    """Project shell outcomes and retained output coordinates without exposing output content."""
+    payload = execution.get("result")
+    if tool_name != "run_command" or execution.get("success") is not True or not isinstance(payload, dict):
         return {}
-    payload = execution["result"]
-    summary = {"state": "detached", "job_id": payload["job_id"]}
-    if reason := payload.get("detach_reason"):
-        summary["detach_reason"] = reason
+    if shell_detached(tool_name, execution):
+        return {"state": "detached", "job_id": payload["job_id"],
+                **({"detach_reason": reason} if (reason := payload.get("detach_reason")) else {})}
+    state = _shell_state(payload)
+    summary = shell_exit_details(tool_name, execution)
+    if state in ("blocked", "unconfirmed", "cancelled", "failed"):
+        summary["state"] = state
+    if isinstance(job := payload.get("job_id"), str) and job:
+        summary["job_id"] = job
+    outputs = execution.get("output_artifacts")
+    if isinstance(outputs, dict):
+        fields = ("artifact_id", "observed_bytes", "retained_bytes", "gap")
+        refs = {name: {key: record[key] for key in fields if key in record}
+                for name in ("stdout", "stderr") if isinstance(record := outputs.get(name), dict)}
+        if refs:
+            summary["output_artifacts"] = refs
     return summary
+
+
+def _shell_state(payload: dict) -> str | None:
+    if (status := payload.get("status")) is not None:
+        return status
+    # Older blocked results carried the policy denial only in the shell payload.
+    if (payload.get("returncode") == -1 and payload.get("stdout") == ""
+            and isinstance(stderr := payload.get("stderr"), str) and stderr.startswith("Blocked command pattern:")):
+        return "blocked"
+    return None
 
 
 def shell_exit_details(tool_name: str, execution: dict) -> dict:
     payload = execution.get("result")
     if (tool_name == "run_command" and execution.get("success") is True and isinstance(payload, dict)
-            and type(payload.get("returncode")) is int):
+            and type(payload.get("returncode")) is int
+            and _shell_state(payload) not in ("blocked", "unconfirmed", "cancelled", "failed")):
         return {"exit_code": payload["returncode"], "timed_out": payload.get("timed_out") is True}
     return {}
 

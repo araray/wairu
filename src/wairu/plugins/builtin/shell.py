@@ -112,11 +112,13 @@ class ShellPlugin(WairuPlugin):
 
         Returns:
             Dict with ``returncode``, ``stdout``, ``stderr``, ``timed_out``.
+            A blocked command or an unconfirmed exit also has ``status``.
         """
         # Safety check: blocked commands
         for blocked in self.blocked_commands:
             if blocked in command:
                 return {
+                    "status": "blocked",
                     "returncode": -1,
                     "stdout": "",
                     "stderr": f"Blocked command pattern: {blocked!r}",
@@ -138,6 +140,7 @@ class ShellPlugin(WairuPlugin):
         except Exception as e:
             logger.error("run_command failed: %s", e)
             return {
+                "status": "unconfirmed",
                 "returncode": -1,
                 "stdout": "",
                 "stderr": str(e),

@@ -43,6 +43,9 @@ assert "wairu.repl.session" not in sys.modules
     assert result.returncode == 0, result.stderr
 
 
+EXECUTED_SHELL = {"name": "run_command", "approved": True, "ok": True, "exit_code": 0, "timed_out": False}
+
+
 def make_tool(
     name: str = "run_command",
     risk_level: str = "high",
@@ -215,7 +218,7 @@ class TestHeadlessApprovalPolicy:
             )
         assert result.exit_code == 0
         payload = json.loads(result.stdout)
-        assert payload["tool_calls"] == [{"name": "run_command", "approved": True, "ok": True}]
+        assert payload["tool_calls"] == [EXECUTED_SHELL]
         assert calls == [{"command": "ls -la", "timeout": 10}]
 
     def test_default_mode_approves_low_risk(self, monkeypatch, make_mock_llmcore):
@@ -225,7 +228,7 @@ class TestHeadlessApprovalPolicy:
             result = runner.invoke(app, ["-p", "list files", "--output-format", "json"])
         assert result.exit_code == 0
         payload = json.loads(result.stdout)
-        assert payload["tool_calls"] == [{"name": "run_command", "approved": True, "ok": True}]
+        assert payload["tool_calls"] == [EXECUTED_SHELL]
         assert len(calls) == 1
 
     def test_approve_all_mode(self, monkeypatch, make_mock_llmcore):
@@ -238,7 +241,7 @@ class TestHeadlessApprovalPolicy:
             )
         assert result.exit_code == 0
         payload = json.loads(result.stdout)
-        assert payload["tool_calls"] == [{"name": "run_command", "approved": True, "ok": True}]
+        assert payload["tool_calls"] == [EXECUTED_SHELL]
         assert len(calls) == 1
 
     def test_deny_all_mode_overrides_allowed_tools(self, monkeypatch, make_mock_llmcore):
@@ -310,7 +313,7 @@ class TestHeadlessHooks:
         assert result.exit_code == 0
         payload = json.loads(result.stdout)
         assert len(calls) == 1
-        assert payload["tool_calls"] == [{"name": "run_command", "approved": True, "ok": True}]
+        assert payload["tool_calls"] == [EXECUTED_SHELL]
 
     def test_session_start_hook_fires(self, monkeypatch, make_mock_llmcore, tmp_path):
         llm = make_mock_llmcore(first_text="Hello.", tool_call_response={

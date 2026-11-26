@@ -22,7 +22,7 @@ from wairu.sessions.process_jobs import (
     SWARM_REVIEW_RECONCILED,
     TERMINAL_ADOPTED,
 )
-from wairu.sessions.tool_outcomes import shell_detached, tool_effect_ok, tool_error_summary
+from wairu.sessions.tool_outcomes import shell_detached, shell_exit_details, tool_effect_ok, tool_error_summary
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 
 _TITLES = {
@@ -273,8 +273,7 @@ def verify_effect_link(event, link):
         detail.update(disposition="Shell detached", job_id=payload["job_id"])
         if reason := payload.get("detach_reason"):
             detail["detach_reason"] = reason
-    if name == "run_command" and isinstance(payload, dict) and type(payload.get("returncode")) is int:
-        detail.update(exit_code=payload["returncode"], timed_out=payload.get("timed_out") is True)
+    detail.update(shell_exit_details(name, result))
     return detail
 
 

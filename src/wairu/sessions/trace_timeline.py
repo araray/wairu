@@ -26,6 +26,7 @@ from wairu.sessions.recorded_provider import (
 from wairu.sessions.tool_outcomes import (
     HOST_TOOL_REJECTION,
     shell_detached,
+    shell_exit_details,
     tool_error_summary,
     tool_outcome_ok,
 )
@@ -336,9 +337,7 @@ def _project_tool(entry, body, proposals, effect_starts, requests, decisions):
         payload = result.get("result")
         if shell_detached(tool, result):
             entry.update(outcome="detached", job_id=payload["job_id"])
-        if tool == "run_command" and isinstance(payload, dict) and type(payload.get("returncode")) is int:
-            entry["exit_code"] = payload["returncode"]
-            entry["timed_out"] = payload.get("timed_out") is True
+        entry.update(shell_exit_details(tool, result))
 
 
 def project_timeline_capture(number, report, marks, entries, receipts, *, input_origin=None, input_delivery=None):

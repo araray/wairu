@@ -101,8 +101,8 @@ from wairu.sessions.tool_outcomes import (
     REPEATED_TOOL_FAILURE_POLICY,
     TOOL_LIMIT_SYNTHESIS_POLICY,
     TOOL_REJECTED,
-    detached_shell_summary,
     max_tool_rounds_from_config,
+    shell_result_summary,
     tool_error_summary,
     tool_limit_notice,
 )
@@ -1183,7 +1183,7 @@ def _summarize_tool_calls(turn: ToolTurnResult) -> list[dict[str, Any]]:
             "approved": True,
             "ok": tool_outcome_ok(executed["tool_name"], executed),
             **tool_error_summary(executed),
-            **detached_shell_summary(executed["tool_name"], executed),
+            **shell_result_summary(executed["tool_name"], executed),
             **({"recovery": executed["recovery"]} if "recovery" in executed else {}),
         }
         for executed in turn.tools_executed

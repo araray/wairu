@@ -843,9 +843,23 @@ class TestShellPlugin:
 
     @pytest.mark.asyncio
     async def test_run_command_blocked(self, shell):
-        result = await shell.run_command(command="rm -rf /")
+        from wairu.sessions.tool_outcomes import shell_result_summary
+
+        result = await shell.run_command(command="echo 'rm -rf /'")
         assert result["returncode"] == -1
         assert "Blocked" in result["stderr"]
+        assert shell_result_summary("run_command", {"success": True, "result": result}) == {"state": "blocked"}
+
+    @pytest.mark.asyncio
+    async def test_run_command_without_an_exit_receipt(self, shell, monkeypatch):
+        from wairu.sessions.tool_outcomes import shell_result_summary
+
+        async def fail(*_args, **_kwargs):
+            raise OSError("Fixture process unavailable")
+
+        monkeypatch.setattr("wairu.plugins.builtin.shell.run_local_command", fail)
+        result = await shell.run_command(command="echo hello")
+        assert shell_result_summary("run_command", {"success": True, "result": result}) == {"state": "unconfirmed"}
 
     @pytest.mark.asyncio
     async def test_run_command_nonzero_exit(self, shell):

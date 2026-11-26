@@ -1364,7 +1364,7 @@ def test_pending_shell_call_from_an_older_recording_keeps_its_inline_prefix(work
     [("success", 0, "Verified the edit."), ("nonzero", 7, "Verifier exited with code 7."),
      ("timeout", -1, "Verifier timed out."), ("pre-hook", 0, "Verified the edit.")],
 )
-def test_shell_exit_is_committed_before_the_handler_returns(workspace, mode, returncode, response):
+def test_shell_exit_is_committed_before_the_handler_returns(workspace, monkeypatch, mode, returncode, response):
     script = workspace / "verify.py"
     if mode == "timeout":
         (workspace / "shell-timeout").touch()
@@ -1394,6 +1394,8 @@ def test_shell_exit_is_committed_before_the_handler_returns(workspace, mode, ret
     }
     result = saved["result"]["result"]
     assert result["returncode"] == returncode and result["timed_out"] == (mode == "timeout")
+    shell = call["shell_outcome"]
+    assert shell["exit_code"] == returncode and shell["timed_out"] is (mode == "timeout")
     assert "file checked" in result["stdout"]
     if mode == "success":
         record, = turn.output_records()
@@ -1412,6 +1414,27 @@ def test_shell_exit_is_committed_before_the_handler_returns(workspace, mode, ret
     trace = workspace / "resumed.jsonl"
     code, outcome, _ = run_host(workspace, ["--resume-turn", turn.id, "--trace-file", str(trace)])
     assert code == 0 and outcome["response"] == response
+    [summary] = [item for item in outcome["tool_calls"] if item["name"] == "run_command"]
+    assert summary == {**shell, "name": "run_command", "approved": True, "ok": returncode == 0}
+    from wairu.cli.main import app
+
+    with monkeypatch.context() as local:
+        local.chdir(workspace)
+        local.setenv("HOME", str(workspace))
+        local.setenv("XDG_DATA_HOME", str(workspace / ".local/share"))
+        replayed = CliRunner().invoke(app, ["--config", "fixture.toml", "--resume-turn", turn.id,
+                                          "--output-format", "jsonl"])
+        assert replayed.exit_code == 0, replayed.output
+        frames = [json.loads(line) for line in replayed.stdout.splitlines()]
+        [frame] = [item for item in frames if item["type"] == "tool.settled" and item["name"] == "run_command"]
+        assert frame["replayed"] and frame["executed"] and frame["ok"] is (returncode == 0)
+        assert {key: frame[key] for key in shell} == shell
+        if mode == "nonzero":
+            reference = frame["output_artifacts"]["stderr"]
+            assert reference["retained_bytes"] == len(exact) and "head" not in reference and "tail" not in reference
+            output = CliRunner().invoke(app, ["turn", "output", turn.id, reference["artifact_id"],
+                                             "--offset", str(len(exact) - len(suffix))])
+            assert output.exit_code == 0 and b64decode(json.loads(output.stdout)["base64"]) == suffix
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
     assert (workspace / "checks").read_text() == "file checked\n"
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]

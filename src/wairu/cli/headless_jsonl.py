@@ -15,7 +15,7 @@ from wairu.sessions.tool_outcomes import (
     EXIT_OUTPUT_TRUNCATED,
     EXIT_TOOL_REJECTED,
     EXIT_TOOL_STALLED,
-    detached_shell_summary,
+    shell_result_summary,
     tool_error_summary,
     tool_outcome_ok,
 )
@@ -179,7 +179,7 @@ class HeadlessJsonl:
                       name=result["tool_name"], executed=body["executed"],
                       ok=tool_outcome_ok(result["tool_name"], result), **origin,
                       **tool_error_summary(result),
-                      **detached_shell_summary(result["tool_name"], result))
+                      **shell_result_summary(result["tool_name"], result))
 
     def _step(self, body, call_id):
         return body.get("step", self._legacy_steps.get(call_id))
