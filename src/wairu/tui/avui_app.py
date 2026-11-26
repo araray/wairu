@@ -465,7 +465,15 @@ class WairuAvui:
         elif token == "steer":
             self._start_steering(command, done)
             return
+        elif token == "compact" and command.casefold().split(maxsplit=2)[1:2] in (["history"], ["show"]):
+            if self.inspection is not None and not self.inspection.done():
+                done(False, "Inspection in progress")
+                return
+            self.inspection = asyncio.create_task(self._inspect_compactions(command.split(maxsplit=1)[1]))
         elif token == "compact" and (chat := self._foreground_chat) is not None:
+            if command.casefold().split(maxsplit=2)[1:2] == ["restore"]:
+                done(False, "Finish the current turn before restoring a handoff")
+                return
             parts = command.split(maxsplit=1)
             if problem := self._queue_compaction(chat, parts[1] if len(parts) == 2 else ""):
                 done(False, problem)
@@ -1289,6 +1297,16 @@ class WairuAvui:
             self._show_report(str(exc), TranscriptStatus.FAILED)
         else:
             self.code_search = view
+
+    async def _inspect_compactions(self, args):
+        from wairu.repl.compaction_commands import compaction_command
+
+        try:
+            report = await compaction_command(self.session, args)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self._show_report(str(exc), TranscriptStatus.FAILED)
+        else:
+            self._show_report(report)
 
     def _close_code_search(self, view, quote):
         if self._closing or self.code_search is not view or self.surface.tree is None:

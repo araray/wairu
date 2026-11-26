@@ -66,7 +66,9 @@ def test_compact_is_applied_after_reopen_without_rewriting_history(tmp_path, mon
             "--provider", "deepseek", "--model", fixture.MODEL, "--session", "owner",
         ]
         if recorded:
-            command.extend(("--record-turns", "--tui-backend", "avui"))
+            traces = tmp_path / "captures"
+            traces.mkdir()
+            command.extend(("--record-turns", "--tui-backend", "avui", "--trace-dir", str(traces), "--trace-context"))
             _closed_turn(workspace, source.messages, provider="deepseek", model=fixture.MODEL)
         prompt = b"Enter sends" if recorded else b"wairu [owner]"
 
@@ -85,14 +87,25 @@ def test_compact_is_applied_after_reopen_without_rewriting_history(tmp_path, mon
             else:
                 peer.send(b"/compact --commit " + proposal.group() + b"\r")
             peer.terminal(b"Compacted 3 older messages")
-            if not recorded:
+            if recorded:
+                peer.send(b"/compact --keep-recent 1\r")
+                peer.terminal(b"Compacted 5 older messages")
+                peer.send(b"/compact history\r")
+                peer.terminal("Handoff #2 · latest".encode())
+                peer.send(b"/compact show 1\r")
+                peer.terminal(b"Source turn")
+                peer.send(b"/compact restore 1\r")
+                peer.terminal(b"Restored handoff #1 as #3")
+                peer.send(b"/compact restore 1\r")
+                peer.terminal(b"Handoff #3 already uses the selected extract")
+            else:
                 peer.terminal(prompt)
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 
         assert saved.read_bytes() == original and script.requests == []
         [cut] = journal.streams(str(workspace), CATEGORY)
-        [event] = journal.events(str(workspace), CATEGORY, cut["id"])
+        event, *later = journal.events(str(workspace), CATEGORY, cut["id"])
         assert event["kind"] == KIND
         body = event["body"]
         covering = body["text"]
@@ -100,6 +113,14 @@ def test_compact_is_applied_after_reopen_without_rewriting_history(tmp_path, mon
         assert body["retained_messages"] == 3
         assert body["estimate"]["source_tokens"] > body["estimate"]["handoff_tokens"]
         assert "Do not run a deployment." in covering and "VERIFIED RESULT" in covering
+        if recorded:
+            extended, restored = [item["body"] for item in later]
+            assert len(extended["source_ids"]) == 5
+            assert restored["text"] == covering and restored["source_ids"] == body["source_ids"]
+            assert restored["restored_from"] == {"sequence": 1, "proposal": contract_digest(body)}
+            assert restored["superseded"] == {"sequence": 2, "proposal": contract_digest(extended)}
+        else:
+            assert not later
 
         with Peer(command, env, workspace, 50, tmp_path / "reopened.log") as peer:
             peer.terminal(prompt)
@@ -108,6 +129,15 @@ def test_compact_is_applied_after_reopen_without_rewriting_history(tmp_path, mon
             peer.terminal(b"turn 3" if recorded else prompt)
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
+
+        if recorded:
+            from wairu.sessions.trace import inspect_trace
+            from wairu.sessions.trace_ancestry import inspect_ancestry
+
+            [capture] = traces.glob("*.jsonl")
+            ancestry = inspect_ancestry(inspect_trace(capture, include_context=True), "1")
+            assert ancestry["state"] == "matched_at_adapter_input" and ancestry["history_coverage"] == "complete"
+            assert [cut["sequence"] for cut in ancestry["cuts"]] == [3]
 
     assert not script.failures and len(script.requests) == 1
     history = json.loads(saved.read_text())["messages"]
@@ -193,6 +223,8 @@ def test_avui_compact_queues_behind_a_native_tool_turn(tmp_path, monkeypatch, re
             peer.send(b"Read the evidence file.\r")
             try:
                 assert entered.wait(20)
+                peer.send(b"/compact history\r")
+                peer.terminal(("Handoff #1 · latest" if automatic else "No committed handoffs").encode())
                 selection = f' --focus "{focus}"' if focused else ""
                 peer.send(f"/compact --keep-recent 3{selection}\r".encode())
                 peer.terminal(b"Compaction queued for the end of this turn.")
@@ -258,3 +290,40 @@ async def test_local_proposal_cannot_commit_after_history_or_pending_work_change
     with pytest.raises(ValueError, match="pending turn"):
         await review_live_handoff(*scope, proposal["proposal"], recorded=False)
     assert not journal.streams(str(tmp_path), CATEGORY)
+
+
+async def test_restore_requires_the_original_source_and_an_idle_conversation(tmp_path):
+    from llmcore.api import LLMCore
+
+    from wairu.sessions.coding_handoff import handoff_stream
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.compaction_history import restore_compaction
+
+    original = conversation()
+    journal = SessionJournal(tmp_path / "journal")
+    client = SimpleNamespace(
+        chat=LLMCore.chat,
+        chat_with_usage=LLMCore.chat_with_usage,
+        get_runtime_config=lambda _: {"type": "json", "path": str(tmp_path / "sessions")},
+        get_session=AsyncMock(return_value=original),
+    )
+    scope = (client, journal, str(tmp_path), "owner", "owner")
+    for keep_recent in (3, 1):
+        draft = await review_live_handoff(*scope, keep_recent, None, recorded=False)
+        await review_live_handoff(*scope, keep_recent, draft["proposal"], recorded=False)
+
+    altered = original.model_copy(deep=True)
+    altered.messages[1].content = "Changed covered text"
+    client.get_session.return_value = altered
+    with pytest.raises(ValueError, match="source no longer matches"):
+        await restore_compaction(*scope, 1)
+
+    client.get_session.return_value = original
+    with pytest.raises(ValueError, match="No committed handoff"):
+        await restore_compaction(*scope[:3], "other", "owner", 1)
+    pending = CodingReceipts(journal, str(tmp_path), parent="owner")
+    await pending.open_interactive(llmcore_session_id="owner")
+    with pytest.raises(ValueError, match="pending turn"):
+        await restore_compaction(*scope, 1)
+    stream = handoff_stream(str(tmp_path), "owner", "owner")
+    assert len(journal.events(str(tmp_path), CATEGORY, stream)) == 2

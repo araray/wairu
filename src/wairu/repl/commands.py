@@ -690,23 +690,31 @@ class REPLCommandHandler:
         return False
 
     @command(
-        "compact", options=("cancel", "--preview", "--keep-recent", "--summarize", "--focus", "--offload-images", "--commit"),
+        "compact", options=("cancel", "history", "show", "restore", "--preview", "--keep-recent", "--summarize",
+                            "--focus", "--offload-images", "--commit"),
         help=(
             "Compact older Lite context and keep the full transcript\n"
             "/compact [--keep-recent N]\n"
             "/compact FOCUS or /compact --focus 'TEXT' [--keep-recent N]\n"
             "/compact --preview [--keep-recent N]\n"
             "/compact --commit PROPOSAL [--keep-recent N]\n"
+            "/compact history [--before SEQUENCE] · /compact show [SEQUENCE]\n"
+            "/compact restore SEQUENCE\n"
             "AVUI can queue it behind a running turn. /compact cancel clears the queue.\n"
             "Use --summarize or provide a focus to request a reviewed model draft for a recorded session.\n"
             "Use --offload-images to include saved image references in a recorded session."
         ),
     )
     async def _cmd_compact(self, args: str) -> bool:
+        from wairu.repl.compaction_commands import COMPACTION_ACTIONS, compaction_command
+
         if args.casefold() == "cancel":
             console.print("No compaction is queued.")
             return True
         try:
+            if (words := args.split(maxsplit=1)) and words[0].casefold() in COMPACTION_ACTIONS:
+                console.print(Text(_escape_terminal_controls(await compaction_command(self.session, args))))
+                return True
             flags = parse_compaction(args)
             review = await self.session.compact_history(**vars(flags))
         except (OSError, ValueError, sqlite3.Error) as exc:

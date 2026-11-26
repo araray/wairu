@@ -4375,6 +4375,13 @@ messages verbatim.
   as `--keep-recent 12`. The draft still cites saved excerpts and preserves
   covered user messages verbatim. Review it and run the printed commit command
   to use it. The equivalent CLI option is `wairu turn handoff --focus 'TEXT'`.
+- `/compact history` lists committed handoffs for the open conversation.
+  `/compact show [SEQUENCE]` opens the exact saved extract and its source
+  receipt. Both commands read the journal and work while a turn is running.
+- `/compact restore SEQUENCE` verifies an earlier extract against the saved
+  conversation and publishes it as the latest revision. Run it with the turn
+  idle. Earlier receipts remain available in history, and future model requests
+  use the restored extract with the normal context limits.
 
 ### fly — autonomous mode
 
