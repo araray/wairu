@@ -32,7 +32,7 @@ from wairu.sessions.swarm_continuations import (
 )
 from wairu.sessions.swarm_control import member_stops, request_member_stop, request_members_stop
 from wairu.sessions.swarm_history import ParentHistory
-from wairu.sessions.swarm_index import bind_review_index, reviewed_index, validate_index_collection
+from wairu.sessions.swarm_index import bind_review_index, parse_review_index, reviewed_index
 from wairu.sessions.swarm_inbox import WorkerInbox, submit_message
 from wairu.sessions.swarm_parent import recorded_swarm_result, require_parent_effect, validate_swarm_scope
 from wairu.sessions.swarm_nested import (
@@ -283,7 +283,7 @@ class LocalSwarm:
 
         compaction = worker_compaction_policy(self._worker_compaction_config) if enabled else None
         if enabled and code_index is not None:
-            validate_index_collection(code_index)
+            parse_review_index(code_index)
             if not self.dispatcher.coding_loop or worktree_grants or nested_reviewers:
                 raise ValueError("Swarm code search requires independent read-only reviewers in the Lite coding loop")
         profiles = worker_profiles(worker_preset) if worker_preset is not None else {}
@@ -695,9 +695,13 @@ class LocalSwarm:
         if not self.enabled:
             return []
         if self.code_index:
+            collection, generation = parse_review_index(self.code_index)
+            scope = f"generation {generation} from collection {collection}" if generation else (
+                f"the batch's pinned keyword generation from collection {collection}"
+            )
             return [replace(self._tool, description=(
                 f"{self._tool.description} Independent reviewers can use search_review_index to search "
-                f"the batch's pinned keyword generation from collection {self.code_index}."
+                f"{scope}."
             ))]
         return [self._tool]
 
@@ -1159,8 +1163,9 @@ class LocalSwarm:
                         raise ValueError("Swarm code search requires recoverable independent read-only workers")
                     if self.dispatcher.tool_allowlist is not None and "search_code" not in self.dispatcher.tool_allowlist:
                         raise ValueError("The active persona does not grant code search")
+                    collection, selected_generation = parse_review_index(self.code_index)
                     index_reader = await batch_scope.enter_async_context(bind_review_index(
-                        self.journal, receipt.workspace, scoped, collection=self.code_index,
+                        self.journal, receipt.workspace, scoped, collection=collection, generation=selected_generation,
                     ))
                     scoped = [*scoped, (index_reader.definition(), None)]
                 checkout_mounts, worktree_scope, worktree_manifest = {}, None, {}

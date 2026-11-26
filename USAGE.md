@@ -1090,6 +1090,11 @@ workers to review code. Each approved batch pins one generation. Workers use
 The indexed directory must fit within their numbered file grants. This lookup
 uses local keywords and works in buffered and guarded recorded workers.
 
+Use `/swarm on --code-index review@GENERATION` to choose an exact retained
+generation for new batches. Copy the generation ID from the index build
+report or `wairu index search`. If that generation is unavailable in the
+selected collection and checkout, Wairu refuses the batch before dispatch.
+
 `/swarm status BATCH` shows the admitted code index. A rebuild can publish a
 new generation while workers run. Pruning preserves the admitted generation
 after a coordinator crash and after an unsuccessful batch closes. The report

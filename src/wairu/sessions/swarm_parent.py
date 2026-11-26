@@ -6,7 +6,7 @@ import json
 from uuid import uuid4
 
 from wairu.sessions.journal import contract_digest
-from wairu.sessions.swarm_index import reviewed_index, validate_index_collection
+from wairu.sessions.swarm_index import parse_review_index, reviewed_index
 from wairu.sessions.swarm_nested import (
     NESTED_COMPACTION_VERSION,
     NESTED_PEER_VERSION,
@@ -49,7 +49,7 @@ def validate_swarm_scope(scope, session):
     if any(type(scope[key]) is not bool for key in flags):
         raise ValueError("Invalid recorded swarm switches")
     if "code_index" in scope:
-        validate_index_collection(scope["code_index"])
+        parse_review_index(scope["code_index"])
         if "worktree_grants" in scope or "nested_reviewers" in scope:
             raise ValueError("Recorded swarm code search requires independent read-only reviewers")
     if "task_board" in scope:
@@ -218,7 +218,11 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
     if opened is not None:
         scope = parent_scope["swarm_scope"]
         index = reviewed_index(opened)
-        if (index and index["collection"]) != scope.get("code_index"):
+        selection = scope.get("code_index")
+        collection, generation = parse_review_index(selection) if selection is not None else (None, None)
+        if (index and index["collection"]) != collection or (
+            generation is not None and (index and index["generation"]) != generation
+        ):
             raise ValueError("Worker code index differs from the recorded parent grant")
         if (opened.get("worker_compaction") or {}).get("policy") != scope.get("worker_compaction"):
             raise ValueError("Worker compaction differs from the recorded parent grant")

@@ -1018,6 +1018,9 @@ async def test_review_workers_hold_and_recover_their_original_code_index(pinned_
     initial = await run_index_build(request)
     assert initial["status"] == "success", initial
     generation = initial["generation"]
+    (workspace / "new.py").write_text("def journal_checkpoint(): return 'replacement'\n")
+    updated = await run_index_build(request)
+    assert updated["status"] == "success" and updated["generation"] != generation
     entered, release = asyncio.Event(), asyncio.Event()
     calls.stream_workers = guarded
     calls.http_failure = lambda wire: (401, "auth") if wire["model"] == "deepseek-fixture" else None
@@ -1040,17 +1043,16 @@ async def test_review_workers_hold_and_recover_their_original_code_index(pinned_
         swarm.dispatcher.coding_loop = True
         commands = REPLCommandHandler(SimpleNamespace(_swarm=swarm, active_engine="lite"))
         spending = f" --budget {budget} --guarded-stream" if guarded else ""
-        assert await commands.handle(f"/swarm on --code-index review --route {DEEP} --route {KIMI}{spending}")
-        assert swarm.recorded_scope()["code_index"] == "review"
+        assert await commands.handle(f"/swarm on --code-index review@{generation} --route {DEEP} --route {KIMI}{spending}")
+        assert swarm.recorded_scope()["code_index"] == f"review@{generation}"
         assert INDEX_READER in swarm.get_tool_definitions()[0].description
         async with asyncio.TaskGroup() as group:
             work = group.create_task(swarm.run(**args, _operator_submission=submission))
             try:
                 await asyncio.wait_for(entered.wait(), 8)
-                (workspace / "new.py").write_text("def journal_checkpoint(): return 'replacement'\n")
                 latest = await run_index_build(request)
-                assert latest["status"] == "success" and latest["generation"] != generation
-                blocked = await index.prune(None, "review", keep=1)
+                assert latest["status"] == "success" and latest["generation"] != updated["generation"]
+                blocked = await index.prune(None, "review", keep=2)
                 assert blocked["generations"] == [{"generation": generation, "vector_index": False, "status": "in_use"}]
             finally:
                 release.set()
@@ -1060,7 +1062,7 @@ async def test_review_workers_hold_and_recover_their_original_code_index(pinned_
 
     report = read_swarm(journal, str(workspace), submission.batch)
     assert report["code_index_grant"] == {"collection": "review", "generation": generation, "source_root": "."}
-    before_recovery = await index.prune(None, "review", keep=1)
+    before_recovery = await index.prune(None, "review", keep=2)
     assert before_recovery["generations"] == [{
         "generation": generation, "vector_index": False, "status": "retained_for_swarm_retry",
         "batch": submission.batch,
@@ -1108,13 +1110,20 @@ async def test_review_workers_hold_and_recover_their_original_code_index(pinned_
         assert result["ok"] and len(observed) == 1, result
         restricted = workspace / "subdir"
         restricted.mkdir()
+        original_readers = swarm.plugin._review_reader_roots
         swarm.plugin._review_reader_roots = {"read_file_lines": [str(restricted)]}
         swarm.set_enabled(True, code_index="review", budget_id=budget, guarded_streams=guarded, routes=[DEEP, KIMI])
         starts = len(calls)
         denied = await swarm.run(**args, _operator_submission=OperatorSubmission.bind(str(workspace), None, args, budget))
         assert not denied["ok"] and "numbered file grants" in denied["error"]
         assert len(calls) == starts
-        assert (await index.prune(None, "review", keep=1))["generations"][0]["status"] == "pruned"
+        assert (await index.prune(None, "review", keep=2))["generations"][0]["status"] == "pruned"
+        swarm.plugin._review_reader_roots = original_readers
+        swarm.set_enabled(True, code_index=f"review@{generation}", budget_id=budget, guarded_streams=guarded,
+                          routes=[DEEP, KIMI])
+        missing = await swarm.run(**args, _operator_submission=OperatorSubmission.bind(str(workspace), None, args, budget))
+        assert not missing["ok"] and "retained keyword index" in missing["error"]
+        assert len(calls) == starts
     finally:
         await client.close()
 

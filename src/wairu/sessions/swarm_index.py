@@ -12,6 +12,7 @@ from wairu.sessions.session_plans import trusted_plan_read
 from wairu.workspace_instructions import instruction_scope
 
 INDEX_READER = "search_review_index"
+_GENERATION = re.compile(r"[a-f0-9]{32}")
 
 
 def validate_index_collection(collection):
@@ -19,12 +20,22 @@ def validate_index_collection(collection):
         raise ValueError("Choose a valid swarm code index collection")
 
 
+def parse_review_index(reference: str) -> tuple[str, str | None]:
+    if not isinstance(reference, str):
+        raise ValueError("Use --code-index COLLECTION or COLLECTION@GENERATION")
+    collection, separator, generation = reference.partition("@")
+    validate_index_collection(collection)
+    if separator and not _GENERATION.fullmatch(generation):
+        raise ValueError("Use a 32-character hexadecimal code index generation after @")
+    return collection, generation if separator else None
+
+
 def reviewed_index(opened):
     grant = opened.get("code_index_grant")
     if grant is None and "code_index_grant" not in opened:
         return None
     if (not isinstance(grant, dict) or set(grant) != {"collection", "generation", "source_root"}
-            or not isinstance(grant["generation"], str) or not re.fullmatch(r"[a-f0-9]{32}", grant["generation"])
+            or not isinstance(grant["generation"], str) or not _GENERATION.fullmatch(grant["generation"])
             or not isinstance(grant["source_root"], str) or not grant["source_root"]
             or Path(grant["source_root"]).is_absolute() or ".." in Path(grant["source_root"]).parts
             or not (opened.get("worker_checkpoint") or opened.get("worker_transport"))
@@ -35,7 +46,7 @@ def reviewed_index(opened):
 
 
 @asynccontextmanager
-async def bind_review_index(journal, workspace, scoped, *, collection, saved=None):
+async def bind_review_index(journal, workspace, scoped, *, collection, generation=None, saved=None):
     definition = next((td for td, source in scoped if source is None and td.name == "read_file_lines"
                        and trusted_plan_read(td)), None)
     if definition is None:
@@ -43,16 +54,16 @@ async def bind_review_index(journal, workspace, scoped, *, collection, saved=Non
     cwd = Path(workspace)
     root, _ = instruction_scope(cwd)
     index = WorkspaceCodeIndex(root, cwd, definition.handler.__self__.allowed_dirs)
-    pin = index._pin_active(journal, collection) if saved is None else index._pin_retained(
-        journal, collection, saved["generation"],
-    )
-    async with pin as generation:
-        if generation is None or not generation.keyword_index or not _keyword_path(journal, generation.generation).is_file():
+    requested = saved["generation"] if saved is not None else generation
+    pin = (index._pin_active(journal, collection) if requested is None
+           else index._pin_retained(journal, collection, requested))
+    async with pin as selected:
+        if selected is None or not selected.keyword_index or not _keyword_path(journal, selected.generation).is_file():
             raise ValueError("The swarm requires a retained keyword index in this checkout and collection")
-        source = root / generation.source_root
+        source = root / selected.source_root
         if not index._allowed(source) or source.resolve(strict=True) != source or not source.is_dir():
             raise ValueError("The indexed directory must be within the worker's numbered file grants")
-        grant = {"collection": collection, "generation": generation.generation, "source_root": generation.source_root}
+        grant = {"collection": collection, "generation": selected.generation, "source_root": selected.source_root}
         if saved is not None and grant != saved:
             raise ValueError("The admitted swarm code index changed")
         yield ReviewIndexReader(journal, index, grant)

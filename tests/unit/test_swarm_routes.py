@@ -19,6 +19,35 @@ from wairu.sessions.swarm_submissions import bootstrap_route
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
 
+def test_recorded_parent_only_admits_the_selected_swarm_index_generation(tmp_path):
+    from wairu.sessions.journal import SessionJournal, contract_digest
+    from wairu.sessions.swarm_index import parse_review_index
+    from wairu.sessions.swarm_parent import coding_parent_start
+
+    assert parse_review_index("review") == ("review", None)
+    with pytest.raises(ValueError, match="generation after @"):
+        parse_review_index("review@latest")
+    generation = "a" * 32
+    scope = {"code_index": f"review@{generation}"}
+    effect = {"turn": "turn", "batch": "batch", "step": 0, "call_id": "review", "scope_sha256": contract_digest(scope)}
+    receipt = SimpleNamespace(id="batch", workspace=str(tmp_path), parent="session")
+    journal = SessionJournal(tmp_path / "journal")
+    bound = {"stream": "turn", "workspace": receipt.workspace, "parent": receipt.parent, "category": "coding"}
+    journal.append(**bound, expected_tail=0, command="open", kind="turn.opened",
+                   body={"llmcore_session_id": receipt.parent, "swarm_scope": scope})
+    journal.append(**bound, expected_tail=1, command="effect.started/0/review", kind="effect.started",
+                   body={"proof": {"swarm": effect}})
+    grant = {"collection": "review", "generation": generation, "source_root": "."}
+    with journal.transaction() as db:
+        assert coding_parent_start(db, receipt, effect, opened={
+            "worker_checkpoint": {"version": 1}, "code_index_grant": grant,
+        }) == 2
+        with pytest.raises(ValueError, match="Recorded parent grant|recorded parent grant"):
+            coding_parent_start(db, receipt, effect, opened={
+                "worker_checkpoint": {"version": 1}, "code_index_grant": {**grant, "generation": "b" * 32},
+            })
+
+
 def test_historical_swarm_route_receipts():
     items = ["a", "b"]
     assert manifest_routes({"version": 1, "items": items}) == []
