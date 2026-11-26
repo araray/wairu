@@ -17,6 +17,8 @@ from wairu.sessions.coding_archive import storage_binding
 from wairu.sessions.journal import JournalWriter, contract_digest, default_journal
 
 SCHEMA = "wairu.session.archive.v1"
+REDACTED_SCHEMA = "wairu.session.archive.redacted.v1"
+_REDACTED_TIMESTAMP = "2000-01-01T00:00:00Z"
 MAX_BYTES = 16 * 1024 * 1024
 MAX_MESSAGES = 10_000
 _SESSION_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}")
@@ -98,18 +100,27 @@ def _validate_messages(rows):
 
 
 def _validate(payload: dict) -> dict:
-    if not _fields(payload, {"schema", "source", "chat", "sha256"}) or payload["schema"] != SCHEMA:
+    schema = payload.get("schema") if isinstance(payload, dict) else None
+    keys = {"schema", "chat", "sha256"}
+    if schema == SCHEMA and _fields(payload, keys | {"source"}):
+        source = payload["source"]
+        if (not _fields(source, {"session", "workspace_sha256"})
+                or not isinstance(source["session"], str) or not _SESSION_ID.fullmatch(source["session"])
+                or not isinstance(source["workspace_sha256"], str) or not _SHA256.fullmatch(source["workspace_sha256"])):
+            raise ValueError("Invalid session archive provenance")
+    elif schema != REDACTED_SCHEMA or not _fields(payload, keys):
         raise ValueError("Unsupported Wairu session archive")
-    source, chat = payload["source"], payload["chat"]
-    if (not _fields(source, {"session", "workspace_sha256"})
-            or not isinstance(source["session"], str) or not _SESSION_ID.fullmatch(source["session"])
-            or not isinstance(source["workspace_sha256"], str) or not _SHA256.fullmatch(source["workspace_sha256"])):
-        raise ValueError("Invalid session archive provenance")
+    chat = payload["chat"]
     if not _fields(chat, {"llmcore_export_version", "messages"}) or chat["llmcore_export_version"] != "1.0":
         raise ValueError("Unsupported session archive chat payload")
     if payload["sha256"] != _checksum({key: value for key, value in payload.items() if key != "sha256"}):
         raise ValueError("Session archive checksum mismatch")
     _validate_messages(chat["messages"])
+    if schema == REDACTED_SCHEMA and any(
+        not _fields(row, {"role", "content", "timestamp"}) or row["timestamp"] != _REDACTED_TIMESTAMP
+        or row["role"] not in {"user", "assistant"} for row in chat["messages"]
+    ):
+        raise ValueError("Redacted archives must contain only transcript text and synthetic timestamps")
     return payload
 
 
@@ -130,7 +141,8 @@ def read_archive(path: Path) -> dict:
 
 def describe_archive(payload: dict) -> dict:
     rows = payload["chat"]["messages"]
-    return {"schema": payload["schema"], "sha256": payload["sha256"], "source": payload["source"],
+    return {"schema": payload["schema"], "sha256": payload["sha256"],
+            **({"source": payload["source"]} if "source" in payload else {}),
             "messages": len(rows), "tool_results": sum(row["role"] == "tool" for row in rows)}
 
 
@@ -163,13 +175,39 @@ async def export_archive(client, session_id: str, workspace: Path, output: Path)
     return describe_archive(payload)
 
 
+def export_redacted_archive(journal, workspace: str, parent: str, output: Path, *, redact_file: Path | None = None) -> dict:
+    from wairu.repl.transcript import recorded_turn_rows
+    from wairu.sessions.session_history import recorded_display_turns
+    from wairu.sessions.session_redaction import transcript_redactor
+
+    if not _SESSION_ID.fullmatch(parent):
+        raise ValueError("Invalid recorded conversation ID")
+    clean = transcript_redactor(Path(workspace), redact_file)
+    max_turns = MAX_MESSAGES // 2
+    turns = recorded_display_turns(journal, workspace, parent, None, include_tool_texts=False, limit=max_turns + 1)
+    if not turns:
+        raise ValueError("No settled recorded transcript for this conversation in the current workspace")
+    if len(turns) > max_turns:
+        raise ValueError(f"Session archive must contain at most {MAX_MESSAGES:,} messages")
+    rows = [
+        {"role": row["role"], "content": clean(row["content"], assistant=row["role"] == "assistant"),
+         "timestamp": _REDACTED_TIMESTAMP}
+        for turn in turns for row in recorded_turn_rows(turn)
+    ]
+    _validate_messages(rows)
+    payload = {"schema": REDACTED_SCHEMA, "chat": {"llmcore_export_version": "1.0", "messages": rows}}
+    payload["sha256"] = _checksum(payload)
+    _write_archive(output, payload)
+    return describe_archive(payload)
+
+
 async def import_archive(client, payload: dict, workspace: Path) -> dict:
     from llmcore.exceptions import SessionNotFoundError
 
     _require_producer(client)
     journal = default_journal()
     scope = {"workspace": str(workspace), "local_store": str(journal.path.resolve()), "llmcore_store": storage_binding(client)}
-    ident = str(uuid5(NAMESPACE_URL, _checksum({"schema": SCHEMA, "scope": scope, "archive": payload["sha256"]})))
+    ident = str(uuid5(NAMESPACE_URL, _checksum({"schema": payload["schema"], "scope": scope, "archive": payload["sha256"]})))
     marker = {"wairu_imported_archive": payload["sha256"]}
     writer = JournalWriter(journal, str(workspace), ident, "session-import", ident)
     with writer.claim(wait_seconds=5):

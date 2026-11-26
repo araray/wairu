@@ -61,6 +61,8 @@ def test_imported_conversation_reopens_in_avui_with_local_guidance(tmp_path, mon
     script = Script()
     entry = str(Path(sys.executable).with_name("wairu"))
     archive, alternate = tmp_path / "conversation with spaces.json", tmp_path / "second.json"
+    redacted, rules = tmp_path / "shared conversation.json", tmp_path / "omit terms.txt"
+    rules.write_text("portable session\n", encoding="utf-8")
     with fixture.serve(script) as endpoint:
         def profile(name, guidance):
             root = tmp_path / name
@@ -100,6 +102,8 @@ def test_imported_conversation_reopens_in_avui_with_local_guidance(tmp_path, mon
             peer.terminal(b"turn 1")
             peer.send(f"/session export {archive}\r".encode())
             peer.terminal(b"messages to the private archive.")
+            peer.send(f'/session export --redacted --redact-file "{rules}" "{redacted}"\r'.encode())
+            peer.terminal(b"messages to the redacted archive.")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
         assert stat.S_IMODE(archive.stat().st_mode) == 0o600
@@ -110,6 +114,12 @@ def test_imported_conversation_reopens_in_avui_with_local_guidance(tmp_path, mon
         assert cli(source, "export", "original", alternate) == summary
         assert cli(source, "export", "original", alternate, succeeds=False)
         assert alternate.read_bytes() == archive.read_bytes()
+        shared = cli(destination, "inspect", redacted)
+        assert shared["schema"] == "wairu.session.archive.redacted.v1"
+        assert shared["messages"] == 2 and shared["tool_results"] == 0 and "source" not in shared
+        shared_text = redacted.read_text()
+        assert "Prepare a [REDACTED]." in shared_text and "The source answer is settled." in shared_text
+        assert all(term not in shared_text for term in (evidence, wire_id, source_guidance, "evidence.txt"))
 
         forged = tmp_path / "forged.json"
         forged.write_text(data.replace(evidence, "A changed result."))
@@ -144,4 +154,7 @@ def test_imported_conversation_reopens_in_avui_with_local_guidance(tmp_path, mon
             assert peer.process.wait(timeout=15) == 0
         repeated = cli(destination, "import", archive)
         assert repeated["reused"] and repeated["session_id"] == ident
+        text_only = cli(destination, "import", redacted)
+        assert text_only["session_id"] != ident and text_only["tool_results"] == 0
+        assert cli(destination, "import", redacted)["session_id"] == text_only["session_id"]
     assert not script.failures

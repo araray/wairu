@@ -292,6 +292,25 @@ instructions, model settings and approvals. The archive can contain sensitive
 conversation and tool result text. The transfer requires an llmcore build with
 reserved archive imports.
 
+#### Export a redacted transcript
+
+Use the recorded conversation ID from `wairu session list` in the current checkout.
+
+```sh
+wairu session export SESSION share.json --redacted --redact-file omit.txt
+wairu session inspect share.json
+```
+
+In AVUI or the classic terminal, use `/session export --redacted --redact-file omit.txt "share.json"`.
+`--redact-file` is optional. The UTF-8 file lists one literal per line, with
+case-sensitive matching. Wairu includes settled prompts, delivered steering
+and final answers. It omits native tool exchanges, hidden reasoning, source
+metadata and original timestamps. It masks common credential formats, matching
+environment secrets, the absolute checkout path and the supplied literals.
+Review the remaining transcript text before sharing it. This export works
+from the recorded journal when the provider is unavailable. `session import`
+can open it as a text-only conversation in a new profile.
+
 #### Review a plan before allowing edits
 
 Use a recorded Lite session with native tool feedback. The default

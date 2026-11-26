@@ -9,7 +9,7 @@ from pathlib import Path
 import typer
 
 from wairu.sessions.journal import default_journal
-from wairu.sessions.portable import describe_archive, export_archive, import_archive, read_archive
+from wairu.sessions.portable import describe_archive, export_archive, export_redacted_archive, import_archive, read_archive
 from wairu.sessions.session_history import browse_sessions, show_session
 
 app = typer.Typer(help="Find recorded conversations and transfer settled history.")
@@ -90,8 +90,17 @@ def _read(path: Path) -> dict:
 
 
 @app.command("export")
-def export(ctx: typer.Context, session_id: str, output: Path) -> None:
-    """Write a private archive with the selected conversation's settled history."""
+def export(
+    ctx: typer.Context, session_id: str, output: Path,
+    redacted: bool = typer.Option(False, "--redacted", help="Export settled transcript text with redaction."),
+    redact_file: Path | None = typer.Option(None, "--redact-file", help="UTF-8 file of literal text to mask, one per line."),
+) -> None:
+    """Write a private full archive or a redacted transcript archive."""
+    if redacted:
+        _history(export_redacted_archive, session_id, output, redact_file=redact_file)
+        return
+    if redact_file is not None:
+        raise typer.BadParameter("Use --redact-file with --redacted")
     result = _run(ctx, export_archive, session_id, Path.cwd().resolve(), output)
     typer.echo(json.dumps(result))
 

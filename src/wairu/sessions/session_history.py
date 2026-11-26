@@ -457,8 +457,9 @@ def select_session(journal, workspace: str, parent: str) -> SessionSelection:
     return SessionSelection(row["session_id"], row["resume_turn_id"])
 
 
-def recorded_display_turns(journal, workspace: str, parent: str, session_id: str, *, before_turn=None) -> list[dict]:
-    """Read the journal's settled operator messages when native history is unavailable."""
+def recorded_display_turns(journal, workspace: str, parent: str, session_id: str | None, *,
+                           before_turn=None, include_tool_texts=True, limit=-1) -> list[dict]:
+    """Read settled operator messages for a parent or one of its native sessions."""
     scope = {"workspace": workspace, "parent": parent, "session": session_id}
     try:
         with journal.transaction() as db:
@@ -467,7 +468,7 @@ def recorded_display_turns(journal, workspace: str, parent: str, session_id: str
             if before_turn is not None:
                 anchor = db.execute(f"""
                     SELECT opening.rowid {_SCOPED} AND s.parent=:parent AND s.id=:anchor
-                      AND json_extract(opening.body,'$.llmcore_session_id')=:session
+                      AND (:session IS NULL OR json_extract(opening.body,'$.llmcore_session_id')=:session)
                 """, {**scope, "anchor": before_turn}).fetchone()
                 if anchor is None:
                     return []
@@ -481,16 +482,16 @@ def recorded_display_turns(journal, workspace: str, parent: str, session_id: str
                 JOIN events opening ON opening.stream=s.id AND opening.seq=1
                 JOIN events closing ON closing.stream=s.id AND closing.kind='turn.closed'
                 WHERE s.workspace=:workspace AND s.parent=:parent AND {INTERACTIVE_TURN}
-                  AND json_extract(opening.body,'$.llmcore_session_id')=:session
-                  AND json_extract(closing.body,'$.session_id')=:session
+                  AND (:session IS NULL OR (json_extract(opening.body,'$.llmcore_session_id')=:session
+                       AND json_extract(closing.body,'$.session_id')=:session))
                   AND json_type(opening.body,'$.display_prompt')='text'
                   AND json_type(closing.body,'$.response')='text'
                   AND (:before IS NULL OR closing.rowid<:before)
-                ORDER BY opening.rowid
-            """, {**scope, "before": before}).fetchall()
+                ORDER BY opening.rowid LIMIT :limit
+            """, {**scope, "before": before, "limit": limit}).fetchall()
             turns = [row["turn_id"] for row in rows]
             steering = delivered_steering(db, workspace, turns)
-            tool_texts = settled_tool_texts(db, workspace, turns)
+            tool_texts = settled_tool_texts(db, workspace, turns) if include_tool_texts else {}
             return [{**dict(row), "steering": steering.get(row["turn_id"], ()),
                      "tool_texts": tool_texts.get(row["turn_id"], ())} for row in rows]
     except (FileNotFoundError, UninitializedJournal):

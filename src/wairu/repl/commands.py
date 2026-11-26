@@ -821,20 +821,21 @@ class REPLCommandHandler:
             console.print("[dim]No history file yet[/dim]")
         return True
 
-    @command("session", help="Show session info or export history with /session export PATH")
+    @command("session", options=("export", "--redacted", "--redact-file"),
+             help="Show session info or export history with /session export [--redacted [--redact-file FILE]] PATH")
     async def _cmd_session(self, args: str) -> bool:
         """Show session information."""
         if args.strip():
-            from pathlib import Path
-
             from llmcore.exceptions import LLMCoreError
 
             from wairu.sessions.portable import export_archive
 
             action, _, path = args.strip().partition(" ")
             if action != "export" or not path.strip():
-                console.print("Usage: /session export PATH")
+                console.print("Use /session export [--redacted [--redact-file FILE]] PATH")
                 return True
+            if path.split(maxsplit=1)[0] == "--redacted":
+                return await self._export_redacted_session(path)
             if self.session._llmcore is None:
                 console.print("The llmcore session store is unavailable")
                 return True
@@ -854,6 +855,28 @@ class REPLCommandHandler:
         console.print(
             f"[dim]Session file: {self.session._session_dir / f'{self.session.session_id}.json'}[/dim]\n"
         )
+        return True
+
+    async def _export_redacted_session(self, args: str) -> bool:
+        from wairu.sessions.journal import default_journal
+        from wairu.sessions.portable import export_redacted_archive
+
+        parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+        parser.add_argument("--redacted", action="store_true")
+        parser.add_argument("--redact-file", type=Path)
+        parser.add_argument("path", nargs="?", type=Path)
+        try:
+            params, unknown = parser.parse_known_args(shlex.split(args))
+            if unknown or params.path is None:
+                raise ValueError("Use /session export --redacted [--redact-file FILE] PATH")
+            result = await asyncio.to_thread(
+                export_redacted_archive, default_journal(), str(Path.cwd().resolve()), self.session.session_id,
+                params.path.expanduser(), redact_file=params.redact_file.expanduser() if params.redact_file else None,
+            )
+        except (OSError, ValueError, argparse.ArgumentError, sqlite3.Error) as exc:
+            console.print(str(exc), markup=False)
+        else:
+            console.print(f"Exported {result['messages']} messages to the redacted archive.")
         return True
 
     @command("save", help="Save current session")
