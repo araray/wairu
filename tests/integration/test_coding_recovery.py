@@ -429,6 +429,23 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 if crash == "provider-feedback":
                     reached.set()
                     await asyncio.Event().wait()
+                if (workspace / "repair-verifier").exists():
+                    if not context[-1].content.startswith("Your last native tool proposal was rejected"):
+                        return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                            "id": "invalid-verifier", "type": "function", "function": {
+                                "name": "run_command", "arguments": '{"command":17}',
+                            },
+                        }]}}
+                    from wairu.sessions.journal import contract_digest
+
+                    assert all(call["id"] != "invalid-verifier" for row in context for call in row.tool_calls or ())
+                    append_line("repair-inputs", contract_digest({
+                        "messages": [(row.role, row.content, row.tool_calls, row.tool_call_id) for row in context],
+                        "tools": [item.model_dump(mode="json") for item in tools],
+                    }))
+                    if crash == "repair-verifier-wire":
+                        reached.set()
+                        await asyncio.Event().wait()
                 name, args = "run_command", {"command": f"{shlex.quote(sys.executable)} verify.py"}
                 if search_version is not None:
                     name, args = "grep", {"pattern": "value", "include": "*.py", "max_results": 1}
@@ -790,6 +807,38 @@ def test_repaired_proposal_breaks_the_repeated_failure_sequence(workspace, cut):
     assert [call["ok"] for call in result["tool_calls"]] == [False, False, True]
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 5
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"] * 3
+
+
+def test_owner_can_retry_an_interrupted_tool_correction_without_repeating_the_edit(workspace):
+    from llmcore.api import LLMCore
+
+    if not getattr(LLMCore, "supports_tool_proposal_validation", False):
+        pytest.skip("requires saved native tool proposal validation")
+    (workspace / "repair-verifier").touch()
+    turn = interrupted(workspace, "repair-verifier-wire")
+    assert not turn.steering_enabled and turn.inflight == 3
+    assert turn.steps[2]["tool_rejection"] == {"reason": "rejected", "repair": True}
+    assert turn.status()["provider_retry_eligible"] is True
+    assert (workspace / "answer.py").read_text() == "value = 2\n"
+    assert not (workspace / "checks").exists()
+
+    resume = ["--resume-turn", turn.id]
+    code, refused, _ = run_host(workspace, resume)
+    assert (code, refused["state"]) == (1, "provider_outcome_unknown")
+    turn.load()
+    code, authorization, _ = run_host(workspace, ["turn", "retry-provider", turn.id, "--at", str(turn.tail)])
+    assert code == 0 and authorization["step"] == 3
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
+
+    code, settled, stderr = run_host(workspace, resume)
+    assert code == 0 and settled["response"] == "Verified the edit.", (settled, stderr)
+    original, retried = (workspace / "repair-inputs").read_text().splitlines()
+    assert original == retried
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 6
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+    assert (workspace / "checks").read_text() == "file checked\n"
+    turn.load()
+    assert turn.closed == settled and turn.pending_provider_retry is None
 
 
 def test_unrecorded_lite_also_repairs_a_rejected_group(workspace):

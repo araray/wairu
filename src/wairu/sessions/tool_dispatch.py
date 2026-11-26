@@ -3855,6 +3855,7 @@ class ToolDispatcher:
         previous = receipts.steps.get(step - 1)
         continuation = bool(previous and not previous["calls"] and (
             receipts.steering_enabled or receipts.is_response_repair(step)
+            or previous.get("tool_rejection", {}).get("repair")
         ))
         if not self._can_pin_provider_input(receipts) or (
             initial is None and (not previous or not previous.get("history")

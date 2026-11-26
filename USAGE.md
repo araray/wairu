@@ -808,8 +808,9 @@ wairu --resume-turn TURN_ID --allowed-tools patch_file,run_command --output-form
 
 For a recorded REPL or AVUI turn, use `wairu run --resume-turn TURN_ID` after
 authorizing. Recovery reuses the settled tool results and verifies the recorded
-history, tool catalog, input and provider configuration before sending. If the
-resend also loses its response, inspect the new cursor before deciding again.
+history, tool catalog, input and provider configuration before sending. This
+also applies to the model request that corrects a rejected tool proposal.
+If the resend also loses its response, inspect the new cursor before deciding again.
 An older reply or a session change without matching completion evidence stops
 with `history_changed` and leaves the session intact.
 
