@@ -1335,10 +1335,33 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
 
     try:
         await until(lambda: host.composer.tree is not None and host.composer.tree.focused_widget is host.composer)
+        emitter = EventEmitter(lambda: 1, VirtualClock(), "route-picker-test")
+
+        def keypress(key):
+            backend.push_event(emitter.emit("input.key.pressed", {"key": key, "repeat": False}))
+
+        assert host.composer.insert("/")
+        await until(lambda: "Tab completes" in backend.plain_text() and host.slash_menu.rows == 6)
+        keypress("PageDown")
+        await until(lambda: "Enter inserts" in backend.plain_text())
+        assert host.slash_menu.options.cursor_key > 0 and host.composer.value == "/"
+        keypress("Esc")
+        await until(lambda: not host.slash_menu.rows and "Tab completes" not in backend.plain_text())
+        assert host.composer.value == "/" and host.composer.tree.focused_widget is host.composer
+
+        host.composer.set_text("")
+        assert host.composer.insert("/prov")
+        await until(lambda: "Alias for /provider" in backend.plain_text())
+        keypress("Down")
+        await until(lambda: "Enter inserts · /providers" in backend.plain_text())
+        keypress("Enter")
+        await until(lambda: host.composer.value == "/providers ")
+        assert host.route_picker is None and session.model == "fixture-override"
+        fetch.assert_not_awaited()
+        host.composer.set_text("")
         assert host.composer.insert("/prov")
         await until(lambda: "Tab completes · /provider" in backend.plain_text())
-        emitter = EventEmitter(lambda: 1, VirtualClock(), "route-picker-test")
-        backend.push_event(emitter.emit("input.key.pressed", {"key": "Tab", "repeat": False}))
+        keypress("Tab")
         await until(lambda: host.composer.value == "/provider")
         assert host.composer.submit()
         await until(lambda: host.route_picker is not None and "openrouter · environment" in backend.plain_text())
@@ -1351,6 +1374,10 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         assert canvas.cell(Point(0, missing_row)).style.attrs & Attr.DIM
         provider_filter = host.route_picker.route_search
         assert provider_filter.tree.focused_widget is provider_filter
+        keypress("End")
+        await until(lambda: host.route_picker.list.model.at(host.route_picker.list.cursor_key)["label"] == "Return to chat")
+        keypress("Home")
+        await until(lambda: host.route_picker.list.cursor_key == 0)
         backend.push_event(emitter.emit("input.text", {"text": "miss"}))
         await until(lambda: "1 matching provider" in backend.plain_text()
                     and "openrouter · environment" not in backend.plain_text())

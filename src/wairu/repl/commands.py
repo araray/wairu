@@ -212,6 +212,11 @@ class CommandRegistry:
         """All registered specs in registration order."""
         return list(self._specs)
 
+    @staticmethod
+    def _completion_summary(name, spec):
+        summary = spec.help.split("\n", 1)[0]
+        return summary if name == spec.name else f"Alias for /{spec.name} · {summary}"
+
     def complete(self, draft: str) -> list[tuple[str, str]]:
         """Return full-draft replacements using only public command metadata."""
         prefix = draft.lstrip()
@@ -223,8 +228,11 @@ class CommandRegistry:
             spec = self.resolve(token)
             if spec is None:
                 return []
-            options = tuple(self._lookup) if spec.name == "help" else spec.options
-            choices = {name: "" for name in options if name.startswith(suffix.lower())}
+            if spec.name == "help":
+                slash = "/" if suffix.startswith("/") else ""
+                return [(f"{lead}/{token} {slash}{name}", self._completion_summary(name, self._lookup[name]))
+                        for name in sorted(self._lookup) if name.startswith(suffix[len(slash):].lower())]
+            choices = {name: "" for name in spec.options if name.startswith(suffix.lower())}
             if spec.source == "builtin" and self._argument_options is not None:
                 for name, hint in self._argument_options(spec.name, suffix):
                     choices.setdefault(name, hint)
@@ -232,10 +240,7 @@ class CommandRegistry:
         rows = []
         for name, spec in self._lookup.items():
             if name.startswith(token.lower()) and (token or name == spec.name):
-                summary = spec.help.split("\n", 1)[0]
-                if name != spec.name:
-                    summary = f"Alias for /{spec.name} · {summary}"
-                rows.append((f"{lead}/{name}", summary))
+                rows.append((f"{lead}/{name}", self._completion_summary(name, spec)))
         return sorted(rows, key=lambda row: (row[0].strip() != prefix.lower(), row[0]))
 
 

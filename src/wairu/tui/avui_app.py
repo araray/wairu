@@ -87,6 +87,7 @@ from wairu.tui.file_picker import (
 from wairu.tui.followups import TerminalFollowups
 from wairu.tui.interrupt import InterruptSurface
 from wairu.tui.notices import ActivityNotices
+from wairu.tui.slash_menu import SlashMenu
 
 if TYPE_CHECKING:
     from wairu.sessions.coding_receipts import CodingReceipts
@@ -157,12 +158,11 @@ class WairuAvui:
         self.inline_view.set_visibility(Visibility.HIDDEN)
         self.followup_status = Label("")
         self.image_status = Label("")
+        self.slash_menu = SlashMenu()
         self._inline_lines = 0
         self.root = Stack(self.transcript, self.inline_view, self.followup_status, self.image_status,
-                          self.status, self.composer)
+                          self.slash_menu, self.status, self.composer)
         self._layout_chat()
-        self._slash_notice = ""
-        self._before_slash_notice = ""
         self.notices = ActivityNotices(review_history=True)
         self.recipe_review = Dialog(WidgetConfig("recipe-review"))
         self.recipe_review.set_auto_open(False)
@@ -462,7 +462,7 @@ class WairuAvui:
         self._cancel_prediction()
         command = draft.strip()
         token = command_token(command)
-        self._clear_slash_notice()
+        self._hide_slash_menu()
         if credential_command_has_extra_input(command):
             self.composer.set_text("")
             self.error("Use /help auth for key setup. Only enter the key at the hidden prompt.")
@@ -1208,7 +1208,8 @@ class WairuAvui:
     def _layout_chat(self):
         self.root.set_tracks([Length.fill(), Length.cells(self._inline_lines),
                               Length.cells(int(bool(self.followup_status.text))),
-                              Length.cells(int(bool(self.image_status.text))), Length.cells(1), Length.cells(3)])
+                              Length.cells(int(bool(self.image_status.text))), Length.cells(self.slash_menu.rows),
+                              Length.cells(1), Length.cells(3)])
 
     def _ready_followup(self):
         return None if self.followup_blocked else self.followups.ready
@@ -1698,23 +1699,50 @@ class WairuAvui:
         tree = self.composer.tree
         if tree is None or tree.focused_widget is not self.composer:
             return
-        candidates = self._slash_candidates()
-        if candidates:
-            if self.status.text != self._slash_notice:
-                self._before_slash_notice = self.status.text
-            options = " · ".join(value.strip() for value, _ in candidates[:6])
-            if len(candidates) > 6:
-                options += f" · +{len(candidates) - 6}"
-            self._slash_notice = f"Tab completes · {options}"
-            self.status.set_text(self._slash_notice)
-        else:
-            self._clear_slash_notice()
+        self._show_slash_menu()
 
-    def _clear_slash_notice(self):
-        if self._slash_notice:
-            if self.status.text == self._slash_notice:
-                self.status.set_text(self._before_slash_notice)
-            self._slash_notice = ""
+    def _show_slash_menu(self, *, reopen=False):
+        rows = self.slash_menu.rows
+        self.slash_menu.update(self.composer.value, self._slash_candidates(), reopen=reopen)
+        if rows != self.slash_menu.rows:
+            self._layout_chat()
+
+    def _hide_slash_menu(self, *, dismiss=False):
+        was_open = bool(self.slash_menu.rows)
+        self.slash_menu.hide(dismiss=dismiss)
+        if was_open:
+            self._layout_chat()
+
+    def _slash_key(self, key):
+        if self.surface.tree.focused_widget is not self.composer or self.composer.editor_active:
+            return False
+        if key in {"Esc", "Escape"} and self.slash_menu.rows:
+            self._hide_slash_menu(dismiss=True)
+            return True
+        if key not in {"Tab", "Enter", "Up", "Down", "PageUp", "PageDown"}:
+            return False
+        draft = self.composer.value
+        if ("\n" in draft or "\r" in draft or self.composer.has_selection
+                or self.composer.cursor.grapheme != grapheme_count(draft)):
+            return False
+        if key == "Tab":
+            self._show_slash_menu(reopen=True)
+        if not self.slash_menu.rows or self.slash_menu.draft != draft:
+            return False
+        if key in {"Up", "Down", "PageUp", "PageDown"}:
+            self.slash_menu.move(key)
+            return True
+        if key == "Enter" and not self.slash_menu.selected:
+            return False
+        text = self.slash_menu.completion()
+        if text == draft or len(text) < len(draft):
+            if key == "Enter":
+                self._hide_slash_menu(dismiss=True)
+                return True
+            return False
+        self.composer.set_text(text)
+        self.composer.set_cursor(replace(self.composer.cursor, grapheme=grapheme_count(text)))
+        return True
 
     def _start_prediction(self):
         if self._prediction_task is not None and not self._prediction_task.done():
@@ -1818,12 +1846,6 @@ class WairuAvui:
             else:
                 self._start_queue_action(self._paste_desktop_clipboard, lambda *_: None, helpers, self._clipboard_draft())
             return
-        if key in ("Esc", "Escape") and self._stream_report is not None and self.root.visibility is Visibility.VISIBLE:
-            self._close_stream_report()
-            context.mark_handled()
-            context.prevent_default()
-            context.stop_propagation()
-            return
         if key == "Tab" and self.surface.tree.focused_widget is self.composer:
             if not self._inspection_open() and (match := mention_at_cursor(self.composer)) is not None:
                 context.mark_handled()
@@ -1833,21 +1855,17 @@ class WairuAvui:
                     self._open_file_picker, *match, self.composer.value, self.composer.cursor,
                 )
                 return
-            draft = self.composer.value
-            at_end = ("\n" not in draft and "\r" not in draft and not self.composer.has_selection
-                      and self.composer.cursor.grapheme == grapheme_count(draft))
-            candidates = self._slash_candidates() if at_end else []
-            if candidates:
-                prefix = os.path.commonprefix([value for value, _ in candidates])
-                if (len(candidates) == 1 or candidates[0][0] == draft) and not prefix.endswith(":"):
-                    prefix += " "
-                if prefix != draft and len(prefix) >= len(draft):
-                    self.composer.set_text(prefix)
-                    self.composer.set_cursor(replace(self.composer.cursor, grapheme=grapheme_count(prefix)))
-                    context.mark_handled()
-                    context.prevent_default()
-                    context.stop_propagation()
-                    return
+        if self._slash_key(key):
+            context.mark_handled()
+            context.prevent_default()
+            context.stop_propagation()
+            return
+        if key in ("Esc", "Escape") and self._stream_report is not None and self.root.visibility is Visibility.VISIBLE:
+            self._close_stream_report()
+            context.mark_handled()
+            context.prevent_default()
+            context.stop_propagation()
+            return
         self._question_shortcut(context)
 
     def _terminal_file_paste(self, context):

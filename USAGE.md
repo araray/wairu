@@ -4451,6 +4451,11 @@ Tab completes configured instances, model IDs and supported effort levels
 from the local catalog. In a draft such as `/model openrouter:thinking`, Tab
 uses the model name within that provider. `/provider`, `/provider refresh`,
 `/login`, `/logout` and the instance field of `/auth` also accept Tab completion.
+In AVUI, typing `/` opens the command list with descriptions from the same
+registry as `/help`. Keep typing to filter. After moving the selection with
+the arrows or Page Up and Page Down, Enter inserts that choice. Press Enter
+again to submit the draft. Tab completes the common prefix or the selected
+choice. Escape closes the list and keeps your draft.
 
 Use `/provider default INSTANCE MODEL` to remember a preferred chat model for a
 provider. For example, `/provider default openrouter thinkingmachines/inkling-2-mini`
