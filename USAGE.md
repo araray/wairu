@@ -4670,6 +4670,15 @@ rejected authentication, rate limits, and endpoint failures when observed.
 It leaves the selected route and saved catalog untouched. A public listing
 can answer even when a key is unusable for chat. Use `/provider refresh`
 when you want to update the picker from the listing.
+When you want to verify actual generation, use
+`/provider check INSTANCE:MODEL --chat` or
+`wairu status --check-provider INSTANCE:MODEL --check-chat --json`.
+The chat probe sends a fixed prompt without tools or conversation history.
+It requests at most 64 output tokens and can incur a provider charge.
+The report shows whether assistant text arrived, elapsed time, and any
+provider-reported token counts. Conversations using a spending budget or a model
+pool use regular chat for a metered test.
+
 When present, the CLI uses the tokenizer files in the virtual environment’s
 `share/tiktoken` directory. `TIKTOKEN_CACHE_DIR` can select another location.
 

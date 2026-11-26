@@ -145,7 +145,8 @@ async def test_failed_route_activation_preserves_startup_state(tmp_path, monkeyp
             await session.cleanup()
 
 
-async def test_provider_check_uses_the_exported_key_and_keeps_the_chat_route(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("adapter", ["openai", "openrouter"])
+async def test_provider_check_uses_the_exported_key_and_keeps_the_chat_route(tmp_path, monkeypatch, capsys, adapter):
     from typer.testing import CliRunner
 
     from wairu import credentials
@@ -153,10 +154,13 @@ async def test_provider_check_uses_the_exported_key_and_keeps_the_chat_route(tmp
 
     fake = Script()
     authorization = []
+    chat_probes = []
     model = "team/diagnostic-model"
     key = "fixture-provider-check-key"
     rejected = "fixture-rejected-key"
     private_reply = "private rejection payload"
+    assistant_reply = "Private provider response should stay out of diagnostics."
+    public_listing = False
 
     class MissingVault:
         def persistent_collection(self):
@@ -166,12 +170,15 @@ async def test_provider_check_uses_the_exported_key_and_keeps_the_chat_route(tmp
         def parse_request(self):
             if not super().parse_request():
                 return False
+            if self.command == "POST":
+                self.chat_probe()
+                return False
             if self.command != "GET":
                 return True
             assert self.path == "/v1/models"
             auth = self.headers.get("Authorization")
             authorization.append(auth)
-            if auth != f"Bearer {key}":
+            if not public_listing and auth != f"Bearer {key}":
                 self.send(401, "application/json", json.dumps({"error": {"message": private_reply}}))
             else:
                 self.send(200, "application/json", json.dumps({
@@ -179,11 +186,24 @@ async def test_provider_check_uses_the_exported_key_and_keeps_the_chat_route(tmp
                 }))
             return False
 
+        def chat_probe(self):
+            assert self.path == "/v1/chat/completions"
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            auth = self.headers.get("Authorization")
+            chat_probes.append((auth, body))
+            if auth != f"Bearer {key}":
+                self.send(401, "application/json", json.dumps({
+                    "error": {"message": private_reply, "type": "invalid_request_error"},
+                }))
+            else:
+                mime, payload = replacement.completion(body, assistant_reply)
+                self.send(200, mime, payload)
+
     monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
     monkeypatch.setattr(credentials, "SecretServiceKeyring", MissingVault)
     with replacement.serve(fake) as base:
         config = setup_workspace(tmp_path, monkeypatch, base, startup="offline-startup", name="gateway",
-                                 adapter="openai", model=model)
+                                 adapter=adapter, model=model)
         original = config.read_bytes()
         monkeypatch.setenv("WAIRU_PICKER_FIXTURE_KEY", key)
         session = REPLSession(config_path=config, provider="offline-startup", enable_tui=False)
@@ -206,18 +226,46 @@ async def test_provider_check_uses_the_exported_key_and_keeps_the_chat_route(tmp
             assert authorization == [f"Bearer {key}"]
             different = await asyncio.to_thread(run_status, "--check-provider", "gateway:team/other")
             assert different.exit_code == 0 and json.loads(different.output)["model_listing"] == "not_listed"
+            assert not chat_probes
+            await session.process_input(f"/provider check gateway:{model} --chat")
+            output = capsys.readouterr().out
+            assert "Chat endpoint answered" in output and "Assistant text received" in output
+            assert assistant_reply not in output and key not in output
+            assert current_route(session) == previous and session._llmcore is None
+            session._recorded_budget = "fixture-budget"
+            await session.process_input(f"/provider check gateway:{model} --chat")
+            assert " ".join(capsys.readouterr().out.split()).endswith("Use its regular chat for a metered test.")
+            assert len(chat_probes) == 1
+            session._recorded_budget = None
+            probe = await asyncio.to_thread(run_status, "--check-provider", f"gateway:{model}", "--check-chat")
+            report = json.loads(probe.output)
+            assert probe.exit_code == 0 and report["check"] == "chat"
+            assert report["inference"] == "text_received" and report["model_listing"] == "untested"
+            assert report["usage"]["total_tokens"] > 0
+            for auth, body in chat_probes:
+                assert auth == f"Bearer {key}" and body["model"] == model and body["max_tokens"] == 64
+                assert body["messages"] == [{"role": "user", "content": "Reply with OK."}] and not body.get("tools")
             monkeypatch.setenv("WAIRU_PICKER_FIXTURE_KEY", rejected)
             result = await asyncio.to_thread(run_status, "--check-provider", f"gateway:{model}")
             report = json.loads(result.output)
             assert result.exit_code == 1 and report["http_status"] == 401
             assert report["status"] == "authentication_rejected" and report["inference"] == "untested"
             assert rejected not in result.output and private_reply not in result.output
+            public_listing = True
+            public = await asyncio.to_thread(run_status, "--check-provider", f"gateway:{model}")
+            assert public.exit_code == 0 and json.loads(public.output)["model_listing"] == "listed"
+            failure = await asyncio.to_thread(run_status, "--check-provider", f"gateway:{model}", "--check-chat")
+            diagnosed = json.loads(failure.output)
+            assert failure.exit_code == 1 and diagnosed["http_status"] == 401
+            assert diagnosed["status"] == "authentication_rejected"
+            assert rejected not in failure.output and private_reply not in failure.output
 
             for variable in ("WAIRU_PICKER_FIXTURE_KEY", "OPENAI_API_KEY", "GATEWAY_API_KEY"):
                 monkeypatch.delenv(variable, raising=False)
             missing = await asyncio.to_thread(run_status, "--check-provider", "gateway")
             assert missing.exit_code == 1 and json.loads(missing.output)["status"] == "missing_credentials"
-            assert authorization == [f"Bearer {key}", f"Bearer {key}", f"Bearer {rejected}"]
+            assert len(chat_probes) == 3
+            assert authorization == [f"Bearer {key}", f"Bearer {key}", f"Bearer {rejected}", f"Bearer {rejected}"]
             assert config.read_bytes() == original and fake.requests == []
         finally:
             await session.cleanup()

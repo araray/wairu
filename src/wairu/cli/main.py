@@ -1114,6 +1114,7 @@ def status(
     provider: Optional[str] = typer.Option(None, "--provider", metavar="INSTANCE", help="Inspect one provider"),
     check_provider: Optional[str] = typer.Option(None, "--check-provider", metavar="INSTANCE[:MODEL]",
                                                 help="Query a configured model catalog without running inference"),
+    check_chat: bool = typer.Option(False, "--check-chat", help="Make a bounded chat request with --check-provider"),
     as_json: bool = typer.Option(False, "--json", help="Print provider diagnostics as JSON"),
 ) -> None:
     """
@@ -1137,18 +1138,20 @@ def status(
     try:
         if check_provider is not None:
             if providers or provider is not None or verbose:
-                raise ValueError("Use --check-provider by itself or with --json.")
+                raise ValueError("Use --check-provider with optional --check-chat and --json.")
             import asyncio
             import json
             from types import SimpleNamespace
 
             from wairu.repl.provider_check import check_provider as probe, format_provider_check
 
-            report = asyncio.run(probe(SimpleNamespace(config_path=config_path), check_provider))
+            report = asyncio.run(probe(SimpleNamespace(config_path=config_path), check_provider, chat=check_chat))
             typer.echo(json.dumps(report) if as_json else format_provider_check(report))
             if report["status"] != "responded":
                 raise typer.Exit(1)
             return
+        if check_chat:
+            raise ValueError("--check-chat requires --check-provider INSTANCE[:MODEL].")
         status_command(config=config_path, verbose=verbose, providers_only=providers, provider=provider, as_json=as_json)
     except ValueError as exc:
         raise typer.BadParameter(str(exc), param_hint="--provider" if check_provider is None else "--check-provider") from exc

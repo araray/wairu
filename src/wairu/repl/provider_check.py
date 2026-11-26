@@ -1,4 +1,4 @@
-"""Explicit, read-only catalog connectivity checks for one configured route."""
+"""Explicit catalog and chat diagnostics for one configured provider instance."""
 
 import asyncio
 from datetime import datetime, timezone
@@ -8,7 +8,10 @@ from wairu.credentials import NEEDS_PROVIDER_KEY, provider_instance_name, provid
 from wairu.repl.model_catalog import MODEL_ID, _LIVE_ADAPTERS, _catalog_config, _fetch, listing_failure
 from wairu.repl.route_picker import split_model_reference
 
-_USAGE = "Use /provider check [INSTANCE[:MODEL]]."
+_USAGE = "Use /provider check [INSTANCE[:MODEL]] [--chat]."
+_CHAT_TIMEOUT = 20
+_CHAT_MAX_TOKENS = 64
+_OUTPUT_CAPS = ("max_tokens", "max_completion_tokens", "max_output_tokens", "num_predict", "max_new_tokens")
 _CHECK_LABELS = {
     "responded": "Model catalog answered",
     "missing_credentials": "API key needed. Check /auth",
@@ -22,6 +25,15 @@ _CHECK_LABELS = {
     "timed_out": "Model listing timed out",
     "connection_failed": "Could not connect to the configured endpoint",
     "failed": "Could not read the model listing. Check the provider configuration and key source",
+}
+_CHAT_LABELS = {
+    "responded": "Chat endpoint answered",
+    "unsupported": "A bounded chat probe is unavailable for this route",
+    "missing_model": "Choose an exact chat model with INSTANCE:MODEL",
+    "route_not_found": "The chat endpoint or model was not found",
+    "request_rejected": "The provider rejected the chat request",
+    "timed_out": "The chat probe timed out",
+    "failed": "Could not run the chat probe. Check the provider configuration and key source",
 }
 
 
@@ -51,10 +63,50 @@ def _target(session, providers, reference):
     return name, model
 
 
-async def check_provider(session, reference=None) -> dict:
+async def _chat_probe(name, model, settings, session_keys):
+    from collections.abc import Mapping
+
+    from llmcore.models import Message
+
+    from wairu.credentials import open_provider_instance, require_compatible_provider_key
+
+    # Disable transport retries where the adapter exposes this setting. The
+    # pinned instance uses its ordinary protocol and model parameter handling.
+    settings = {**settings, "max_retries": 0}
+    async with asyncio.timeout(_CHAT_TIMEOUT):
+        async with open_provider_instance(name, settings, session_keys=session_keys) as instance:
+            require_compatible_provider_key(instance)
+            effective = model or instance.default_model
+            if not effective:
+                return {"status": "missing_model"}
+            parameters = instance.get_supported_parameters(effective)
+            limit = next((key for key in _OUTPUT_CAPS if key in parameters), None)
+            if limit is None:
+                return {"status": "unsupported"}
+            response = await instance.chat_completion(
+                [Message(role="user", content="Reply with OK.")], model=effective, stream=False, tools=None,
+                **{limit: _CHAT_MAX_TOKENS},
+            )
+    if not isinstance(response, Mapping) or not isinstance(choices := response.get("choices"), list) or not choices:
+        return {"status": "failed"}
+    top = choices[0]
+    message = top.get("message") if isinstance(top, Mapping) else None
+    content = message.get("content") if isinstance(message, Mapping) else None
+    has_text = isinstance(content, str) and bool(content.strip())
+    result = {"status": "responded", "inference": "text_received" if has_text else "no_text",
+              **({"model": effective} if model is None else {})}
+    if isinstance(usage := response.get("usage"), Mapping):
+        result["usage"] = {key: usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+                           if type(usage.get(key)) is int and 0 <= usage[key] <= 2**31 - 1}
+    return result
+
+
+async def check_provider(session, reference=None, *, chat=False) -> dict:
     """Probe the effective provider with an isolated adapter and keep the result local."""
     from wairu.credentials import _provider_entries
 
+    if chat and (getattr(session, "_recorded_budget", None) or getattr(session, "recorded_pool_name", None)):
+        raise ValueError("This conversation uses a spending budget or model pool. Use its regular chat for a metered test.")
     try:
         config = await asyncio.to_thread(_catalog_config, session, getattr(session, "_llmcore", None))
     except Exception:
@@ -66,34 +118,45 @@ async def check_provider(session, reference=None) -> dict:
     report = {"schema": "wairu.provider.check.v1", "instance": name, "adapter": provider["adapter"],
               "credential_source": provider["credential"], "model": model, "model_listing": "untested",
               "inference": "untested"}
-    if provider["adapter"] not in _LIVE_ADAPTERS:
+    if chat:
+        report["check"] = "chat"
+    if (not chat and provider["adapter"] not in _LIVE_ADAPTERS) or provider["adapter"] is None:
         return {**report, "status": "unsupported"}
     if provider["credential"] in NEEDS_PROVIDER_KEY:
         return {**report, "status": "missing_credentials"}
 
     started = monotonic()
     try:
-        # A catalog refresh may reuse the active vLLM adapter to learn context
-        # limits. An inspection leaves that adapter and the catalog untouched.
-        models, _ = await _fetch(name, providers[name], session_keys=getattr(session, "_session_provider_keys", None))
+        keys = getattr(session, "_session_provider_keys", None)
+        if chat:
+            outcome = await _chat_probe(name, model, providers[name], keys)
+        else:
+            # A refresh can update an active adapter. A probe uses an isolated instance.
+            models, _ = await _fetch(name, providers[name], session_keys=keys)
+            listing = "listed" if model in models else "not_listed" if model is not None else "no_model_selected"
+            outcome = {"status": "responded", "model_listing": listing, "listed_text_models": len(models)}
     except Exception as exc:
         status, http_status = listing_failure(exc)
+        if chat and status == "listing_unavailable":
+            status = "route_not_found"
         outcome = {"status": status, **({"http_status": http_status} if http_status is not None else {})}
-    else:
-        listing = "listed" if model in models else "not_listed" if model is not None else "no_model_selected"
-        outcome = {"status": "responded", "model_listing": listing, "listed_text_models": len(models)}
     return {**report, **outcome, "elapsed_ms": round((monotonic() - started) * 1000),
             "observed_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
 
 
 async def check_provider_command(session, fields):
+    chat = "--chat" in fields
+    if fields.count("--chat") > 1:
+        raise ValueError(_USAGE)
+    fields = [field for field in fields if field != "--chat"]
     if len(fields) > 1 or any(field.startswith("--") for field in fields):
         raise ValueError(_USAGE)
-    return await check_provider(session, fields[0] if fields else None)
+    return await check_provider(session, fields[0] if fields else None, chat=chat)
 
 
 def format_provider_check(report):
-    status = _CHECK_LABELS[report["status"]]
+    chat = report.get("check") == "chat"
+    status = (_CHAT_LABELS.get(report["status"]) if chat else None) or _CHECK_LABELS[report["status"]]
     if http := report.get("http_status"):
         status += f" · HTTP {http}"
     if "elapsed_ms" in report:
@@ -101,9 +164,20 @@ def format_provider_check(report):
     lines = [f"Provider check · {report['instance']}", status,
              f"Credential source · {report['credential_source'] or 'unknown'}"]
     if model := report["model"]:
-        classification = report["model_listing"].replace("_", " ")
-        lines.append(f"Model · {model} · {classification}")
+        classification = "" if chat else " · " + report["model_listing"].replace("_", " ")
+        lines.append(f"Model · {model}{classification}")
     if (count := report.get("listed_text_models")) is not None:
         lines.append(f"{count:,} text models in listing")
-    lines.append("Inference untested. Model listings may be public.")
+    if chat:
+        if report["inference"] == "text_received":
+            lines.append("Assistant text received")
+        elif report["inference"] == "no_text":
+            lines.append("The response contained no assistant text.")
+        if counts := report.get("usage"):
+            tokens = (f"{counts[key]:,} {label}" for key, label in
+                      (("prompt_tokens", "input"), ("completion_tokens", "output"), ("total_tokens", "total"))
+                      if key in counts)
+            lines.append("Provider-reported tokens · " + " · ".join(tokens))
+    else:
+        lines.append("Inference untested. Model listings may be public.")
     return "\n".join(lines)
