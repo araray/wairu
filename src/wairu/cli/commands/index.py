@@ -72,6 +72,7 @@ def search(
         "Use lexical to find an exact identifier or literal phrase in current files."
     ),
     top_k: int = typer.Option(0, "--top", min=0, max=50),
+    generation: str | None = typer.Option(None, "--generation", help="Search an exact retained generation. Defaults to sparse."),
     receipt: Path | None = typer.Option(None, "--receipt", help="Save the verified results to a new private file."),
 ):
     """Find live text and dependencies or search verified chunks from the published index."""
@@ -86,6 +87,7 @@ def search(
                 strategy=strategy,
                 top_k=top_k,
                 receipt=receipt,
+                generation=generation,
             )
         )
     )

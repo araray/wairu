@@ -11,7 +11,7 @@ from wairu.sessions.code_index_job import run_index_search
 from wairu.sessions.tool_routes import provider_tool_scope
 
 SEARCH_STRATEGIES = ("lexical", "dependency", "sparse", "dense", "hybrid", "auto")
-SEARCH_USAGE = "/search QUERY [--strategy STRATEGY] [--collection NAME] [--top N]"
+SEARCH_USAGE = "/search QUERY [--strategy STRATEGY] [--collection NAME] [--generation ID] [--top N]"
 
 
 async def search_workspace(session, args):
@@ -19,6 +19,7 @@ async def search_workspace(session, args):
     parser.add_argument("query", nargs="*")
     parser.add_argument("--strategy", choices=SEARCH_STRATEGIES)
     parser.add_argument("--collection", default="")
+    parser.add_argument("--generation")
     parser.add_argument("--top", type=int, default=12, dest="top_k")
     try:
         flags, unknown = parser.parse_known_intermixed_args(shlex.split(args))
@@ -28,7 +29,7 @@ async def search_workspace(session, args):
     if unknown or not query or not 1 <= flags.top_k <= 50:
         raise ValueError(f"Use {SEARCH_USAGE} with 1 to 50 results")
     strategy = flags.strategy
-    if strategy is None:
+    if strategy is None and flags.generation is None:
         if is_code_identifier(query):
             strategy = "auto"
         else:
@@ -36,7 +37,8 @@ async def search_workspace(session, args):
     budgeted = bool(getattr(session, "_recorded_budget", None))
     with provider_tool_scope(None, guarded=True) if budgeted else nullcontext():
         return await run_index_search(
-            getattr(session, "config_path", None), query, collection=flags.collection, strategy=strategy, top_k=flags.top_k,
+            getattr(session, "config_path", None), query, collection=flags.collection, strategy=strategy or "",
+            top_k=flags.top_k, generation=flags.generation,
         )
 
 
@@ -50,6 +52,8 @@ def search_summary(report):
     count = len(report.get("results", ()))
     strategy = report.get("strategy_selected") or report.get("strategy_requested", "search")
     lines = [f"Code search · {count} {'match' if count == 1 else 'matches'} · {strategy}"]
+    if generation := report.get("generation"):
+        lines.append(f"Index generation {generation}")
     if report.get("status") == "not_indexed":
         lines.append("No index for this collection. Use `--strategy lexical` for live text or run `wairu index build --keyword-only`.")
     elif problem := report.get("error"):

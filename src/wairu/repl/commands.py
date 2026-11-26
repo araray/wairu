@@ -1802,7 +1802,8 @@ class REPLCommandHandler:
             console.print(str(exc), markup=False, highlight=False)
         return True
 
-    @command("search", help="Search verified workspace code. /search QUERY [--strategy STRATEGY] [--collection NAME] [--top N]")
+    @command("search", options=("--collection", "--generation", "--strategy", "--top"),
+             help="Search verified workspace code. /search QUERY [--strategy STRATEGY] [--collection NAME] [--generation ID] [--top N]")
     async def _cmd_search(self, args: str) -> bool:
         from wairu.repl.code_search import format_workspace_search, search_workspace
 

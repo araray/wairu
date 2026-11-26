@@ -6949,6 +6949,13 @@ The build publishes a generation with verified source coordinates. Hybrid
 search uses keyword results for that generation and reports its coverage.
 Use a regular build when you want vector retrieval as well.
 
+Use `/search QUERY --generation ID` or `wairu index search QUERY --generation ID`
+to reopen a specific published generation from the same checkout and collection.
+Exact-generation searches use sparse ranking by default. Choose `--strategy
+dense` or `--strategy hybrid` for a generation with vectors. Results still
+require matching file revisions. A pruned generation returns an unavailable
+result, and a running search holds its generation while it verifies hits.
+
 The agent can request `start_code_index` with `keyword_only: true` to build
 the same index in an approved background job. The approval shows the mode,
 and recovery reuses the recorded job. `index_code` offers the same option

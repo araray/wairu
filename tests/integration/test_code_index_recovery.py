@@ -25,6 +25,7 @@ from wairu.sessions.journal import SessionJournal
 
 root, store, journal, staged = map(Path, sys.argv[1:5])
 mode = sys.argv[5]
+generation = sys.argv[6] if len(sys.argv) > 6 else None
 code_index.default_journal = lambda: SessionJournal(journal)
 
 async def main():
@@ -55,7 +56,7 @@ async def main():
         api.retrieve = park_before_retrieval
     if mode in ("observe", "pin"):
         result = await index.search(api, "example", "default", top_k=1,
-                                    strategy="hybrid", retrieval_config=None)
+                                    strategy="hybrid", retrieval_config=None, generation=generation)
     elif mode == "prune":
         result = await index.prune(api, "default", keep=1)
     else:
@@ -134,7 +135,7 @@ def test_interrupted_build_is_reclaimed_and_the_old_index_remains_searchable(tmp
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires SIGKILL")
-def test_prune_waits_for_a_search_in_another_process(tmp_path):
+def test_prune_waits_for_a_retained_generation_search_in_another_process(tmp_path):
     pytest.importorskip("chromadb")
     pytest.importorskip("semantiscan.api")
     root = tmp_path / "checkout"
@@ -160,16 +161,16 @@ def test_prune_waits_for_a_search_in_another_process(tmp_path):
     initial = run("build")
     older = initial["result"]["generation"]
     old_collection = f"wairu-code-{older}"
+    current = run("build")["result"]["generation"]
+    assert current != older
     reader = subprocess.Popen(
-        [*argv, "pin"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        [*argv, "pin", older], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
     )
     try:
         deadline = time.monotonic() + 30
         while not marker.is_file() and reader.poll() is None and time.monotonic() < deadline:
             time.sleep(0.05)
         assert marker.is_file() and marker.read_text() == old_collection
-        current = run("build")["result"]["generation"]
-        assert current != older
         blocked = run("prune")
         assert blocked["result"]["generations"] == [{"generation": older, "status": "in_use"}]
         assert old_collection in blocked["stored"] and reader.poll() is None

@@ -280,6 +280,36 @@ class WorkspaceCodeIndex:
                 raise CoordinatorBusy("The active code index is changing")
             await asyncio.sleep(0.01)
 
+    def _retained(self, journal: SessionJournal, stream: str, generation: str) -> CodeGeneration | None:
+        try:
+            with journal.transaction() as db:
+                db.execute("BEGIN")
+                row = db.execute(
+                    """SELECT events.seq, events.body FROM events JOIN streams ON events.stream = streams.id
+                       WHERE streams.id = ? AND streams.workspace = ? AND streams.category = ?
+                         AND events.kind = 'code-index.published' AND json_extract(events.body, '$.generation') = ?""",
+                    (stream, str(self.root), _CATEGORY, generation),
+                ).fetchone()
+                if row is None:
+                    return None
+                if db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'code_index_pruned'").fetchone() and db.execute(
+                    "SELECT 1 FROM code_index_pruned WHERE stream = ? AND seq = ?", (stream, row["seq"]),
+                ).fetchone():
+                    return None
+        except (FileNotFoundError, UninitializedJournal):
+            return None
+        return CodeGeneration(**json.loads(row["body"]))
+
+    @asynccontextmanager
+    async def _pin_retained(self, journal: SessionJournal, collection: str, generation: str):
+        stream = self.collection_stream(collection)
+        if self._retained(journal, stream, generation) is None:
+            yield None
+            return
+        with JournalWriter(journal, str(self.root), collection, _CATEGORY, generation).claim(shared=True):
+            # Pruning may have finished before this search acquired its lease.
+            yield self._retained(journal, stream, generation)
+
     def _obsolete(self, journal: SessionJournal, stream: str, keep: int):
         """Read the active pointer and retention candidates from one journal snapshot."""
         try:
@@ -813,12 +843,25 @@ class WorkspaceCodeIndex:
         strategy: str,
         retrieval_config: dict | None,
         api_factory: Callable[[], Awaitable[Any]] | None = None,
+        generation: str | None = None,
     ) -> dict:
         journal = default_journal()
         report = _search_report(query, collection, strategy)
+        if generation is not None:
+            if not isinstance(generation, str) or not _GENERATION.fullmatch(generation):
+                return {**report, "status": "error", "error": "Use a 32-character hexadecimal code index generation ID"}
+            if strategy not in {"sparse", "dense", "hybrid"}:
+                return {**report, "status": "error", "error": "Choose sparse, dense, or hybrid for a retained generation"}
+            report["generation"] = generation
         try:
-            async with self._pin_active(journal, collection) as active:
+            pin = self._pin_active(journal, collection) if generation is None else self._pin_retained(
+                journal, collection, generation,
+            )
+            async with pin as active:
                 if active is None:
+                    if generation is not None:
+                        return {**report, "status": "generation_unavailable",
+                                "error": "That generation is unavailable in this checkout and collection"}
                     return {**report, "status": "not_indexed", "degradation": ["run_index_code"]}
                 report["generation"] = active.generation
                 return await self._search_pinned(

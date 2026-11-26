@@ -67,7 +67,13 @@ def test_cli_answers_import_questions_without_a_model_or_published_index(tmp_pat
 
 async def test_keyword_only_build_search_and_prune_stay_local(tmp_path, monkeypatch):
     pytest.importorskip("semantiscan.retrieval.keyword_snapshot")
+    from types import SimpleNamespace
+
+    from typer.testing import CliRunner
+
+    from wairu.cli.main import app
     from wairu.plugins.code_index import WorkspaceCodeIndex
+    from wairu.repl.code_search import search_summary, search_workspace
     from wairu.sessions import code_index_job
     from wairu.sessions.journal import default_journal
 
@@ -114,10 +120,27 @@ async def test_keyword_only_build_search_and_prune_stay_local(tmp_path, monkeypa
                    (index.collection_stream(request.collection), abandoned))
     latest = await code_index_job.run_index_build(request)
     assert latest["staging_reclaimed"] == 1 and not (directory / f"{abandoned}.sqlite3").exists()
+    older = original["generation"]
+    retained = await search_workspace(SimpleNamespace(config_path=None), f"durableReceipt --generation {older}")
+    assert retained["generation"] == older and retained["strategy_requested"] == "sparse"
+    assert not retained["results"] and retained["withheld"][0]["status"] == "stale"
+    assert f"Index generation {older}" in search_summary(retained)
+    assert (await code_index_job.run_index_search(None, "durable receipt", generation=older, collection="other"))[
+        "status"
+    ] == "generation_unavailable"
+
+    source.write_text("def durableReceipt(): return 17\n")
+    cli = await asyncio.to_thread(CliRunner().invoke, app, ["index", "search", "durable receipt", "--generation", older])
+    assert cli.exit_code == 0, cli.output
+    exact = json.loads(cli.stdout)
+    assert exact["generation"] == older and exact["results"] == report["results"]
     pruned = await code_index_job.run_index_prune(None, collection="", keep=1, dry_run=False)
     assert pruned["active_generation"] == latest["generation"] and pruned["status"] == "success"
     assert not (directory / f"{original['generation']}.sqlite3").exists()
     assert (directory / f"{latest['generation']}.sqlite3").is_file()
+    missing = await code_index_job.run_index_search(None, "durable receipt", generation=older)
+    assert missing["status"] == "generation_unavailable" and missing["generation"] == older
+    assert missing["results"] == []
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX local jobs")

@@ -295,6 +295,7 @@ async def run_index_search(
     strategy: str = "",
     top_k: int = 0,
     receipt: Path | None = None,
+    generation: str | None = None,
 ) -> dict:
     from wairu.plugins.builtin.lsp import LanguageNavigationPlugin
     from wairu.plugins.builtin.semantiscan import SemantiscanPlugin
@@ -314,7 +315,7 @@ async def run_index_search(
 
     plugin.set_search_client(start_client)
     try:
-        if selected == "lexical" and (strategy or plugin.strategy) == "auto":
+        if generation is None and selected == "lexical" and (strategy or plugin.strategy) == "auto":
             navigation_settings = workspace_plugin_config(effective.values.get("wairu", {}).get("plugins")).get("lsp", {})
             if navigation_settings.get("servers"):
                 try:
@@ -325,9 +326,10 @@ async def run_index_search(
                     invalid_navigation = True
                 else:
                     plugin.set_navigator(lambda: navigation.navigator)
-        report = await plugin.search_code(
-            query, top_k=top_k, collection=collection, strategy=strategy
-        )
+        if generation is None:
+            report = await plugin.search_code(query, top_k=top_k, collection=collection, strategy=strategy)
+        else:
+            report = await plugin.search_retained(query, generation, top_k=top_k, collection=collection, strategy=strategy)
         if invalid_navigation and "degradation" in report:
             report["degradation"].append("lsp_invalid_configuration")
         if receipt is not None and report.get("status") == "success":

@@ -410,7 +410,17 @@ class SemantiscanPlugin(WairuPlugin):
         with _code_tool_scope("search_code"):
             return await self._search_code(query, top_k, collection, strategy)
 
-    async def _search_code(self, query: str, top_k: int, collection: str, strategy: str) -> dict[str, Any]:
+    async def search_retained(self, query: str, generation: str, *, top_k: int, collection: str,
+                              strategy: str) -> dict[str, Any]:
+        if self._workspace_index is None:
+            return {"status": "error", "query": query, "error": "Retained index search requires a workspace"}
+        if strategy and strategy not in {"sparse", "dense", "hybrid"}:
+            return {"status": "error", "query": query, "error": "Choose sparse, dense, or hybrid for a retained generation"}
+        with _code_tool_scope("search_code"):
+            return await self._search_code(query, top_k, collection, strategy or "sparse", generation=generation)
+
+    async def _search_code(self, query: str, top_k: int, collection: str, strategy: str, *,
+                           generation: str | None = None) -> dict[str, Any]:
         target = collection or self.collection
         requested = strategy or self.strategy
         strategy = self.search_strategy(query, requested)
@@ -447,6 +457,7 @@ class SemantiscanPlugin(WairuPlugin):
                         query, target, top_k=limit, strategy=strategy,
                         retrieval_config=self._get_config_dict().get("retrieval"),
                         api_factory=self._get_search_api,
+                        generation=generation,
                     )
                     if graph is not None:
                         report["degradation"][:0] = graph["degradation"]
