@@ -2917,7 +2917,7 @@ def _save_text_reply_for_resume(workspace, streamed):
 
 
 @pytest.mark.parametrize("streamed", [True, False], ids=["streamed", "buffered-adapter"])
-def test_avui_usage_reads_a_saved_reply_before_recovery(workspace, monkeypatch, streamed):
+def test_avui_status_and_recovery_recognize_a_saved_reply(workspace, monkeypatch, streamed):
     terminal = _recorded_avui_terminal(workspace, monkeypatch)
     turn = _save_text_reply_for_resume(workspace, streamed)
     session_file = workspace / "sessions/owner.json"
@@ -2929,6 +2929,14 @@ def test_avui_usage_reads_a_saved_reply_before_recovery(workspace, monkeypatch, 
         peer.terminal(b"1 reply saved")
         peer.terminal(b"Saved reply awaiting recovery")
         peer.terminal(b"locally estimated")
+        peer.send(b"/status\r")
+        peer.terminal(b"1 reply saved")
+        peer.terminal("Provider recovery · Reply saved · /resume-turn".encode())
+        peer.send(b"/recovery pick\r")
+        peer.terminal(b"Resume with saved reply")
+        peer.terminal(b"A saved reply matches the pending request.")
+        peer.send(b"\x1b")
+        peer.terminal(b"Enter sends")
         turn.load()
         assert turn.tail == boundary and not turn.steps and session_file.read_bytes() == original
         changed = json.loads(original)
@@ -2937,8 +2945,13 @@ def test_avui_usage_reads_a_saved_reply_before_recovery(workspace, monkeypatch, 
         try:
             peer.send(b"/usage last\r")
             peer.terminal(b"1 unconfirmed")
+            peer.send(b"/recovery\r")
+            peer.terminal(b"The provider reply is unconfirmed.")
+            peer.terminal(f"/retry-provider {boundary} authorizes one resend".encode())
         finally:
             session_file.write_bytes(original)
+        peer.send(f"/retry-provider {boundary}\r".encode())
+        peer.terminal(b"A saved reply matches this request. Use /resume-turn.")
         peer.send(b"/quit\r")
         assert peer.process.wait(timeout=10) == 0
     turn.load()

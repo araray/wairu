@@ -119,6 +119,19 @@ def model_request_counts(db, turn, snapshot):
     return Counter(states.values())
 
 
+def pending_saved_reply(turn, snapshot):
+    """Keep the private completion pin out of the rendered recovery snapshot."""
+    recovery = snapshot.get("recovery") or {}
+    if (snapshot["coordinator_active"] or snapshot["phase"] != "provider" or recovery.get("source")
+            or recovery.get("state") not in {"unsettled", "authorized"}):
+        return None
+    attempt = turn.recoverable_provider_attempt
+    if not attempt or attempt["sequence"] != recovery["attempt_sequence"]:
+        return None
+    return {"turn_id": turn.id, "through_seq": turn.tail, "session_id": turn.opened.get("llmcore_session_id"),
+            "binding": attempt["completion"]}
+
+
 def read_last_turn_usage(journal, workspace, parent, *, turn_id=None):
     """Read a specific interactive turn or the newest admission in this conversation."""
     from wairu.sessions.coding_receipts import CodingReceipts
@@ -139,10 +152,6 @@ def read_last_turn_usage(journal, workspace, parent, *, turn_id=None):
             turn.load_in(db)
             snapshot = turn_recovery_in(db, turn, live=turn.claimed())
             requests = model_request_counts(db, turn, snapshot)
-            pending = turn.recoverable_provider_attempt if (
-                not snapshot["coordinator_active"] and snapshot["phase"] == "provider" and requests.get("unconfirmed")
-                and not (snapshot["recovery"] or {}).get("source")
-            ) else None
             tools = []
             for result in turn.results.values():
                 if "provider_tool_usage" in result:
@@ -152,39 +161,55 @@ def read_last_turn_usage(journal, workspace, parent, *, turn_id=None):
                 "turn_id": turn.id, "through_seq": turn.tail, "phase": describe_recovery_phase(snapshot),
                 "session_id": turn.opened.get("llmcore_session_id"), "steps": list(_model_steps(db, turn)),
                 "model_requests": requests,
-                "pending_completion": pending["completion"] if pending else None,
+                "pending_reply": pending_saved_reply(turn, snapshot) if requests.get("unconfirmed") else None,
                 "tools": tools, "budget_id": turn.budget_id, "spending": snapshot.get("spending"),
             }
     except (FileNotFoundError, UninitializedJournal):
         return None
 
 
-def _same_reply_boundary(journal, workspace, parent, report):
-    from wairu.sessions.coding_receipts import CodingReceipts
+def _verify_reply_boundary(journal, workspace, parent, candidate, reply):
+    from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
     from wairu.sessions.turn_cancellation import cancellation_requested_in
 
-    turn = CodingReceipts(journal, workspace, report["turn_id"], parent=parent)
+    turn = CodingReceipts(journal, workspace, candidate["turn_id"], parent=parent)
     with journal.transaction() as db:
         db.execute("BEGIN")
         row = db.execute(
             "SELECT tail FROM streams WHERE workspace=? AND parent=? AND category='coding' AND id=?",
             (workspace, parent, turn.id),
         ).fetchone()
-        return (row is not None and row["tail"] == report["through_seq"] and not turn.claimed()
-                and not cancellation_requested_in(db, workspace, turn.id))
+        if (row is None or row["tail"] != candidate["through_seq"] or turn.claimed()
+                or pending_interactive_in(db, workspace, parent) != turn.id
+                or cancellation_requested_in(db, workspace, turn.id)):
+            return False
+        if candidate["binding"].get("spend"):
+            from wairu.sessions.coding_archive import saved_completion_spend
+            from wairu.sessions.spending import BudgetLedger
+            from wairu.sessions.swarm_routes import MemberRoute
+
+            turn.load_in(db)
+            route = MemberRoute(**turn.opened["budget_route"]) if "budget_route" in turn.opened else None
+            spend = saved_completion_spend(reply, candidate["binding"]["key"], turn, pool=turn.pool, route=route)
+            tokens = {key: spend[key] for key in ("prompt_tokens", "completion_tokens")}
+            quote = turn.pool.quote(spend) if turn.pool else None
+            BudgetLedger(journal, workspace).check_settled(
+                db, turn.budget_id, turn.budget_owner, spend["attempt"], spend["model"], tokens, quote=quote,
+            )
+        return True
 
 
-async def read_pending_model_usage(client, journal, workspace, parent, report):
+async def read_pending_model_usage(client, journal, workspace, parent, candidate):
     """Read usage evidence for one saved reply still awaiting Wairu settlement."""
     from wairu.sessions.coding_archive import read_bound_saved_completion
 
-    binding = report.get("pending_completion")
-    if client is None or binding is None:
+    if client is None or candidate is None:
         return None
+    binding = candidate["binding"]
     try:
-        reply = await read_bound_saved_completion(client, binding, report["session_id"])
+        reply = await read_bound_saved_completion(client, binding, candidate["session_id"])
         if (reply is not None and bool(getattr(reply, "spend_attempt_id", None)) == bool(binding.get("spend"))
-                and await asyncio.to_thread(_same_reply_boundary, journal, workspace, parent, report)):
+                and await asyncio.to_thread(_verify_reply_boundary, journal, workspace, parent, candidate, reply)):
             return capture_model_usage(reply)
     except (OSError, ValueError, sqlite3.Error):
         pass

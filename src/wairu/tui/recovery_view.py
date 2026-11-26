@@ -83,7 +83,8 @@ class RecoveryView(Stack):
                             sequence, tool = effect["sequence"], plain_output(effect["tool"])
                             choices.append((f"Supply result · #{sequence} · {tool}", partial(self._choose_mcp_path, effect)))
                 if snapshot["phase"] not in {"archive_pending", "context_stopped", "closed", "archived"}:
-                    choices.append(("Resume saved turn", partial(self._start, self._resume, review, change=True)))
+                    label = "Resume with saved reply" if snapshot.get("saved_reply") else "Resume saved turn"
+                    choices.append((label, partial(self._start, self._resume, review, change=True)))
                 choices.append(("Review archive", partial(self._start, self._review_archive, review, change=True)))
         choices.extend((("Refresh recovery", partial(self._start, self._refresh)), ("Return to chat", self.close)))
         self._show("Turn recovery", details, choices)

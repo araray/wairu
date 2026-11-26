@@ -199,7 +199,7 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
             if parent:
                 try:
                     provider, swarm_rows = await asyncio.gather(
-                        asyncio.to_thread(_recorded_provider_state, workspace, parent, pending),
+                        _recorded_provider_state(workspace, parent, pending, client),
                         asyncio.to_thread(_turn_swarm_rows, workspace, parent, pending, details=False),
                     )
                     capacity, recovery, turn_phase, observed_route, turn_rows = provider
@@ -218,6 +218,7 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     if recorded and parent and last_attempt is None and not observed_route:
         if saved_attempt := await _last_recorded_provider(workspace, parent):
             provider_rows.append(saved_attempt)
+    recovery_action = None
     if recovery:
         state = recovery["state"]
         value = {
@@ -225,6 +226,7 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
             "unadmitted": "No spending admission · /resume-turn",
             "unsettled": "Reply unconfirmed · /recovery",
             "authorized": "Resend authorized · /resume-turn",
+            "reply_saved": "Reply saved · /resume-turn",
         }[state]
         if recovery.get("source") in {"capacity_queue", "spend_ledger"}:
             value = "Unsent request verified · /resume-turn"
@@ -232,7 +234,10 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
             from wairu.sessions.recorded_throttle import throttle_retry_status
 
             value = throttle_retry_status(recovery["retry_at_ms"])
-        provider_rows.append(("Provider recovery", value))
+        if activity and activity.current_turn_meter is not None:
+            provider_rows.append(("Provider recovery", value))
+        else:
+            recovery_action = ("Provider recovery", value)
     if not capacity or capacity["state"] != "queued":
         # A pool may have moved on while the journal was read off-thread.
         attempt = current_attempt_row(
@@ -245,6 +250,8 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     context = await _last_context(client, saved_id, workspace, parent)
     rows.append(("Last context", context))
     rows.extend(usage)
+    if recovery_action:
+        rows.append(recovery_action)
     rows.append(("Provider details", "/status providers"))
     rows.append(("Usage details", "/usage"))
     return rows
@@ -339,29 +346,43 @@ async def _last_recorded_provider(workspace, parent, *, instance=None):
     return None
 
 
-def _recorded_provider_state(workspace, parent, turn_id):
+async def _recorded_provider_state(workspace, parent, turn_id, client):
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.turn_usage import read_pending_model_usage
+
+    journal = default_journal()
+    capacity, recovery, phase, route, rows, counts, candidate = await asyncio.to_thread(
+        _read_recorded_provider_state, journal, workspace, parent, turn_id,
+    )
+    if (recovery and counts.get("unconfirmed")
+            and await read_pending_model_usage(client, journal, workspace, parent, candidate)):
+        recovery = {**recovery, "state": "reply_saved"}
+        counts["unconfirmed"] -= 1
+        counts["reply saved"] += 1
+    return capacity, recovery, phase, route, rows + _model_request_rows(counts)
+
+
+def _read_recorded_provider_state(journal, workspace, parent, turn_id):
     """Observe the live coordinator or the pending turn's recovery evidence."""
     from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
-    from wairu.sessions.journal import default_journal
     from wairu.sessions.recorded_provider import format_route_outcome
     from wairu.sessions.swarm_scheduling import RouteScheduler
     from wairu.sessions.turn_recovery import describe_recovery_phase, turn_recovery_in
-    from wairu.sessions.turn_usage import model_request_counts
+    from wairu.sessions.turn_usage import model_request_counts, pending_saved_reply
 
-    journal = default_journal()
     with journal.transaction() as db:
         db.execute("BEGIN")
         if pending_interactive_in(db, workspace, parent) != turn_id:
-            return None, None, None, None, []
+            return None, None, None, None, [], {}, None
         turn = CodingReceipts(journal, workspace, turn_id, parent=parent)
         live = turn.claimed()
         capacity = RouteScheduler(journal, workspace).live_turn_capacity(db, turn_id) if live else None
         turn.load_in(db)
         snapshot = turn_recovery_in(db, turn, live=live)
         rows = _turn_spending_rows(turn.budget_id, snapshot.get("spending"))
-        rows.extend(_model_request_rows(model_request_counts(db, turn, snapshot)))
+        counts = model_request_counts(db, turn, snapshot)
         if capacity:
-            return capacity, None, None, None, rows
+            return capacity, None, None, None, rows, counts, None
         recovery = snapshot["recovery"]
         if live and (recovery or {}).get("source") != "rate_limit":
             recovery = None
@@ -370,7 +391,7 @@ def _recorded_provider_state(workspace, parent, turn_id):
             phase = f"{describe_recovery_phase(snapshot)} · /recovery"
         observed = snapshot.get("provider_outcome")
         route = format_route_outcome(observed["routes"][-1]) if observed else None
-        return None, recovery, phase, route, rows
+        return None, recovery, phase, route, rows, counts, pending_saved_reply(turn, snapshot)
 
 
 def _capacity_rows(capacity: dict) -> Rows:
@@ -823,7 +844,7 @@ async def _last_turn_usage_rows(session, *, turn_id: str | None = None) -> Rows:
             calls.append(by_id.pop(step["assistant_id"], None) or _Call.from_record({}, None, source="unavailable"))
     rows = [(title, f"{report['turn_id']} · #{report['through_seq']} · {report['phase']}")]
     counts = report["model_requests"]
-    reply = await read_pending_model_usage(client, journal, workspace, parent, report)
+    reply = await read_pending_model_usage(client, journal, workspace, parent, report["pending_reply"])
     if reply:
         counts["unconfirmed"] -= 1
         counts["reply saved"] += 1

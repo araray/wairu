@@ -52,6 +52,40 @@ async def read_bound_saved_completion(client, binding, session_id):
         raise UnsettledTurn("history_unavailable", "The saved model reply could not be checked") from exc
 
 
+def saved_completion_spend(reply, key, turn, *, pool, route):
+    """Bind a saved completion to the exact charge and admitted destination."""
+    if reply is None:
+        raise UnsettledTurn("budget_unconfirmed", "The saved reply lacks its expected spending and route proof")
+    usage = reply.usage
+    spend = {
+        "attempt": reply.spend_attempt_id, "model": usage.reported_model,
+        "prompt_tokens": usage.prompt_tokens, "completion_tokens": usage.completion_tokens,
+    }
+    if pool:
+        spend.update(provider=usage.adapter_provider, instance=usage.configured_instance)
+        try:
+            if reply.pool != pool.name:
+                raise ValueError("The saved reply names a different pool")
+            pool.require_spend(spend, key)
+            if turn.reactive_context:
+                turn.require_context_retry_member(spend, turn.provider_attempt["step"])
+                revision = pool.offer(spend)["destination_revision"]
+                if getattr(usage, "destination_revision", None) != revision:
+                    raise ValueError("The saved reply belongs to a different pool destination")
+        except ValueError as exc:
+            raise UnsettledTurn("budget_unconfirmed", str(exc)) from exc
+    elif (
+        route is None or reply.spend_attempt_id != key
+        or (usage.adapter_provider, usage.configured_instance, usage.reported_model) != (
+            route.provider, route.instance, route.model,
+        )
+        or (route.destination_revision is not None
+            and getattr(usage, "destination_revision", None) != route.destination_revision)
+    ):
+        raise UnsettledTurn("budget_unconfirmed", "The saved reply lacks its expected spending and route proof")
+    return spend
+
+
 async def _history(client, session_id):
     from llmcore.exceptions import SessionNotFoundError
 

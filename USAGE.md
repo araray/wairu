@@ -4517,9 +4517,10 @@ use identifiable saved replies when available and mark gaps in token coverage.
 recorded. The count distinguishes settled replies, known pre-send stops,
 rate limits and unconfirmed replies. An unanswered request stays visible
 after a successful resend. Token and fee totals use the available usage evidence.
-If llmcore saved the exact reply before a restart, `/usage last` can show its
-token counts and reported fee while it awaits recovery. This read leaves the
-turn and its spending records available for the normal resume checks.
+If llmcore saved the exact reply before a restart, `/status` and `/recovery`
+show that it is available for `/resume-turn`. `/usage last` shows its token
+counts and any reported fee. For a guarded request, these views verify the
+original spending receipt before reporting a saved reply.
 The same view shows worker usage for review trees and background review jobs
 admitted by that turn. It keeps worker spending and unresolved holds separate
 from the parent model's totals. A background job stays attributed to its

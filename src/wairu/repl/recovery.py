@@ -14,7 +14,13 @@ from wairu.sessions.coding_archive import archive_turn, describe_archive, inspec
 from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
 from wairu.sessions.journal import UninitializedJournal, default_journal
 from wairu.sessions.session_history import SessionSelection
-from wairu.sessions.turn_recovery import format_turn_recovery, read_turn_recovery, recorded_turn_route, resend_cursor
+from wairu.sessions.turn_recovery import (
+    format_turn_recovery,
+    read_turn_recovery_with_reply,
+    recorded_turn_route,
+    resend_cursor,
+)
+from wairu.sessions.turn_usage import read_pending_model_usage
 
 
 @dataclass(frozen=True)
@@ -63,15 +69,18 @@ class TurnRecovery:
         return turn
 
     async def inspect(self):
-        workspace = str(Path.cwd().resolve())
-        snapshot = await asyncio.to_thread(
-            read_turn_recovery, default_journal(), workspace, parent=self._session.session_id,
+        journal, workspace, parent = default_journal(), str(Path.cwd().resolve()), self._session.session_id
+        snapshot, candidate = await asyncio.to_thread(
+            read_turn_recovery_with_reply, journal, workspace, parent=parent,
         )
         review = RecoveryReview(workspace, snapshot["turn_id"], snapshot["through_seq"]) if snapshot else None
         if snapshot and not snapshot["coordinator_active"]:
             provider = snapshot.get("recorded_route", {}).get("provider")
             if requirement := await self._credential_requirement(provider, snapshot.get("startup_provider")):
                 snapshot["credential_required"] = requirement
+            client = getattr(self._session, "_llmcore", None)
+            if await read_pending_model_usage(client, journal, workspace, parent, candidate):
+                snapshot["saved_reply"] = True
         return snapshot, review
 
     async def _credential_requirement(self, provider, startup_provider):
@@ -118,6 +127,9 @@ class TurnRecovery:
 
     async def authorize(self, review: RecoveryReview) -> str:
         turn = self._turn(review)
+        snapshot, current = await self.inspect()
+        if current == review and snapshot.get("saved_reply"):
+            raise ValueError("A saved reply matches this request. Use /resume-turn.")
         receipt = await asyncio.to_thread(turn.authorize_provider_retry, review.cursor)
         if (turn.pending_provider_retry or {}).get("sequence") == receipt["sequence"]:
             return f"Resend authorized · journal #{receipt['sequence']}. Use /resume-turn to continue."

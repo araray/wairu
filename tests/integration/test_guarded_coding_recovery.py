@@ -1302,6 +1302,23 @@ def test_budgeted_avui_recovery_checks_ledger_before_requesting_and_committing_a
             assert len(harness.calls) == initial_calls and harness.source.read_text() == harness.original
             return b"/quit\r"
 
+        def inspect_without_settlement():
+            set_fixture_state("unknown")
+            return b"/recovery\r"
+
+        try:
+            run_terminal_case(
+                [*harness.exe, "run", "--engine", "lite", "--record-turns", "--budget", budget,
+                 "--session", "owner", "--tui-backend", "avui", *launch_route],
+                harness.env,
+                [(b"Enter sends", b"/status\r"), (b"Reply saved", inspect_without_settlement),
+                 (b"authorizes one resend", b"/quit\r")],
+                cwd=tmp_path, dimensions=(25, 100), line_input=False,
+            )
+            assert len(harness.calls) == initial_calls
+        finally:
+            set_fixture_state("settled")
+
         set_fixture_state("unknown")
         run_terminal_case(
             [*harness.exe, *resume], harness.env, [(b"budget_unconfirmed", check_missing_settlement)],

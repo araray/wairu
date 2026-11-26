@@ -3642,36 +3642,9 @@ class ToolDispatcher:
             raise UnsettledTurn("budget_unconfirmed", "The model step has no matching within-budget settlement") from exc
 
     def _recorded_spending(self, reply, key, receipts):
-        if reply is None:
-            raise UnsettledTurn("budget_unconfirmed", "The saved reply lacks its expected spending and route proof")
-        usage = reply.usage
-        spend = {
-            "attempt": reply.spend_attempt_id, "model": usage.reported_model,
-            "prompt_tokens": usage.prompt_tokens, "completion_tokens": usage.completion_tokens,
-        }
-        if self._coding_pool:
-            spend.update(provider=usage.adapter_provider, instance=usage.configured_instance)
-            try:
-                if reply.pool != self._coding_pool.name:
-                    raise ValueError("The saved reply names a different pool")
-                self._coding_pool.require_spend(spend, key)
-                if receipts.reactive_context:
-                    receipts.require_context_retry_member(spend, receipts.provider_attempt["step"])
-                    revision = self._coding_pool.offer(spend)["destination_revision"]
-                    if getattr(usage, "destination_revision", None) != revision:
-                        raise ValueError("The saved reply belongs to a different pool destination")
-            except ValueError as exc:
-                raise UnsettledTurn("budget_unconfirmed", str(exc)) from exc
-        elif (
-            reply.spend_attempt_id != key
-            or (usage.adapter_provider, usage.configured_instance, usage.reported_model) != (
-                self._member_route.provider, self._member_route.instance, self._member_route.model,
-            )
-            or (self._member_route.destination_revision is not None
-                and getattr(usage, "destination_revision", None) != self._member_route.destination_revision)
-        ):
-            raise UnsettledTurn("budget_unconfirmed", "The saved reply lacks its expected spending and route proof")
-        return spend
+        from wairu.sessions.coding_archive import saved_completion_spend
+
+        return saved_completion_spend(reply, key, receipts, pool=self._coding_pool, route=self._member_route)
 
     async def restore_worker_usage(self, receipts: RecordedWorkerTurn):
         from llmcore.usage import ChatUsage

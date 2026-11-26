@@ -17,19 +17,26 @@ from wairu.sessions.turn_cancellation import cancellation_requested_in
 
 def read_turn_recovery(journal, workspace, turn_id=None, *, parent=""):
     """Read the turn and spending evidence at one SQLite snapshot."""
+    return read_turn_recovery_with_reply(journal, workspace, turn_id, parent=parent)[0]
+
+
+def read_turn_recovery_with_reply(journal, workspace, turn_id=None, *, parent=""):
+    from wairu.sessions.turn_usage import pending_saved_reply
+
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
             turn_id = turn_id or pending_interactive_in(db, workspace, parent)
             if turn_id is None:
-                return None
+                return None, None
             turn = CodingReceipts(journal, workspace, turn_id, parent=parent)
             turn.load_in(db)
-            return turn_recovery_in(db, turn, live=turn.claimed())
+            snapshot = turn_recovery_in(db, turn, live=turn.claimed())
+            return snapshot, pending_saved_reply(turn, snapshot)
     except (FileNotFoundError, UninitializedJournal):
         if turn_id:
             raise ValueError("Unknown recorded turn in this workspace") from None
-        return None
+        return None, None
 
 
 def recorded_turn_route(turn: CodingReceipts) -> dict[str, str]:
@@ -166,6 +173,8 @@ _PHASE_LABELS = {
 
 def describe_recovery_phase(snapshot):
     phase = snapshot.get("phase", "provider" if snapshot.get("recovery") else "ready")
+    if snapshot.get("saved_reply"):
+        return "Saved reply awaiting recovery"
     if snapshot.get("coordinator_active"):
         active = {"provider": "Model request in progress", "effects": "Tool work in progress",
                   "hook": "Session hook in progress"}
@@ -175,7 +184,8 @@ def describe_recovery_phase(snapshot):
 
 
 def resend_cursor(snapshot):
-    if snapshot.get("phase", "provider") != "provider" or snapshot.get("coordinator_active"):
+    if (snapshot.get("phase", "provider") != "provider" or snapshot.get("coordinator_active")
+            or snapshot.get("saved_reply")):
         return None
     if (snapshot.get("recovery") or {}).get("retry_eligible"):
         return snapshot["through_seq"]
@@ -210,7 +220,9 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
     if recovery := snapshot.get("recovery"):
         lines.append(f"Model step {recovery['step'] + 1} · request #{recovery['attempt_sequence']}")
         state, source = recovery["state"], recovery.get("source")
-        if source == "rate_limit":
+        if snapshot.get("saved_reply"):
+            lines.append("A saved reply matches the pending request.")
+        elif source == "rate_limit":
             lines.append(throttle_retry_status(recovery["retry_at_ms"]))
         elif not live:
             if state == "capacity_queued" or source == "capacity_queue":
