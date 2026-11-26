@@ -1039,6 +1039,7 @@ async def _run_headless_darwin(
             max_iterations=max_iterations,
             rune_catalog=rune_catalog,
             persona_tool_allow=persona_tool_allow,
+            **({"on_tool_outcome": stream.tool_outcome} if stream else {}),
         )
     except DarwinUnavailable as e:
         logger.warning("Headless darwin unavailable (%s) — falling back to lite", e)

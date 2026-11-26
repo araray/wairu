@@ -7333,12 +7333,13 @@ An exception inside the handler reports `execution_failed`, or `timeout` when
 the handler times out. The recorded `tool.settled` JSONL event and trace timeline
 show the failure code along with whether the tool ran.
 
-Lite shell result frames and final `tool_calls` include the recorded `exit_code`
-and `timed_out` when available. Blocked commands, unconfirmed outcomes and
-detached jobs have their own states. Use `wairu turn show TURN_ID` to inspect
-the saved outcome offline. A timed-out shell run uses the existing `-1`
-sentinel. When an `output_artifacts` entry includes an `artifact_id`, use
-`wairu turn output TURN_ID ARTIFACT_ID` to read the retained bytes in pages.
+Shell outcomes in Lite and Darwin include the `exit_code` and `timed_out` when
+available. Darwin sends them as `tool.activity` events and includes them in
+the final `tool_calls`. Blocked commands, unconfirmed outcomes and detached
+jobs have their own states. A timed-out shell run uses the existing `-1`
+sentinel. For a recorded Lite turn, use `wairu turn show TURN_ID` to inspect
+the saved outcome offline and `wairu turn output TURN_ID ARTIFACT_ID` to read
+an artifact's retained bytes in pages.
 
 ### Require a JSON Schema for the answer
 

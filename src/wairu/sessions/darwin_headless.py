@@ -44,7 +44,9 @@ import asyncio
 import logging
 from contextlib import aclosing
 from dataclasses import dataclass, field
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
+
+from wairu.sessions.tool_outcomes import shell_result_summary, tool_outcome_ok
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +96,7 @@ async def run_headless_darwin_turn(
     max_iterations: int = 10,
     rune_catalog: Optional[Any] = None,
     persona_tool_allow: Optional[list[str]] = None,
+    on_tool_outcome: Callable[[dict[str, Any]], None] | None = None,
 ) -> DarwinHeadlessResult:
     """Run one Darwin cognitive-cycle turn headlessly.
 
@@ -120,6 +123,7 @@ async def run_headless_darwin_turn(
         persona_tool_allow: The configured ``[wairu.persona]`` default's
             tool allowlist (W4 — headless GAINS the persona enforcement the
             other surfaces already had); ``None`` = no restriction.
+        on_tool_outcome: Optional observer for completed public tool records.
 
     Returns:
         A :class:`DarwinHeadlessResult`.
@@ -152,6 +156,21 @@ async def run_headless_darwin_turn(
 
     executed: list[dict[str, Any]] = []
 
+    def publish(outcome):
+        executed.append(outcome)
+        if on_tool_outcome is not None:
+            on_tool_outcome(outcome)
+
+    def record_result(name, structured):
+        result = {"success": True, "result": structured}
+        publish({"name": name, "approved": True, "ok": tool_outcome_ok(name, result),
+                 **shell_result_summary(name, result)})
+
+    def record_failure(name, approved, ok):
+        # Completed invocations already published their structured result.
+        if not ok:
+            publish({"name": name, "approved": approved, "ok": False})
+
     async def _policy_approval_strategy(tool_def: Any, arguments: dict[str, Any]) -> None:
         """Headless ApprovalStrategy: the declarative policy decides."""
         approved = await _invoke_policy_approval(approval_callback, tool_def, arguments)
@@ -176,9 +195,8 @@ async def run_headless_darwin_turn(
             hooks=lambda: hooks,
             moderation=lambda: moderation,
             approval=_policy_approval_strategy,
-            on_outcome=lambda name, approved, ok: executed.append(
-                {"name": name, "approved": approved, "ok": ok}
-            ),
+            recorder=record_result,
+            on_outcome=record_failure,
         )
 
     if tools:

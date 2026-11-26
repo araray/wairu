@@ -122,6 +122,9 @@ class HeadlessJsonl:
             self.visible = VisibleResponse()
         self.emit("tool.activity", name=name, status=status)
 
+    def tool_outcome(self, outcome):
+        self.emit("tool.activity", status="success" if outcome["ok"] else "error", **outcome)
+
     def receipt(self, turn_id, kind, body, at, *, replayed=False):
         self.turn_id = turn_id
         origin = {"at": at, "replayed": replayed}

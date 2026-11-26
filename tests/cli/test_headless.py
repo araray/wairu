@@ -50,13 +50,16 @@ def make_tool(
     name: str = "run_command",
     risk_level: str = "high",
     requires_approval: bool = True,
+    *,
+    returncode: int = 0,
+    timed_out: bool = False,
 ) -> tuple[ToolDefinition, list[dict[str, Any]]]:
     """Build a stub tool; returns (definition, recorded handler calls)."""
     calls: list[dict[str, Any]] = []
 
     async def handler(**kwargs: Any) -> dict[str, Any]:
         calls.append(kwargs)
-        return {"stdout": "file-a\nfile-b", "returncode": 0}
+        return {"stdout": "file-a\nfile-b", "returncode": returncode, "timed_out": timed_out}
 
     tool = ToolDefinition(
         name=name,
@@ -451,20 +454,22 @@ class TestHeadlessEngine:
         assert "391" in payload["response"]
 
     @pytest.mark.parametrize(
-        ("output_format", "crash"),
-        [("json", False), ("jsonl", True), ("text", True)],
+        ("output_format", "crash", "returncode", "timed_out"),
+        [("json", False, 0, False), ("jsonl", True, 7, False), ("jsonl", True, -1, True),
+         ("text", True, 0, False)],
     )
     def test_interrupted_darwin_never_replays_tool(
-        self, monkeypatch, make_mock_llmcore, output_format, crash
+        self, monkeypatch, make_mock_llmcore, output_format, crash, returncode, timed_out,
     ):
-        tool, calls = make_tool()
+        tool, calls = make_tool(returncode=returncode, timed_out=timed_out)
         handlers = {}
 
         def register_tool(definition, key, handler, metadata=None):
             handlers[definition.name] = handler
 
         async def run_streaming(**kwargs):
-            await handlers["run_command"](command="record this once")
+            result = await handlers["run_command"](command="record this once")
+            assert result["returncode"] == returncode and result["timed_out"] is timed_out
             if crash:
                 raise RuntimeError("internal provider details")
             yield SimpleNamespace(
@@ -491,20 +496,22 @@ class TestHeadlessEngine:
         assert llm.call_count == 0
         assert calls == [{"command": "record this once"}]
         assert "internal provider details" not in result.output
+        expected = {**EXECUTED_SHELL, "ok": returncode == 0, "exit_code": returncode, "timed_out": timed_out}
         if output_format == "text":
             assert not result.stdout
             assert "Check for effects from this turn before retrying" in result.stderr
             return
         if output_format == "jsonl":
-            start, terminal = map(json.loads, result.stdout.splitlines())
+            start, activity, terminal = map(json.loads, result.stdout.splitlines())
             assert (start["type"], terminal["type"], terminal["exit_code"]) == ("start", "result", 1)
+            assert activity == {"version": 1, "seq": 2, "type": "tool.activity", "status": "error", **expected}
             payload = terminal["result"]
         else:
             payload = json.loads(result.stdout)
         assert payload["engine"] == "darwin"
         assert payload["terminal_mode"] == "interrupted"
         assert payload["response"] == ""
-        assert payload["tool_calls"] == [{"name": "run_command", "approved": True, "ok": True}]
+        assert payload["tool_calls"] == [expected]
         assert "Check for effects from this turn before retrying" in payload["error"]
         if not crash:
             assert payload["iterations"] == 2

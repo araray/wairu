@@ -535,7 +535,7 @@ def build_darwin_tool_handler(
         recorder: Optional F9 raw-result sink ``(tool_name, structured)`` —
             called on success BEFORE ``post_tool`` so records carry the dict
             shape source-extraction needs (fly passes
-            ``_record_darwin_tool_result``; REPL/headless may pass ``None``).
+            ``_record_darwin_tool_result``; headless projects public outcomes here).
         on_outcome: Optional per-call telemetry ``(tool_name, approved, ok)``
             — the headless runner keeps its ``tool_calls`` JSON diagnostics
             through it.
