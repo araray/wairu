@@ -11,7 +11,7 @@ from pathlib import Path
 from uuid import UUID, uuid5
 
 from wairu.git_environment import git_blob_blocks
-from wairu.sessions.council_presets import resolve_preset, restore_preset
+from wairu.sessions.council_presets import council_presets_for_profile, resolve_preset, restore_preset
 from wairu.sessions.council_sources import (
     _packet,
     _scan_blob,
@@ -150,7 +150,8 @@ async def preview_council(tower, identifier, selector, budget, config, settings)
     from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 
     workspace, target, head, budget_id, selected = await asyncio.to_thread(_select, tower, identifier, budget)
-    preset = resolve_preset(settings.get("council", {}), selector)
+    section = await asyncio.to_thread(council_presets_for_profile, config, settings.get("council", {}))
+    preset = resolve_preset(section, selector)
     if preset.knowledge != "previous-round":
         raise ValueError("Choose a preset with independent ballots in the first round")
     seats = list(preset.seats)

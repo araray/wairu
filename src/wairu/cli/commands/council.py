@@ -37,7 +37,9 @@ from wairu.sessions.council_history import read_council_history
 from wairu.sessions.council_memo import format_council_memo, read_council_memo
 from wairu.sessions.council_plan import council_plan
 from wairu.sessions.council_polls import list_polls, poll_id, prepare_poll, read_poll_question
-from wairu.sessions.council_presets import preset_names, resolve_preset, restore_preset
+from wairu.sessions.council_presets import (
+    council_presets_for_profile, forget_council_preset, preset_names, resolve_preset, restore_preset,
+)
 from wairu.sessions.council_review import (
     OWNER_VERSIONS,
     CouncilReview,
@@ -579,12 +581,23 @@ def _preset_rows(section: dict, selector: str | None) -> list[dict]:
 
 
 @app.command("presets")
-def presets(ctx: typer.Context, name: str | None = typer.Argument(None)) -> None:
+def presets(
+    ctx: typer.Context, name: str | None = typer.Argument(None),
+    forget: str | None = typer.Option(None, "--forget", help="Remove a locally saved roster by name."),
+) -> None:
     """Inspect configured council rosters and their digests without a model call."""
     try:
-        config = (ctx.obj or {}).get("early_config", {}).get("wairu", {})
-        typer.echo(json.dumps(_preset_rows(config.get("council", {}), name), indent=2))
-    except ValueError as exc:
+        cfg = ctx.obj or {}
+        profile = cfg.get("config_path")
+        if forget is not None:
+            if name is not None:
+                raise ValueError("Use NAME or --forget NAME.")
+            forget_council_preset(profile, forget)
+            typer.echo(json.dumps({"forgotten": forget}))
+        else:
+            section = cfg.get("early_config", {}).get("wairu", {}).get("council", {})
+            typer.echo(json.dumps(_preset_rows(council_presets_for_profile(profile, section), name), indent=2))
+    except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
 
@@ -641,7 +654,8 @@ async def pin_worktree_review(selector: str, budget: str, ctx: dict) -> dict:
     from wairu.cli.commands.print_cmd import _create_llmcore
 
     config = ctx.get("early_config", {}).get("wairu", {})
-    selected = resolve_preset(config.get("council", {}), selector)
+    section = await asyncio.to_thread(council_presets_for_profile, ctx.get("config_path"), config.get("council", {}))
+    selected = resolve_preset(section, selector)
     runtime = build_grimoire_runtime(config.get("grimoire", {}))
     workspace = str(Path.cwd().resolve())
     first = selected.seats[0]
@@ -776,7 +790,11 @@ async def consult_options(
             raise ValueError("--preset supplies seat roles as part of the roster")
         if seat or rounds is not None or facilitator is not None or order is not None or knowledge is not None:
             raise ValueError("--preset supplies the seats, rounds, facilitator, order and knowledge together")
-        selected = resolve_preset(council_config if council_config is not None else {}, preset)
+        profile = getattr(session, "config_path", None) if session is not None else config
+        section = await asyncio.to_thread(
+            council_presets_for_profile, profile, council_config if council_config is not None else {},
+        )
+        selected = resolve_preset(section, preset)
         seats, rounds, moderator = list(selected.seats), selected.rounds, selected.facilitator
     else:
         seats = parse_seats(seat, minimum=1 if decision_method is not None else 2)
@@ -890,6 +908,7 @@ async def consult_options(
                 await client.close()
         return {
             "roster_preview": result, "question": brief, "options": options,
+            **({"preset": selected.snapshot()} if selected is not None else {}),
             **({"evidence_preview": evidence_preview} if evidence_preview else {}),
         }
     if worktrees is not None:
@@ -2042,7 +2061,7 @@ async def council_evidence_snapshot(args: str, *, config_path: Path | None = Non
     return select_claim_pair(snapshot, claims), as_json
 
 
-def _preview_run_draft(context, report: dict, section: dict) -> str:
+def _preview_run_draft(context, report: dict) -> str:
     """Rebuild a run from parsed values, preserving argument boundaries."""
     args = ["/council", "run", f"--question={report['question']}"]
     args.extend(f"--option={value}" for value in report["options"])
@@ -2058,8 +2077,8 @@ def _preview_run_draft(context, report: dict, section: dict) -> str:
         elif value is not None:
             values = value if parameter.multiple else (value,)
             args.extend(f"{name}={entry}" for entry in values)
-    if selector := context.params["preset"]:
-        preset = resolve_preset(section, selector).snapshot()
+    if context.params["preset"]:
+        preset = report["preset"]
         args.append(f"--preset={preset['name']}@{preset['sha256']}")
     inherited = (context.params["blind_swarm"] or context.params["swarm_edit"]) and context.params["budget"] is None
     if inherited and (budget := report["roster_preview"]["budget_id"]):
@@ -2227,6 +2246,12 @@ async def council_command(
             config = await asyncio.to_thread(_load_toml_config, session.config_path)
             section = config.get("wairu", {}).get("council", {})
         if verb == "presets":
+            if (name := context.params["forget"]) is not None:
+                if context.params["name"] is not None:
+                    raise ValueError("Use /council presets NAME or /council presets --forget NAME.")
+                await asyncio.to_thread(forget_council_preset, session.config_path, name)
+                return f"Forgot local council preset {name}."
+            section = await asyncio.to_thread(council_presets_for_profile, session.config_path, section)
             rows = _preset_rows(section, context.params["name"])
             lines = []
             for row in rows:
@@ -2249,6 +2274,6 @@ async def council_command(
         report = await consult_options(session=session, council_config=section, **context.params)
         if context.params["preview_only"]:
             if on_evidence_preview and "evidence_preview" in report and context.params["worktree"] is None:
-                return on_evidence_preview(report, _preview_run_draft(context, report, section))
+                return on_evidence_preview(report, _preview_run_draft(context, report))
             return json.dumps(report, ensure_ascii=False, indent=2)
         return format_memo(report)

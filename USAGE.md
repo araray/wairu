@@ -3376,8 +3376,17 @@ A started request with no recorded reply has an unconfirmed outcome. Opening
 that record again makes zero model calls. The next chat message uses the
 existing parent session.
 
-For a council you consult often, save its roster in `~/.config/wairu/config.toml`
-or in the file given to `wairu --config`. Seats stay in the order listed.
+For a council you consult often, choose **Save roster as preset** from the
+custom roster in AVUI. The preset is available in the picker, `/council presets`,
+and `wairu council run --preset NAME` under the same configuration profile.
+It keeps the ordered seats, roles, routes, effort, round count, facilitator, and
+voting settings. Each run asks for its own question, options, evidence, and
+budget. Use `/council presets --forget NAME` to remove a locally saved preset.
+Recorded councils retain their original preset.
+
+You can also configure rosters in `~/.config/wairu/config.toml` or the file
+given to `wairu --config`. A TOML entry takes precedence over a local preset
+with the same name.
 
 ```toml
 [wairu.council.presets.migration]

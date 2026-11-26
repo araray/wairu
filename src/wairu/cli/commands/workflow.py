@@ -187,10 +187,11 @@ async def _prepare(
                 scheduled=jobs > 1,
             )
     if council_preset:
-        from wairu.sessions.council_presets import resolve_preset
+        from wairu.sessions.council_presets import council_presets_for_profile, resolve_preset
         from wairu.sessions.workflow_councils import enroll_council
 
-        selected = resolve_preset(section.get("council", {}), council_preset)
+        presets = await asyncio.to_thread(council_presets_for_profile, config_path, section.get("council", {}))
+        selected = resolve_preset(presets, council_preset)
         first = selected.seats[0]
         async with _model_client(config_path, first.provider, first.model) as client:
             council = await asyncio.to_thread(

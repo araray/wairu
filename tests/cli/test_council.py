@@ -179,6 +179,37 @@ def test_voting_order_binds_the_preview_and_preset(tmp_path, monkeypatch):
         resolve_preset(section, "team")
 
 
+def test_saved_council_presets_are_profile_scoped_and_preserve_the_roster(tmp_path, monkeypatch):
+    from wairu.sessions.council_presets import (
+        council_presets_for_profile, forget_council_preset, resolve_preset, save_council_preset,
+    )
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    profile = tmp_path / "review.toml"
+    original = b'[wairu.council.presets.configured]\nrevision = 1\nseats = ["a=p/m", "b=q/n"]\n'
+    profile.write_bytes(original)
+    settings = {
+        "revision": 1, "seats": ["reader=p/team/model?effort=high", "critic=q/model"],
+        "max_rounds": 2, "facilitator": "q/helper", "roles": {"critic": "review/verifier"},
+        "order": "facilitator", "knowledge": "latest",
+    }
+    saved = save_council_preset(profile, "review.team", settings)
+    assert save_council_preset(profile, "review.team", settings).snapshot() == saved.snapshot()
+    with pytest.raises(ValueError, match="already exists"):
+        save_council_preset(profile, "review.team", {**settings, "revision": 2})
+    with pytest.raises(ValueError, match="already configured"):
+        save_council_preset(profile, "configured", settings)
+    assert not council_presets_for_profile(tmp_path / "another.toml", {})["presets"]
+    merged = council_presets_for_profile(profile, {})
+    assert resolve_preset(merged, f"review.team@{saved.snapshot()['sha256']}").settings() == settings
+    overridden = council_presets_for_profile(profile, {"presets": {"review.team": {**settings, "revision": 2}}})
+    assert resolve_preset(overridden, "review.team").revision == 2
+    forget_council_preset(profile, "review.team")
+    with pytest.raises(ValueError, match="Unknown council preset"):
+        resolve_preset(council_presets_for_profile(profile, {}), "review.team")
+    assert profile.read_bytes() == original
+
+
 def test_latest_knowledge_binds_the_roster_and_preset(tmp_path, monkeypatch):
     from wairu.sessions.council_presets import resolve_preset, restore_preset
 

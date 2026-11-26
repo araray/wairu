@@ -1977,6 +1977,7 @@ class WairuAvui:
         from_tasks=None, from_comparison=None, from_edit=None, from_result=None,
     ) -> None:
         from wairu.cli.main import _load_toml_config
+        from wairu.sessions.council_presets import council_presets_for_profile
         from wairu.tui.council_picker import CouncilPicker
 
         try:
@@ -2001,7 +2002,9 @@ class WairuAvui:
                     case _:
                         raise ValueError("Use /council pick [BATCH] [--source-ref COMMIT | --source-workspace]")
             config = await asyncio.to_thread(_load_toml_config, self.session.config_path)
-            section = config.get("wairu", {}).get("council", {})
+            section = await asyncio.to_thread(
+                council_presets_for_profile, self.session.config_path, config.get("wairu", {}).get("council", {}),
+            )
             saved_findings = None
             worker_edit = None
             if from_edit is not None:

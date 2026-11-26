@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import re
+import sqlite3
 from dataclasses import dataclass
+from pathlib import Path
 
+from wairu.config import get_user_config_path
 from wairu.sessions.council import (
     CouncilRosterChanged,
     Seat,
@@ -13,7 +17,10 @@ from wairu.sessions.council import (
     parse_seats,
 )
 from wairu.sessions.council_roles import seat_roles
-from wairu.sessions.journal import contract_digest
+from wairu.sessions.journal import UninitializedJournal, contract_digest, default_journal
+
+_CATEGORY = "council-preset"
+_OWNER = "@wairu-operator"
 
 
 @dataclass(frozen=True)
@@ -31,19 +38,21 @@ class CouncilPreset:
     def roles(self) -> dict[str, str]:
         return dict(self.role_assignments)
 
-    def snapshot(self) -> dict:
-        contract = {
-            "schema": "wairu.council.preset.v1",
-            "name": self.name,
+    def settings(self) -> dict:
+        return {
             "revision": self.revision,
             **({"roles": self.roles} if self.role_assignments else {}),
             **({"order": self.order} if self.order != "concurrent" else {}),
             **({"knowledge": self.knowledge} if self.knowledge != "previous-round" else {}),
             "seats": [f"{s.name}={s.route_spec}" for s in self.seats],
             "max_rounds": self.rounds,
-            "facilitator": self.facilitator.route_spec
-            if self.facilitator
-            else None,
+            **({"facilitator": self.facilitator.route_spec} if self.facilitator else {}),
+        }
+
+    def snapshot(self) -> dict:
+        contract = {
+            "schema": "wairu.council.preset.v1", "name": self.name,
+            "facilitator": None, **self.settings(),
         }
         calls = len(self.seats) * self.rounds + (self.rounds - 1 if self.facilitator else 0)
         return {**contract, "sha256": contract_digest(contract), "max_model_calls": calls}
@@ -87,6 +96,88 @@ def restore_preset(snapshot: dict) -> CouncilPreset:
     if preset.snapshot() != snapshot:
         raise ValueError("The frozen council preset is incomplete or changed")
     return preset
+
+
+def _profile_scope(config_path) -> str:
+    path = get_user_config_path() if config_path is None else Path(config_path)
+    return contract_digest({"council_preset_profile": str(path.resolve())})
+
+
+def council_presets_for_profile(config_path, section: dict) -> dict:
+    """Include operator-saved presets without editing the runtime configuration."""
+    preset_names(section)
+    scope = _profile_scope(config_path)
+    saved = {}
+    try:
+        with default_journal().transaction() as db:
+            for row in db.execute(
+                """SELECT s.id,e.body FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
+                   WHERE s.workspace=? AND s.parent=? AND s.category=? AND e.kind='preset.saved'""",
+                (_OWNER, scope, _CATEGORY),
+            ):
+                preset = restore_preset(json.loads(row["body"]))
+                if row["id"] != _preset_stream(scope, preset.name) or preset.name in saved:
+                    raise ValueError("Invalid saved council preset identity")
+                saved[preset.name] = preset.settings()
+    except (FileNotFoundError, UninitializedJournal):
+        pass
+    except (KeyError, TypeError, OSError, sqlite3.Error, ValueError):
+        raise ValueError("Could not read saved council presets for this config profile.") from None
+    return {**section, "presets": {**saved, **section.get("presets", {})}}
+
+
+def _preset_stream(scope, name):
+    return contract_digest({"profile": scope, "council_preset": name})[:32]
+
+
+def _configured_presets(config_path):
+    from wairu.config.resolver import resolve_config
+
+    config = resolve_config(config_path).values
+    return preset_names(config.get("wairu", {}).get("council", {}))
+
+
+def save_council_preset(config_path, name, settings) -> CouncilPreset:
+    """Create or idempotently reopen a validated roster under a new name."""
+    preset = resolve_preset({"presets": {name: settings}}, name)
+    if name in _configured_presets(config_path):
+        raise ValueError("That council preset name is already configured. Choose a new name.")
+    _update_saved_preset(config_path, name, preset.snapshot())
+    return preset
+
+
+def forget_council_preset(config_path, name):
+    if not re.fullmatch(r"[\w.-]+", name):
+        raise ValueError("Choose a saved council preset by name.")
+    _update_saved_preset(config_path, name, None)
+
+
+def _update_saved_preset(config_path, name, snapshot):
+    scope = _profile_scope(config_path)
+    stream = _preset_stream(scope, name)
+    journal = default_journal()
+    if snapshot is None and not journal.path.is_file():
+        raise ValueError("No local council preset saved under that name.")
+    with journal.transaction(write=True) as db:
+        row = db.execute(
+            """SELECT s.tail,e.kind,e.body FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
+               WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category=?""",
+            (stream, _OWNER, scope, _CATEGORY),
+        ).fetchone()
+        saved = row is not None and row["kind"] == "preset.saved"
+        if saved and snapshot is not None:
+            if json.loads(row["body"]) == snapshot:
+                return
+            raise ValueError("That local council preset name already exists. Choose a new name.")
+        if not saved and snapshot is None:
+            raise ValueError("No local council preset saved under that name.")
+        tail = row["tail"] if row else 0
+        journal.append_in_transaction(
+            db, stream=stream, workspace=_OWNER, parent=scope, category=_CATEGORY,
+            expected_tail=tail, command=f"preset:{tail + 1}",
+            kind="preset.forgotten" if snapshot is None else "preset.saved",
+            body={"name": name} if snapshot is None else snapshot,
+        )
 
 
 def _read_preset(section: dict, name: str) -> CouncilPreset:

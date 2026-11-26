@@ -632,6 +632,8 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
     levels = model_effort_choices(client, "ab-deep", deepseek_model)
     asyncio.run(provider.close())
     effort_keys = down * levels.index("max") if select_effort else b""
+    save_roster = not (with_role or guarded_stream or fixed)
+    original_profile = (tmp_path / "wairu.toml").read_bytes()
     if select_effort:
         profile = tmp_path / "wairu.toml"
         profile.write_text(profile.read_text().replace('default_model="deepseek-chat"', f'default_model="{deepseek_model}"'))
@@ -683,7 +685,13 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
                 if with_role
                 else []
             ),
-            (b"Use this roster", down * 3 + b"\r"),
+            *(
+                [(b"Save roster as preset", b"Save roster\r"),
+                 (b"this council preset", b"daily-review\r"),
+                 (b"Saved council preset", b"Choose a preset\r"),
+                 ("Preset · daily-review".encode(), b"\r")]
+                if save_roster else [(b"Use this roster", down * 3 + b"\r")]
+            ),
             (b"enter question", b"\r"),
             (b"Decision question", b"Ship the parser?\r"),
             (b"brief", down + b"\r"),
@@ -708,6 +716,18 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
     memo = cli("council", "show", row["id"])
     assert memo["votes"] == {"A": 1, "B": 1} and memo["recommendation"] is None
     assert memo["roster_preview"]["one_attempt_total_nusd"] > 0
+    if save_roster:
+        [saved] = cli("council", "presets", "daily-review")
+        assert memo["preset"] == saved
+        assert saved["seats"] == ["reader=aa-kimi/moonshot-v1-8k", "critic=ab-deep/deepseek-chat"]
+        pinned = f"daily-review@{saved['sha256']}"
+        preview = cli("council", "run", "--preset", pinned, "--question", "Another decision?",
+                      "--option", "A", "--option", "B", "--preview-roster")
+        assert preview["preset"] == saved and len(calls) == 2
+        assert cli("council", "presets", "--forget", "daily-review") == {"forgotten": "daily-review"}
+        cli("council", "presets", "daily-review", error="Unknown council preset")
+        assert cli("council", "show", row["id"])["preset"] == saved
+        assert (tmp_path / "wairu.toml").read_bytes() == original_profile
     if guarded_stream:
         assert memo["transport"] == memo["roster_preview"]["transport"] == "guarded-text-stream-v2"
     routes = [

@@ -39,7 +39,7 @@ from wairu.repl.model_catalog import discovered_models, refresh_catalogs
 from wairu.repl.route_picker import close_provider_draft, prepare_provider_selection, provider_choices, route_candidates
 from wairu.sessions.council import TEXT_COUNCIL_TYPES, Seat, parse_seats
 from wairu.sessions.council_blind import bind_swarm_budget, completed_finding, freeze_blind_swarm
-from wairu.sessions.council_presets import preset_names, resolve_preset
+from wairu.sessions.council_presets import preset_names, resolve_preset, save_council_preset
 from wairu.sessions.council_roles import bind_voter, role_catalog, voter_system
 from wairu.sessions.council_sources import freeze_evidence, scan_evidence_in_thread
 from wairu.sessions.journal import contract_digest, default_journal
@@ -228,7 +228,38 @@ class CouncilPicker:
         if self.order != "concurrent":
             label = "earlier voters in this round" if self.knowledge == "latest" else "sealed previous round"
             choices.append((f"Ballot visibility · {label}", self.toggle_knowledge))
-        self.menu("Council seats", [*choices, ("Choose a preset", self.home)])
+        choices.append(("Choose a preset", self.home))
+        if len(self.seats) >= 2:
+            choices.append(("Save roster as preset", self.name_preset))
+        self.menu("Council seats", choices)
+
+    def name_preset(self):
+        self.field("Name this council preset", "", self.save_preset, self.custom)
+
+    def save_preset(self, name):
+        if self.pending is not None and not self.pending.done():
+            raise ValueError("Council preset save in progress.")
+        settings = {
+            "revision": 1, "seats": [f"{seat.name}={seat.route_spec}" for seat in self.seats],
+            "max_rounds": self.rounds, "roles": dict(self.roles), "order": self.order, "knowledge": self.knowledge,
+            **({"facilitator": self.moderator.route_spec} if self.moderator else {}),
+        }
+        self.pending = asyncio.create_task(self._save_preset(name, settings))
+
+    async def _save_preset(self, name, settings):
+        save = asyncio.create_task(asyncio.to_thread(save_council_preset, self.session.config_path, name, settings))
+        try:
+            preset = await asyncio.shield(save)
+        except asyncio.CancelledError:
+            await asyncio.gather(save, return_exceptions=True)
+            raise
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.hint.set_text(str(exc))
+            self.editor.set_text(name)
+        else:
+            self.section = {**self.section, "presets": {**self.section.get("presets", {}), name: preset.settings()}}
+            self.custom()
+            self.hint.set_text(f"Saved council preset · {name}")
 
     def toggle_order(self):
         choices = ("concurrent", "fixed", "facilitator") if self.moderator else ("concurrent", "fixed")
