@@ -426,6 +426,9 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 else:
                     args = {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2"}
             elif names[-1] == (handoff_tool or "patch_file"):
+                if Path("stale-approval").exists():
+                    assert "[stale_target]" in last.content and "Re-read" in last.content
+                    return {"message": {"role": "assistant", "content": "The original edit is stale."}}
                 if handoff_tool:
                     if "declined to acknowledge" in last.content:
                         return {"message": {"role": "assistant", "content": "The editor skipped the edit handoff."}}

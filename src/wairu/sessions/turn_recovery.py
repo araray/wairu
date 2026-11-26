@@ -56,8 +56,8 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
     open_turn = not (turn.closed or turn.archived or turn.archive_request or turn.cancelled)
     approvals = [
         {field: request[field] for field in ("tool", "step", "sequence")}
-        for key, request in turn.requests.items() if key not in turn.approvals
-    ] if open_turn else []
+        for request in turn.pending_approval_requests()
+    ]
     questions = [
         {field: request[field] for field in ("step", "sequence")}
         for key, request in turn.questions.items() if key not in turn.question_resolutions and key not in turn.results

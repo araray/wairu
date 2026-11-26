@@ -961,12 +961,10 @@ class HostService:
 
     def _load(self, turn_id):
         turn = self._turn(turn_id)
-        pending = []
-        if turn.interactive and not (turn.closed or turn.archive_request or turn.cancelled):
-            pending = [
-                {field: request[field] for field in ("request_id", "sequence", "tool", "step")}
-                for key, request in turn.requests.items() if key not in turn.approvals
-            ]
+        pending = [
+            {field: request[field] for field in ("request_id", "sequence", "tool", "step")}
+            for request in turn.pending_approval_requests()
+        ]
         return {"turn_id": turn.id, "parent_session": turn.parent, "through_seq": turn.tail,
                 "closed": turn.closed is not None, "pending_approvals": pending,
                 **({"cancelled": turn.cancelled} if turn.cancelled else {})}
@@ -981,6 +979,9 @@ class HostService:
                 decision = turn.approvals[key]
                 return {"state": "decided", "approved": decision["approved"],
                         "request_id": request_id, "sequence": turn.approval_sequences[key],
+                        "through_seq": turn.tail, "turn_id": turn.id}
+            if key in turn.results:
+                return {"state": "settled", "request_id": request_id, "sequence": turn.result_sequences[key],
                         "through_seq": turn.tail, "turn_id": turn.id}
             if turn.closed or turn.archive_request or turn.cancelled:
                 break

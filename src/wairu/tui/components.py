@@ -104,6 +104,8 @@ def format_tool_activity_line(
         return None
     name = escape(str(tool_name))
     if status == "error":
+        if (arguments or {}).get("error_code") == "stale_target":
+            return f"[red]⚒ {name} — target changed. A new edit requires approval.[/red]"
         return f"[red]⚒ {name} — failed[/red]"
     if status == "denied":
         return f"[yellow]⚒ {name} — denied (awaiting approval)[/yellow]"

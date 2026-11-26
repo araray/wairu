@@ -201,8 +201,12 @@ class TurnObserver:
             else:
                 text = f"Approval {'allowed' if row['approved'] else 'denied'}."
         elif kind == "tool.result":
+            if "call_id" in row and "step" in row:
+                self.pending = {key: request for key, request in self.pending.items() if (
+                    request.get("turn_id", self.turn_id), request.get("step"), request.get("call_id"),
+                ) != (turn_id, row["step"], row["call_id"])}
             text = f"{row['tool']} · {row['state']}"
-            if row["state"] == "failed":
+            if row["state"] in ("failed", "stale target"):
                 status = TranscriptStatus.FAILED
         elif kind == "recovery.blocked" and row.get("state") == "provider_outcome_unknown":
             text = "Model request unsettled · enter /recovery to inspect it"

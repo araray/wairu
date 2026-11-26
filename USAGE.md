@@ -157,12 +157,14 @@ coordinator is offline.
 wairu turn decide "$turn" "$request" allow --session "$parent" --at "$cursor"
 ```
 
-Use `deny` to reject the request. Changing the approved preview or saved model
-history stops recovery at the affected step. If an approved built-in patch
-already produced its recorded post-image, resume sends that observed result to
-the model and continues. An interrupted provider request or an unconfirmed
-shell effect remains visible in `turn show`. A closed turn reopens its recorded
-answer without another model request.
+Use `deny` to reject the request. On resume, if a reviewed local edit's target
+changed before execution, Wairu retires the original approval and reports the
+stale result to the model. A replacement edit gets its own preview and approval.
+If an approved built-in patch already produced its recorded post-image, resume
+sends that observed result to the model and continues. Changes to the saved
+model history stop recovery at the affected step. An interrupted provider
+request or an unconfirmed shell effect remains visible in `turn show`. A closed
+turn reopens its recorded answer without another model request.
 
 If you need to move on from an interrupted turn, inspect its current
 `through_seq` and archive it after the original client exits. Use the same

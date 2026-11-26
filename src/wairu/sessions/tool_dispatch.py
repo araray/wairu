@@ -661,6 +661,17 @@ def _runtime_tool_contract(definitions: list[Any]) -> list[tuple]:
     return sorted(contracts, key=lambda item: item[0])
 
 
+def _stale_edit_preview(definition, call, request):
+    if request["tool"] != call["name"] or request["arguments_sha256"] != contract_digest(call["arguments"]):
+        return False
+    if (batch := bound_patch(definition)) is not None and (files := request.get("files")):
+        return not batch.confirm_preimages(files)
+    if local_edit(definition) and (file := request.get("file")) and file["before"] and file["after"]:
+        preview = MutationPreview(path=file["path"], revision=file["before"])
+        return not mutation_preview_is_current(call["name"], call["arguments"], definition, preview)
+    return False
+
+
 def _is_builtin_shell(tool) -> bool:
     from wairu.plugins.builtin.shell import ShellPlugin
 
@@ -4048,7 +4059,18 @@ class ToolDispatcher:
 
             if type(source) is CodingProgram:
                 program = source
-        if program and self._is_tool_allowed(call["name"]) and call["name"] in (advertised_names or ()):
+        edit_request = receipts.requests.get(key)
+        invalidated = (
+            edit_request is not None and bool(edit_request.get("file") or edit_request.get("files"))
+            and key not in receipts.effects and source is None
+            and await asyncio.to_thread(_stale_edit_preview, definition, call, edit_request)
+        )
+        if invalidated:
+            result = {
+                "tool_name": call["name"], "call_id": call_id,
+                **tool_failure("stale_target", "The reviewed file changed. Re-read the affected files and propose a new edit."),
+            }
+        elif program and self._is_tool_allowed(call["name"]) and call["name"] in (advertised_names or ()):
             if moderation_reason is not None:
                 if key in receipts.effects:
                     raise UnsettledTurn("policy_blocked", "Current moderation blocks the recorded program")
@@ -4372,17 +4394,24 @@ class ToolDispatcher:
                 if isinstance(payload, dict) and isinstance(path := payload.get("path"), str):
                     instruction_target = {"file_instruction_target": path}
         if key not in receipts.results:
-            await receipts.add_call(
-                "tool.result",
-                step,
-                call_id,
-                result=result,
-                executed=bool(executed),
-                pending=pending[0] if pending else None,
+            body = {
+                "result": result,
+                "executed": bool(executed),
+                "pending": pending[0] if pending else None,
                 **({"provider_tool_usage": {"version": 1, "calls": provider_usage}}
                    if provider_usage and receipts.step_scoped else {}),
                 **instruction_target,
-            )
+            }
+            try:
+                await receipts.add_call("tool.result", step, call_id, **body)
+            except JournalConflict:
+                if not invalidated or edit_request is None or not await receipts.adopt_approval_decision(edit_request):
+                    raise
+                await receipts.add_call("tool.result", step, call_id, **body)
+        if invalidated:
+            if recorder:
+                recorder.tool_event("call.blocked", ref)
+            await self._emit_tool_activity(call["name"], {"error_code": "stale_target"}, "error")
         saved_result = receipts.results[key]
         if details := shell_exit_details(call["name"], saved_result["result"]):
             status = "success" if tool_outcome_ok(call["name"], saved_result["result"]) else "error"

@@ -85,7 +85,7 @@ def _record(row):
         if receipt.get("pending") is not None:
             record["state"] = "pending"
         elif receipt.get("executed") is False:
-            record["state"] = "skipped"
+            record["state"] = "stale target" if result.get("error_code") == "stale_target" else "skipped"
         elif shell_detached(tool, result):
             record["state"] = "detached"
         else:

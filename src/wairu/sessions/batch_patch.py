@@ -116,6 +116,9 @@ class BatchPatch:
     def confirm_saved(self, files: list[dict]) -> bool:
         return all(file["state"] == "after" for file in inspect_patch_files(files, None, self._inspect_path))
 
+    def confirm_preimages(self, files: list[dict]) -> bool:
+        return all(file["state"] == "before" for file in inspect_patch_files(files, None, self.resolve))
+
     def _inspect_path(self, path: str, *, write: bool) -> Path:
         if checkout := self.worker_checkout:
             # A process cut directly after link() can leave its own stage attached.

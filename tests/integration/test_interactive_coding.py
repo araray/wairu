@@ -470,8 +470,8 @@ def _eventually(process, output, check):
     pytest.fail("Interactive host never reached the expected boundary")
 
 
-def _turn(root):
-    journal = SessionJournal(root / ".local/share/wairu/journal")
+def _turn(root, *, home=None):
+    journal = SessionJournal((home or root) / ".local/share/wairu/journal")
     try:
         streams = journal.streams(str(root), "coding")
     except (FileNotFoundError, UninitializedJournal):
@@ -1231,14 +1231,95 @@ def test_interactive_pending_preview_survives_death_and_rejects_changed_file(wor
     assert f"Turn {turn.id} is pending. Use /recovery to inspect it or /resume-turn to continue." in " ".join(output.split())
     edited = workspace / "answer.py"
     edited.write_text("value = 1\n# externally updated\n")
+    (workspace / "stale-approval").touch()
     resume = ["run", "--engine", "lite", "--no-tui", "--resume-turn", turn.id]
     text = _complete(workspace, resume)
-    assert "approval_changed" in text
-    assert "value = 1" in edited.read_text()
+    assert "The original edit is stale." in text
+    assert edited.read_text() == "value = 1\n# externally updated\n"
     current = _turn(workspace)
-    assert current.closed is None and current.blocked["state"] == "approval_changed"
-    assert (workspace / "requests").read_text().splitlines() == ["request", "request"]
+    stale = current.call_key(1, "patch_file")
+    assert current.closed and stale not in current.effects and current.approvals[stale]["approved"] == receipt["approved"]
+    assert current.results[stale]["executed"] is False
+    assert current.results[stale]["result"]["error_code"] == "stale_target"
+    assert not current.status()["pending_approvals"]
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
+
+
+def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    from benchmarks import replacement
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.plugins.text_edits import byte_revision
+    from wairu.sessions.journal import JournalConflict
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed NEXT entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    source, sibling = tmp_path / "answer.py", tmp_path / "sibling.py"
+    source.write_text("value = 1\n")
+    sibling.write_text("other = 1\n")
+
+    class StaleReview(Script):
+        def answer(self, body):
+            results = [row for row in body["messages"] if row["role"] == "tool"]
+            if not results:
+                return "read-original", "read_file_lines", {"path": "answer.py"}
+            last = results[-1]
+            if last["tool_call_id"] == "old-patch":
+                assert "[stale_target]" in last["content"]
+                return "read-current", "read_file_lines", {"path": "answer.py"}
+            if last["tool_call_id"] == "new-patch":
+                assert json.loads(last["content"])["status"] == "applied"
+                return "Applied the refreshed patch."
+            refreshed = last["tool_call_id"] == "read-current"
+            read = json.loads(last["content"])
+            assert any("owner's note" in line for line in read["lines"]) is refreshed
+            return ("new-patch" if refreshed else "old-patch", "patch_files", {"files": [
+                {"path": "answer.py", "expected_revision": read["revision"],
+                 "edits": [{"old": "value = 1", "new": "value = 2"}]},
+                {"path": "sibling.py", "expected_revision": byte_revision(b"other = 1\n"),
+                 "edits": [{"old": "other = 1", "new": "other = 2"}]},
+            ]})
+
+    with replacement.serve(script := StaleReview()) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", NO_PROXY="127.0.0.1")
+        home = Path(env["HOME"])
+        command = [str(entry), "--config", str(tmp_path / "wairu.toml")]
+        with Peer(command, env, tmp_path, 45, tmp_path / "before.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Update both fixture files.\r")
+            peer.terminal(b"/allow 1")
+            peer.process.kill()
+        turn = _turn(tmp_path, home=home)
+        [original] = turn.status()["pending_approvals"]
+        source.write_text("value = 1\n# owner's note\n")
+        with Peer([*command, "--continue"], env, tmp_path, 45, tmp_path / "after.log") as peer:
+            peer.terminal(b"fresh approval required")
+            peer.terminal(b"/allow 1")
+            latest = _turn(tmp_path, home=home)
+            [current] = latest.status()["pending_approvals"]
+            assert current["request_id"] != original["request_id"]
+            with pytest.raises(JournalConflict, match="Stale approval"):
+                decide_interactive_approval(turn.journal, str(tmp_path), turn.id, turn.parent,
+                                            original["request_id"], original["sequence"], True)
+            assert sibling.read_text() == "other = 1\n"
+            peer.send(b"/allow 1\r")
+            peer.terminal(b"Applied the refreshed patch.")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+    assert source.read_text() == "value = 2\n# owner's note\n"
+    assert sibling.read_text() == "other = 2\n"
+    settled = _turn(tmp_path, home=home)
+    stale, fresh = settled.call_key(1, "old-patch"), settled.call_key(3, "new-patch")
+    assert stale not in settled.effects and stale not in settled.approvals
+    assert settled.results[stale]["result"]["error_code"] == "stale_target"
+    assert settled.approvals[fresh]["approved"] and settled.results[fresh]["executed"]
+    assert len(script.requests) == 5 and not script.failures
 
 
 @pytest.mark.parametrize("stream_tools", [False, True])

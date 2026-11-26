@@ -264,6 +264,10 @@ class WairuAvui:
 
     def tool_activity(self, tool_name: str, arguments: dict, status: str) -> None:
         self._settle_stream(TranscriptStatus.COMPLETE)
+        if status == "error" and arguments.get("error_code") == "stale_target":
+            self._append(TranscriptRole.SYSTEM, f"{tool_name} · target changed · fresh approval required",
+                         TranscriptStatus.FAILED)
+            return
         if tool_name == "run_command":
             if status == "foreground":
                 self.foreground_job_id = arguments["job_id"]

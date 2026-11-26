@@ -2187,15 +2187,7 @@ class CodingReceipts(JournalWriter):
                         pass
                     except UnsettledTurn as exc:
                         prompt_error = exc
-                rows = await asyncio.to_thread(
-                    self.journal.events, self.workspace, self.category, self.id, after=self.tail, limit=1,
-                )
-                if rows:
-                    event = rows[0]
-                    if event["kind"] != "approval.decided" or event["body"].get("request_id") != request["request_id"]:
-                        raise UnsettledTurn("approval_changed", "The pending approval boundary changed")
-                    self.tail = event["seq"]
-                    self._apply(event["kind"], event["body"], event["seq"])
+                if await self.adopt_approval_decision(request):
                     return self.approvals[key]["approved"]
                 if done:
                     if prompt_error is not None:
@@ -2204,6 +2196,25 @@ class CodingReceipts(JournalWriter):
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+    async def adopt_approval_decision(self, request: dict) -> bool:
+        """Advance past a decision that another client recorded at this offer."""
+        rows = await asyncio.to_thread(
+            self.journal.events, self.workspace, self.category, self.id, after=self.tail, limit=1,
+        )
+        if not rows:
+            return False
+        event = rows[0]
+        if event["kind"] != "approval.decided" or event["body"].get("request_id") != request["request_id"]:
+            raise UnsettledTurn("approval_changed", "The pending approval boundary changed")
+        self.tail = event["seq"]
+        self._apply(event["kind"], event["body"], event["seq"])
+        return True
+
+    def pending_approval_requests(self) -> Iterator[dict]:
+        if not (self.closed or self.archive_request or self.cancelled):
+            yield from (request for key, request in self.requests.items()
+                        if key not in self.approvals and key not in self.results)
 
     def check_pending(self, *, allow_saved_completion: bool = False) -> None:
         if self.cancelled:
@@ -2532,8 +2543,8 @@ class CodingReceipts(JournalWriter):
                 ]} if self.interactive_questions else {}),
                 "pending_approvals": [
                     {field: request[field] for field in ("request_id", "sequence", "tool", "step")}
-                    for key, request in self.requests.items() if key not in self.approvals
-                ] if not (self.archive_request or self.cancelled) else [],
+                    for request in self.pending_approval_requests()
+                ],
             } if self.interactive else {}),
         }
 

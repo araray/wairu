@@ -440,8 +440,8 @@ class EditorTurn:
     async def approve(self, definition, arguments, context=None):
         receipts = self.receipts
         digest = contract_digest(arguments)
-        candidate = next((request for key, request in reversed(receipts.requests.items())
-                          if key not in receipts.approvals and request["tool"] == definition.name
+        candidate = next((request for request in reversed(list(receipts.pending_approval_requests()))
+                          if request["tool"] == definition.name
                           and request["arguments_sha256"] == digest), None)
         if candidate is None:
             raise UnsettledTurn("approval_changed", "The editor request lacks an exact published proposal")
@@ -805,9 +805,7 @@ class WairuAcp:
                 if pending:
                     turn = CodingReceipts(self.journal, self.workspace, pending, parent=session_id)
                     await asyncio.to_thread(turn.load)
-                    if (turn.blocked or {}).get("state") == _EDITOR_APPROVAL_PENDING and any(
-                        key not in turn.approvals for key in turn.requests
-                    ):
+                    if (turn.blocked or {}).get("state") == _EDITOR_APPROVAL_PENDING and any(turn.pending_approval_requests()):
                         meta["wairu.dev/editorApproval"] = _EDITOR_APPROVAL_PENDING
                     if turn.opened.get("swarm_scope"):
                         view = await self._swarm_view(turn, pending=True)

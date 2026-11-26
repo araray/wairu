@@ -35,7 +35,8 @@ def _edit_outcome(files, request, approval, effect, saved):
         state = "approved" if approval else "awaiting approval" if request else "proposed"
         return state, ["not started"] * len(files)
     if not saved["executed"]:
-        return "blocked", ["unknown" if effect else "not started"] * len(files)
+        state = "stale target" if saved["result"].get("error_code") == "stale_target" else "blocked"
+        return state, ["unknown" if effect else "not started"] * len(files)
     result = saved["result"]
     proof = effect.get("proof") or {}
     payload = result.get("result")
