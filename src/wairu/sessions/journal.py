@@ -59,6 +59,14 @@ def format_elapsed_us(elapsed: int) -> str:
     return f"{elapsed / 1_000:.1f} ms" if elapsed < 1_000_000 else f"{elapsed / 1_000_000:.2f} s"
 
 
+def summarize_intervals(intervals) -> dict:
+    """Keep boundary coverage alongside the sum and longest observed interval."""
+    observations = list(intervals)
+    measured = [elapsed for elapsed in observations if elapsed is not None]
+    return {"boundaries": len(observations), "measured": len(measured),
+            "sum_us": sum(measured) if measured else None, "longest_us": max(measured, default=None)}
+
+
 class JournalConflict(ValueError):
     """The command ID has a different meaning or the stream changed."""
 

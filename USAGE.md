@@ -4762,6 +4762,11 @@ reasoning effort. Pending-turn `/status` and `/recovery` show the same route.
 recorded. The count distinguishes settled replies, known pre-send stops,
 rate limits and unconfirmed replies. An unanswered request stays visible
 after a successful resend. Token and fee totals use the available usage evidence.
+Recorded turn usage also counts local tool outcomes by tool name and shows
+the turn's journal span. Request, approval, and effect timings show coverage,
+summed durations, and the longest measured interval. Parallel intervals can
+overlap, and journal timings can span a restart. The shell JSON includes the
+same measurements in microseconds.
 If llmcore saved the exact reply before a restart, `/status` and `/recovery`
 show that it is available for `/resume-turn`. `/usage last` shows its token
 counts and any reported fee. For a guarded request, these views verify the

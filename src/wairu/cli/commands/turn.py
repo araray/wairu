@@ -107,7 +107,7 @@ def turn_recovery(turn_id: str, json_output: bool = typer.Option(False, "--json"
 
 @app.command("usage")
 def turn_usage(turn_id: str, json_output: bool = typer.Option(False, "--json")) -> None:
-    """Show a recorded turn's model, provider-tool, and worker usage."""
+    """Show a recorded turn's model, tool, timing, and worker usage."""
     from wairu.repl.usage_stats import recorded_turn_usage_rows
     from wairu.sessions.turn_usage import read_turn_usage
 
@@ -123,6 +123,7 @@ def turn_usage(turn_id: str, json_output: bool = typer.Option(False, "--json")) 
     if json_output:
         fields = (
             "turn_id", "through_seq", "phase", "recorded_route", "model_requests",
+            "journal_span_us", "model_request_timing", "tool_activity",
             "steps", "tools", "budget_id", "spending",
         )
         payload = {key: report[key] for key in fields}

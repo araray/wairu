@@ -905,6 +905,7 @@ async def recorded_turn_usage_rows(report, journal, workspace, *, client=None, t
         counts["unconfirmed"] -= 1
         counts["reply saved"] += 1
     rows.extend(_model_request_rows(counts))
+    rows.extend(_recorded_activity_rows(report))
     if calls:
         rows.extend(_saved_usage_rows("Saved model steps", calls, client))
     else:
@@ -921,6 +922,38 @@ async def recorded_turn_usage_rows(report, journal, workspace, *, client=None, t
     rows.extend(_turn_spending_rows(report["budget_id"], report["spending"]))
     if parent:
         rows.extend(await asyncio.to_thread(_turn_swarm_rows, workspace, parent, report["turn_id"]))
+    return rows
+
+
+def _recorded_activity_rows(report) -> Rows:
+    from wairu.sessions.journal import format_elapsed_us
+
+    rows = []
+    if (span := report["journal_span_us"]) is not None:
+        rows.append(("Turn journal span", format_elapsed_us(span)))
+    tools = report["tool_activity"]
+
+    def count_outcomes(counts):
+        fields = [f"{sum(counts.values()):,} recorded"]
+        fields.extend(f"{count:,} {state}" for state, count in sorted(counts.items()))
+        return " · ".join(fields)
+
+    if tools["outcomes"]:
+        rows.append(("Local tool calls", count_outcomes(tools["outcomes"])))
+        rows.extend((f"Tool · {name}", count_outcomes(counts)) for name, counts in sorted(tools["by_tool"].items()))
+    if rejected := tools["rejected_groups"]:
+        rows.append(("Rejected tool groups", f"{rejected:,}"))
+    for label, timing in (
+        ("Request to receipt", report["model_request_timing"]),
+        ("Approval wait", tools["timings"]["approval_wait_us"]),
+        ("Effect to result", tools["timings"]["effect_to_result_us"]),
+    ):
+        if timing["boundaries"]:
+            coverage = f"{timing['measured']:,}/{timing['boundaries']:,} intervals measured"
+            if timing["measured"]:
+                total, longest = format_elapsed_us(timing["sum_us"]), format_elapsed_us(timing["longest_us"])
+                coverage += f" · {total} summed · {longest} longest"
+            rows.append((label, coverage))
     return rows
 
 

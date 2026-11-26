@@ -5,9 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
 from uuid import UUID
 
-from wairu.sessions.journal import contract_digest, format_elapsed_us, journal_elapsed_us
+from wairu.sessions.journal import contract_digest, format_elapsed_us, journal_elapsed_us, summarize_intervals
 from wairu.sessions.recorded_provider import provider_outcomes_in
 from wairu.sessions.tool_outcomes import (
     HOST_TOOL_REJECTION, TOOL_ERROR_CODES, shell_detached, shell_exit_details, shell_exit_label, tool_error_summary,
@@ -179,6 +180,23 @@ def _call_outcome(turn, key, tool, *, live, ended):
     return {"state": "awaiting approval" if key in turn.requests else "proposed"}
 
 
+def _call_record(turn, step, call, *, live, ended):
+    key = turn.call_key(step, call["id"])
+    receipts = {
+        "approval_request": turn.requests.get(key, {}).get("sequence"),
+        "approval_decision": turn.approval_sequences.get(key),
+        "effect_start": turn.effect_sequences.get(key),
+        "result": turn.result_sequences.get(key),
+    }
+    return {"tool": _label(call["name"]),
+            "receipts": {name: seq for name, seq in receipts.items() if seq is not None},
+            **_call_outcome(turn, key, call["name"], live=live, ended=ended)}
+
+
+def _ended(turn):
+    return bool(turn.closed or turn.archive_request or turn.archived or turn.cancelled)
+
+
 def _execution(db, journal, workspace, turn_id, parent, step, sequence, proposal, *, include_timing):
     from wairu.sessions.coding_receipts import CodingReceipts
 
@@ -195,21 +213,11 @@ def _execution(db, journal, workspace, turn_id, parent, step, sequence, proposal
             raise ValueError("The selected reply is not the recorded tool proposal for this step")
     except (KeyError, TypeError, ValueError):
         return {"state": "unavailable", "proposal_sequence": sequence}
-    ended = bool(turn.closed or turn.archive_request or turn.archived or turn.cancelled)
+    ended = _ended(turn)
     live = not ended and turn.claimed()
     calls = turn.steps[step]["calls"]
-    rows = []
-    for ordinal, call in enumerate(calls[:_ROW_LIMIT], 1):
-        key = turn.call_key(step, call["id"])
-        receipts = {
-            "approval_request": turn.requests.get(key, {}).get("sequence"),
-            "approval_decision": turn.approval_sequences.get(key),
-            "effect_start": turn.effect_sequences.get(key),
-            "result": turn.result_sequences.get(key),
-        }
-        rows.append({"ordinal": ordinal, "tool": _label(call["name"]),
-                     "receipts": {name: seq for name, seq in receipts.items() if seq is not None},
-                     **_call_outcome(turn, key, call["name"], live=live, ended=ended)})
+    rows = [{"ordinal": ordinal, **_call_record(turn, step, call, live=live, ended=ended)}
+            for ordinal, call in enumerate(calls[:_ROW_LIMIT], 1)]
     if include_timing:
         _add_tool_timings(db, turn_id, rows)
     return {"state": "observed", "proposal_sequence": sequence, "count": len(calls), "calls": rows}
@@ -227,12 +235,30 @@ def _add_tool_timings(db, turn_id, rows):
     sequences = sorted({seq for _, _, first, last in pairs for seq in (first, last)})
     if not sequences:
         return
-    placeholders = ",".join("?" for _ in sequences)
-    stamps = dict(db.execute(f"SELECT seq, at FROM events WHERE stream=? AND seq IN ({placeholders})",
-                             (turn_id, *sequences)))
+    stamps = dict(db.execute("SELECT seq, at FROM events WHERE stream=? AND seq IN (SELECT value FROM json_each(?))",
+                             (turn_id, json.dumps(sequences))))
     for row, field, first, last in pairs:
         if (elapsed := journal_elapsed_us(stamps.get(first), stamps.get(last))) is not None:
             row[field] = elapsed
+
+
+def recorded_tool_activity_in(db, turn, *, live):
+    """Project a loaded turn's native tool calls, without exposing arguments or result bodies."""
+    ended = _ended(turn)
+    rows = [_call_record(turn, step, call, live=live and not ended, ended=ended)
+            for step, proposal in turn.steps.items() for call in proposal["calls"]]
+    _add_tool_timings(db, turn.id, rows)
+    by_tool = {}
+    for row in rows:
+        by_tool.setdefault(row["tool"], Counter())[row["state"]] += 1
+    return {
+        "outcomes": dict(Counter(row["state"] for row in rows)),
+        "by_tool": {tool: dict(counts) for tool, counts in by_tool.items()},
+        "rejected_groups": sum("tool_rejection" in step for step in turn.steps.values()),
+        "timings": {field: summarize_intervals(
+            row.get(field) for row in rows for key, _, _ in _timing_pairs(row["receipts"]) if key == field
+        ) for field in _TOOL_TIMINGS},
+    }
 
 
 def tool_execution_lines(execution):

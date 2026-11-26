@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -500,6 +501,66 @@ async def test_usage_last_attributes_legacy_steps_to_the_bound_storage_and_curre
     assert "Recorded input / output" not in unavailable
 
 
+async def test_last_turn_counts_local_tools_and_measures_completed_receipt_intervals(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from wairu.cli.commands.turn import app
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import default_journal
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    journal = default_journal()
+    turn = CodingReceipts(journal, str(tmp_path), parent="owner")
+    await turn.open_interactive(llmcore_session_id="owner")
+    await turn.add("attempt.started", "0", step=0)
+    await turn.add("attempt.not_sent", "0", step=0, required_input_tokens=100, available_input_tokens=80)
+    await turn.add("attempt.started", "0/1", step=0)
+    tools = {"read": "read_file_lines", "check": "run_command", "edit": "patch_file", "lost": "run_command"}
+    await turn.add("attempt.settled", "0", step=0, text="", calls=[
+        {"id": call, "name": tool, "arguments": {"private": "fixture-argument"}} for call, tool in tools.items()
+    ])
+    for call in ("read", "check"):
+        await turn.add_call("effect.started", 0, call, call_id=call, proof=None)
+
+    async def finish(call, *, executed, success, result):
+        await turn.add_call("tool.result", 0, call, executed=executed, result={
+            "tool_name": tools[call], "call_id": call, "success": success, "result": result,
+        })
+
+    await finish("read", executed=True, success=True, result={"content": "fixture-source"})
+    await finish("check", executed=True, success=True, result={"returncode": 2})
+    await turn.add("approval.requested", "0/edit", step=0, call_id="edit", tool="patch_file", request_id="fixture", file=None)
+    await turn.approval("edit", False, None)
+    await finish("edit", executed=False, success=False, result={})
+    await turn.add_call("effect.started", 0, "lost", call_id="lost", proof=None)
+    with journal.transaction(write=True) as db:
+        db.executemany("UPDATE events SET at=? WHERE stream=? AND seq=?", [
+            (f"2026-11-26T12:00:{offset}+00:00", turn.id, sequence)
+            for sequence, offset in enumerate(("00", "01", "00", "02", "03", "04", "04.5", "05",
+                                               "06.5", "07", "09", "09.25", "10"), 1)
+        ])
+
+    rows = dict(await usage_rows(session(_record_coding_turns=True), "last"))
+    assert rows["Model requests"] == "2 recorded · 1 settled · 1 not sent"
+    assert rows["Local tool calls"] == "4 recorded · 1 denied · 1 failed · 1 outcome unconfirmed · 1 succeeded"
+    assert rows["Tool · run_command"] == "2 recorded · 1 failed · 1 outcome unconfirmed"
+    assert rows["Turn journal span"] == "10.00 s"
+    assert rows["Request to receipt"] == "1/2 intervals measured · 1.00 s summed · 1.00 s longest"
+    assert rows["Approval wait"] == "1/1 intervals measured · 2.00 s summed · 2.00 s longest"
+    assert rows["Effect to result"] == "2/2 intervals measured · 3.00 s summed · 2.00 s longest"
+
+    rendered = await asyncio.to_thread(CliRunner().invoke, app, ["usage", turn.id, "--json"])
+    assert rendered.exit_code == 0, rendered.output
+    assert "fixture-argument" not in rendered.output and "fixture-source" not in rendered.output
+    report = json.loads(rendered.output)
+    assert report["journal_span_us"] == 10_000_000
+    assert report["tool_activity"]["by_tool"]["patch_file"] == {"denied": 1}
+    assert report["tool_activity"]["timings"]["effect_to_result_us"] == {
+        "boundaries": 2, "measured": 2, "sum_us": 3_000_000, "longest_us": 2_000_000,
+    }
+
+
 async def test_recorded_conversation_usage_survives_missing_store_and_route_switch(tmp_path, monkeypatch):
     from typer.testing import CliRunner
 
@@ -575,7 +636,8 @@ async def test_recorded_conversation_usage_survives_missing_store_and_route_swit
     assert latest["state"] == "settled" and latest["boundary_sequence"] == 5
     assert latest["provider_outcome"]["routes"] == routes
     rows = dict(await status_rows(session(client=None), f"attempts --turn {retried} --before {page['next_before']}"))
-    assert rows["Step 1 · request #2"] == "not sent · receipt #3"
+    assert rows["Step 1 · request #2"].startswith("not sent · receipt #3 · ")
+    assert rows["Step 1 · request #2"].endswith(" to receipt")
     assert rows["Provider route"] == "No saved transport observation"
     with pytest.raises(ValueError, match="Unknown recorded turn in this conversation"):
         await status_rows(session(client=None), f"attempts --turn {neighbor}")

@@ -8,7 +8,7 @@ from collections import Counter
 from collections.abc import Mapping
 
 from wairu.sessions.conversation_index import INTERACTIVE_TURN
-from wairu.sessions.journal import UninitializedJournal, journal_elapsed_us
+from wairu.sessions.journal import UninitializedJournal, journal_elapsed_us, summarize_intervals
 from wairu.sessions.provider_tool_usage import (
     provider_tool_usage_fields,
     read_tool_usage,
@@ -192,6 +192,7 @@ def read_recorded_conversation_usage(journal, workspace, parent):
 
 def _read_turn_usage(journal, workspace, parent, turn_id):
     from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.tool_inventory_receipts import recorded_tool_activity_in
     from wairu.sessions.turn_recovery import describe_recovery_phase, turn_recovery_in
 
     try:
@@ -214,7 +215,14 @@ def _read_turn_usage(journal, workspace, parent, turn_id):
             turn = CodingReceipts(journal, workspace, row["id"], parent=row["parent"])
             turn.load_in(db)
             snapshot = turn_recovery_in(db, turn, live=turn.claimed())
-            requests = model_request_counts(db, turn, snapshot)
+            request_records = model_request_records(db, turn, snapshot, include_timing=True)
+            requests = Counter(record["state"] for record in request_records)
+            model_timing = summarize_intervals(
+                record.get("receipt_elapsed_us") for record in request_records if "boundary_sequence" in record
+            )
+            tool_activity = recorded_tool_activity_in(db, turn, live=snapshot["coordinator_active"])
+            stamps = dict(db.execute("SELECT seq, at FROM events WHERE stream=? AND seq IN (1, ?)", (turn.id, turn.tail)))
+            journal_span = journal_elapsed_us(stamps.get(1), stamps.get(turn.tail)) if turn.tail > 1 else None
             tools = []
             for result in turn.results.values():
                 if "provider_tool_usage" in result:
@@ -226,6 +234,8 @@ def _read_turn_usage(journal, workspace, parent, turn_id):
                 "session_id": turn.opened.get("llmcore_session_id"), "parent_session": row["parent"],
                 "steps": list(_model_steps(db, turn)),
                 "model_requests": requests,
+                "model_request_timing": model_timing, "journal_span_us": journal_span,
+                "tool_activity": tool_activity,
                 "pending_reply": pending_saved_reply(turn, snapshot) if requests.get("unconfirmed") else None,
                 "tools": tools, "budget_id": turn.budget_id, "spending": snapshot.get("spending"),
             }
