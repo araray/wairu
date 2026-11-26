@@ -165,6 +165,27 @@ def _total(rows: list[dict], metered: bool) -> dict:
     }
 
 
+def _totals_by_route(rows, *, metered):
+    groups = defaultdict(list)
+    for row in rows:
+        route = UsageRoute.observed(row.get("provider"), row.get("model"), row.get("instance"))
+        groups[route].append(row)
+    return {route: {"usage_entries": len(group), **_total(group, metered)} for route, group in groups.items()}
+
+
+def _route_breakdown(rows, *, metered):
+    result = []
+    for route, total in _totals_by_route(rows, metered=metered).items():
+        source = ("ledger_quote" if metered else "recorded_reply") if route else "unavailable"
+        result.append({
+            "provider": route.provider if route else None,
+            "instance": route.instance if route else None,
+            "model": route.model if route else None,
+            "route_source": source, **total,
+        })
+    return result
+
+
 def _summarize(rows, budget, *, number=None, details=False) -> dict:
     metered = budget is not None
     selected = [row for row in rows if number is None or row.get("round") == number]
@@ -176,8 +197,10 @@ def _summarize(rows, budget, *, number=None, details=False) -> dict:
     return {
         "schema": "wairu.council.usage.v1", "budget_id": budget, "metered": metered,
         "unit": "nanoUSD" if metered else None, **_total(selected, metered),
+        "routes": _route_breakdown(selected, metered=metered),
         "participants": [
-            {**dict(zip(keys, key, strict=True)), **_total(records, metered)}
+            {**dict(zip(keys, key, strict=True)), **_total(records, metered),
+             "routes": _route_breakdown(records, metered=metered)}
             for key, records in groups.items()
         ],
         **({"attempts" if metered else "observations": selected} if details else {}),
@@ -245,14 +268,10 @@ def read_conversation_council_usage(journal, workspace: str, parent: str) -> dic
     if not councils:
         return None
     rows = [*billed, *observed]
-    grouped = defaultdict(list)
-    for row in rows:
-        route = UsageRoute.observed(row.get("provider"), row.get("model"), row.get("instance"))
-        grouped[route].append(row)
     return {
         "councils": len(councils), "usage_entries": len(rows), **_total(rows, False),
         "spending": _total(billed, True) if billed else None,
-        "routes": {route: {"usage_entries": len(group), **_total(group, False)} for route, group in grouped.items()},
+        "routes": _totals_by_route(rows, metered=False),
     }
 
 
@@ -269,6 +288,19 @@ def _tokens(row: dict) -> str:
     return "tokens unavailable"
 
 
+def _route_line(row: dict, *, metered: bool) -> str:
+    name = "Route unavailable"
+    if row["model"]:
+        name = f"{row['instance'] or row['provider']}:{row['model']}"
+        if row["instance"]:
+            name += f" via {row['provider']}"
+    states = ", ".join(f"{count} {state.replace('_', ' ')}" for state, count in row["states"].items())
+    parts = [name, states, _tokens(row)]
+    if metered:
+        parts.append(spend_line(row))
+    return " · ".join(parts)
+
+
 def format_council_usage(report: dict) -> str:
     state = "closed" if report["closed"] else "open"
     lines = [f"Council usage · {report['council_id']}", f"Journal #{report['through_seq']} · {state}"]
@@ -283,11 +315,15 @@ def format_council_usage(report: dict) -> str:
         lines.append(f"Provider cache read · {report['cached_input_tokens']:,} tokens · {samples:,} records")
     if report["states"]:
         lines.append(" · ".join(f"{count} {state.replace('_', ' ')}" for state, count in report["states"].items()))
+    if routes := report.get("routes"):
+        lines.append("Ledger quotes by route" if report["metered"] else "Recorded replies by serving route")
+        lines.extend(f"  {_route_line(row, metered=report['metered'])}" for row in routes)
     for row in report["participants"]:
         who = f"Seat {row['seat']}" if row["seat"] else row["role"]
         label = f"Round {row['round']} · brief {row['brief_revision']} · {who}" if who else "Unattributed"
         stats = spend_line(row) if report["metered"] else _tokens(row)
         lines.append(f"{label} · {stats}")
+        lines.extend(f"  {_route_line(route, metered=report['metered'])}" for route in row.get("routes", ()))
     for row in report.get("attempts", ()):
         route = f"{row.get('instance', row['provider'])}/{row['model']}"
         who = row.get("seat") or row.get("role")

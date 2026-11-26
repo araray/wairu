@@ -1809,6 +1809,19 @@ def format_evidence_requests(rows: list[dict]) -> str:
     return "\n".join(lines) or "No sealed evidence requests."
 
 
+def _serving_route_lines(record: dict) -> list[str]:
+    if not (resolved := record.get("resolved")):
+        return []
+    label = "Original serving route" if record.get("carried_from") else "Served by"
+    instance = record.get("configured_instance")
+    route = f"{instance} · {resolved}" if instance else resolved
+    lines = [f"  {label} {route}"]
+    reported = record.get("reported_model")
+    if reported and reported != resolved.partition(":")[2]:
+        lines.append(f"  Provider-reported model · {reported}")
+    return lines
+
+
 def format_memo(report: dict) -> str:
     """Render the council's evidence and explicit stances in the parent terminal."""
     heading = []
@@ -1853,6 +1866,7 @@ def format_memo(report: dict) -> str:
                 ballot = seat.get("ballot") or {}
                 status = f"{seat['status']} · late after pause #{body['late_at']}" if "late_at" in body else seat["status"]
                 lines.append(f"Round {body['round']} · {seat['seat']} · {status}")
+                lines.extend(_serving_route_lines(seat))
                 lines.extend(f"  {line}" for line in provider_diagnostic_lines(seat.get("provider_diagnostics")))
                 if ballot:
                     lines.append(f"  {ballot['choice'] or 'abstained'} · {ballot['rationale']}")
@@ -1869,6 +1883,7 @@ def format_memo(report: dict) -> str:
                 pending.pop(("facilitator", body["for_round"], ""), None)
                 status = f"{body['status']} · late after pause #{body['late_at']}" if "late_at" in body else body["status"]
                 lines.append(f"Round {body['for_round']} · facilitator · {status}")
+                lines.extend(_serving_route_lines(body))
                 lines.extend(f"  {line}" for line in provider_diagnostic_lines(body.get("provider_diagnostics")))
                 if plan := body.get("voting_order"):
                     lines.append(_format_voting_order(plan))
@@ -1965,8 +1980,7 @@ def format_memo(report: dict) -> str:
         if agenda := result.get("facilitation"):
             lines.append(f"Facilitator {agenda['requested']} · {agenda['status']}")
             lines.extend(f"  {line}" for line in provider_diagnostic_lines(agenda.get("provider_diagnostics")))
-            if "pool_spend" in agenda:
-                lines.append(f"  Served by {agenda['configured_instance']} · {agenda['resolved']}")
+            lines.extend(_serving_route_lines(agenda))
             for c in agenda["challenges"]:
                 lines.append(f"  {c['source']} → {c['target']} · {c['question']}")
                 lines.append(f"  Source ({c['field']}) · {c['source_text']}")
@@ -1975,8 +1989,7 @@ def format_memo(report: dict) -> str:
             vote = ballot["choice"] if ballot and ballot["choice"] is not None else row["status"]
             lines.append(f"{row['seat']} ({row['requested']}) · {vote}")
             lines.extend(f"  {line}" for line in provider_diagnostic_lines(row.get("provider_diagnostics")))
-            if "pool_spend" in row:
-                lines.append(f"  Served by {row['configured_instance']} · {row['resolved']}")
+            lines.extend(_serving_route_lines(row))
             if row.get("role_id"):
                 role = report["voter_roles"][row["seat"]]
                 lines.append(f"  Role · {role['name']} {role['version']} · {role['layer']} · {role['id']}")

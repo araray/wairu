@@ -35,11 +35,12 @@ def test_budget_scope_separates_liability_and_keeps_the_close_snapshot(tmp_path)
     released = f"{round_two}/seat/reader"
     other = f"council/{council}extra/round/1/seat/bystander"
     quote = SpendQuote("fixture", "text", "price", 10, 5, 2, 3, "direct")
+    fallback = SpendQuote("secondary", "org/text:stable", "price", 10, 5, 2, 3, "relay")
     for identifier, owner, dispatched in (
         ("legacy", parent, True), ("facilitator", facilitator, False), ("unknown", unknown, True),
         ("retry", retry, True), ("released", released, False), ("other", other, True),
     ):
-        ledger.reserve(budget, owner, identifier, quote, dispatch=dispatched)
+        ledger.reserve(budget, owner, identifier, fallback if identifier == "retry" else quote, dispatch=dispatched)
     ledger.finish(budget, parent, "legacy", {"prompt_tokens": 5, "completion_tokens": 3}, "text")
     ledger.finish(budget, other, "other", {"prompt_tokens": 9, "completion_tokens": 5}, "text")
     ledger.finish(budget, unknown, "unknown", None, None)
@@ -54,14 +55,25 @@ def test_budget_scope_separates_liability_and_keeps_the_close_snapshot(tmp_path)
     assert [row["role"] for row in spend["participants"]] == ["seat", "facilitator", "seat", "seat"]
     assert append(journal, workspace, council, 1, "council.closed", snapshot) == 2
 
-    ledger.finish(budget, retry, "retry", {"prompt_tokens": 2, "completion_tokens": 7}, "text")
+    ledger.finish(budget, retry, "retry", {"prompt_tokens": 2, "completion_tokens": 7}, fallback.model)
     usage = read_council_usage(journal, workspace, council, number=2, details=True)
     assert usage["closed"] and usage["through_seq"] == 2
     assert usage["states"] == {"reserved": 1, "unknown": 1, "overrun": 1, "released": 1}
     assert usage["settled"] == 25 and usage["held"] == 2 * amount and usage["unconfirmed_hold"] == amount
     assert (usage["input_tokens"], usage["output_tokens"], usage["usage_samples"]) == (2, 7, 1)
     assert [row["request_attempt"] for row in usage["attempts"] if row["seat"] == "critic"] == [1, 2]
-    assert all(row["brief_revision"] == 2 and row["instance"] == "direct" for row in usage["attempts"])
+    assert all(row["brief_revision"] == 2 for row in usage["attempts"])
+    by_route = {route["instance"]: route for route in usage["routes"]}
+    assert by_route["direct"]["held"] == 2 * amount
+    assert by_route["direct"]["unconfirmed_hold"] == amount
+    assert by_route["direct"]["usage_entries"] == 3 and by_route["direct"]["usage_samples"] == 0
+    assert by_route["relay"]["settled"] == 25 and by_route["relay"]["held"] == 0
+    assert by_route["relay"]["route_source"] == "ledger_quote" and by_route["relay"]["model"] == fallback.model
+    critic = next(row for row in usage["participants"] if row["seat"] == "critic")
+    assert [(r["instance"], r["states"]) for r in critic["routes"]] == [
+        ("direct", {"unknown": 1}), ("relay", {"overrun": 1}),
+    ]
+    assert "relay:org/text:stable via secondary · 1 overrun · 2 in / 7 out" in format_council_usage(usage)
     assert journal.events(workspace, "council", council)[-1]["body"] == snapshot
     with pytest.raises(ValueError, match="Unknown council in this workspace"):
         read_council_usage(journal, str(tmp_path / "other"), council, details=True)
@@ -111,6 +123,10 @@ def test_unmetered_usage_keeps_unconfirmed_starts_when_a_revised_brief_returns(t
     assert original["usage"] is None and "provider" not in original
     assert (revised["sequence"], revised["started_sequence"], revised["brief_revision"]) == (4, 3, 2)
     assert revised["model"] == "team/model:tag"
+    unknown, observed = report["routes"]
+    assert unknown["route_source"] == "unavailable" and unknown["usage_samples"] == 0
+    assert observed["route_source"] == "recorded_reply" and observed["model"] == "team/model:tag"
+    assert observed["usage_samples"] == 1 and observed["settled"] is None
     text = format_council_usage(report)
     assert "requested fixture:original · journal #2 · unconfirmed" in text
     assert "lab/team/model:tag · journal #4 · voted" in text

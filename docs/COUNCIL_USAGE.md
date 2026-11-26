@@ -9,7 +9,9 @@ recorded request observations. All of these reads are local.
 
 Attempt ownership in the shared ledger binds the council, brief revision,
 round, voting seat or facilitator, and host retry. Wairu groups those
-receipts by participant and sums the council's own amounts in nanoUSD.
+receipts by participant and quoted route, and sums the council's own
+amounts in nanoUSD. Each route row has a `route_source` of `ledger_quote`.
+The state counts distinguish settled usage from held or released quotes.
 
 | Field | Meaning |
 |---|---|
@@ -38,7 +40,9 @@ It adds to the coverage count and has no token observation. A later retry's
 return applies to that retry alone. Currency fields are `null` for an
 unmetered council. `--attempts` shows the round, participant, request number,
 and journal sequence. It labels the requested route when the serving route
-is unavailable.
+is unavailable. The aggregate `routes` array and each participant's `routes`
+array use `recorded_reply` for an observed route and `unavailable` when the
+record has no serving identity.
 
 A completed request uses provider-reported counts from llmcore's terminal
 observation when it matches the reply's serving route. The report shows

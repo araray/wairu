@@ -3682,8 +3682,11 @@ wairu council usage ID --round 2 --attempts
 ```
 
 Use `/council usage ID` in AVUI or the classic REPL. The report shows this
-council's settled charges, holds and known tokens. Add `--attempts` to see
-the routes and states of individual requests. [Spending contract](docs/COUNCIL_USAGE.md)
+council's settled charges, holds and known tokens by route, with the same
+breakdown for each voting seat or facilitator. A held quote identifies the
+reserved route. Add `--attempts` to see the states of individual requests.
+Council memos show the serving route for replies with a recorded identity.
+[Spending contract](docs/COUNCIL_USAGE.md)
 
 `/usage session` totals the councils recorded by the open conversation. It
 shows tokens and their sources by serving route, known provider cache reads,

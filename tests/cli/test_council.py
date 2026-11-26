@@ -92,6 +92,8 @@ def test_blind_council_keeps_dissent_and_unknown_usage(tmp_path, monkeypatch):
 
 
 def test_mismatch_failure_and_abstention_cannot_vote(tmp_path, monkeypatch):
+    from wairu.cli.commands.council import format_memo
+
     result, _ = run_council(
         tmp_path,
         monkeypatch,
@@ -102,6 +104,9 @@ def test_mismatch_failure_and_abstention_cannot_vote(tmp_path, monkeypatch):
     report = json.loads(result.stdout)
     assert [s["status"] for s in report["seats"]] == ["route_mismatch", "failed", "abstained"]
     assert report["recommendation"] is None and report["votes"] == {"A": 0, "B": 0}
+    rendered = format_memo(report)
+    assert "one (p:a) · route_mismatch\n  Served by p:fallback" in rendered
+    assert rendered.count("Served by") == 2
 
 
 def test_repeated_route_cannot_supply_two_distinct_supporters(tmp_path, monkeypatch):
@@ -666,6 +671,8 @@ def test_council_uses_selected_swarm_evidence_and_sealed_previous_round(tmp_path
     assert cli.invoke(app, ["council", "show", report["council_id"]]).exit_code != 0
 
 def test_two_aliases_of_one_reported_model_do_not_form_council_quorum(tmp_path, monkeypatch):
+    from wairu.cli.commands.council import format_memo
+
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     same_build = {
@@ -683,6 +690,7 @@ def test_two_aliases_of_one_reported_model_do_not_form_council_quorum(tmp_path, 
         "route_only_seats": [],
     }
     assert [r["reported_model"] for r in memo["seats"]] == ["family/review:17"] * 2
+    assert format_memo(memo).count("Provider-reported model · family/review:17") == 2
     replay = CliRunner().invoke(app, ["council", "show", memo["council_id"]])
     assert json.loads(replay.stdout) == memo
 
