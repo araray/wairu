@@ -2605,6 +2605,48 @@ def _recorded_avui_terminal(workspace, monkeypatch):
     return terminal
 
 
+def test_avui_workspace_edit_permission_records_exact_edit_and_still_asks_for_shell(workspace, monkeypatch):
+    terminal = _recorded_avui_terminal(workspace, monkeypatch)
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(workspace))
+    with terminal("workspace-edits.log", "--session", "owner", "--record-turns") as peer:
+        peer.terminal(b"Enter sends")
+        peer.send(b"/permission workspace-edits\r")
+        peer.terminal("Tool permission · workspace-edits".encode())
+        peer.send(PROMPT.encode() + b"\r")
+        peer.terminal("run_command · /allow 1".encode())
+        turn = _turn(workspace)
+        [pending] = turn.status()["pending_approvals"]
+        assert pending["tool"] == "run_command"
+        edit = turn.approvals[turn.call_key(1, "patch_file")]
+        assert edit["source"] == "workspace-edits" and edit["approved"] is True
+        assert (workspace / "answer.py").read_text() == "value = 2\n"
+        assert not (workspace / "checks").exists()
+        diff = _command(["turn", "diff", turn.id, "--operation", "1", "--json"])
+        assert diff["selected"]["approval_source"] == "workspace-edits"
+        peer.kill()
+
+    with terminal("workspace-edits-resume.log", "--session", "owner", "--record-turns") as peer:
+        peer.terminal(b"Enter sends")
+        peer.send(b"/permission\r")
+        peer.terminal("Tool permission · ask".encode())
+        peer.send(b"/resume-turn\r")
+        peer.terminal("run_command · /allow 1".encode())
+        peer.send(b"/allow 1\r")
+        peer.terminal(b"Verified the edit.")
+        while not _turn_closed(workspace):
+            assert peer.process.poll() is None and time.monotonic() < peer.deadline
+            time.sleep(0.02)
+        peer.send(b"/quit\r")
+        assert peer.process.wait(timeout=10) == 0
+
+    settled = _turn(workspace)
+    assert settled.id == turn.id and settled.closed["response"] == "Verified the edit."
+    assert "source" not in settled.approvals[settled.call_key(2, "run_command")]
+    assert (workspace / "checks").read_text().splitlines() == ["file checked"]
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+
+
 def test_avui_recovery_shows_the_committed_edit_and_failed_verifier(workspace, monkeypatch):
     terminal = _recorded_avui_terminal(workspace, monkeypatch)
     monkeypatch.chdir(workspace)

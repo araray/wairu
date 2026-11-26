@@ -145,6 +145,7 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
         ("Engine", _display(info.get("engine"))),
         ("Model route", _route(info.get("provider"), info.get("model"), pool=pool)),
         ("Recorded turns", "On" if recorded else "Off"),
+        ("Tool permission", _text(getattr(session, "tool_permission", None)) or "ask"),
         ("Turn count", _tokens(info.get("turn_count"))),
     ]
     if activity:

@@ -19,9 +19,10 @@ from wairu.sessions.coding_receipts import (
     history_receipt,
     reconcile_edit,
     valid_single_editor_offer,
+    workspace_edit_review,
 )
 from wairu.sessions.journal import JournalConflict, SessionJournal
-from wairu.sessions.mutation_preview import compute_mutation_preview
+from wairu.sessions.mutation_preview import MutationPreview, compute_mutation_preview
 from wairu.sessions.process_jobs import READ_SWARM_RESULT, SWARM_REVIEW_TOOLS
 from wairu.sessions.tool_dispatch import _swarm_review_admitted, tool_outcome_ok
 
@@ -162,6 +163,43 @@ async def test_recovery_diagnostic_does_not_consume_the_pending_approval(tmp_pat
     receipt = decide_interactive_approval(journal, workspace, turn.id, "owner", "pending", cursor, True)
     assert receipt["reviewed_at"] == cursor and receipt["sequence"] == cursor + 1
     assert decide_interactive_approval(journal, workspace, turn.id, "owner", "pending", cursor, True) == receipt
+
+
+async def test_workspace_edit_permission_does_not_answer_an_existing_offer(tmp_path):
+    turn = CodingReceipts(SessionJournal(tmp_path / "journal"), str(tmp_path), parent="owner")
+    await turn.open_interactive(llmcore_session_id="owner")
+    call = {"id": "edit", "name": "patch_file", "arguments": {"path": "answer.py"}}
+    preview = MutationPreview(path=str(tmp_path / "answer.py"), revision=byte_revision(b"old"),
+                              proposed_revision=byte_revision(b"new"))
+    with pytest.raises(RuntimeError, match="Disconnected"):
+        await turn.interactive_approval(call, 0, preview, AsyncMock(side_effect=RuntimeError("Disconnected")))
+    prompt = AsyncMock(return_value=False)
+    assert not await turn.interactive_approval(call, 0, preview, prompt, workspace_edits=True)
+    prompt.assert_awaited_once()
+    [decision] = turn.approvals.values()
+    assert "source" not in decision
+
+
+def test_workspace_edit_permission_checks_the_entire_patch_scope(tmp_path):
+    root = tmp_path / "checkout"
+    turn = SimpleNamespace(interactive=True, step_scoped=True, stream_category="coding", planning=False,
+                           workspace=str(root), opened={})
+    old, new = byte_revision(b"old"), byte_revision(b"new")
+    first = {"path": str(root / "a.py"), "before": old, "after": new, "mode": 0o644}
+    second = {"path": str(root / "b.py"), "before": "absent", "after": new, "mode": None}
+    request = {"tool": "patch_files", "files": [first, second]}
+    assert workspace_edit_review(turn, request)
+    for change in (
+        {"path": str(tmp_path / "other.py")},
+        {"path": str(root / ".git" / "config")},
+        {"path": str(root / ".wairu" / "policy.toml")},
+        {"path": f"{root}/../other.py"},
+        {"before": old, "after": "absent", "mode": 0o644},
+    ):
+        assert not workspace_edit_review(turn, {**request, "files": [first, {**second, **change}]})
+    assert not workspace_edit_review(turn, {"tool": "run_command", "file": first})
+    turn.opened["editor_buffer_guard"] = True
+    assert not workspace_edit_review(turn, request)
 
 
 @pytest.mark.parametrize("condition", ["owner", "cancellation-wins", "retention-fails"])

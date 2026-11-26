@@ -6783,6 +6783,7 @@ message to the agent.
 | `/clear` | `/cls` | Clear the screen |
 | `/history` | | Show conversation history |
 | `/copy` | | Copy the latest completed assistant reply |
+| `/permission [ask\|workspace-edits]` | | Inspect or change approval for recorded workspace edits |
 | `/notices` | | Open recent activity notifications in the AVUI terminal |
 | `/session` | | Show session info |
 | `/save` | | Save the current session |
@@ -6808,6 +6809,19 @@ message to the agent.
 | `/cost` | | Token usage and estimated cost for the session |
 | `/memory [...]` | | Inspect [long-term memory](#long-term-memory) (F6) |
 | `/skills [...]` | | List/inspect/run [Grimoire skills & recipes](#personas--skills) (F8) |
+
+### Permit routine workspace edits
+
+In an AVUI or classic recorded Lite conversation, `/permission workspace-edits`
+lets native file tools create or replace files in the current checkout when
+Wairu can bind the edit to exact before and after revisions. The journal
+records the permission on each decision and `/diff` shows it with the edit.
+Shell commands, deletions, moves, tools with hooks, and edits to protected
+`.git` or `.wairu` paths still follow their normal review.
+
+`/permission` and `/status` show the current mode. `/permission ask` restores
+per-action review. New conversations and reopened terminals start in
+`ask` mode. Pending approvals and workers keep their original authority.
 
 ### Attach images in AVUI
 

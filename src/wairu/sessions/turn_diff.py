@@ -83,6 +83,7 @@ def _entry(turn, step, call, index):
         "proposal_sequence": turn.step_sequences[step],
         "review_sequence": request.get("sequence") or turn.approval_sequences.get(key),
         "approval_sequence": turn.approval_sequences.get(key),
+        **({"approval_source": approval["source"]} if "source" in approval else {}),
         "effect_sequence": turn.effect_sequences.get(key),
         "result_sequence": turn.result_sequences.get(key),
         "recorded_patch": bool(proof.get("patch_files")),
@@ -198,6 +199,8 @@ def format_turn_diff(report: dict, workspace: Path, *, prefix: str = "/diff", in
     lines.extend(("", f"Operation {selected['operation']} · {iteration}step {selected['step']} · {selected['state']}"))
     if sequence:
         lines.append(sequence)
+    if selected.get("approval_source"):
+        lines.append(f"Permission · {selected['approval_source']}")
     for file in selected["files"]:
         lines.append(f"{display(file['path'])} · {file['state']}")
     diff = selected["reviewed_diff"]

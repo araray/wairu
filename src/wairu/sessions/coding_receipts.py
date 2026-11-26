@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import re
 from base64 import b64encode
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
@@ -79,6 +80,8 @@ CODING_RECEIPT_VERSION = 2
 EDITOR_HANDOFF_VERSION = 1
 EDITOR_HANDOFF_DIFF_LIMIT = 120 * 1024
 SAVED_EDIT_DIFF_LIMIT = 120 * 1024
+WORKSPACE_EDIT_PERMISSION = "workspace-edits"
+_EDIT_REVISION = re.compile(r"sha256:[a-f0-9]{64}")
 _EDITOR_HANDOFF_EVENTS = frozenset({"attempt.started", "effect.started", "tool.result", "turn.closed"})
 INTERACTIVE_RECEIPT_VERSION = 3
 HANDOFF_RECEIPT_VERSION = 4
@@ -284,6 +287,33 @@ def local_edit(definition: Any) -> bool:
         and handler.__func__ is getattr(owner, definition.name)
         and getattr(definition, "execution_target", None) != "remote"
     )
+
+
+def workspace_edit_review(turn, request) -> bool:
+    """Check the recorded preview before granting a local workspace edit."""
+    if (not turn.interactive or not turn.step_scoped or turn.stream_category != "coding"
+            or turn.planning or turn.opened.get("editor_buffer_guard") or turn.opened.get("editor_edit_handoff")):
+        return False
+    if request["tool"] == PATCH_FILES:
+        files = request.get("files")
+        if not valid_patch_manifest(files):
+            return False
+    elif request["tool"] in MUTATING_FILE_TOOLS and (file := request.get("file")):
+        files = [file]
+    else:
+        return False
+    for file in files:
+        path = Path(file["path"])
+        if not path.is_relative_to(turn.workspace):
+            return False
+        parts = path.relative_to(turn.workspace).parts
+        if not parts or set(parts) & {"..", ".git", ".wairu"}:
+            return False
+        before, after = file["before"], file["after"]
+        if (not isinstance(after, str) or not _EDIT_REVISION.fullmatch(after)
+                or not isinstance(before, str) or (before != "absent" and not _EDIT_REVISION.fullmatch(before))):
+            return False
+    return True
 
 
 def reconcile_edit(
@@ -1230,6 +1260,14 @@ class CodingReceipts(JournalWriter):
             self.inflight = None
         elif kind == "approval.decided":
             key = self.call_key(body.get("step"), body["call_id"])
+            if "source" in body:
+                request = self.requests.get(key, {})
+                if (body["source"] != WORKSPACE_EDIT_PERMISSION or body["approved"] is not True
+                        or not request or not workspace_edit_review(self, request)
+                        or any(body.get(field) != request.get(field)
+                               for field in ("request_id", "file", "files"))
+                        or body.get("reviewed_at") != request["sequence"]):
+                    raise ValueError("Invalid workspace edit permission decision")
             if "diff" in body and (
                 self.interactive or not isinstance(body["diff"], str) or len(body["diff"].encode()) > SAVED_EDIT_DIFF_LIMIT
                 or not (body.get("file") or body.get("files"))
@@ -2213,7 +2251,7 @@ class CodingReceipts(JournalWriter):
         await self.add("approval.decided", key, **decision)
 
     async def interactive_approval(self, call, step: int, preview, prompt, *, index_job=None, managed_job=None,
-                                   swarm_job=None, swarm_message=None) -> bool:
+                                   swarm_job=None, swarm_message=None, workspace_edits=False) -> bool:
         key = self.call_key(step, call["id"])
         identity = {"turn_id": self.id, "step": step, "call_id": call["id"]}
         files = getattr(preview, "files", None)
@@ -2237,7 +2275,12 @@ class CodingReceipts(JournalWriter):
             await self.add("approval.requested", key, **request)
         if key in self.approvals:
             return self.approvals[key]["approved"]
-        task = asyncio.create_task(prompt())
+        permitted = workspace_edits and not saved and workspace_edit_review(self, request)
+        if permitted:
+            task = asyncio.get_running_loop().create_future()
+            task.set_result(True)
+        else:
+            task = asyncio.create_task(prompt())
         try:
             while True:
                 done, _ = await asyncio.wait({task}, timeout=0.1)
@@ -2247,6 +2290,7 @@ class CodingReceipts(JournalWriter):
                         await asyncio.to_thread(
                             decide_interactive_approval, self.journal, self.workspace, self.id,
                             self.parent, request["request_id"], self.tail, task.result(),
+                            source=WORKSPACE_EDIT_PERMISSION if permitted else None,
                         )
                     except JournalConflict:
                         # A second client can commit while the prompt was open.
@@ -2702,7 +2746,7 @@ class RecordedOutputReader:
 
 
 def decide_interactive_approval(
-    journal, workspace, turn_id, parent, request_id, cursor, approved, *, arguments_sha256=None,
+    journal, workspace, turn_id, parent, request_id, cursor, approved, *, arguments_sha256=None, source=None,
 ):
     turn = CodingReceipts(journal, workspace, turn_id, parent=parent)
     turn.load()
@@ -2724,6 +2768,11 @@ def decide_interactive_approval(
         if binding in request:
             body[binding] = request[binding]
     body.update(approved=approved, reviewed_at=cursor)
+    if source is not None:
+        if (source != WORKSPACE_EDIT_PERMISSION or approved is not True
+                or cursor != request["sequence"] or not workspace_edit_review(turn, request)):
+            raise ValueError("Invalid workspace edit permission decision")
+        body["source"] = source
     if key in turn.approvals:
         if body != turn.approvals[key]:
             raise JournalConflict("The approval already has a different decision")

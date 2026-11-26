@@ -691,6 +691,24 @@ class REPLCommandHandler:
             if prompt is None:
                 return True
 
+    @command(
+        "permission", options=("ask", "workspace-edits"),
+        help=(
+            "Inspect or change tool approval for this terminal conversation\n"
+            "/permission ask                 Review each gated action\n"
+            "/permission workspace-edits     Allow new, revision-bound file edits inside this checkout\n"
+            "Shell commands, deletions, moves and extensions still require their normal approval."
+        ),
+    )
+    async def _cmd_permission(self, args: str) -> bool:
+        try:
+            if args:
+                self.session.set_tool_permission(args.strip().casefold())
+            console.print(f"Tool permission · {self.session.tool_permission}", markup=False)
+        except ValueError as exc:
+            console.print(Text(str(exc), style="yellow"))
+        return True
+
     @command("new", help="Start a fresh conversation and keep the previous one")
     async def _cmd_new(self, args: str) -> bool:
         if args.strip():

@@ -50,6 +50,7 @@ from wairu.sessions.coding_pool import CodingPool, bind_coding_pool, prepare_cod
 from wairu.sessions.coding_receipts import (
     GRIMOIRE_SKILLDOC_PROFILE,
     RECORDED_PROJECT_BINDING,
+    WORKSPACE_EDIT_PERMISSION,
     CodingReceipts,
     UnsettledTurn,
     archived_binding,
@@ -290,6 +291,7 @@ class REPLSession:
         # SAME llmcore session instead of forking a parallel one.
         self.llmcore_session_id: str = self.session_id
         self._record_coding_turns = record_turns or resume_turn is not None
+        self._workspace_edit_scope: tuple[str, str] | None = None
         self._resume_coding_turn = resume_turn
         self._recorded_budget = resume_turn.budget_id if resume_turn is not None else budget
         self.recorded_pool_name = resume_turn.pool_name if resume_turn is not None else pool
@@ -910,6 +912,24 @@ class REPLSession:
         return await asyncio.to_thread(
             pending_interactive, default_journal(), str(Path.cwd().resolve()), self.session_id,
         )
+
+    def _permits_workspace_edits(self, workspace: str, parent: str) -> bool:
+        return self._workspace_edit_scope == (workspace, parent)
+
+    @property
+    def tool_permission(self) -> str:
+        return (WORKSPACE_EDIT_PERMISSION if self._permits_workspace_edits(str(Path.cwd().resolve()), self.session_id)
+                else "ask")
+
+    def set_tool_permission(self, mode: str) -> None:
+        if mode == "ask":
+            self._workspace_edit_scope = None
+        elif mode == WORKSPACE_EDIT_PERMISSION:
+            if not self._record_coding_turns or self.active_engine != "lite":
+                raise ValueError("Workspace edit permission requires a recorded Lite conversation.")
+            self._workspace_edit_scope = (str(Path.cwd().resolve()), self.session_id)
+        else:
+            raise ValueError("Use /permission [ask|workspace-edits].")
 
     def check_conversation_switch(self) -> None:
         if self._pending_attachments:
@@ -2166,6 +2186,7 @@ class REPLSession:
                 sources=(self._build_mcp_sources() + self._build_grimoire_sources())
                 or None,
                 approval_callback=self._repl_approve_tool,
+                workspace_edit_permission=self._permits_workspace_edits,
                 # Interactive mode: feed a denial back so the model can respond
                 # within the same turn (no cross-iteration deferral like fly).
                 defer_pending_approvals=False,

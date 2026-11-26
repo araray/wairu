@@ -1499,6 +1499,7 @@ class ToolDispatcher:
         tools: Optional[list[Any]] = None,
         sources: Optional[list["ToolSource"]] = None,
         approval_callback: Optional[ApprovalCallback] = None,
+        workspace_edit_permission: Callable[[str, str], bool] | None = None,
         defer_pending_approvals: bool = True,
         retry_policy: Optional[RetryPolicy] = None,
         context_window: Optional[ContextWindowPolicy] = None,
@@ -1593,6 +1594,7 @@ class ToolDispatcher:
         # PR-1: additional tool sources aggregated with the direct tool list.
         self._sources: list[Any] = list(sources or [])
         self._approval_callback = approval_callback
+        self._workspace_edit_permission = workspace_edit_permission
         self._defer_pending_approvals = defer_pending_approvals
         self._retry_policy = retry_policy if retry_policy is not None else RetryPolicy()
         # P5: only send the system message on the first chat() of the session.
@@ -4851,9 +4853,17 @@ class ToolDispatcher:
                 if recorder:
                     recorder.tool_event("approval.requested", ref)
                 if receipts and receipts.interactive:
+                    workspace_edits = (
+                        self._workspace_edit_permission is not None
+                        and tool_source is None and (batch is not None or (expected_post and local_edit(tool_def)))
+                        and preview is not None and preview.error is None
+                        and not (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
+                        and self._workspace_edit_permission(receipts.workspace, receipts.parent)
+                    )
                     approved = await receipts.interactive_approval(
                         call, step, preview,
                         lambda: self._request_approval(tool_def, call["arguments"], context),
+                        workspace_edits=workspace_edits,
                         **review_binding,
                     )
                 else:
