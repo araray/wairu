@@ -1156,6 +1156,9 @@ def test_original_trace_explains_an_approval_before_and_after_restart(workspace,
         pending = _command(["trace", "explain", str(path), selector])
         assert pending["catalog"] == "advertised" and pending["journal"]["disposition"] == "approval_pending"
         assert pending["journal"]["events"][0]["sequence"] == request["sequence"]
+        pending_diff = _command(["turn", "diff", turn.id, "--json"])["selected"]
+        assert pending_diff["state"] == "awaiting approval" and "+value = 2" in pending_diff["reviewed_diff"]
+        assert pending_diff["review_sequence"] == request["sequence"] and pending_diff["result_sequence"] is None
     finally:
         _stop(process, output)
     original = path.read_bytes()
@@ -1169,6 +1172,27 @@ def test_original_trace_explains_an_approval_before_and_after_restart(workspace,
     ]
     assert after["journal"]["proposal"] == pending["journal"]["proposal"] and original == path.read_bytes()
     assert (workspace / "answer.py").read_text() == "value = 2\n"
+    (workspace / "answer.py").write_text("value = 9  # edited after the turn\n")
+    final_diff = _command(["turn", "diff", turn.id, "--json"])["selected"]
+    assert final_diff["state"] == "applied" and final_diff["reviewed_diff"] == pending_diff["reviewed_diff"]
+    assert final_diff["result_sequence"] == after["journal"]["events"][-1]["sequence"]
+
+    from tests.unit.test_avui_app import run_terminal_case
+
+    script = """import asyncio
+from tests.unit.test_avui_app import ReviewSession
+from wairu.tui.avui_app import WairuAvui
+
+session = ReviewSession()
+session.session_id = "owner"
+asyncio.run(WairuAvui(session).run())
+"""
+    run_terminal_case(
+        [sys.executable, "-c", script], {**os.environ, "TERM": "xterm-256color"},
+        [(b"Enter sends", b"/diff\r"), (b"+value = 2", b"\x1b"), (b"Enter sends", b"/quit\r")],
+        cwd=workspace, dimensions=(24, 80), line_input=False,
+    )
+    assert (workspace / "answer.py").read_text() == "value = 9  # edited after the turn\n"
 
 
 def test_interactive_pending_preview_survives_death_and_rejects_changed_file(workspace, monkeypatch):

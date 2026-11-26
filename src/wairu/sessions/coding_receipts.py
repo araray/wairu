@@ -76,6 +76,7 @@ from wairu.sessions.turn_usage import valid_model_usage
 CODING_RECEIPT_VERSION = 2
 EDITOR_HANDOFF_VERSION = 1
 EDITOR_HANDOFF_DIFF_LIMIT = 120 * 1024
+SAVED_EDIT_DIFF_LIMIT = 120 * 1024
 _EDITOR_HANDOFF_EVENTS = frozenset({"attempt.started", "effect.started", "tool.result", "turn.closed"})
 INTERACTIVE_RECEIPT_VERSION = 3
 HANDOFF_RECEIPT_VERSION = 4
@@ -1173,6 +1174,11 @@ class CodingReceipts(JournalWriter):
             self.inflight = None
         elif kind == "approval.decided":
             key = self.call_key(body.get("step"), body["call_id"])
+            if "diff" in body and (
+                self.interactive or not isinstance(body["diff"], str) or len(body["diff"].encode()) > SAVED_EDIT_DIFF_LIMIT
+                or not (body.get("file") or body.get("files"))
+            ):
+                raise ValueError("Invalid saved edit preview")
             if "index_job" in body and (
                 not _valid_index_review(body["index_job"])
                 or not any(row["id"] == body["call_id"] and row["name"] == START_CODE_INDEX
@@ -2073,6 +2079,9 @@ class CodingReceipts(JournalWriter):
         managed_job: dict | None = None,
     ) -> None:
         files = getattr(preview, "files", None)
+        key = self.call_key(step, call_id)
+        previous = self.approvals.get(key)
+        diff = getattr(preview, "diff", None)
         decision = {
             **({"step": step} if self.step_scoped else {}),
             "call_id": call_id,
@@ -2087,10 +2096,11 @@ class CodingReceipts(JournalWriter):
             **({"files": files} if files is not None else {}),
             **({"index_job": index_job} if index_job is not None else {}),
             **({"managed_job": managed_job} if managed_job is not None else {}),
+            **({"diff": diff} if not self.interactive and isinstance(diff, str)
+               and len(diff.encode()) <= SAVED_EDIT_DIFF_LIMIT and (previous is None or "diff" in previous) else {}),
         }
-        key = self.call_key(step, call_id)
-        if key in self.approvals:
-            if decision != self.approvals[key]:
+        if previous is not None:
+            if decision != previous:
                 raise UnsettledTurn(
                     "approval_changed",
                     "The preview or approval decision changed before execution",

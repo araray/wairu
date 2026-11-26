@@ -2154,6 +2154,19 @@ class REPLCommandHandler:
             console.print(Text(_escape_terminal_controls(report)), soft_wrap=True)
         return True
 
+    @command("diff", options=("--operation", "--page"),
+             help="Review file edits and receipts. /diff [TURN] [--operation N] [--page N]")
+    async def _cmd_diff(self, args: str) -> bool:
+        from wairu.sessions.turn_diff import format_turn_diff, turn_diff_command
+
+        try:
+            report = await asyncio.to_thread(turn_diff_command, self.session.session_id, args)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            console.print(Text(_escape_terminal_controls(str(exc)), style="yellow"))
+        else:
+            console.print(Text(format_turn_diff(report, Path.cwd().resolve())), soft_wrap=True)
+        return True
+
     @command(
         "undo",
         help=(

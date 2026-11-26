@@ -73,6 +73,25 @@ def show_turn(turn_id: str, events: bool = False) -> None:
         raise typer.BadParameter(str(exc)) from exc
 
 
+@app.command("diff")
+def turn_diff(
+    turn_id: str,
+    operation: int | None = typer.Option(None, min=1),
+    page: int = typer.Option(1, min=1),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Show reviewed file changes and their recorded outcomes."""
+    from wairu.sessions.turn_diff import format_turn_diff, read_turn_diff
+
+    workspace = Path.cwd().resolve()
+    try:
+        report = read_turn_diff(default_journal(), str(workspace), turn_id, operation=operation, page=page)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(report, ensure_ascii=False) if json_output
+               else format_turn_diff(report, workspace, prefix="wairu turn diff"))
+
+
 @app.command("recovery")
 def turn_recovery(turn_id: str, json_output: bool = typer.Option(False, "--json")) -> None:
     """Inspect the next recorded boundary, incomplete work, and spending holds."""

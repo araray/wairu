@@ -2473,6 +2473,19 @@ On filesystems with directory locks, concurrent Wairu patch writers share
 those locks. An independent writer can still race the final revision check
 and rename of an existing file.
 
+Use `/diff` to inspect the latest recorded file edits in this conversation, or
+`/diff TURN` to inspect an earlier turn. In AVUI, select an operation, press
+**Enter**, and use **Left** or **Right** to page through its saved preview.
+`wairu turn diff TURN --operation N --page N` works from the workspace shell
+and accepts `--json`.
+
+The view pairs each approved diff with its recorded file outcomes and receipt
+numbers. It shows denied proposals, interrupted effects, and individual file
+states for stopped patches. A later working-tree edit leaves these historical
+results intact. Older recordings with missing previews show their available
+receipts. Use the checkout's Git diff to include changes made through a shell
+command or outside Wairu.
+
 When a guarded edit has an undo snapshot, `/undo` compares the current bytes
 against the intended post-image before restoring or deleting anything. On
 conflict, it keeps both the human edit and the snapshot.

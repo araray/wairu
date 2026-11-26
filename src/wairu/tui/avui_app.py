@@ -188,6 +188,7 @@ class WairuAvui:
         self.route_picker_cleanup: asyncio.Task | None = None
         self.evidence = None
         self.trace_browser = None
+        self.turn_diff_view = None
         self.tower_batches = None
         self.question_inbox = None
         self.swarm_board = None
@@ -533,6 +534,12 @@ class WairuAvui:
             parts = command.split(maxsplit=1)
             args = parts[1] if len(parts) == 2 else ""
             self.inspection = asyncio.create_task(self._inspect_statistics(token, args))
+        elif token == "diff":
+            if self._inspection_open() or (self.inspection is not None and not self.inspection.done()):
+                done(False, "Close the current inspection view first")
+                return
+            parts = command.split(maxsplit=1)
+            self.inspection = asyncio.create_task(self._inspect_turn_diff(parts[1] if len(parts) == 2 else ""))
         elif token == "settings":
             if self._inspection_open() or (self.inspection is not None and not self.inspection.done()):
                 done(False, "Close the current inspection view first")
@@ -1232,7 +1239,7 @@ class WairuAvui:
 
     def _inspection_open(self):
         return any(view is not None for view in (self.picker, self.file_picker, self.code_search, self.evidence,
-                                                self.trace_browser, self.question_inbox,
+                                                self.trace_browser, self.turn_diff_view, self.question_inbox,
                                                 self.swarm_board, self.job_output, self.managed_jobs, self.session_browser,
                                                 self.route_picker, self.side_chat, self.tower_batches, self.task_browser,
                                                 self.settings_view, self.recovery_view, self.council_retry_view,
@@ -2372,6 +2379,33 @@ class WairuAvui:
             self.notices.resolved(progress_notice)
             self.notices.announce("Tower report ready · /tower batches")
             self._tower_report(report)
+
+    async def _inspect_turn_diff(self, args):
+        from wairu.sessions.turn_diff import format_turn_diff, read_turn_diff, turn_diff_command
+        from wairu.tui.turn_diff_view import TurnDiffView
+
+        workspace = Path.cwd().resolve()
+        parent = self.session.session_id
+        try:
+            report = await asyncio.to_thread(turn_diff_command, parent, args)
+            if self._closing:
+                return
+            if (report["selected"] is None or self.streaming_block is not None
+                    or (self.turn is not None and not self.turn.done())
+                    or (self.pending is not None and not self.pending.done())):
+                self._show_report(format_turn_diff(report, workspace))
+                return
+            read = partial(read_turn_diff, default_journal(), str(workspace), report["turn_id"], parent=parent)
+            view = TurnDiffView(report, workspace, read, self._close_turn_diff)
+            self._mount_view(view, view.list)
+            self.turn_diff_view = view
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self._show_report(str(exc), TranscriptStatus.FAILED)
+
+    def _close_turn_diff(self, view):
+        if self.turn_diff_view is view and self.surface.tree is not None:
+            self.turn_diff_view = None
+            self._unmount_view(view)
 
     def _show_report(self, report: str, status: TranscriptStatus = TranscriptStatus.COMPLETE) -> None:
         if self.streaming_block is None:

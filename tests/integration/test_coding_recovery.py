@@ -1524,6 +1524,7 @@ def write_patch_group(workspace, states, *, denied=False):
 @pytest.mark.parametrize("denied", [False, True], ids=["approved", "denied"])
 def test_native_patch_binds_all_files_to_one_approval(workspace, denied):
     from wairu.sessions.patch_undo import PatchUndo
+    from wairu.sessions.turn_diff import read_turn_diff
 
     write_patch_group(workspace, ["after", "after"], denied=denied)
     flags = ["--record-turn", "-p", PROMPT]
@@ -1537,11 +1538,15 @@ def test_native_patch_binds_all_files_to_one_approval(workspace, denied):
     assert (workspace / "sibling.txt").read_bytes() == (b"old\r\n" if denied else b"new\r\n")
     assert bool(turn.effects) is (not denied)
     assert bool(PatchUndo(turn.journal, workspace).latest()) is (not denied)
+    report = read_turn_diff(turn.journal, str(workspace), turn.id)["selected"]
+    assert report["state"] == ("denied" if denied else "applied")
+    assert report["reviewed_diff"] == approval["diff"] and "+value = 2" in report["reviewed_diff"]
 
 
 @pytest.mark.parametrize("operator_edit", [False, True], ids=["untouched", "changed"])
 def test_native_patch_classifies_partial_install_after_process_death(workspace, operator_edit):
     from wairu.plugins.workspace import resolve_workspace_path
+    from wairu.sessions.turn_diff import read_turn_diff
     from wairu.sessions.undo import UndoManager
 
     state = "diverged" if operator_edit else "before"
@@ -1564,6 +1569,12 @@ def test_native_patch_classifies_partial_install_after_process_death(workspace, 
     detail = inspect_effect_link(turn.journal, turn.workspace, turn.id, link)
     assert detail["tool"] == "patch_files" and detail["disposition"] == "Patch file states observed"
     assert "sibling.txt" not in trace.read_text()
+    report = read_turn_diff(turn.journal, str(workspace), turn.id)["selected"]
+    assert report["state"] == "patch stopped" and report["result_sequence"] == sequence
+    assert [row["state"] for row in report["files"]] == [
+        "post-image confirmed", "diverged" if operator_edit else "pre-image observed",
+    ]
+    assert "newer operator content" not in report["reviewed_diff"]
 
     undo = UndoManager(workspace, journal=turn.journal)
     result = undo.undo_last(resolve_patch=lambda path, *, write: resolve_workspace_path(path, [str(workspace)]))
