@@ -125,6 +125,19 @@ def detached_shell_summary(tool_name: str, execution: dict) -> dict:
     return summary
 
 
+def shell_exit_details(tool_name: str, execution: dict) -> dict:
+    payload = execution.get("result")
+    if (tool_name == "run_command" and execution.get("success") is True and isinstance(payload, dict)
+            and type(payload.get("returncode")) is int):
+        return {"exit_code": payload["returncode"], "timed_out": payload.get("timed_out") is True}
+    return {}
+
+
+def shell_exit_label(details: dict) -> str:
+    label = f"exit {details['exit_code']}"
+    return f"timed out ({label})" if details.get("timed_out") is True else label
+
+
 def tool_outcome_ok(tool_name: str, execution: dict[str, Any]) -> bool:
     """Interpret a completed invocation using Wairu's built-in tool result contracts."""
     if not execution.get("success"):

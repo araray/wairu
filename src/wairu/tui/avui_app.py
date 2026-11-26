@@ -271,6 +271,12 @@ class WairuAvui:
                 return
             if status in ("start", "success", "detached", "error"):
                 self.foreground_job_id = None
+            if status in ("success", "error") and type(arguments.get("exit_code")) is int:
+                from wairu.sessions.tool_outcomes import shell_exit_label
+
+                state = TranscriptStatus.COMPLETE if status == "success" else TranscriptStatus.FAILED
+                self._append(TranscriptRole.SYSTEM, f"run_command · {shell_exit_label(arguments)}", state)
+                return
             if status == "detached" and "job_id" in arguments:
                 message = f"Shell job {arguments['job_id']} continues in the background"
                 if arguments.get("detach_reason") == "foreground_deadline":
@@ -2496,7 +2502,7 @@ class WairuAvui:
 
         try:
             report = await asyncio.to_thread(inventory_report, self.session, args)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, sqlite3.Error) as exc:
             self._show_report(_escape_terminal_controls(str(exc)), TranscriptStatus.FAILED)
         else:
             self._show_report(_escape_terminal_controls(report))

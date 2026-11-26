@@ -37,6 +37,11 @@ class TestFormatToolActivityLine:
         assert "failed" in format_tool_activity_line("t", {}, "error")
         assert "denied" in format_tool_activity_line("t", {}, "denied")
 
+    def test_shell_exit_and_timeout_stay_visible(self):
+        assert "exit 0" in format_tool_activity_line("run_command", {"exit_code": 0}, "success")
+        timeout = format_tool_activity_line("run_command", {"exit_code": -9, "timed_out": True}, "error")
+        assert "timed out (exit -9)" in timeout
+
     def test_markup_in_arguments_is_escaped(self):
         line = format_tool_activity_line("t", {"s": "[red]boo[/red]"}, "start")
         # escaped markup must not survive as an active tag

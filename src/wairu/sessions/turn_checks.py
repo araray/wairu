@@ -1,0 +1,130 @@
+"""Read the shell outcomes of a recorded coding turn for the owner terminal."""
+
+from pathlib import Path
+from uuid import UUID
+
+from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.journal import UninitializedJournal, default_journal
+from wairu.sessions.tool_outcomes import shell_detached, shell_exit_details, shell_exit_label
+
+_EXCERPT_CHARS = 1200
+_EXCERPT_LINES = 10
+_DISPLAY_LIMIT = 20
+
+
+def _latest_check_turn(db, workspace, parent):
+    row = db.execute("""
+        SELECT s.id FROM streams s
+        WHERE s.workspace=? AND s.category='coding' AND s.parent=?
+          AND EXISTS (
+              SELECT 1 FROM events reply JOIN json_each(reply.body,'$.calls') AS c
+              WHERE reply.stream=s.id AND reply.kind IN ('attempt.settled','attempt.reconciled')
+                AND json_extract(c.value,'$.name')='run_command'
+          )
+        ORDER BY s.rowid DESC LIMIT 1
+    """, (workspace, parent)).fetchone()
+    return row["id"] if row else None
+
+
+def _load_turn(journal, workspace, parent, requested):
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            ident = requested or _latest_check_turn(db, workspace, parent)
+            if ident is None:
+                return None
+            if not db.execute(
+                "SELECT 1 FROM streams WHERE workspace=? AND category='coding' AND parent=? AND id=?",
+                (workspace, parent, ident),
+            ).fetchone():
+                raise ValueError("The turn is outside this recorded conversation.")
+            turn = CodingReceipts(journal, workspace, ident, parent=parent)
+            turn.load_in(db)
+            return turn
+    except (FileNotFoundError, UninitializedJournal):
+        if requested is not None:
+            raise ValueError("No recorded turn in this workspace.") from None
+        return None
+
+
+def _outcome(turn, key):
+    saved = turn.results.get(key)
+    if turn.approvals.get(key, {}).get("approved") is False:
+        return "denied", {}
+    if saved is None:
+        if key in turn.effects:
+            return "exit unconfirmed", {}
+        if key in turn.requests and key not in turn.approvals:
+            return "awaiting approval", {}
+        return "no execution recorded", {}
+    execution = saved["result"]
+    if details := shell_exit_details("run_command", execution):
+        return shell_exit_label(details), execution
+    if shell_detached("run_command", execution):
+        return f"detached · job {execution['result']['job_id']}", execution
+    return "exit unconfirmed" if saved["executed"] else "did not run", execution
+
+
+def _excerpt(text):
+    lines = text.splitlines(keepends=True)
+    if len(lines) > _EXCERPT_LINES:
+        half = _EXCERPT_LINES // 2
+        omission = f"[… {len(lines) - _EXCERPT_LINES:,} lines omitted …]\n"
+        text = "".join([*lines[:half], omission, *lines[-half:]])
+    if len(text) > _EXCERPT_CHARS:
+        half = _EXCERPT_CHARS // 2
+        text = f"{text[:half]}\n[… excerpt shortened …]\n{text[-half:]}"
+    return text.rstrip("\n")
+
+
+def _command(call):
+    value = call["arguments"].get("command")
+    return value if isinstance(value, str) and value else "Command unavailable"
+
+
+def checks_report(parent: str, query: str) -> str:
+    fields = query.split()
+    if len(fields) > 2:
+        raise ValueError("Use /tools checks [TURN [CALL_NUMBER]].")
+    try:
+        requested = UUID(fields[0]).hex if fields else None
+        position = int(fields[1]) if len(fields) == 2 else None
+    except ValueError:
+        raise ValueError("Use /tools checks [TURN [CALL_NUMBER]].") from None
+    turn = _load_turn(default_journal(), str(Path.cwd().resolve()), parent, requested)
+    if turn is None:
+        return "No recorded shell commands in this conversation."
+    checks = [(step, call) for step, entry in turn.steps.items() for call in entry["calls"]
+              if call["name"] == "run_command"]
+    lines = [f"Shell checks · {turn.id}"]
+    if position is None and not checks:
+        return "\n".join([*lines, "No shell commands in this turn."])
+    if position is None:
+        first = max(0, len(checks) - _DISPLAY_LIMIT)
+        if first:
+            lines.append(f"{first} earlier calls. Open any call by number.")
+        for number, (step, call) in enumerate(checks[first:], first + 1):
+            state, _ = _outcome(turn, turn.call_key(step, call["id"]))
+            command = " ".join(_command(call).split())
+            if len(command) > 120:
+                command = command[:117] + "…"
+            lines.append(f"{number} · {state} · {command}")
+        return "\n".join([*lines, f"/tools checks {turn.id} NUMBER · Read a saved result"])
+    if not 1 <= position <= len(checks):
+        raise ValueError("No shell call at that number.")
+    step, call = checks[position - 1]
+    key = turn.call_key(step, call["id"])
+    state, execution = _outcome(turn, key)
+    lines.append(f"{position} · {state}")
+    lines.append(_excerpt(_command(call)))
+    if sequence := turn.result_sequences.get(key):
+        lines.append(f"Result receipt · {sequence}")
+    if error := execution.get("error"):
+        lines.extend(["Error", _excerpt(str(error))])
+    payload = execution.get("result") or {}
+    for stream in ("stdout", "stderr"):
+        if isinstance(payload, dict) and isinstance(output := payload.get(stream), str) and output:
+            lines.extend([stream, _excerpt(output)])
+    if execution.get("output_artifacts"):
+        lines.append(f"wairu turn artifacts {turn.id} --tui · Open retained output")
+    return "\n".join(lines)

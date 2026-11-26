@@ -24,6 +24,8 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
+from wairu.sessions.tool_outcomes import shell_exit_label
+
 console = Console()
 
 
@@ -87,14 +89,17 @@ def format_tool_activity_line(
 
     Args:
         tool_name: Name of the tool being executed.
-        arguments: The tool-call arguments (may be ``None``).
+        arguments: The tool-call arguments or observed shell exit details.
         status: One of ``"start"``, ``"success"``, ``"error"``, ``"denied"``.
         max_args_width: Truncation width for the rendered argument list.
 
     Returns:
         A rich-markup string, or ``None`` for statuses that render nothing
-        (``"success"`` — the start line already showed the call).
+        (ordinary ``"success"`` events have a matching start line).
     """
+    if tool_name == "run_command" and status in ("success", "error") and type((arguments or {}).get("exit_code")) is int:
+        style = "dim" if status == "success" else "red"
+        return f"[{style}]⚒ run_command — {shell_exit_label(arguments)}[/{style}]"
     if status == "success":
         return None
     name = escape(str(tool_name))

@@ -216,9 +216,13 @@ def inventory_report(session, arguments: str) -> str:
     query = parts[1].strip() if len(parts) > 1 else ""
     if action == "saved":
         return _saved_report(session, query)
+    if action == "checks":
+        from wairu.sessions.turn_checks import checks_report
+
+        return checks_report(session.session_id, query)
     if (action not in {"list", "all", "search", "explain", "sources"}
             or (action in {"search", "explain"} and not query) or (action in {"list", "all"} and query)):
-        raise ValueError("Usage: /tools [all | sources [SOURCE] | search TERMS | explain TOOL]")
+        raise ValueError("Use /help tools to see the available views.")
     dispatcher = getattr(session, "_tool_dispatcher", None)
     if dispatcher is None and action != "sources":
         return "Tool dispatcher not available. Use /tools sources to inspect configured integrations."

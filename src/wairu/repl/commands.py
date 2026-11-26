@@ -2209,10 +2209,11 @@ class REPLCommandHandler:
 
     @command(
         "tools",
-        options=("all", "explain", "saved", "search", "sources"),
+        options=("all", "checks", "explain", "saved", "search", "sources"),
         help=(
             "Inspect the session tool catalog and explain availability\n"
             "/tools all             Include persona-blocked tools\n"
+            "/tools checks [TURN [CALL_NUMBER]]    Inspect recorded shell exits and output\n"
             "/tools explain TOOL    Show origin, exposure, and approval policy\n"
             "/tools saved [TURN [ATTEMPT_SEQUENCE]]    Reopen a tool inventory and provider outcomes\n"
             "/tools search TERMS    Search names, sources, and descriptions\n"
@@ -2224,7 +2225,7 @@ class REPLCommandHandler:
 
         try:
             report = await asyncio.to_thread(inventory_report, self.session, args)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, sqlite3.Error) as exc:
             console.print(Text(_escape_terminal_controls(str(exc)), style="red"), soft_wrap=True)
         else:
             console.print(Text(_escape_terminal_controls(report)), soft_wrap=True)

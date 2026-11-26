@@ -1187,9 +1187,25 @@ def test_installed_next_delivers_the_verifier_tail_in_first_feedback(tmp_path, m
             peer.terminal(b"Enter sends")
             peer.send(b"Run the fixture verifier and report the failure.\r")
             peer.terminal(b"/allow 1")
+            peer.send(b"/tools checks\r")
+            peer.terminal(b"awaiting approval")
             peer.send(b"/allow 1\r")
+            peer.terminal(b"exit 7")
             peer.terminal(b"Verifier found an assertion at item 27.")
             peer.terminal(b"turn 1")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [turn] = journal.streams(str(tmp_path), "coding")
+        with Peer([str(entry), "--config", str(profile), "--continue"], env, tmp_path, 65,
+                  tmp_path / "reopened-verifier.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/tools checks\r")
+            peer.terminal(b"exit 7")
+            peer.send(f"/tools checks {turn['id']} 1\r".encode())
+            peer.terminal(b"Result receipt")
+            peer.terminal(b"assertion at item 27")
+            peer.terminal(b"Open retained output")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
     assert len(fixture.requests) == 2 and not fixture.failures

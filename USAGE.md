@@ -6487,7 +6487,7 @@ message to the agent.
 | `/resume-turn` | | Reopen the pending recorded turn in the same terminal |
 | `/archive-review` | | Inspect the pre-turn prefix and any unconfirmed effects |
 | `/archive CURSOR` | | Continue from the reviewed pre-turn prefix |
-| `/tools` | `all`, `explain TOOL`, `search TERMS`, `sources [SOURCE]`, `saved [TURN [SEQUENCE]]` | Inspect live or recorded tool inventories and integration readiness |
+| `/tools` | `all`, `checks [TURN [CALL_NUMBER]]`, `explain TOOL`, `search TERMS`, `sources [SOURCE]`, `saved [TURN [SEQUENCE]]` | Inspect shell results, tool inventories, and integration readiness |
 | `/queue [list\|pause\|resume\|remove ID]` | | Manage next-turn prompts in the AVUI terminal |
 | `/cancel` | | Stop the active AVUI turn and pause waiting follow-ups |
 | `/editor [COMMAND\|auto]` | | Show or choose the external editor for this AVUI terminal |
@@ -7517,6 +7517,16 @@ Inspection reads the current local catalog and its cached source metadata.
 In AVUI it works while a response is streaming. Use `/context DRAFT` to preview
 the opening request, or the recorded trace to inspect what a previous attempt
 actually received. [Tool inventory design](docs/TOOL_INVENTORY.md)
+
+### Inspect shell checks
+
+Shell commands show their exit code or timeout when they finish. Use
+`/tools checks` to list checks from the latest recorded turn with a shell call
+in the current conversation. Use `/tools checks TURN CALL_NUMBER` to open one
+recorded command, its result receipt, and excerpts of stdout and stderr. The list
+also identifies denied commands, pending approvals, detached jobs, and commands
+whose exit is unconfirmed. Output retained as an artifact is available through
+the `wairu turn artifacts TURN --tui` command shown with the result.
 
 ### Reopen a recorded tool inventory
 

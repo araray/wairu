@@ -183,6 +183,7 @@ from wairu.sessions.tool_outcomes import (
     compact_search_feedback,
     failed_tool_round,
     shell_detached,
+    shell_exit_details,
     tool_effect_ok,
     tool_error_summary,
     tool_failure,
@@ -4019,6 +4020,9 @@ class ToolDispatcher:
                 pending_approvals.append(saved["pending"])
             if self._recorder and ("shell_completion" in saved or "mcp_owner_result" in saved):
                 self._recorder.receipt("effect.reconciled", receipts.result_sequences[key])
+            if details := shell_exit_details(call["name"], saved["result"]):
+                status = "success" if tool_outcome_ok(call["name"], saved["result"]) else "error"
+                await self._emit_tool_activity(call["name"], details, status)
             return saved["result"]
 
         executed: list[dict[str, Any]] = []
@@ -4380,6 +4384,9 @@ class ToolDispatcher:
                 **instruction_target,
             )
         saved_result = receipts.results[key]
+        if details := shell_exit_details(call["name"], saved_result["result"]):
+            status = "success" if tool_outcome_ok(call["name"], saved_result["result"]) else "error"
+            await self._emit_tool_activity(call["name"], details, status)
         reconciled = saved_result["result"].get("recovery") in (
             "post_image_observed", PATCH_OBSERVED, TERMINAL_ADOPTED, MANAGED_ADOPTED, SWARM_REVIEW_RECONCILED,
         )
@@ -5149,16 +5156,19 @@ class ToolDispatcher:
             if not planning_read:
                 await self._run_post_tool_hook(tool_def, exec_result)
             ok = tool_effect_ok(call["name"], exec_result)
+            shell_exit = shell_exit_details(call["name"], exec_result)
             if recorder and receipts is None:
                 recorder.tool_event("effect.succeeded" if ok else "effect.failed", ref)
             if ok:
                 logger.info("Tool %s succeeded", tool_def.name)
                 detached = shell_detached(call["name"], exec_result)
-                if not (foreground and detached):
-                    await self._emit_tool_activity(call["name"], call["arguments"], "detached" if detached else "success")
+                if not (foreground and detached) and not (shell_exit and receipts):
+                    await self._emit_tool_activity(call["name"], shell_exit or call["arguments"],
+                                                   "detached" if detached else "success")
             else:
                 logger.warning("Tool %s failed", tool_def.name)
-                await self._emit_tool_activity(call["name"], call["arguments"], "error")
+                if not (shell_exit and receipts):
+                    await self._emit_tool_activity(call["name"], shell_exit or call["arguments"], "error")
             round_results.append(
                 {
                     "tool_name": call["name"],
