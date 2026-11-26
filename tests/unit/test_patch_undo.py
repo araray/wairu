@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import pytest
 
-from wairu.plugins.patch_files import prepare_files
+from wairu.plugins.patch_files import observe_write_images, prepare_files, write_revision
 from wairu.plugins.text_edits import byte_revision
 from wairu.plugins.workspace import resolve_workspace_path
 from wairu.sessions.journal import SessionJournal
@@ -75,6 +75,29 @@ def test_patch_without_durable_images_changes_no_files(history, monkeypatch):
     payload = store.apply(plan, uuid4().hex, resolve, Event())
     assert payload["status"] == "stopped" and "undo storage unavailable" in payload["error"]
     assert path.read_text() == "old" and not store.latest()
+
+
+def test_native_write_undo_checks_the_installed_creation_mode(history):
+    store, undo, resolve = history
+    path = undo.workspace / "new"
+    token = uuid4().hex
+    with observe_write_images(lambda image: store.record(token, (image,), tool="write_file")):
+        write_revision(path, b"new\r\n", "absent")
+
+    original_mode = path.stat().st_mode & 0o777
+    path.chmod(original_mode ^ 0o100)
+    assert not undo.undo_last(resolve_patch=resolve).ok
+
+    def resolve_single(tool):
+        assert tool == "write_file"
+        return resolve
+
+    assert not undo.undo_last(resolve_single=resolve_single).ok
+    assert path.read_bytes() == b"new\r\n"
+    path.chmod(original_mode)
+    result = undo.undo_last(resolve_single=resolve_single)
+    assert result.ok and result.tool == "write_file" and result.action == "deleted"
+    assert not path.exists()
 
 
 def test_reverses_previous_group_image_format(history):

@@ -50,17 +50,30 @@ def _bound_patch(journal, workspace, turn_id, operation):
         raise ValueError("No edit at that operation number")
     step, call = edits[selected - 1]
     key = turn.call_key(step, call["id"])
-    proof = (turn.effects.get(key, {}).get("proof") or {}).get("patch_files")
-    if call["name"] != PATCH_FILES or proof is None:
-        raise ValueError("Select a recorded local patch_files operation with saved undo images")
+    original = turn.effects.get(key, {}).get("proof") or {}
+    proof = original.get("patch_files")
+    if proof is None and "undo_token" not in original:
+        raise ValueError("Select a recorded local edit with saved undo images")
     if key not in turn.results:
         raise ValueError("Settle the interrupted patch before undoing it")
+    if proof is None:
+        saved = turn.results[key]
+        result = saved["result"]
+        payload = result.get("result")
+        if (not saved["executed"] or not result.get("success") or not isinstance(payload, dict)
+                or payload.get("path") != original["path"] or payload.get("revision") != original["after"]):
+            raise ValueError("The single-file edit does not have a confirmed post-image")
+        proof = {"token": original["undo_token"], "files": [
+            {field: original[field] for field in ("path", "before", "after")}
+        ]}
     return proof, {"turn": turn.id, "operation": selected, "effect": turn.effect_sequences[key],
-                   "result": turn.result_sequences[key]}
+                   "result": turn.result_sequences[key], "tool": call["name"]}
 
 
 def _prepare(store, proof, source, resolve):
     plan = store.inverse_plan(proof["token"], resolve, approved=proof["files"])
+    if (store.writer_tool(proof["token"]) or PATCH_FILES) != source["tool"]:
+        raise ValueError("The retained undo images belong to another tool")
     observed = inspect_patch_files([edit.receipt() for edit in plan], None, resolve)
     digest = contract_digest({"source": source, "files": observed})
     return plan, {
@@ -70,9 +83,15 @@ def _prepare(store, proof, source, resolve):
     }
 
 
-def undo_recorded_patch(journal, workspace: Path, turn_id: str, resolve, *, operation=None, expected=None) -> dict:
+def undo_recorded_patch(
+    journal, workspace: Path, turn_id: str, resolve=None, *, operation=None, expected=None, resolve_tool=None,
+) -> dict:
     """Observe the exact inverse, or recheck and apply it under the patch writer lease."""
     proof, source = _bound_patch(journal, workspace, UUID(turn_id).hex, operation)
+    if resolve_tool is not None:
+        resolve = resolve_tool(source["tool"])
+    if resolve is None:
+        raise ValueError("The current session does not allow restoring the selected edit")
     store = PatchUndo(journal, workspace)
     if expected is None:
         plan, report = _prepare(store, proof, source, resolve)
@@ -98,7 +117,7 @@ def format_turn_undo(report: dict) -> str:
         "conflict": "A patch target changed. Review the saved inverse before merging.",
         "changed": "The file observations changed since preview. Run the preview again.",
         "stopped": "Undo stopped before all paths were restored. Preview the current file states.",
-        "applied": "Restored the selected patch.",
+        "applied": "Restored the selected patch." if report["tool"] == PATCH_FILES else "Restored the selected edit.",
     }
     lines = [f"Undo · turn {report['turn']} · operation {report['operation']}", messages[report["state"]]]
     lines.extend(f"{row['path']} · {row['state']}" for row in report["files"])

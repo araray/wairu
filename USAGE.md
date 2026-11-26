@@ -2498,7 +2498,7 @@ Wairu verifies every file before installation. A move installs and verifies its 
 
 Use `/undo` in the terminal from the same workspace to reverse its latest recorded patch. Wairu checks the saved bytes and permissions and restores removed files or move sources when their old paths are still absent. It removes a moved destination only after verifying the restored source. If any file conflicts, Wairu preserves the group and shows the saved reverse diff. Use a fresh reviewed patch to merge with newer changes. If an undo stops between files, run `/undo` again to finish any remaining exact matches.
 
-To reverse a particular recorded `patch_files` operation, open `/diff` in
+To reverse a particular recorded file edit, open `/diff` in
 AVUI and press **u** on the selected operation. The preview shows the reverse
 diff and which paths can be restored. Press **a** to apply that preview, or
 **Esc** to return to the saved diff. In either terminal, `/undo TURN --operation N`
@@ -2508,6 +2508,10 @@ Applying a preview rechecks all paths against the retained images and modes.
 An intervening edit invalidates the preview and leaves the files in place.
 After an interrupted undo, open a fresh preview to restore the remaining
 paths. The original edit receipt remains visible in `/diff`.
+New revision-guarded `patch_file`, `edit_file`, and `write_file` operations
+retain their original and staged bytes and modes before publication, within
+the 4 MiB image limit. The workspace keeps the most recent 20 retained
+operations across these single-file edits and grouped patches.
 
 ### Navigate code with a language server
 
@@ -7695,8 +7699,10 @@ the git root) and injects it into the system prompt. It can also inject a short
 "Repository state" block (branch, dirty-file count, last 5 commit subjects) when
 `git = true`. `wairu init` scaffolds a `WAIRU.md` in a detected project.
 
-**Undo** — file-mutating tools snapshot a pre-image under `.wairu/undo`; `/undo`
-in the REPL reverts the most recent mutation (or deletes a newly created file).
+**Undo** — `/undo` reverts the most recent retained file mutation. Recorded
+patches and supported native single-file edits can be selected by turn and
+operation in [`/diff`](#review-several-file-edits-together). Legacy snapshots live
+under `.wairu/undo`.
 
 **Lifecycle hooks (F3, opt-in)** — user shell commands under `[wairu.hooks]`,
 all optional and non-fatal (bounded by `timeout`):

@@ -8,6 +8,7 @@ import os
 import re
 import stat
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Event, Lock
@@ -22,6 +23,7 @@ MAX_BYTES = 4 * 1024 * 1024
 MAX_DIFF_BYTES = 64 * 1024
 _REVISION = re.compile(r"sha256:[a-f0-9]{64}")
 _PATCH_WRITER = Lock()
+_WRITE_IMAGES = ContextVar("wairu_write_images", default=None)
 
 
 @dataclass(frozen=True)
@@ -234,6 +236,16 @@ def _open_write_parents(paths: set[Path], cleanup: ExitStack, *, create: bool = 
     return parents
 
 
+@contextmanager
+def observe_write_images(observer):
+    """Expose one guarded native write's original and staged images before publish."""
+    token = _WRITE_IMAGES.set(observer)
+    try:
+        yield
+    finally:
+        _WRITE_IMAGES.reset(token)
+
+
 def write_revision(path: Path, data: bytes, expected: str, *, create_parents: bool = False) -> str:
     """Publish a complete image after rechecking the pinned file revision."""
     revision = byte_revision(data)
@@ -255,6 +267,16 @@ def write_revision(path: Path, data: bytes, expected: str, *, create_parents: bo
             if before is not None:
                 target.require_writable(before)
             staged_mode = target.stage_bytes(staged, data, mode, cleanup, source=source)
+            observer = _WRITE_IMAGES.get()
+            remaining = MAX_BYTES - len(data)
+            if observer is not None and expected != revision and remaining >= (before.st_size if before else 0):
+                original = None
+                if source is not None:
+                    source.seek(0)
+                    original = source.read(remaining + 1)
+                    if len(original) > remaining or byte_revision(original) != expected:
+                        raise ValueError(f"Stale file revision: {path}")
+                observer(PreparedFile(path, original, data, mode, installed_mode=staged_mode if create else None))
 
         with target.open_file(staged) as (image, staged_info):
             if _stream_revision(image) != revision or stat.S_IMODE(staged_info.st_mode) != staged_mode:

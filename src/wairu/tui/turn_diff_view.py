@@ -103,7 +103,8 @@ class TurnDiffView(Stack):
 
     def _undo_available(self):
         selected = self.report["selected"]
-        return self.undo is not None and selected["recorded_patch"] and selected["result_sequence"] is not None
+        return (self.undo is not None and (selected["recorded_patch"] or selected["single_file_undo"])
+                and selected["result_sequence"] is not None)
 
     async def _load_undo(self, expected=None):
         try:

@@ -19,8 +19,8 @@ restoring the pre-image (or deleting a created file) and consumes the
 snapshot.
 
 Legacy single-file snapshots are best-effort and their directory should be
-gitignored. Recorded multi-file patches persist their whole pre-image in
-the private session journal before installing any file.
+gitignored. Recorded patches and supported native single-file writes retain
+their original and proposed images in the private journal before publication.
 """
 
 from __future__ import annotations
@@ -203,7 +203,7 @@ class UndoManager:
     # Reverting
     # ------------------------------------------------------------------
 
-    def undo_last(self, *, resolve_patch=None) -> UndoResult:
+    def undo_last(self, *, resolve_patch=None, resolve_single=None) -> UndoResult:
         """Revert the most recent recorded mutation and consume its snapshot.
 
         Returns:
@@ -214,7 +214,9 @@ class UndoManager:
             snapshot = self._latest_snapshot()
             if self._patches and (group := self._patches.latest()):
                 if snapshot is None or group[1] >= snapshot.stat().st_mtime_ns:
-                    return self._undo_patch(group, resolve_patch)
+                    tool = self._patches.writer_tool(group[0])
+                    resolve = resolve_patch if tool is None else resolve_single(tool) if resolve_single else None
+                    return self._undo_patch(group, resolve, tool=tool)
         except (OSError, ValueError, sqlite3.Error) as exc:
             return UndoResult(ok=False, message=f"Undo history is unavailable: {exc}")
         if snapshot is None:
@@ -269,16 +271,17 @@ class UndoManager:
         self.discard(snapshot)
         return result
 
-    def undo_patch_at(self, turn_id, *, resolve_patch, operation=None, expected=None):
+    def undo_patch_at(self, turn_id, *, resolve_tool, operation=None, expected=None):
         from wairu.sessions.turn_undo import undo_recorded_patch
 
-        if resolve_patch is None or self._patches is None:
+        if self._patches is None:
             raise ValueError("The current session does not allow local patch undo")
         return undo_recorded_patch(
-            self._patches.journal, self.workspace, turn_id, resolve_patch, operation=operation, expected=expected,
+            self._patches.journal, self.workspace, turn_id, resolve_tool=resolve_tool,
+            operation=operation, expected=expected,
         )
 
-    def _undo_patch(self, group, resolve) -> UndoResult:
+    def _undo_patch(self, group, resolve, *, tool=None) -> UndoResult:
         if resolve is None:
             return UndoResult(ok=False, message="The current session does not allow local patch undo.")
         try:
@@ -291,12 +294,16 @@ class UndoManager:
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             return UndoResult(ok=False, message=f"Patch undo failed: {exc}")
         if payload["status"] == "applied":
+            if tool:
+                action = "deleted" if plan[0].after is None else "restored"
+                return UndoResult(ok=True, tool=tool, path=str(plan[0].path), action=action,
+                                  message=f"Reverted {tool} on {plan[0].path}.")
             return UndoResult(ok=True, tool="patch_files", action="restored", message=f"Reverted patch across {len(plan)} files.")
 
         labels = {"before": "still patched", "after": "restored or untouched", "diverged": "changed since patch"}
         observed = [f"  {labels[row['state']]}: {row['path']}" for row in payload["files"]]
         return UndoResult(
-            ok=False, tool="patch_files",
+            ok=False, tool=tool or "patch_files",
             message=f"Patch undo stopped. {payload['error']}\n" + "\n".join(observed) +
                     "\nSaved reverse diff for review:",
             diff=workspace_patch_diff(plan, self.workspace),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 import time
 from pathlib import Path
@@ -18,6 +19,21 @@ from wairu.sessions.journal import (
 )
 
 PATCH_HISTORY_LIMIT = 20
+logger = logging.getLogger(__name__)
+
+
+def single_edit_undo_token(turn: str, step: int, call_id: str) -> str:
+    return contract_digest({"single_file_undo": turn, "step": step, "call": call_id})[:32]
+
+
+def record_single_edit(journal, workspace, tool, proof, image):
+    recorded = image.receipt()
+    if any(recorded[key] != proof[key] for key in ("path", "before", "after")):
+        return
+    try:
+        PatchUndo(journal, workspace).record(proof["undo_token"], (image,), tool=tool)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        logger.warning("Could not retain the native edit's undo images (%s)", type(exc).__name__)
 
 
 class PatchUndo:
@@ -30,7 +46,7 @@ class PatchUndo:
         lease_id = contract_digest({"patch_undo": self.workspace})[:32]
         return JournalWriter(self.journal, self.workspace, "", "patch_undo", lease_id).claim()
 
-    def record(self, token: str, plan: tuple[PreparedFile, ...]) -> None:
+    def record(self, token: str, plan: tuple[PreparedFile, ...], *, tool=None) -> None:
         try:
             with self.journal.transaction(write=True) as db:
                 db.execute("""CREATE TABLE IF NOT EXISTS patch_undo_groups (
@@ -45,6 +61,11 @@ class PatchUndo:
                     PRIMARY KEY(token, ordinal)
                 )""")
                 db.execute("INSERT INTO patch_undo_groups VALUES (?, ?, ?)", (token, self.workspace, time.time_ns()))
+                if tool is not None:
+                    db.execute("""CREATE TABLE IF NOT EXISTS patch_undo_writers (
+                        token TEXT PRIMARY KEY REFERENCES patch_undo_groups(token) ON DELETE CASCADE, tool TEXT NOT NULL
+                    )""")
+                    db.execute("INSERT INTO patch_undo_writers VALUES (?, ?)", (token, tool))
                 db.executemany(
                     "INSERT INTO patch_undo_images VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     ((token, seq, str(edit.path), edit.before, edit.after, edit.mode,
@@ -68,6 +89,14 @@ class PatchUndo:
                 return (row["token"], row["recorded_ns"]) if row else None
         except (FileNotFoundError, UninitializedJournal):
             return None
+
+    def writer_tool(self, token: str) -> str | None:
+        with self.journal.transaction() as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='patch_undo_writers'").fetchone():
+                return None
+            row = db.execute("""SELECT tool FROM patch_undo_writers JOIN patch_undo_groups USING(token)
+                WHERE token=? AND workspace=?""", (token, self.workspace)).fetchone()
+            return row["tool"] if row is not None else None
 
     def inverse_plan(self, token: str, resolve, *, approved=None) -> tuple[PreparedFile, ...]:
         with self.journal.transaction() as db:
@@ -104,12 +133,17 @@ class PatchUndo:
             pre, post = row["pre_image"], row["post_image"]
             before = "absent" if pre is None else byte_revision(pre)
             after = "absent" if post is None else byte_revision(post)
-            if (row["path"], before, after, row["pre_mode"], row["move_to"]) != (
-                original["path"], original["before"], original["after"], original["mode"], original.get("move_to"),
+            pre_mode = row["pre_mode"]
+            if (row["path"], before, after, row["move_to"]) != (
+                original["path"], original["before"], original["after"], original.get("move_to"),
             ):
                 raise ValueError("Saved undo images differ from the approved patch")
+            if ((pre is None and pre_mode is not None)
+                    or (pre is not None and (type(pre_mode) is not int or not 0 <= pre_mode <= 0o7777))
+                    or ("mode" in original and pre_mode != original["mode"])):
+                raise ValueError("Saved original permissions differ from the approved patch")
             mode = row["post_mode"]
-            expected = original.get("post_mode", original["mode"])
+            expected = original.get("post_mode", pre_mode)
             if ((post is None and mode is not None)
                     or (post is not None and (type(mode) is not int or not 0 <= mode <= 0o7777
                                               or (expected is not None and mode != expected)))):

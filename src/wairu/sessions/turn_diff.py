@@ -70,6 +70,7 @@ def _entry(turn, step, call, index):
     key = turn.call_key(step, call["id"])
     request, approval = turn.requests.get(key, {}), turn.approvals.get(key, {})
     effect, saved = turn.effects.get(key, {}), turn.results.get(key, {})
+    proof = effect.get("proof") or {}
     files = _approved_files(approval, request)
     outcome, states = _edit_outcome(files, request, approval, effect, saved)
     diff = (request or approval).get("diff")
@@ -83,7 +84,8 @@ def _entry(turn, step, call, index):
         "approval_sequence": turn.approval_sequences.get(key),
         "effect_sequence": turn.effect_sequences.get(key),
         "result_sequence": turn.result_sequences.get(key),
-        "recorded_patch": bool((effect.get("proof") or {}).get("patch_files")),
+        "recorded_patch": bool(proof.get("patch_files")),
+        "single_file_undo": bool(proof.get("undo_token") and outcome in {"applied", "post-image observed"}),
         "has_reviewed_diff": isinstance(diff, str),
     }, diff
 

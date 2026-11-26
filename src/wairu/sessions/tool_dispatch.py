@@ -66,6 +66,8 @@ from wairu.agent_skills import SKILL_TOOL, AgentSkills
 from wairu.credentials import DetachedReviewCredentialsError
 from wairu.plugins.line_reader import compact_line_page
 from wairu.plugins.mcp_bridge import MCPToolSource
+from wairu.plugins.patch_files import MAX_BYTES as MAX_UNDO_IMAGE_BYTES
+from wairu.plugins.patch_files import observe_write_images
 from wairu.sessions import correlation
 from wairu.sessions.coding_receipts import (
     EDITOR_HANDOFF_DIFF_LIMIT,
@@ -2018,15 +2020,36 @@ class ToolDispatcher:
         return None
 
     async def undo_last(self):
-        patch = self._local_patch_binding(self._aggregate_tools(local_only=True), self._undo_manager.workspace)
-        return await asyncio.to_thread(self._undo_manager.undo_last, resolve_patch=patch.resolve if patch else None)
+        return await asyncio.to_thread(
+            self._undo_manager.undo_last, resolve_patch=self._undo_resolver(PATCH_FILES),
+            resolve_single=self._undo_resolver,
+        )
 
     async def undo_patch_at(self, turn_id, *, operation=None, expected=None):
-        patch = self._local_patch_binding(self._aggregate_tools(local_only=True), self._undo_manager.workspace)
         return await asyncio.to_thread(
             self._undo_manager.undo_patch_at, turn_id, operation=operation, expected=expected,
-            resolve_patch=patch.resolve if patch else None,
+            resolve_tool=self._undo_resolver,
         )
+
+    def _undo_resolver(self, tool):
+        workspace = self._undo_manager.workspace
+        entries = self._aggregate_tools(local_only=True)
+        if tool == PATCH_FILES:
+            patch = self._local_patch_binding(entries, workspace)
+            return patch.resolve if patch else None
+        if (not self._is_tool_allowed(tool) or self.editor_buffer_check is not None or self.editor_handoff is not None
+                or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))):
+            return None
+        definition, source = self._resolve_tool(tool, entries)
+        if source is not None or not local_edit(definition):
+            return None
+
+        def resolve(path, *, write):
+            if not (target := mutation_target_path(tool, {"path": path}, definition=definition)):
+                raise PermissionError("The current workspace grant does not allow restoring the selected file")
+            return Path(target)
+
+        return resolve
 
     def _deferred_candidates(self, entries, max_tool_rounds, *, schema_budget):
         if (self.coding_loop and max_tool_rounds > 1 and self._is_tool_allowed(FIND_TOOLS)
@@ -4928,6 +4951,7 @@ class ToolDispatcher:
                 foreground = self._foreground_binding(tool_def, receipts, step, call)
             job_wait_until = (repeat_read or {}).get("job_wait_until")
             pure_managed_read = managed_scope and call["name"] in MANAGED_JOB_READS and not has_tool_hooks
+            capture_edit = None
             if receipts and not (
                 pure_output_read or pure_catalog_read or pure_worker_read or pure_managed_read or planning_read or repeat_read
             ):
@@ -4973,6 +4997,14 @@ class ToolDispatcher:
                     }
                     if preview is not None and preview.failed_edits is not None:
                         proof["failed_edits"] = preview.failed_edits
+                    if (receipts.step_scoped and receipts.stream_category == "coding"
+                            and proof["before"] != proof["after"] and preview is not None
+                            and preview.image_bytes is not None and preview.image_bytes <= MAX_UNDO_IMAGE_BYTES):
+                        from wairu.sessions.patch_undo import record_single_edit, single_edit_undo_token
+
+                        proof["undo_token"] = single_edit_undo_token(receipts.id, step, call["id"])
+                        capture_edit = partial(record_single_edit, receipts.journal, Path(receipts.workspace),
+                                               call["name"], proof)
                 if batch is not None:
                     token = uuid.uuid4().hex
                     proof = {"patch_files": {"token": token, "files": preview.files}}
@@ -5028,7 +5060,7 @@ class ToolDispatcher:
             # snapshot never blocks execution.
             undo_snapshot = (
                 await self._record_undo_snapshot(tool_def, execution_arguments, expected_post)
-                if tool_source is None else None
+                if tool_source is None and capture_edit is None else None
             )
             if batch is not None:
                 before_install = receipts.worker.check_patch_install if isinstance(receipts, RecordedWorkerTurn) else None
@@ -5081,6 +5113,9 @@ class ToolDispatcher:
                     exec_result = await execute_tool(tool_def, execution_arguments)
                 finally:
                     job_wait_steering.reset(token)
+            elif capture_edit is not None:
+                with observe_write_images(capture_edit):
+                    exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
             elif tool_source is None or isinstance(tool_source, MCPToolSource):
                 exec_result = await execute_tool(
                     tool_def,
@@ -5089,8 +5124,6 @@ class ToolDispatcher:
                 )
             elif isinstance(tool_source, PeerMessenger):
                 # Bind the caller to the original provider message and wire call at dispatch.
-                from functools import partial
-
                 send_peer = partial(
                     tool_source.send, self._llmcore, self._session_id, call["id"], execution_arguments,
                     expected_request_id=self._assistant_message_id, tool_name=call["name"],

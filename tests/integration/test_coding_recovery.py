@@ -1480,6 +1480,27 @@ def test_recover_edit_then_verify_once_and_replay_without_a_provider(workspace, 
     turn.load()
     assert turn.results[turn.call_key(1, "patch_file")]["result"]["result"]["recovery"] == "post_image_observed"
     assert turn.closed == payload
+    if not legacy_feedback:
+        from wairu.plugins.workspace import resolve_workspace_path
+        from wairu.sessions.turn_undo import undo_recorded_patch
+
+        def resolve(path, *, write):
+            return resolve_workspace_path(path, [str(workspace)])
+
+        target = workspace / "answer.py"
+        preview = undo_recorded_patch(turn.journal, workspace, turn.id, resolve, operation=1)
+        assert (preview["tool"], preview["state"]) == ("patch_file", "ready")
+        assert "+value = 1" in preview["diff"]
+        target.write_text("value = 3\n")
+        changed = undo_recorded_patch(
+            turn.journal, workspace, turn.id, resolve, operation=1, expected=preview["digest"],
+        )
+        assert changed["state"] == "changed" and target.read_text() == "value = 3\n"
+        target.write_text("value = 2\n")
+        applied = undo_recorded_patch(
+            turn.journal, workspace, turn.id, resolve, operation=1, expected=preview["digest"],
+        )
+        assert applied["state"] == "applied" and target.read_text() == "value = 1\n"
 
 
 @pytest.mark.parametrize("historic", ["", "revision", "forward"])

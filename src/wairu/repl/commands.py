@@ -2171,7 +2171,7 @@ class REPLCommandHandler:
         "undo",
         options=("--operation", "--apply"),
         help=(
-            "Revert the most recent file mutation, or preview an exact recorded patch\n"
+            "Revert the most recent file mutation, or preview an exact recorded edit\n"
             "/undo TURN [--operation N] [--apply DIGEST]"
         ),
     )

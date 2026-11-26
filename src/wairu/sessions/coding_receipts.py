@@ -35,6 +35,7 @@ from wairu.sessions.journal import (
 )
 from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION, valid_mcp_output
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, mutation_target_path
+from wairu.sessions.patch_undo import single_edit_undo_token
 from wairu.sessions.batch_patch import PATCH_FILES, valid_patch_manifest, valid_patch_proof
 from wairu.sessions.managed_jobs import START_MANAGED_JOB, valid_admission, valid_review
 from wairu.sessions.process_jobs import (
@@ -1224,6 +1225,20 @@ class CodingReceipts(JournalWriter):
             key = self.call_key(body.get("step"), body["call_id"])
             proof = body.get("proof")
             request = self.requests.get(key) or {}
+            if isinstance(proof, dict) and "undo_token" in proof:
+                step = body.get("step")
+                approval = self.approvals.get(key, {})
+                if (
+                    self.stream_category != "coding" or not self.step_scoped or key in self.effects
+                    or proof.keys() - {"path", "before", "after", "failed_edits", "undo_token"}
+                    or approval.get("approved") is not True
+                    or {field: proof.get(field) for field in ("path", "before", "after")} != approval.get("file")
+                    or proof["before"] == proof["after"]
+                    or proof["undo_token"] != single_edit_undo_token(self.id, step, body["call_id"])
+                    or not any(call["id"] == body["call_id"] and call["name"] in MUTATING_FILE_TOOLS
+                               for call in self.steps.get(step, {}).get("calls", ()))
+                ):
+                    raise ValueError("Single-file undo images differ from the recorded edit")
             if isinstance(proof, dict) and "patch_files" in proof:
                 patch = proof["patch_files"]
                 approval = self.approvals.get(key) or {}

@@ -60,6 +60,7 @@ class MutationPreview:
         error: Why no diff could be computed (e.g. the edit's
             ``old_string`` does not match), or ``None``.  A preview error
             does NOT block the tool; the tool will surface its own error.
+        image_bytes: Total original and proposed bytes available for undo.
     """
 
     path: str
@@ -71,6 +72,7 @@ class MutationPreview:
     failed_edits: int | None = None
     files: list[dict] | None = None
     proposed_text: str | None = field(default=None, repr=False, compare=False)
+    image_bytes: int | None = field(default=None, repr=False, compare=False)
 
 
 def mutation_target_path(
@@ -166,6 +168,7 @@ def _preview_for(tool_name: str, target: Path, arguments: dict[str, Any]) -> Mut
         return MutationPreview(path=str(target), error="target exists and is not a regular file")
 
     current: Optional[str] = None
+    data = b""
     revision = "absent"
     if exists:
         if target.stat().st_size > _MAX_PREVIEW_BYTES:
@@ -200,14 +203,16 @@ def _preview_for(tool_name: str, target: Path, arguments: dict[str, Any]) -> Mut
             path=str(target), is_creation=not exists, error=error, revision=revision
         )
 
+    proposed_bytes = proposed.encode("utf-8")
     return MutationPreview(
         path=str(target),
         is_creation=not exists,
         diff=unified_diff_text(current, proposed, str(target)),
         revision=revision,
-        proposed_revision=byte_revision(proposed.encode("utf-8")),
+        proposed_revision=byte_revision(proposed_bytes),
         failed_edits=failed_edits,
         proposed_text=proposed,
+        image_bytes=len(data) + len(proposed_bytes),
     )
 
 
