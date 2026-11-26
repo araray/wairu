@@ -47,7 +47,7 @@ def _load_turn(journal, workspace, parent, requested):
         return None
 
 
-def _outcome(turn, key):
+def recorded_shell_outcome(turn, key):
     saved = turn.results.get(key)
     if turn.approvals.get(key, {}).get("approved") is False:
         return "denied", {}
@@ -63,6 +63,12 @@ def _outcome(turn, key):
     if shell_detached("run_command", execution):
         return f"detached · job {execution['result']['job_id']}", execution
     return "exit unconfirmed" if saved["executed"] else "did not run", execution
+
+
+def recorded_shell_calls(turn):
+    """List shell calls in their stable inspection order."""
+    return [(step, call) for step, entry in sorted(turn.steps.items()) for call in entry["calls"]
+            if call["name"] == "run_command"]
 
 
 def _excerpt(text):
@@ -94,8 +100,7 @@ def checks_report(parent: str, query: str) -> str:
     turn = _load_turn(default_journal(), str(Path.cwd().resolve()), parent, requested)
     if turn is None:
         return "No recorded shell commands in this conversation."
-    checks = [(step, call) for step, entry in turn.steps.items() for call in entry["calls"]
-              if call["name"] == "run_command"]
+    checks = recorded_shell_calls(turn)
     lines = [f"Shell checks · {turn.id}"]
     if position is None and not checks:
         return "\n".join([*lines, "No shell commands in this turn."])
@@ -104,7 +109,7 @@ def checks_report(parent: str, query: str) -> str:
         if first:
             lines.append(f"{first} earlier calls. Open any call by number.")
         for number, (step, call) in enumerate(checks[first:], first + 1):
-            state, _ = _outcome(turn, turn.call_key(step, call["id"]))
+            state, _ = recorded_shell_outcome(turn, turn.call_key(step, call["id"]))
             command = " ".join(_command(call).split())
             if len(command) > 120:
                 command = command[:117] + "…"
@@ -114,7 +119,7 @@ def checks_report(parent: str, query: str) -> str:
         raise ValueError("No shell call at that number.")
     step, call = checks[position - 1]
     key = turn.call_key(step, call["id"])
-    state, execution = _outcome(turn, key)
+    state, execution = recorded_shell_outcome(turn, key)
     lines.append(f"{position} · {state}")
     lines.append(_excerpt(_command(call)))
     if sequence := turn.result_sequences.get(key):

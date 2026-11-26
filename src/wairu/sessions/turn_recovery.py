@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from contextlib import suppress
+from pathlib import Path
 
 from wairu.sessions.coding_archive import archive_provider_lines
 from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
@@ -13,6 +14,9 @@ from wairu.sessions.recorded_provider import provider_outcome_lines, provider_ou
 from wairu.sessions.recorded_throttle import throttle_retry_status
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.turn_cancellation import cancellation_requested_in
+
+_WORK_PREVIEW_LIMIT = 4
+_EDIT_FILE_PREVIEW_LIMIT = 3
 
 
 def read_turn_recovery(journal, workspace, turn_id=None, *, parent=""):
@@ -32,6 +36,8 @@ def read_turn_recovery_with_reply(journal, workspace, turn_id=None, *, parent=""
             turn = CodingReceipts(journal, workspace, turn_id, parent=parent)
             turn.load_in(db)
             snapshot = turn_recovery_in(db, turn, live=turn.claimed())
+            if work := _recorded_work(turn):
+                snapshot["recorded_work"] = work
             return snapshot, pending_saved_reply(turn, snapshot)
     except (FileNotFoundError, UninitializedJournal):
         if turn_id:
@@ -201,6 +207,68 @@ def _tool_text(value):
     return "".join(char if char.isprintable() else " " for char in value[:100])
 
 
+def _recorded_work(turn):
+    """Summarize edit post-images and shell exits without showing private tool inputs."""
+    from wairu.sessions.tool_outcomes import shell_exit_details
+    from wairu.sessions.turn_checks import recorded_shell_calls, recorded_shell_outcome
+    from wairu.sessions.turn_diff import turn_edit_entries
+
+    edits, checks = turn_edit_entries(turn), recorded_shell_calls(turn)
+    if not (edits or checks):
+        return None
+    workspace = Path(turn.workspace)
+    edit_rows = []
+    for edit, _ in edits[-_WORK_PREVIEW_LIMIT:]:
+        files = []
+        for file in edit["files"][:_EDIT_FILE_PREVIEW_LIMIT]:
+            path = Path(file["path"])
+            name = path.relative_to(workspace).as_posix() if path.is_relative_to(workspace) else file["path"]
+            files.append({"path": _tool_text(name), "state": file["state"]})
+        edit_rows.append({
+            **{field: edit[field] for field in ("operation", "step", "state", "effect_sequence", "result_sequence")},
+            "files": files, "file_count": len(edit["files"]),
+        })
+    check_rows = []
+    for number, (step, call) in enumerate(checks[-_WORK_PREVIEW_LIMIT:], max(1, len(checks) - _WORK_PREVIEW_LIMIT + 1)):
+        key = turn.call_key(step, call["id"])
+        state, execution = recorded_shell_outcome(turn, key)
+        check_rows.append({
+            "number": number, "step": step, "state": state,
+            "effect_sequence": turn.effect_sequences.get(key), "result_sequence": turn.result_sequences.get(key),
+            **shell_exit_details("run_command", execution),
+        })
+    return {"edit_count": len(edits), "check_count": len(checks), "edits": edit_rows, "checks": check_rows}
+
+
+def _recorded_work_lines(work, turn_id, surface):
+    lines = ["Recorded edits and checks"]
+    for label, rows, count, ordinal in (
+        ("Edit", work["edits"], work["edit_count"], "operation"),
+        ("Check", work["checks"], work["check_count"], "number"),
+    ):
+        for row in rows:
+            line = f"{label} {row[ordinal]} · {row['state']} · step {row['step'] + 1}"
+            if result := row["result_sequence"]:
+                line += f" · result #{result}"
+            elif effect := row["effect_sequence"]:
+                line += f" · effect #{effect}"
+            lines.append(line)
+            for file in row.get("files", ()):
+                lines.append(f"  {file['path']} · {file['state']}")
+            if extra := row.get("file_count", 0) - len(row.get("files", ())):
+                lines.append(f"  {extra:,} more file(s)")
+        if earlier := count - len(rows):
+            lines.append(f"{earlier:,} earlier {label.lower()} operation(s)")
+    commands = []
+    if surface in {"owner", "picker", "cli"} and work["edits"]:
+        commands.append(f"{'wairu turn diff' if surface == 'cli' else '/diff'} {turn_id}")
+    if surface in {"owner", "picker"} and work["checks"]:
+        commands.append(f"/tools checks {turn_id}")
+    if commands:
+        lines.append("Details · " + " · ".join(commands))
+    return lines
+
+
 def recorded_route_row(route: dict[str, str]) -> tuple[str, str]:
     if pool := route.get("pool"):
         return "Recorded pool", _tool_text(pool)
@@ -263,6 +331,8 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
                 lines.append(f"/resolve-mcp {ident} {row['sequence']} {at} RESULT.json")
     if settled := snapshot.get("settled_tools"):
         lines.append(f"Settled tool results · {settled:,}")
+    if work := snapshot.get("recorded_work"):
+        lines.extend(_recorded_work_lines(work, ident, surface))
     if context := snapshot.get("context"):
         lines.append(f"Context {context['state']} · step {context['step'] + 1} · receipt #{context['sequence']}")
     if blocked := snapshot.get("blocked"):

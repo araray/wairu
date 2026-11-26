@@ -2600,6 +2600,58 @@ def _recorded_avui_terminal(workspace, monkeypatch):
     return terminal
 
 
+def test_avui_recovery_shows_the_committed_edit_and_failed_verifier(workspace, monkeypatch):
+    terminal = _recorded_avui_terminal(workspace, monkeypatch)
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(workspace))
+    (workspace / "shell-nonzero").touch()
+    with (workspace / "verify.py").open("a") as script:
+        script.write("\nraise SystemExit(7)\n")
+    command = ["run", "--engine", "lite", "--no-tui", "--record-turns", "--session", "owner"]
+    process, marker, output = _start(workspace, command, crash="provider-verifier", initial=True)
+    try:
+        turn = _eventually(process, output, lambda: _pending(workspace))
+        [pending] = turn.status()["pending_approvals"]
+        _command(["turn", "decide", turn.id, pending["request_id"], "allow",
+                  "--session", "owner", "--at", str(pending["sequence"])])
+        _eventually(process, output, marker.is_set)
+    finally:
+        _stop(process, output)
+
+    turn.load()
+    cursor = turn.tail
+    snapshot = _command(["turn", "recovery", turn.id, "--json"])
+    [edit], [check] = snapshot["recorded_work"]["edits"], snapshot["recorded_work"]["checks"]
+    assert snapshot["phase"] == "provider" and snapshot["through_seq"] == cursor
+    assert edit["state"] == "applied" and edit["files"] == [{"path": "answer.py", "state": "post-image confirmed"}]
+    assert check["state"] == "exit 7" and check["exit_code"] == 7 and check["timed_out"] is False
+    assert edit["result_sequence"] == turn.result_sequences[turn.call_key(1, "patch_file")]
+    assert check["result_sequence"] == turn.result_sequences[turn.call_key(2, "run_command")]
+    assert all(private not in json.dumps(snapshot) for private in ("verify.py", "file checked", "value = 2"))
+
+    with terminal("recovery-work.log", "--session", "owner", "--record-turns") as peer:
+        peer.terminal(b"Enter sends")
+        peer.send(b"/recovery pick\r")
+        peer.terminal(b"answer.py \xc2\xb7 post-image confirmed")
+        peer.terminal(b"Check 1 \xc2\xb7 exit 7")
+        peer.send(b"\r")
+        peer.terminal(b"Authorize one resend")
+        peer.send(b"\x1b")
+        peer.terminal(b"Review provider resend")
+        peer.send(b"\x1b")
+        peer.terminal(b"Enter sends")
+        peer.send(b"/quit\r")
+        assert peer.process.wait(timeout=10) == 0
+    turn.load()
+    assert turn.tail == cursor and (workspace / "requests").read_text().splitlines() == ["request"] * 4
+
+    _command(["turn", "retry-provider", turn.id, "--at", str(cursor)])
+    assert "Verifier exited with code 7." in _complete(workspace, ["run", "--no-tui", "--resume-turn", turn.id])
+    assert (workspace / "answer.py").read_text() == "value = 2\n"
+    assert (workspace / "checks").read_text().splitlines() == ["file checked"]
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+
+
 @pytest.mark.parametrize("cut", ["", "turn.closed"], ids=["live", "hard-stop"])
 def test_avui_tool_stall_pauses_followups_at_turn_settlement(workspace, monkeypatch, cut):
     from wairu.sessions.followups import ConversationFollowups

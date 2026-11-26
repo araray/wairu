@@ -877,6 +877,12 @@ holds alongside the available workspace balance. `/status` shows the current
 recovery phase. Use `wairu turn recovery TURN_ID --json` for the same local
 report in scripts, including on recorded headless turns.
 
+Recovery shows recent recorded edits and shell checks with their journal
+receipts. A file's confirmed post-image describes the saved edit result.
+Shell checks show an exit code, timeout, or unconfirmed outcome as recorded.
+Use `/diff TURN_ID` and `/tools checks TURN_ID` to inspect the underlying
+diffs and command output.
+
 In AVUI, `/recovery pick` opens the report with actions for the current turn.
 **Review provider resend** opens the authorization for the displayed request.
 **Resume saved turn** reopens the turn and checks for a saved reply first.

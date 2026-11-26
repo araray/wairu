@@ -477,6 +477,9 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 expected_ids = ["wire/id"] * 3 if Path("reuse-ids").exists() else names
                 assert [m.tool_call_id for m in feedback] == expected_ids
                 assert "file checked" in last.content
+                if crash == "provider-verifier":
+                    reached.set()
+                    await asyncio.Event().wait()
                 if Path("shell-timeout").exists():
                     assert "Exit code: -1" in last.content and "Command timed out" in last.content
                     return {"message": {"role": "assistant", "content": "Verifier timed out."}}
