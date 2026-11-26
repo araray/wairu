@@ -175,3 +175,74 @@ def test_avui_search_panel_keeps_the_prompt_and_adds_multiple_verified_excerpts(
         digest = hashlib.sha256(code.encode()).hexdigest()
         assert prompt.count(f'Search excerpt from "{name}" lines 1-1 (sha256:{digest})') == 1
         assert code in prompt
+
+
+async def test_avui_search_pins_a_retained_keyword_generation_until_scope_changes(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    pytest.importorskip("semantiscan.retrieval.keyword_snapshot")
+    import asyncio
+
+    from avui.backend import HeadlessBackend, HeadlessConfig
+    from avui.core import Size
+    from avui.runtime import EventEmitter, VirtualClock
+
+    from tests.unit.test_avui_app import ReviewSession, wait_for
+    from wairu.sessions.code_index_job import prepare_index_request, run_index_build
+    from wairu.tui.avui_app import WairuAvui
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "old.py").write_text("# checkout payment revision stable evidence\n")
+    request = prepare_index_request(None, keyword_only=True)
+    older = await run_index_build(request)
+    (tmp_path / "new.py").write_text("# checkout payment revision new evidence\n")
+    newer = await run_index_build(request)
+    assert older["status"] == newer["status"] == "success"
+
+    backend = HeadlessBackend(HeadlessConfig(Size(110, 28)))
+    host = WairuAvui(ReviewSession(), backend)
+    run = asyncio.create_task(host.run())
+    emitter = EventEmitter(lambda: 1, VirtualClock(), "code-search-test")
+
+    def key(chord):
+        backend.push_event(emitter.emit("input.key.pressed", {"key": chord, "repeat": False}))
+
+    try:
+        await wait_for(lambda: host.composer.mounted)
+        host.composer.set_text("Check this evidence.")
+        key("Ctrl+F")
+        await wait_for(lambda: host.code_search is not None)
+        view = host.code_search
+        await wait_for(lambda: view.tree.focused_widget is view.query)
+        key("F2")
+        await wait_for(lambda: view.index_choices is not None and view.pending is None)
+        assert [scope[1] for _, scope in view.index_choices[1:]] == [newer["generation"], older["generation"]]
+        key("Down")
+        key("Down")
+        key("Enter")
+        await wait_for(lambda: view.keyword_scope == ("default", older["generation"]))
+        for query in ("checkout payment", "revision evidence"):
+            key("Ctrl+F")
+            await wait_for(lambda: view.tree.focused_widget is view.query)
+            view.query.set_value(query)
+            key("Enter")
+            await wait_for(lambda: view.report and view.report["query"] == query)
+            assert view.report["generation"] == older["generation"]
+            assert [hit["file_path"] for hit in view.hits] == ["old.py"]
+        backend.push_event(emitter.emit("input.text", {"text": " "}))
+        await wait_for(lambda: len(view.added) == 1)
+        key("F2")
+        await wait_for(lambda: view.index_choices is not None and view.pending is None)
+        key("Home")
+        key("Enter")
+        await wait_for(lambda: view.keyword_scope is None)
+        view.query.set_value("checkout payment")
+        key("Enter")
+        await wait_for(lambda: view.report and view.report["generation"] == newer["generation"])
+        assert {hit["file_path"] for hit in view.hits} == {"new.py", "old.py"}
+        key("Esc")
+        await wait_for(lambda: host.code_search is None)
+        assert host.composer.value.startswith('Check this evidence.\n\nSearch excerpt from "old.py"')
+    finally:
+        host.app.stop(reason="test complete")
+        await run

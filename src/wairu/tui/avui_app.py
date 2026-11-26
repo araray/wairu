@@ -1485,7 +1485,7 @@ class WairuAvui:
             self.notices.announce("Quote added to draft · Enter sends")
 
     def _open_code_search(self):
-        from wairu.repl.code_search import search_workspace
+        from wairu.repl.code_search import search_workspace, workspace_keyword_indexes
         from wairu.tui.code_search import CodeSearchView
 
         if self._closing or self._inspection_open() or self.composer.submission_pending or self.composer.editor_active:
@@ -1495,7 +1495,8 @@ class WairuAvui:
             return
         try:
             view = CodeSearchView(None, self._draft_files(), self._close_code_search,
-                                  search=partial(search_workspace, self.session), add_quote=self._append_code_search_quote)
+                                  search=partial(search_workspace, self.session), add_quote=self._append_code_search_quote,
+                                  indexes=partial(workspace_keyword_indexes, self.session))
             self._mount_view(view, view.query)
         except (OSError, ValueError) as exc:
             self.notices.waiting(str(exc))
@@ -2081,6 +2082,13 @@ class WairuAvui:
         if self.side_chat is not None:
             return
         if key == "F2":
+            if self.code_search is not None and self.code_search.indexes is not None:
+                context.mark_handled()
+                context.prevent_default()
+                context.stop_propagation()
+                if not context.event.payload.get("repeat"):
+                    asyncio.get_running_loop().call_soon(self.code_search.choose_index)
+                return
             roster = self.swarm_roster
             scope = self._active_swarm_scope() if self.surface.tree.focused_widget is self.composer else None
             if roster is not None or scope is not None:

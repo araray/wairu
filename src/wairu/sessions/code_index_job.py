@@ -358,6 +358,12 @@ def run_index_list(
     return index.list_generations(collection or settings.get("collection", "default"), before=before, limit=limit)
 
 
+def run_keyword_index_list(config: str | Path | None, *, before: int | None = None) -> dict:
+    _, _, settings = _profile(config)
+    index = WorkspaceCodeIndex(*settings["_workspace_scope"])
+    return index.list_keyword_generations(default_journal(), before=before)
+
+
 async def run_index_prune(
     config: str | Path | None,
     *,

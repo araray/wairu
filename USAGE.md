@@ -7192,6 +7192,14 @@ Enter runs the query. In the results, Space verifies and appends the selected
 excerpt. Use Ctrl+F again to refine the query or Esc to return to the prompt.
 You can also open the search panel with `/search` on its own.
 
+Press **F2** inside the panel to browse published keyword indexes across
+collections in this checkout. Select an active or retained generation to pin
+subsequent queries to that snapshot. These queries use local keyword ranking
+and take the search text literally. Press F2 again and choose **Default
+workspace search** to restore automatic strategy selection and query options.
+You can add verified excerpts from several searches before returning to the
+draft.
+
 Use `/search parse_request` to find a live identifier in the current workspace.
 Use `/search --strategy lexical 'retry after (timeout)'` to find that exact text
 in current files, including unindexed edits. Quote phrases to preserve spacing

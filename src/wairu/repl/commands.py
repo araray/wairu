@@ -1833,7 +1833,8 @@ class REPLCommandHandler:
         return True
 
     @command("search", options=("--collection", "--generation", "--strategy", "--top"),
-             help="Search verified workspace code. /search QUERY [--strategy STRATEGY] [--collection NAME] [--generation ID] [--top N]")
+             help=("Search verified workspace code. /search QUERY [--strategy STRATEGY] [--collection NAME] "
+                   "[--generation ID] [--top N]\nOpen /search in AVUI to browse keyword indexes with F2."))
     async def _cmd_search(self, args: str) -> bool:
         from wairu.repl.code_search import format_workspace_search, search_workspace
 

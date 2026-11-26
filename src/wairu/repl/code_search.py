@@ -9,7 +9,7 @@ from contextlib import nullcontext
 
 from wairu.plugins.code_dependencies import parse_dependency_query
 from wairu.plugins.code_index import is_code_identifier
-from wairu.sessions.code_index_job import run_index_list, run_index_search
+from wairu.sessions.code_index_job import run_index_list, run_index_search, run_keyword_index_list
 from wairu.sessions.tool_routes import provider_tool_scope
 
 SEARCH_STRATEGIES = ("lexical", "dependency", "sparse", "dense", "hybrid", "auto")
@@ -49,7 +49,14 @@ async def list_workspace_indexes(session, args):
     return "\n".join(lines)
 
 
-async def search_workspace(session, args):
+async def workspace_keyword_indexes(session, before):
+    return await asyncio.to_thread(run_keyword_index_list, getattr(session, "config_path", None), before=before)
+
+
+async def search_workspace(session, args, *, keyword_scope=None):
+    if keyword_scope is not None:
+        collection, generation = keyword_scope
+        return await _search_workspace(session, args, collection, generation, "sparse", 12)
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
     parser.add_argument("query", nargs="*")
     parser.add_argument("--strategy", choices=SEARCH_STRATEGIES)
@@ -69,11 +76,15 @@ async def search_workspace(session, args):
             strategy = "auto"
         else:
             strategy = "dependency" if parse_dependency_query(query) is not None else "sparse"
+    return await _search_workspace(session, query, flags.collection, flags.generation, strategy or "", flags.top_k)
+
+
+async def _search_workspace(session, query, collection, generation, strategy, top_k):
     budgeted = bool(getattr(session, "_recorded_budget", None))
     with provider_tool_scope(None, guarded=True) if budgeted else nullcontext():
         return await run_index_search(
-            getattr(session, "config_path", None), query, collection=flags.collection, strategy=strategy or "",
-            top_k=flags.top_k, generation=flags.generation,
+            getattr(session, "config_path", None), query, collection=collection, strategy=strategy,
+            top_k=top_k, generation=generation,
         )
 
 
