@@ -4441,6 +4441,11 @@ the same workspace budget. Side messages stay in memory until you close the pane
 - `/new` opens an empty conversation in the same terminal. It keeps the
   current provider, model, effort, engine and persona. The previous
   conversation and any parked turn can still be reopened.
+- `/rewind [TURN] [--name NAME]` opens a new branch immediately after a settled
+  reply in the current recorded conversation. In AVUI, run `/rewind`, highlight
+  a turn to preview its prompt and reply, then press Enter. The classic terminal
+  offers a numbered list. The original conversation stays in `/sessions`. Files
+  and other tool effects stay as they are. Use `/undo` to review a file reversal.
 - `/title [TEXT]` shows or sets the workspace-local title. `/rename TEXT`
   also sets it. Recorded session browsing and search use the current title.
 - `/export-md [PATH]` writes the visible conversation to a new private

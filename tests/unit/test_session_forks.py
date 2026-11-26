@@ -1,10 +1,12 @@
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 
-from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal
 from wairu.sessions import session_forks
+from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal
 
 
 @pytest.mark.asyncio
@@ -50,3 +52,35 @@ async def test_repeated_cancellation_keeps_the_reserved_copy_lease(tmp_path, mon
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 5)
     assert [row["kind"] for row in journal.replay(workspace, session_forks.FORK_CATEGORY, writer.id)] == ["fork.reserved"]
+
+
+@pytest.mark.asyncio
+async def test_cold_rewind_launch_uses_its_recorded_spending_guard(tmp_path, monkeypatch):
+    from wairu.cli.commands import run
+    from wairu.exceptions import ConfigurationError
+    from wairu.sessions import journal as journal_module
+
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = str(tmp_path)
+    parent = str(uuid4())
+    binding = {"session_id": parent, "rewind_guard": {"budget": "workspace-budget", "pool": "review-pool"}}
+    writer = JournalWriter(journal, workspace, parent, session_forks.FORK_CATEGORY, parent)
+    with writer.claim():
+        await writer.record("reserve", "fork.reserved", binding)
+        await writer.record("publish", "fork.completed", binding)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(journal_module, "default_journal", lambda: journal)
+    session = SimpleNamespace(initialize=AsyncMock(), run=AsyncMock(), cleanup=AsyncMock(),
+                              fresh_conversation=None, session_selection=None)
+    captured = []
+    monkeypatch.setattr(run, "REPLSession", lambda **kwargs: captured.append(kwargs) or session)
+    options = {"config": None, "provider": None, "model": None, "session_id": parent,
+               "enable_tui": False, "early_config": {}}
+    await run._run_interactive(**options)
+    assert captured[0]["budget"] == "workspace-budget" and captured[0]["pool"] == "review-pool"
+    assert captured[0]["record_turns"] and captured[0]["engine"] == "lite"
+    with pytest.raises(ConfigurationError, match="recorded budget"):
+        await run._run_interactive(**options, budget="another-budget")
+    with pytest.raises(ConfigurationError, match="without route overrides"):
+        await run._run_interactive(**{**options, "provider": "deepseek"})
+    assert len(captured) == 1

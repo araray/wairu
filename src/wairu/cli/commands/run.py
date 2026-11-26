@@ -268,7 +268,7 @@ async def _run_conversations(**options) -> None:
         while True:
             selection = await _run_interactive(**options, provider_keys=provider_keys)
             if isinstance(selection, FreshConversation):
-                options.update(session_id=None, resume_turn=None, fresh=selection)
+                options.update(session_id=selection.target_session, resume_turn=None, fresh=selection)
                 continue
             if not isinstance(selection, SessionSelection):
                 return
@@ -324,6 +324,20 @@ async def _run_interactive(
         provider, model, persona, engine = fresh.provider, fresh.model, fresh.persona, fresh.engine
         record_turns, budget, pool = fresh.record_turns, fresh.budget, fresh.pool
         launch_effort = None
+    elif session_id is not None and resume_turn is None:
+        from wairu.sessions.journal import default_journal
+        from wairu.sessions.session_forks import read_rewind_guard
+
+        guard = await asyncio.to_thread(read_rewind_guard, default_journal(), str(Path.cwd().resolve()), session_id)
+        if guard is not None:
+            if (budget is not None and budget != guard["budget"]) or (pool is not None and pool != guard["pool"]):
+                raise ConfigurationError("Open this branch under its recorded budget and provider pool.")
+            budget, pool = guard["budget"], guard["pool"]
+            if engine is not None and normalize_engine(engine) != "lite":
+                raise ConfigurationError("Open this guarded branch in recorded Lite.")
+            if pool is not None and any(value is not None for value in (provider, model, launch_effort)):
+                raise ConfigurationError("Open this guarded branch without route overrides.")
+            engine, record_turns = "lite", True
 
     explicit_launch_route = provider is not None or model is not None or launch_effort is not None
     receipts = None
@@ -481,7 +495,8 @@ async def _run_interactive(
             if startup_notice:
                 av.system(escape(startup_notice))
             if fresh is not None:
-                report = f"Started a fresh conversation. Previous session {fresh.previous_session} is saved."
+                action = "Opened the rewound branch." if fresh.target_session else "Started a fresh conversation."
+                report = f"{action} Previous session {fresh.previous_session} is saved."
                 if fresh.pending_turn is not None:
                     report += f" Pending turn {fresh.pending_turn} remains with that session."
                 av.system(escape(report))

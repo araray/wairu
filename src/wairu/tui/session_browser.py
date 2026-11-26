@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+from uuid import uuid4
 
 from avui.core import Visibility
 from avui.layout import Length
@@ -19,6 +20,7 @@ from avui.widgets import (
     TextWrap,
 )
 
+from wairu.repl.rewind import REWIND_EFFECTS, turn_label, turn_preview
 from wairu.sessions.session_history import browse_sessions, select_session, show_session
 
 _PAGE_SIZE = 12
@@ -28,8 +30,8 @@ _BROWSER_TRACKS = [Length.cells(1), Length.fill(), Length.cells(5), Length.cells
 
 
 class _SessionList(ListView):
-    def __init__(self, activate, preview):
-        super().__init__(WidgetConfig("session-history-list", tab_index=1))
+    def __init__(self, activate, preview, identifier="session-history-list"):
+        super().__init__(WidgetConfig(identifier, tab_index=1))
         self.set_selection_mode(ListSelectionMode.NONE)
         self.activate = activate
         self.preview = preview
@@ -53,6 +55,70 @@ class _SessionList(ListView):
         if moved:
             self.preview(self.cursor_key)
         return moved
+
+
+class RewindBrowser(Stack):
+    def __init__(self, rewind, page, close, reopen):
+        self.rewind, self.close, self.reopen = rewind, close, reopen
+        self.pages, self.index = [page], 0
+        self.rows = {}
+        self.task = None
+        self.requests = {}
+        self.heading = Label("")
+        self.list = _SessionList(self._activate, self._preview, "rewind-turns")
+        self.detail = TextView(WidgetConfig("rewind-preview", focusable=True, tab_index=2))
+        self.detail.set_wrap(TextWrap.WORD)
+        self.hint = Label("Enter branches after the selected reply · Esc returns to chat")
+        super().__init__(self.heading, Label(REWIND_EFFECTS), self.list, self.detail, self.hint, id="rewind-history")
+        self.set_tracks([Length.cells(1), Length.cells(2), Length.fill(), Length.fill(), Length.cells(1)])
+        self._display()
+
+    def _display(self):
+        page = self.pages[self.index]
+        self.heading.set_text(f"Rewind conversation · page {self.index + 1}")
+        self.rows = {row["turn_id"]: row for row in reversed(page["turns"])}
+        rows = [{"id": key, "label": turn_label(row)} for key, row in self.rows.items()]
+        if page["next_cursor"]:
+            rows.append({"id": "older", "label": "Older turns"})
+        if self.index:
+            rows.append({"id": "newer", "label": "Newer turns"})
+        self.list.model.replace_all(rows)
+        self.list.move_cursor_edge(False)
+        self._preview(self.list.cursor_key)
+
+    def _preview(self, key):
+        row = self.rows.get(key)
+        self.detail.set_text(turn_preview(row) if row else "Enter loads this page.")
+        self.detail.scroll_to_line(0)
+
+    def _activate(self, key):
+        if self.task is not None and not self.task.done():
+            return False
+        self.task = asyncio.create_task(self._choose(key))
+        return True
+
+    async def _choose(self, key):
+        try:
+            if key in ("older", "newer"):
+                if key == "older" and self.index + 1 == len(self.pages):
+                    self.pages.append(await self.rewind.page(self.pages[self.index]["next_cursor"]))
+                self.index += 1 if key == "older" else -1
+                self._display()
+                return
+            self.hint.set_text("Opening the verified history…")
+            await self.rewind.open(key, self.requests.setdefault(key, uuid4()))
+            self.reopen()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.hint.set_text(str(exc))
+
+    def back(self):
+        if self.task is None or self.task.done():
+            self.close(self)
+
+    async def shutdown(self):
+        if self.task is not None:
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
 
 
 class SessionBrowser(Stack):

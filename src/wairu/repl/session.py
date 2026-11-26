@@ -94,7 +94,7 @@ console = Console()
 
 @dataclass(frozen=True)
 class FreshConversation:
-    """Interactive settings to carry into a new, empty conversation."""
+    """Interactive settings to carry into a new conversation or a branch."""
 
     provider: str | None
     model: str | None
@@ -110,6 +110,7 @@ class FreshConversation:
     pool: str | None
     previous_session: str
     pending_turn: str | None
+    target_session: str | None = None
 
 
 class _UnavailableReply(str):
@@ -858,7 +859,7 @@ class REPLSession:
         self.check_conversation_switch()
         self.session_selection = selection
 
-    async def start_fresh_conversation(self) -> str | None:
+    async def start_fresh_conversation(self, *, target_session: str | None = None) -> str | None:
         """Save this conversation and request a new one from the local terminal launcher."""
         pending = await self._pending_recorded_turn() if self._record_coding_turns else None
         if not await self._save_session():
@@ -878,6 +879,7 @@ class REPLSession:
             pool=self.recorded_pool_name,
             previous_session=self.session_id,
             pending_turn=pending,
+            target_session=target_session,
         )
         return pending
 

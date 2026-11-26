@@ -90,7 +90,7 @@ def test_fork_replays_earlier_native_history_and_recovers_publication(tmp_path, 
             assert any(event["body"].get("fork_boundary") for event in events)
             peer.send(later.encode() + b"\r")
             peer.terminal(later_reply.encode())
-            peer.terminal(b"turn 2")
+            peer.terminal(b"COMPLETE]")
 
             peer.send(f'/fork {first} --name "Preferred branch"\r'.encode())
             peer.terminal(b"Conversation fork")
@@ -144,8 +144,11 @@ app()
             guidance.write_text(new_guidance)
             file.write_text("New working copy text.\n")
             count = len(script.requests)
-            peer.send(b"/sessions Preferred branch\r")
-            peer.terminal(b"Forked from source")
+            peer.send(b'/rewind --name "Preferred branch"\r')
+            peer.terminal(b"Rewind conversation")
+            peer.terminal(b"Enter branches after the selected reply")
+            peer.send(b"\x1b[B")
+            peer.terminal(b"original evidence is settled.")
             peer.send(b"\r")
             peer.terminal(initial_reply.encode())
             peer.terminal(b"Enter sends")
@@ -157,7 +160,11 @@ app()
 
         assert file.read_text() == "New working copy text.\n"
         assert cli("session", "show", "source")["settled_turns"] == 2
-        child = cli("session", "show", ident)
+        branches = cli("session", "search", "Preferred branch")["sessions"]
+        [rewound] = [row for row in branches if row["session_id"] != ident]
+        assert rewound["source_turn_id"] == first and rewound["state"] == "settled"
+        assert cli("session", "show", ident)["state"] == "forked"
+        child = cli("session", "show", rewound["session_id"])
         assert child["settled_turns"] == 1 and child["source_parent"] == "source"
         assert script.calls == ["read", "read-result", "later", "branch"] and not script.failures
         source_file = store / "source.json"

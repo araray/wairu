@@ -182,7 +182,20 @@ async def validate_session_fork(journal, workspace, session_id, client):
     return True
 
 
-async def fork_conversation(client, journal, workspace, turn_id, name=None) -> dict:
+def read_rewind_guard(journal, workspace, session_id):
+    binding, _ = _read_branch(journal, workspace, session_id)
+    guard = (binding or {}).get("rewind_guard")
+    if guard is not None and (
+        not isinstance(guard, dict) or set(guard) != {"budget", "pool"}
+        or not isinstance(guard["budget"], str) or not guard["budget"]
+        or (guard["pool"] is not None and (not isinstance(guard["pool"], str) or not guard["pool"]))
+    ):
+        raise ValueError("Invalid recorded spending guard")
+    return guard
+
+
+async def fork_conversation(client, journal, workspace, turn_id, name=None, *,
+                            source_parent=None, rewind_id: UUID | None = None, rewind_guard=None) -> dict:
     """Reuse one durable reservation for the source turn and chosen fork name."""
     from llmcore.exceptions import SessionNotFoundError
 
@@ -191,6 +204,8 @@ async def fork_conversation(client, journal, workspace, turn_id, name=None) -> d
     if not turn.interactive or not turn.closed or turn.archived:
         raise ValueError("Choose a settled interactive turn in this workspace")
     parent = turn.opened["parent_session"]
+    if source_parent is not None and parent != source_parent:
+        raise ValueError("Choose a settled turn from the current conversation")
     name = f"Fork of {parent} · {turn.id[:8]}" if name is None else name.strip()
     if not 1 <= len(name) <= 160 or not name.isprintable():
         raise ValueError("Fork names must contain 1 to 160 printable characters")
@@ -199,17 +214,22 @@ async def fork_conversation(client, journal, workspace, turn_id, name=None) -> d
         raise ValueError("This llmcore build lacks reserved conversation forks")
     _require_local_instructions(client)
     storage = storage_binding(client)
-    ident = str(uuid5(NAMESPACE_URL, contract_digest({
+    identity = {
         "kind": FORK_CATEGORY, "journal": str(journal.path.resolve()), "workspace": workspace,
         "turn": turn.id, "name": name,
-    })))
+    }
+    if rewind_id is not None:
+        identity["rewind"] = str(rewind_id)
+    ident = str(uuid5(NAMESPACE_URL, contract_digest(identity)))
     writer = JournalWriter(journal, workspace, ident, FORK_CATEGORY, ident)
     with writer.claim(wait_seconds=2):
         binding, published = await asyncio.to_thread(_read_branch, journal, workspace, ident)
         if binding is not None and binding["storage"] != storage:
             raise ValueError("Repeat the fork with its original llmcore session store")
+        if binding is not None and binding.get("rewind_guard") != rewind_guard:
+            raise ValueError("Repeat the rewind under its original spending guard")
         if published:
-            await _verify_child(client, binding, allow_appended=True)
+            await _verify_child(client, binding, allow_appended=rewind_id is None)
             return {**binding, "reused": True}
 
         prefix = None
@@ -222,6 +242,8 @@ async def fork_conversation(client, journal, workspace, turn_id, name=None) -> d
                 "source": history_receipt(prefix, exclude_tokens=True),
                 "messages": len(copied), "digest": content_digest(copied),
             }
+            if rewind_guard is not None:
+                binding["rewind_guard"] = rewind_guard
             await writer.record("reserve", "fork.reserved", binding)
         else:
             writer.tail = 1

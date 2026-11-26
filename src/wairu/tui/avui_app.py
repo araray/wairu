@@ -198,6 +198,7 @@ class WairuAvui:
         self.task_browser = None
         self.swarm_comparison = None
         self.session_browser = None
+        self.rewind_view = None
         self.settings_view = None
         self.recovery_view = None
         self.council_retry_view = None
@@ -772,6 +773,19 @@ class WairuAvui:
         elif token == "resume-turn" and self._staged_images():
             done(False, "Clear staged images with /image clear before reopening this turn.")
             return
+        elif token == "rewind":
+            from wairu.repl.rewind import parse_rewind
+
+            if self._inspection_open() or self._queue_busy() or (self.inspection is not None and not self.inspection.done()):
+                done(False, "Finish the current operation before rewinding")
+                return
+            parts = command.split(maxsplit=1)
+            try:
+                turn, name = parse_rewind(parts[1] if len(parts) == 2 else "")
+            except ValueError as exc:
+                done(False, str(exc))
+                return
+            self.turn = asyncio.create_task(self._process(draft) if turn else self._open_rewind(name))
         elif token == "sessions" or command.casefold() == "/resume":
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
@@ -1242,7 +1256,7 @@ class WairuAvui:
                                                 self.trace_browser, self.turn_diff_view, self.question_inbox,
                                                 self.swarm_board, self.job_output, self.managed_jobs, self.session_browser,
                                                 self.route_picker, self.side_chat, self.tower_batches, self.task_browser,
-                                                self.settings_view, self.recovery_view, self.council_retry_view,
+                                                self.settings_view, self.recovery_view, self.council_retry_view, self.rewind_view,
                                                 self.swarm_launch_view, self.swarm_comparison))
 
     def _draft_files(self):
@@ -1414,6 +1428,29 @@ class WairuAvui:
         if self.session_browser is not None and not self._closing:
             self.session.select_conversation(selection)
             self.app.stop(reason="open recorded session")
+
+    async def _open_rewind(self, name):
+        from wairu.repl.rewind import ConversationRewind
+        from wairu.tui.session_browser import RewindBrowser
+
+        try:
+            rewind = ConversationRewind(self.session, name)
+            page = await rewind.page()
+            if not self._closing:
+                view = RewindBrowser(rewind, page, self._close_rewind, self._open_rewound_session)
+                self._mount_view(view, view.list)
+                self.rewind_view = view
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.error(str(exc))
+
+    def _close_rewind(self, view):
+        if self.rewind_view is view and self.surface.tree is not None:
+            self.rewind_view = None
+            self._unmount_view(view)
+
+    def _open_rewound_session(self):
+        if not self._closing:
+            self.app.stop(reason="rewind conversation")
 
     async def _open_settings(self, args):
         from wairu.repl.settings import inspect_settings
@@ -1664,7 +1701,7 @@ class WairuAvui:
                 return
         elif key in ("Tab", "Esc", "Escape"):
             self._cancel_prediction()
-        if key in ("Esc", "Escape") and (view := self.recovery_view or self.council_retry_view) is not None:
+        if key in ("Esc", "Escape") and (view := self.recovery_view or self.council_retry_view or self.rewind_view) is not None:
             context.mark_handled()
             context.prevent_default()
             context.stop_propagation()
@@ -2685,6 +2722,7 @@ class WairuAvui:
             and self.route_picker is None
             and self.question_inbox is None
             and self.session_browser is None
+            and self.rewind_view is None
             and not self.composer.editor_active
             and not self._ready_followup()
             and not self._queue_busy()
@@ -2940,6 +2978,8 @@ class WairuAvui:
                 await self.task_browser.shutdown()
             if self.recovery_view is not None:
                 await self.recovery_view.shutdown()
+            if self.rewind_view is not None:
+                await self.rewind_view.shutdown()
             if self.member_actions:
                 await asyncio.gather(*self.member_actions, return_exceptions=True)
             self.session.attach_ui(None)

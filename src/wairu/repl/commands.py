@@ -1356,6 +1356,47 @@ class REPLCommandHandler:
             console.print(f"Conversation fork {result['session_id']} · {result['name']}", markup=False)
         return True
 
+    @command("rewind", options=("--name",), help="Open a new branch at a settled reply. /rewind [TURN] [--name NAME]")
+    async def _cmd_rewind(self, args: str) -> bool:
+        from uuid import uuid4
+
+        from prompt_toolkit import PromptSession
+
+        from wairu.repl.rewind import REWIND_EFFECTS, ConversationRewind, parse_rewind, turn_label
+
+        try:
+            turn, name = parse_rewind(args)
+            rewind = ConversationRewind(self.session, name)
+            if turn is None:
+                if getattr(self.session, "_ui", None) is not None or not getattr(self.session, "_prompt_session", None):
+                    raise ValueError("Use /rewind TURN or open the recorded turn picker in AVUI.")
+                prompt = PromptSession()
+                cursor = None
+                while turn is None:
+                    page = await rewind.page(cursor)
+                    rows = list(reversed(page["turns"]))
+                    for index, row in enumerate(rows, start=1):
+                        console.print(f"{index}. {turn_label(row)}", markup=False)
+                    console.print(REWIND_EFFECTS, markup=False)
+                    older = " or o for older turns" if page["next_cursor"] else ""
+                    choice = (await prompt.prompt_async(f"Branch at turn number{older} (blank cancels) > ")).strip()
+                    if not choice:
+                        return True
+                    if choice.casefold() == "o" and page["next_cursor"]:
+                        cursor = page["next_cursor"]
+                    elif choice.isascii() and choice.isdecimal() and len(choice) == 1 and 1 <= int(choice) <= len(rows):
+                        turn = rows[int(choice) - 1]["turn_id"]
+                    else:
+                        console.print("Choose a number from this page.")
+            selection = await rewind.open(turn, uuid4())
+        except (EOFError, KeyboardInterrupt):
+            return True
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            console.print(Text(str(exc), style="yellow"))
+            return True
+        console.print(f"Rewound to turn {turn[:8]} · branch {selection.session_id}. {REWIND_EFFECTS}", markup=False)
+        return False
+
     @command("sessions", help="Browse workspace conversations with /sessions [SEARCH]")
     async def _cmd_sessions(self, args: str) -> bool:
         from wairu.sessions.journal import default_journal
