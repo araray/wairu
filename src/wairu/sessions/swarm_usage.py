@@ -13,6 +13,7 @@ from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.conversation_index import INTERACTIVE_TURN
 from wairu.sessions.journal import UninitializedJournal, default_journal
 from wairu.sessions.process_jobs import ProcessJobs, job_command_digest
+from wairu.sessions.recorded_provider import provider_diagnostic_lines, provider_outcomes_for_turn_in, valid_provider_outcome
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_job_notices import owned_background_batches, review_job_snapshot
 from wairu.sessions.swarm_nested import nested_parent_start
@@ -116,17 +117,31 @@ def _provider_usage(body):
     return None
 
 
-def _guarded_rows(db, receipt, manifest, starts, member):
+def _worker_request(observation, ordinal, start, stream):
+    return {
+        "member": ordinal, "generation": start["generation"], "batch_start_sequence": start["sequence"],
+        "turn_id": stream, **observation,
+    }
+
+
+def _guarded_rows(db, receipt, manifest, starts, member, provider_requests=None):
     journal, workspace = receipt.journal, receipt.workspace
     ledger = {row["id"]: row for row in _ledger_rows(db, receipt, manifest["budget_id"], starts)}
     for ordinal, origin, _, stream, _, worker in swarm_worker_turns(
         journal, db, receipt, manifest, starts, member, {},
     ):
+        observations = provider_outcomes_for_turn_in(db, stream) if provider_requests is not None else {}
         start = None
         for event in journal.replay_in(db, workspace, "swarm-turn", stream):
             body = event["body"]
             if event["kind"] == "attempt.started":
                 start = event
+                if observation := observations.get(event["seq"]):
+                    generation = body.get("worker_generation")
+                    admission = starts.get((ordinal, generation)) if type(generation) is int else None
+                    if admission is None or admission.get("origin") != origin:
+                        raise ValueError("Worker provider observation has no matching admission")
+                    provider_requests.append(_worker_request(observation, ordinal, admission, stream))
             elif (event["kind"] in ("attempt.settled", "attempt.reconciled")
                   and (usage := _provider_usage(body)) is not None):
                 spend = body["spend"]
@@ -150,11 +165,12 @@ def _guarded_rows(db, receipt, manifest, starts, member):
     return list(ledger.values())
 
 
-def _buffered_rows(db, receipt, manifest, starts, member):
+def _buffered_rows(db, receipt, manifest, starts, member, provider_requests=None):
     journal, workspace = receipt.journal, receipt.workspace
     for ordinal, origin, iteration, stream, _, _ in swarm_worker_turns(
         journal, db, receipt, manifest, starts, member, {},
     ):
+        observations = provider_outcomes_for_turn_in(db, stream) if provider_requests is not None else {}
         pending = None
         for event in journal.replay_in(db, workspace, "swarm-turn", stream):
             seq, kind, body = event["seq"], event["kind"], event["body"]
@@ -164,6 +180,8 @@ def _buffered_rows(db, receipt, manifest, starts, member):
                 if (pending is not None or start.get("origin") != origin
                         or type(step) is not int or step < 0):
                     raise ValueError("Buffered model usage has no matching worker admission")
+                if observation := observations.get(seq):
+                    provider_requests.append(_worker_request(observation, ordinal, start, stream))
                 pending = {
                     "member": ordinal, "generation": generation, "source": "buffered_step",
                     "origin": origin, "iteration": iteration, "turn_id": stream, "step": step,
@@ -273,15 +291,15 @@ def format_assignment_outcomes(states: dict[str, int]) -> str:
     return " · ".join(f"{states[state]:,} {label}" for state, label in _ASSIGNMENT_LABELS.items() if states.get(state))
 
 
-def _batch_usage_in(db, receipt, member=None, generation=None):
+def _batch_usage_in(db, receipt, member=None, generation=None, *, provider_requests=None):
     events, manifest, roster, starts = swarm_batch_events(db, receipt, member)
     latest = roster[-1]["generation"]
     if generation is not None and (type(generation) is not int or not 1 <= generation <= latest):
         raise ValueError("Unknown generation in this swarm")
     budget = manifest.get("budget_id")
     rows = (
-        _guarded_rows(db, receipt, manifest, starts, member) if budget is not None else
-        [*_buffered_rows(db, receipt, manifest, starts, member), *_legacy_rows(events, roster, starts)]
+        _guarded_rows(db, receipt, manifest, starts, member, provider_requests) if budget is not None else
+        [*_buffered_rows(db, receipt, manifest, starts, member, provider_requests), *_legacy_rows(events, roster, starts)]
     )
     return {
         "through_seq": roster[-1]["sequence"], "current_generation": latest, "budget_id": budget,
@@ -291,10 +309,11 @@ def _batch_usage_in(db, receipt, member=None, generation=None):
 
 def read_swarm_usage(journal, workspace: str, batch: str, *, member=None, generation=None, details=False) -> dict:
     batch = UUID(batch).hex
+    provider_requests = [] if details else None
     with journal.transaction() as db:
         db.execute("BEGIN")
         receipt = swarm_reader(journal, db, workspace, batch)
-        identity, rows = _batch_usage_in(db, receipt, member, generation)
+        identity, rows = _batch_usage_in(db, receipt, member, generation, provider_requests=provider_requests)
     metered = identity["budget_id"] is not None
     groups = defaultdict(list)
     selected = []
@@ -310,8 +329,34 @@ def read_swarm_usage(journal, workspace: str, batch: str, *, member=None, genera
             {"member": ordinal, "generation": version, **_totals(entries, metered)}
             for (ordinal, version), entries in sorted(groups.items())
         ],
-        **({"attempts": selected} if details else {}),
+        **({
+            "attempts": selected,
+            "provider_requests": [row for row in provider_requests if generation is None or row["generation"] == generation],
+        } if details else {}),
     }
+
+
+def valid_swarm_provider_requests(rows, member, generation, through_seq):
+    if not isinstance(rows, list):
+        return False
+    coordinates = {"member", "generation", "batch_start_sequence", "turn_id"}
+    try:
+        return all(
+            isinstance(row, dict)
+            and UUID(row["turn_id"]).hex == row["turn_id"]
+            and all(type(row[key]) is int and row[key] > 0 for key in coordinates - {"turn_id"})
+            and row["batch_start_sequence"] <= through_seq
+            and type(row["attempt_sequence"]) is int and row["attempt_sequence"] > 1
+            and (member is None or row["member"] == member)
+            and (generation is None or row["generation"] == generation)
+            and valid_provider_outcome(
+                {k: v for k, v in row.items() if k not in coordinates},
+                attempt_sequence=row["attempt_sequence"], step=row["step"],
+            )
+            for row in rows
+        )
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return False
 
 
 def _coding_batches(db, journal, workspace, parent, turn_id):
@@ -489,6 +534,7 @@ def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
     lines.append(_summary(report) if report["usage_entries"] else "No recorded usage for this selection.")
     members = report["members"]
     attempts = report.get("attempts", ())
+    requests = report.get("provider_requests", ())
     lines.extend(f"Member {row['member']} · g{row['generation']} · {_summary(row)}" for row in members[:row_limit])
     for row in attempts[:row_limit]:
         label = f"  Member {row['member']} · g{row['generation']} · {row['state'].replace('_', ' ')}"
@@ -509,6 +555,14 @@ def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
         if (fee := row.get("provider_usage", {}).get("reported_cost_usd")) is not None:
             label += f" · provider fee ${fee:.6f} USD"
         lines.append(label)
-    if row_limit is not None and max(len(members), len(attempts)) > row_limit:
-        lines.append(f"Showing up to {row_limit:,} member rows and attempts. Filter by member or generation for more.")
+    if requests:
+        lines.append("Observed provider requests")
+        for row in requests[:row_limit]:
+            lines.append(f"  Member {row['member']} · g{row['generation']} · turn {row['turn_id']} "
+                         f"· step {row['step'] + 1} · request #{row['attempt_sequence']}")
+            lines.extend(f"    {line}" for line in provider_diagnostic_lines({
+                key: row[key] for key in ("observed_routes", "routes")
+            }))
+    if row_limit is not None and max(len(members), len(attempts), len(requests)) > row_limit:
+        lines.append(f"Showing up to {row_limit:,} rows per section. Filter by member or generation for more.")
     return "\n".join(lines)

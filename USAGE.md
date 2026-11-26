@@ -1148,6 +1148,9 @@ settled local charges, and holds by member and generation. Started and
 unknown charges remain visible in the held amount after recovery. The
 default includes all generations, and `--attempts` shows the receipts that
 support the totals. Unbudgeted swarms show observed tokens where available.
+With `--attempts`, recorded workers also show their observed provider requests
+by member, generation and turn step, including HTTP outcomes and timing where
+available. A rejected request can appear here even when it produced no usage.
 Assignment counts include workers that have yet to start or finish. The
 member and generation filters apply to assignments and usage receipts.
 The report shows cache reads, reasoning tokens and fees where the provider

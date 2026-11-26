@@ -999,6 +999,74 @@ def pinned_routes(routes):
     return routes
 
 
+@pytest.mark.parametrize(("routes", "guarded"), [("budgeted", True), ("unbudgeted", False)], indirect=["routes"])
+async def test_swarm_usage_shows_rejected_route_and_successful_sibling(pinned_routes, guarded):
+    from wairu.sessions.swarm_submissions import OperatorSubmission, operator_parent
+    from wairu.sessions.swarm_usage import read_swarm_usage, valid_swarm_provider_requests
+
+    config, calls = pinned_routes
+    budget = create("0.001") if guarded else None
+    calls.stream_workers = guarded
+    marker = "private-authentication-response"
+    calls.http_failure = lambda payload: (401, marker) if payload["model"] == "deepseek-fixture" else None
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    journal = default_journal()
+    parent = operator_parent(str(config.parent))
+    args = dict(description="Inspect", prompt_template="Review {{item}}", items=["one", "two"], member_models=[DEEP, KIMI])
+    submission = OperatorSubmission.bind(str(config.parent), None, args, budget)
+
+    try:
+        swarm = await make_guarded_swarm(config, client, journal, budget, parent, "deepseek", 2)
+        swarm.dispatcher.coding_loop = True
+        swarm.set_enabled(True, budget_id=budget, guarded_streams=guarded, routes=[DEEP, KIMI])
+        result = await swarm.run(**args, _operator_submission=submission)
+        assert "members" in result, result
+        assert [member["ok"] for member in result["members"]] == [False, True]
+        batch = result["batch_id"]
+    finally:
+        await client.close()
+
+    argv = ["swarm", "usage", batch, "--attempts"]
+    report = cli(argv)
+    assert report == read_swarm_usage(journal, str(config.parent), batch, details=True)
+    assert report["assignments"] == {"failed": 1, "completed": 1}
+    assert "provider_requests" not in cli(["swarm", "usage", batch])
+    assert valid_swarm_provider_requests(report["provider_requests"], None, None, report["through_seq"])
+    assert not valid_swarm_provider_requests(report["provider_requests"], 2, 1, report["through_seq"])
+    failed, completed = report["provider_requests"]
+    assert (failed["member"], completed["member"]) == (1, 2)
+    assert failed["generation"] == completed["generation"] == 1
+    assert failed["routes"][-1]["status_code"] == 401
+    assert completed["routes"][-1]["outcome"] == "returned"
+    assert marker not in json.dumps(report)
+    filtered = [*argv, "--member", "1", "--generation", "1"]
+    assert cli(filtered)["provider_requests"] == [failed]
+    output = CliRunner().invoke(app, [*filtered, "--text"])
+    assert output.exit_code == 0, output.output
+    assert "Member 1 · g1" in output.output and "deepseek:deepseek-fixture ·" in output.output
+    assert "HTTP 401" in output.output
+    assert "kimi:kimi-fixture" not in output.output
+
+    calls.http_failure = None
+    before_retry = len(calls)
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    try:
+        swarm = await make_guarded_swarm(config, client, journal, budget, parent, "deepseek", 2)
+        swarm.dispatcher.coding_loop = True
+        swarm.set_enabled(True, budget_id=budget, guarded_streams=guarded, routes=[DEEP, KIMI])
+        recovered = await swarm.resume(batch, members=[1], generation=1, retry_unknown=True)
+        assert recovered["ok"], recovered
+    finally:
+        await client.close()
+    assert [payload["model"] for path, payload in calls[before_retry:] if path == "/v1/chat/completions"] == [
+        "deepseek-fixture",
+    ]
+    [retry] = cli([*argv, "--generation", "2"])["provider_requests"]
+    assert retry["member"] == 1 and retry["generation"] == 2
+    assert retry["routes"][-1]["outcome"] == "returned"
+    assert cli(filtered)["provider_requests"] == [failed]
+
+
 async def test_one_batch_spreads_workers_across_routes_and_reports_each_receipt(pinned_routes):
     from wairu.cli.commands.council import swarm_evidence
 

@@ -34,7 +34,7 @@ from wairu.host.protocol import (
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, COMPLETION_LIMIT, STREAMS
 from wairu.sessions.swarm_job_notices import valid_review_completion
-from wairu.sessions.swarm_usage import SWARM_USAGE
+from wairu.sessions.swarm_usage import SWARM_USAGE, valid_swarm_provider_requests
 from wairu.sessions.tool_artifacts import TRANSFER_CHUNK, TURN_LIMIT
 
 _HANDLE = re.compile(r"[0-9a-f]{32}")
@@ -630,6 +630,11 @@ class HostClient:
             or type(report.get("through_seq")) is not int or report["through_seq"] < 1
             or not isinstance(report.get("members"), list)
             or (not isinstance(report.get("attempts"), list) if details else "attempts" in report)
+            or ("provider_requests" in report and (
+                not details or not valid_swarm_provider_requests(
+                    report["provider_requests"], member, generation, report["through_seq"],
+                )
+            ))
         ):
             raise HostConnectionError("The host returned a different swarm usage report")
         return report
