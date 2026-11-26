@@ -3217,7 +3217,9 @@ async def test_recorded_swarm_worker_runs_line_reads_in_parallel_and_recovers(
     from pathlib import Path
     from threading import Event
 
+    from wairu.sessions.swarm_retry import needs_replay_authority, select_retry_members
     from wairu.sessions.swarm_submissions import OperatorSubmission, operator_parent
+    from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
 
     config, calls = pinned_routes
     journal = default_journal()
@@ -3250,6 +3252,11 @@ async def test_recorded_swarm_worker_runs_line_reads_in_parallel_and_recovers(
             return {"role": "assistant", "content": "Sibling finished. GOAL_COMPLETE"}
         feedback = [m for m in payload["messages"] if m["role"] == "tool"]
         if feedback:
+            if not guarded:
+                roster = read_swarm(journal, workspace, submission.batch)
+                assert needs_replay_authority(roster["members"][0])
+                with pytest.raises(ValueError, match="Ineligible swarm members"):
+                    select_retry_members(roster, [1], retry_unknown=False)
             assert [row["tool_call_id"] for row in feedback] == list(paths)
             assert [json.loads(row["content"])["lines"] for row in feedback] == [
                 [f"1|Original {name}"] for name in paths
@@ -3311,10 +3318,18 @@ async def test_recorded_swarm_worker_runs_line_reads_in_parallel_and_recovers(
 
     if stale:
         (config.parent / paths[1]).write_text("Changed after the interrupted turn\n")
+    if not guarded:
+        roster = read_swarm_roster(journal, workspace, submission.batch)
+        assert roster["members"][0]["dispatch_state"] == "saved_tool_request"
+        view = project_swarm_view(submission.batch, roster)
+        worker_id = f"{submission.batch}/1"
+        assert view["retryable"][worker_id] == [1, False]
+        node = next(item for item in view["nodes"] if item["id"] == worker_id)
+        assert node["state"] == "saved tool request" and "--retry-unknown" not in node["detail"]
     client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
     try:
         swarm = await controller(client)
-        resumed = await swarm.resume(submission.batch, members=[1], generation=1, retry_unknown=not guarded)
+        resumed = await swarm.resume(submission.batch, members=[1], generation=1)
         assert "members" in resumed, resumed
         member = next(member for member in resumed["members"] if member["item"] == "two files")
         assert reads == {paths[0]: 2, paths[1]: 1}

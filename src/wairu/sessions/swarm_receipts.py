@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections import deque
 from functools import partial
+from itertools import count
 from typing import TYPE_CHECKING, Any
 
 from wairu.sessions.coding_pool import CodingPool
@@ -32,7 +33,7 @@ from wairu.sessions.swarm_peer_wakes import (
 from wairu.sessions.swarm_peers import enable_peers, peer_grant, peer_revoked
 from wairu.sessions.swarm_presets import manifest_worker_profiles
 from wairu.sessions.swarm_reads import read_counts
-from wairu.sessions.swarm_retry import admit_retry, select_retry_members, supersede_queued_retries
+from wairu.sessions.swarm_retry import SAVED_TOOL_REQUEST, admit_retry, select_retry_members, supersede_queued_retries
 from wairu.sessions.swarm_roles import manifest_roles, public_role
 from wairu.sessions.swarm_routes import SWARM_POOL_VERSION, manifest_routes, pinned_route
 from wairu.sessions.swarm_scheduling import RouteScheduler
@@ -358,6 +359,53 @@ def _mark_worker_pre_dispatch(journal, workspace, batch, opened, members, source
                 member["dispatch_state"] = "before_first_request"
 
 
+def _saved_reader_request(db, worker):
+    for iteration in count():
+        turn = worker.turn(iteration)
+        last = db.execute(
+            """SELECT e.kind FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
+               WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='swarm-turn'""",
+            (turn.id, worker.workspace, worker.parent),
+        ).fetchone()
+        if last is None:
+            return False
+        if last["kind"] == "turn.closed":
+            continue
+        try:
+            turn.load_in(db)
+        except (KeyError, TypeError, ValueError):
+            return False
+        if (turn.closed or turn.inflight is not None or turn.pending_provider_retry
+                or turn.cancelled or turn.archive_request or turn.context_retry_stop or not turn.steps):
+            return False
+        step = max(turn.steps)
+        keys = [
+            turn.call_key(step, call["id"]) for call in turn.steps[step]["calls"]
+            if call["name"] == "read_file_lines"
+        ]
+        started = [turn.effects[key].get("proof") for key in keys if key in turn.effects]
+        return len(keys) == len(turn.steps[step]["calls"]) and bool(started) and all(
+            proof == {"local_read": True} for proof in started
+        )
+
+
+def _mark_saved_worker_requests(journal, workspace, batch, opened, members, routes, source_count, compaction):
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        for member in members:
+            if member["state"] != "started" or member.get("worktree") or member.get("dispatch_state"):
+                continue
+            ordinal = member["ordinal"]
+            worker = RecordedWorker(
+                journal, workspace, opened["session_id"], batch, ordinal,
+                member.get("generation", 1), member["stream_origin"], None, routes[ordinal - 1] if routes else None,
+                forked=bool(opened.get("fork")) or ordinal <= source_count,
+                compaction=compaction, steering=opened.get("steering") == 1,
+            )
+            if _saved_reader_request(db, worker):
+                member["dispatch_state"] = SAVED_TOOL_REQUEST
+
+
 def _guarded_peer_protocol(body: dict[str, Any]) -> int | None:
     marker = body.get("guarded_peer_effects")
     has_peers = bool(body.get("peer_messages") or body.get("peer_group"))
@@ -579,6 +627,8 @@ def read_swarm(
                     attempt["file_reads"] = found
     if compaction:
         _mark_worker_pre_dispatch(journal, workspace, batch, opened, members, len(sources))
+    if checkpoint:
+        _mark_saved_worker_requests(journal, workspace, batch, opened, members, routes, len(sources), compaction)
     if opened.get("steering") == 1:
         messages = message_receipts(journal, workspace, batch)
         accepts_messages = state == "open"

@@ -14,6 +14,7 @@ from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_peer_groups import read_peer_group
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import (
+    SAVED_TOOL_REQUEST,
     batch_retries,
     coordinator_available,
     needs_replay_authority,
@@ -498,9 +499,9 @@ def project_swarm_view(batch, roster):
             and attempt == generation and state in {"queued", "started"}
         ):
             eligible[owner] = [ordinal, generation]
-        display = "outcome unknown" if (
-            state == "started" and (attempt != generation or roster["state"] != "open" or roster.get("retry_available"))
-        ) else state
+        display = state
+        if state == "started" and (attempt != generation or roster["state"] != "open" or roster.get("retry_available")):
+            display = "saved tool request" if member.get("dispatch_state") == SAVED_TOOL_REQUEST else "outcome unknown"
         retry_hint = ""
         if retry_available and retry_candidate(member):
             unknown = needs_replay_authority(member)

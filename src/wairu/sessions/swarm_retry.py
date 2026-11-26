@@ -13,6 +13,8 @@ from wairu.sessions.journal import (
     UninitializedJournal,
 )
 
+SAVED_TOOL_REQUEST = "saved_tool_request"
+
 
 def parse_retry_options(tokens: list[str]) -> dict:
     options = {}
@@ -39,7 +41,8 @@ def parse_retry_options(tokens: list[str]) -> dict:
 
 
 def needs_replay_authority(member):
-    if (member["state"] == "started" and member.get("dispatch_state") != "before_first_request") or member.get("sent_messages"):
+    if (member["state"] == "started" and member.get("dispatch_state") not in {"before_first_request", SAVED_TOOL_REQUEST}
+            or member.get("sent_messages")):
         return True
     # Only the latest parked checkpoint is retried. Earlier instructions
     # in that checkpoint are already part of its saved conversation.
