@@ -6,7 +6,9 @@ import asyncio
 import re
 import shlex
 import sqlite3
+import sys
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from uuid import UUID
 
@@ -17,6 +19,8 @@ from wairu.sessions.session_history import SessionSelection
 from wairu.sessions.turn_recovery import (
     format_turn_recovery,
     read_turn_recovery_with_reply,
+    recovery_credential_target,
+    recovery_resume_label,
     resend_cursor,
 )
 from wairu.sessions.turn_usage import read_pending_model_usage
@@ -103,14 +107,9 @@ class TurnRecovery:
             raise ValueError("Turn changed. Refresh recovery before continuing.")
         if snapshot["coordinator_active"]:
             raise ValueError("Another coordinator owns this turn.")
-        requirement = snapshot.get("credential_required")
-        rejected = snapshot.get("credential_rejected", {})
-        if requirement:
-            provider, session_only = requirement["provider"], False
-        elif rejected.get("replaceable") and not snapshot.get("saved_reply"):
-            provider, session_only = rejected["provider"], rejected.get("source") == "session key"
-        else:
+        if (target := recovery_credential_target(snapshot)) is None:
             return "Refresh recovery to see the current credential source."
+        provider, session_only, _ = target
         _, message = await register_provider_credential(
             self._session, provider, allow_session=True, session_only=session_only,
         )
@@ -207,7 +206,65 @@ class TurnRecovery:
         self._session.select_conversation(SessionSelection(self._session.session_id, turn.id, draft))
         return None
 
+    async def pick(self, prompt) -> str | None:
+        """Offer the local owner actions against the recovery snapshot just displayed."""
+        snapshot, review = await self.inspect()
+        if snapshot is None:
+            return "No pending recorded turn in this conversation."
+        details = format_turn_recovery(snapshot, surface="picker")
+        if snapshot["coordinator_active"]:
+            return details + "\nAnother coordinator owns this turn."
+
+        choices = []
+        if target := recovery_credential_target(snapshot):
+            provider, _, replacing = target
+            verb = "Replace" if replacing else "Set"
+            choices.append((f"{verb} key for {provider}", partial(self.configure_provider, review)))
+        if label := recovery_resume_label(snapshot):
+            choices.append((label, partial(self.resume, review)))
+        if resend_cursor(snapshot):
+            choices.append(("Authorize one provider resend (may incur charges)", partial(self.authorize, review)))
+        for effect in snapshot["effects"]:
+            if snapshot["phase"] == "effects" and effect.get("mcp_result_allowed"):
+                sequence = effect["sequence"]
+                choices.append((f"Supply observed MCP result · #{sequence}", partial(self._pick_mcp, review, sequence, prompt)))
+        choices.append(("Review archive", partial(self._pick_archive, review, prompt)))
+        menu = "\n".join(f"  {number}. {label}" for number, (label, _) in enumerate(choices, 1))
+        answer = (await prompt(f"{details}\n\n{menu}\nChoose an action, blank cancels > ")).strip()
+        if not answer:
+            return "Recovery closed."
+        if answer not in {str(number) for number in range(1, len(choices) + 1)}:
+            raise ValueError("Choose a listed recovery action.")
+        _, action = choices[int(answer) - 1]
+        return await action()
+
+    async def _pick_mcp(self, review, effect, prompt):
+        from wairu.sessions.mcp_recovery import format_mcp_observation
+
+        path = (await prompt("Path to observed MCP result JSON, blank cancels > ")).strip()
+        if not path:
+            return "Observation cancelled."
+        observation = await self.preview_mcp_result(review, path)
+        preview = await asyncio.to_thread(format_mcp_observation, observation)
+        answer = await prompt(f"{preview}\n\nType record to attach this observation > ")
+        if answer.strip().casefold() != "record":
+            return "Observation cancelled."
+        return await self.record_mcp_result(review, effect, observation)
+
+    async def _pick_archive(self, review, prompt):
+        preview, archive = await self.inspect_archive(review)
+        if archive is None:
+            return preview
+        answer = await prompt(f"{preview}\n\nType archive to continue from the verified prefix > ")
+        return await self.archive(archive) if answer.strip().casefold() == "archive" else "Archive cancelled."
+
     async def command(self, name: str, args: str) -> str | None:
+        if name == "recovery" and args.strip().casefold() == "pick":
+            if not (sys.stdin.isatty() and sys.stdout.isatty()):
+                return "Use /recovery for the text report. The picker requires an interactive terminal."
+            from prompt_toolkit import PromptSession
+
+            return await self.pick(PromptSession().prompt_async)
         if name in {"recovery", "archive-review", "resume-turn"} and args.strip():
             raise ValueError(f"Use /{name} without arguments.")
         match name:

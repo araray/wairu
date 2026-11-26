@@ -1639,11 +1639,8 @@ class REPLCommandHandler:
         return False
 
     @command("recovery", options=("pick",),
-             help="Inspect the pending turn, unfinished work, and spending holds. /recovery pick opens actions in AVUI.")
+             help="Inspect the pending turn, unfinished work, and spending holds. /recovery pick opens recovery actions.")
     async def _cmd_recovery(self, args: str) -> bool:
-        if args.strip().casefold() == "pick":
-            console.print("Use /recovery pick in AVUI or /recovery for the text report.")
-            return True
         return await self._run_recovery_command("recovery", args)
 
     @command("retry-provider", help="Authorize one resend with /retry-provider CURSOR from /recovery")

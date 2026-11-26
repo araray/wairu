@@ -127,7 +127,10 @@ def test_terminal_recovers_the_recorded_provider_and_keeps_the_draft(tmp_path, m
             else:
                 peer.terminal(b"Draft kept.")
                 peer.terminal(draft)
-                peer.send(f"\x15/auth session {required_provider}\r".encode())
+                peer.send(b"\x15/recovery pick\r")
+                peer.terminal(f"1. Set key for {required_provider}".encode())
+                peer.terminal(b"Choose an action")
+                peer.send(b"1\r")
             peer.terminal(f"Enter session-only key for {required_provider}".encode())
             peer.send(new_key + b"\r")
             peer.terminal(f"Key available for {required_provider}".encode())
@@ -139,17 +142,21 @@ def test_terminal_recovers_the_recorded_provider_and_keeps_the_draft(tmp_path, m
                 peer.send(b"\x1b[B\r")
             else:
                 peer.terminal(draft)
-                peer.send(b"\x15/recovery\r")
-                peer.terminal(f"/retry-provider {cursor} authorizes one resend".encode())
-                peer.terminal(draft)
-                peer.send(f"\x15/retry-provider {cursor}\r".encode())
+                peer.send(b"\x15/recovery pick\r")
+                peer.terminal(f"review through #{cursor}".encode())
+                peer.terminal(b"2. Authorize one provider resend")
+                peer.terminal(b"Choose an action")
+                peer.send(b"2\r")
             peer.terminal(b"Resend authorized")
             assert len(script.requests) == 1
             if backend == "avui":
                 peer.send(b"\r")
             else:
                 peer.terminal(draft)
-                peer.send(b"\x15/resume-turn\r")
+                peer.send(b"\x15/recovery pick\r")
+                peer.terminal(b"1. Resume saved turn")
+                peer.terminal(b"Choose an action")
+                peer.send(b"1\r")
             peer.terminal(b"The recorded request completed.")
             if backend == "classic":
                 peer.terminal(b"Draft restored.")
@@ -170,10 +177,11 @@ def test_terminal_recovers_the_recorded_provider_and_keeps_the_draft(tmp_path, m
         assert new_key not in terminal.read_bytes()
 
 
-@pytest.mark.parametrize(("action", "picker"), [
-    ("retry", False), ("archive", False), ("retry", True), ("archive", True),
-], ids=["typed-retry", "typed-archive", "picker-retry", "picker-archive"])
-def test_owner_terminal_recovers_a_killed_native_request(tmp_path, monkeypatch, action, picker):
+@pytest.mark.parametrize(("action", "picker", "classic_picker"), [
+    ("retry", False, False), ("archive", False, False), ("retry", True, False),
+    ("archive", True, False), ("archive", False, True),
+], ids=["typed-retry", "typed-archive", "picker-retry", "picker-archive", "classic-picker-archive"])
+def test_owner_terminal_recovers_a_killed_native_request(tmp_path, monkeypatch, action, picker, classic_picker):
     if action == "retry" or picker:
         pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
@@ -328,6 +336,16 @@ def test_owner_terminal_recovers_a_killed_native_request(tmp_path, monkeypatch, 
                     peer.terminal(b"Unconfirmed model step 1.")
                     assert len(script.requests) == 2
                     peer.send(down + enter)
+                elif classic_picker:
+                    peer.send(b"/recovery pick\r")
+                    peer.terminal(b"3. Review archive")
+                    peer.terminal(b"Choose an action")
+                    peer.send(b"3\r")
+                    peer.terminal(b"Unconfirmed model step 1.")
+                    peer.terminal(b"Type archive to continue from the verified prefix")
+                    turn.load()
+                    assert turn.tail == original_cursor and len(script.requests) == 2
+                    peer.send(b"archive\r")
                 else:
                     peer.send(b"/archive-review\r")
                     peer.terminal(b"Unconfirmed model step 1.")
@@ -341,7 +359,7 @@ def test_owner_terminal_recovers_a_killed_native_request(tmp_path, monkeypatch, 
                 turn.load()
                 assert turn.archived and turn.archived["message_count"] >= 2
                 archived_tail = turn.tail
-                if not picker:
+                if not (picker or classic_picker):
                     peer.send(f"/archive {original_cursor}\r".encode())
                     peer.terminal(b"Turn archived.")
                     peer.terminal(ready)

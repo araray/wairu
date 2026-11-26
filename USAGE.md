@@ -905,8 +905,12 @@ Shell checks show an exit code, timeout, or unconfirmed outcome as recorded.
 Use `/diff TURN_ID` and `/tools checks TURN_ID` to inspect the underlying
 diffs and command output.
 
-In AVUI, `/recovery pick` opens the report with actions for the current turn.
+In either terminal, `/recovery pick` opens the report with actions for the
+current turn. The classic terminal uses a numbered menu. Pressing Enter on a
+blank line closes it and keeps your chat draft.
 **Review provider resend** opens the authorization for the displayed request.
+In the classic menu, choose **Authorize one provider resend** after reading
+the displayed request.
 **Resume saved turn** reopens the turn and checks for a saved reply first.
 If the recorded provider needs a key, **Set key for PROVIDER** opens the
 hidden input and refreshes the recovery panel. Smart-routed turns show the

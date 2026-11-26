@@ -595,7 +595,7 @@ class REPLSession:
                     if await self._pending_recorded_turn():
                         retained_draft = user_input
                         await self.process_input("/recovery")
-                        console.print("[dim]Draft kept. Clear the line to enter a recovery command.[/dim]")
+                        console.print("[dim]Draft kept. Clear the line and use /recovery pick to choose an action.[/dim]")
                         continue
                     if self.needs_model_selection:
                         retained_draft = user_input
@@ -1247,7 +1247,9 @@ class REPLSession:
         require_detached_credentials(self, lambda: routes)
 
     def _provider_recovery_hint(self) -> str:
-        command = "/recovery pick" if getattr(self._ui, "has_recovery_picker", False) is True else "/recovery"
+        picker = (getattr(self._ui, "has_recovery_picker", False) is True
+                  or (self._ui is None and sys.stdin.isatty() and sys.stdout.isatty()))
+        command = "/recovery pick" if picker else "/recovery"
         return f"Use {command} to inspect the saved request."
 
     async def _report_provider_failure(self, detail: str) -> None:

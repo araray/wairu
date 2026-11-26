@@ -214,6 +214,22 @@ def resend_cursor(snapshot):
     return None
 
 
+def recovery_credential_target(snapshot):
+    """Return the provider and storage mode for a local credential action."""
+    if requirement := snapshot.get("credential_required"):
+        return requirement["provider"], False, False
+    rejected = snapshot.get("credential_rejected", {})
+    if rejected.get("replaceable") and not snapshot.get("saved_reply"):
+        return rejected["provider"], rejected.get("source") == "session key", True
+    return None
+
+
+def recovery_resume_label(snapshot):
+    if snapshot["phase"] in {"archive_pending", "context_stopped", "closed", "archived"}:
+        return None
+    return "Resume with saved reply" if snapshot.get("saved_reply") else "Resume saved turn"
+
+
 def _tool_text(value):
     return "".join(char if char.isprintable() else " " for char in value[:100])
 

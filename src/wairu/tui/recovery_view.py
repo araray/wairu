@@ -12,7 +12,12 @@ from avui.widget import WidgetConfig
 from avui.widgets import Label, Stack, TextInput, TextView, TextWrap
 
 from wairu.host.job_access import plain_output
-from wairu.sessions.turn_recovery import format_turn_recovery, resend_cursor
+from wairu.sessions.turn_recovery import (
+    format_turn_recovery,
+    recovery_credential_target,
+    recovery_resume_label,
+    resend_cursor,
+)
 from wairu.tui.trace_browser import TraceEntryList
 
 
@@ -70,13 +75,10 @@ class RecoveryView(Stack):
         else:
             details = format_turn_recovery(snapshot, surface="picker")
             if not snapshot["coordinator_active"] and self.can_change():
-                requirement = snapshot.get("credential_required")
-                if requirement:
-                    provider = plain_output(requirement["provider"])
-                    choices.append((f"Set key for {provider}", partial(self._start, self._configure_provider, review, change=True)))
-                elif (rejected := snapshot.get("credential_rejected", {})).get("replaceable") and not snapshot.get("saved_reply"):
-                    provider = plain_output(rejected["provider"])
-                    choices.append((f"Replace key for {provider}",
+                if target := recovery_credential_target(snapshot):
+                    provider, _, replacing = target
+                    verb = "Replace" if replacing else "Set"
+                    choices.append((f"{verb} key for {plain_output(provider)}",
                                     partial(self._start, self._configure_provider, review, change=True)))
                 if resend_cursor(snapshot):
                     choices.append(("Review provider resend", self._review_resend))
@@ -85,8 +87,7 @@ class RecoveryView(Stack):
                         if effect.get("mcp_result_allowed"):
                             sequence, tool = effect["sequence"], plain_output(effect["tool"])
                             choices.append((f"Supply result · #{sequence} · {tool}", partial(self._choose_mcp_path, effect)))
-                if snapshot["phase"] not in {"archive_pending", "context_stopped", "closed", "archived"}:
-                    label = "Resume with saved reply" if snapshot.get("saved_reply") else "Resume saved turn"
+                if label := recovery_resume_label(snapshot):
                     choices.append((label, partial(self._start, self._resume, review, change=True)))
                 choices.append(("Review archive", partial(self._start, self._review_archive, review, change=True)))
         choices.extend((("Refresh recovery", partial(self._start, self._refresh)), ("Return to chat", self.close)))
