@@ -4721,8 +4721,12 @@ such as model, status code and elapsed time. It makes no provider request.
 For one recorded turn, use `/status attempts --turn TURN_ID` in that
 conversation, or `wairu turn attempts TURN_ID [--json]` from the same
 workspace. This shows requests refused before sending and requests still
-unconfirmed, alongside any saved route and HTTP observations. Each page
-starts with the newest request. Use `--before RECEIPT` with the displayed
+unconfirmed, alongside any saved route and HTTP observations. Completed
+request boundaries show the wall-clock time from request start to receipt.
+Open a request's tool receipts to see the approval wait and effect-to-result
+intervals where both timestamps are available. These intervals can include
+time spent offline during recovery. Provider transport timing appears separately.
+Each page starts with the newest request. Use `--before RECEIPT` with the displayed
 older-requests cursor to continue and `--limit N` to set the page size.
 To inspect the same history from a companion terminal, add `--socket PATH`
 to `wairu turn attempts`, or run `/status attempts` in `wairu turn attach`.

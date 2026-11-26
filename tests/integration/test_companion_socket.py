@@ -134,6 +134,7 @@ def test_socket_refuses_to_replace_an_unrelated_path(tmp_path):
 
 
 async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_path, monkeypatch):
+    from wairu.host.protocol import TURN_RECEIPT_TIMING
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.recorded_provider import _record
 
@@ -166,7 +167,8 @@ async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_p
             _record(journal, str(directory), turn.id, 4, {
                 "step": 0, "attempt_sequence": 4, "observed_routes": 2, "routes": [
                     {"instance": "primary", "model": "team/chat-model", "outcome": "failed", "status_code": 429},
-                    {"instance": "research", "model": "team/chat-model", "outcome": "returned", "status_code": 200},
+                    {"instance": "research", "model": "team/chat-model", "outcome": "returned", "status_code": 200,
+                     "duration_ns": 42_000_000},
                 ],
             })
         await turn.add("turn.closed", "", response="Private fixture answer")
@@ -175,6 +177,11 @@ async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_p
     anchor = await close_turn("owner", 12, retry=True)
     neighbor = await close_turn("neighbor", 10000)
     outside = await close_turn("owner", 10000, directory=tmp_path)
+    with journal.transaction(write=True) as db:
+        db.executemany("UPDATE events SET at=? WHERE stream=? AND seq=?", [
+            (f"2026-11-26T12:00:{stamp}+00:00", anchor, sequence)
+            for sequence, stamp in [(2, "01"), (3, "00"), (4, "02"), (5, "02.125"), (6, "03"), (7, "03.025")]
+        ])
 
     def read_cli(*args, user_home):
         return json.loads(subprocess.check_output(
@@ -211,14 +218,23 @@ async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_p
                 latest = await client.read_turn_attempts(anchor, anchor_turn_id=anchor, limit=1)
                 [returned] = latest["requests"]
                 assert returned["state"] == "settled" and latest["next_before"] == 4
+                assert returned["receipt_elapsed_us"] == 125_000
                 assert [r["status_code"] for r in returned["provider_outcome"]["routes"]] == [429, 200]
                 older = await client.read_turn_attempts(anchor, limit=1, before=latest["next_before"])
                 [unsent] = older["requests"]
                 assert unsent["state"] == "not sent" and older["next_before"] is None
-                assert "provider_outcome" not in unsent and "Private fixture" not in json.dumps(latest)
+                assert "provider_outcome" not in unsent and "receipt_elapsed_us" not in unsent
+                assert "Private fixture" not in json.dumps(latest)
+                [call] = (await client.turn_tools(anchor, attempt=4))["tool_execution"]["calls"]
+                assert call["effect_to_result_us"] == 25_000 and "approval_wait_us" not in call
                 cli = await asyncio.to_thread(read_cli, "turn", "attempts", anchor, "--json", "--limit", "1",
                                               "--socket", str(endpoint), user_home=observer_home)
                 assert cli == latest
+                client.hello["capabilities"].remove(TURN_RECEIPT_TIMING)
+                legacy = await client.read_turn_attempts(anchor, limit=1)
+                assert "receipt_elapsed_us" not in legacy["requests"][0]
+                [legacy_call] = (await client.turn_tools(anchor, attempt=4))["tool_execution"]["calls"]
+                assert "effect_to_result_us" not in legacy_call
 
             if find_spec("avui") is not None:
                 from avui.backend import HeadlessBackend, HeadlessConfig
@@ -253,11 +269,12 @@ async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_p
                     observer.composer.set_text("/status attempts --limit 1")
                     assert observer.composer.submit()
                     await until(lambda: "HTTP 429" in backend.plain_text())
-                    assert "HTTP 200" in backend.plain_text()
+                    assert "HTTP 200" in backend.plain_text() and "125.0 ms to receipt" in backend.plain_text()
                     keypress("Enter")
                     await until(lambda: "read_file_lines · succeeded" in backend.plain_text())
                     tool_view = backend.plain_text()
                     assert "Tools · request #4" in tool_view and "effect start #6 · result #7" in tool_view
+                    assert "effect to result 25.0 ms" in tool_view
                     assert "Private fixture" not in tool_view
                     keypress("Esc")
                     await until(lambda: "Provider request history" in backend.plain_text())

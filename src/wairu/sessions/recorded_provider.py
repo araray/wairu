@@ -16,7 +16,7 @@ from dataclasses import dataclass, replace
 from uuid import UUID
 
 from wairu.sessions.conversation_index import conversation_parent, conversation_positions
-from wairu.sessions.journal import UninitializedJournal
+from wairu.sessions.journal import UninitializedJournal, format_elapsed_us
 from wairu.sessions.recorded_http import format_wire, summarize_wire, valid_wire
 from wairu.sessions.trace_http import HttpProjection, http_fields
 from wairu.sessions.trace_provider import provider_fields
@@ -349,7 +349,7 @@ def parse_turn_attempt_options(terms, *, default_turn=None):
     return options
 
 
-def read_turn_attempts(journal, workspace, turn_id, *, parent=None, limit=12, before=None):
+def read_turn_attempts(journal, workspace, turn_id, *, parent=None, limit=12, before=None, include_timing=True):
     """Read request boundaries and optional transport evidence from the same journal snapshot."""
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.turn_recovery import turn_recovery_in
@@ -374,7 +374,7 @@ def read_turn_attempts(journal, workspace, turn_id, *, parent=None, limit=12, be
             if before is not None and before > turn.tail:
                 raise ValueError("The request cursor is ahead of the turn journal")
             snapshot = turn_recovery_in(db, turn, live=turn.claimed(), include_spending=False)
-            page = [row for row in reversed(model_request_records(db, turn, snapshot))
+            page = [row for row in reversed(model_request_records(db, turn, snapshot, include_timing=include_timing))
                     if before is None or row["request_sequence"] < before][:limit + 1]
             page, more = page[:limit], len(page) > limit
             for row in page:
@@ -401,7 +401,7 @@ def valid_turn_attempts(report, turn_id, *, before, limit):
     for row in rows:
         required = {"request_sequence", "step", "state", "started_at"}
         if (not isinstance(row, dict) or not required <= row.keys() <= required | {
-                "boundary", "boundary_sequence", "provider_outcome"}):
+                "boundary", "boundary_sequence", "provider_outcome", "receipt_elapsed_us"}):
             return False
         sequence, step, state = row["request_sequence"], row["step"], row["state"]
         if (type(sequence) is not int or not 1 < sequence < previous or type(step) is not int or step < 0
@@ -411,6 +411,10 @@ def valid_turn_attempts(report, turn_id, *, before, limit):
         boundary = row.get("boundary_sequence")
         if "boundary_sequence" in row and (type(boundary) is not int or not sequence < boundary <= tail):
             return False
+        if "receipt_elapsed_us" in row:
+            elapsed = row["receipt_elapsed_us"]
+            if boundary is None or type(elapsed) is not int or not 0 <= elapsed < 2**63:
+                return False
         if "provider_outcome" in row and not valid_provider_outcome(row["provider_outcome"], attempt_sequence=sequence, step=step):
             return False
         previous = sequence
@@ -426,6 +430,8 @@ def turn_attempt_rows(report):
         state = request["state"]
         if boundary := request.get("boundary_sequence"):
             state += f" · receipt #{boundary}"
+        if "receipt_elapsed_us" in request:
+            state += f" · {format_elapsed_us(request['receipt_elapsed_us'])} to receipt"
         rows.append((label, state))
         if outcome := request.get("provider_outcome"):
             if outcome["observed_routes"] > len(outcome["routes"]):

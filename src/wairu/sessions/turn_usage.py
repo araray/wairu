@@ -8,7 +8,7 @@ from collections import Counter
 from collections.abc import Mapping
 
 from wairu.sessions.conversation_index import INTERACTIVE_TURN
-from wairu.sessions.journal import UninitializedJournal
+from wairu.sessions.journal import UninitializedJournal, journal_elapsed_us
 from wairu.sessions.provider_tool_usage import (
     provider_tool_usage_fields,
     read_tool_usage,
@@ -82,7 +82,7 @@ def _model_steps(db, turn):
             yield {"assistant_id": assistant if isinstance(assistant, str) and assistant else None}
 
 
-def model_request_records(db, turn, snapshot):
+def model_request_records(db, turn, snapshot, *, include_timing=False):
     """Read recorded request boundaries, including attempts superseded by a resend."""
     kinds = ("attempt.started", *_REQUEST_BOUNDARIES)
     placeholders = ",".join("?" for _ in kinds)
@@ -110,6 +110,8 @@ def model_request_records(db, turn, snapshot):
             continue
         request.update(state="not sent" if row["context_not_sent"] else _REQUEST_BOUNDARIES[kind],
                        boundary=kind, boundary_sequence=row["seq"])
+        if include_timing and (elapsed := journal_elapsed_us(request["started_at"], row["at"])) is not None:
+            request["receipt_elapsed_us"] = elapsed
 
     if proof := snapshot.get("provider_not_sent"):
         request = requests.get(proof["attempt_sequence"])

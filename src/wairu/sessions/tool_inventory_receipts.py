@@ -7,7 +7,7 @@ import json
 import re
 from uuid import UUID
 
-from wairu.sessions.journal import contract_digest
+from wairu.sessions.journal import contract_digest, format_elapsed_us, journal_elapsed_us
 from wairu.sessions.recorded_provider import provider_outcomes_in
 from wairu.sessions.tool_outcomes import (
     HOST_TOOL_REJECTION, TOOL_ERROR_CODES, shell_detached, shell_exit_details, shell_exit_label, tool_error_summary,
@@ -31,6 +31,10 @@ ATTEMPT_OUTCOMES = frozenset({"unconfirmed", "reply recorded", "rate limited", "
 _TOOL_STATES = frozenset({"succeeded", "failed", "denied", "skipped", "detached", "effect pending",
                           "outcome unconfirmed", "not run", "approved", "awaiting approval", "proposed"})
 _REJECTIONS = frozenset({"malformed", "rejected", HOST_TOOL_REJECTION})
+_TOOL_TIMINGS = {
+    "approval_wait_us": ("approval_request", "approval_decision"),
+    "effect_to_result_us": ("effect_start", "result"),
+}
 
 
 def _label(value: str) -> str:
@@ -175,7 +179,7 @@ def _call_outcome(turn, key, tool, *, live, ended):
     return {"state": "awaiting approval" if key in turn.requests else "proposed"}
 
 
-def _execution(db, journal, workspace, turn_id, parent, step, sequence, proposal):
+def _execution(db, journal, workspace, turn_id, parent, step, sequence, proposal, *, include_timing):
     from wairu.sessions.coding_receipts import CodingReceipts
 
     rejection = proposal.get("tool_rejection")
@@ -206,7 +210,29 @@ def _execution(db, journal, workspace, turn_id, parent, step, sequence, proposal
         rows.append({"ordinal": ordinal, "tool": _label(call["name"]),
                      "receipts": {name: seq for name, seq in receipts.items() if seq is not None},
                      **_call_outcome(turn, key, call["name"], live=live, ended=ended)})
+    if include_timing:
+        _add_tool_timings(db, turn_id, rows)
     return {"state": "observed", "proposal_sequence": sequence, "count": len(calls), "calls": rows}
+
+
+def _timing_pairs(receipts):
+    for field, (start, end) in _TOOL_TIMINGS.items():
+        first, last = receipts.get(start), receipts.get(end)
+        if first is not None and last is not None and first < last:
+            yield field, first, last
+
+
+def _add_tool_timings(db, turn_id, rows):
+    pairs = [(row, field, first, last) for row in rows for field, first, last in _timing_pairs(row["receipts"])]
+    sequences = sorted({seq for _, _, first, last in pairs for seq in (first, last)})
+    if not sequences:
+        return
+    placeholders = ",".join("?" for _ in sequences)
+    stamps = dict(db.execute(f"SELECT seq, at FROM events WHERE stream=? AND seq IN ({placeholders})",
+                             (turn_id, *sequences)))
+    for row, field, first, last in pairs:
+        if (elapsed := journal_elapsed_us(stamps.get(first), stamps.get(last))) is not None:
+            row[field] = elapsed
 
 
 def tool_execution_lines(execution):
@@ -226,6 +252,11 @@ def tool_execution_lines(execution):
                 details.append(code.replace("_", " "))
             details.extend(f"{name.replace('_', ' ')} #{seq}" for name, seq in call["receipts"].items())
             yield f"  {call['ordinal']}. {call['tool']} · " + " · ".join(details)
+            timing = ((label, call[key]) for key, label in (
+                ("approval_wait_us", "approval wait"), ("effect_to_result_us", "effect to result"),
+            ) if key in call)
+            if elapsed := " · ".join(f"{label} {format_elapsed_us(value)}" for label, value in timing):
+                yield f"     {elapsed}"
         if extra := execution["count"] - len(execution["calls"]):
             yield f"  … {extra} additional calls"
 
@@ -249,7 +280,7 @@ def valid_tool_execution(view, *, proposal, through):
     required = {"ordinal", "tool", "state", "receipts"}
     for ordinal, row in enumerate(rows, 1):
         if (not isinstance(row, dict) or not required <= row.keys() <= required | {
-            "executed", "exit_code", "timed_out", "error_code",
+            "executed", "exit_code", "timed_out", "error_code", *_TOOL_TIMINGS,
         } or type(row["ordinal"]) is not int or row["ordinal"] != ordinal or not _valid_label(row["tool"])
                 or not isinstance(row["state"], str) or row["state"] not in _TOOL_STATES):
             return False
@@ -260,10 +291,14 @@ def valid_tool_execution(view, *, proposal, through):
                 or ("exit_code" in row and (type(row["exit_code"]) is not int or type(row.get("timed_out")) is not bool))
                 or ("error_code" in row and (not isinstance(row["error_code"], str) or row["error_code"] not in TOOL_ERROR_CODES))):
             return False
+        paired = {field for field, *_ in _timing_pairs(receipts)}
+        if any(field not in paired or type(row[field]) is not int or not 0 <= row[field] < 2**63
+               for field in _TOOL_TIMINGS.keys() & row.keys()):
+            return False
     return True
 
 
-def read_tool_inventory(journal, workspace: str, turn_id: str, attempt: int | None = None) -> dict:
+def read_tool_inventory(journal, workspace: str, turn_id: str, attempt: int | None = None, *, include_timing=True) -> dict:
     turn = UUID(turn_id).hex
     if attempt is not None and (type(attempt) is not int or not 1 <= attempt <= 2**63 - 1):
         raise ValueError("Use a positive model-attempt receipt sequence.")
@@ -309,7 +344,7 @@ def read_tool_inventory(journal, workspace: str, turn_id: str, attempt: int | No
         outcome, proposal = _selected_outcome(db, turn, selected, step)
         view.update(selected_step=step, **outcome)
         if proposal and (execution := _execution(db, journal, workspace, turn, stream["parent"], step,
-                                                 outcome["outcome_sequence"], proposal)):
+                                                 outcome["outcome_sequence"], proposal, include_timing=include_timing)):
             view["tool_execution"] = execution
         if observation := provider_outcomes_in(db, turn, attempt_sequence=selected, step=step):
             view["provider_outcome"] = observation

@@ -41,6 +41,24 @@ def contract_digest(contract: dict[str, Any]) -> str:
     return hashlib.sha256(contract_bytes(contract)).hexdigest()
 
 
+def journal_elapsed_us(start: str | None, end: str | None) -> int | None:
+    """Measure the wall-clock interval between two recorded UTC observations."""
+    if not isinstance(start, str) or not isinstance(end, str):
+        return None
+    try:
+        before, after = datetime.fromisoformat(start), datetime.fromisoformat(end)
+    except ValueError:
+        return None
+    if before.tzinfo is None or after.tzinfo is None or after < before:
+        return None
+    delta = after - before
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
+def format_elapsed_us(elapsed: int) -> str:
+    return f"{elapsed / 1_000:.1f} ms" if elapsed < 1_000_000 else f"{elapsed / 1_000_000:.2f} s"
+
+
 class JournalConflict(ValueError):
     """The command ID has a different meaning or the stream changed."""
 

@@ -26,6 +26,7 @@ from wairu.host.protocol import (
     MAX_FRAME,
     MAX_VIEW_BYTES,
     MINOR,
+    TURN_RECEIPT_TIMING,
     TURN_TOOLS_TRANSPORT,
     VIEW_CHUNK,
     HostError,
@@ -256,7 +257,10 @@ class HostClient:
 
         turn = UUID(turn_id).hex
         scope = {"turn_id": turn, **({"attempt": attempt} if attempt is not None else {})}
-        method = TURN_TOOLS_TRANSPORT if TURN_TOOLS_TRANSPORT in self.hello.get("capabilities", ()) else "turn.tools"
+        capabilities = self.hello.get("capabilities", ())
+        if TURN_RECEIPT_TIMING in capabilities:
+            scope["include_timing"] = True
+        method = TURN_TOOLS_TRANSPORT if TURN_TOOLS_TRANSPORT in capabilities else "turn.tools"
         view = await self._read_view(method, "turn.tools.page", **scope)
         tail, sequence = view.get("through_seq"), view.get("selected_attempt")
         state, inventory = view.get("state"), view.get("inventory")
@@ -292,6 +296,8 @@ class HostClient:
             raise HostConnectionError("Request history is unavailable on this host")
         turn = UUID(turn_id).hex
         scope = {"turn_id": turn, "limit": limit}
+        if TURN_RECEIPT_TIMING in self.hello["capabilities"]:
+            scope["include_timing"] = True
         if anchor_turn_id is not None:
             scope["anchor_turn_id"] = UUID(anchor_turn_id).hex
         if before is not None:

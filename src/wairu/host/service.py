@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 from wairu.host.artifacts import CATALOG_LIMIT, ArtifactTransfer, artifact_catalog, artifact_range
 from wairu.host.protocol import (
     MAX_VIEW_BYTES,
+    TURN_RECEIPT_TIMING,
     TURN_TOOLS_TRANSPORT,
     VIEW_CHUNK,
     HostError,
@@ -94,7 +95,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "conversation.transcript", "conversation.usage", "conversation.usage.page",
          "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
          "turn.steer.status", "turn.provider_retry.inspect", "turn.archive.inspect", "interaction.read",
-         "turn.tools", TURN_TOOLS_TRANSPORT, "turn.tools.page", "turn.attempts", "turn.attempts.page",
+         "turn.tools", TURN_TOOLS_TRANSPORT, "turn.tools.page", "turn.attempts", "turn.attempts.page", TURN_RECEIPT_TIMING,
          "question.pending", "question.read",
          "question.form.pending", "question.form.read",
          "question.background.list", "question.background.page", "question.background.read",
@@ -219,11 +220,12 @@ class HostService:
                 require_fields(params, ("turn_id",))
                 return self._load(params["turn_id"])
             case "turn.tools" | "turn.tools.transport":
-                require_fields(params, ("turn_id",), ("attempt",))
+                require_fields(params, ("turn_id",), ("attempt", "include_timing"))
                 turn = _stream_id(params["turn_id"], "turn_id")
                 attempt = _number(params["attempt"], "attempt", 1) if "attempt" in params else None
+                include_timing = _boolean(params.get("include_timing", False), "include_timing")
                 self._scope("coding", turn)
-                view = read_tool_inventory(self.journal, self.workspace, turn, attempt)
+                view = read_tool_inventory(self.journal, self.workspace, turn, attempt, include_timing=include_timing)
                 if method == "turn.tools" and (outcome := view.get("provider_outcome")):
                     for route in outcome["routes"]:
                         route.pop("http", None)
@@ -235,10 +237,11 @@ class HostService:
             case "turn.attempts":
                 from wairu.sessions.recorded_provider import read_turn_attempts
 
-                require_fields(params, ("turn_id",), ("anchor_turn_id", "before", "limit"))
+                require_fields(params, ("turn_id",), ("anchor_turn_id", "before", "limit", "include_timing"))
                 turn = _stream_id(params["turn_id"], "turn_id")
                 limit = _number(params.get("limit", 12), "limit", 1, 50)
                 before = _number(params["before"], "before", 1) if "before" in params else None
+                include_timing = _boolean(params.get("include_timing", False), "include_timing")
                 parent = None
                 if "anchor_turn_id" in params:
                     anchor = _stream_id(params["anchor_turn_id"], "anchor_turn_id")
@@ -249,6 +252,7 @@ class HostService:
                     self._scope("coding", turn)
                 return self._open_view("turn attempts", read_turn_attempts(
                     self.journal, self.workspace, turn, parent=parent, limit=limit, before=before,
+                    include_timing=include_timing,
                 ))
             case "turn.attempts.page":
                 require_fields(params, ("snapshot_id", "offset"))

@@ -1437,6 +1437,7 @@ def test_saved_interactive_patch_still_requires_approval(workspace, monkeypatch,
     assert call["receipts"]["approval_request"] == request["sequence"]
     assert list(call["receipts"].values()) == sorted(call["receipts"].values())
     assert set(call["receipts"]) == {"approval_request", "approval_decision", "effect_start", "result"}
+    assert call["approval_wait_us"] >= 0 and call["effect_to_result_us"] >= 0
     if stream_tools:
         assert [s["stream_finish_reason"] for s in turn.steps.values()] == ["tool_calls"] * 3 + ["stop"]
         assert len({step["request_id"] for step in turn.steps.values() if step["calls"]}) == 3
