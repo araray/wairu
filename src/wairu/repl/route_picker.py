@@ -234,7 +234,10 @@ async def check_selected_effort(session) -> bool:
 
 def model_effort_choices(llm, provider: str, model: str, *, advertised=None) -> tuple[str, ...]:
     _, instance = _provider(llm, provider)
-    parameters = instance.get_supported_parameters(model)
+    describe = getattr(instance, "get_supported_parameters", None)
+    if not callable(describe):
+        return ("default",)
+    parameters = describe(model)
     supported = parameters.get("effort")
     if not isinstance(supported, dict):
         return ("default",)

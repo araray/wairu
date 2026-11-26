@@ -3397,9 +3397,15 @@ opened and carries over the source swarm's budget when it has one.
 Start `wairu run --tui-backend avui` and enter `/council` or `/council pick`.
 Choose a saved preset or **Build a custom roster**. For each voting seat, choose
 a configured instance, choose a text-capable model from its local cards or enter
-the deployment's model ID, and name the seat. A custom roster needs at least two
+the deployment's model ID, choose an effort if offered, and name the seat. A custom roster needs at least two
 distinct seat names. For a second or third round, you can also select a facilitator
 and pause after each nonfinal round for an owner decision.
+
+On the command line, use a seat such as
+`--seat 'reviewer=deepseek:deepseek-v4-pro?effort=max'`, or a facilitator such as
+`--facilitator 'deepseek:deepseek-v4-pro?effort=high'`. Presets use the same
+route suffix. The preview and saved council pin each effort. Different effort
+settings on the same model do not count as different models in the tally.
 
 Set **Voting order** to **fixed** to send requests one at a time. Select a seat
 and use **Move seat earlier** or **Move seat later** to change its position.

@@ -1592,7 +1592,7 @@ def run(
         help="Retain private HTTP bodies from supported providers for this many minutes.",
     ),
     facilitator: str | None = typer.Option(
-        None, "--facilitator", help="Nonvoting PROVIDER/MODEL or pool:NAME for later rounds."
+        None, "--facilitator", help="Nonvoting PROVIDER:MODEL[?effort=LEVEL] or pool:NAME for later rounds."
     ),
     preset: str | None = typer.Option(
         None, "--preset", help="Configured roster NAME or NAME@SHA256."
@@ -1603,7 +1603,9 @@ def run(
         None, "--expect-evidence", help="Require the previewed digest for swarm summaries and cited passages.",
     ),
     seat_role: list[str] = typer.Option([], "--seat-role", help="Assign a Grimoire role with NAME=QUALIFIED_ID[@SHA256]."),
-    seat: list[str] = typer.Option([], "--seat", help="Repeat NAME=PROVIDER/MODEL or NAME=pool:NAME for each seat."),
+    seat: list[str] = typer.Option(
+        [], "--seat", help="Repeat NAME=PROVIDER:MODEL[?effort=LEVEL] or NAME=pool:NAME for each seat.",
+    ),
     option: list[str] = typer.Option([], "--option", help="Repeat for each alternative."),
     decision_method: str | None = typer.Option(
         None, "--method", help="Use a fixed decision method: single, self-critique, paired or facilitated.",

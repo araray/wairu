@@ -17,6 +17,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from wairu.router import EFFORTS
 from wairu.sessions.coding_pool import CodingPool, checked_destination
 from wairu.sessions.council_blind import BLIND_SWARM_PROTOCOL, blind_material, validate_blind_swarm
 from wairu.sessions.council_decision import (
@@ -58,7 +59,7 @@ from wairu.sessions.council_usage import CouncilUsageObservation, council_budget
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest, default_journal
 from wairu.sessions.recorded_provider import observe_provider_options, record_provider_outcomes
 from wairu.sessions.spending import BudgetGuard, BudgetLedger, require_guarded_chat
-from wairu.sessions.swarm_routes import pool_grant
+from wairu.sessions.swarm_routes import pool_grant, split_worker_route, worker_grant
 from wairu.sessions.swarm_scheduling import MemberSchedule, RouteScheduler, SchedulePaused
 from wairu.sessions.trace import TraceRecorder
 from wairu.sessions.workflow_council_binding import (
@@ -77,14 +78,30 @@ class Seat:
     pool_name: str | None = None
     pool: CodingPool | None = None
     destination_revision: str | None = None
+    effort: str | None = None
+
+    def __post_init__(self):
+        if self.effort is not None and (self.pool_name or self.effort not in EFFORTS):
+            raise ValueError("Reasoning effort requires a direct council route and a supported level")
 
     @property
     def target(self) -> str:
-        return f"pool:{self.pool_name}" if self.pool_name else f"{self.provider}:{self.model}"
+        return self.route_spec.replace("/", ":", 1)
 
     @property
     def route_spec(self) -> str:
-        return self.target if self.pool_name else f"{self.provider}/{self.model}"
+        return f"pool:{self.pool_name}" if self.pool_name else worker_grant(self.provider, self.model, self.effort)
+
+    def request_options(self) -> dict:
+        if self.pool:
+            return {"pool": self.pool.name}
+        target, separator, parameters = self.target.partition("?")
+        if self.instance:
+            target += f"#{self.instance}"
+        options: dict = {"target": target + separator + parameters}
+        if self.adapter == "deepseek" and self.effort not in (None, "none"):
+            options["thinking"] = {"type": "enabled"}
+        return options
 
     def record(self) -> dict:
         record = asdict(self)
@@ -93,6 +110,8 @@ class Seat:
             record.pop("pool")
         if self.destination_revision is None:
             record.pop("destination_revision")
+        if self.effort is None:
+            record.pop("effort")
         return record
 
     @classmethod
@@ -121,13 +140,19 @@ class Seat:
             raise ValueError("Configured council presets require llmcore target preview")
         try:
             resolved = preview(
-                f"{self.target}#{self.provider}", guarded_output_tokens=output_limit,
+                f"{self.provider}:{self.model}#{self.provider}", guarded_output_tokens=output_limit,
                 **({"guarded_stream": True} if guarded_stream else {}),
             )
         except ConfigError as exc:
             raise ValueError(str(exc)) from exc
         if not resolved.instance or not resolved.provider or resolved.model != self.model:
             raise ValueError(f"Cannot pin council route {self.target}")
+        if self.effort is not None:
+            from wairu.repl.route_picker import model_effort_choices
+
+            choices = model_effort_choices(llm, resolved.instance, self.model)
+            if self.effort not in choices:
+                raise ValueError(f"Choose an effort supported by {resolved.instance}:{self.model} ({', '.join(choices)}).")
         revision = checked_destination(llm, resolved.spec()) if bind_destinations else None
         return replace(self, instance=resolved.instance, adapter=resolved.provider, destination_revision=revision)
 
@@ -141,12 +166,16 @@ class Seat:
     @classmethod
     def from_spec(cls, spec: str) -> Seat:
         name, _, route = spec.partition("=")
-        if re.fullmatch(r"[\w.-]+", name) and (pool := pool_grant(route)):
-            return cls(name, None, None, pool_name=pool)
-        match = re.fullmatch(r"([\w.-]+)=([\w.-]+)/([^?#\s]+)", spec)
-        if not match:
-            raise ValueError("Use NAME=PROVIDER/MODEL or NAME=pool:NAME for each council seat.")
-        return cls(*match.groups())
+        if re.fullmatch(r"[\w.-]+", name) and route:
+            if pool := pool_grant(route):
+                return cls(name, None, None, pool_name=pool)
+            try:
+                provider, model, effort = split_worker_route(re.sub(r"^([\w.-]+):", r"\1/", route, count=1))
+            except ValueError:
+                pass
+            else:
+                return cls(name, provider, model, effort=effort)
+        raise ValueError("Use NAME=PROVIDER:MODEL[?effort=LEVEL] or NAME=pool:NAME for each council seat.")
 
 
 def parse_seats(specs: list[str], *, minimum: int = 2) -> list[Seat]:
@@ -373,8 +402,7 @@ async def _ask(
             request = chat(
                 brief,
                 system_message=system,
-                **({"pool": seat.pool.name} if seat.pool else
-                   {"target": f"{seat.target}#{seat.instance}" if seat.instance else seat.target}),
+                **seat.request_options(),
                 save_session=False,
                 enable_rag=False,
                 tools=None,
@@ -754,6 +782,7 @@ async def deliberate(
     review_seats = (
         set(source_refresh["review_seats"]) if source_refresh else {s.name for s in seats}
     )
+    has_effort = any(seat.effort is not None for seat in seats) or (facilitator is not None and facilitator.effort is not None)
     if not replay_only and review_seats:
         if source_packet:
             passage_type()
@@ -763,7 +792,7 @@ async def deliberate(
             raise ValueError("This llmcore build must support pinned targets and chat_with_usage.")
         if budget_id:
             require_guarded_chat(llm, stream=guarded_stream, scheduled=scheduled)
-        if expected_roster is not None or ((guarded_stream or ordered) and previous is None):
+        if expected_roster is not None or ((guarded_stream or ordered or has_effort) and previous is None):
             try:
                 seats, facilitator, preview = council_roster(
                     llm, seats, facilitator, rounds, budget_id, output_limit, roles=roles,
@@ -784,7 +813,7 @@ async def deliberate(
                 raise CouncilRosterChanged(
                     "Preview the roster again. A route, role, price or transport changed, or the voting order or knowledge differs."
                 )
-        elif preset or owner_review or roles:
+        elif preset or owner_review or roles or has_effort:
             pinned = [
                 seat.pin(llm, output_limit, guarded_stream=guarded_stream, bind_destinations=bind_decision_destinations)
                 if seat.name in review_seats else seat

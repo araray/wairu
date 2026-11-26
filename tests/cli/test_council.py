@@ -44,7 +44,7 @@ class Provider:
         )
         return text, SimpleNamespace(
             provider=target.partition(":")[0],
-            configured_instance=target.partition("#")[2] or None,
+            configured_instance=target.partition("#")[2].partition("?")[0] or None,
             model=model,
             reported_model=wire[0] if wire else None,
             prompt_tokens=10,
@@ -108,6 +108,37 @@ def test_repeated_route_cannot_supply_two_distinct_supporters(tmp_path, monkeypa
     result, _ = run_council(tmp_path, monkeypatch, ["one=p/m", "two=p/m"], {"p:m": ("A", "m")})
     assert result.exit_code == 0
     assert json.loads(result.stdout)["recommendation"] is None
+
+
+def test_effort_is_bound_to_the_preview_without_creating_another_model_identity(tmp_path, monkeypatch):
+    from llmcore.model_cards.schema import ModelCard
+
+    backend = SimpleNamespace(
+        get_name=lambda: "p", get_supported_parameters=lambda _: {"effort": {"enum": ["low", "high", "max"]}},
+    )
+    card = ModelCard(provider="p", model_id="m", model_type="chat", capabilities={"reasoning": True})
+    monkeypatch.setattr(Provider, "get_available_providers", lambda _: ["p"], raising=False)
+    monkeypatch.setattr(Provider, "get_provider", lambda *args: backend, raising=False)
+    monkeypatch.setattr(Provider, "get_model_card", lambda *args: card, raising=False)
+    specs = ["one=p:m?effort=max", "two=p/m?effort=high"]
+    outcomes = {"p:m#p?effort=max": ("A", "m"), "p:m#p?effort=high": ("A", "m"),
+                "p:m#p?effort=low": lambda brief, _: moderator_reply(brief, "p:m", [])}
+    flags = ["--max-rounds", "2", "--facilitator", "p:m?effort=low"]
+    preview, provider = run_council(tmp_path, monkeypatch, specs, outcomes, *flags, "--preview-roster")
+    assert preview.exit_code == 0, (preview.output, preview.exception)
+    roster = json.loads(preview.stdout)["roster_preview"]
+    assert roster["distinct_adapter_models"] == 1 and not provider.calls
+    assert [row["effort"] for row in roster["seats"]] == ["max", "high", "low"]
+
+    checked = [*flags, "--expect-roster", roster["sha256"]]
+    changed, provider = run_council(tmp_path, monkeypatch, [specs[0], "two=p:m?effort=max"], outcomes, *checked)
+    assert changed.exit_code != 0 and "Preview the roster again" in changed.output and not provider.calls
+    result, provider = run_council(tmp_path, monkeypatch, specs, outcomes, *checked)
+    assert result.exit_code == 0, (result.output, result.exception)
+    report = json.loads(result.stdout)
+    assert report["votes"] == {"A": 2, "B": 0} and report["recommendation"] is None
+    assert report["facilitation"]["status"] == "published" and report["facilitation"]["requested"] == "p:m?effort=low"
+    assert {target for _, target, _ in provider.calls} == set(outcomes)
 
 
 def test_invalid_roster_makes_no_calls(tmp_path, monkeypatch):

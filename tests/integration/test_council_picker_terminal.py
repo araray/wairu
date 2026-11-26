@@ -537,6 +537,11 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
 
     exe, env, cli, calls = council_http.exe, council_http.env, council_http.cli, council_http.calls
     down = b"\x1b[B"
+    select_effort = guarded_stream and not fixed
+    deepseek_model = "deepseek-v4-flash" if select_effort else "deepseek-chat"
+    if select_effort:
+        profile = tmp_path / "wairu.toml"
+        profile.write_text(profile.read_text().replace('default_model="deepseek-chat"', f'default_model="{deepseek_model}"'))
 
     def vote():
         assert calls == [] and cli("council", "list") == []
@@ -567,6 +572,7 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
             (b"Add voting seat", down + b"\r"),
             (b"ab-deep", down + b"\r"),
             (b"model on", b"\r"),
+            *([(b"Choose effort", down * 3 + b"\r")] if select_effort else []),
             (b"Name the seat", b"critic\r"),
             *(
                 [(b"Voting order", down * 5 + b"\r"), (b"Ballot visibility", down * 6 + b"\r"),
@@ -597,7 +603,7 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
                 [(b"brief", down * 5 + b"\r"), (b"guarded text stream", down * 6 + b"\r")]
                 if guarded_stream else [(b"brief", down * 6 + b"\r")]
             ),
-            (b"Start recorded vote", vote),
+            ((b"Start recorded vote", b"effort max") if select_effort else b"Start recorded vote", vote),
             (b"Recommendation", b"/usage session\r"),
             (b"20 in / 10 out", b"/quit\r"),
         ],
@@ -613,17 +619,22 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
         assert memo["transport"] == memo["roster_preview"]["transport"] == "guarded-text-stream-v2"
     routes = [
         ("aa-kimi", "kimi:moonshot-v1-8k"),
-        ("ab-deep", "deepseek:deepseek-chat"),
+        ("ab-deep", f"deepseek:{deepseek_model}"),
     ]
     assert [(s["configured_instance"], s["resolved"]) for s in memo["seats"]] == (routes[::-1] if fixed else routes)
     assert {(path, wire["model"]) for path, wire in calls} == {
         ("/east/v1/chat/completions", "moonshot-v1-8k"),
-        ("/west/v1/chat/completions", "deepseek-chat"),
+        ("/west/v1/chat/completions", deepseek_model),
     }
+    if select_effort:
+        assert memo["roster_preview"]["seats"][1]["effort"] == "max"
+        assert memo["seats"][1]["requested"] == f"ab-deep:{deepseek_model}?effort=max"
+        [wire] = [body for _, body in calls if body["model"] == deepseek_model]
+        assert wire["reasoning_effort"] == "max" and wire["thinking"] == {"type": "enabled"}
     if fixed:
         assert memo["order"] == memo["roster_preview"]["order"] == "fixed"
         assert memo["knowledge"] == memo["roster_preview"]["knowledge"] == "latest"
-        assert [wire["model"] for _, wire in calls] == ["deepseek-chat", "moonshot-v1-8k"]
+        assert [wire["model"] for _, wire in calls] == [deepseek_model, "moonshot-v1-8k"]
     for _, wire in calls:
         assert wire["stream"] is guarded_stream
         if with_role:
@@ -646,10 +657,16 @@ def test_killed_guarded_voter_requires_owner_retry_and_preserves_ledger(tmp_path
 
     require_metered_streams()
     exe, env, cli, calls = council_http.exe, council_http.env, council_http.cli, council_http.calls
+    reader_route = "reader=aa-kimi/moonshot-v1-8k"
+    if cut == "provider-prefix":
+        profile = tmp_path / "wairu.toml"
+        profile.write_text(profile.read_text().replace('[providers.aa-kimi]\ntype="kimi"',
+                                                       '[providers.aa-kimi]\ntype="deepseek"'))
+        reader_route = "reader=aa-kimi:deepseek-v4-flash?effort=max"
     budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
     run = [
         "council", "run", "--question", "Ship?", "--option", "A", "--option", "B",
-        "--seat", "reader=aa-kimi/moonshot-v1-8k", "--seat", "critic=ab-deep/deepseek-chat",
+        "--seat", reader_route, "--seat", "critic=ab-deep/deepseek-chat",
         "--budget", budget, "--guarded-stream", "--max-rounds", "2", "--review-between-rounds",
     ]
     council_http.coordinate_cut.set()
@@ -700,6 +717,8 @@ main()
         council = cli(*show)
         assert council["transport"] == "guarded-text-stream-v2"
         assert council["events"][0]["body"]["version"] == 12
+        if cut == "provider-prefix":
+            assert council["events"][0]["body"]["pinned_seats"][0]["effort"] == "max"
         assert any(slot["seat"] == "reader" for slot in council["unconfirmed"])
         assert not any(
             event["kind"] == "seat.returned" and event["body"]["record"]["seat"] == "reader"
@@ -730,6 +749,8 @@ main()
     assert len(calls) == sent_before_retry + len(observed["unconfirmed"])
     east = [wire for path, wire in calls if "/east/" in path]
     assert len(east) == 2 and east[0] == east[1]
+    if cut == "provider-prefix":
+        assert east[0]["model"] == "deepseek-v4-flash" and east[0]["reasoning_effort"] == "max"
     assert all(wire["stream"] and wire["stream_options"] == {"include_usage": True} for _, wire in calls)
     reopened = cli("budget", "show", budget, "--attempts")
     [retained] = [row for row in reopened["attempts"] if row["id"] == original["id"]]

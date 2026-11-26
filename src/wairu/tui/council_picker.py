@@ -368,7 +368,24 @@ class CouncilPicker:
         self.menu(f"Choose a model on {instance}", [*choices, ("Back", back)])
 
     def assign(self, instance, moderator, index, model):
-        self.assign_route(f"{instance}/{model}", moderator, index, partial(self.models, instance, moderator, index))
+        from wairu.repl.route_picker import model_effort_choices
+        from wairu.sessions.swarm_routes import worker_grant
+
+        models = partial(self.models, instance, moderator, index)
+        Seat.from_spec(f"candidate={instance}/{model}")
+        levels = model_effort_choices(self.llm, instance, model)
+        if levels == ("default",):
+            self.assign_route(f"{instance}/{model}", moderator, index, models)
+            return
+
+        def choose():
+            self.menu(
+                f"{instance}:{model} · Choose effort",
+                [(level, partial(self.assign_route, worker_grant(instance, model, None if level == "default" else level),
+                                 moderator, index, choose)) for level in levels] + [("Back", models)],
+            )
+
+        choose()
 
     def assign_route(self, spec, moderator, index, back):
         def save(name):
@@ -803,8 +820,10 @@ class CouncilPicker:
                     continue
                 tariff = row["attempt_ceiling_nusd"]
                 price = "unknown" if tariff is None else format_usd(tariff)
+                effort = f" · effort {row['effort']}" if row.get("effort") else ""
                 lines.append(
-                    f"{row['name']} ({row['role']}) · {row['instance']}/{row['model']} · adapter {row['adapter']} · {price}/attempt"
+                    f"{row['name']} ({row['role']}) · {row['instance']}/{row['model']}{effort}"
+                    f" · adapter {row['adapter']} · {price}/attempt"
                 )
             ceiling = report["one_attempt_total_nusd"]
             lines.extend(
