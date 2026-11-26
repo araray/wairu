@@ -80,12 +80,14 @@ from wairu.sessions.tool_dispatch import (
     tool_role_mode_from_config,
 )
 from wairu.sessions.tool_outcomes import (
+    DEFAULT_TOOL_ROUNDS,
     EXIT_TOOL_REJECTED,
     EXIT_TOOL_STALLED,
     HOST_TOOL_VALIDATION_POLICY,
     REPEATED_TOOL_FAILURE_POLICY,
     TOOL_REJECTED,
     detached_shell_summary,
+    max_tool_rounds_from_config,
     tool_error_summary,
 )
 from wairu.sessions.trace import TraceRecorder
@@ -222,6 +224,7 @@ def print_command(
     tool_role = tool_role_mode_from_config(protocol_section)
     try:
         tool_schema_budget = tool_schema_budget_from_config(protocol_section)
+        max_tool_rounds = max_tool_rounds_from_config(protocol_section)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_FATAL
@@ -374,6 +377,7 @@ def print_command(
             if effective_engine != "darwin" and (resume_turn is None or receipts.opened.get("headless_mcp")):
                 mcp_sources = build_mcp_sources(load_mcp_config(config))
             if receipts:
+                recorded_rounds = receipts.opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS) if resume_turn else max_tool_rounds
                 binding = contract_digest({
                     "provider": effective_provider,
                     "model": effective_model,
@@ -385,6 +389,7 @@ def print_command(
                     "allowed_tools": sorted(parse_allowed_tools(allowed_tools)),
                     "permission_mode": permission_mode,
                     "persona_allow": persona_tool_allow,
+                    **({"max_tool_rounds": recorded_rounds} if recorded_rounds != DEFAULT_TOOL_ROUNDS else {}),
                     **({"mcp_sources": [asdict(source.server) for source in mcp_sources]} if mcp_sources else {}),
                 })
                 if resume_turn is not None:
@@ -436,6 +441,7 @@ def print_command(
                             **({"headless_mcp": True} if mcp_sources else {}),
                             local_skills=GRIMOIRE_SKILLDOC_PROFILE,
                             **({"tool_schema_budget": tool_schema_budget} if tool_schema_budget else {}),
+                            **({"max_tool_rounds": recorded_rounds} if recorded_rounds != DEFAULT_TOOL_ROUNDS else {}),
                             prompt=resolved_prompt,
                             attachments=attachments,
                             binding=binding,
@@ -455,6 +461,7 @@ def print_command(
                     tool_role=tool_role,
                     coding_loop=journaled or coding_loop_from_config(protocol_section),
                     **({"tool_schema_budget": tool_schema_budget} if tool_schema_budget else {}),
+                    **({"max_tool_rounds": max_tool_rounds} if max_tool_rounds != DEFAULT_TOOL_ROUNDS else {}),
                     **({"receipts": receipts} if receipts else {}),
                     recorder=recorder,
                     plugin_config=plugin_config,
@@ -530,6 +537,7 @@ async def _run_headless(
     persona_tool_allow: Optional[list[str]] = None,
     coding_loop: bool = False,
     tool_schema_budget: int = 0,
+    max_tool_rounds: int = DEFAULT_TOOL_ROUNDS,
     recorder: Optional[TraceRecorder] = None,
     receipts: CodingReceipts | None = None,
     stream: HeadlessJsonl | None = None,
@@ -639,6 +647,7 @@ async def _run_headless(
             tool_role=tool_role,
             coding_loop=coding_loop,
             tool_schema_budget=tool_schema_budget,
+            max_tool_rounds=max_tool_rounds,
             **({"on_stream_preview": stream.token} if stream and receipts and not moderation and not response_schema else {}),
             **({"on_token": stream.token} if stream and not receipts and not moderation and not response_schema else {}),
             **({"on_tool_activity": stream.tool_activity} if stream and not receipts else {}),

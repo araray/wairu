@@ -122,6 +122,21 @@ def test_legacy_feedback_closes_tool_catalog(coding_cli):
     assert Path("answer.py").read_text() == "value = 1\n"
 
 
+@pytest.mark.parametrize(("loop", "limit", "expected"), [
+    ("coding", 0, []),
+    ("legacy", 0, []),
+    ("coding", 1, ["read_file_lines"]),
+    ("coding", 2, ["read_file_lines", "patch_file"]),
+])
+def test_configured_round_limit_disables_tools_for_the_final_request(coding_cli, loop, limit, expected):
+    provider, run = coding_cli
+    result = run(f'[wairu.protocol]\ntool_loop = "{loop}"\nmax_tool_rounds = {limit}\n')
+    assert provider.calls == expected
+    assert [bool(names) for names in provider.schemas] == [True] * limit + [False]
+    assert [call["name"] for call in result["tool_calls"]] == expected
+    assert Path("answer.py").read_text() == ("value = 2\n" if limit == 2 else "value = 1\n")
+
+
 @pytest.mark.parametrize("protocol", ["auto", "off"])
 @pytest.mark.parametrize("expected_value,answer", [(2, "Verified."), (3, "Verification failed.")])
 def test_coding_feedback_can_read_edit_and_verify(coding_cli, protocol, expected_value, answer):

@@ -528,8 +528,11 @@ async def test_status_shows_selected_and_saved_served_routes_and_recorded_runtim
                       _pending_recorded_turn=pending, _session_plan=plan, _recorded_budget="budget-1",
                       accepts_attached_prompts=True, active_persona=SimpleNamespace(name="review"),
                       _swarm=SimpleNamespace(enabled=True))
+    current._tool_dispatcher.coding_loop = True
+    current._tool_dispatcher.max_tool_rounds = 9
     rows = dict(await status_rows(current))
     assert rows["Wairu"]
+    assert rows["Tool rounds per new turn"] == "9"
     assert rows["Workspace"] == str(tmp_path)
     assert rows["Model route"] == "next/choice"
     assert rows["Last saved chat route"] == "fallback/known · reported as known-2026�[test]"

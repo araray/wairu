@@ -85,6 +85,13 @@ In the coding loop, each step receives the permitted tools until the round
 limit. The last model request receives the remaining evidence for its answer.
 A failed verifier appears as `ok: false` in headless JSON.
 
+Set `max_tool_rounds` in `[wairu.protocol]` to change the limit for new Lite
+turns in the REPL, AVUI, and `-p`. The default is five tool-capable model
+steps. Set it to `0` for a reply without tools. A legacy turn still has at
+most one tool round. `/status` shows the limit for new turns. Recorded
+turns resume with their original limit and keep the existing approval and
+spending rules.
+
 On a compatible llmcore build, native tool results attach to the assistant
 message that requested them. A reviewer can read a file, read it again after
 an edit in a later assignment, and compare both results even when the service

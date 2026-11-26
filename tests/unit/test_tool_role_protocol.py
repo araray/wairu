@@ -678,16 +678,18 @@ class TestContinuationThreadsBothPaths:
 
 
 @pytest.mark.parametrize("tool_role", ["auto", "off"])
-async def test_coding_round_limit_ends_with_tools_disabled(tool_role):
+@pytest.mark.parametrize("limit", [1, 8])
+async def test_coding_round_limit_ends_with_tools_disabled(tool_role, limit):
     handler = AsyncMock(return_value="done")
     tool = _make_tool("read", handler)
     llm = ToolRoleLLMCore(
-        chat_texts=["", "bounded answer"], raw_seq=[_openai_raw(("id", "read", {}))],
+        chat_texts=[""] * limit + ["bounded answer"],
+        raw_seq=[_openai_raw((f"id-{index}", "read", {})) for index in range(limit)],
     )
     dispatcher = ToolDispatcher(llm, "sid", tools=[tool], coding_loop=True, tool_role=tool_role)
-    result = await dispatcher.run_turn("inspect", "SYS", max_tool_rounds=1)
-    assert [bool(call["tools"]) for call in llm.chat_calls] == [True, False]
-    handler.assert_awaited_once()
+    result = await dispatcher.run_turn("inspect", "SYS", max_tool_rounds=limit)
+    assert [bool(call["tools"]) for call in llm.chat_calls] == [True] * limit + [False]
+    assert handler.await_count == limit
     assert result.response_text == "bounded answer"
 
 

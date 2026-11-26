@@ -168,6 +168,7 @@ from wairu.sessions.tool_artifacts import (
     read_artifact,
 )
 from wairu.sessions.tool_outcomes import (
+    DEFAULT_TOOL_ROUNDS,
     HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICY,
     REPEATED_TOOL_FAILURE_POLICY,
@@ -1434,6 +1435,7 @@ class ToolDispatcher:
         coding_loop: bool = False,
         stream_tools: bool = False,
         tool_schema_budget: int = 0,
+        max_tool_rounds: int = DEFAULT_TOOL_ROUNDS,
         recorder: Optional["TraceRecorder"] = None,
         provider_attempts: LastProviderAttempt | None = None,
         moderation: Optional["ModerationGuard"] = None,
@@ -1470,6 +1472,7 @@ class ToolDispatcher:
             require_guarded_chat(llmcore)
         self.coding_loop = coding_loop
         self.tool_schema_budget = tool_schema_budget
+        self.max_tool_rounds = max_tool_rounds
         self._recorder = recorder
         self._provider_attempts = provider_attempts
         self._llmcore = llmcore
@@ -1723,7 +1726,9 @@ class ToolDispatcher:
         """Project known tools and their current policy without activating sources."""
         omissions = []
         entries = self._aggregate_tools(preview_omissions=omissions, cached_only=True)
-        deferred = {tool.name for tool in self._deferred_candidates(entries, 5, schema_budget=self.tool_schema_budget)}
+        deferred = {tool.name for tool in self._deferred_candidates(
+            entries, self.max_tool_rounds, schema_budget=self.tool_schema_budget,
+        )}
         return self._tool_inventory_rows(entries, deferred, inspect_policy=True), omissions
 
     def _tool_inventory_rows(self, entries, deferred, *, inspect_policy=False):
@@ -2077,9 +2082,10 @@ class ToolDispatcher:
                 omissions.append("The program tool requires sandbox admission at send time")
             if (patch := self._patch_tool(entries, workspace, editor_mode=self._editor_patch_mode())) is not None:
                 entries.append((patch, None))
-        deferred = self._deferred_catalog(entries, max_tool_rounds=5,
+        deferred = self._deferred_catalog(entries, max_tool_rounds=self.max_tool_rounds,
                                           schema_budget=0 if planning else self.tool_schema_budget)
-        definitions = [td for td, _ in entries if td is plan_tool or self._is_tool_allowed(td.name)]
+        definitions = ([td for td, _ in entries if td is plan_tool or self._is_tool_allowed(td.name)]
+                       if self.max_tool_rounds else [])
         if deferred:
             definitions = [td for td in definitions if td.name not in deferred.definitions]
             definitions.append(deferred.definition())
@@ -2144,7 +2150,7 @@ class ToolDispatcher:
         message: str,
         system_prompt: str,
         *,
-        max_tool_rounds: int = 5,
+        max_tool_rounds: int | None = None,
         provider: Optional[str] = None,
         model: Optional[str] = None,
         manual_route: bool = False,
@@ -2168,7 +2174,7 @@ class ToolDispatcher:
             message: The user-role message to send.
             system_prompt: The system prompt; only actually sent on the first
                 ``chat()`` call of the dispatcher's lifetime (P5 fix).
-            max_tool_rounds: Safety cap on tool-execution rounds.
+            max_tool_rounds: Override the dispatcher's cap. Recorded turns use their admitted limit.
             provider: Per-turn provider override (F5 smart router).  Applies
                 to EVERY ``chat()`` call of this turn (including tool-result
                 feedback rounds); ``None`` keeps the dispatcher default.
@@ -2186,6 +2192,16 @@ class ToolDispatcher:
             A :class:`ToolTurnResult`.
         """
         worker_turn = receipts if isinstance(receipts, RecordedWorkerTurn) else None
+        if receipts and receipts.stream_category == "coding":
+            if "max_tool_rounds" in receipts.opened:
+                admitted = receipts.opened["max_tool_rounds"]
+                if max_tool_rounds is not None and max_tool_rounds != admitted:
+                    raise UnsettledTurn("contract_changed", "The turn has a different recorded tool round limit")
+                max_tool_rounds = admitted
+            elif max_tool_rounds is None:
+                max_tool_rounds = DEFAULT_TOOL_ROUNDS
+        if max_tool_rounds is None:
+            max_tool_rounds = self.max_tool_rounds
         route_options: dict[str, Any] = {}
         if manual_route:
             from wairu.repl.route_picker import route_request
@@ -2473,7 +2489,7 @@ class ToolDispatcher:
         if required_images and not attachment_messages:
             raise UnsettledTurn("image_unavailable", "Could not prepare the required image attachments")
 
-        if self.coding_loop and max_tool_rounds <= 0:
+        if max_tool_rounds <= 0:
             llmcore_tools = None
         if worker_inbox and worker_inbox.checkpoint:
             # Recovery may regrant a peer capability revoked before the saved request.

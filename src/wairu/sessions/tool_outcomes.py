@@ -6,6 +6,7 @@ from wairu.sessions.journal import contract_digest
 
 REPEATED_TOOL_FAILURE_POLICY = 1
 HOST_TOOL_VALIDATION_POLICY = 1
+DEFAULT_TOOL_ROUNDS = 5
 HOST_TOOL_REJECTION = "host_validation"
 EXIT_TOOL_STALLED = 6
 EXIT_TOOL_REJECTED = 7
@@ -19,6 +20,13 @@ TOOL_STALL_SYNTHESIS = (
 TOOL_ERROR_CODES = frozenset({
     "invalid_args", "unknown_tool", "denied", "stale_target", "unavailable", "timeout", "execution_failed",
 })
+
+
+def max_tool_rounds_from_config(section: object) -> int:
+    rounds = section.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS) if isinstance(section, dict) else DEFAULT_TOOL_ROUNDS
+    if type(rounds) is not int or rounds < 0:
+        raise ValueError("wairu.protocol.max_tool_rounds must be a non-negative integer")
+    return rounds
 
 
 def tool_failure(code: str, message: str) -> dict:

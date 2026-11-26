@@ -66,6 +66,7 @@ from wairu.sessions.tool_dispatch import (
     coding_loop_from_config,
     tool_role_mode_from_config,
 )
+from wairu.sessions.tool_outcomes import DEFAULT_TOOL_ROUNDS, max_tool_rounds_from_config
 from wairu.sessions.usage import UsageTally
 from wairu.tui.components import (
     StreamRenderer,
@@ -1092,6 +1093,7 @@ class REPLSession:
     def _recorded_binding(
         self, policy: str | None = None, *, managed_source: bool = False, frozen_swarm_preset: bool = False,
         config: dict[str, Any] | None = None,
+        max_tool_rounds: int = DEFAULT_TOOL_ROUNDS,
     ) -> str:
         project = ""
         if not self._scoped_recorded_instructions():
@@ -1102,6 +1104,21 @@ class REPLSession:
             else:
                 project = self._project_context_block
         config = self._config if config is None else config
+        if isinstance(config, dict) and isinstance(settings := config.get("wairu"), dict):
+            protocol = settings.get("protocol")
+            if isinstance(protocol, dict) and "max_tool_rounds" in protocol:
+                # The limit is admitted in turn.opened and reused by the dispatcher.
+                wairu = dict(settings)
+                other = {key: value for key, value in protocol.items() if key != "max_tool_rounds"}
+                if other:
+                    wairu["protocol"] = other
+                else:
+                    wairu.pop("protocol")
+                config = dict(config)
+                if wairu:
+                    config["wairu"] = wairu
+                else:
+                    config.pop("wairu")
         if (frozen_swarm_preset and isinstance(config, dict)
                 and isinstance(settings := config.get("wairu"), dict)
                 and isinstance(swarm := settings.get("swarm"), dict)):
@@ -1116,6 +1133,7 @@ class REPLSession:
             config = {**config, "wairu": wairu}
         return contract_digest({
             "config": config,
+            **({"max_tool_rounds": max_tool_rounds} if max_tool_rounds != DEFAULT_TOOL_ROUNDS else {}),
             "project_context": project,
             "engine": self.active_engine,
             "provider": self.provider, "model": self.model,
@@ -1132,7 +1150,8 @@ class REPLSession:
             return False
         # Recorded turns always use the coding loop and each provider attempt
         # binds its transport. Older configuration digests include these preferences.
-        fixed = {key: value for key, value in protocol.items() if key not in ("tool_loop", "stream_tools")}
+        fixed = {key: value for key, value in protocol.items()
+                 if key not in ("tool_loop", "stream_tools", "max_tool_rounds")}
         for loop, streaming in product(("coding", "legacy", None), (None, False, True)):
             preferences = {key: value for key, value in (("tool_loop", loop), ("stream_tools", streaming))
                            if value is not None}
@@ -1369,6 +1388,7 @@ class REPLSession:
                 steering["attached_steering" if attached else "owner_steering"] = True
             if callback := getattr(self._ui, "recorded_turn_preparing", None):
                 callback(receipts)
+            max_tool_rounds = max_tool_rounds_from_config(self._wairu_config_section("protocol"))
             await receipts.open_interactive(
                 submission=submission,
                 llmcore_session_id=self.llmcore_session_id,
@@ -1379,7 +1399,10 @@ class REPLSession:
                 local_skills=GRIMOIRE_SKILLDOC_PROFILE,
                 **({"tool_schema_budget": self._tool_dispatcher.tool_schema_budget}
                    if not planning and self._tool_dispatcher.tool_schema_budget else {}),
-                binding=self._recorded_binding(RECORDED_PROJECT_BINDING, frozen_swarm_preset=frozen_swarm_preset),
+                **({"max_tool_rounds": max_tool_rounds} if max_tool_rounds != DEFAULT_TOOL_ROUNDS else {}),
+                binding=self._recorded_binding(
+                    RECORDED_PROJECT_BINDING, frozen_swarm_preset=frozen_swarm_preset, max_tool_rounds=max_tool_rounds,
+                ),
                 archive_history_digest=history.pop("archive_digest"), history=history,
                 **steering,
                 **questions,
@@ -1394,7 +1417,9 @@ class REPLSession:
                 **budget_fields,
                 **({"swarm_scope": swarm_scope} if swarm_scope else {}),
                 **({"program_profile": program_profile} if program_profile else {}),
-                **({"managed_source_binding": self._recorded_binding(managed_source=True, frozen_swarm_preset=frozen_swarm_preset)}
+                **({"managed_source_binding": self._recorded_binding(
+                    managed_source=True, frozen_swarm_preset=frozen_swarm_preset, max_tool_rounds=max_tool_rounds,
+                )}
                    if not planning and self._tool_dispatcher.supports_managed_source() else {}),
                 **({"plan_policy": planning} if planning else {}),
                 **({"accepted_plan": accepted} if accepted else {}),
@@ -1529,8 +1554,10 @@ class REPLSession:
         if dispatcher is None or dispatcher.session_id != opened["llmcore_session_id"]:
             raise UnsettledTurn("session_changed", "The admitted llmcore session is unavailable")
         frozen_swarm_preset = bool(opened.get("swarm_scope", {}).get("worker_preset"))
+        binding_options = {"frozen_swarm_preset": frozen_swarm_preset,
+                           "max_tool_rounds": opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)}
         if not self._matches_recorded_binding(
-            opened["binding"], opened.get("binding_policy"), frozen_swarm_preset=frozen_swarm_preset,
+            opened["binding"], opened.get("binding_policy"), **binding_options,
         ):
             # A reviewed Git snapshot travels with the job. Recent Git history
             # is advisory once that immutable source has an explicit approval.
@@ -1539,7 +1566,7 @@ class REPLSession:
                 for decision in receipts.approvals.values()
             )
             if not source_approved or not self._matches_recorded_binding(
-                opened.get("managed_source_binding"), managed_source=True, frozen_swarm_preset=frozen_swarm_preset,
+                opened.get("managed_source_binding"), managed_source=True, **binding_options,
             ):
                 raise UnsettledTurn("contract_changed", "Resume with the original configuration, route and persona")
         if instructions := opened.get("workspace_instructions"):
@@ -2013,6 +2040,7 @@ class REPLSession:
                 tool_role=tool_role_mode_from_config(self._wairu_config_section("protocol")),
                 coding_loop=self._record_coding_turns or coding_loop_from_config(self._wairu_config_section("protocol")),
                 tool_schema_budget=tool_schema_budget_from_config(self._wairu_config_section("protocol")),
+                max_tool_rounds=max_tool_rounds_from_config(self._wairu_config_section("protocol")),
                 local_skills=True,
                 skilldocs=self._require_grimoire_runtime().skilldocs,
                 tool_inventory_sources=self._tool_inventory_sources,

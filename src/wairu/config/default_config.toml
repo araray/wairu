@@ -219,6 +219,9 @@ tool_role = "auto"
 # has no tools. "legacy" preserves the original feedback-only request.
 tool_loop = "coding"
 
+# Cap tool-capable steps per new Lite turn. Set 0 for replies without tools.
+# max_tool_rounds = 5
+
 # A positive schema token budget enables the Lite coding loop and loads
 # additional tools through find_tools.
 # tool_schema_budget = 2304

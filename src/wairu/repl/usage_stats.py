@@ -168,6 +168,9 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
         loop = getattr(dispatcher, "coding_loop", None)
         if info.get("engine") == "lite" and type(loop) is bool:
             rows.append(("Tool loop", "Coding" if loop else "Legacy"))
+            rounds = getattr(dispatcher, "max_tool_rounds", None)
+            if type(rounds) is int:
+                rows.append(("Tool rounds per new turn", str(rounds if loop else min(rounds, 1))))
         rows.append(("Tool approval", "Prompt for tools requiring approval"))
     if persona := _text(getattr(getattr(session, "active_persona", None), "name", None)):
         rows.append(("Persona", _display(persona)))

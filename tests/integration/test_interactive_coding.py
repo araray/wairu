@@ -1228,6 +1228,9 @@ def test_saved_interactive_patch_still_requires_approval(workspace, monkeypatch,
     monkeypatch.chdir(workspace)
     monkeypatch.setenv("HOME", str(workspace))
     _seed_conversation(workspace)
+    config = workspace / "fixture.toml"
+    original = config.read_text()
+    config.write_text(original + '\n[wairu.protocol]\nmax_tool_rounds = 3\n')
     if stream_tools:
         (workspace / "reuse-ids").touch()
     display = [] if stream_tools else ["--no-tui"]
@@ -1239,6 +1242,7 @@ def test_saved_interactive_patch_still_requires_approval(workspace, monkeypatch,
         _stop(process, output)
     turn = _turn(workspace)
     assert turn.inflight == 1 and len(turn.steps) == 1 and not turn.requests
+    assert turn.status()["max_tool_rounds"] == 3
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
 
@@ -1246,6 +1250,7 @@ def test_saved_interactive_patch_still_requires_approval(workspace, monkeypatch,
         assert turn.provider_attempt["completion"]["tool_stream"] is True
         assert turn.steps[0]["stream_finish_reason"] == "tool_calls"
 
+    config.write_text(original + '\n[wairu.protocol]\nmax_tool_rounds = 1\n')
     profile = ["run", "--engine", "lite", *display, "--resume-turn", turn.id]
     process, _, output = _start(workspace, profile)
     try:

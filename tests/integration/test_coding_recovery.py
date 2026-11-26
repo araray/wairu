@@ -343,6 +343,10 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             assert feedback[0].content == feedback[1].content and "missing.py" in feedback[0].content
             assert not tools and context[-1].content.startswith("The last two tool rounds failed in the same way.")
             return {"message": {"role": "assistant", "content": "Incorrect completion claim. GOAL_COMPLETE"}}
+        if (workspace / "one-tool-round").exists() and feedback:
+            assert not tools and len(feedback) == 1
+            assert feedback[0].tool_call_id == "read_file_lines" and "value = 1" in feedback[0].content
+            return {"message": {"role": "assistant", "content": "Inspected the file. The edit is pending."}}
         if not feedback:
             if crash == "model":
                 reached.set()
@@ -611,6 +615,26 @@ def interrupted(workspace, name, *, legacy_feedback=False):
     turn.load()
     assert turn.closed is None
     return turn
+
+
+def test_headless_resume_keeps_the_recorded_tool_round_limit(workspace):
+    from llmcore.api import LLMCore
+
+    if not hasattr(LLMCore, "get_saved_chat_completion"):
+        pytest.skip("requires llmcore saved completions")
+    config = workspace / "fixture.toml"
+    original = config.read_text()
+    config.write_text(original + '\n[wairu.protocol]\nmax_tool_rounds = 1\n')
+    (workspace / "one-tool-round").touch()
+    turn = interrupted(workspace, "response-saved/0")
+    assert turn.status()["max_tool_rounds"] == 1
+    config.write_text(original + '\n[wairu.protocol]\nmax_tool_rounds = 8\n')
+    code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 0, (result, stderr)
+    assert result["response"] == "Inspected the file. The edit is pending."
+    assert [call["name"] for call in result["tool_calls"]] == ["read_file_lines"]
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
+    assert (workspace / "answer.py").read_text() == "value = 1\n"
 
 
 @pytest.mark.parametrize("cut", ["before-tool-stall", "tools.stalled"])

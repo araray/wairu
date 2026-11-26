@@ -595,6 +595,11 @@ class CodingReceipts(JournalWriter):
                 or type(body["tool_schema_budget"]) is not int or body["tool_schema_budget"] <= 0
             ):
                 raise ValueError("Invalid recorded tool schema budget")
+            if "max_tool_rounds" in body and (
+                self.stream_category != "coding" or version == 1
+                or type(body["max_tool_rounds"]) is not int or body["max_tool_rounds"] < 0
+            ):
+                raise ValueError("Invalid recorded tool round limit")
             worker_context = self.stream_category == "swarm-turn" and "compaction" in body
             if worker_context:
                 from wairu.sessions.swarm_compaction import validate_worker_compaction_policy
@@ -1050,6 +1055,8 @@ class CodingReceipts(JournalWriter):
         elif kind in {"attempt.settled", "attempt.reconciled"}:
             if self.tool_stall and body["calls"]:
                 raise ValueError("A stalled coding turn cannot admit more tools")
+            if "max_tool_rounds" in self.opened and body["calls"] and body["step"] >= self.opened["max_tool_rounds"]:
+                raise ValueError("A coding turn cannot admit tools beyond its recorded round limit")
             if "model_usage" in body and (not self.interactive or not valid_model_usage(body["model_usage"])):
                 raise ValueError("Invalid recorded model usage")
             if "context_observation" in body and (
@@ -2364,6 +2371,7 @@ class CodingReceipts(JournalWriter):
             "turn_id": self.id,
             "through_seq": self.tail,
             "closed": self.closed is not None,
+            **({"max_tool_rounds": self.opened["max_tool_rounds"]} if "max_tool_rounds" in self.opened else {}),
             **({"tool_schema_budget": self.opened["tool_schema_budget"]} if "tool_schema_budget" in self.opened else {}),
             **({"program_capability": {
                 "state": "available" if self.program_profile else "unavailable" if self.program_admission else "pending",
