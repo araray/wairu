@@ -80,6 +80,12 @@ async def test_selecting_explicit_openai_model_recovers_from_unavailable_startup
         assert session._llmcore is None
         try:
             assert parse_model_reference(session, "openai:gpt-6-luna") == ("openai", "gpt-6-luna")
+            with monkeypatch.context() as fault:
+                fault.setattr(session, "_build_route_client", AsyncMock(side_effect=RuntimeError("private failure")))
+                with pytest.raises(ValueError, match="/status providers openai") as failure:
+                    await apply_route(session, provider="openai", model="gpt-6-luna")
+                assert "private failure" not in str(failure.value)
+                assert session._llmcore is None and current_route(session).provider == "unavailable-startup"
             await session.process_input("/model openai:gpt-6-luna")
             assert session._tool_dispatcher is not None
             assert session.get_session_info()["provider"] == "openai"
@@ -720,14 +726,18 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
     assert not fake.failures and len(fake.requests) == (7 if record else 6)
 
 
-@pytest.mark.parametrize(("provider", "env_name", "separator", "model"), [
-    ("openai", "OPENAI_API_KEY", "/", "gpt-6-luna"),
-    ("openrouter", "OPENROUTER_API_KEY", ":", "fixture-team/inkling-2-mini-preview"),
+@pytest.mark.parametrize(("launcher", "provider", "env_name", "separator", "model"), [
+    ("wairu", "openai", "OPENAI_API_KEY", "/", "gpt-6-luna"),
+    ("wairu-next", "openai", "OPENAI_API_KEY", "/", "gpt-6-luna"),
+    ("wairu", "openrouter", "OPENROUTER_API_KEY", ":", "fixture-team/inkling-2-mini-preview"),
 ])
 def test_installed_repl_switches_from_offline_startup_with_exported_key(
-    tmp_path, monkeypatch, provider, env_name, separator, model,
+    tmp_path, monkeypatch, launcher, provider, env_name, separator, model,
 ):
-    entry = Path(sys.executable).with_name("wairu")
+    next_profile = launcher == "wairu-next"
+    if next_profile:
+        pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name(launcher)
     if not entry.is_file():
         pytest.skip("Requires the installed Wairu entry point")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -776,12 +786,16 @@ def test_installed_repl_switches_from_offline_startup_with_exported_key(
         )
 
         transcript = tmp_path / "terminal.log"
-        with Peer([str(entry), "run", "--engine", "lite"], env, tmp_path, 60, transcript) as peer:
-            peer.terminal(b"wairu [")
+        args = [str(entry)] if next_profile else [str(entry), "run", "--engine", "lite"]
+        with Peer(args, env, tmp_path, 30, transcript) as peer:
+            peer.terminal(b"No active model. Use /model")
+            peer.terminal(b"Enter sends" if next_profile else b"wairu [")
             if provider == "openrouter":
                 peer.send(b"/provider refresh openrouter\r")
                 peer.terminal(b"1 listed by provider")
                 peer.terminal(b"wairu [")
+                peer.send(f"/model {provider}{separator}{model}\r".encode())
+            elif next_profile:
                 peer.send(f"/model {provider}{separator}{model}\r".encode())
             else:
                 partial = f"/model {provider}{separator}{model[:-1]}".encode()
@@ -791,17 +805,20 @@ def test_installed_repl_switches_from_offline_startup_with_exported_key(
                 peer.terminal(f"/model {provider}{separator}{model}".encode())
                 peer.send(b"\r")
             peer.terminal(b"Route selected")
-            peer.terminal(b"wairu [")
+            if not next_profile:
+                peer.terminal(b"wairu [")
             peer.send(b"Hello from the installed terminal.\r")
             peer.terminal(b"Wairu route verified.")
-            peer.terminal(b"wairu [")
+            peer.terminal(b"turn 1" if next_profile else b"wairu [")
             peer.send(b"/usage session\r")
             peer.terminal(b"Saved conversation")
             peer.terminal(b"provider-reported")
-            peer.terminal(b"wairu [")
+            if not next_profile:
+                peer.terminal(b"wairu [")
             peer.send(b"/status\r")
             peer.terminal(b"Last saved chat route")
-            peer.terminal(b"wairu [")
+            if not next_profile:
+                peer.terminal(b"wairu [")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 

@@ -323,7 +323,9 @@ async def _new_client(session, provider, model):
     try:
         return await session._build_route_client(provider, model)
     except Exception as exc:
-        raise ValueError("Could not start the selected provider. Check its credentials with /auth.") from exc
+        raise ValueError(
+            f"Could not start {provider}. Use /status providers {provider} to check its configuration and key source."
+        ) from exc
 
 
 async def close_provider_draft(session, client) -> None:

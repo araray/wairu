@@ -4528,8 +4528,10 @@ Headless `wairu -p` uses its own `--record-turn` option.
 
 #### Choose providers and models in the terminal
 
-Start the local build with `/av/venvs/wairu/bin/wairu`. Add
-`run --tui-backend avui` to use the full-screen pickers.
+Start the local build with `/av/venvs/wairu/bin/wairu-next` for the AVUI
+pickers. If the startup route is unavailable, use `/model INSTANCE:MODEL`
+to select a route with an exported key, or `/provider` to set up a key.
+`/status providers INSTANCE` shows the local configuration and key source.
 When present, the CLI uses the tokenizer files in the virtual environment’s
 `share/tiktoken` directory. `TIKTOKEN_CACHE_DIR` can select another location.
 

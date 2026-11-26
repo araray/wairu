@@ -524,8 +524,12 @@ async def _run_interactive(
                 display_welcome(
                     version=__version__, provider=info["provider"], model=info["model"], session_id=session_id,
                 )
-        if startup_notice and not launch_avui:
-            console.print(Text(startup_notice, style="yellow"))
+        notices = [startup_notice] if startup_notice else []
+        if repl_session.needs_model_selection is True:
+            notices.append("No active model. Use /model to choose a route or /provider to set up a key.")
+        if not launch_avui:
+            for notice in notices:
+                console.print(Text(notice, style="yellow"))
         if fresh is not None:
             repl_session.manual_route = fresh.manual_route
             repl_session.reasoning_effort = fresh.effort
@@ -538,8 +542,8 @@ async def _run_interactive(
             from wairu.tui.avui_app import WairuAvui
 
             av = WairuAvui(repl_session)
-            if startup_notice:
-                av.system(escape(startup_notice))
+            for notice in notices:
+                av.system(escape(notice))
             if fresh is not None:
                 action = "Opened the rewound branch." if fresh.target_session else "Started a fresh conversation."
                 report = f"{action} Previous session {fresh.previous_session} is saved."
