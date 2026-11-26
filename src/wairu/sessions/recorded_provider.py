@@ -13,8 +13,9 @@ from collections import deque
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from uuid import UUID
 
-from wairu.sessions.conversation_index import conversation_positions
+from wairu.sessions.conversation_index import conversation_parent, conversation_positions
 from wairu.sessions.journal import UninitializedJournal
 from wairu.sessions.recorded_http import format_wire, summarize_wire, valid_wire
 from wairu.sessions.trace_http import HttpProjection, http_fields
@@ -320,6 +321,66 @@ def conversation_provider_attempts(journal, workspace, parent, *, instance=None,
     except (FileNotFoundError, UninitializedJournal):
         pass
     return attempts
+
+
+def read_turn_attempts(journal, workspace, turn_id, *, parent=None, limit=12, before=None):
+    """Read request boundaries and optional transport evidence from the same journal snapshot."""
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.turn_recovery import turn_recovery_in
+    from wairu.sessions.turn_usage import model_request_records
+
+    turn_id = UUID(turn_id).hex
+    if type(limit) is not int or not 1 <= limit <= 50:
+        raise ValueError("Use an attempt history limit between 1 and 50")
+    if before is not None and (type(before) is not int or before < 1):
+        raise ValueError("Use a positive request receipt for --before")
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            stream = db.execute("SELECT parent FROM streams WHERE workspace=? AND category='coding' AND id=?",
+                                (workspace, turn_id)).fetchone()
+            if parent is not None and conversation_parent(db, workspace, turn_id) != parent:
+                raise ValueError("Unknown recorded turn in this conversation")
+            if stream is None:
+                raise ValueError("Unknown recorded turn in this workspace")
+            turn = CodingReceipts(journal, workspace, turn_id, parent=stream["parent"])
+            turn.load_in(db)
+            if before is not None and before > turn.tail:
+                raise ValueError("The request cursor is ahead of the turn journal")
+            snapshot = turn_recovery_in(db, turn, live=turn.claimed(), include_spending=False)
+            page = [row for row in reversed(model_request_records(db, turn, snapshot))
+                    if before is None or row["request_sequence"] < before][:limit + 1]
+            page, more = page[:limit], len(page) > limit
+            for row in page:
+                if outcome := provider_outcomes_in(db, turn.id, attempt_sequence=row["request_sequence"], step=row["step"]):
+                    row["provider_outcome"] = outcome
+            return {
+                "schema": "wairu.turn.attempts.v1", "turn_id": turn.id, "through_seq": turn.tail,
+                "requests": page, "next_before": page[-1]["request_sequence"] if more else None,
+            }
+    except (FileNotFoundError, UninitializedJournal):
+        raise ValueError("Unknown recorded turn in this workspace") from None
+
+
+def turn_attempt_rows(report):
+    rows = [("Recorded turn", f"{report['turn_id']} · journal #{report['through_seq']}")]
+    if not report["requests"]:
+        rows.append(("Model requests", "No requests in this page"))
+    for request in report["requests"]:
+        label = f"Step {request['step'] + 1} · request #{request['request_sequence']}"
+        state = request["state"]
+        if boundary := request.get("boundary_sequence"):
+            state += f" · receipt #{boundary}"
+        rows.append((label, state))
+        if outcome := request.get("provider_outcome"):
+            if outcome["observed_routes"] > len(outcome["routes"]):
+                rows.append(("Retention", f"Showing the latest {len(outcome['routes'])} of {outcome['observed_routes']} routes"))
+            rows.extend(("Provider route", format_route_outcome(route, transport=True)) for route in outcome["routes"])
+        else:
+            rows.append(("Provider route", "No saved transport observation"))
+    if cursor := report["next_before"]:
+        rows.append(("Older requests", f"--before {cursor}"))
+    return rows
 
 
 def valid_provider_outcome(result, *, attempt_sequence, step):

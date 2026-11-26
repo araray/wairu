@@ -135,6 +135,9 @@ def route_argument_completions(session, command, suffix):
         options = [(name, "Configured provider") for name in providers]
         if context[0].casefold() == "attempts":
             options.append(("--limit", "Set the number of outcomes"))
+            options.append(("--turn", "Read requests for one recorded turn"))
+    elif command == "status" and len(context) == 3 and context[0].casefold() == "attempts" and context[1] == "--turn":
+        options = [("--before", "Read older requests"), ("--limit", "Set the number of requests")]
     elif (command == "status" and len(context) == 2 and context[0].casefold() == "attempts"
           and provider_instance_name(context[1])):
         options = [("--limit", "Set the number of outcomes")]

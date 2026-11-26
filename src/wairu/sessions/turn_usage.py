@@ -81,44 +81,53 @@ def _model_steps(db, turn):
             yield {"assistant_id": assistant if isinstance(assistant, str) and assistant else None}
 
 
-def model_request_counts(db, turn, snapshot):
-    """Count saved request boundaries, including attempts superseded by a resend."""
+def model_request_records(db, turn, snapshot):
+    """Read recorded request boundaries, including attempts superseded by a resend."""
     kinds = ("attempt.started", *_REQUEST_BOUNDARIES)
     placeholders = ",".join("?" for _ in kinds)
     rows = db.execute(f"""
-        SELECT seq, kind, json_extract(body,'$.step') AS step,
+        SELECT seq, kind, at, json_extract(body,'$.step') AS step,
                json_extract(body,'$.attempt_sequence') AS attempt,
                json_extract(body,'$.request_not_sent') AS context_not_sent,
                json_extract(body,'$.not_sent') AS retry_not_sent
         FROM events WHERE stream=? AND seq<=? AND kind IN ({placeholders})
         ORDER BY seq
     """, (turn.id, turn.tail, *kinds))
-    states, latest = {}, {}
+    requests, latest = {}, {}
     for row in rows:
         kind, step = row["kind"], row["step"]
         if kind == "attempt.started":
             latest[step] = row["seq"]
-            states[row["seq"]] = "unconfirmed"
+            requests[row["seq"]] = {"request_sequence": row["seq"], "step": step,
+                                    "started_at": row["at"], "state": "unconfirmed"}
             continue
         sequence = row["attempt"] or latest.get(step)
-        if states.get(sequence) != "unconfirmed":
+        request = requests.get(sequence)
+        if request is None or request["state"] != "unconfirmed":
             continue
         if kind == "context.retry.stopped" and not row["retry_not_sent"]:
             continue
-        states[sequence] = "not sent" if row["context_not_sent"] else _REQUEST_BOUNDARIES[kind]
+        request.update(state="not sent" if row["context_not_sent"] else _REQUEST_BOUNDARIES[kind],
+                       boundary=kind, boundary_sequence=row["seq"])
 
     if proof := snapshot.get("provider_not_sent"):
-        if states.get(proof["attempt_sequence"]) == "unconfirmed":
-            states[proof["attempt_sequence"]] = "not sent"
+        request = requests.get(proof["attempt_sequence"])
+        if request and request["state"] == "unconfirmed":
+            request.update(state="not sent", boundary="archive proof")
     if turn.inflight is not None and (recovery := snapshot.get("recovery")):
         sequence = recovery["attempt_sequence"]
-        if states.get(sequence) == "unconfirmed":
+        request = requests.get(sequence)
+        if request and request["state"] == "unconfirmed":
             live = snapshot["coordinator_active"]
             if recovery["state"] in {"capacity_queued", "unadmitted"}:
-                states[sequence] = "waiting to send" if live else "not sent"
+                request["state"] = "waiting to send" if live else "not sent"
             elif live:
-                states[sequence] = "in progress"
-    return Counter(states.values())
+                request["state"] = "in progress"
+    return list(requests.values())
+
+
+def model_request_counts(db, turn, snapshot):
+    return Counter(row["state"] for row in model_request_records(db, turn, snapshot))
 
 
 def pending_saved_reply(turn, snapshot):

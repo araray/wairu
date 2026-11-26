@@ -552,7 +552,8 @@ class REPLCommandHandler:
         help=(
             "Show session status, provider setup or recent route outcomes\n"
             "/status providers [INSTANCE]\n"
-            "/status attempts [INSTANCE] [--limit N]"
+            "/status attempts [INSTANCE] [--limit N]\n"
+            "/status attempts --turn TURN_ID [--before RECEIPT] [--limit N]"
         ),
     )
     async def _cmd_status(self, args: str) -> bool:

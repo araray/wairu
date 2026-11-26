@@ -139,6 +139,12 @@ def test_installed_avui_reopens_a_failed_attempt_without_trace_capture(tmp_path,
         assert exchange["duration_ns"] >= 0
         assert private.encode() not in snapshot.stdout
 
+        history = subprocess.run([str(entry), "turn", "attempts", turn["id"], "--json"], env=env, cwd=tmp_path,
+                                 check=True, timeout=15, capture_output=True)
+        [request] = json.loads(history.stdout)["requests"]
+        assert request["state"] == "unconfirmed" and request["provider_outcome"] == observed
+        assert private.encode() not in history.stdout
+
         reopened = tmp_path / "reopened.log"
         with Peer(command, env, tmp_path, 45, reopened) as peer:
             peer.terminal(b"Enter sends")
@@ -153,6 +159,10 @@ def test_installed_avui_reopens_a_failed_attempt_without_trace_capture(tmp_path,
             peer.terminal(b"Provider Attempt History")
             peer.terminal(f"request #{observed['attempt_sequence']}".encode())
             peer.terminal(f"deepseek:{replacement.MODEL} \u00b7 failed \u00b7 HTTP 403".encode())
+            peer.terminal(b"Wire #1 HTTP 403")
+            peer.send(f"/status attempts --turn {turn['id']}\r".encode())
+            peer.terminal(b"Recorded turn")
+            peer.terminal(b"unconfirmed")
             peer.terminal(b"Wire #1 HTTP 403")
             peer.send(b"/recovery\r")
             peer.terminal(f"observation \u00b7 request #{observed['attempt_sequence']}".encode())

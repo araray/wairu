@@ -4694,6 +4694,13 @@ recorded request retains its eight latest outcomes. Unrecorded observations
 are available in the original terminal process. The view uses local metadata
 such as model, status code and elapsed time. It makes no provider request.
 
+For one recorded turn, use `/status attempts --turn TURN_ID` in that
+conversation, or `wairu turn attempts TURN_ID [--json]` from the same
+workspace. This shows requests refused before sending and requests still
+unconfirmed, alongside any saved route and HTTP observations. Each page
+starts with the newest request. Use `--before RECEIPT` with the displayed
+older-requests cursor to continue and `--limit N` to set the page size.
+
 `/usage last` shows the active recorded turn's settled model steps, provider-tool
 calls and spending holds, including receipts from before a restart. While idle
 it shows the newest recorded turn, including an interrupted one. Older turns

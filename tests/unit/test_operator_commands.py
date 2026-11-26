@@ -159,6 +159,10 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     assert [text for text, _ in complete("/status atte")] == ["/status attempts"]
     assert [text for text, _ in complete("/s attempts openr")] == ["/s attempts openrouter"]
     assert [text for text, _ in complete("/status attempts openrouter --l")] == ["/status attempts openrouter --limit"]
+    assert [text for text, _ in complete("/status attempts --t")] == ["/status attempts --turn"]
+    assert [text for text, _ in complete("/status attempts --turn " + "a" * 32 + " --b")] == [
+        "/status attempts --turn " + "a" * 32 + " --before",
+    ]
     assert [text for text, _ in complete("/provider refresh op")] == ["/provider refresh openrouter"]
     assert [text for text, _ in complete("/provider list op")] == ["/provider list openrouter"]
     add = "/provider add lab https://gateway.example/v1 team/model --no-key"

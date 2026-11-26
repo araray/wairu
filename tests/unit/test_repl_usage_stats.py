@@ -504,6 +504,7 @@ async def test_recorded_conversation_usage_survives_missing_store_and_route_swit
     from typer.testing import CliRunner
 
     from wairu.cli.commands.session import app
+    from wairu.cli.commands.turn import app as turn_app
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.journal import SessionJournal
 
@@ -511,6 +512,7 @@ async def test_recorded_conversation_usage_survives_missing_store_and_route_swit
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("wairu.sessions.journal.default_journal", lambda: journal)
     monkeypatch.setattr("wairu.cli.commands.session.default_journal", lambda: journal)
+    monkeypatch.setattr("wairu.cli.commands.turn.default_journal", lambda: journal)
 
     async def add(parent, usage=None, *, directory=workspace, retry=False):
         turn = CodingReceipts(journal, directory, parent=parent)
@@ -522,6 +524,7 @@ async def test_recorded_conversation_usage_survives_missing_store_and_route_swit
         await turn.add("attempt.settled", "0", step=0, text="Done", calls=[],
                        **({"model_usage": usage} if usage is not None else {}))
         await turn.add("turn.closed", "", response="Done")
+        return turn.id
 
     measured = {"version": 1, "source": "provider-reported", "fields": {
         "provider": "alpha", "model": "org/model", "configured_instance": "gateway", "prompt_tokens": 20,
@@ -530,10 +533,10 @@ async def test_recorded_conversation_usage_survives_missing_store_and_route_swit
     estimate = {"version": 1, "source": "locally estimated", "fields": {
         "provider": "beta", "model": "routed", "prompt_tokens": 7, "completion_tokens": 3, "reported_cost_usd": 0.01,
     }}
-    await add("owner", measured, retry=True)
+    retried = await add("owner", measured, retry=True)
     await add("owner", estimate)
     await add("owner")
-    await add("other", measured)
+    neighbor = await add("other", measured)
     await add("owner", measured, directory="/another-checkout")
 
     offline = dict(await usage_rows(session(client=None, _record_coding_turns=True), "session"))
@@ -561,6 +564,21 @@ async def test_recorded_conversation_usage_survives_missing_store_and_route_swit
     by_route = {row["route"]: row for row in stats["routes"]}
     assert by_route["gateway/org/model"]["reported_fees_usd"] == 0
     assert by_route["Serving route unavailable"]["input_tokens"] is None
+
+    routes = [{"instance": "gateway", "model": "org/model", "outcome": "returned", "status_code": 200}]
+    _record(journal, workspace, retried, 4, {"step": 0, "attempt_sequence": 4, "observed_routes": 1, "routes": routes})
+    cli = CliRunner().invoke(turn_app, ["attempts", retried, "--json", "--limit", "1"])
+    assert cli.exit_code == 0, cli.output
+    page = json.loads(cli.output)
+    [latest] = page["requests"]
+    assert page["through_seq"] == 6 and page["next_before"] == latest["request_sequence"] == 4
+    assert latest["state"] == "settled" and latest["boundary_sequence"] == 5
+    assert latest["provider_outcome"]["routes"] == routes
+    rows = dict(await status_rows(session(client=None), f"attempts --turn {retried} --before {page['next_before']}"))
+    assert rows["Step 1 · request #2"] == "not sent · receipt #3"
+    assert rows["Provider route"] == "No saved transport observation"
+    with pytest.raises(ValueError, match="Unknown recorded turn in this conversation"):
+        await status_rows(session(client=None), f"attempts --turn {neighbor}")
 
 
 async def test_usage_keeps_the_live_slice_and_context_identity_when_storage_yields():
