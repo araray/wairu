@@ -4521,6 +4521,9 @@ If llmcore saved the exact reply before a restart, `/status` and `/recovery`
 show that it is available for `/resume-turn`. `/usage last` shows its token
 counts and any reported fee. For a guarded request, these views verify the
 original spending receipt before reporting a saved reply.
+If you submit a new draft while a turn is pending, AVUI opens recovery and
+the classic terminal prints the recovery report. When you resume the same
+conversation, the terminal restores the draft for you to edit or send.
 The same view shows worker usage for review trees and background review jobs
 admitted by that turn. It keeps worker spending and unresolved holds separate
 from the parent model's totals. A background job stays attributed to its

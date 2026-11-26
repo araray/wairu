@@ -286,6 +286,7 @@ async def _run_conversations(**options) -> None:
     try:
         while True:
             selection = await _run_interactive(**options, provider_keys=provider_keys)
+            options.pop("resume_draft", None)
             if isinstance(selection, FreshConversation):
                 options.update(session_id=selection.target_session, resume_turn=None, fresh=selection)
                 continue
@@ -296,6 +297,8 @@ async def _run_conversations(**options) -> None:
                            engine="lite", provider=None, model=None, persona=None, budget=None, pool=None,
                            launch_effort=None, conversation_resume=True)
             options.pop("named_launch_route", None)
+            if selection.draft:
+                options["resume_draft"] = selection.draft
             if selection.turn_id is None:
                 options.update(launch_route)
     finally:
@@ -328,6 +331,7 @@ async def _run_interactive(
     conversation_resume: bool = False,
     launch_effort: str | None = None,
     named_launch_route: "StartupRoute | None" = None,
+    resume_draft: str = "",
 ) -> SessionSelection | FreshConversation | None:
     """
     Run the interactive session.
@@ -531,7 +535,7 @@ async def _run_interactive(
                 if fresh.pending_turn is not None:
                     report += f" Pending turn {fresh.pending_turn} remains with that session."
                 av.system(escape(report))
-            await av.run()
+            await av.run(**({"draft": resume_draft} if resume_draft else {}))
         elif launch_textual:
             # F2 "Full": hand the initialized session to the Textual app.
             # Imported here (not at module top) so textual stays optional.
@@ -540,7 +544,7 @@ async def _run_interactive(
             await run_textual_app(repl_session)
         else:
             # Run the main REPL loop
-            await repl_session.run()
+            await repl_session.run(**({"draft": resume_draft} if resume_draft else {}))
         return repl_session.fresh_conversation or repl_session.session_selection
 
     except ConfigurationError as e:

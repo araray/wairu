@@ -6,7 +6,7 @@ import base64
 import binascii
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from uuid import uuid4
 
@@ -184,6 +184,7 @@ _CONTROL = re.compile(r"[\x00-\x08\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]"
 class SessionSelection:
     session_id: str
     turn_id: str | None
+    draft: str = field(default="", repr=False)
 
 
 class UnknownRecordedSession(ValueError):

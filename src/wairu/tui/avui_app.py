@@ -791,17 +791,16 @@ class WairuAvui:
             action = asyncio.create_task(self._report_member_stop(request))
             self.member_actions.add(action)
             action.add_done_callback(self.member_actions.discard)
-        elif (command and not command.startswith("/") and getattr(self.session, "needs_model_selection", False) is True
-              and (self.turn is None or self.turn.done()) and not self._inspection_open()
-              and (self.inspection is None or self.inspection.done()) and not self._queue_busy()):
-            done(False, "Choose a model to send this draft")
-            asyncio.get_running_loop().call_soon(self._open_route_picker)
-            return
-        elif command and not command.startswith("/") and (
-            self._foreground_chat is not None or self.followups.entries or self.followup_attempt is not None or self._queue_busy()
-            or self._staged_images()
-        ):
-            self._start_queue_action(self._queue_prompt, done, draft)
+        elif command and not command.startswith("/"):
+            if ((self.turn is None or self.turn.done()) and not self._inspection_open() and not self._queue_busy()
+                    and (callable(getattr(self.session, "_pending_recorded_turn", None))
+                         or getattr(self.session, "needs_model_selection", False) is True)):
+                if self.inspection is not None and not self.inspection.done():
+                    done(False, "Inspection in progress")
+                else:
+                    self.inspection = asyncio.create_task(self._prepare_chat_draft(draft, done))
+            else:
+                self._send_chat_draft(draft, done)
             return
         elif self.turn is not None and not self.turn.done():
             self.notices.waiting("Turn in progress. Press Enter to retry.")
@@ -865,11 +864,38 @@ class WairuAvui:
         elif command:
             if not is_credential_command(draft):
                 self._append(TranscriptRole.USER, draft)
-            if command.startswith("/"):
-                self.turn = asyncio.create_task(self._process(draft))
-            else:
-                self._start_foreground_chat(self._process, draft, predict=True)
+            self.turn = asyncio.create_task(self._process(draft))
         done(True, "")
+
+    async def _prepare_chat_draft(self, draft, done):
+        try:
+            check = getattr(self.session, "_pending_recorded_turn", None)
+            pending = await check() if callable(check) else None
+        except (OSError, ValueError, sqlite3.Error):
+            done(False, "Could not check for a pending turn. Press Enter to retry.")
+            return
+        if self._closing or self.composer.value != draft or not self.composer.submission_pending:
+            done(False, "Draft changed. Press Enter to send.")
+        elif pending:
+            done(False, "Draft kept · Recover the pending turn first")
+            await self._open_recovery()
+        elif getattr(self.session, "needs_model_selection", False) is True:
+            done(False, "Choose a model to send this draft")
+            self._open_route_picker()
+        else:
+            self._send_chat_draft(draft, done)
+
+    def _send_chat_draft(self, draft, done):
+        if (self._foreground_chat is not None or self.followups.entries or self.followup_attempt is not None
+                or self._queue_busy() or self._staged_images()):
+            self._start_queue_action(self._queue_prompt, done, draft)
+        elif self.turn is not None and not self.turn.done():
+            self.notices.waiting("Turn in progress. Press Enter to retry.")
+            done(False, "Turn in progress")
+        else:
+            self._append(TranscriptRole.USER, draft)
+            self._start_foreground_chat(self._process, draft, predict=True)
+            done(True, "")
 
     def _start_steering(self, command, done):
         parts = command.split(maxsplit=1)
@@ -2477,7 +2503,8 @@ class WairuAvui:
     async def _resume_from_recovery(self, review):
         if self._staged_images():
             raise ValueError("Clear staged images with /image clear before reopening this turn.")
-        message = await self.session.turn_recovery.resume(review)
+        draft = self.composer.value
+        message = await self.session.turn_recovery.resume(review, draft=draft if not draft.lstrip().startswith("/") else "")
         if message is None:
             self.app.stop(reason="reopen saved turn")
         return message
@@ -3028,7 +3055,18 @@ class WairuAvui:
         except Exception as exc:
             self.error(f"Attached retry: {exc}")
 
-    async def run(self):
+    async def _resume_with_draft(self, draft):
+        try:
+            return await self.session.resume_recorded_turn()
+        finally:
+            if draft and not self._closing:
+                if not self.composer.value and not self.composer.submission_pending and not self.composer.editor_active:
+                    self.composer.set_text(draft)
+                else:
+                    self.composer.import_history([draft])
+                    self.notices.announce("Recovered draft is in prompt history. Press Up from an empty prompt.")
+
+    async def run(self, *, draft: str = ""):
         for row in self.session.get_transcript():
             self._append_transcript_row(row)
         self.session.attach_ui(self)
@@ -3044,7 +3082,9 @@ class WairuAvui:
         follow_jobs = asyncio.create_task(self._follow_jobs())
         try:
             if getattr(self.session, "has_turn_to_resume", False):
-                self._start_foreground_chat(self.session.resume_recorded_turn)
+                self._start_foreground_chat(self._resume_with_draft, draft)
+            elif draft:
+                self.composer.set_text(draft)
             await self.app.run_until_stopped()
         finally:
             self._closing = True

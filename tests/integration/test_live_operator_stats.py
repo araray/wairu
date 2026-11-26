@@ -103,8 +103,13 @@ def test_avui_status_and_usage_are_read_only_through_dispatch_approval_and_resta
 
         [turn] = ledger.journal.streams(str(workspace), "coding")
         balance = ledger.status(budget, attempts=True)
-        resume = [str(entry), *launch, "run", "--tui-backend", "avui", "--resume-turn", turn["id"]]
-        with Peer(resume, env, workspace, 65, tmp_path / "resumed-stats.log") as peer:
+        draft = b"Check the result after the edit finishes."
+        with Peer(command, env, workspace, 65, tmp_path / "resumed-stats.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(draft + b"\r")
+            peer.terminal(b"Resume saved turn")
+            peer.terminal(b"Awaiting tool approval")
+            peer.send(b"\r")
             peer.terminal(b"/allow 1")
             peer.send(b"/usage last\r")
             peer.terminal(f"Current recorded turn · {turn['id']}".encode())
@@ -115,8 +120,9 @@ def test_avui_status_and_usage_are_read_only_through_dispatch_approval_and_resta
             assert len(model.requests) == 1 and source.read_text() == fixture.ORIGINAL
             peer.send(b"/allow 1\r")
             peer.terminal(b"FIXTURE-TURN-DONE")
-            peer.terminal(b"turn 1")
-            peer.send(b"/usage last\r")
+            peer.terminal(draft)
+            assert len(model.requests) == 2
+            peer.send(b"\x01/usage last\r")
             peer.terminal(b"Turn complete")
             peer.terminal("Saved model steps · 2 records · 2 provider-reported".encode())
             peer.terminal("Recorded input / output · 40 / 10 tokens · 50 total".encode())

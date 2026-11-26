@@ -19,12 +19,15 @@ from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.swarm_submissions import operator_parent
 
 
-@pytest.mark.parametrize("lost", ["direct", "routed", "startup"])
-def test_avui_recovers_the_recorded_provider_after_its_key_is_lost(tmp_path, monkeypatch, lost):
+@pytest.mark.parametrize(("lost", "backend"), [
+    ("direct", "avui"), ("routed", "avui"), ("startup", "avui"), ("direct", "classic"),
+])
+def test_terminal_recovers_the_recorded_provider_and_keeps_the_draft(tmp_path, monkeypatch, lost, backend):
     from wairu.router import TIER_NAMES
     from wairu.sessions.turn_recovery import read_turn_recovery
 
-    pytest.importorskip("avui")
+    if backend == "avui":
+        pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
     if not entry.is_file():
         pytest.skip("Requires the installed Wairu entry point")
@@ -52,7 +55,7 @@ def test_avui_recovers_the_recorded_provider_after_its_key_is_lost(tmp_path, mon
                     return None
 
                 return hold
-            return "The recorded request completed."
+            return "The recorded request completed." if len(self.requests) == 2 else "The restored draft completed."
 
     script = UnansweredRequest()
     with replacement.serve(script) as base:
@@ -60,6 +63,7 @@ def test_avui_recovers_the_recorded_provider_after_its_key_is_lost(tmp_path, mon
         key_variable = "WAIRU_RECOVERY_FIXTURE_KEY"
         startup_key = "WAIRU_STARTUP_FIXTURE_KEY"
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1",
+                   DBUS_SESSION_BUS_ADDRESS=f"unix:path={tmp_path / 'missing-vault-bus'}",
                    **{key_variable: replacement.KEY, startup_key: replacement.KEY})
         config = tmp_path / "wairu.toml"
         profile = config.read_text() + "stream_tools=false\n"
@@ -105,37 +109,64 @@ def test_avui_recovers_the_recorded_provider_after_its_key_is_lost(tmp_path, mon
         del env[lost_key]
         terminal = tmp_path / "recovery.log"
         new_key = b"test-only-rotated-loopback-key"
-        with Peer([*command, "--tui-backend", "avui", "--resume-turn", identifier], env, tmp_path, 95, terminal) as peer:
+        flags = ["--tui-backend", "avui"] if backend == "avui" else ["--no-tui"]
+        draft = b"This draft belongs after the recorded reply."
+        with Peer([*command, *flags, "--resume-turn", identifier], env, tmp_path, 95, terminal) as peer:
             peer.terminal(f"API key required for {required_provider}".encode())
             assert len(script.requests) == 1
             turn.load()
             assert turn.blocked["state"] == "provider_credentials_required" and turn.pending_provider_retry is None
             cursor = turn.tail
-            peer.send(b"/recovery pick\r")
-            peer.terminal(f"Set key for {required_provider}".encode())
-            peer.terminal(lost_key.encode())
-            peer.send(b"\r")
+            if backend == "classic":
+                peer.terminal(b"wairu [")
+            peer.send(draft + b"\r")
+            if backend == "avui":
+                peer.terminal(f"Set key for {required_provider}".encode())
+                peer.terminal(lost_key.encode())
+                peer.send(b"\r")
+            else:
+                peer.terminal(b"Draft kept.")
+                peer.terminal(draft)
+                peer.send(f"\x15/auth session {required_provider}\r".encode())
             peer.terminal(f"Enter session-only key for {required_provider}".encode())
             peer.send(new_key + b"\r")
             peer.terminal(f"Key available for {required_provider}".encode())
             turn.load()
             assert turn.tail == cursor and not turn.pending_provider_retry and len(script.requests) == 1
-            peer.send(b"\r")
-            peer.terminal(b"Authorize one resend")
-            peer.send(b"\x1b[B\r")
+            if backend == "avui":
+                peer.send(b"\r")
+                peer.terminal(b"Authorize one resend")
+                peer.send(b"\x1b[B\r")
+            else:
+                peer.terminal(draft)
+                peer.send(b"\x15/recovery\r")
+                peer.terminal(f"/retry-provider {cursor} authorizes one resend".encode())
+                peer.terminal(draft)
+                peer.send(f"\x15/retry-provider {cursor}\r".encode())
             peer.terminal(b"Resend authorized")
             assert len(script.requests) == 1
-            peer.send(b"\r")
+            if backend == "avui":
+                peer.send(b"\r")
+            else:
+                peer.terminal(draft)
+                peer.send(b"\x15/resume-turn\r")
             peer.terminal(b"The recorded request completed.")
+            if backend == "classic":
+                peer.terminal(b"Draft restored.")
+            peer.terminal(draft)
+            assert len(script.requests) == 2
+            peer.send(b"\r")
+            peer.terminal(b"The restored draft completed.")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
         turn.load()
         assert turn.closed["response"] == "The recorded request completed."
-        assert len(script.requests) == 2 and script.requests[0]["body"] == script.requests[1]["body"]
+        assert len(script.requests) == 3 and script.requests[0]["body"] == script.requests[1]["body"]
+        assert script.requests[-1]["body"]["messages"][-1]["content"] == draft.decode()
         endpoint = "/routed/v1" if routed else "/v1"
-        assert [row["path"] for row in script.requests] == [f"{endpoint}/chat/completions"] * 2
+        assert [row["path"] for row in script.requests[:2]] == [f"{endpoint}/chat/completions"] * 2
         expected_key = replacement.KEY if lost == "startup" else new_key.decode()
-        assert credentials == [f"Bearer {replacement.KEY}", f"Bearer {expected_key}"]
+        assert credentials[:2] == [f"Bearer {replacement.KEY}", f"Bearer {expected_key}"]
         assert new_key not in terminal.read_bytes()
 
 

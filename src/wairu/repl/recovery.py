@@ -181,7 +181,7 @@ class TurnRecovery:
             return report + "\nReopen the conversation with the original profile to attach the saved prefix."
         return report
 
-    async def resume(self, observed: RecoveryReview | None = None) -> str | None:
+    async def resume(self, observed: RecoveryReview | None = None, *, draft: str = "") -> str | None:
         turn = await self._pending(observed)
         if turn is None:
             return "No pending recorded turn in this conversation."
@@ -189,7 +189,7 @@ class TurnRecovery:
             raise ValueError("Another coordinator owns this turn.")
         if turn.archive_request and not turn.cancelled:
             raise ValueError("Archive reserved. Use /archive-review to finish it.")
-        self._session.select_conversation(SessionSelection(self._session.session_id, turn.id))
+        self._session.select_conversation(SessionSelection(self._session.session_id, turn.id, draft))
         return None
 
     async def command(self, name: str, args: str) -> str | None:

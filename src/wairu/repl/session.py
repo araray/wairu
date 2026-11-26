@@ -23,7 +23,7 @@ import sqlite3
 import sys
 import uuid
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, contextmanager, nullcontext, suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from itertools import product
 from pathlib import Path
@@ -524,7 +524,7 @@ class REPLSession:
         self._initialized = True
         logger.info("REPL session initialized")
 
-    async def run(self) -> None:
+    async def run(self, *, draft: str = "") -> None:
         """
         Run the main REPL loop.
 
@@ -546,37 +546,47 @@ class REPLSession:
         console.print()
         if self._resume_coding_turn:
             await self.resume_recorded_turn()
+        if draft:
+            console.print("[dim]Draft restored.[/dim]")
 
         attempted_followup = None
-        setup_draft = ""
+        retained_draft = draft
         interactive = sys.stdin.isatty() and sys.stdout.isatty()
         while self._running:
             try:
-                if self.accepts_background_replies:
+                if self.accepts_background_replies and not retained_draft:
                     followup = await self.next_background_reply()
                     if followup and followup.turn_id != attempted_followup:
                         attempted_followup = followup.turn_id
                         await self.accept_attached_prompt(followup)
                         continue
                 user_input = await self._prompt_session.prompt_async(
-                    f"wairu [{self.session_id}]> ", **({"default": setup_draft} if setup_draft else {}),
+                    f"wairu [{self.session_id}]> ", **({"default": retained_draft} if retained_draft else {}),
                 )
                 attempted_followup = None
 
                 draft = user_input.strip()
                 if not draft:
-                    setup_draft = ""
+                    retained_draft = ""
                     continue
-                if not draft.startswith("/"):
-                    if interactive and self.needs_model_selection and not await self._pending_recorded_turn():
-                        setup_draft = user_input
+                if interactive and not draft.startswith("/"):
+                    if await self._pending_recorded_turn():
+                        retained_draft = user_input
+                        await self.process_input("/recovery")
+                        console.print("[dim]Draft kept. Clear the line to enter a recovery command.[/dim]")
+                        continue
+                    if self.needs_model_selection:
+                        retained_draft = user_input
                         console.print("Choose a model to send this draft.")
                         await self.process_input("/model")
                         if not self.needs_model_selection:
                             console.print("[dim]Draft restored. Press Enter to send.[/dim]")
                         continue
-                    setup_draft = ""
+                    retained_draft = ""
                 await self.process_input(user_input)
+                if (retained_draft and (selection := self.session_selection) is not None
+                        and selection.session_id == self.session_id and selection.turn_id is not None):
+                    self.session_selection = replace(selection, draft=retained_draft)
 
             except EOFError:
                 # Ctrl+D - exit cleanly
