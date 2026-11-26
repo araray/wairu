@@ -44,6 +44,19 @@ def recorded_turn_rows(turn: dict) -> Iterable[dict]:
         yield _row("assistant", turn["response"], turn["answered_at"])
 
 
+async def copy_last_reply(rows: list[dict], *, suspend=None) -> str:
+    from wairu.tui.clipboard import copy_text
+
+    for row in reversed(rows):
+        text = row.get("content")
+        if (row.get("role") == "assistant" and row.get("kind") not in {"tool_text", "diagnostic"}
+                and isinstance(text, str) and text.strip()):
+            if await copy_text(text, suspend=suspend) == "desktop":
+                return f"Copied reply to clipboard · {len(text):,} characters"
+            return f"Sent reply to terminal clipboard · {len(text):,} characters · unverified"
+    raise ValueError("No completed assistant reply to copy.")
+
+
 def export_markdown(rows: list[dict], path: Path) -> int:
     """Write only the user-visible conversation to a new owner-only file."""
     from wairu.plugins.workspace import write_new_private_file
@@ -85,7 +98,10 @@ def _visible_messages(messages: Iterable, continuations: set[str]):
         inline_media = role == "user" and not content and bool((getattr(message, "metadata", None) or {}).get("inline_images"))
         if (role in {"user", "assistant"} and not tool_continuation and not inline_media
                 and not (role == "assistant" and calls and not content.strip())):
-            yield _row(role, content, getattr(message, "timestamp", None))
+            row = _row(role, content, getattr(message, "timestamp", None))
+            if role == "assistant" and calls:
+                row["kind"] = "tool_text"
+            yield row
 
 
 def _prefix_digests(messages: list, ends: set[int]) -> dict[int, str]:

@@ -3372,6 +3372,7 @@ class REPLSession:
                 "role": role,
                 "content": content,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
+                **({"kind": "diagnostic"} if isinstance(content, _UnavailableReply) else {}),
             }
         )
 

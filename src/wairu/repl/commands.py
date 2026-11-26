@@ -759,6 +759,20 @@ class REPLCommandHandler:
             console.print(f"Exported {count} messages to {path}.", markup=False, highlight=False)
         return True
 
+    @command("copy", help="Copy the latest completed assistant reply to the clipboard. /copy")
+    async def _cmd_copy(self, args: str) -> bool:
+        from wairu.repl.transcript import copy_last_reply
+
+        try:
+            if args:
+                raise ValueError("Use /copy without arguments.")
+            message = await copy_last_reply(self.session.get_transcript())
+        except (OSError, ValueError) as exc:
+            console.print(Text(str(exc), style="yellow"))
+        else:
+            console.print(Text(message))
+        return True
+
     @command("history", help="Show conversation history")
     async def _cmd_history(self, args: str) -> bool:
         """Show conversation history (transcript), falling back to command history.

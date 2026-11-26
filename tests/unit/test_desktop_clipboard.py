@@ -14,10 +14,23 @@ from wairu.tui.clipboard import (
     _read_output,
     clipboard_file_list,
     clipboard_helpers,
+    copy_text,
     read_clipboard,
 )
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux desktop helpers")
+
+
+async def test_desktop_copy_passes_exact_utf8_on_stdin_with_a_minimal_environment(tmp_path, monkeypatch):
+    destination = tmp_path / "copied"
+    helper = (sys.executable, "-B", "-c", "import os, sys; from pathlib import Path; "
+              "assert 'OPENAI_API_KEY' not in os.environ; "
+              "Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())", str(destination))
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-key")
+    monkeypatch.setattr("wairu.tui.clipboard._copy_helpers", lambda: (helper,))
+    text = "Café **bold**\n    indented\n"
+    assert await copy_text(text) == "desktop"
+    assert destination.read_bytes() == text.encode()
 
 
 def test_helpers_prefer_wayland_and_x11_uses_the_clipboard_selection(monkeypatch):

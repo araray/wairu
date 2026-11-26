@@ -35,6 +35,43 @@ async def wait_for(check):
             await asyncio.sleep(0.01)
 
 
+async def test_copy_reads_completed_history_during_an_active_stream(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    copy = AsyncMock(return_value="desktop")
+    monkeypatch.setattr("wairu.tui.clipboard.copy_text", copy)
+    release = asyncio.Event()
+
+    class Parent(ReviewSession):
+        def get_transcript(self):
+            return [{"role": "assistant", "content": "The previous answer."}]
+
+        async def _chat(self, prompt):
+            self.ui.token("Unfinished response.")
+            await release.wait()
+            self.ui.assistant_message("Unfinished response. Now complete.")
+
+    backend = HeadlessBackend(HeadlessConfig(Size(84, 24)))
+    host = WairuAvui(Parent(), backend)
+    run = asyncio.create_task(host.run())
+    try:
+        await wait_for(lambda: "The previous answer." in backend.plain_text())
+        host.composer.set_text("A follow-up")
+        assert host.composer.submit()
+        await wait_for(lambda: host.streaming_block is not None)
+        foreground = host.turn
+        host.composer.set_text("/copy")
+        assert host.composer.submit()
+        await wait_for(lambda: "Copied reply to clipboard" in host.notices.history_text())
+        copy.assert_awaited_once_with("The previous answer.", suspend=host.app.suspend_for)
+        assert host.turn is foreground and not foreground.done()
+        assert host.streaming_block is not None
+    finally:
+        release.set()
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_ctrl_c_copies_selected_draft_then_stops_the_turn_and_confirms_quit(monkeypatch):
     from avui.runtime import EventEmitter, VirtualClock
 
@@ -2140,6 +2177,8 @@ def run_terminal_case(command, env, actions, *, cwd=None, dimensions=(30, 105), 
             def reached():
                 if callable(marker):
                     return marker()
+                if isinstance(marker, tuple):
+                    return all(part in data for part in marker)
                 return marker in data if isinstance(marker, bytes) else marker.exists()
 
             while not reached():
@@ -2159,6 +2198,31 @@ def run_terminal_case(command, env, actions, *, cwd=None, dimensions=(30, 105), 
             process.wait()
         os.close(master)
         os.close(slave)
+
+
+def test_copy_emits_the_exact_terminal_clipboard_request(tmp_path):
+    import os
+    from base64 import b64encode
+
+    reply = "Café **bold**\n    indented\n"
+    entry = f'''
+import asyncio
+from tests.unit.test_avui_app import ReviewSession
+from wairu.tui.avui_app import WairuAvui
+
+class Session(ReviewSession):
+    def get_transcript(self):
+        return [{{"role": "assistant", "content": {reply!r}}}]
+
+asyncio.run(WairuAvui(Session()).run())
+'''
+    env = {key: value for key, value in os.environ.items() if key not in ("DISPLAY", "WAYLAND_DISPLAY")}
+    env.update(TERM="xterm-256color", PATH="")
+    sequence = b"\x1b]52;c;" + b64encode(reply.encode()) + b"\x07"
+    run_terminal_case([sys.executable, "-c", entry], env, [
+        (b"Enter sends", b"/copy"),
+        ((sequence, b"Sent reply to terminal clipboard"), b"/quit"),
+    ], cwd=tmp_path)
 
 
 def test_operator_can_type_and_approve_in_a_real_terminal():

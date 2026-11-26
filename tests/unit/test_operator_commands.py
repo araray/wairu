@@ -211,6 +211,31 @@ async def test_markdown_export_skips_internal_rows_and_will_not_overwrite(tmp_pa
     assert "already exists" in capsys.readouterr().out
 
 
+async def test_copy_uses_the_latest_completed_reply_without_echoing_it(monkeypatch, capsys):
+    reply = "A **reviewed** reply.\nSecond line."
+    rows = [
+        {"role": "assistant", "content": "Earlier answer"},
+        {"role": "assistant", "content": reply},
+        {"role": "tool", "content": "Internal result"},
+        {"role": "assistant", "kind": "tool_text", "content": "Waiting on a tool"},
+        {"role": "user", "content": "Follow-up"},
+        {"role": "assistant", "kind": "diagnostic", "content": "Provider unavailable"},
+    ]
+    handler = REPLCommandHandler(SimpleNamespace(get_transcript=lambda: rows))
+    copy = AsyncMock(return_value="desktop")
+    monkeypatch.setattr("wairu.tui.clipboard.copy_text", copy)
+    assert await handler.handle("/copy")
+    copy.assert_awaited_once_with(reply, suspend=None)
+    output = capsys.readouterr().out
+    assert "Copied reply to clipboard" in output and reply not in output
+    assert await handler.handle("/copy unexpected")
+    assert "without arguments" in capsys.readouterr().out
+    rows.clear()
+    assert await handler.handle("/copy")
+    assert "No completed assistant reply" in capsys.readouterr().out
+    copy.assert_awaited_once()
+
+
 async def test_compact_keeps_preview_and_commit_options_distinct(capsys):
     compact = AsyncMock(return_value={
         "proposal": "a" * 64, "estimate": {"source_tokens": 300, "handoff_tokens": 40},

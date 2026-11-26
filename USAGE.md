@@ -4531,6 +4531,9 @@ the same workspace budget. Side messages stay in memory until you close the pane
   and other tool effects stay as they are. Use `/undo` to review a file reversal.
 - `/title [TEXT]` shows or sets the workspace-local title. `/rename TEXT`
   also sets it. Recorded session browsing and search use the current title.
+- `/copy` copies the latest completed assistant reply with its Markdown and
+  line breaks. It uses an available desktop clipboard helper or sends a copy
+  request through the terminal. Wairu labels terminal delivery unverified.
 - `/export-md [PATH]` writes the visible conversation to a new private
   Markdown file. Quote a path containing spaces. With no path, Wairu uses
   `wairu-SESSION.md` in the workspace. `/export` is an alias, and
@@ -6464,6 +6467,7 @@ message to the agent.
 | `/status [providers [INSTANCE]]` | `/s` | Session status and offline provider diagnostics |
 | `/clear` | `/cls` | Clear the screen |
 | `/history` | | Show conversation history |
+| `/copy` | | Copy the latest completed assistant reply |
 | `/notices` | | Open recent activity notifications in the AVUI terminal |
 | `/session` | | Show session info |
 | `/save` | | Save the current session |

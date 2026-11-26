@@ -1,4 +1,4 @@
-"""Read the local desktop selection on an explicit AVUI paste."""
+"""Access the clipboard on an explicit operator command."""
 
 import asyncio
 import os
@@ -6,17 +6,17 @@ import re
 import shutil
 import signal
 import sys
+from base64 import b64encode
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from avui.widgets import DEFAULT_COMPOSER_PASTE_BYTES
-
 from wairu.sessions.handoff_images import DRAFT_IMAGE_TYPES, MAX_IMAGE_BYTES
 
 _TARGET_LIMIT = 16 * 1024
 _READ_TIMEOUT = 2
+_OSC_COPY_LIMIT = 64 * 1024
 _FILE_TYPES = ("text/uri-list", "x-special/gnome-copied-files")
 _TEXT_TYPES = ("text/plain;charset=utf-8", "utf8_string", "text/plain", "string")
 _DESKTOP_ENV = ("DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XAUTHORITY", "HOME", "LANG", "LC_ALL", "LC_CTYPE")
@@ -80,12 +80,68 @@ def clipboard_helpers():
     return tuple(helpers)
 
 
+def _desktop_environment():
+    return {key: os.environ[key] for key in _DESKTOP_ENV if key in os.environ}
+
+
+def _copy_helpers():
+    if sys.platform == "darwin":
+        if command := shutil.which("pbcopy"):
+            yield (os.path.abspath(command),)
+    elif sys.platform == "linux":
+        if os.environ.get("WAYLAND_DISPLAY") and (command := shutil.which("wl-copy")):
+            yield (os.path.abspath(command), "--type", "text/plain;charset=utf-8")
+        if os.environ.get("DISPLAY") and (command := shutil.which("xclip")):
+            yield (os.path.abspath(command), "-selection", "clipboard", "-in", "-target", "UTF8_STRING", "-silent")
+
+
+async def copy_text(text: str, *, suspend=None) -> str:
+    """Write literal UTF-8 to a desktop helper or request a terminal copy."""
+    try:
+        payload = text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("The saved reply is not valid UTF-8 text.") from None
+    for command in _copy_helpers():
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL, start_new_session=True, env=_desktop_environment(),
+            )
+        except OSError:
+            continue
+        try:
+            async with asyncio.timeout(_READ_TIMEOUT):
+                await process.communicate(payload)
+        except TimeoutError:
+            raise ValueError("The desktop clipboard did not respond in time.") from None
+        finally:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                await process.wait()
+        if process.returncode == 0:
+            return "desktop"
+    if not sys.stdout.isatty():
+        raise ValueError("This terminal has no clipboard connection.")
+    if len(payload) > _OSC_COPY_LIMIT:
+        raise ValueError("The reply exceeds the terminal copy limit. Use /export-md to save it.")
+
+    def write_terminal():
+        sys.stdout.write(f"\x1b]52;c;{b64encode(payload).decode('ascii')}\x07")
+        sys.stdout.flush()
+
+    if suspend is None:
+        write_terminal()
+    else:
+        await suspend(write_terminal)
+    return "terminal"
+
+
 async def _read_output(command, limit):
-    environment = {key: os.environ[key] for key in _DESKTOP_ENV if key in os.environ}
     try:
         process = await asyncio.create_subprocess_exec(
             *command, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, start_new_session=True, env=environment,
+            stderr=asyncio.subprocess.DEVNULL, start_new_session=True, env=_desktop_environment(),
         )
     except FileNotFoundError:
         return None
@@ -110,6 +166,8 @@ async def _read_output(command, limit):
 
 async def read_clipboard(helpers, *, image_only=False):
     """Choose one format from the first responding desktop selection."""
+    from avui.widgets import DEFAULT_COMPOSER_PASTE_BYTES
+
     types = (*DRAFT_IMAGE_TYPES, *_FILE_TYPES, *(() if image_only else _TEXT_TYPES))
     for list_types, read_type in helpers:
         targets = await _read_output(list_types, _TARGET_LIMIT)

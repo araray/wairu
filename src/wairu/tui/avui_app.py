@@ -529,6 +529,14 @@ class WairuAvui:
             except ValueError as exc:
                 done(False, str(exc))
                 return
+        elif token == "copy":
+            if command.casefold() != "/copy":
+                done(False, "Use /copy without arguments.")
+                return
+            if self.inspection is not None and not self.inspection.done():
+                done(False, "Inspection in progress")
+                return
+            self.inspection = asyncio.create_task(self._copy_reply())
         elif token in {"status", "s", "usage"}:
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
@@ -2340,6 +2348,16 @@ class WairuAvui:
         self._unmount_view(view)
         if report:
             self._show_report(report)
+
+    async def _copy_reply(self):
+        from wairu.repl.transcript import copy_last_reply
+
+        try:
+            summary = await copy_last_reply(self.session.get_transcript(), suspend=self.app.suspend_for)
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.notices.announce(str(exc), NotificationSeverity.WARNING)
+        else:
+            self.notices.announce(summary)
 
     def _terminal_activity(self) -> TerminalActivity:
         chat = self._foreground_chat
