@@ -59,11 +59,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 import threading
 import time
 from concurrent.futures import CancelledError as WorkerCancelled
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable
@@ -104,6 +105,10 @@ TRANSPORTS = ("stdio", "sse", "http")
 # Emit the "mcp SDK missing" warning only once per process, no matter how
 # many servers are configured.
 _sdk_warning_emitted = False
+
+
+class MCPCallUnconfirmed(RuntimeError):
+    """No conclusive reply arrived for an MCP call that may have reached the server."""
 
 
 def _load_sdk(transport: str = "stdio") -> SimpleNamespace | None:
@@ -191,6 +196,8 @@ class MCPServerConfig:
             resource read tools when the server supports them. Default false.
         deferred: In the coding loop, advertise tool schemas after a
             matching find_tools call. Default false.
+        call_timeout_seconds: Optional positive deadline for a tool call.
+            A timeout leaves the remote outcome unknown.
     """
 
     name: str
@@ -204,6 +211,18 @@ class MCPServerConfig:
     headers: dict[str, str] = field(default_factory=dict)
     expose_resources: bool = False
     deferred: bool = False
+    call_timeout_seconds: float | None = None
+
+    def __post_init__(self):
+        if not _valid_call_timeout(self.call_timeout_seconds):
+            raise ValueError("MCP call_timeout_seconds must be a positive, finite number")
+
+    def binding_record(self) -> dict:
+        """Preserve the original MCP contract when no call deadline was selected."""
+        record = asdict(self)
+        if self.call_timeout_seconds is None:
+            del record["call_timeout_seconds"]
+        return record
 
     @classmethod
     def from_config(cls, name: str, section: Any) -> MCPServerConfig | None:
@@ -267,6 +286,10 @@ class MCPServerConfig:
 
         raw_allow = section.get("allow", [])
         allow = [str(t) for t in raw_allow] if isinstance(raw_allow, list) else []
+        call_timeout = section.get("call_timeout_seconds")
+        if not _valid_call_timeout(call_timeout):
+            logger.warning("MCP server %r skipped: call_timeout_seconds must be positive and finite", name)
+            return None
 
         return cls(
             name=str(name),
@@ -280,6 +303,7 @@ class MCPServerConfig:
             headers=headers,
             expose_resources=bool(section.get("expose_resources", False)),
             deferred=section.get("deferred") is True,
+            call_timeout_seconds=call_timeout,
         )
 
 
@@ -317,6 +341,8 @@ def _validate_mcp_server_config(name: str, section: Any) -> None:
     invalid = f"Invalid MCP server settings for {name!r}"
     if not isinstance(section, dict) or any(type(section[key]) is not kind for key, kind in shapes.items() if key in section):
         raise ValueError(invalid)
+    if not _valid_call_timeout(section.get("call_timeout_seconds")):
+        raise ValueError(invalid + ". call_timeout_seconds must be positive and finite.")
     transport = section.get("transport", "").strip().lower() or "stdio"
     if transport == "stdio":
         if not section.get("command", "").strip():
@@ -330,6 +356,10 @@ def _validate_mcp_server_config(name: str, section: Any) -> None:
             raise ValueError
     except ValueError:
         raise ValueError(invalid) from None
+
+
+def _valid_call_timeout(value):
+    return value is None or (type(value) in (int, float) and 0 < value <= sys.float_info.max)
 
 
 def load_mcp_config(config_path: Path | None = None) -> dict[str, Any]:
@@ -610,6 +640,7 @@ class MCPToolSource:
         self._server_binding = contract_digest({
             "name": server.name, "transport": server.transport, "command": server.command,
             "args": list(server.args), "url": server.url,
+            **({"call_timeout_seconds": server.call_timeout_seconds} if server.call_timeout_seconds is not None else {}),
         })
 
     @property
@@ -989,16 +1020,22 @@ class MCPToolSource:
         if session is None:
             raise RuntimeError(f"MCP server {self._server.name!r} session is closed")
         try:
-            result = await session.call_tool(remote_name, arguments)
+            async with asyncio.timeout(self._server.call_timeout_seconds):
+                result = await session.call_tool(remote_name, arguments)
         except Exception as exc:
             from anyio import BrokenResourceError, ClosedResourceError
+            from httpx import TransportError
+            from pydantic import ValidationError
 
-            if not (self._transport_lost or self._http_session_expired(exc)) and not isinstance(
+            disconnected = self._transport_lost or self._http_session_expired(exc) or isinstance(
                 exc, (ConnectionError, EOFError, BrokenResourceError, ClosedResourceError),
-            ):
+            )
+            sdk_timeout = getattr(getattr(exc, "error", None), "code", None) == 408
+            if not (disconnected or sdk_timeout or isinstance(exc, (TimeoutError, TransportError, ValidationError))):
                 raise
-            self._mark_disconnected()
-            raise RuntimeError(f"MCP server {self._server.name!r} disconnected during the call. Its outcome is unknown.") from None
+            if disconnected:
+                self._mark_disconnected()
+            raise MCPCallUnconfirmed(f"MCP server {self._server.name!r} did not confirm the call. Its outcome is unknown.") from None
         return call_result_to_value(result, remote_name)
 
     # -- Resources / prompts (optional consumption) --------------------------

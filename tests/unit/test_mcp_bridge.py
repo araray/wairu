@@ -257,6 +257,7 @@ class TestMCPServerConfig:
                 "enabled": False,
                 "allow": ["search", 42],
                 "deferred": True,
+                "call_timeout_seconds": 1.5,
             },
         )
         assert cfg is not None
@@ -267,6 +268,7 @@ class TestMCPServerConfig:
         assert cfg.enabled is False
         assert cfg.allow == ["search", "42"]
         assert cfg.deferred is True
+        assert cfg.call_timeout_seconds == cfg.binding_record()["call_timeout_seconds"] == 1.5
 
     def test_defaults(self):
         cfg = MCPServerConfig.from_config("s", {"command": "srv"})
@@ -276,6 +278,14 @@ class TestMCPServerConfig:
         assert cfg.enabled is True
         assert cfg.allow == []
         assert cfg.deferred is False
+        assert "call_timeout_seconds" not in cfg.binding_record()
+
+    @pytest.mark.parametrize("value", [True, "1", 0, -1, float("inf"), float("nan")])
+    def test_invalid_call_timeout_is_rejected(self, value):
+        section = {"servers": {"s": {"command": "srv", "call_timeout_seconds": value}}}
+        assert load_mcp_server_configs(section) == []
+        with pytest.raises(ValueError, match="call_timeout_seconds"):
+            load_mcp_server_configs(section, strict=True)
 
     def test_missing_command_returns_none(self):
         assert MCPServerConfig.from_config("s", {}) is None

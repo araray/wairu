@@ -28,6 +28,7 @@ TOOL_LIMIT_SYNTHESIS = (
 )
 TOOL_ERROR_CODES = frozenset({
     "invalid_args", "unknown_tool", "denied", "stale_target", "unavailable", "timeout", "execution_failed",
+    "outcome_unknown",
 })
 
 

@@ -611,6 +611,7 @@ retrieval_config = {}
 # expose_resources = false
 # # In the native coding loop, load matching schemas through find_tools.
 # deferred = false
+# call_timeout_seconds = 60  # Optional deadline. A timeout leaves the tool outcome unknown.
 #
 # Example remote server over SSE (or "http" for streamable HTTP):
 # [wairu.mcp.servers.remote]

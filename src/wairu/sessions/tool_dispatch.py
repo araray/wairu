@@ -65,7 +65,7 @@ if TYPE_CHECKING:
 from wairu.agent_skills import SKILL_TOOL, AgentSkills
 from wairu.credentials import DetachedReviewCredentialsError
 from wairu.plugins.line_reader import compact_line_page
-from wairu.plugins.mcp_bridge import MCPToolSource
+from wairu.plugins.mcp_bridge import MCPCallUnconfirmed, MCPToolSource
 from wairu.plugins.patch_files import MAX_BYTES as MAX_UNDO_IMAGE_BYTES
 from wairu.plugins.patch_files import observe_write_images
 from wairu.sessions import correlation
@@ -1102,6 +1102,10 @@ def _invalid_handler_arguments(name):
     return tool_failure("invalid_args", f"Invalid arguments for {name}: the arguments do not match the handler signature.")
 
 
+def _unconfirmed_mcp_tool(name):
+    return UnsettledTurn("outcome_unknown", f"MCP tool {name!r} has no confirmed result. The remote action may already have run.")
+
+
 async def _run_tool_invocation(
     invoke: Callable[[], Awaitable[Any]],
     tool_name: str,
@@ -1109,15 +1113,17 @@ async def _run_tool_invocation(
     retry_policy: Optional[RetryPolicy] = None,
 ) -> dict[str, Any]:
     """Shared invocation core for :func:`execute_tool` / :func:`execute_source_tool`."""
+    async def invoke_once():
+        try:
+            return {"success": True, "result": await invoke()}
+        except MCPCallUnconfirmed as exc:
+            return tool_failure("outcome_unknown", str(exc))
+
     try:
         # No explicit policy → single attempt.  Tool retries are opt-in
         # (idempotent tools only); retry_call's own default would retry.
         policy = retry_policy if retry_policy is not None else _NO_RETRY_POLICY
-        result = await retry_call(invoke, policy=policy)
-        return {
-            "success": True,
-            "result": result,
-        }
+        return await retry_call(invoke_once, policy=policy)
     except TimeoutError:
         logger.warning("Tool %s timed out", tool_name)
         return tool_failure("timeout", f"Tool {tool_name} timed out while executing.")
@@ -4273,6 +4279,8 @@ class ToolDispatcher:
             from wairu.plugins.swarm import LocalSwarm
 
             proof = receipts.effects[key].get("proof") or {}
+            if "mcp_contract" in proof or isinstance(source, MCPToolSource):
+                raise _unconfirmed_mcp_tool(call["name"])
             swarm = proof.get("swarm")
             if (
                 moderation_reason
@@ -5134,6 +5142,9 @@ class ToolDispatcher:
                     call["arguments"],
                     retry_policy=tool_retry,
                 )
+            if exec_result.get("error_code") == "outcome_unknown":
+                await self._emit_tool_activity(call["name"], call["arguments"], "error")
+                raise _unconfirmed_mcp_tool(call["name"])
             if (
                 receipts and tool_source is None and (
                     (call["name"] == "read_file_lines" and _is_builtin_file_reader(tool_def))

@@ -1096,7 +1096,7 @@ class REPLSession:
             if attempt and attempt.status_code is not None and attempt.status_code >= 400:
                 detail = self._format_llm_error(error, attempt)
             detail += "\n" + self._provider_recovery_hint()
-        elif error.state == "outcome_unknown":
+        elif error.state == "outcome_unknown" and self._record_coding_turns:
             detail += " Use /archive-review to inspect the verified prefix and outstanding effects."
         elif error.state == "background_review_credentials":
             detail += " Use /resume-turn after resolving the credential."
@@ -1907,6 +1907,8 @@ class REPLSession:
                 if turn.tool_round_limit_reached:
                     self._recorded_notice(tool_limit_notice(turn.tool_round_limit_reached))
                 return _UnavailableReply(reply) if turn.moderation is not None else reply
+            except UnsettledTurn:
+                raise
             except Exception as e:
                 if self._record_coding_turns or swarm_task or handoff_options or draft_images:
                     raise

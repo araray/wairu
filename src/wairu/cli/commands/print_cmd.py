@@ -449,7 +449,7 @@ def print_command(
                     "permission_mode": permission_mode,
                     "persona_allow": persona_tool_allow,
                     **tool_limits,
-                    **({"mcp_sources": [asdict(source.server) for source in mcp_sources]} if mcp_sources else {}),
+                    **({"mcp_sources": [source.server.binding_record() for source in mcp_sources]} if mcp_sources else {}),
                     **({"headless_route": asdict(saved_route)} if saved_route else {}),
                 }
                 binding = contract_digest(binding_fields)

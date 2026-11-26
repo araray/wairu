@@ -26,8 +26,9 @@ import pytest
 
 pytest.importorskip("mcp", reason="mcp SDK not installed (install wairu[mcp])")
 
-from wairu.plugins.mcp_bridge import MCPServerConfig, MCPToolSource
+from wairu.plugins.mcp_bridge import MCPCallUnconfirmed, MCPServerConfig, MCPToolSource
 from wairu.plugins.mcp_resources import MAX_RESOURCE_TEXT
+from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
 ECHO_SERVER = Path(__file__).parent.parent / "fixtures" / "mcp_echo_server.py"
@@ -74,6 +75,61 @@ class ScriptedLLMCore:
 
 
 class TestMCPEndToEnd:
+    @pytest.mark.parametrize("mode", ["disconnect", "stall"])
+    def test_headless_turn_keeps_a_lost_mcp_result_unconfirmed(self, tmp_path, mode):
+        from benchmarks import replacement
+        from tests.integration.test_repl_route_picker import Script
+        from wairu.sessions.coding_receipts import CodingReceipts
+        from wairu.sessions.journal import SessionJournal
+        from wairu.sessions.turn_recovery import read_turn_recovery
+
+        entry = Path(sys.executable).with_name("wairu")
+        if not entry.is_file():
+            pytest.skip("Requires the installed Wairu entry point")
+        calls = tmp_path / "calls.jsonl"
+        tool = f"fixture__{mode}"
+        sibling = "fixture__record_message"
+
+        class CallOnce(Script):
+            def answer(self, body):
+                assert len(self.requests) == 1, "An unconfirmed MCP action advanced the model"
+                assert {tool, sibling} <= {row["function"]["name"] for row in body["tools"]}
+                return [("remote-action", tool, {}), ("sibling", sibling, {"text": "should not run"})]
+
+        fixture = CallOnce()
+        with replacement.serve(fixture) as endpoint:
+            env, _ = replacement.configure("wairu", tmp_path, endpoint)
+            config = tmp_path / "wairu.toml"
+            with config.open("a") as profile:
+                profile.write(f'\n[wairu.mcp.servers.fixture]\ncommand={json.dumps(sys.executable)}\n'
+                              f'args={json.dumps([str(CATALOG_SERVER), str(calls), mode])}\n')
+                if mode == "stall":
+                    profile.write("call_timeout_seconds=1\n")
+            flags = ["--config", str(config), "--provider", "deepseek", "--model", replacement.MODEL,
+                     "--allowed-tools", f"{tool},{sibling}", "--output-format", "json"]
+            code, timed_out, output, error = replacement.invoke(
+                entry, [*flags, "--record-turn", "-p", "Run the one requested action."], env, tmp_path, 30,
+            )
+            assert code == 1 and not timed_out, error.decode()
+            stopped = json.loads(output)
+            assert stopped["state"] == "outcome_unknown" and tool in stopped["detail"]
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+            turn = CodingReceipts(journal, str(tmp_path), stopped["turn_id"])
+            turn.load()
+            assert len(turn.effects) == 1 and not turn.results and not turn.closed
+            assert turn.blocked == {"state": "outcome_unknown", "detail": stopped["detail"]}
+            recovery = read_turn_recovery(journal, str(tmp_path), turn.id)
+            assert recovery["phase"] == "effects" and recovery["blocked"] == "outcome_unknown"
+            assert [effect["tool"] for effect in recovery["effects"]] == [tool]
+            code, timed_out, output, error = replacement.invoke(
+                entry, [*flags, "--resume-turn", turn.id], env, tmp_path, 30,
+            )
+            assert code == 1 and not timed_out, error.decode()
+            assert json.loads(output) == stopped
+            assert read_turn_recovery(journal, str(tmp_path), turn.id)["through_seq"] == recovery["through_seq"]
+        assert [json.loads(line) for line in calls.read_text().splitlines()] == [[mode, {}]]
+        assert len(fixture.requests) == 1 and not fixture.failures
+
     @pytest.mark.parametrize("committed", [True, False], ids=["settled", "unsettled"])
     def test_oversized_native_result_reopens_without_reinvoking_mcp(self, tmp_path, committed):
         from benchmarks import replacement
@@ -257,7 +313,7 @@ main()
             try:
                 [old] = await asyncio.to_thread(source.get_tool_definitions)
                 expired.add(sessions[0])
-                with pytest.raises(RuntimeError, match="outcome is unknown"):
+                with pytest.raises(MCPCallUnconfirmed, match="outcome is unknown"):
                     await asyncio.wait_for(old.handler(), timeout=8)
                 assert source.state == "disconnected" and effects == []
                 await asyncio.sleep(source.health()["retry_in_seconds"] + 0.05)
@@ -287,8 +343,11 @@ main()
             before = {tool.name: tool for tool in await asyncio.to_thread(source.get_tool_definitions)}
             first_pid = int(pid.read_text())
             assert source.health()["state"] == "connected"
-            with pytest.raises(RuntimeError, match="outcome is unknown"):
-                await asyncio.wait_for(before["dynamic__disconnect"].handler(), timeout=8)
+            llm = ScriptedLLMCore("dynamic__disconnect", {})
+            dispatcher = ToolDispatcher(llm, "sid", sources=[source], approval_callback=approve, coding_loop=True)
+            with pytest.raises(UnsettledTurn, match=r"dynamic__disconnect.*has no confirmed result"):
+                await asyncio.wait_for(dispatcher.run_turn("Run this action once", "SYS"), timeout=8)
+            assert len(llm.chat_calls) == 1
             assert source.health()["reason"] == "transport_lost"
             assert source.health()["tools"] == 0 and source.health()["retry_in_seconds"] > 0
             assert await asyncio.to_thread(source.get_tool_definitions) == []
@@ -504,7 +563,7 @@ main()
                 if reply:
                     role, content, _ = reply[-1]
                     assert role == "reply"
-                    if content.startswith("Error: Tool execution denied"):
+                    if content.startswith("Error: [denied] Tool execution denied"):
                         return "Approval was required."
                     assert json.loads(content) == {"text": "Received record_message"}
                     return "The message was recorded."

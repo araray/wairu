@@ -15,8 +15,8 @@ calls = Path(sys.argv[1])
 descriptor = calls.with_suffix(".descriptor")
 revised_label = descriptor.exists()
 updated = False
-test_disconnect = len(sys.argv) > 2 and sys.argv[2] == "disconnect"
-if test_disconnect:
+test_mode = sys.argv[2] if len(sys.argv) > 2 else ""
+if test_mode == "disconnect":
     calls.with_suffix(".pid").write_text(str(os.getpid()))
 
 
@@ -25,8 +25,8 @@ async def list_tools(request: ListToolsRequest) -> ListToolsResult:
     if request.params is None or request.params.cursor is None:
         control = Tool(name="advance", inputSchema={"type": "object", "properties": {}})
         tools = [control]
-        if test_disconnect:
-            tools.append(Tool(name="disconnect", inputSchema={"type": "object", "properties": {}}))
+        if test_mode in {"disconnect", "stall"}:
+            tools.append(Tool(name=test_mode, inputSchema={"type": "object", "properties": {}}))
         return ListToolsResult(tools=tools, nextCursor="messages")
     assert request.params.cursor == "messages"
     field = "message" if updated else "text"
@@ -46,6 +46,8 @@ async def call_tool(name, arguments):
     await asyncio.to_thread(append_call, name, arguments)
     if name == "disconnect":
         os._exit(73)
+    if name == "stall":
+        await asyncio.sleep(30)
     if name == "advance":
         updated = True
         await server.request_context.session.send_tool_list_changed()

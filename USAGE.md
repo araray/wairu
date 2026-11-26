@@ -7649,9 +7649,15 @@ If your persona restricts tools, include `find_tools` among its allowed
 tools to use discovery. The server inventory is still fetched at turn start.
 
 Use `/mcp` to see live server status, available tools and the remaining retry
-delay. If a connection drops, a new turn can reconnect after the delay. A call
-that lost its reply reports an unknown outcome. The next connection accepts
-fresh calls and approvals.
+delay. If a call loses its reply after dispatch, Lite stops the turn with an
+unknown outcome. A recorded turn keeps the admitted call pending for review.
+Use `/recovery` or `wairu turn recovery TURN_ID` to inspect it and verify the
+effect with the server. To continue the conversation from its verified history,
+use `/archive-review` in chat. A fresh turn can reconnect after the retry delay.
+
+Set `call_timeout_seconds = 60` in a server's `[wairu.mcp.servers.NAME]` table
+to bound the time waiting for an MCP tool reply. A timeout stops the turn the
+same way. The server may still finish the action.
 
 After editing MCP server settings, run `/config reload` between turns in
 a Lite session. Wairu opens the added or changed servers and checks their
