@@ -20,6 +20,7 @@ import os
 import re
 import shlex
 import sqlite3
+import sys
 import uuid
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass
@@ -547,6 +548,8 @@ class REPLSession:
             await self.resume_recorded_turn()
 
         attempted_followup = None
+        setup_draft = ""
+        interactive = sys.stdin.isatty() and sys.stdout.isatty()
         while self._running:
             try:
                 if self.accepts_background_replies:
@@ -555,14 +558,24 @@ class REPLSession:
                         attempted_followup = followup.turn_id
                         await self.accept_attached_prompt(followup)
                         continue
-                # Get user input
-                user_input = await self._prompt_session.prompt_async(f"wairu [{self.session_id}]> ")
+                user_input = await self._prompt_session.prompt_async(
+                    f"wairu [{self.session_id}]> ", **({"default": setup_draft} if setup_draft else {}),
+                )
                 attempted_followup = None
 
-                if not user_input.strip():
+                draft = user_input.strip()
+                if not draft:
+                    setup_draft = ""
                     continue
-
-                # Process input
+                if not draft.startswith("/"):
+                    if interactive and self.needs_model_selection and not await self._pending_recorded_turn():
+                        setup_draft = user_input
+                        console.print("Choose a model to send this draft.")
+                        await self.process_input("/model")
+                        if not self.needs_model_selection:
+                            console.print("[dim]Draft restored. Press Enter to send.[/dim]")
+                        continue
+                    setup_draft = ""
                 await self.process_input(user_input)
 
             except EOFError:

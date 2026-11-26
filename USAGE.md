@@ -62,6 +62,9 @@ default in config (`wairu init` writes a starter file). The shipped
 `default_provider` is `ollama`; change it to your preferred provider.
 Passing `--provider INSTANCE` alone uses that instance's default model for
 interactive chat and headless prompts. Add `--model` to choose a different model.
+If the interactive terminal starts without a working model, submitting a draft
+opens the model picker. After setup, edit the restored draft or press Enter to
+send it. Cancelling the picker returns to the same draft.
 
 ### First run
 

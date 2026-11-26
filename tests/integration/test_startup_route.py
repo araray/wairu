@@ -1,4 +1,4 @@
-"""Save an operator route in AVUI and use it in a fresh CLI process."""
+"""Exercise startup routes and recovery in the installed terminals."""
 
 import json
 import re
@@ -125,6 +125,75 @@ def test_headless_qualified_model_uses_the_named_instance_and_keeps_the_namespac
 
     [request] = fixture.requests
     assert request["body"]["model"] == "example-team/a-model" and not fixture.failures
+
+
+@pytest.mark.parametrize("key_source", ["environment", "session"])
+def test_classic_terminal_preserves_the_first_draft_through_model_setup(tmp_path, monkeypatch, key_source):
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed NEXT entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    fixture = Script()
+    authorization = []
+
+    class Handler(replacement.BaseHTTPRequestHandler):
+        def parse_request(self):
+            parsed = super().parse_request()
+            if parsed and self.command == "POST":
+                authorization.append(self.headers.get("Authorization"))
+            return parsed
+
+    monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
+    with replacement.serve(fixture) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1",
+                   DBUS_SESSION_BUS_ADDRESS=f"unix:path={tmp_path / 'unused-bus'}")
+        key, model = "fixture-classic-draft-key", "gpt-4.1-mini"
+        if key_source == "environment":
+            env["OPENAI_API_KEY"] = key
+        profile = tmp_path / "wairu.toml"
+        profile.write_text(
+            '[wairu]\ndefault_provider="offline-startup"\n'
+            '[llmcore]\ndefault_provider="offline-startup"\n'
+            f'[providers.openai]\nbase_url="{base}/v1"\ndefault_model="{model}"\nresponses_api="never"\n'
+            '[storage.vector]\ntype=""\n[storage.session]\ntype="json"\n'
+            f'path="{tmp_path / "sessions"}"\n[embedding]\nenabled=false\n'
+        )
+        before = profile.read_bytes()
+        command = [str(entry), "--config", str(profile), "run", "--no-tui"]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        draft, log = b"Check the original draft.", tmp_path / "classic-setup.log"
+        with Peer(command, env, tmp_path, 55, log) as peer:
+            peer.terminal(b"wairu [")
+            peer.send(draft + b"\r")
+            peer.terminal(b"Choose a provider")
+            peer.send(b"\r")
+            peer.terminal(b"wairu [")
+            peer.terminal(draft)
+            assert not fixture.requests
+            peer.send(b"\r")
+            peer.terminal(b"Choose a provider")
+            peer.send(b"openai\r")
+            if key_source == "session":
+                peer.terminal(b"Enter session-only key for openai")
+                peer.send(key.encode() + b"\r")
+            peer.terminal(b"Choose a model on openai")
+            peer.send(f"={model}\r".encode())
+            peer.terminal(b"Draft restored. Press Enter to send.")
+            peer.terminal(draft)
+            assert not fixture.requests and not journal.streams(str(tmp_path), "coding")
+            peer.send(b"\x01Please " + b"\r")
+            peer.terminal(b"Wairu route verified.")
+            peer.terminal(b"wairu [")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+    [request] = fixture.requests
+    assert request["body"]["model"] == model
+    assert request["body"]["messages"][-1]["content"] == (b"Please " + draft).decode()
+    assert authorization == [f"Bearer {key}"] and not fixture.failures
+    assert profile.read_bytes() == before and key.encode() not in log.read_bytes()
 
 
 def test_installed_next_provider_flag_uses_the_instance_default(tmp_path, monkeypatch):
