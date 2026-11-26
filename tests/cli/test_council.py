@@ -554,7 +554,7 @@ def test_council_uses_selected_swarm_evidence_and_sealed_previous_round(tmp_path
     result, provider = run_council(tmp_path, monkeypatch, seats, outcomes, *wrong_selection, *stale)
     assert result.exit_code == 2 and "evidence changed since preview" in result.output and not provider.calls
     result, provider = run_council(tmp_path, monkeypatch, seats, outcomes, *stale)
-    assert result.exit_code == 2 and "requires swarm summaries or cited passages" in result.output
+    assert result.exit_code == 2 and "requires council evidence" in result.output
     assert not provider.calls and json.loads(CliRunner().invoke(app, ["council", "list"]).stdout) == []
 
     result, provider = run_council(
