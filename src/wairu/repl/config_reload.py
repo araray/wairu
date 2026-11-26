@@ -1,4 +1,4 @@
-"""Stage and apply one MCP configuration change in an idle Lite session."""
+"""Validate profile reloads and replace individual MCP sources."""
 
 from __future__ import annotations
 
@@ -9,6 +9,34 @@ from wairu.config.resolver import resolve_config
 from wairu.plugins.mcp_bridge import MCPToolSource, load_mcp_server_configs
 
 _LIVE_PATH = ("wairu", "mcp", "servers")
+
+
+def _validate_layers(snapshot) -> None:
+    for layer in snapshot.layers:
+        if layer.state == "loaded" or (layer.state == "missing" and layer.source in {"user", "workspace"}):
+            continue
+        raise ValueError(f"Configuration reload rejected the {layer.source} layer ({layer.state})")
+
+
+def check_conversation_reload(session) -> None:
+    """Verify the edited profile before closing the active conversation."""
+    from llmcore.api import LLMCore
+
+    from wairu.config import llmcore_config_path
+
+    _validate_layers(resolve_config(session.config_path, scope="runtime"))
+    try:
+        proposed = LLMCore.load_config(llmcore_config_path(session.config_path)).get("storage.session", {})
+    except Exception:
+        raise ValueError("Could not read the edited llmcore profile.") from None
+    client = session._llmcore
+    if client is None:
+        return
+    active = client.config.get("storage.session", {})
+    if not active.get("type") or active.get("path") == ":memory:" or active.get("type") == "memory":
+        raise ValueError("This conversation has no persistent model history. Export it before reopening.")
+    if not _same_value(active, proposed):
+        raise ValueError("The conversation store changed. Restore its settings before reloading this conversation.")
 
 
 def _same_value(previous: Any, proposed: Any) -> bool:
@@ -37,10 +65,7 @@ async def reload_mcp_configuration(session) -> str:
     await _check_mcp_update(session)
     snapshot = await asyncio.to_thread(resolve_config, session.config_path, scope="runtime",
                                        track_provenance=True, include_mcp=True)
-    for layer in snapshot.layers:
-        if layer.state == "loaded" or (layer.state == "missing" and layer.source in {"user", "workspace"}):
-            continue
-        raise ValueError(f"Configuration reload rejected the {layer.source} layer ({layer.state})")
+    _validate_layers(snapshot)
     changed = _restart_keys(session._config, snapshot.values)
     if changed:
         detail = ", ".join(changed[:5])

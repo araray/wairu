@@ -349,7 +349,7 @@ async def edit_provider(session, parts: Sequence[str]) -> str:
         raise
     except (OSError, ImportError):
         raise ValueError("Could not write the active TOML config profile.") from None
-    return f"Updated provider {name} in {profile}. Reopen Wairu to use the updated settings."
+    return f"Updated provider {name} in {profile}. Use /reload to apply the settings in this conversation."
 
 
 async def add_provider(session, source: ProviderSetup | Sequence[str]) -> str:

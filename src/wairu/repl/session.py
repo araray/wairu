@@ -101,7 +101,7 @@ console = Console()
 
 @dataclass(frozen=True)
 class FreshConversation:
-    """Interactive settings to carry into a new conversation or a branch."""
+    """Interactive settings to carry across a local conversation reopen."""
 
     provider: str | None
     model: str | None
@@ -118,6 +118,7 @@ class FreshConversation:
     previous_session: str
     pending_turn: str | None
     target_session: str | None = None
+    reloading: bool = False
 
 
 class _UnavailableReply(str):
@@ -959,9 +960,17 @@ class REPLSession:
         self.check_conversation_switch()
         self.session_selection = selection
 
-    async def start_fresh_conversation(self, *, target_session: str | None = None) -> str | None:
+    async def start_fresh_conversation(self, *, target_session: str | None = None, reloading: bool = False) -> str | None:
         """Save this conversation and request a new one from the local terminal launcher."""
         pending = await self._pending_recorded_turn() if self._record_coding_turns else None
+        if reloading:
+            if pending:
+                raise ValueError("Settle the pending turn with /recovery before reloading.")
+            self.check_conversation_switch()
+            from wairu.repl.config_reload import check_conversation_reload
+
+            await asyncio.to_thread(check_conversation_reload, self)
+            target_session = self.session_id
         if not await self._save_session():
             raise ValueError("Could not save the current conversation. It is still open.")
         self.fresh_conversation = FreshConversation(
@@ -980,6 +989,7 @@ class REPLSession:
             previous_session=self.session_id,
             pending_turn=pending,
             target_session=target_session,
+            reloading=reloading,
         )
         return pending
 
@@ -3442,7 +3452,7 @@ class REPLSession:
         # F6: store one episodic long-term memory for this session (no-op
         # unless [wairu.memory] long_term is enabled and >= 1 real turn ran).
         # Must run before plugin shutdown — the memory plugin owns the service.
-        if not plan_pin(await self._session_plan()):
+        if not (self.fresh_conversation and self.fresh_conversation.reloading) and not plan_pin(await self._session_plan()):
             await self._capture_episode()
 
         # Disconnect MCP servers (F1) and release Grimoire rune sources (F8)

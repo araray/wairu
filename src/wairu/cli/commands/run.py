@@ -298,6 +298,8 @@ async def _run_conversations(**options) -> None:
             selection = await _run_interactive(**options, provider_keys=provider_keys)
             options.pop("resume_draft", None)
             if isinstance(selection, FreshConversation):
+                if selection.reloading:
+                    options["early_config"] = await asyncio.to_thread(_load_config_early, options["config"])
                 options.update(session_id=selection.target_session, resume_turn=None, fresh=selection)
                 continue
             if not isinstance(selection, SessionSelection):
@@ -362,6 +364,11 @@ async def _run_interactive(
         record_turns, budget, pool = fresh.record_turns, fresh.budget, fresh.pool
         launch_effort = None
         named_launch_route = None
+        if fresh.reloading and budget is None:
+            if fresh.manual_route:
+                launch_effort = fresh.effort or "default"
+            else:
+                provider = model = None
     elif session_id is not None and resume_turn is None:
         from wairu.sessions.journal import default_journal
         from wairu.sessions.session_forks import read_rewind_guard
@@ -518,6 +525,8 @@ async def _run_interactive(
     )
 
     try:
+        if fresh is not None and fresh.reloading:
+            repl_session._session_start_hook_fired = True
         # Initialize session (loads config, creates agent)
         await repl_session.initialize()
         if display_after_initialize:
@@ -528,18 +537,25 @@ async def _run_interactive(
                     version=__version__, provider=info["provider"], model=info["model"], session_id=session_id,
                 )
         notices = [startup_notice] if startup_notice else []
-        if repl_session.needs_model_selection is True:
+        if getattr(repl_session, "needs_model_selection", False) is True:
             notices.append("No active model. Use /model to choose a route or /provider to set up a key.")
         if not launch_avui:
             for notice in notices:
                 console.print(Text(notice, style="yellow"))
+            if fresh is not None and fresh.reloading:
+                console.print("Reloaded profile for this conversation.")
         if fresh is not None:
             repl_session.manual_route = fresh.manual_route
-            repl_session.reasoning_effort = fresh.effort
-            repl_session.listed_effort_required = fresh.listed_effort_required
+            if not fresh.reloading or launch_effort is None:
+                repl_session.reasoning_effort = fresh.effort
+                repl_session.listed_effort_required = fresh.listed_effort_required
             repl_session.worker_route = fresh.worker_route
             if fresh.persona is None and repl_session.active_persona is not None:
                 repl_session.clear_persona()
+            if fresh.reloading and launch_effort is not None and not repl_session.needs_model_selection:
+                from wairu.repl.route_picker import current_route
+
+                await repl_session.remember_route(current_route(repl_session))
 
         if launch_avui:
             from wairu.tui.avui_app import WairuAvui
@@ -548,10 +564,13 @@ async def _run_interactive(
             for notice in notices:
                 av.system(escape(notice))
             if fresh is not None:
-                action = "Opened the rewound branch." if fresh.target_session else "Started a fresh conversation."
-                report = f"{action} Previous session {fresh.previous_session} is saved."
-                if fresh.pending_turn is not None:
-                    report += f" Pending turn {fresh.pending_turn} remains with that session."
+                if fresh.reloading:
+                    report = "Reloaded profile for this conversation."
+                else:
+                    action = "Opened the rewound branch." if fresh.target_session else "Started a fresh conversation."
+                    report = f"{action} Previous session {fresh.previous_session} is saved."
+                    if fresh.pending_turn is not None:
+                        report += f" Pending turn {fresh.pending_turn} remains with that session."
                 av.system(escape(report))
             await av.run(**({"draft": resume_draft} if resume_draft else {}))
         elif launch_textual:

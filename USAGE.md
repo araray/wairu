@@ -4581,8 +4581,9 @@ Use `/provider edit NAME` with `--model MODEL`, `--url BASE_URL`,
 a gateway created with `/provider add`. Use `--clear-context` to restore the
 default window. When changing an address that uses an environment key,
 choose the new destination's key source with `--key-env VARIABLE`,
-`--prompt-key` for hidden key entry, or `--no-key`. Reopen Wairu to load the
-updated profile. A saved key belongs to its original destination.
+`--prompt-key` for hidden key entry, or `--no-key`. Use `/reload` between turns
+to apply the edited profile and reopen the same conversation in your terminal.
+A saved key belongs to its original destination.
 
 Type `/model` to choose a provider, a chat model and its supported reasoning
 effort. If AVUI has no usable model client, Enter opens the picker and keeps
@@ -5143,6 +5144,11 @@ the last successful `/config reload`. The file overview also shows the
 current session route, including a route selected with `/model`. Sensitive
 settings and credential URLs appear masked. Use `/mcp` for the live MCP
 inventory.
+
+Use `/reload` between turns to apply profile edits in the current terminal.
+It reopens the same saved conversation and starts a new runtime tally. The
+conversation must keep its existing session store. `/config reload` applies
+MCP server edits in place.
 
 ```bash
 wairu config [show|edit|validate|path]

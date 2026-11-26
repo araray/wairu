@@ -73,7 +73,7 @@ async def test_provider_edit_preserves_other_settings_and_requires_a_key_choice(
         "/providers edit gateway --url https://new.example/v1 --model team/chat:2026 "
         "--protocol openai-responses --prompt-key --clear-context"
     )
-    assert "Reopen Wairu" in capsys.readouterr().out
+    assert "Use /reload" in capsys.readouterr().out
     result = profile.read_text()
     assert "# keep this note" in result and "# original gateway" in result
     assert tomllib.loads(result)["providers"] == {
@@ -110,6 +110,64 @@ def test_installed_status_reports_one_provider_offline(tmp_path):
     result = subprocess.run(command, cwd=tmp_path, env=env, check=True,
                             capture_output=True, text=True, timeout=30)
     assert "deepseek" in result.stdout and "reachability untested" in result.stdout
+
+
+def test_installed_reload_applies_an_edited_gateway_and_keeps_its_conversation(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT launcher")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    route = "team/fixture-chat"
+    first_key, second_key = "fixture-first-gateway-key", "fixture-second-gateway-key"
+    received = []
+
+    class Handler(replacement.BaseHTTPRequestHandler):
+        def parse_request(self):
+            parsed = super().parse_request()
+            if parsed and self.command == "POST":
+                received.append((self.path, self.headers.get("Authorization")))
+            return parsed
+
+    monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
+    with replacement.serve(script := Script()) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", FIRST_GATEWAY_KEY=first_key, SECOND_GATEWAY_KEY=second_key)
+        profile = tmp_path / "wairu.toml"
+        _write_provider(profile, parse_provider_setup([
+            "lab", f"{base}/first/v1", route, "--key-env", "FIRST_GATEWAY_KEY", "--context", "65536",
+        ]), [])
+        command = [str(entry), "--config", str(profile), "--model", f"lab:{route}"]
+        transcript = tmp_path / "terminal.log"
+        with Peer(command, env, tmp_path, 50, transcript) as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Remember the original gateway conversation.\r")
+            peer.terminal(b"Wairu route verified.")
+            peer.terminal(b"turn 1")
+            peer.send(f"/provider edit lab --url {base}/second/v1 --key-env SECOND_GATEWAY_KEY\r".encode())
+            peer.terminal(b"Use /reload")
+            edited = profile.read_text()
+            profile.write_text(edited.replace('type="json"', 'type="sqlite"'))
+            peer.send(b"/reload\r")
+            peer.terminal(b"The conversation store changed.")
+            assert len(received) == 1
+            profile.write_text(edited)
+            peer.send(b"/reload\r")
+            peer.terminal(b"Reloaded profile for this conversation.")
+            peer.send(b"Use the conversation after reload.\r")
+            peer.terminal(b"Wairu route verified.")
+            peer.terminal(b"turn 2")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    assert received == [("/first/v1/chat/completions", f"Bearer {first_key}"),
+                        ("/second/v1/chat/completions", f"Bearer {second_key}")]
+    first, second = script.requests
+    assert first["body"]["model"] == second["body"]["model"] == route
+    assert "Remember the original gateway conversation." in json.dumps(second["body"]["messages"])
+    assert not script.failures and all(key.encode() not in transcript.read_bytes() for key in (first_key, second_key))
 
 
 @pytest.mark.parametrize("backend", ["avui", "classic"])

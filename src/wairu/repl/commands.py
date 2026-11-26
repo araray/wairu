@@ -1110,7 +1110,7 @@ class REPLCommandHandler:
             "    Add an OpenAI-compatible endpoint\n"
             "/provider edit NAME [--url BASE_URL] [--model MODEL] [--protocol openai-chat|openai-responses]\n"
             "    [--key-env VARIABLE | --prompt-key | --no-key] [--context TOKENS | --clear-context]\n"
-            "    Update a gateway created with /provider add. Reopen to apply the changes."
+            "    Update a gateway created with /provider add. Use /reload to apply the changes."
         ),
     )
     async def _cmd_provider(self, args: str) -> bool:
@@ -2329,6 +2329,18 @@ class REPLCommandHandler:
         else:
             console.print(Text(f"{inspection.title}\n\n{body}"))
         return True
+
+    @command("reload", help="Reload the profile and reopen this conversation in the same terminal")
+    async def _cmd_reload(self, args: str) -> bool:
+        if args.strip():
+            console.print("Use /reload to apply the profile to this conversation.")
+            return True
+        try:
+            await self.session.start_fresh_conversation(reloading=True)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            console.print(Text(str(exc), style="yellow"))
+            return True
+        return False
 
     @command("config", options=("reload",), help="Apply MCP profile edits with /config reload")
     async def _cmd_config(self, args: str) -> bool:

@@ -282,6 +282,10 @@ async def test_new_saves_old_session_and_keeps_pending_turn_address(tmp_path, mo
     session._pending_recorded_turn = AsyncMock(return_value="pending-turn-id")
     session._session_dir.mkdir(parents=True)
 
+    assert await REPLCommandHandler(session).handle("/reload")
+    assert session.fresh_conversation is None
+    assert "Settle the pending turn with /recovery" in capsys.readouterr().out
+
     assert not await REPLCommandHandler(session).handle("/new")
     assert session.fresh_conversation.provider == "deepseek"
     assert session.fresh_conversation.previous_session == session.session_id
