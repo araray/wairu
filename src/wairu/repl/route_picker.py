@@ -297,8 +297,8 @@ def worker_effort_choices(session, provider: str, model: str, *, draft_client=No
 
 async def check_selected_effort(session) -> bool:
     """Return whether the next prompt must use the provider-listed effort parameter."""
-    effort = session.reasoning_effort
-    if not session.manual_route or effort is None:
+    effort = getattr(session, "reasoning_effort", None)
+    if effort is None or not session.manual_route:
         return False
     provider, model = session.provider, session.model
     needs_catalog = session.listed_effort_required
@@ -593,7 +593,8 @@ def matching_model_ids(models, query: str) -> list[str]:
 
 
 async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, provider_only: bool = False,
-                       worker: bool = False, provider: str | None = None) -> RouteChoice | None:
+                       worker: bool = False, provider: str | None = None,
+                       effort_model: str | None = None) -> RouteChoice | None:
     """Select a route with a numbered picker on a prompt-toolkit terminal."""
     if not worker and getattr(session, "recorded_pool_name", None):
         raise ValueError("Start a new run to change the route of a guarded model pool.")
@@ -655,21 +656,22 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
             result, = await refresh_catalogs(session, provider, client=draft_client)
             return (*models(), str(result))
 
-        choices, labels = models()
-        status = catalog_status(session, provider, draft_client)
-        notice = format_catalog_status(status) if status else ""
-
         def preview(model):
             return "\n".join((f"{provider}:{model}", *model_preview(session, provider, model, draft_client=draft_client)))
 
-        model = await choose(f"Choose a model on {provider}", choices, labels=labels, refresh=refresh,
-                             preview=preview, notice=notice)
+        model = effort_model
+        if model is None:
+            choices, labels = models()
+            status = catalog_status(session, provider, draft_client)
+            notice = format_catalog_status(status) if status else ""
+            model = await choose(f"Choose a model on {provider}", choices, labels=labels, refresh=refresh,
+                                 preview=preview, notice=notice)
         if model is None:
             return None
         select_effort = worker_effort_choices if worker else effort_choices
         choices = select_effort(session, provider, model, draft_client=draft_client)
         effort = "default"
-        if len(choices) > 1:
+        if effort_model is not None or len(choices) > 1:
             effort = await choose("Choose reasoning effort", list(choices), notice=preview(model))
         if effort is None:
             return None

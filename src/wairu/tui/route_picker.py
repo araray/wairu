@@ -113,7 +113,7 @@ class _RouteSearch(TextInput):
 
 class RoutePicker:
     def __init__(self, session, close, *, provider_only=False, worker=False, start_add=False, provider=None,
-                 assignment=False, start_saved=False):
+                 assignment=False, start_saved=False, effort_model=None):
         self.session = session
         self.close = close
         self.provider_only = provider_only
@@ -140,6 +140,8 @@ class RoutePicker:
             self.add_endpoint()
         elif start_saved:
             self.saved_routes()
+        elif effort_model is not None:
+            self.select_model(provider, effort_model)
         elif provider is not None:
             self._menu(f"Opening models on {provider}…", [], back=self.providers)
             self.select_provider(provider)

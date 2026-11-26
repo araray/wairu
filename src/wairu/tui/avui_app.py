@@ -868,6 +868,8 @@ class WairuAvui:
         done(True, "")
 
     async def _prepare_chat_draft(self, draft, done):
+        from wairu.repl.route_picker import check_selected_effort
+
         try:
             check = getattr(self.session, "_pending_recorded_turn", None)
             pending = await check() if callable(check) else None
@@ -883,7 +885,19 @@ class WairuAvui:
             done(False, "Choose a model to send this draft")
             self._open_route_picker()
         else:
-            self._send_chat_draft(draft, done)
+            problem = None
+            try:
+                await check_selected_effort(self.session)
+            except ValueError as exc:
+                problem = str(exc)
+            if self._closing or self.composer.value != draft or not self.composer.submission_pending:
+                done(False, "Draft changed. Press Enter to send.")
+            elif problem:
+                done(False, problem)
+                self._show_report(problem)
+                self._open_route_picker(provider=self.session.provider, effort_model=self.session.model)
+            else:
+                self._send_chat_draft(draft, done)
 
     def _send_chat_draft(self, draft, done):
         if (self._foreground_chat is not None or self.followups.entries or self.followup_attempt is not None
@@ -1439,7 +1453,8 @@ class WairuAvui:
         self.member_actions.add(cleanup)
         cleanup.add_done_callback(self.member_actions.discard)
 
-    def _open_route_picker(self, provider_only=False, worker=False, start_add=False, *, provider=None, start_saved=False):
+    def _open_route_picker(self, provider_only=False, worker=False, start_add=False, *, provider=None, start_saved=False,
+                           effort_model=None):
         from wairu.tui.route_picker import RoutePicker
 
         if not worker and (pool := getattr(self.session, "recorded_pool_name", None)):
@@ -1448,7 +1463,7 @@ class WairuAvui:
         try:
             picker = RoutePicker(
                 self.session, self._close_route_picker, provider_only=provider_only, worker=worker, start_add=start_add,
-                provider=provider, start_saved=start_saved,
+                provider=provider, start_saved=start_saved, effort_model=effort_model,
             )
             self._mount_view(picker.root, picker.search if start_add else picker.list)
         except ValueError as exc:

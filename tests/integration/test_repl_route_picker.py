@@ -1300,6 +1300,37 @@ async def test_classic_model_pick_opens_the_requested_provider(monkeypatch, caps
     assert prompt.await_count == 3
 
 
+async def test_classic_retains_draft_until_a_supported_effort_is_selected(tmp_path, monkeypatch):
+    from wairu.repl import session as session_module
+    from wairu.repl.model_catalog import ModelCatalog, provider_config_scope
+
+    monkeypatch.chdir(tmp_path)
+    tty = SimpleNamespace(isatty=lambda: True)
+    monkeypatch.setattr(session_module, "sys", SimpleNamespace(stdin=tty, stdout=tty))
+    session = picker_session(monkeypatch)
+    session._initialized = session.manual_route = session.listed_effort_required = True
+    session.reasoning_effort = "high"
+    session._llmcore.config = {"providers": {"openrouter": {"type": "openrouter"}}}
+    session._llmcore.get_provider("openrouter").get_supported_parameters = lambda model: {"effort": {}, "reasoning_effort": {}}
+    scope = provider_config_scope(session._llmcore, "openrouter")
+    session._model_catalogs["openrouter"] = ModelCatalog(scope, {session.model: ("low",)})
+    draft = "Review this source using an available reasoning effort."
+    prompt = AsyncMock(side_effect=[draft, draft, draft, EOFError()])
+    effort_prompt = AsyncMock(side_effect=["", "low"])
+    session._prompt_session = SimpleNamespace(prompt_async=prompt)
+    session._pending_recorded_turn = AsyncMock(return_value=None)
+    session.process_input = AsyncMock()
+    monkeypatch.setattr(session_module, "PromptSession", lambda: SimpleNamespace(prompt_async=effort_prompt))
+
+    await session.run()
+
+    assert [call.kwargs.get("default") for call in prompt.await_args_list] == [None, draft, draft, None]
+    assert all("Choose reasoning effort" in call.args[0] and "2. low" in call.args[0]
+               for call in effort_prompt.await_args_list)
+    session.process_input.assert_awaited_once_with(draft)
+    assert session.reasoning_effort == "low"
+
+
 async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     from avui.backend import HeadlessBackend, HeadlessConfig
@@ -1473,6 +1504,30 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         await until(lambda: host.route_picker is None)
         assert session.worker_route == "openrouter/other-team/second-model"
         assert session.model == "thinkingmachines/inkling-2-mini" and session.reasoning_effort == "high"
+
+        fetch.return_value = {session.model: ("low",)}
+        await model_catalog.refresh_catalogs(session, "openrouter")
+        session._chat = AsyncMock(return_value=True)
+        draft = "Keep this draft after the catalog changes."
+        host.composer.set_text(draft)
+        assert host.composer.submit()
+        await until(lambda: host.route_picker is not None and "Choose effort" in backend.plain_text())
+        assert host.route_picker.list.model.at(1)["label"] == "low"
+        assert host.composer.value == draft
+        session._chat.assert_not_awaited()
+        keypress("Esc")
+        await until(lambda: host.route_picker is None)
+        assert session.reasoning_effort == "high" and host.composer.value == draft
+        assert host.composer.submit()
+        await until(lambda: host.route_picker is not None and "Choose effort" in backend.plain_text())
+        host.route_picker.list.move_cursor(1)
+        assert host.route_picker.list.activate_cursor()
+        await until(lambda: host.route_picker is None)
+        assert session.reasoning_effort == "low" and host.composer.value == draft
+        session._chat.assert_not_awaited()
+        assert host.composer.submit()
+        await until(lambda: session._chat.await_count == 1)
+        session._chat.assert_awaited_once_with(draft)
     finally:
         host.app.stop(reason="test complete")
         await run

@@ -65,6 +65,9 @@ interactive chat and headless prompts. Add `--model` to choose a different model
 If the interactive terminal starts without a working model, submitting a draft
 opens the model picker. After setup, edit the restored draft or press Enter to
 send it. Cancelling the picker returns to the same draft.
+If a provider changes the reasoning levels for a saved route, pressing Enter
+opens the effort picker before sending. Choose an available level, then press
+Enter again to send the preserved draft.
 
 ### First run
 

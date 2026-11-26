@@ -586,6 +586,20 @@ class REPLSession:
                         if not self.needs_model_selection:
                             console.print("[dim]Draft restored. Press Enter to send.[/dim]")
                         continue
+                    from wairu.repl.route_picker import check_selected_effort, choose_route
+
+                    try:
+                        await check_selected_effort(self)
+                    except ValueError as exc:
+                        retained_draft = user_input
+                        console.print(str(exc), markup=False)
+                        try:
+                            await choose_route(self, PromptSession().prompt_async, provider=self.provider,
+                                               effort_model=self.model)
+                        except ValueError as problem:
+                            console.print(str(problem), markup=False)
+                        console.print("[dim]Draft kept. Press Enter when ready to send.[/dim]")
+                        continue
                     retained_draft = ""
                 await self.process_input(user_input)
                 if (retained_draft and (selection := self.session_selection) is not None
