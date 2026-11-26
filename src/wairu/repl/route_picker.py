@@ -25,6 +25,7 @@ from wairu.repl.model_catalog import (
 
 _INSTANCE = re.compile(r"[\w.-]+")
 _PAGE = 24
+_CARD_LABELS = {"builtin": "bundled card", "user": "local card", "api": "API card"}
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,43 @@ def _card(llm, provider, model):
     if lookup := getattr(llm, "get_chat_model_card", None):
         return lookup(provider, model)
     return llm.get_model_card(provider.get_name(), model)
+
+
+def model_preview(session, provider: str, model: str, *, draft_client=None) -> tuple[str, ...]:
+    """Describe the model card for this route using local metadata only."""
+    if not MODEL_ID.fullmatch(model) or not model.isprintable():
+        raise ValueError("Enter a model ID, for example team/chat-model.")
+    llm = draft_client if draft_client is not None else getattr(session, "_llmcore", None)
+    _, instance = _provider(llm, provider)
+    card = _card(llm, instance, model)
+    if card is None:
+        return ("No model card · token limits, capabilities and rates unknown",)
+
+    source = _CARD_LABELS.get(card.source, "model card")
+    if card.context and card.context.max_input_tokens > 0:
+        limits = f"{card.context.max_input_tokens:,} input tokens"
+    else:
+        limits = "input limit unknown"
+    if card.context and card.context.max_output_tokens and card.context.max_output_tokens > 0:
+        limits += f" · {card.context.max_output_tokens:,} output tokens"
+    caps = card.capabilities
+    features = [label for label, supported in (
+        ("tools", caps.function_calling or caps.tool_use),
+        ("vision", caps.vision),
+        ("schemas", caps.structured_output),
+        ("reasoning", caps.reasoning),
+    ) if supported]
+    capabilities = f"Card lists {', '.join(features)}" if features else "Capabilities unknown"
+
+    pricing = card.pricing
+    rates = pricing.per_million_tokens if pricing else None
+    price = "Base token rates unknown"
+    if rates is not None:
+        currency = pricing.currency if re.fullmatch(r"[A-Z]{3}", pricing.currency) else "currency unspecified"
+        price = f"Card base {currency}/1M tokens · {rates.input:g} in · {rates.output:g} out"
+        if pricing.context_tiers:
+            price += " · context tiers apply"
+    return (f"{limits} · {source}", capabilities, price)
 
 
 def route_candidates(
@@ -126,14 +164,13 @@ def _model_sources(
     listed = discovered_models(session, provider, llm) - excluded
     status = catalog_status(session, provider, llm)
     listing = status["source"] if status else None
-    card_labels = {"builtin": "bundled card", "user": "local card", "api": "API card"}
     ordered = [*defaults, *sorted(listed.difference(defaults), key=str.casefold),
                *sorted(models.keys() - listed - set(defaults), key=str.casefold)]
     return {model: tuple(label for label in (
         "current route" if model == active else None,
         "provider default" if model == default else None,
         listing if model in listed else None,
-        card_labels.get(models[model], "model card") if model in models else None,
+        _CARD_LABELS.get(models[model], "model card") if model in models else None,
     ) if label) for model in ordered}
 
 
@@ -560,7 +597,7 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
     """Select a route with a numbered picker on a prompt-toolkit terminal."""
     if not worker and getattr(session, "recorded_pool_name", None):
         raise ValueError("Start a new run to change the route of a guarded model pool.")
-    async def choose(title: str, choices: list[str], *, labels=None, refresh=None, notice="") -> str | None:
+    async def choose(title: str, choices: list[str], *, labels=None, refresh=None, preview=None, notice="") -> str | None:
         matches = choices
         while True:
             visible = matches[:_PAGE]
@@ -569,6 +606,8 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
                 lines.append(f"Showing {_PAGE} of {len(matches)}. Type part of a name to filter.")
             if refresh:
                 lines.append("Type :refresh to fetch models or =MODEL to enter a custom ID.")
+            if preview:
+                lines.append("Type ?MODEL to preview its model card.")
             if notice:
                 lines.append(notice)
             reply = (await prompt("\n".join([*lines, "Number or search, blank cancels > "]))).strip()
@@ -582,6 +621,12 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
                 continue
             if refresh and reply.startswith("="):
                 return reply[1:].strip()
+            if preview and reply.startswith("?"):
+                try:
+                    notice = preview(reply[1:].strip())
+                except ValueError as exc:
+                    notice = str(exc)
+                continue
             if reply in choices:
                 return reply
             matches = matching_model_ids(choices, reply)
@@ -613,12 +658,19 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
         choices, labels = models()
         status = catalog_status(session, provider, draft_client)
         notice = format_catalog_status(status) if status else ""
-        model = await choose(f"Choose a model on {provider}", choices, labels=labels, refresh=refresh, notice=notice)
+
+        def preview(model):
+            return "\n".join((f"{provider}:{model}", *model_preview(session, provider, model, draft_client=draft_client)))
+
+        model = await choose(f"Choose a model on {provider}", choices, labels=labels, refresh=refresh,
+                             preview=preview, notice=notice)
         if model is None:
             return None
         select_effort = worker_effort_choices if worker else effort_choices
         choices = select_effort(session, provider, model, draft_client=draft_client)
-        effort = await choose("Choose reasoning effort", list(choices)) if len(choices) > 1 else "default"
+        effort = "default"
+        if len(choices) > 1:
+            effort = await choose("Choose reasoning effort", list(choices), notice=preview(model))
         if effort is None:
             return None
         if worker:

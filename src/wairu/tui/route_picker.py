@@ -25,6 +25,7 @@ from wairu.repl.route_picker import (
     detached_route_choice,
     effort_choices,
     matching_model_ids,
+    model_preview,
     prepare_provider_selection,
     provider_choices,
     route_candidates,
@@ -119,6 +120,7 @@ class RoutePicker:
         self.pending = None
         self.draft_client = None
         self.title = Label("")
+        self.details = (Label(""), Label(""), Label(""))
         self.hint = Label("")
         self.list = _RouteMenu()
         self.route_search = _RouteSearch(self.list, self._submit_search)
@@ -130,7 +132,8 @@ class RoutePicker:
             WidgetConfig("route-entry", focusable=True, tab_index=3),
             AgentComposerConfig(persist_history=False),
         )
-        self.root = Stack(self.title, self.list, self.hint, self.search, self.route_search, id="route-picker")
+        self.root = Stack(self.title, *self.details, self.list, self.hint, self.search, self.route_search,
+                          id="route-picker")
         if start_add:
             self.add_endpoint()
         elif start_saved:
@@ -165,10 +168,12 @@ class RoutePicker:
         ])
         self.list.move_cursor_edge(False)
 
-    def _menu(self, title, choices, *, search=None, back=None, subdued=()):
+    def _menu(self, title, choices, *, search=None, back=None, subdued=(), details=()):
         self.provider_page = self.model_page = None
         self.route_search.set_visibility(Visibility.HIDDEN)
         self.title.set_text(title)
+        for i, label in enumerate(self.details):
+            label.set_text(details[i] if i < len(details) else "")
         self._options(choices, back=back, subdued=subdued)
         self.hint.set_text("↑↓ Choose · Enter selects · Esc cancels" + (
             " · Tab opens input" if search else ""
@@ -176,8 +181,14 @@ class RoutePicker:
         self.search.set_text("")
         self.search.set_visibility(Visibility.VISIBLE if search else Visibility.HIDDEN)
         self.search.set_submission_handler(search)
-        self.root.set_tracks([Length.cells(1), Length.fill(), Length.cells(1), Length.cells(3 if search else 0), Length.cells(0)])
+        self._set_tracks(len(details), 3 if search else 0, 0)
         self._focus(self.list)
+
+    def _set_tracks(self, detail_rows, search_rows, filter_rows):
+        self.root.set_tracks([
+            Length.cells(1), *(Length.cells(1 if i < detail_rows else 0) for i in range(len(self.details))),
+            Length.fill(), Length.cells(1), Length.cells(search_rows), Length.cells(filter_rows),
+        ])
 
     def providers(self):
         self._menu("Loading configured providers…", [])
@@ -335,7 +346,7 @@ class RoutePicker:
         self.route_search.set_value(query)
         self.search.set_visibility(Visibility.HIDDEN)
         self.route_search.set_visibility(Visibility.VISIBLE)
-        self.root.set_tracks([Length.cells(1), Length.fill(), Length.cells(1), Length.cells(0), Length.cells(1)])
+        self._set_tracks(0, 0, 1)
         self._focus(self.route_search)
 
     def _search_changed(self, _old, query):
@@ -414,6 +425,7 @@ class RoutePicker:
             f"{provider}:{model} · Choose effort",
             [(effort, partial(self.apply, provider, model, effort)) for effort in choices],
             back=partial(self.models, provider, self.route_search.value),
+            details=model_preview(self.session, provider, model, draft_client=self.draft_client),
         )
         current = current_route(self.session)
         if not worker and (provider, model) == (current.provider, current.model) and current.effort in choices:

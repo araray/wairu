@@ -1264,22 +1264,41 @@ def test_model_parser_preserves_namespaces_and_tags(monkeypatch):
 
 async def test_classic_model_pick_opens_the_requested_provider(monkeypatch, capsys):
     import prompt_toolkit
+    from llmcore.model_cards import ModelCard
 
     from wairu.repl.commands import REPLCommandHandler
 
     session = picker_session(monkeypatch)
     session._prompt_session = object()
-    prompt = AsyncMock(return_value="=team/custom-chat")
+    card = ModelCard.model_validate({
+        "model_id": "team/custom-chat", "provider": "openrouter", "model_type": "chat", "source": "user",
+        "context": {"max_input_tokens": 131072, "max_output_tokens": 32768},
+        "capabilities": {"tool_use": True, "vision": True, "structured_output": True},
+        "pricing": {"per_million_tokens": {"input": 0.35, "output": 0.75}},
+    })
+    session._llmcore.get_chat_model_card = lambda provider, model: card if model == card.model_id else None
+    replies = iter(("?team/custom-chat", "?team/unknown-chat", "=team/custom-chat"))
+
+    async def answer(_):
+        assert session.model == "fixture-override"
+        return next(replies)
+
+    prompt = AsyncMock(side_effect=answer)
     monkeypatch.setattr(prompt_toolkit, "PromptSession", lambda: SimpleNamespace(prompt_async=prompt))
     commands = REPLCommandHandler(session)
     await commands.handle("/model pick OPENROUTER")
     assert session.model == "team/custom-chat"
-    assert "Choose a model on openrouter" in prompt.call_args.args[0]
-    prompt.assert_awaited_once()
+    initial, known, unknown = (call.args[0] for call in prompt.await_args_list)
+    assert "Choose a model on openrouter" in initial and "?MODEL" in initial
+    assert "openrouter:team/custom-chat" in known
+    assert "131,072 input tokens · 32,768 output tokens · local card" in known
+    assert "Card lists tools, vision, schemas" in known
+    assert "Card base USD/1M tokens · 0.35 in · 0.75 out" in known
+    assert "openrouter:team/unknown-chat" in unknown and "No model card" in unknown
 
     await commands.handle("/model pick bad-instance extra")
     assert "Use /model pick [INSTANCE]." in capsys.readouterr().out
-    prompt.assert_awaited_once()
+    assert prompt.await_count == 3
 
 
 async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
@@ -1379,6 +1398,7 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         await until(lambda: host.route_picker.list.cursor_key == 0)
         backend.push_event(emitter.emit("input.key.pressed", {"key": "Enter", "repeat": False}))
         await until(lambda: "Choose effort" in backend.plain_text())
+        assert "No model card · token limits, capabilities and rates unknown" in backend.plain_text()
         assert [host.route_picker.list.model.at(i)["label"] for i in range(3)] == ["default", "none", "high"]
         host.route_picker.list.move_cursor(2)
         assert host.route_picker.list.activate_cursor()
