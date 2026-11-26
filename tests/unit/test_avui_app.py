@@ -1753,7 +1753,7 @@ asyncio.run(WairuAvui(ReviewSession()).run())
     )
 
 
-@pytest.mark.parametrize("action", ["timeline", "lineage"])
+@pytest.mark.parametrize("action", ["timeline", "lineage", "watch"])
 def test_real_terminal_reads_swarm_timeline_during_pending_approval(tmp_path, action):
     import os
     import sys
@@ -1765,20 +1765,22 @@ def test_real_terminal_reads_swarm_timeline_during_pending_approval(tmp_path, ac
     batch = "b" * 32
     journal.append(stream=batch, workspace=str(tmp_path), parent="original-session", category="swarm",
                    expected_tail=0, command="open", kind="batch.opened",
-                   body={"version": 1, "items": ["private task"]})
+                   body={"version": 1, "items": ["private task"], "session_id": "original-session",
+                         "description": "Recorded review"})
     program = """import asyncio
 from tests.unit.test_avui_app import ReviewSession
 from wairu.tui.avui_app import WairuAvui
 
 asyncio.run(WairuAvui(ReviewSession()).run())
 """
-    selector = f"{batch}/1" if action == "lineage" else f"{batch} --member 1"
+    selector = batch if action == "watch" else f"{batch}/1" if action == "lineage" else f"{batch} --member 1"
     heading = b"Original assignment" if action == "lineage" else b"Roster admitted"
     actions = [
         (b"Enter sends", b"review edit\r"),
         (b"/allow 1", f"/swarm {action} {selector}\r".encode()),
-        (heading, b"\x1b[F\x1b[A\r"),
-        (b"No recorded worker turn receipts", b"\x1b"),
+        *([(b"Read-only roster", b"\x1b")] if action == "watch" else [
+            (heading, b"\x1b[F\x1b[A\r"), (b"No recorded worker turn receipts", b"\x1b"),
+        ]),
         (b"/allow 1", b"/allow 1\r"),
         (b"Approved.", b"/quit\r"),
     ]
@@ -2074,6 +2076,8 @@ async def test_browser_opens_export_without_its_source_or_journal(tmp_path, monk
 async def test_inspection_reports_durable_workers_and_funds_during_a_running_turn(
     tmp_path, monkeypatch
 ):
+    from avui.runtime import EventEmitter, VirtualClock
+
     SpendQuote = pytest.importorskip("llmcore.routing.reservations").SpendQuote
     from wairu.plugins.swarm import LocalSwarm
     from wairu.sessions.journal import SessionJournal
@@ -2131,14 +2135,27 @@ async def test_inspection_reports_durable_workers_and_funds_during_a_running_tur
         assert not host.turn.done()
         draft = "Keep this follow-up draft."
         host.composer.set_text(draft)
+        cursor = host.composer.cursor
+        emitter = EventEmitter(lambda: 1, VirtualClock(), "owner-swarm-roster")
+        backend.push_event(emitter.emit("input.key.pressed", {"key": "F2", "repeat": False}))
+        await wait_for(lambda: host.swarm_roster is not None and "Read-only roster" in backend.plain_text())
+        view = host.swarm_roster
+        [batch] = journal.streams(str(tmp_path), "swarm")
+        assert view.batch == batch["id"]
+        assert "alpha" in backend.plain_text() and "beta" in backend.plain_text()
+        assert not view._permits("swarm.stop") and not host.turn.done()
         advance.set()
+        key = f"{batch['id']}/1"
+        await wait_for(lambda: "First worker finished." in view.graph.model.node(key).detail)
+        backend.push_event(emitter.emit("input.key.pressed", {"key": "Esc", "repeat": False}))
+        await wait_for(lambda: host.swarm_roster is None)
         await wait_for(lambda: "Swarm · 1/2 completed · 1 running" in backend.plain_text())
-        assert host.composer.value == draft and host.composer.tree.focused_widget is host.composer
+        assert host.composer.value == draft and host.composer.cursor == cursor
+        assert host.composer.tree.focused_widget is host.composer
         await submit("/cancel")
         await wait_for(lambda: host.turn.cancelled())
         await wait_for(lambda: host.swarm_progress.text == "")
         assert ledger.status(budget_id)["held"] == 10
-        [batch] = journal.streams(str(tmp_path), "swarm")
         assert batch["id"] in backend.plain_text()
     finally:
         host.app.stop(reason="test complete")

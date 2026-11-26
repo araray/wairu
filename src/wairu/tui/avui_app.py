@@ -16,7 +16,7 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from avui import Application, LifecycleError
 from avui.core import Visibility
@@ -202,6 +202,8 @@ class WairuAvui:
         self.managed_jobs = None
         self.task_browser = None
         self.swarm_comparison = None
+        self.swarm_roster = None
+        self.swarm_roster_watch: asyncio.Task | None = None
         self.session_browser = None
         self.rewind_view = None
         self.settings_view = None
@@ -727,6 +729,12 @@ class WairuAvui:
                 return
             parts = command.split(maxsplit=2)
             self.inspection = asyncio.create_task(self._inspect_swarm_usage(parts[2] if len(parts) == 3 else ""))
+        elif token == "swarm" and command.casefold().split()[1:2] == ["watch"]:
+            if self._inspection_open() or (self.inspection is not None and not self.inspection.done()):
+                done(False, "Close the current inspection before opening the swarm roster")
+                return
+            parts = command.split(maxsplit=2)
+            self.inspection = asyncio.create_task(self._open_swarm_roster(parts[2] if len(parts) == 3 else ""))
         elif token == "swarm" and command.lower().split()[1:2] in (
             ["commit"], ["compare"], ["diff"], ["launch"], ["follow"], ["retry"], ["status"], ["result"],
         ):
@@ -1400,7 +1408,7 @@ class WairuAvui:
                                                 self.swarm_board, self.job_output, self.managed_jobs, self.session_browser,
                                                 self.route_picker, self.side_chat, self.tower_batches, self.task_browser,
                                                 self.settings_view, self.recovery_view, self.council_retry_view, self.rewind_view,
-                                                self.swarm_launch_view, self.swarm_comparison))
+                                                self.swarm_launch_view, self.swarm_comparison, self.swarm_roster))
 
     def _draft_files(self):
         from wairu.workspace_instructions import instruction_scope
@@ -1875,13 +1883,15 @@ class WairuAvui:
     async def _follow_swarm_progress(self):
         cursor = None
         while True:
-            swarm = getattr(self.session, "_swarm", None)
+            swarm = getattr(self.session, "_swarm", None) if self.swarm_roster is None else None
             refresh = getattr(swarm, "active_progress", None)
             try:
                 cursor, text = await refresh(cursor) if callable(refresh) else (None, "")
-                if text is not None and text != self.swarm_progress.text:
-                    self.swarm_progress.set_text(text)
-                    self._layout_chat()
+                if text is not None:
+                    label = f"{text} · F2 workers" if text else ""
+                    if label != self.swarm_progress.text:
+                        self.swarm_progress.set_text(label)
+                        self._layout_chat()
             except (OSError, ValueError, sqlite3.Error):
                 pass
             await asyncio.sleep(0.25)
@@ -2035,6 +2045,19 @@ class WairuAvui:
             return
         if self.side_chat is not None:
             return
+        if key == "F2":
+            roster = self.swarm_roster
+            scope = self._active_swarm_scope() if self.surface.tree.focused_widget is self.composer else None
+            if roster is not None or scope is not None:
+                context.mark_handled()
+                context.prevent_default()
+                context.stop_propagation()
+                if not context.event.payload.get("repeat"):
+                    if roster is not None:
+                        asyncio.get_running_loop().call_soon(self._close_swarm_roster, roster)
+                    elif not self._inspection_open() and (self.inspection is None or self.inspection.done()):
+                        self.inspection = asyncio.create_task(self._open_swarm_roster(scope=scope))
+                return
         if key == "Ctrl+F" and self.surface.tree.focused_widget is self.composer:
             context.mark_handled()
             context.prevent_default()
@@ -2574,6 +2597,45 @@ class WairuAvui:
             self._show_report(text)
         except Exception as exc:
             self._show_report(f"Could not inspect swarm: {exc}", TranscriptStatus.FAILED)
+
+    def _active_swarm_scope(self):
+        read_scope = getattr(getattr(self.session, "_swarm", None), "active_batch_scope", None)
+        return read_scope() if callable(read_scope) else None
+
+    async def _open_swarm_roster(self, args="", *, scope=None):
+        from wairu.repl.commands import _escape_terminal_controls
+        from wairu.tui.swarm_inspector import SwarmInspector
+
+        try:
+            tokens = shlex.split(args)
+            if len(tokens) > 1:
+                raise ValueError("Use /swarm watch [BATCH]")
+            if tokens:
+                scope = default_journal(), str(Path.cwd().resolve()), UUID(tokens[0]).hex
+            if scope is None:
+                scope = self._active_swarm_scope()
+            if scope is None:
+                raise ValueError("No active swarm. Use /swarm watch BATCH to inspect a saved batch.")
+            view = SwarmInspector(*scope, close=self._close_swarm_roster)
+            await view._update()
+            if self._closing:
+                return
+            self._mount_view(view.surface, view.graph.tree_view)
+            self.swarm_roster = view
+            watch = self.swarm_roster_watch = asyncio.create_task(view.follow_in_owner())
+            self.member_actions.add(watch)
+            watch.add_done_callback(self.member_actions.discard)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self._show_report(_escape_terminal_controls(str(exc)), TranscriptStatus.FAILED)
+
+    def _close_swarm_roster(self, view):
+        if self.swarm_roster is view:
+            self.swarm_roster = None
+            if self.swarm_roster_watch is not None:
+                self.swarm_roster_watch.cancel()
+                self.swarm_roster_watch = None
+            if view.surface.tree is not None:
+                self._unmount_view(view.surface)
 
     async def _inspect_swarm_usage(self, args: str) -> None:
         from wairu.sessions.swarm_usage import format_swarm_usage, swarm_usage_command
@@ -3481,6 +3543,8 @@ class WairuAvui:
                 await self.swarm_board.shutdown()
             if self.swarm_launch_view is not None:
                 await self.swarm_launch_view.shutdown()
+            if self.swarm_roster is not None:
+                self._close_swarm_roster(self.swarm_roster)
             if self.job_output is not None:
                 await self.job_output.shutdown()
             if self.managed_jobs is not None:

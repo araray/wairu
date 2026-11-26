@@ -108,7 +108,7 @@ _COMMAND_IDS = {
 
 class _InspectorSurface(Stack):
     def __init__(self, root, key_handler):
-        super().__init__(root)
+        super().__init__(root, id="swarm-inspector")
         self.key_handler = key_handler
         self.router = None
         self.handles = ()
@@ -159,12 +159,14 @@ class _WorkerResultView(Stack):
 
 
 class SwarmInspector(AgentTaskActionService):
-    def __init__(self, journal: SessionJournal | None, workspace: str, batch: str, *, socket_path=None, backend=None):
+    def __init__(self, journal: SessionJournal | None, workspace: str, batch: str, *, socket_path=None, backend=None,
+                 close=None):
         self.journal = journal
         self.workspace = workspace
         self.batch = batch
         self.connection = SwarmConnection(socket_path, workspace) if socket_path is not None else None
-        self._service = HostService(journal, workspace) if self.connection is None else None
+        self.embedded_close = close
+        self._service = HostService(journal, workspace, read_only=close is not None) if self.connection is None else None
         self.eligible: dict[str, tuple[int, int]] = {}
         self.retryable: dict[str, tuple[int, bool]] = {}
         self.pending: dict[str, asyncio.Task] = {}
@@ -210,7 +212,7 @@ class SwarmInspector(AgentTaskActionService):
         self.peer_view.set_selectable(True)
         self.peer_dialog.set_body_widget(self.peer_view)
         self.supports_actions = "agent_task_action_service" in inspect.signature(Application).parameters
-        self.app = Application(
+        self.app = None if close is not None else Application(
             id="wairu-swarm",
             title="Wairu swarm",
             backend=backend,
@@ -225,7 +227,8 @@ class SwarmInspector(AgentTaskActionService):
         self._layout_roster()
         self.surface = _InspectorSurface(self.root, self._graph_key)
         self.surface.set_tracks([Length.fill()])
-        self.app.set_root(self.surface)
+        if self.app is not None:
+            self.app.set_root(self.surface)
 
     def _layout_roster(self):
         self.root.set_tracks([
@@ -432,6 +435,8 @@ class SwarmInspector(AgentTaskActionService):
         self.pending[target] = asyncio.create_task(send())
 
     def _permits(self, method):
+        if self.embedded_close is not None and self._service is not None:
+            return not self.read_error and method in self._service.capabilities
         if method == SWARM_LIVE and self.connection is None:
             return not self.read_error and live_response_supported()
         return not self.read_error and (self.connection is None or self.connection.permits(method))
@@ -578,9 +583,17 @@ class SwarmInspector(AgentTaskActionService):
                 self._request_diff(self.result_view.page.ref)
             else:
                 return
-        elif key in {"i", "m", "o", "p", "L"} and self.surface.tree.focused_widget in {self.graph, self.graph.tree_view, self.graph.detail_view}:
+        elif (self.embedded_close is not None and key in ("Esc", "Escape") and self.tree_view is None
+              and not self.graph.detail_focused
+              and self.surface.tree.focused_widget in (self.graph, self.graph.tree_view, self.composer)):
+            asyncio.get_running_loop().call_soon(self.embedded_close, self)
+        elif key in {"i", "m", "o", "p", "L", "l"} and self.surface.tree.focused_widget in {self.graph, self.graph.tree_view, self.graph.detail_view}:
             selected = self.graph.selected_node
-            if key == "L":
+            if key == "l":
+                if self.embedded_close is None or selected is None or not self.can_open_log(selected, None):
+                    return
+                self.open_log(selected, None)
+            elif key == "L":
                 self._open_live(selected)
             elif key == "m":
                 self._queue_worker_draft(selected)
@@ -1183,9 +1196,9 @@ class SwarmInspector(AgentTaskActionService):
                 navigation.extend(("Space Mark", "c Stop selected members"))
             else:
                 navigation.append("wairu swarm stop")
-        elif self.connection is not None:
+        elif self.connection is not None or self.embedded_close is not None:
             navigation.insert(0, "Read-only roster")
-        navigation.append("Ctrl+Q Quit")
+        navigation.append("Esc chat" if self.embedded_close is not None else "Ctrl+Q Quit")
         self.graph_hint.set_text(" · ".join(navigation))
         shortcuts = ["o Result"] if SWARM_RESULT_READ in optional else []
         if SWARM_LIVE in optional:
@@ -1196,7 +1209,9 @@ class SwarmInspector(AgentTaskActionService):
             shortcuts.append("m Message")
         if WORKER_MESSAGE_HISTORY in optional and has_worker:
             shortcuts.append("i Messages")
-        if self.supports_actions and (_WAKE_HISTORY in optional or {_READ_PAGE, _READ_EVIDENCE} <= optional):
+        if (self.supports_actions or self.embedded_close is not None) and (
+            _WAKE_HISTORY in optional or {_READ_PAGE, _READ_EVIDENCE} <= optional
+        ):
             shortcuts.append("l Reads/Wakes")
         if self.supports_actions and "swarm.retry" in optional:
             shortcuts.append("r Retry")
@@ -1277,6 +1292,15 @@ class SwarmInspector(AgentTaskActionService):
         while True:
             await asyncio.sleep(0.5)
             await self._update()
+
+    async def follow_in_owner(self) -> None:
+        try:
+            await self._refresh()
+        finally:
+            pending = tuple(self.pending.values())
+            for read in pending:
+                read.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def run(self) -> None:
         try:

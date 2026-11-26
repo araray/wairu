@@ -1996,6 +1996,7 @@ class REPLCommandHandler:
             '/swarm follow WORKER "INSTRUCTION" [--request-id UUID]\n'
             "/swarm retry BATCH --generation G --member N [--retry-unknown]    Retry owned background workers\n"
             "/swarm status [BATCH]\n"
+            "/swarm watch [BATCH]    Inspect workers in AVUI. F2 opens the active roster.\n"
             "/swarm usage BATCH [--member N] [--generation G] [--attempts]\n"
             "/swarm timeline BATCH [--member N] [--capture FILE ...]\n"
             "/swarm lineage WORKER [--capture FILE ...] | tree BATCH [--before SEQUENCE]\n"
@@ -2017,7 +2018,7 @@ class REPLCommandHandler:
             "Use MEMBER or MEMBER@GENERATION for each saved report."
         ),
         options=("address", "broadcast", "commit", "compare", "diff", "follow", "launch", "lineage", "off", "on", "presets", "recover", "result", "resume",
-                 "retry", "roles", "status", "steer", "stop", "task", "timeline", "tree", "usage"),
+                 "retry", "roles", "status", "steer", "stop", "task", "timeline", "tree", "usage", "watch"),
     )
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
@@ -2056,6 +2057,8 @@ class REPLCommandHandler:
                 console.print(render(report), markup=False, highlight=False)
             except (ValueError, OSError, sqlite3.Error) as exc:
                 console.print(str(exc), markup=False)
+        elif choice.split()[:1] == ["watch"]:
+            console.print("Use /swarm watch [BATCH] in AVUI or wairu swarm attach BATCH in a second terminal.")
         elif swarm is None:
             console.print("Swarm unavailable. Initialize the lite session and its plugins.")
         elif choice in ("", "status"):

@@ -475,6 +475,12 @@ class LocalSwarm:
                                        self.dispatcher.session_id, board)
         return format_board(view)
 
+    def active_batch_scope(self) -> tuple[SessionJournal, str, str] | None:
+        if self._active_batch is None:
+            return None
+        receipt, _ = self._active_batch
+        return self.journal, receipt.workspace, receipt.id
+
     async def active_progress(
         self, after: tuple[str, int, int] | None = None,
     ) -> tuple[tuple[str, int, int] | None, str | None]:

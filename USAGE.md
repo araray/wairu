@@ -1150,8 +1150,11 @@ Each worker receives its own expanded prompt, session and permitted local file r
 of entirely new reviewers takes 2–128 distinct items. The default concurrency is three, configurable
 with `[wairu.subagents] max_parallel`. Results preserve input order and include
 the member's actual tool usage and completion status. The owning AVUI terminal
-shows live swarm progress above the composer. Use `/swarm status` for member
-details and `/swarm off` to close new admissions. Switching engine or attaching
+shows live swarm progress above the composer. Press F2 or enter `/swarm watch`
+to open the active roster. Use the arrow keys and Enter for worker details,
+`o` for a saved result, and Esc or F2 to return to your draft. Use
+`/swarm watch BATCH` to open a saved batch and `/swarm off` to close new
+admissions. Switching engine or attaching
 to another session clears the setting. The journal records local review progress
 across restarts.
 
