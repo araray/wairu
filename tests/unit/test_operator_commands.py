@@ -209,6 +209,15 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
         f"{council} --facilitator=openrouter:{route}?effort=high",
     ]
     assert complete(council + " --order conc") == [(council + " --order concurrent", "Order of council ballots")]
+    client.supports_guarded_chat_pools = True
+    client.routing = SimpleNamespace(pools=lambda: {"review": ["fixture-private-target"], "bad name": []})
+    assert complete(swarm + " --model pool:") == [
+        (swarm + " --model pool:review", "Guarded provider pool · requires a budget"),
+    ]
+    assert [text for text, _ in complete(council + " --seat reviewer=pool:r")] == [
+        council + " --seat reviewer=pool:review",
+    ]
+    assert not complete(swarm + " --model pool:review?effort=h")
 
     client.config["providers"]["openrouter"]["base_url"] = "https://different.example/v1"
     session.get_session_info = lambda: {"provider": "openrouter", "model": "fixture-default"}

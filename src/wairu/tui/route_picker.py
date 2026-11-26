@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from functools import partial
 
 from avui.core import Visibility
@@ -11,6 +12,7 @@ from avui.render import Attr, Style
 from avui.widget import WidgetConfig
 from avui.widgets import AgentComposer, AgentComposerConfig, Label, ListView, Stack, TextInput
 
+from wairu.host.job_access import plain_output
 from wairu.repl.model_catalog import (
     catalog_status,
     discovered_models,
@@ -113,12 +115,13 @@ class _RouteSearch(TextInput):
 
 class RoutePicker:
     def __init__(self, session, close, *, provider_only=False, worker=False, start_add=False, provider=None,
-                 assignment=False, start_saved=False, effort_model=None):
+                 assignment=False, start_saved=False, effort_model=None, pools=(), preview_pool=None):
         self.session = session
         self.close = close
         self.provider_only = provider_only
         self.worker = worker
         self.assignment = assignment
+        self.pools, self.preview_pool = pools, preview_pool
         self.pending = None
         self.draft_client = None
         self.title = Label("")
@@ -216,8 +219,10 @@ class RoutePicker:
         title, rows = self.provider_page
         terms = query.casefold().split()
         visible = [row for row in rows if all(term in f"{row.name} {row.credential}".casefold() for term in terms)]
-        self.matches = len(visible)
+        pools = [name for name in self.pools if all(term in f"pool:{name}".casefold() for term in terms)]
+        self.matches = len(visible) + len(pools)
         choices = [(str(row), partial(self.select_provider, row.name)) for row in visible]
+        choices.extend((f"pool:{name} · guarded provider pool", partial(self._select_pool, name)) for name in pools)
         subdued = {i for i, row in enumerate(visible) if row.needs_key or row.credential == "external setup"
                    or (self.assignment and row.credential == "session key")}
         if not self.worker and not self.assignment:
@@ -225,12 +230,34 @@ class RoutePicker:
             if not self.provider_only:
                 choices.append(("Saved routes", self.saved_routes))
         if terms:
-            title = f"{self.matches} matching {'provider' if self.matches == 1 else 'providers'} · {title}"
+            kind = "route" if pools else "provider"
+            title = f"{self.matches} matching {kind}{'' if self.matches == 1 else 's'} · {title}"
         elif not choices:
             title = "No configured providers · Check /auth"
         self.title.set_text(title)
         self._options(choices, subdued=subdued)
-        self.hint.set_text("Type to filter by name or key status · ↑↓ Choose · Enter selects · Esc cancels")
+        filters = "name, key status or pool" if self.pools else "name or key status"
+        self.hint.set_text(f"Type to filter by {filters} · ↑↓ Choose · Enter selects · Esc cancels")
+
+    def _select_pool(self, name):
+        self.hint.set_text("Reading local pool and budget…")
+        self.pending = asyncio.create_task(self._show_pool(name))
+
+    async def _show_pool(self, name):
+        try:
+            budget, offers = await asyncio.to_thread(self.preview_pool, name)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.hint.set_text(plain_output(str(exc)))
+        else:
+            count = len(offers)
+            details = [f"{count} {'candidate' if count == 1 else 'candidates'} · {budget}"]
+            details.extend(plain_output(f"{route} · up to {ceiling} per attempt") for route, ceiling in offers[:2])
+            if count > 2:
+                details[-1] += f" · +{count - 2} more"
+            self._menu(f"pool:{name} · Guarded provider pool",
+                       [(f"Use pool:{name}", partial(self.close, f"pool:{name}"))], back=self.providers, details=details)
+        finally:
+            self.pending = None
 
     def saved_routes(self):
         self._menu("Loading saved routes…", [], back=self.providers)
@@ -388,7 +415,8 @@ class RoutePicker:
         if self.provider_page is not None:
             if self.matches or not query.strip():
                 return self.list.activate_cursor()
-            self.hint.set_text("No matching providers · Edit or clear the filter")
+            kind = "routes" if self.pools else "providers"
+            self.hint.set_text(f"No matching {kind} · Edit or clear the filter")
             return False
         if self.model_page is None:
             return False

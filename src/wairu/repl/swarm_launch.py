@@ -264,6 +264,27 @@ class OperatorSwarmLaunch:
         self.flags.budget = budget
         self.budget = self._fresh_budget = budget or self.inherited_budget
 
+    def pool_names(self):
+        from wairu.sessions.swarm_routes import guarded_pool_names
+
+        return guarded_pool_names(getattr(self.session, "_llmcore", None)) if self.budget else ()
+
+    def preview_pool(self, name):
+        from llmcore.routing.reservations import SpendQuote
+
+        from wairu.sessions.coding_pool import CodingPool
+        from wairu.sessions.spending import BudgetLedger, format_usd
+
+        if name not in self.pool_names():
+            raise ValueError("Select a workspace budget and a configured guarded pool.")
+        balance = BudgetLedger(default_journal(), str(self.workspace)).status(self.budget)
+        client = self.session._llmcore
+        pool = CodingPool.preview(client, name, balance["output_token_limit"], bind_destinations=True)
+        require_detached_credentials(self.session, lambda: [pool])
+        offers = [(f"{row['instance']}:{row['model']}", SpendQuote(**row["quote"]).ceiling_nusd) for row in pool.offers]
+        budget = f"{format_usd(balance['available'])} available · {balance['output_token_limit']:,} output tokens per attempt"
+        return budget, [(route, format_usd(ceiling)) for route, ceiling in offers]
+
     def saved_reviewers(self):
         return recent_saved_reviewers(ProcessJobs(default_journal(), self.workspace, self.owner))
 
@@ -364,6 +385,9 @@ class OperatorSwarmLaunch:
                 profiles = {worker["name"] for worker in preset["workers"]}
                 if any(name not in profiles for name in args.get("member_workers", ())):
                     raise ValueError("Choose worker profiles from the reviewed preset.")
+            routes = args.get("member_models") or [args.get("model", "")]
+            if budget is None and any(route.startswith("pool:") for route in routes):
+                raise ValueError("A provider pool requires a workspace budget. Use --budget or F7 in the AVUI draft.")
             require_detached_credentials(self.session, lambda: _operator_route_grants(
                 self.session, jobs, args, preset, submission=submission,
             ))

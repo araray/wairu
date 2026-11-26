@@ -98,10 +98,15 @@ def _inventory(session):
 
 
 def worker_route_completions(session, fragment):
-    _, configured, providers = _inventory(session)
+    from wairu.sessions.swarm_routes import guarded_pool_names
+
+    client, configured, providers = _inventory(session)
     route, sep, effort = fragment.partition("?effort=")
     if not sep:
-        return list(_model_options(session, fragment, providers, configured, main=False))
+        return [*_model_options(session, fragment, providers, configured, main=False), *(
+            (f"pool:{name}", "Guarded provider pool · requires a budget") for name in guarded_pool_names(client)
+            if f"pool:{name}".casefold().startswith(fragment.casefold())
+        )]
     provider, _, model = split_model_reference(route, providers)
     if not provider or model not in route_candidates(session, provider, configured=configured):
         return []

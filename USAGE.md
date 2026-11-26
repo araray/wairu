@@ -1368,6 +1368,9 @@ made with F2 take precedence. A named preset supplies its own routes.
 Press **F7** to browse workspace budgets by available balance and output cap,
 or restore the conversation default. Saved reviewers keep their original budget.
 `wairu budget list` shows the same balances in JSON.
+With a budget selected, the shared and per-worker route pickers also show
+configured `pool:NAME` routes. Select a pool to check its candidates, output cap,
+and per-attempt spending ceilings before applying it to the draft.
 
 Press F2 in the draft to see each assignment's worker model and role. Select a
 worker and press Enter to choose its provider and model, or F3 to choose a

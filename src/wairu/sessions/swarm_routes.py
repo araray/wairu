@@ -14,6 +14,7 @@ from wairu.sessions.journal import contract_digest
 
 SWARM_POOL_VERSION = 5
 OPERATOR_REPLAY_SCOPE = 1
+_POOL_NAME = re.compile(r"[\w.-]+")
 
 class RouteEvidenceError(ValueError):
     """A completion lacks the route evidence required for its tool calls and answer."""
@@ -47,9 +48,17 @@ def worker_grant(provider: str, model: str, effort: str | None) -> str:
 def pool_grant(grant: str) -> str | None:
     if not isinstance(grant, str) or not grant.startswith("pool:"):
         return None
-    if not re.fullmatch(r"pool:[\w.-]+", grant):
+    name = grant.removeprefix("pool:")
+    if not _POOL_NAME.fullmatch(name):
         raise ValueError("Use a configured pool name after pool:")
-    return grant.removeprefix("pool:")
+    return name
+
+
+def guarded_pool_names(client) -> tuple[str, ...]:
+    """List public pool names from an already loaded guarded routing client."""
+    if getattr(client, "supports_guarded_chat_pools", False) is not True:
+        return ()
+    return tuple(sorted(name for name in client.routing.pools() if isinstance(name, str) and _POOL_NAME.fullmatch(name)))
 
 
 @dataclass(frozen=True)

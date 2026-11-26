@@ -852,6 +852,8 @@ def test_background_launch_inherits_the_active_swarm_budget_before_dispatch(tmp_
     with replacement.serve(script := Reviews()) as base:
         env, _ = replacement.configure("wairu", tmp_path, base)
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1")
+        with (tmp_path / "wairu.toml").open("a") as profile:
+            profile.write(f'\n[routing.pools.review]\ntargets=["deepseek:{replacement.MODEL}"]\nstrategy="priority"\n')
         workspace = str(tmp_path.resolve())
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         ledger = BudgetLedger(journal, workspace)
@@ -915,12 +917,22 @@ def test_background_launch_inherits_the_active_swarm_budget_before_dispatch(tmp_
                 peer.terminal(f"{funded} \u00b7 $10 available of $10".encode())
                 peer.send(b"\x1b[B\r")
                 peer.terminal(f"Workspace budget {funded}".encode())
+                peer.send(b"\x1bOR")  # F3
+                peer.terminal(b"pool:review \xc2\xb7 guarded provider pool")
+                peer.send(b"pool:review\r")
+                peer.terminal(b"$10 available")
+                peer.terminal(b"Use pool:review")
+                assert not script.requests
+                peer.send(b"\r")
+                peer.terminal(b"Models \xc2\xb7 pool:review")
                 peer.send(b"\r")
             else:
                 peer.send((f'/swarm launch --task "Funded review A" --task "Funded review B" '
                            f'--budget {funded} --request-id {request}\r').encode())
             completed = result(request)
             assert completed["budget_id"] == funded and completed["state"] == "completed"
+            if backend == "avui":
+                assert all(member["requested_route"]["grant"] == "pool:review" for member in completed["members"])
             assert len(script.requests) == 2 and not script.failures
             assert ledger.status(funded)["settled"] > 0 and ledger.status(funded)["held"] == 0
             assert ledger.status(limited)["available"] == 1
@@ -1294,6 +1306,16 @@ def test_account_capacity_holds_across_real_workspaces_and_survives_host_death(t
         assert capacity(second, "remove", "shared", "--account") == {"removed": "shared", "scope": "account"}
     assert [row["path"] for row in script.requests] == ["/v1/chat/completions"] + ["/secondary/v1/chat/completions"] * 2
     assert not script.failures
+
+
+def test_background_launch_rejects_a_pool_without_a_budget_before_creating_a_job(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with pytest.raises(ValueError, match="A provider pool requires a workspace budget"):
+        launch_operator_swarm('--model pool:review --task "First review" --task "Second review"',
+                              owner="owner", config_path=None, inherited_budget=None)
+    journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+    assert ProcessJobs(journal, tmp_path, "owner").list() == []
 
 
 @pytest.mark.parametrize("override", [None, "explicit-budget"])

@@ -339,7 +339,8 @@ class SwarmLaunchView(Stack):
 
         if self._picker_cleanup is not None and not self._picker_cleanup.done():
             return
-        picker = RoutePicker(self.launch.session, partial(self._close_model_picker, index), assignment=True)
+        picker = RoutePicker(self.launch.session, partial(self._close_model_picker, index), assignment=True,
+                             pools=self.launch.pool_names(), preview_pool=self.launch.preview_pool)
         self.tree.mount(self, picker.root)
         self.model_picker = picker
         self._show_page(picker.root, picker.list)
@@ -353,7 +354,7 @@ class SwarmLaunchView(Stack):
         if route is not None:
             from wairu.sessions.swarm_routes import worker_grant
 
-            spec = worker_grant(route.provider, route.model, route.effort).replace("/", ":", 1)
+            spec = route if isinstance(route, str) else worker_grant(route.provider, route.model, route.effort).replace("/", ":", 1)
             if index is None:
                 self.launch.flags.model = [spec]
                 self.selection.set_text(self._selection_text())

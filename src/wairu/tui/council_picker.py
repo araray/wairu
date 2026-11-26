@@ -46,6 +46,7 @@ from wairu.sessions.council_sources import freeze_evidence, scan_evidence_in_thr
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.spending import BudgetLedger, format_budget_choice, format_usd
 from wairu.sessions.swarm_reads import inspect_read_evidence, read_confirmation_label, read_receipts
+from wairu.sessions.swarm_routes import guarded_pool_names
 from wairu.tui.worker_read_view import format_worker_read
 
 _READS_PER_PAGE = 20
@@ -411,13 +412,12 @@ class CouncilPicker:
             (str(row), partial(self.select_provider, row.name, moderator, index))
             for row in rows
         ]
-        if getattr(self.llm, "supports_guarded_chat_pools", False) is True:
-            choices.extend(
-                (f"Pool · {name}", partial(
-                    self.assign_route, f"pool:{name}", moderator, index, partial(self.instances, moderator, index),
-                ))
-                for name in sorted(self.llm.routing.pools())
-            )
+        choices.extend(
+            (f"Pool · {name}", partial(
+                self.assign_route, f"pool:{name}", moderator, index, partial(self.instances, moderator, index),
+            ))
+            for name in guarded_pool_names(self.llm)
+        )
         if moderator and self.moderator:
 
             def remove():
