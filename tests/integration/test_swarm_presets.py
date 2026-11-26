@@ -131,6 +131,8 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
             assert len(script.requests) == 1
             peer.send(b"/allow 1\r")
             peer.terminal(FINAL.encode())
+            # The answer streams before recovery releases the temporary swarm grant.
+            peer.terminal(b"tokens: in")
             peer.send(b"/swarm status\r")
             peer.terminal(b"Local swarm off.")
             peer.send(f"/swarm on --preset {selector}{options}\r".encode())
