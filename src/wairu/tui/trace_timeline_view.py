@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 
 from avui.layout import Length
 from avui.widget import WidgetConfig
@@ -29,15 +30,19 @@ _TIMELINE_KEYS = "↑↓ Choose · Enter inspect · Tab read · Esc close"
 
 class TraceTimelineView(Stack):
     def __init__(self, report, close, *, selected=None, return_label="Return to chat", tree_loader=None,
-                 inbox_reader=None, open_roster=None):
+                 inbox_reader=None, open_roster=None, refresh=None):
         self.report = report
         self.close = close
         self.return_label = return_label
         self.start = 0
         self.tree_loader = tree_loader
         self.open_roster = open_roster
+        self.refresh = refresh
+        self.refresh_task = None
         self.timeline_keys = (
-            "↑↓ Choose · Enter inspect · o roster · r refresh · Esc back" if open_roster else _TIMELINE_KEYS
+            "↑↓ Choose · Enter inspect · o roster · r refresh · Esc back" if open_roster
+            else "↑↓ Choose · Enter inspect · Tab read · r refresh · Esc close" if refresh
+            else _TIMELINE_KEYS
         )
         self.tree_load = None
         self.inbox_reader = inbox_reader
@@ -74,6 +79,9 @@ class TraceTimelineView(Stack):
         )
         if self.swarm_tree:
             selected = next(i for i, node in enumerate(report["nodes"]) if node["batch_id"] == report["selected_batch"])
+        self._select(selected)
+
+    def _select(self, selected):
         selected = selected or 0
         if not 0 <= selected < self.count:
             selected = 0
@@ -97,6 +105,8 @@ class TraceTimelineView(Stack):
             self.tree_load.cancel()
         if self.inbox_load is not None:
             self.inbox_load.cancel()
+        if self.refresh_task is not None:
+            self.refresh_task.cancel()
         super().on_unmount()
 
     def _on_key(self, context):
@@ -117,10 +127,38 @@ class TraceTimelineView(Stack):
                 self.tree_load = asyncio.create_task(self._load_tree(None, batch=batch))
         elif shortcut in ("r", "R") and self.archive and not self.inbox_open:
             self._open_inbox()
+        elif shortcut in ("r", "R") and self.refresh is not None:
+            if self.refresh_task is None or self.refresh_task.done():
+                self.refresh_task = asyncio.create_task(self._refresh())
         else:
             return
         context.mark_handled()
         context.prevent_default()
+
+    async def _refresh(self):
+        selected = self.selection.cursor_key
+        captures = self.report["captures"]
+        sequence = run = None
+        if type(selected) is int:
+            if selected < len(captures):
+                run = captures[selected]["run"]
+            else:
+                sequence = self.report["events"][selected - len(captures)]["sequence"]
+        try:
+            report = await self.refresh()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.instructions.set_text(f"Timeline refresh failed · {exc}")
+            return
+        self.report = report
+        self.title.set_text(timeline_title(report))
+        captures, events = report["captures"], report["events"]
+        self.count = len(captures) + len(events)
+        if sequence is not None:
+            selected = next((len(captures) + index for index, row in enumerate(events)
+                             if row["sequence"] == sequence), None)
+        elif run is not None:
+            selected = next((index for index, row in enumerate(captures) if row["run"] == run), None)
+        self._select(selected if type(selected) is int else self.count - 1)
 
     def _entry(self, index):
         if self.swarm_tree:

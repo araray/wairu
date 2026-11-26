@@ -2766,6 +2766,11 @@ def test_avui_recovery_shows_the_committed_edit_and_failed_verifier(workspace, m
 
     with terminal("recovery-work.log", "--session", "owner", "--record-turns") as peer:
         peer.terminal(b"Enter sends")
+        peer.send(b"/trace\r")
+        peer.terminal(b"Coding turn timeline")
+        peer.terminal(b"shell exit 7")
+        peer.send(b"\x1b")
+        peer.terminal(b"Enter sends")
         peer.send(b"/recovery pick\r")
         peer.terminal(b"answer.py \xc2\xb7 post-image confirmed")
         peer.terminal(b"Check 1 \xc2\xb7 exit 7")

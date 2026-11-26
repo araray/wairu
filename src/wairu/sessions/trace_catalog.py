@@ -78,6 +78,7 @@ def conversation_trace(args: str, conversation: str | None) -> str | RecordedTra
         if run is not None:
             raise ValueError("Unknown trace capture in this conversation")
         return ("No saved trace captures for this conversation. "
+                "Use /trace to inspect its recorded turn timeline. "
                 "Start Wairu with --record-turns and --trace-dir DIR to capture new turns.")
     if action == "timing":
         return captures[0].timing()

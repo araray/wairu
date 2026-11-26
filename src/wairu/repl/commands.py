@@ -1764,6 +1764,8 @@ class REPLCommandHandler:
         "trace", options=("ancestry", "body", "checkpoint", "diff", "effect", "explain", "find", "http", "inputs",
                           "latest", "note", "notes", "open", "queries", "recent", "timeline", "timing", "tools"),
         help=("Inspect private or shareable traces\n"
+              "/trace                             Inspect the pending or newest turn from the journal\n"
+              "/trace timeline [--turn TURN_ID]   Open a recorded turn and its linked captures\n"
               "/trace FILE                        Show the trace\n"
               "/trace timing FILE|latest          Break down observed elapsed time\n"
               "/trace recent                      List captures for this conversation\n"

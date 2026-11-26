@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sqlite3
 import uuid
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 
-from wairu.sessions.journal import SessionJournal, default_journal
+from wairu.sessions.coding_receipts import WORKSPACE_EDIT_PERMISSION, pending_interactive_in
+from wairu.sessions.conversation_index import INTERACTIVE_TURN, conversation_parent
+from wairu.sessions.journal import (
+    SessionJournal,
+    UninitializedJournal,
+    default_journal,
+    format_elapsed_us,
+    journal_elapsed_us,
+)
 from wairu.sessions.recorded_provider import (
     provider_diagnostic_lines,
     provider_outcomes_for_turn_in,
@@ -149,7 +158,17 @@ def _tool_label(name):
 def _journal_timeline(journal, workspace, stream, category, needed):
     try:
         if category != "council":
-            return (*project_coding_timeline(journal.replay(workspace, category, stream), needed), None)
+            with journal.transaction() as db:
+                db.execute("BEGIN")
+                entries, receipts, tail = project_coding_timeline(
+                    journal.replay_in(db, workspace, category, stream), needed,
+                )
+                for sequence, result in provider_outcomes_for_turn_in(db, stream).items():
+                    if sequence in entries:
+                        entries[sequence]["provider_diagnostics"] = {
+                            key: result[key] for key in ("observed_routes", "routes")
+                        }
+            return entries, receipts, tail, None
         from wairu.sessions.council_review import (
             WORKFLOW_COUNCIL_VERSION,
             WORKFLOW_POOL_COUNCIL_VERSION,
@@ -186,7 +205,8 @@ def _journal_timeline(journal, workspace, stream, category, needed):
 
 def project_coding_timeline(rows, needed=()):
     """Project safe receipt metadata, retaining full bodies only for selected links."""
-    entries, receipts, proposals, effect_starts, decisions = {}, {}, {}, {}, {}
+    entries, receipts, proposals, effect_starts, requests, decisions = {}, {}, {}, {}, {}, {}
+    started_at = {}
     tail = 0
     for row in rows:
         tail, kind, body = row["seq"], row["kind"], row["body"]
@@ -212,7 +232,12 @@ def project_coding_timeline(rows, needed=()):
                     and type(rejected.get("repair")) is bool):
                 entry["tool_rejection"] = {"reason": rejected["reason"], "repair": rejected["repair"]}
         elif kind in ("approval.requested", "approval.decided", "effect.started", "tool.result"):
-            _project_tool(entry, body, proposals, effect_starts, decisions)
+            _project_tool(entry, body, proposals, effect_starts, requests, decisions)
+            if kind in ("approval.requested", "effect.started"):
+                started_at[tail] = row.get("at")
+            start = entry.get("approval_request_sequence") if kind == "approval.decided" else entry.get("effect_start_sequence")
+            if (elapsed := journal_elapsed_us(started_at.get(start), row.get("at"))) is not None:
+                entry["receipt_elapsed_us"] = elapsed
         elif kind in ("question.resolved", "question.form.resolved", "question.background.resolved"):
             if body.get("state") in ("answered", "expired", "pending"):
                 entry["outcome"] = body["state"]
@@ -222,6 +247,10 @@ def project_coding_timeline(rows, needed=()):
                 for field in ("image_count", "image_encoded_bytes", "offload_count"):
                     if type(rejection.get(field)) is int and 0 <= rejection[field] <= 2**63 - 1:
                         entry[field] = rejection[field]
+        elif kind == "recovery.blocked":
+            state = body.get("state")
+            if isinstance(state, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,47}", state):
+                entry["recovery_state"] = state
         if kind in ("attempt.reconciled", "attempt.owner_retry", "attempt.undispatched_retry", "attempt.capacity_retry",
                     "attempt.throttled_retry"):
             source = body.get("attempt_sequence")
@@ -264,7 +293,7 @@ def _same_model_start(entries, sequence, step):
     return original.get("kind") == "attempt.started" and type(step) is int and original.get("step") == step
 
 
-def _project_tool(entry, body, proposals, effect_starts, decisions):
+def _project_tool(entry, body, proposals, effect_starts, requests, decisions):
     kind = entry["kind"]
     result = body.get("result") if kind == "tool.result" else None
     wire = result.get("call_id") if isinstance(result, dict) else body.get("call_id")
@@ -275,8 +304,12 @@ def _project_tool(entry, body, proposals, effect_starts, decisions):
             entry["proposal_sequence"] = source
             entry["invocation"], entry["tool"] = candidates[0]
             identity = (source, entry["invocation"])
-            if kind == "approval.decided":
+            if kind == "approval.requested":
+                requests[identity] = entry["sequence"]
+            elif kind == "approval.decided":
                 decisions[identity] = entry["sequence"]
+                if identity in requests:
+                    entry["approval_request_sequence"] = requests[identity]
             elif kind == "effect.started":
                 effect_starts[identity] = entry["sequence"]
             if kind in ("effect.started", "tool.result") and identity in decisions:
@@ -285,6 +318,8 @@ def _project_tool(entry, body, proposals, effect_starts, decisions):
                 entry["effect_start_sequence"] = effect_starts[identity]
     if kind == "approval.decided" and type(body.get("approved")) is bool:
         entry["outcome"] = "granted" if body["approved"] else "denied"
+        if body["approved"] and body.get("source") == WORKSPACE_EDIT_PERMISSION:
+            entry["approval_source"] = WORKSPACE_EDIT_PERMISSION
     if kind != "tool.result" or not isinstance(result, dict):
         return
     tool = result.get("tool_name")
@@ -462,7 +497,47 @@ def inspect_local_timeline(paths: list[Path], *, turn_id: str | None = None, par
     return report
 
 
+def inspect_conversation_timeline(conversation: str | None) -> dict:
+    """Open the pending recorded turn, or the newest turn owned by the current conversation."""
+    if not conversation:
+        raise ValueError("No open Wairu conversation")
+    journal, workspace = default_journal(), str(Path.cwd().resolve())
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            turn = pending_interactive_in(db, workspace, conversation)
+            if turn is None or conversation_parent(db, workspace, turn) != conversation:
+                row = db.execute(
+                    f"""SELECT s.id FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
+                        WHERE s.workspace=? AND s.parent=? AND {INTERACTIVE_TURN}
+                        ORDER BY opening.rowid DESC LIMIT 1""",
+                    (workspace, conversation),
+                ).fetchone()
+                turn = row["id"] if row else None
+    except (FileNotFoundError, UninitializedJournal):
+        turn = None
+    if turn is None:
+        raise ValueError("No recorded coding turns in this conversation.")
+    return inspect_local_timeline([], turn_id=turn, parent=conversation)
+
+
+def focus_coding_timeline(report: dict) -> int:
+    """Choose a receipt with actionable evidence, or the latest boundary when there is no failure."""
+    events = report["events"]
+    for index in range(len(events) - 1, -1, -1):
+        entry = events[index]
+        routes = entry.get("provider_diagnostics", {}).get("routes", ())
+        if (entry["kind"] in {"attempt.not_sent", "attempt.context_rejected", "context.retry.stopped", "tools.stalled"}
+                or entry.get("outcome") in {"failed", "denied"} or entry.get("error_code")
+                or any(route["outcome"] in {"failed", "schedule_denied", "schedule_release_failed", "budget_denied"}
+                       for route in routes)):
+            return len(report["captures"]) + index
+    return max(0, len(report["captures"]) + len(events) - 1)
+
+
 def inspect_trace_timeline_command(parts: list[str], *, conversation: str | None) -> dict:
+    if not parts:
+        return inspect_conversation_timeline(conversation)
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
     parser.add_argument("paths", nargs="*", type=Path)
     parser.add_argument("--turn")
@@ -582,7 +657,15 @@ def format_timeline_entry(entry):
                 lines.append(f"  {label} · {entry[field]} estimated tokens")
     if "job_id" in entry:
         lines.append(f"  Job ID · {entry['job_id']}")
-    for key, label in (("proposal_sequence", "Model proposal"), ("approval_sequence", "Approval decision"),
+    if "recovery_state" in entry:
+        lines.append(f"  Recovery · {entry['recovery_state'].replace('_', ' ')}")
+    if "approval_source" in entry:
+        lines.append(f"  Permission · {entry['approval_source']}")
+    if "receipt_elapsed_us" in entry:
+        label = "Approval wait" if entry["kind"] == "approval.decided" else "Invocation to result"
+        lines.append(f"  {label} · {format_elapsed_us(entry['receipt_elapsed_us'])}")
+    for key, label in (("proposal_sequence", "Model proposal"), ("approval_request_sequence", "Approval request"),
+                       ("approval_sequence", "Approval decision"),
                        ("effect_start_sequence", "Invocation start"), ("original_attempt_sequence", "Original model start"),
                        ("source_seal_sequence", "Source seal"), ("pause_sequence", "Pause resolved"),
                        ("previous_resolution_sequence", "Previous pause resolution"),

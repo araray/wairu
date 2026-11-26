@@ -2360,7 +2360,7 @@ class WairuAvui:
             if action in (["browse"], ["follow"]):
                 await self._open_trace_browser(args)
                 return
-            if action == ["timeline"]:
+            if not action or action == ["timeline"]:
                 await self._open_trace_timeline(args)
                 return
             conversation = getattr(self.session, "session_id", None)
@@ -2416,12 +2416,20 @@ class WairuAvui:
             browser.follow(follower)
 
     async def _open_trace_timeline(self, args: str) -> None:
-        from wairu.sessions.trace_timeline import inspect_trace_timeline_command
+        from wairu.sessions.trace_timeline import focus_coding_timeline, inspect_trace_timeline_command
 
         conversation = getattr(self.session, "session_id", None)
-        report = await asyncio.to_thread(inspect_trace_timeline_command, shlex.split(args)[1:],
-                                         conversation=conversation)
-        self._mount_timeline(report)
+        parts = shlex.split(args)[1:]
+        report = await asyncio.to_thread(inspect_trace_timeline_command, parts, conversation=conversation)
+        if parts:
+            self._mount_timeline(report)
+            return
+
+        async def refresh():
+            return await asyncio.to_thread(inspect_trace_timeline_command, ["--turn", report["turn_id"]],
+                                           conversation=conversation)
+
+        self._mount_timeline(report, selected=focus_coding_timeline(report), refresh=refresh)
 
     async def _open_council_timeline(self, args: str) -> None:
         from wairu.cli.commands.council import council_timeline_snapshot
@@ -2451,7 +2459,7 @@ class WairuAvui:
             selected = len(report["batch_events"]) if action == "tower" else None
             self._mount_timeline(report, selected=selected)
 
-    def _mount_timeline(self, report, *, selected=None) -> None:
+    def _mount_timeline(self, report, *, selected=None, refresh=None) -> None:
         from wairu.sessions.journal import default_journal
         from wairu.sessions.swarm_timeline import read_archived_inbox_text
         from wairu.sessions.swarm_tree import SCHEMA, inspect_local_swarm_tree
@@ -2467,7 +2475,7 @@ class WairuAvui:
 
         view = TraceTimelineView(report, self._close_trace_browser, selected=selected,
                                  tree_loader=load_tree if report["schema"] == SCHEMA else None,
-                                 inbox_reader=read_inbox)
+                                 inbox_reader=read_inbox, refresh=refresh)
         self._mount_view(view, view.selection)
         self.trace_browser = view
 

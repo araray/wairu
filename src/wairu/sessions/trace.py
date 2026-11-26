@@ -1060,7 +1060,7 @@ def inspect_trace_command(args: str, *, conversation=None) -> str:
         from wairu.sessions.trace_notes import trace_note_command
 
         return trace_note_command(parts)
-    if parts[:1] == ["timeline"]:
+    if not parts or parts[:1] == ["timeline"]:
         from wairu.sessions.trace_timeline import format_timeline, inspect_trace_timeline_command
 
         return format_timeline(inspect_trace_timeline_command(parts[1:], conversation=conversation))

@@ -3043,6 +3043,15 @@ In AVUI or the classic terminal, use `/trace FILE` to inspect a saved trace.
 
 ### Browse a trace in AVUI
 
+Type `/trace` to inspect the current conversation's pending turn or its
+newest recorded turn. The timeline shows journal evidence, including saved
+provider outcomes, approvals, and tool results. Where both receipts are
+available, it shows approval wait and elapsed time from invocation to result.
+In AVUI it opens on the latest recorded failure, or the newest event when
+no failure is recorded.
+Press `r` to refresh the same turn while keeping the selected receipt.
+The classic REPL prints the same timeline. A separate capture is optional.
+
 Enter `/trace browse "FILE"` to open the saved capture. Use ↑ and ↓ to move and
 Enter to inspect the highlighted provider attempt, tool effect or denied approval. For a
 context comparison, press Space on the first attempt, move to the second and

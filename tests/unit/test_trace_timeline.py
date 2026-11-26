@@ -7,11 +7,18 @@ import pytest
 
 from wairu.sessions.batch_patch import PATCH_OBSERVED
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.recorded_provider import _record
 from wairu.sessions.trace import TraceRecorder, inspect_trace_command
 from wairu.sessions.trace_catalog import remember_capture
 from wairu.sessions.trace_export import export_shareable_trace, read_trace_report
 from wairu.sessions.trace_links import inspect_effect_link, select_effect_link
-from wairu.sessions.trace_timeline import format_timeline, inspect_timeline
+from wairu.sessions.trace_timeline import (
+    focus_coding_timeline,
+    format_timeline,
+    inspect_conversation_timeline,
+    inspect_timeline,
+    project_coding_timeline,
+)
 
 
 def _capture(path, turn, cursor=None, *, receipts=None):
@@ -105,6 +112,84 @@ def test_timeline_requires_one_turn_and_canonical_workspace(tmp_path, scoped_tur
     with pytest.raises(ValueError, match="private traces"):
         inspect_timeline([shareable], journal=journal, workspace=workspace)
     assert "journal_seq" not in shareable.read_text()
+
+
+def test_native_conversation_timeline_selects_pending_turn_and_projects_saved_provider_failure(
+    tmp_path, monkeypatch, scoped_turn,
+):
+    turn, journal, workspace = scoped_turn
+    owner = "private-parent"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("wairu.sessions.trace_timeline.default_journal", lambda: journal)
+    _record(journal, workspace, turn, 2, {
+        "step": 0, "attempt_sequence": 2, "observed_routes": 1,
+        "routes": [{"instance": "fixture", "model": "team/chat", "outcome": "failed", "status_code": 401}],
+    })
+    common = {"workspace": workspace, "category": "coding", "parent": owner}
+    journal.append(**common, stream=turn, expected_tail=2, command="blocked", kind="recovery.blocked",
+                   body={"state": "provider_key_rejected", "detail": "private recovery details"})
+    later = "b" * 32
+    journal.append(**common, stream=later, expected_tail=0, command="admit", kind="turn.opened",
+                   body={"parent_session": owner, "prompt": "private input"})
+    journal.append(**common, stream=later, expected_tail=1, command="close", kind="turn.closed", body={})
+
+    report = inspect_conversation_timeline(owner)
+    assert report["turn_id"] == turn and report["captures"] == []
+    assert report["events"][focus_coding_timeline(report)]["sequence"] == 2
+    text = inspect_trace_command("", conversation=owner)
+    assert "fixture:team/chat · failed · HTTP 401" in text
+    assert "Recovery · provider key rejected" in text
+    assert all(private not in text for private in ("private recovery", "private input", owner))
+    with pytest.raises(ValueError, match="No recorded coding turns in this conversation"):
+        inspect_conversation_timeline("other")
+
+    journal.append(**common, stream=turn, expected_tail=3, command="close", kind="turn.closed", body={})
+    assert inspect_conversation_timeline(owner)["turn_id"] == later
+
+
+async def test_native_timeline_refresh_keeps_request_selected_after_new_capture(tmp_path, monkeypatch, scoped_turn):
+    pytest.importorskip("avui")
+    from wairu.tui.trace_timeline_view import TraceTimelineView
+
+    turn, journal, workspace = scoped_turn
+    owner = "private-parent"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("wairu.sessions.trace_timeline.default_journal", lambda: journal)
+    before = inspect_conversation_timeline(owner)
+
+    async def refresh():
+        return inspect_conversation_timeline(owner)
+
+    view = TraceTimelineView(before, lambda: None, selected=1, refresh=refresh)
+    receipts = SimpleNamespace(journal=journal, workspace=workspace, parent=owner, id=turn)
+    _capture(tmp_path / "new.jsonl", turn, 2, receipts=receipts)
+    journal.append(stream=turn, workspace=workspace, parent=owner, category="coding", expected_tail=2,
+                   command="blocked", kind="recovery.blocked", body={"state": "provider_key_rejected"})
+    await view._refresh()
+    assert view.count == 4 and view.report["journal_tail"] == 3
+    assert view.selection.cursor_key == 2
+    assert view.report["events"][view.selection.cursor_key - len(view.report["captures"])]["sequence"] == 2
+
+
+def test_native_timeline_measures_linked_approval_and_invocation_boundaries():
+    tool = {"id": "wire", "name": "run_command"}
+    call = {"step": 0, "call_id": "wire"}
+    rows = [
+        ("attempt.settled", "00", {"step": 0, "calls": [tool]}),
+        ("approval.requested", "01", call),
+        ("approval.decided", "04", {**call, "approved": True}),
+        ("effect.started", "05", call),
+        ("tool.result", "07", {**call, "executed": True, "result": {
+            "call_id": "wire", "tool_name": "run_command", "success": True,
+            "result": {"returncode": 7, "timed_out": False},
+        }}),
+    ]
+    events, _, _ = project_coding_timeline(
+        {"seq": seq, "kind": kind, "at": f"2026-11-26T12:00:{second}+00:00", "body": body}
+        for seq, (kind, second, body) in enumerate(rows, 1)
+    )
+    assert events[3]["approval_request_sequence"] == 2 and events[3]["receipt_elapsed_us"] == 3_000_000
+    assert events[5]["effect_start_sequence"] == 4 and events[5]["receipt_elapsed_us"] == 2_000_000
 
 
 def test_timeline_preserves_routes_with_missing_or_mismatched_links(tmp_path, scoped_turn):
